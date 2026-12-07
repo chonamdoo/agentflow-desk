@@ -123,8 +123,8 @@ enum NormalizedType {
     LiteralStr(String),
     LiteralBool(bool),
     Named(String),
-    Record(Box<NormalizedType>, Box<NormalizedType>),
-    Array(Box<NormalizedType>),
+    Record(Box<FieldShape>, Box<FieldShape>),
+    Array(Box<FieldShape>),
 }
 
 const HAND_CONTRACT_FILES: [&str; 5] = [
@@ -140,38 +140,51 @@ struct ContractSources {
     consts: BTreeMap<String, GenConst>,
 }
 
+pub fn compare_object_pair(
+    gen_src: &str,
+    hand_src: &str,
+    file: &str,
+    symbol: &str,
+) -> Result<Vec<String>, String> {
+    let gen_fields = parse_generated_object_body(find_export_type_rhs(gen_src, symbol)?, symbol)?;
+    let hand_raw = extract_zod_object_raw_props(find_export_const_init(hand_src, symbol)?, symbol)?;
+    let hand_fields = parse_zod_props_map(hand_src, &hand_raw)?;
+    let mut drifts = BTreeSet::new();
+    diff_object_fields(file, symbol, &gen_fields, &hand_fields, &mut drifts);
+    Ok(drifts.into_iter().collect())
+}
+
+fn take_flag<'a>(
+    after: &'a [String],
+    flag: &str,
+    what: &str,
+    no_dash: bool,
+    stderr: &mut dyn Write,
+) -> Option<(&'a str, &'a [String])> {
+    after
+        .split_first()
+        .filter(|(v, _)| !v.is_empty() && (!no_dash || !v.starts_with('-')))
+        .map(|(v, tail)| (v.as_str(), tail))
+        .or_else(|| {
+            let _ = writeln!(stderr, "ERROR: {flag} requires {what}");
+            None
+        })
+}
+
 pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let (mut repo_root, mut base_ref, mut json_out, mut rest) =
         (PathBuf::from("."), None, false, args);
     while let Some((arg, after)) = rest.split_first() {
         match arg.as_str() {
-            "--repo-root" => match after.split_first().filter(|(v, _)| !v.is_empty()) {
-                Some((v, tail)) => {
-                    repo_root = PathBuf::from(v);
-                    rest = tail;
-                }
-                None => {
-                    let _ = writeln!(stderr, "ERROR: --repo-root requires a path");
-                    return 2;
-                }
+            "--repo-root" => match take_flag(after, "--repo-root", "a path", false, stderr) {
+                Some((v, tail)) => (repo_root, rest) = (PathBuf::from(v), tail),
+                None => return 2,
             },
-            "--base" => match after
-                .split_first()
-                .filter(|(v, _)| !v.is_empty() && !v.starts_with('-'))
-            {
-                Some((v, tail)) => {
-                    base_ref = Some(v.clone());
-                    rest = tail;
-                }
-                None => {
-                    let _ = writeln!(stderr, "ERROR: --base requires a valid git ref");
-                    return 2;
-                }
+            "--base" => match take_flag(after, "--base", "a valid git ref", true, stderr) {
+                Some((v, tail)) => (base_ref, rest) = (Some(v.to_string()), tail),
+                None => return 2,
             },
-            "--json" => {
-                json_out = true;
-                rest = after;
-            }
+            "--json" => (json_out, rest) = (true, after),
             "-h" | "--help" => {
                 let _ = writeln!(
                     stdout,
@@ -188,14 +201,10 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
 
     let report = check_repo(&repo_root, base_ref.as_deref());
     if json_out {
-        match serde_json::to_string_pretty(&report) {
-            Ok(serialized) => {
-                let _ = writeln!(stdout, "{serialized}");
-            }
-            Err(err) => {
-                let _ = writeln!(stderr, "ERROR: failed to serialize report: {err}");
-                return 1;
-            }
+        if let Err(err) = serde_json::to_string_pretty(&report).map(|s| _ = writeln!(stdout, "{s}"))
+        {
+            let _ = writeln!(stderr, "ERROR: failed to serialize report: {err}");
+            return 1;
         }
     } else if report.ok {
         let _ = writeln!(
@@ -224,19 +233,17 @@ pub fn check_repo(repo_root: &Path, base_ref: Option<&str>) -> GateReport {
     };
 
     let generated_files = render_default_contracts();
-    let generated_out = canon_root.join(GENERATED_DIR);
-    match check_contracts(&generated_out, &generated_files) {
-        Ok(drift) if drift.is_empty() => {}
+    match check_contracts(&canon_root.join(GENERATED_DIR), &generated_files) {
         Ok(drift) => {
-            for entry in drift {
-                let kind_str = match entry.kind {
+            for e in drift {
+                let k = match e.kind {
                     DriftKind::Missing => "missing",
                     DriftKind::Modified => "modified",
                     DriftKind::Unexpected => "unexpected",
                 };
                 errors.push(format!(
-                    "generated TS contract drift ({kind_str}): {GENERATED_DIR}/{}",
-                    entry.file
+                    "generated TS contract drift ({k}): {GENERATED_DIR}/{}",
+                    e.file
                 ));
             }
         }
@@ -466,15 +473,12 @@ fn diff_object_fields(
     drifts: &mut BTreeSet<String>,
 ) {
     for (name, gen_shape) in gen_fields {
-        match hand_fields.get(name) {
-            None => {
-                drifts.insert(format!("{file}:{symbol}:missing_field:{name}"));
-            }
-            Some(hand_shape) if hand_shape != gen_shape => {
-                drifts.insert(format!("{file}:{symbol}:field_mismatch:{name}"));
-            }
-            Some(_) => {}
-        }
+        let tag = match hand_fields.get(name) {
+            None => "missing_field",
+            Some(hand_shape) if hand_shape != gen_shape => "field_mismatch",
+            Some(_) => continue,
+        };
+        drifts.insert(format!("{file}:{symbol}:{tag}:{name}"));
     }
     for name in hand_fields.keys().filter(|n| !gen_fields.contains_key(*n)) {
         drifts.insert(format!("{file}:{symbol}:extra_field:{name}"));
@@ -567,8 +571,11 @@ fn compare_capability_error_wrapper(
     else {
         return;
     };
+    let cap_err = |sym: &str, e: String, errs: &mut Vec<String>| {
+        errs.push(format!("{HAND_CONTRACTS_DIR}/capabilities.ts:{sym}: {e}"))
+    };
     let Ok(gen_body) = find_export_type_rhs(gen_src, "CapabilityUnavailableErrorBody")
-        .and_then(|rhs| parse_generated_object_body(rhs, "CapabilityUnavailableErrorBody"))
+        .and_then(|r| parse_generated_object_body(r, "CapabilityUnavailableErrorBody"))
         .map_err(|e| {
             errors.push(format!(
                 "generated capabilities.ts:CapabilityUnavailableErrorBody: {e}"
@@ -578,17 +585,13 @@ fn compare_capability_error_wrapper(
         return;
     };
     let Ok(raw_outer) = find_export_const_init(hand_src, "CapabilityUnavailableError")
-        .and_then(|init| extract_zod_object_raw_props(init, "CapabilityUnavailableError"))
-        .map_err(|e| {
-            errors.push(format!(
-                "{HAND_CONTRACTS_DIR}/capabilities.ts:CapabilityUnavailableError: {e}"
-            ))
-        })
+        .and_then(|i| extract_zod_object_raw_props(i, "CapabilityUnavailableError"))
+        .map_err(|e| cap_err("CapabilityUnavailableError", e, errors))
     else {
         return;
     };
     let Some(error_expr) = raw_outer.get("error") else {
-        drifts.insert("capabilities.ts:CapabilityUnavailableError:missing_field:error".to_string());
+        drifts.insert("capabilities.ts:CapabilityUnavailableError:missing_field:error".into());
         return;
     };
     for extra in raw_outer.keys().filter(|k| k.as_str() != "error") {
@@ -598,11 +601,7 @@ fn compare_capability_error_wrapper(
     }
     let Ok(hand_body) = extract_zod_object_raw_props(error_expr, "CapabilityUnavailableErrorBody")
         .and_then(|props| parse_zod_props_map(hand_src, &props))
-        .map_err(|e| {
-            errors.push(format!(
-                "{HAND_CONTRACTS_DIR}/capabilities.ts:CapabilityUnavailableErrorBody: {e}"
-            ))
-        })
+        .map_err(|e| cap_err("CapabilityUnavailableErrorBody", e, errors))
     else {
         return;
     };
@@ -630,19 +629,11 @@ fn strip_delimited<'a>(expr: &'a str, open: u8, close: u8, label: &str) -> Resul
 }
 
 fn extract_call_args<'a>(expr: &'a str, callee: &str, symbol: &str) -> Result<&'a str, String> {
-    let bytes = expr.as_bytes();
-    let mut pos = skip_ts_ws_comments(bytes, 0);
-    if !expr[pos..].starts_with(callee) {
-        return Err(format!("expected `{callee}(...)` on `{symbol}`"));
-    }
-    pos = skip_ts_ws_comments(bytes, pos + callee.len());
-    strip_delimited(
-        &expr[pos..],
-        b'(',
-        b')',
-        &format!("`{callee}(...)` on `{symbol}`"),
-    )
-    .map(str::trim)
+    let rest = expr[skip_ts_ws_comments(expr.as_bytes(), 0)..]
+        .strip_prefix(callee)
+        .ok_or_else(|| format!("expected `{callee}(...)` on `{symbol}`"))?;
+    let rest = &rest[skip_ts_ws_comments(rest.as_bytes(), 0)..];
+    strip_delimited(rest, b'(', b')', &format!("`{callee}(...)` on `{symbol}`")).map(str::trim)
 }
 
 fn parse_exact_string_literal(raw: &str, label: &str) -> Result<String, String> {
@@ -829,20 +820,31 @@ fn parse_generated_field_shape(opt: bool, raw_ty: &str) -> Result<FieldShape, St
     })
 }
 
+fn parse_generated_record(k_ty: &str, v_ty: &str) -> Result<NormalizedType, String> {
+    Ok(NormalizedType::Record(
+        Box::new(parse_generated_field_shape(false, k_ty)?),
+        Box::new(parse_generated_field_shape(false, v_ty)?),
+    ))
+}
+
 fn parse_generated_type_expr(raw: &str) -> Result<NormalizedType, String> {
     let t = raw.trim();
-    if let Some(elem) = t.strip_suffix("[]") {
-        return Ok(NormalizedType::Array(Box::new(parse_generated_type_expr(
-            elem,
-        )?)));
+    if let Some(elem) = t.strip_suffix("[]").map(str::trim) {
+        let inner = if elem.starts_with('(')
+            && find_matching_delim(elem.as_bytes(), 0, b'(', b')') == Some(elem.len() - 1)
+        {
+            &elem[1..elem.len() - 1]
+        } else {
+            elem
+        };
+        return Ok(NormalizedType::Array(Box::new(
+            parse_generated_field_shape(false, inner)?,
+        )));
     }
     if let Some(inner) = t.strip_prefix("Record<").and_then(|s| s.strip_suffix('>')) {
         let args = split_top_level_bytes(inner, b',');
         if args.len() == 2 {
-            return Ok(NormalizedType::Record(
-                Box::new(parse_generated_type_expr(args[0])?),
-                Box::new(parse_generated_type_expr(args[1])?),
-            ));
+            return parse_generated_record(args[0], args[1]);
         }
     }
     if let Some(after_in) = t
@@ -853,10 +855,7 @@ fn parse_generated_type_expr(raw: &str) -> Result<NormalizedType, String> {
         && let Some((key_ty, rest)) = after_in.split_once(']')
         && let Some(val_ty) = rest.trim().strip_prefix(':')
     {
-        return Ok(NormalizedType::Record(
-            Box::new(parse_generated_type_expr(key_ty)?),
-            Box::new(parse_generated_type_expr(val_ty)?),
-        ));
+        return parse_generated_record(key_ty, val_ty);
     }
     match t {
         "string" => Ok(NormalizedType::String),
@@ -927,17 +926,18 @@ fn parse_zod_base_type(hand_src: &str, base: &str) -> Result<NormalizedType, Str
         "z.string" if args_str.trim().is_empty() => Ok(NormalizedType::String),
         "z.number" | "z.int" if args_str.trim().is_empty() => Ok(NormalizedType::Number),
         "z.boolean" if args_str.trim().is_empty() => Ok(NormalizedType::Boolean),
-        "z.array" => Ok(NormalizedType::Array(Box::new(
-            parse_zod_field_shape(hand_src, args_str)?.ty,
-        ))),
+        "z.array" => Ok(NormalizedType::Array(Box::new(parse_zod_field_shape(
+            hand_src, args_str,
+        )?))),
         "z.record" => {
             let args = split_top_level_bytes(args_str, b',');
             if args.len() != 2 {
                 return Err(format!("expected 2 args in `{b}`"));
             }
-            let k = parse_zod_field_shape(hand_src, args[0])?.ty;
-            let v = parse_zod_field_shape(hand_src, args[1])?.ty;
-            Ok(NormalizedType::Record(Box::new(k), Box::new(v)))
+            Ok(NormalizedType::Record(
+                Box::new(parse_zod_field_shape(hand_src, args[0])?),
+                Box::new(parse_zod_field_shape(hand_src, args[1])?),
+            ))
         }
         "z.literal" => {
             let a = args_str.trim();
@@ -1436,26 +1436,25 @@ fn check_shrink_only_against_base(
         errors.push(format!("invalid git base ref `{base_ref}`"));
         return None;
     }
-    let rev_arg = format!("{base_ref}^{{commit}}");
-    let ctx = format!("invalid git base ref `{base_ref}`");
-    let base_sha = run_git_stdout(
+    let rev = format!("{base_ref}^{{commit}}");
+    let sha = run_git_stdout(
         repo_root,
-        &["rev-parse", "--verify", "--end-of-options", &rev_arg],
-        &ctx,
+        &["rev-parse", "--verify", "--end-of-options", &rev],
+        &format!("invalid git base ref `{base_ref}`"),
         errors,
     )?
     .trim()
     .to_string();
-    let tree_stdout = run_git_stdout(
+    let tree = run_git_stdout(
         repo_root,
-        &["ls-tree", "--name-only", &base_sha, "--", PENDING_PATH],
+        &["ls-tree", "--name-only", &sha, "--", PENDING_PATH],
         "inspect base tree",
         errors,
     )?;
-    if !tree_stdout.lines().any(|line| line.trim() == PENDING_PATH) {
+    if !tree.lines().any(|l| l.trim() == PENDING_PATH) {
         return None;
     }
-    let spec = format!("{base_sha}:{PENDING_PATH}");
+    let spec = format!("{sha}:{PENDING_PATH}");
     let raw_base = run_git_stdout(
         repo_root,
         &["show", &spec],

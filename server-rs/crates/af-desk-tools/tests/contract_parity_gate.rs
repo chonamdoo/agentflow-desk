@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_tools::contract_parity_gate::{
-    GENERATED_DIR, HAND_CONTRACTS_DIR, PENDING_PATH, check_repo, run_cli,
+    GENERATED_DIR, HAND_CONTRACTS_DIR, PENDING_PATH, check_repo, compare_object_pair, run_cli,
 };
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -479,4 +479,82 @@ fn r1_checks_and_input_consts_plus_chain_arrow_and_pending_collision_rejected() 
         "{:?}",
         r_coll.errors
     );
+}
+
+#[test]
+fn r3_nested_collection_nullability_and_optionality_rejected() {
+    let tmp = TempDir::new("r3-nested-shape");
+    stage_live_copy(&tmp.path);
+    let cap = tmp.path.join(HAND_CONTRACTS_DIR).join("capabilities.ts");
+    let orig = fs::read_to_string(&cap).expect("read capabilities");
+
+    let nullable_val = orig.replace(
+        "items: z.record(z.string(), CapabilityState.catch(UNKNOWN_CAPABILITY)),",
+        "items: z.record(z.string(), CapabilityState.catch(UNKNOWN_CAPABILITY).nullable()),",
+    );
+    assert_ne!(nullable_val, orig);
+    fs::write(&cap, nullable_val).expect("write nullable record value");
+    let r_null = check_repo(&tmp.path, None);
+    assert!(
+        !r_null.ok
+            && r_null
+                .unallowed_drifts
+                .contains(&"capabilities.ts:Capabilities:field_mismatch:items".to_string()),
+        "expected Capabilities.items field_mismatch for .nullable() value; drifts={:?}, errors={:?}",
+        r_null.unallowed_drifts,
+        r_null.errors
+    );
+
+    let optional_val = orig.replace(
+        "items: z.record(z.string(), CapabilityState.catch(UNKNOWN_CAPABILITY)),",
+        "items: z.record(z.string(), CapabilityState.catch(UNKNOWN_CAPABILITY).optional()),",
+    );
+    fs::write(&cap, optional_val).expect("write optional record value");
+    let r_opt = check_repo(&tmp.path, None);
+    assert!(
+        !r_opt.ok
+            && r_opt
+                .unallowed_drifts
+                .contains(&"capabilities.ts:Capabilities:field_mismatch:items".to_string()),
+        "expected Capabilities.items field_mismatch for .optional() value; drifts={:?}, errors={:?}",
+        r_opt.unallowed_drifts,
+        r_opt.errors
+    );
+    fs::write(&cap, &orig).expect("restore capabilities");
+
+    let arr_drifts_null = compare_object_pair(
+        "export type Demo = { tags: string[] };",
+        "export const Demo = z.object({ tags: z.array(z.string().nullable()) });",
+        "demo.ts",
+        "Demo",
+    )
+    .expect("compare array nullable");
+    assert_eq!(arr_drifts_null, vec!["demo.ts:Demo:field_mismatch:tags"]);
+
+    let arr_drifts_opt = compare_object_pair(
+        "export type Demo = { tags: string[] };",
+        "export const Demo = z.object({ tags: z.array(z.string().optional()) });",
+        "demo.ts",
+        "Demo",
+    )
+    .expect("compare array optional");
+    assert_eq!(arr_drifts_opt, vec!["demo.ts:Demo:field_mismatch:tags"]);
+
+    let arr_match = compare_object_pair(
+        "export type Demo = { tags: (string | null)[] };",
+        "export const Demo = z.object({ tags: z.array(z.string().nullable()) });",
+        "demo.ts",
+        "Demo",
+    )
+    .expect("compare matching nullable array");
+    assert!(arr_match.is_empty(), "{arr_match:?}");
+
+    let rec_match = compare_object_pair(
+        "export type Demo = { items: { [key in string]: CapabilityState | null } };",
+        "export const Demo = z.object({ items: z.record(z.string(), CapabilityState.nullable()) });",
+        "demo.ts",
+        "Demo",
+    )
+    .expect("compare matching nullable record");
+    assert!(rec_match.is_empty(), "{rec_match:?}");
 }
