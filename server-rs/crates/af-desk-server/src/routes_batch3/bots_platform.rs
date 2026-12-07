@@ -3602,6 +3602,18 @@ fn playbook_library_entry(playbook: &Value) -> Value {
 
 const MAX_RENDERED_LIBRARY_ROWS: usize = 50;
 
+fn collect_library_entries_for_bot(
+    db: &af_desk_db::DeskDb,
+    bot_id: &str,
+) -> Result<Vec<Value>, af_desk_db::DbError> {
+    let pages = db.list_bot_pages(bot_id)?;
+    let playbooks = db.list_bot_playbooks(bot_id)?;
+    let mut entries = Vec::with_capacity(pages.len() + playbooks.len());
+    entries.extend(pages.iter().map(page_library_entry));
+    entries.extend(playbooks.iter().map(playbook_library_entry));
+    Ok(entries)
+}
+
 fn sort_and_cap_library_entries(entries: &mut Vec<Value>) {
     entries.sort_by(|a, b| {
         let a_at = a["updatedAt"].as_i64().unwrap_or(i64::MIN);
@@ -3852,12 +3864,35 @@ pub async fn handle(
             });
         }
         (&Method::GET, "/library") => {
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "items": [], "entries": [] }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
+            let res = run_db(ctx.db, |db| {
+                let bots = db.list_bots()?;
+                let mut entries = Vec::new();
+                for bot in bots {
+                    let Some(bid) = bot
+                        .get("botId")
+                        .and_then(Value::as_str)
+                        .or_else(|| bot.get("id").and_then(Value::as_str))
+                    else {
+                        continue;
+                    };
+                    entries.extend(collect_library_entries_for_bot(db, bid)?);
+                }
+                sort_and_cap_library_entries(&mut entries);
+                Ok(entries)
+            })
+            .await;
+            return Some(match res {
+                Ok(entries) => {
+                    let total = entries.len();
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "entries": entries, "items": entries, "total": total }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
+                Err(err) => db_error_response(err, &b1),
+            });
         }
         (&Method::GET, "/approvals") => {
             let bot_filter = q.get("botId").filter(|s| !s.is_empty()).cloned();
@@ -6072,17 +6107,13 @@ async fn handle_bot_subroute(
     if tail == "library" && *method == Method::GET {
         let bid = bot_id.clone();
         let res = run_db(ctx.db, move |db| {
-            let pages = db.list_bot_pages(&bid)?;
-            let playbooks = db.list_bot_playbooks(&bid)?;
-            Ok((pages, playbooks))
+            let mut entries = collect_library_entries_for_bot(db, &bid)?;
+            sort_and_cap_library_entries(&mut entries);
+            Ok(entries)
         })
         .await;
         return Some(match res {
-            Ok((pages, playbooks)) => {
-                let mut entries = Vec::with_capacity(pages.len() + playbooks.len());
-                entries.extend(pages.iter().map(page_library_entry));
-                entries.extend(playbooks.iter().map(playbook_library_entry));
-                sort_and_cap_library_entries(&mut entries);
+            Ok(entries) => {
                 let total = entries.len();
                 json_response_opts(
                     StatusCode::OK,

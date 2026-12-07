@@ -12,6 +12,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde_json::{Map, Value, json};
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Command;
@@ -91,6 +92,37 @@ impl McpInstallIntentStore {
         guard
             .remove(intent_id)
             .ok_or("Install intent not found or expired; re-run preview before installing")
+    }
+}
+
+/// Cached validated remote MCP marketplace catalog entries with update timestamp.
+#[derive(Debug, Clone)]
+pub struct CachedRemoteCatalog {
+    pub entries: Vec<Value>,
+    pub updated_at_ms: u64,
+}
+
+/// Thread-safe in-memory cache of the most recently verified remote MCP catalog.
+#[derive(Default)]
+pub struct McpRemoteCatalogCache {
+    cached: Mutex<Option<CachedRemoteCatalog>>,
+}
+
+impl McpRemoteCatalogCache {
+    /// Returns a cloned snapshot of cached remote entries and update timestamp, if any.
+    pub fn snapshot(&self) -> Option<CachedRemoteCatalog> {
+        self.cached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Replaces the cached remote catalog after schema and digest verification succeeds.
+    pub fn store(&self, entries: Vec<Value>, updated_at_ms: u64) {
+        *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedRemoteCatalog {
+            entries,
+            updated_at_ms,
+        });
     }
 }
 
@@ -1271,41 +1303,33 @@ async fn post_mcp_jsonrpc(
     }
 }
 
-async fn post_https_jsonrpc_via_curl(
+async fn exec_hardened_https_curl(
     url: &Url,
+    http_method: &str,
     headers: &[(String, String)],
-    body: &Value,
-) -> Result<(Value, Option<String>), String> {
+    body_json: Option<&str>,
+    header_dump_path: Option<&std::path::Path>,
+) -> Result<Vec<u8>, String> {
     let allow_loopback = allow_loopback_http_policy();
     let pinned_dns = resolve_and_validate_https_target_ip(url, allow_loopback).await?;
-    let body_json = serde_json::to_string(body).map_err(|e| e.to_string())?;
 
     let mut cfg = String::new();
     cfg.push_str(&format!(
         "url = \"{}\"\n",
         escape_curl_config_value(url.as_str())?
     ));
-    cfg.push_str("request = \"POST\"\n");
-    cfg.push_str("header = \"Content-Type: application/json\"\n");
-    cfg.push_str("header = \"Accept: application/json, text/event-stream\"\n");
+    cfg.push_str(&format!("request = \"{http_method}\"\n"));
     for (k, v) in headers {
         let escaped_k = escape_curl_config_value(k)?;
         let escaped_v = escape_curl_config_value(v)?;
         cfg.push_str(&format!("header = \"{escaped_k}: {escaped_v}\"\n"));
     }
-    cfg.push_str(&format!(
-        "data-raw = \"{}\"\n",
-        escape_curl_config_value(&body_json)?
-    ));
-
-    let header_dump_path = std::env::temp_dir().join(format!(
-        "af-mcp-https-hdr-{}-{}.txt",
-        std::process::id(),
-        new_uuid()
-    ));
-    let _header_guard = TempFileGuard {
-        path: header_dump_path.clone(),
-    };
+    if let Some(raw_body) = body_json {
+        cfg.push_str(&format!(
+            "data-raw = \"{}\"\n",
+            escape_curl_config_value(raw_body)?
+        ));
+    }
 
     let mut cmd = Command::new("curl");
     cmd.env_clear()
@@ -1323,10 +1347,11 @@ async fn post_https_jsonrpc_via_curl(
         .arg("--max-time")
         .arg("10")
         .arg("--max-filesize")
-        .arg(MCP_STDIO_MAX_LINE_BYTES.to_string())
-        .arg("-D")
-        .arg(&header_dump_path)
-        .arg("-w")
+        .arg(MCP_STDIO_MAX_LINE_BYTES.to_string());
+    if let Some(hdr_path) = header_dump_path {
+        cmd.arg("-D").arg(hdr_path);
+    }
+    cmd.arg("-w")
         .arg("\n%{http_code}")
         .arg("--config")
         .arg("-")
@@ -1392,7 +1417,7 @@ async fn post_https_jsonrpc_via_curl(
     let stderr_fut = async move {
         let mut buf = Vec::new();
         stderr_pipe
-            .take(MCP_STDERR_TAIL_BYTES as u64)
+            .take(MCP_STDIO_MAX_LINE_BYTES.min(MCP_STDERR_TAIL_BYTES) as u64)
             .read_to_end(&mut buf)
             .await
             .map_err(|e| format!("HTTPS stderr read failed: {e}"))?;
@@ -1420,7 +1445,7 @@ async fn post_https_jsonrpc_via_curl(
         .iter()
         .rposition(|&b| b == b'\n')
         .ok_or_else(|| "HTTPS transport missing HTTP status marker".to_string())?;
-    let body_bytes = &stdout_bytes[..split_pos];
+    let body_bytes = stdout_bytes[..split_pos].to_vec();
     if body_bytes.len() > MCP_STDIO_MAX_LINE_BYTES {
         return Err("HTTPS response exceeded size limit".to_string());
     }
@@ -1432,11 +1457,347 @@ async fn post_https_jsonrpc_via_curl(
     if !(200..300).contains(&http_status) {
         return Err(format!("HTTP status {http_status}"));
     }
+    Ok(body_bytes)
+}
+
+async fn post_https_jsonrpc_via_curl(
+    url: &Url,
+    headers: &[(String, String)],
+    body: &Value,
+) -> Result<(Value, Option<String>), String> {
+    let body_json = serde_json::to_string(body).map_err(|e| e.to_string())?;
+    let mut full_headers = Vec::with_capacity(headers.len() + 2);
+    full_headers.push(("Content-Type".to_string(), "application/json".to_string()));
+    full_headers.push((
+        "Accept".to_string(),
+        "application/json, text/event-stream".to_string(),
+    ));
+    full_headers.extend_from_slice(headers);
+
+    let header_dump_path = std::env::temp_dir().join(format!(
+        "af-mcp-https-hdr-{}-{}.txt",
+        std::process::id(),
+        new_uuid()
+    ));
+    let _header_guard = TempFileGuard {
+        path: header_dump_path.clone(),
+    };
+
+    let body_bytes = exec_hardened_https_curl(
+        url,
+        "POST",
+        &full_headers,
+        Some(&body_json),
+        Some(&header_dump_path),
+    )
+    .await?;
+
     let session_id = std::fs::read_to_string(&header_dump_path)
         .ok()
         .and_then(|raw| parse_mcp_session_id_from_header_dump(&raw));
-    let parsed = parse_mcp_http_response_body(body_bytes)?;
+    let parsed = parse_mcp_http_response_body(&body_bytes)?;
     Ok((parsed, session_id))
+}
+
+async fn http_get_loopback_bytes(url: &Url) -> Result<Vec<u8>, String> {
+    let host = url.host_str().ok_or("URL missing host")?;
+    let port = url.port_or_known_default().ok_or("URL missing port")?;
+    let addr = format!("{host}:{port}");
+    let stream = TcpStream::connect(&addr)
+        .await
+        .map_err(|e| format!("HTTP connect failed: {e}"))?;
+    let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| format!("HTTP handshake failed: {e}"))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let path_and_query = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_string(),
+    };
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(path_and_query)
+        .header(HOST, format!("{host}:{port}"))
+        .header(ACCEPT, "application/json")
+        .body(Full::new(bytes::Bytes::new()))
+        .map_err(|e| format!("Invalid HTTP request: {e}"))?;
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|e| format!("HTTP send failed: {e}"))?;
+    let status = resp.status();
+    let bytes = Limited::new(resp.into_body(), MCP_STDIO_MAX_LINE_BYTES)
+        .collect()
+        .await
+        .map_err(|e| format!("HTTP read failed or exceeded size limit: {e}"))?
+        .to_bytes();
+    if !status.is_success() {
+        return Err(format!("HTTP status {status}"));
+    }
+    Ok(bytes.to_vec())
+}
+
+fn validate_remote_catalog_entry(
+    entry: &Value,
+    seen_ids: &mut std::collections::HashSet<String>,
+) -> Result<(), (u16, &'static str, String)> {
+    let obj = entry.as_object().ok_or_else(|| {
+        (
+            422,
+            "invalid_remote_catalog",
+            "Remote catalog entry must be a JSON object".to_string(),
+        )
+    })?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_valid_mcp_id(s))
+        .ok_or_else(|| {
+            (
+                422,
+                "invalid_remote_catalog",
+                "Remote catalog entry id must match ^[a-z0-9][a-z0-9-]{1,62}$".to_string(),
+            )
+        })?;
+    if !seen_ids.insert(id.to_string()) {
+        return Err((
+            422,
+            "invalid_remote_catalog",
+            format!("Duplicate catalog entry id '{id}'"),
+        ));
+    }
+    for req_key in ["name", "titleKo", "publisher"] {
+        if obj
+            .get(req_key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            return Err((
+                422,
+                "invalid_remote_catalog",
+                format!("Catalog entry '{id}' missing required field '{req_key}'"),
+            ));
+        }
+    }
+    let trust_ok = matches!(
+        obj.get("trustTier").and_then(Value::as_str),
+        Some("verified_official" | "verified_partner" | "community_pinned")
+    );
+    let cat_ok = matches!(
+        obj.get("category").and_then(Value::as_str),
+        Some(
+            "dev_code"
+                | "docs_knowledge"
+                | "collab_messenger"
+                | "data_db"
+                | "browser_qa"
+                | "cloud_infra"
+        )
+    );
+    let transport = obj.get("transport").and_then(Value::as_str);
+    let transport_ok = matches!(transport, Some("stdio" | "streamable-http" | "sse"));
+    let compat_ok = matches!(
+        obj.get("hostCompat").and_then(Value::as_str),
+        Some("local_mac" | "cloud_vm" | "both")
+    );
+    let risk_ok = matches!(
+        obj.get("riskTier").and_then(Value::as_str),
+        Some("read_only" | "mutating_requires_approval")
+    );
+    if !(trust_ok && cat_ok && transport_ok && compat_ok && risk_ok) {
+        return Err((
+            422,
+            "invalid_remote_catalog",
+            format!("Catalog entry '{id}' has unsupported enum field"),
+        ));
+    }
+    if let Some(pkg) = obj.get("pinnedPackage").and_then(Value::as_object) {
+        let ver = pkg
+            .get("exactVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !is_pinned_exact_version(ver) {
+            return Err((
+                422,
+                "unpinned_version",
+                format!("Catalog entry '{id}' must pin exact package version"),
+            ));
+        }
+    }
+    if transport == Some("stdio")
+        && let Some(tmpl) = obj.get("commandTemplate").and_then(Value::as_object)
+    {
+        let cmd = tmpl.get("command").and_then(Value::as_str).unwrap_or("");
+        if cmd.trim().is_empty() || contains_shell_metacharacters(cmd) {
+            return Err((
+                422,
+                "invalid_remote_catalog",
+                format!("Catalog entry '{id}' contains invalid stdio command"),
+            ));
+        }
+        if let Some(args) = tmpl.get("args").and_then(Value::as_array) {
+            for arg in args {
+                if arg.as_str().is_none_or(|s| {
+                    contains_shell_metacharacters(&s.replace("{{", "").replace("}}", ""))
+                }) {
+                    return Err((
+                        422,
+                        "invalid_remote_catalog",
+                        format!("Catalog entry '{id}' contains unsafe stdio arg"),
+                    ));
+                }
+            }
+        }
+    }
+    if matches!(transport, Some("streamable-http" | "sse"))
+        && let Some(raw_url) = obj.get("urlTemplate").and_then(Value::as_str)
+        && !raw_url.contains("{{")
+    {
+        validate_mcp_http_url(raw_url).map_err(|msg| (422, "invalid_remote_catalog", msg))?;
+    }
+    Ok(())
+}
+
+/// Fetches, digest-verifies, validates, and caches a remote MCP marketplace catalog (`P1-post`).
+pub async fn refresh_remote_catalog(
+    cache: &McpRemoteCatalogCache,
+    body: &Value,
+) -> Result<Value, RouteErr> {
+    let Some(obj) = body.as_object() else {
+        return Err((
+            400,
+            "invalid_request",
+            "Refresh request body must be a JSON object".to_string(),
+        ));
+    };
+    for key in obj.keys() {
+        if key != "url" && key != "expectedSha256" {
+            return Err((
+                400,
+                "invalid_request",
+                format!("Unexpected field '{key}' in refresh request"),
+            ));
+        }
+    }
+    let raw_url = obj
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| (400, "invalid_url", "url is required".to_string()))?;
+    let expected_sha = match obj.get("expectedSha256") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.len() != 64
+                || !trimmed
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err((
+                    400,
+                    "invalid_sha256",
+                    "expectedSha256 must be 64 lowercase hex characters".to_string(),
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => {
+            return Err((
+                400,
+                "invalid_sha256",
+                "expectedSha256 must be a lowercase SHA-256 hex string".to_string(),
+            ));
+        }
+    };
+
+    let url = validate_mcp_http_url(raw_url).map_err(|msg| (400, "invalid_url", msg))?;
+    let fetch_res = match url.scheme() {
+        "https" => {
+            exec_hardened_https_curl(
+                &url,
+                "GET",
+                &[("Accept".to_string(), "application/json".to_string())],
+                None,
+                None,
+            )
+            .await
+        }
+        "http" => http_get_loopback_bytes(&url).await,
+        _ => Err("Remote catalog URL must use https://".to_string()),
+    };
+    let raw_bytes = fetch_res.map_err(|msg| {
+        (
+            502,
+            "remote_catalog_fetch_failed",
+            redact_sensitive_text(&msg),
+        )
+    })?;
+
+    if let Some(expected) = expected_sha {
+        let actual = sha256_lower_hex(&raw_bytes);
+        if !bool::from(actual.as_bytes().ct_eq(expected.as_bytes())) {
+            return Err((
+                422,
+                "remote_catalog_hash_mismatch",
+                "Remote catalog SHA-256 mismatch".to_string(),
+            ));
+        }
+    }
+
+    let parsed: Value = serde_json::from_slice(&raw_bytes).map_err(|e| {
+        (
+            422,
+            "invalid_remote_catalog",
+            format!("Invalid remote catalog JSON: {e}"),
+        )
+    })?;
+    let Some(root) = parsed.as_object() else {
+        return Err((
+            422,
+            "invalid_remote_catalog",
+            "Remote catalog payload must be a JSON object".to_string(),
+        ));
+    };
+    if root.get("schemaVersion").and_then(Value::as_u64) != Some(1) {
+        return Err((
+            422,
+            "invalid_remote_catalog",
+            "Remote catalog schemaVersion must be 1".to_string(),
+        ));
+    }
+    let Some(entries_arr) = root.get("entries").and_then(Value::as_array) else {
+        return Err((
+            422,
+            "invalid_remote_catalog",
+            "Remote catalog missing entries array".to_string(),
+        ));
+    };
+    if entries_arr.is_empty() || entries_arr.len() > 200 {
+        return Err((
+            422,
+            "invalid_remote_catalog",
+            "Remote catalog entries must contain between 1 and 200 items".to_string(),
+        ));
+    }
+    let mut seen_ids = std::collections::HashSet::new();
+    for entry in entries_arr {
+        validate_remote_catalog_entry(entry, &mut seen_ids)?;
+    }
+
+    let updated_at = now_ms();
+    let count = entries_arr.len();
+    cache.store(entries_arr.clone(), updated_at);
+    Ok(json!({
+        "ok": true,
+        "count": count,
+        "source": "remote_cached",
+        "updatedAt": updated_at,
+    }))
 }
 
 async fn post_http_jsonrpc(

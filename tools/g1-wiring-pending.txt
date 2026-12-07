@@ -66,7 +66,6 @@ web DELETE /api/sessions/{param}/browser/tabs/{param} | unguarded_capability:wor
 web DELETE /api/voice/local/models/{param} | unguarded_capability:voice.local_stt
 web GET /api/automations/templates | unguarded_capability:automations.templates
 web GET /api/automations/upcoming | unguarded_capability:automations.upcoming
-web GET /api/bots/library | unguarded_capability:bots.library_index
 web GET /api/bots/packs | unguarded_capability:bots.templates
 web GET /api/bots/templates | unguarded_capability:bots.templates
 web GET /api/bots/{param}/worktrees/{param}/cockpit | unrouted_404

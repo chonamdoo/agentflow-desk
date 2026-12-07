@@ -840,3 +840,125 @@ srv.serve_forever()
     drop(_py_guard);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn mcp_marketplace_refresh_remote_validates_ssrf_hash_and_caches_catalog() {
+    use af_desk_db::write::sha256_lower_hex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let srv = TestServer::start("refresh-remote").await;
+
+    let remote_payload = json!({
+        "schemaVersion": 1,
+        "generatedAt": "2026-12-08T00:00:00Z",
+        "entries": [
+            {
+                "id": "custom-remote-doc",
+                "name": "custom-remote-doc",
+                "titleKo": "원격 문서 검색",
+                "summaryKo": "원격 카탈로그 검증 항목",
+                "publisher": "Remote Partner",
+                "trustTier": "verified_partner",
+                "category": "docs_knowledge",
+                "transport": "stdio",
+                "hostCompat": "both",
+                "riskTier": "read_only",
+                "defaultActionClasses": ["read_local"],
+                "pinnedPackage": {
+                    "registry": "npm",
+                    "name": "@example/mcp-doc",
+                    "exactVersion": "1.2.3"
+                },
+                "commandTemplate": {
+                    "command": "npx",
+                    "args": ["-y", "@example/mcp-doc@1.2.3"]
+                },
+                "requiredSecrets": [],
+                "configFields": [],
+                "expectedToolsPreview": ["search_docs"],
+                "tags": ["docs"]
+            }
+        ]
+    });
+    let body_bytes = serde_json::to_vec(&remote_payload).expect("encode remote catalog");
+    let expected_sha = sha256_lower_hex(&body_bytes);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind remote catalog server");
+    let remote_port = listener.local_addr().expect("addr").port();
+    let payload_for_srv = body_bytes.clone();
+    let remote_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let payload = payload_for_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&payload).await;
+            });
+        }
+    });
+
+    let ssrf_res = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/refresh-remote",
+            Some(json!({ "url": "https://169.254.169.254/catalog.json" })),
+        )
+        .await;
+    assert_eq!(ssrf_res.0, StatusCode::BAD_REQUEST, "{:?}", ssrf_res.1);
+    assert_eq!(ssrf_res.1["error"]["code"], "invalid_url");
+
+    let bad_hash = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/refresh-remote",
+            Some(json!({
+                "url": format!("http://127.0.0.1:{remote_port}/catalog.json"),
+                "expectedSha256": "0".repeat(64),
+            })),
+        )
+        .await;
+    assert_eq!(
+        bad_hash.0,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{:?}",
+        bad_hash.1
+    );
+    assert_eq!(bad_hash.1["error"]["code"], "remote_catalog_hash_mismatch");
+
+    let ok_res = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/refresh-remote",
+            Some(json!({
+                "url": format!("http://127.0.0.1:{remote_port}/catalog.json"),
+                "expectedSha256": expected_sha,
+            })),
+        )
+        .await;
+    assert_eq!(ok_res.0, StatusCode::OK, "{:?}", ok_res.1);
+    assert_eq!(ok_res.1["ok"], true);
+    assert_eq!(ok_res.1["count"], 1);
+    assert_eq!(ok_res.1["source"], "remote_cached");
+    assert!(ok_res.1["updatedAt"].as_u64().is_some());
+
+    let (cat_st, cat_body) = srv
+        .send(Method::GET, "/api/mcp-marketplace/catalog", None)
+        .await;
+    assert_eq!(cat_st, StatusCode::OK);
+    assert_eq!(cat_body["source"], "remote_cached");
+    assert!(cat_body["remoteUpdatedAt"].as_u64().is_some());
+    assert_eq!(cat_body["entries"][0]["id"], "custom-remote-doc");
+
+    remote_task.abort();
+    srv.shutdown();
+}
