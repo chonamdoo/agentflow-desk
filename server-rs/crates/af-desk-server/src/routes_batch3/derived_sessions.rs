@@ -510,6 +510,14 @@ fn session_workdir(session: &SessionRecord) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(&session.cwd))
 }
 
+fn bad_req(code: &'static str, msg: impl Into<String>) -> RouteErr {
+    RouteErr::json(StatusCode::BAD_REQUEST, code, msg)
+}
+
+fn conflict_err(code: &'static str, msg: impl Into<String>) -> RouteErr {
+    RouteErr::json(StatusCode::CONFLICT, code, msg)
+}
+
 fn parse_optional_str(
     body: &Value,
     key: &str,
@@ -522,25 +530,19 @@ fn parse_optional_str(
             let trimmed = s.trim();
             if trimmed.is_empty() {
                 if reject_empty {
-                    return Err(RouteErr::json(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        format!("{key} cannot be empty"),
-                    ));
+                    return Err(bad_req("invalid_request", format!("{key} cannot be empty")));
                 }
                 return Ok(None);
             }
             if max_len.is_some_and(|m| trimmed.chars().count() > m) {
-                return Err(RouteErr::json(
-                    StatusCode::BAD_REQUEST,
+                return Err(bad_req(
                     "invalid_request",
                     format!("{key} exceeds maximum length"),
                 ));
             }
             Ok(Some(trimmed.to_string()))
         }
-        Some(_) => Err(RouteErr::json(
-            StatusCode::BAD_REQUEST,
+        Some(_) => Err(bad_req(
             "invalid_request",
             format!("{key} must be a string"),
         )),
@@ -904,8 +906,7 @@ async fn run_handoff_or_review(
     .map_err(|e| RouteErr::db(e, ctx))?;
 
     if is_everyday_session_record(&source) {
-        return Err(RouteErr::json(
-            StatusCode::CONFLICT,
+        return Err(conflict_err(
             "everyday_session_no_git",
             format!(
                 "Everyday session cannot run git or worktree action ({})",
@@ -914,8 +915,7 @@ async fn run_handoff_or_review(
         ));
     }
     if is_af_run_session(&source) {
-        return Err(RouteErr::json(
-            StatusCode::CONFLICT,
+        return Err(conflict_err(
             "af_session_unsupported",
             format!(
                 "Session is managed by af run and cannot run {} directly",
@@ -929,32 +929,22 @@ async fn run_handoff_or_review(
         } else {
             "review_unsupported"
         };
-        return Err(RouteErr::json(
-            StatusCode::BAD_REQUEST,
-            code,
-            "Only agent sessions support this action",
-        ));
+        return Err(bad_req(code, "Only agent sessions support this action"));
     }
     if source.status == "waiting" || source.status == "running" || snapshot.has_active_turn {
-        return Err(RouteErr::json(
-            StatusCode::CONFLICT,
+        return Err(conflict_err(
             "turn_running",
             "Wait for the running or waiting turn to finish first",
         ));
     }
     if matches!(source.status.as_str(), "created" | "queued" | "starting") {
-        return Err(RouteErr::json(
-            StatusCode::CONFLICT,
+        return Err(conflict_err(
             "not_started",
             "The session hasn't started yet",
         ));
     }
     if project.as_ref().is_some_and(|p| p.archived_at.is_some()) {
-        return Err(RouteErr::json(
-            StatusCode::BAD_REQUEST,
-            "project_archived",
-            "The project is archived",
-        ));
+        return Err(bad_req("project_archived", "The project is archived"));
     }
     if snapshot.turns_count == 0 {
         let code = if kind == DerivedKind::Handoff {
@@ -962,11 +952,7 @@ async fn run_handoff_or_review(
         } else {
             "nothing_to_review"
         };
-        return Err(RouteErr::json(
-            StatusCode::CONFLICT,
-            code,
-            "The session has no work yet",
-        ));
+        return Err(conflict_err(code, "The session has no work yet"));
     }
 
     let source_workdir = session_workdir(&source);
@@ -976,8 +962,7 @@ async fn run_handoff_or_review(
         } else {
             "review_unsupported"
         };
-        RouteErr::json(
-            StatusCode::BAD_REQUEST,
+        bad_req(
             code,
             "Only sessions on a git repository support this action",
         )
@@ -991,19 +976,14 @@ async fn run_handoff_or_review(
     {
         Some(b) => b,
         None => git_current_branch_or_head(&repo_top).await.ok_or_else(|| {
-            RouteErr::json(
-                StatusCode::BAD_REQUEST,
+            bad_req(
                 "fork_unsupported",
                 "Source repository has no commits or branch yet",
             )
         })?,
     };
     if !is_safe_git_ref(&source_branch) {
-        return Err(RouteErr::json(
-            StatusCode::BAD_REQUEST,
-            "invalid_git_ref",
-            "Source branch name is invalid",
-        ));
+        return Err(bad_req("invalid_git_ref", "Source branch name is invalid"));
     }
     let base_branch = source
         .base_branch
@@ -1047,11 +1027,12 @@ async fn run_handoff_or_review(
     let cp_commit = latest_cp.as_ref().map(|c| c.commit.clone());
     let lease_sid = source.id.clone();
 
-    let created_wt = run_with_workspace_write_lease(
+    let (created_wt, had_live_changes) = run_with_workspace_write_lease(
         ctx,
         &repo_top,
         "worktree_setup_failed",
         move |leased_top| async move {
+            let live_tree = snapshot_tree(&leased_top, &lease_sid).await.ok();
             let wt_s = wt_task.to_string_lossy().into_owned();
             let add = run_isolated_git(
                 &leased_top,
@@ -1067,15 +1048,25 @@ async fn run_handoff_or_review(
                     String::from_utf8_lossy(&add.stderr).trim().to_string(),
                 ));
             }
-            if let Some(ref commit) = cp_commit
-                && let Err(m) = restore_commit_into_workdir(&wt_task, &lease_sid, commit, &[]).await
-            {
-                let _ =
-                    run_isolated_git(&leased_top, &["worktree", "remove", "--force", &wt_s]).await;
-                let _ = fs::remove_dir_all(&wt_task);
-                return Err((StatusCode::CONFLICT, "worktree_setup_failed", m));
+            let target_snapshot = live_tree.or(cp_commit);
+            let mut restored_changes = false;
+            if let Some(ref commit) = target_snapshot {
+                match restore_commit_into_workdir(&wt_task, &lease_sid, commit, &[]).await {
+                    Ok((restored_paths, deleted_paths)) => {
+                        restored_changes = !restored_paths.is_empty() || !deleted_paths.is_empty();
+                    }
+                    Err(m) => {
+                        let _ = run_isolated_git(
+                            &leased_top,
+                            &["worktree", "remove", "--force", &wt_s],
+                        )
+                        .await;
+                        let _ = fs::remove_dir_all(&wt_task);
+                        return Err((StatusCode::CONFLICT, "worktree_setup_failed", m));
+                    }
+                }
             }
-            Ok(wt_task)
+            Ok((wt_task, restored_changes))
         },
     )
     .await
@@ -1116,7 +1107,7 @@ async fn run_handoff_or_review(
         source_branch: &source_branch,
         base_branch: &base_branch,
         source_workdir: &source_workdir,
-        restored: latest_cp.is_some(),
+        restored: had_live_changes || latest_cp.is_some(),
         root_items: &snapshot.root_items,
         last_turn: snapshot.last_turn.as_ref(),
         edited_paths: &snapshot.edited_paths,
@@ -1215,11 +1206,7 @@ fn assert_safe_filename(raw: &str) -> Result<String, RouteErr> {
         || trimmed.as_bytes().get(1) == Some(&b':')
         || !valid_chars
     {
-        return Err(RouteErr::json(
-            StatusCode::BAD_REQUEST,
-            "invalid_filename",
-            "Invalid filename",
-        ));
+        return Err(bad_req("invalid_filename", "Invalid filename"));
     }
     Ok(if trimmed.ends_with(".md") {
         trimmed.to_string()
@@ -1229,40 +1216,23 @@ fn assert_safe_filename(raw: &str) -> Result<String, RouteErr> {
 }
 
 fn ensure_contained_everyday_dir(data_dir: &Path, subdir: &str) -> Result<PathBuf, RouteErr> {
-    let canon_data = fs::canonicalize(data_dir).map_err(|e| {
-        RouteErr::json(
-            StatusCode::BAD_REQUEST,
-            "invalid_filename",
-            format!("Invalid data directory: {e}"),
-        )
-    })?;
+    let canon_data = fs::canonicalize(data_dir)
+        .map_err(|e| bad_req("invalid_filename", format!("Invalid data directory: {e}")))?;
     let mut cur = data_dir.to_path_buf();
     for seg in ["everyday-workspace", subdir] {
         cur = cur.join(seg);
         if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(RouteErr::json(
-                StatusCode::BAD_REQUEST,
+            return Err(bad_req(
                 "invalid_filename",
                 "Refusing to follow symbolic link",
             ));
         }
-        fs::create_dir_all(&cur).map_err(|e| {
-            RouteErr::json(
-                StatusCode::BAD_REQUEST,
-                "invalid_filename",
-                format!("Failed to create dir: {e}"),
-            )
-        })?;
-        let canon = fs::canonicalize(&cur).map_err(|e| {
-            RouteErr::json(
-                StatusCode::BAD_REQUEST,
-                "invalid_filename",
-                format!("Invalid dir: {e}"),
-            )
-        })?;
+        fs::create_dir_all(&cur)
+            .map_err(|e| bad_req("invalid_filename", format!("Failed to create dir: {e}")))?;
+        let canon = fs::canonicalize(&cur)
+            .map_err(|e| bad_req("invalid_filename", format!("Invalid dir: {e}")))?;
         if !canon.starts_with(&canon_data) {
-            return Err(RouteErr::json(
-                StatusCode::BAD_REQUEST,
+            return Err(bad_req(
                 "invalid_filename",
                 "Target dir escaped data directory",
             ));
@@ -1280,14 +1250,12 @@ fn write_markdown_exclusive(
     let full_path = dir.join(file_name);
     if let Ok(meta) = fs::symlink_metadata(&full_path) {
         if meta.file_type().is_symlink() || meta.is_dir() {
-            return Err(RouteErr::json(
-                StatusCode::BAD_REQUEST,
+            return Err(bad_req(
                 "invalid_filename",
                 "Refusing to overwrite symlink or directory",
             ));
         }
-        return Err(RouteErr::json(
-            StatusCode::CONFLICT,
+        return Err(conflict_err(
             "file_already_exists",
             "A promoted file with that name already exists.",
         ));
@@ -1301,17 +1269,12 @@ fn write_markdown_exclusive(
     }
     let mut file = opts.open(&full_path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::AlreadyExists {
-            RouteErr::json(
-                StatusCode::CONFLICT,
+            conflict_err(
                 "file_already_exists",
                 "A promoted file with that name already exists.",
             )
         } else {
-            RouteErr::json(
-                StatusCode::BAD_REQUEST,
-                "invalid_filename",
-                format!("Failed to write file: {err}"),
-            )
+            bad_req("invalid_filename", format!("Failed to write file: {err}"))
         }
     })?;
     file.write_all(markdown.as_bytes()).map_err(|err| {
@@ -1507,8 +1470,7 @@ async fn run_promote(
         )
     })?;
     if !matches!(target.as_str(), "note" | "prd" | "project") {
-        return Err(RouteErr::json(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_req(
             "invalid_request",
             "target must be note, prd, or project",
         ));
@@ -1537,15 +1499,13 @@ async fn run_promote(
     .map_err(|e| RouteErr::db(e, ctx))?;
 
     if is_af_run_session(&session) {
-        return Err(RouteErr::json(
-            StatusCode::CONFLICT,
+        return Err(conflict_err(
             "af_session_unsupported",
             "Session is managed by af run and cannot be promoted",
         ));
     }
     if !is_everyday_session_record(&session) {
-        return Err(RouteErr::json(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_req(
             "invalid_session_mode",
             "Only everyday sessions can be promoted via this endpoint",
         ));
