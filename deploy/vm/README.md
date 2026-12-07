@@ -80,3 +80,18 @@ bash deploy/vm/test-static.sh
 - Check RPO (`<= 24h`) from operator workstation: `deploy/vm/backup-status.sh --region ap-northeast-2`.
 - Restore or roll back `/data` volume and run EV-3 drill: `deploy/vm/restore-volume.sh` and `RESTORE-DRILL.md`.
 - Offline BK-1 contract test suite: `bash deploy/vm/test-bk1.sh`.
+
+## GCP Compute Engine (`asia-northeast3` Seoul)
+
+Reuses `provision.sh`, `afdesk-hostctl`, `systemd/*`, and `firewall/nftables-afdesk.conf` on Ubuntu 24.04 in `asia-northeast3` (see [`gcp/README.md`](gcp/README.md) for the full runbook):
+
+- Provisioning & zero-ingress VPC lockdown (run from operator workstation):
+  - `deploy/vm/gcp/firewall-zero-ingress.sh` (priority-100 `DENY` `INGRESS` `all` on `afdesk-vm`, `--check` audit, `--dry-run`)
+  - `deploy/vm/gcp/create-vm.sh` (Ubuntu 24.04 in `asia-northeast3-a`, `device-name=afdesk-data`, `--no-service-account --no-scopes`, `--dry-run`)
+- Encrypted `/data` snapshots & EV-3 restore drill (zero GCP credentials on VM):
+  - `deploy/vm/gcp/snapshot-schedule.sh` (daily 7d + weekly 4w GCE resource policies attached only to `/data` disk)
+  - `deploy/vm/gcp/backup-status.sh` (operator RPO `<= 24h` check + `--check-vm-no-gcp-creds --check-metadata`)
+  - `deploy/vm/gcp/restore-volume.sh` (`new-instance` and `same-instance-rollback` snapshot-to-disk drills)
+- **Google Developer Program credit guidance:** Configure billing budget alerts before creating resources, default to `e2-standard-4` (or `e2-standard-2` for initial tests) + `pd-balanced` (`30GB` boot + `100GB` `/data` with `auto-delete=no`), and stop the VM when idle while keeping `/data` intact.
+- **UD2 API-key auth checklist:** Remote VM workers must use provider API keys (`ANTHROPIC_API_KEY`, OpenAI API key) with spending caps; never copy Mac subscription login files (`~/.claude*`, `~/.codex/auth.json`) onto the VM, and keep all VM secrets on the root volume outside `/data` snapshots.
+- Offline GCP static + mocked-`gcloud` test suite: `sh deploy/vm/test-gcp.sh`.

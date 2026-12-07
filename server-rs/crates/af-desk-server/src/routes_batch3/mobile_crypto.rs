@@ -16,7 +16,7 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
         return Err("invalid base64 padding");
     }
     let total_len = pad_trimmed.len() + padding;
-    if padding > 0 && !total_len.is_multiple_of(4) {
+    if (padding > 0 && !total_len.is_multiple_of(4)) || pad_trimmed.len() % 4 == 1 {
         return Err("invalid base64 length");
     }
     let mut out = Vec::with_capacity((pad_trimmed.len() * 3) / 4);
@@ -38,7 +38,7 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
             out.push(((buf >> bits) & 0xff) as u8);
         }
     }
-    if bits >= 6 {
+    if bits >= 6 || (bits > 0 && (buf & ((1u32 << bits) - 1)) != 0) {
         return Err("trailing base64 bits");
     }
     Ok(out)
