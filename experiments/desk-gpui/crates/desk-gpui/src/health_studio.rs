@@ -4,14 +4,16 @@ use desk_protocol::{
     BotHealthEntryDto, BotHealthStatusDto, BotSkillHealthSummaryDto, CreateOncallReproPlanRequest,
     HEALTH_STUDIO_DEFAULT_WINDOW_DAYS, HEALTH_STUDIO_MAX_HILL_ROUNDS, HealthStudioSnapshot,
     HillClimbRunSummaryDto, IncidentSeverityDto, OncallReproPlanDto, ReproApprovalStatusDto,
-    ReproSurfaceDto, SkillHealthEntryDto, is_oncall_repro_disabled,
+    ReproSurfaceDto, SkillHealthEntryDto, StartHillClimbRequest, StartHillClimbResponse,
+    is_oncall_repro_disabled,
 };
 use gpui::{
-    App, Context, Div, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, ScrollHandle, SharedString, Stateful, Styled, Window, div,
-    prelude::*, px, rgb, rgba,
+    App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, ScrollHandle, SharedString, Stateful, Styled, Subscription, Window,
+    div, prelude::*, px, rgb, rgba,
 };
 
+use crate::features::qa::browser_field::{BrowserField, FieldSubmitted};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, card_surface, card_surface_flat,
@@ -104,6 +106,7 @@ pub struct HealthStudioCallbacks {
     pub on_refresh: Arc<dyn Fn(u32, u64) + Send + Sync>,
     pub on_create_repro_plan: Arc<dyn Fn(CreateOncallReproPlanRequest) + Send + Sync>,
     pub on_decide_repro_plan: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_start_hill_climb: Arc<dyn Fn(StartHillClimbRequest) + Send + Sync>,
 }
 
 pub struct HealthStudioPane {
@@ -116,6 +119,18 @@ pub struct HealthStudioPane {
     selected_plan_id: Option<String>,
     repro_diagnostics_expanded: bool,
     hill_climb_diagnostics_expanded: bool,
+    hill_skill_id: Entity<BrowserField>,
+    hill_skill_path: Entity<BrowserField>,
+    hill_benchmark_path: Entity<BrowserField>,
+    hill_seal_path: Entity<BrowserField>,
+    hill_traces_path: Entity<BrowserField>,
+    hill_candidates: Entity<BrowserField>,
+    hill_max_rounds: u32,
+    hill_advanced_expanded: bool,
+    starting_hill_climb: bool,
+    hill_climb_form_error: Option<String>,
+    last_started_hill_climb: Option<StartHillClimbResponse>,
+    _field_subs: Vec<Subscription>,
     latest_request_gen: u64,
     loading: bool,
     submitting_plan: bool,
@@ -332,6 +347,45 @@ pub fn translate_error_ko(raw: &str) -> String {
             "path_escape",
             "허용된 작업 폴더 바깥 경로에는 접근할 수 없습니다.",
         ),
+        ("invalid_plan_id", "재현 계획 ID 형식이 올바르지 않습니다."),
+        (
+            "invalid_window_days",
+            "집계 기간은 1일에서 90일 사이로 선택해 주세요.",
+        ),
+        ("invalid_limit", "조회 개수 설정이 올바르지 않습니다."),
+        (
+            "invalid_request",
+            "요청 입력값이 올바르지 않습니다. 입력 내용을 확인한 뒤 다시 시도해 주세요.",
+        ),
+        ("method_not_allowed", "지원하지 않는 요청 방식입니다."),
+        (
+            "invalid_candidates",
+            "후보 스킬 경로는 최대 3개까지 비어 있지 않은 문자열로 입력해 주세요.",
+        ),
+        (
+            "invalid_skill_id",
+            "스킬 ID에 사용할 수 없는 문자가 들어 있습니다.",
+        ),
+        (
+            "invalid_skill_path",
+            "스킬 파일 경로 형식이 올바르지 않습니다.",
+        ),
+        (
+            "invalid_seal_path",
+            "기준 봉인 파일 경로 형식이 올바르지 않습니다.",
+        ),
+        (
+            "invalid_traces_path",
+            "실행 추적 파일 경로 형식이 올바르지 않습니다.",
+        ),
+        (
+            "symlink_rejected",
+            "보안을 위해 심볼릭 링크 경로는 허용되지 않습니다.",
+        ),
+        (
+            "task_join_failed",
+            "요청 처리 중 내부 작업이 중단되었습니다. 잠시 후 다시 시도해 주세요.",
+        ),
     ];
     for (code, message) in CODE_MESSAGES {
         if raw.contains(code) {
@@ -371,12 +425,84 @@ pub fn filter_bots(bots: &[BotHealthEntryDto], filter: BotHealthFilter) -> Vec<&
         .collect()
 }
 
+pub fn build_hill_climb_request(
+    skill_id_raw: &str,
+    skill_path_raw: &str,
+    benchmark_path_raw: &str,
+    seal_path_raw: &str,
+    traces_path_raw: &str,
+    candidates_raw: &str,
+    max_rounds: u32,
+    hard_cap: u32,
+) -> Result<StartHillClimbRequest, &'static str> {
+    let cap = hard_cap.clamp(1, HEALTH_STUDIO_MAX_HILL_ROUNDS);
+    let skill_id = skill_id_raw.trim();
+    let skill_path = skill_path_raw.trim();
+    let benchmark_path = benchmark_path_raw.trim();
+    let seal_path = seal_path_raw.trim();
+    let traces_path = traces_path_raw.trim();
+    let candidate_paths: Vec<String> = candidates_raw
+        .split(['\n', '\r', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    if skill_id.is_empty() && skill_path.is_empty() {
+        return Err("스킬 ID 또는 스킬 파일 경로 중 하나를 입력해 주세요.");
+    }
+    if !skill_path.is_empty() && skill_id.is_empty() && benchmark_path.is_empty() {
+        return Err("스킬 파일 경로를 직접 지정할 때는 기준 시험 파일 경로도 입력해 주세요.");
+    }
+    if candidate_paths.len() > cap as usize {
+        return Err("후보 스킬 파일 경로는 최대 허용 라운드 수 이하로 입력해 주세요.");
+    }
+
+    Ok(StartHillClimbRequest {
+        skill_id: (!skill_id.is_empty()).then(|| skill_id.to_string()),
+        skill_path: (!skill_path.is_empty()).then(|| skill_path.to_string()),
+        benchmark_path: (!benchmark_path.is_empty()).then(|| benchmark_path.to_string()),
+        seal_path: (!seal_path.is_empty()).then(|| seal_path.to_string()),
+        traces_path: (!traces_path.is_empty()).then(|| traces_path.to_string()),
+        candidate_paths,
+        max_rounds: Some(max_rounds.clamp(1, cap)),
+    })
+}
+
 impl HealthStudioPane {
     pub fn new(
         theme_mode: ThemeMode,
         callbacks: HealthStudioCallbacks,
         cx: &mut Context<Self>,
     ) -> Self {
+        let make_field = |placeholder: &'static str, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut f = BrowserField::new(placeholder, cx);
+                f.set_theme(theme_mode, cx);
+                f
+            })
+        };
+        let hill_skill_id = make_field("예: ops-audit 또는 control-desk", cx);
+        let hill_skill_path = make_field("skill-eval-loop/inputs/base/SKILL.md", cx);
+        let hill_benchmark_path = make_field("skill-eval-loop/inputs/bench.json", cx);
+        let hill_seal_path = make_field("skill-eval-loop/inputs/bench.seal.json", cx);
+        let hill_traces_path = make_field("skill-eval-loop/inputs/traces.json", cx);
+        let hill_candidates = make_field("쉼표로 구분 (최대 3개)", cx);
+        let _field_subs = [
+            &hill_skill_id,
+            &hill_skill_path,
+            &hill_benchmark_path,
+            &hill_seal_path,
+            &hill_traces_path,
+            &hill_candidates,
+        ]
+        .into_iter()
+        .map(|field| {
+            cx.subscribe(field, |this, _, _: &FieldSubmitted, cx| {
+                this.submit_hill_climb(cx);
+            })
+        })
+        .collect();
         Self {
             focus_handle: cx.focus_handle(),
             theme_mode,
@@ -387,6 +513,18 @@ impl HealthStudioPane {
             selected_plan_id: None,
             repro_diagnostics_expanded: false,
             hill_climb_diagnostics_expanded: false,
+            hill_skill_id,
+            hill_skill_path,
+            hill_benchmark_path,
+            hill_seal_path,
+            hill_traces_path,
+            hill_candidates,
+            hill_max_rounds: HEALTH_STUDIO_MAX_HILL_ROUNDS,
+            hill_advanced_expanded: false,
+            starting_hill_climb: false,
+            hill_climb_form_error: None,
+            last_started_hill_climb: None,
+            _field_subs,
             latest_request_gen: 0,
             loading: false,
             submitting_plan: false,
@@ -412,6 +550,16 @@ impl HealthStudioPane {
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.theme_mode = mode;
+        for field in [
+            &self.hill_skill_id,
+            &self.hill_skill_path,
+            &self.hill_benchmark_path,
+            &self.hill_seal_path,
+            &self.hill_traces_path,
+            &self.hill_candidates,
+        ] {
+            field.update(cx, |f, cx| f.set_theme(mode, cx));
+        }
         cx.notify();
     }
 
@@ -495,6 +643,65 @@ impl HealthStudioPane {
             }
             Err(err) => {
                 self.action_notice = Some(translate_error_ko(&err));
+            }
+        }
+        cx.notify();
+    }
+
+    fn effective_hill_cap(&self) -> u32 {
+        self.snapshot
+            .hill_climb_runs
+            .as_ref()
+            .map(|h| h.hard_max_rounds_cap)
+            .unwrap_or(HEALTH_STUDIO_MAX_HILL_ROUNDS)
+            .clamp(1, HEALTH_STUDIO_MAX_HILL_ROUNDS)
+    }
+
+    pub fn submit_hill_climb(&mut self, cx: &mut Context<Self>) {
+        if self.starting_hill_climb {
+            return;
+        }
+        let cap = self.effective_hill_cap();
+        let req = match build_hill_climb_request(
+            self.hill_skill_id.read(cx).text(),
+            self.hill_skill_path.read(cx).text(),
+            self.hill_benchmark_path.read(cx).text(),
+            self.hill_seal_path.read(cx).text(),
+            self.hill_traces_path.read(cx).text(),
+            self.hill_candidates.read(cx).text(),
+            self.hill_max_rounds,
+            cap,
+        ) {
+            Ok(req) => req,
+            Err(msg) => {
+                self.hill_climb_form_error = Some(msg.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.starting_hill_climb = true;
+        self.hill_climb_form_error = None;
+        let on_start = self.callbacks.on_start_hill_climb.clone();
+        on_start(req);
+        cx.notify();
+    }
+
+    pub fn apply_hill_climb_started(
+        &mut self,
+        result: Result<StartHillClimbResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.starting_hill_climb = false;
+        match result {
+            Ok(resp) => {
+                self.last_started_hill_climb = Some(resp);
+                self.hill_climb_form_error = None;
+                let req_gen = self.begin_loading(cx);
+                let on_refresh = self.callbacks.on_refresh.clone();
+                on_refresh(self.window_days, req_gen);
+            }
+            Err(err) => {
+                self.hill_climb_form_error = Some(translate_error_ko(&err));
             }
         }
         cx.notify();
@@ -1403,6 +1610,38 @@ impl HealthStudioPane {
                             ),
                     ),
             );
+        } else {
+            let actor = plan
+                .decision_actor
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("소유자");
+            let mut decision_box = well_surface(palette)
+                .id("health-studio-repro-decision-summary")
+                .p(px(space::S3U))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(format!("결정 완료 · {a_label} ({actor})")),
+                );
+            if let Some(reason) = plan
+                .decision_reason
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                decision_box = decision_box.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(format!("사유: {reason}")),
+                );
+            }
+            detail = detail.child(decision_box);
         }
 
         let mut steps_col = div().flex().flex_col().gap(px(6.0)).child(
@@ -1718,6 +1957,254 @@ impl HealthStudioPane {
         card
     }
 
+    fn render_hill_field(
+        palette: &ThemePalette,
+        label: &'static str,
+        field: &Entity<BrowserField>,
+    ) -> Div {
+        div()
+            .min_w(px(genui::PROPOSAL_TITLE_MIN_WIDTH_PX))
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(space::S1U))
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg2))
+                    .child(label),
+            )
+            .child(div().w_full().flex().child(field.clone()))
+    }
+
+    fn render_hill_climb_form(
+        &self,
+        palette: &ThemePalette,
+        cap: u32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let clamped_cap = cap.clamp(1, HEALTH_STUDIO_MAX_HILL_ROUNDS);
+        let selected_rounds = self.hill_max_rounds.clamp(1, clamped_cap);
+        let mut rounds_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S1_5U));
+        for round in 1..=clamped_cap {
+            let active = selected_rounds == round;
+            let (bg, fg) = if active {
+                primary_action_style(palette, true)
+            } else {
+                (rgb(palette.s2), rgb(palette.fg2))
+            };
+            rounds_row = rounds_row.child(
+                div()
+                    .id(SharedString::from(format!("health-hill-round-{round}")))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::PILL))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .text_color(fg)
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.hill_max_rounds = round;
+                            cx.notify();
+                        }),
+                    )
+                    .child(format!("{round}라운드")),
+            );
+        }
+
+        let (btn_bg, btn_fg) = primary_action_style(palette, !self.starting_hill_climb);
+        let mut form = card_surface_flat(palette)
+            .p(px(space::S3_5U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S2_5U))
+            .child(
+                div()
+                    .text_size(px(type_scale::TITLE))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child("오프라인 스킬 개선 실행"),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(format!(
+                        "유료 AI 호출 없이 오프라인 기본 모드로 최대 {clamped_cap}라운드까지 평가합니다. 개선안이 나와도 소유자가 직접 승인하기 전까지 실제 봇 버전은 바뀌지 않습니다."
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(space::S2_5U))
+                    .child(Self::render_hill_field(
+                        palette,
+                        "스킬 ID (선택)",
+                        &self.hill_skill_id,
+                    ))
+                    .child(Self::render_hill_field(
+                        palette,
+                        "스킬 파일 경로 (선택)",
+                        &self.hill_skill_path,
+                    )),
+            )
+            .child(Self::render_hill_field(
+                palette,
+                "기준 시험 파일 경로 (스킬 파일 직접 지정 시 필수)",
+                &self.hill_benchmark_path,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg2))
+                            .child("최대 라운드"),
+                    )
+                    .child(self.probe_children("health-hill-form-rounds", rounds_row)),
+            );
+
+        let adv_toggle = div()
+            .id("health-studio-hill-adv-toggle")
+            .flex()
+            .items_center()
+            .gap(px(space::S1_5U))
+            .cursor_pointer()
+            .text_size(px(type_scale::XS2))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.fg2))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.hill_advanced_expanded = !this.hill_advanced_expanded;
+                    cx.notify();
+                }),
+            )
+            .child(icon_svg(
+                if self.hill_advanced_expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                },
+                14.0,
+                rgb(palette.fg3).into(),
+            ))
+            .child("고급 입력 (후보 파일 · 봉인 파일 · 실행 추적)");
+
+        let mut adv_box = well_surface(palette)
+            .p(px(space::S2_5U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .child(adv_toggle);
+        if self.hill_advanced_expanded {
+            adv_box = adv_box
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(space::S2_5U))
+                        .child(Self::render_hill_field(
+                            palette,
+                            "봉인 파일 경로 (선택)",
+                            &self.hill_seal_path,
+                        ))
+                        .child(Self::render_hill_field(
+                            palette,
+                            "실행 추적 경로 (선택)",
+                            &self.hill_traces_path,
+                        )),
+                )
+                .child(Self::render_hill_field(
+                    palette,
+                    "후보 스킬 파일 경로 (쉼표 구분 · 최대 3개)",
+                    &self.hill_candidates,
+                ));
+        }
+        form = form.child(adv_box);
+
+        if let Some(err) = &self.hill_climb_form_error {
+            let (err_fg, err_bg, err_border) = danger_pill_colors(palette);
+            form = form.child(
+                div()
+                    .id("health-studio-hill-form-error")
+                    .w_full()
+                    .p(px(space::S2_5U))
+                    .rounded(px(radius::MD))
+                    .bg(err_bg)
+                    .border_1()
+                    .border_color(err_border)
+                    .text_size(px(type_scale::XS2))
+                    .text_color(err_fg)
+                    .child(err.clone()),
+            );
+        }
+
+        form.child(
+            self.probe_children(
+                "health-hill-form-actions",
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(neutral_chip(
+                        palette,
+                        format!("유료 호출 0회 · 최대 {clamped_cap}회"),
+                    ))
+                    .child(
+                        div()
+                            .id("health-studio-hill-start-btn")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(space::S3U))
+                            .py(px(space::S1_5U))
+                            .rounded(px(radius::MD))
+                            .bg(btn_bg)
+                            .text_color(btn_fg)
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.submit_hill_climb(cx);
+                                }),
+                            )
+                            .child(if self.starting_hill_climb {
+                                "개선 시험 실행 중…"
+                            } else {
+                                "오프라인 개선 실행"
+                            }),
+                    ),
+            ),
+        )
+    }
+
     fn render_hill_climb_tab(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> Div {
         let mut col = div().w_full().flex().flex_col().gap(px(14.0));
         let cap = self
@@ -1753,6 +2240,34 @@ impl HealthStudioPane {
                         )),
                 ),
         );
+
+        col = col.child(self.render_hill_climb_form(palette, cap, cx));
+
+        if let Some(last) = &self.last_started_hill_climb {
+            let (l_glyph, l_label, l_tone) = hill_climb_verdict_badge(&last.run.verdict);
+            col = col.child(
+                well_surface(palette)
+                    .id("health-studio-hill-last-started")
+                    .p(px(space::S2_5U))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .min_w(px(genui::PROPOSAL_TITLE_MIN_WIDTH_PX))
+                            .flex_1()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .child(format!(
+                                "최근 실행 완료: {} · 종료 코드 {}",
+                                last.run.skill_id, last.exit_code
+                            )),
+                    )
+                    .child(status_pill(palette, l_glyph, l_label, l_tone)),
+            );
+        }
 
         let Some(data) = &self.snapshot.hill_climb_runs else {
             let msg = self
@@ -2474,6 +2989,18 @@ mod tests {
             ("hill_climb_read_failed", "시험 기록"),
             ("hill_climb_exec_failed", "시험 실행"),
             ("path_escape", "작업 폴더"),
+            ("invalid_plan_id", "계획 ID"),
+            ("invalid_window_days", "집계 기간"),
+            ("invalid_limit", "조회 개수"),
+            ("invalid_request", "요청 입력값"),
+            ("method_not_allowed", "요청 방식"),
+            ("invalid_candidates", "후보 스킬 경로"),
+            ("invalid_skill_id", "스킬 ID"),
+            ("invalid_skill_path", "스킬 파일 경로"),
+            ("invalid_seal_path", "봉인 파일 경로"),
+            ("invalid_traces_path", "실행 추적 파일 경로"),
+            ("symlink_rejected", "심볼릭 링크"),
+            ("task_join_failed", "내부 작업"),
         ] {
             let msg = translate_error_ko(code);
             assert!(
@@ -2482,5 +3009,57 @@ mod tests {
             );
             assert!(!msg.contains(code));
         }
+    }
+
+    #[test]
+    fn build_hill_climb_request_validates_inputs_and_clamps_rounds() {
+        assert!(build_hill_climb_request("   ", "", "", "", "", "", 3, 3).is_err());
+        assert!(
+            build_hill_climb_request(
+                "",
+                "skill-eval-loop/inputs/base/SKILL.md",
+                "   ",
+                "",
+                "",
+                "",
+                2,
+                3
+            )
+            .is_err()
+        );
+        assert!(
+            build_hill_climb_request("ops-audit", "", "", "", "", "a.md, b.md, c.md, d.md", 3, 3)
+                .is_err()
+        );
+
+        let id_only = build_hill_climb_request(" ops-audit ", "", "", "", "", "", 9, 3)
+            .expect("skill_id only should succeed");
+        assert_eq!(id_only.skill_id.as_deref(), Some("ops-audit"));
+        assert_eq!(id_only.skill_path, None);
+        assert_eq!(id_only.benchmark_path, None);
+        assert_eq!(id_only.max_rounds, Some(3));
+        assert!(id_only.candidate_paths.is_empty());
+
+        let full = build_hill_climb_request(
+            "",
+            " base/SKILL.md ",
+            " bench.json ",
+            " bench.seal.json ",
+            " traces.json ",
+            "c1/SKILL.md, c2/SKILL.md\n",
+            0,
+            2,
+        )
+        .expect("explicit paths should succeed");
+        assert_eq!(full.skill_id, None);
+        assert_eq!(full.skill_path.as_deref(), Some("base/SKILL.md"));
+        assert_eq!(full.benchmark_path.as_deref(), Some("bench.json"));
+        assert_eq!(full.seal_path.as_deref(), Some("bench.seal.json"));
+        assert_eq!(full.traces_path.as_deref(), Some("traces.json"));
+        assert_eq!(
+            full.candidate_paths,
+            vec!["c1/SKILL.md".to_string(), "c2/SKILL.md".to_string()]
+        );
+        assert_eq!(full.max_rounds, Some(1));
     }
 }
