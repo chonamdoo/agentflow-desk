@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod af_delegations;
+pub mod bot_browser_db;
 pub mod bot_home_skills;
 pub mod bot_policy;
 pub mod bot_skill_health;

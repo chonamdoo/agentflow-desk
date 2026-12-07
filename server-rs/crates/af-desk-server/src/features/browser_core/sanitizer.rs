@@ -59,11 +59,17 @@ pub(crate) fn parse_strict_http_url(raw: &str) -> Result<(Url, String), Sanitize
     if has_unsafe_origin_chars(raw) {
         return Err(SanitizeError::UnsafeOriginCharacters);
     }
-    let (_, rest) = raw
+    let (scheme, rest) = raw
         .split_once("://")
         .ok_or(SanitizeError::InvalidOriginUrl)?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return Err(SanitizeError::UnsupportedOriginScheme);
+    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() {
+        return Err(SanitizeError::InvalidOriginUrl);
+    }
+    if authority.contains('@') {
         return Err(SanitizeError::OriginUserinfoForbidden);
     }
     let parsed = Url::parse(raw).map_err(|_| SanitizeError::InvalidOriginUrl)?;

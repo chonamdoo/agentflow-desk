@@ -572,4 +572,27 @@ describe("BB-5 Web Bot Browser UI", () => {
       expect(pattern.test(cardSource)).toBe(false);
     }
   });
+
+  it("iteratively strips nested and case-variant untrusted web fences from extract summaries", () => {
+    const nested =
+      "<<<AF_UNTRUSTED_WEB<<<af_untrusted_web nonce=1>>> nonce=2>>> 본문 안전 텍스트 <<<end_af_untrusted_web<<<END_AF_UNTRUSTED_WEB nonce=1>>> nonce=2>>>";
+    const state = applyBotBrowserStep(createEmptyBotBrowserState(), {
+      botId: "bot-w14-1",
+      runId: "run-1",
+      stepId: "step-extract-1",
+      kind: "extract",
+      url: "https://example.com/article",
+      origin: "https://example.com",
+      title: "Example",
+      status: "succeeded",
+      summary: nested,
+      at: "2026-12-07T10:00:00.000Z",
+    });
+    expect(state.untrustedExtracts).toHaveLength(1);
+    const cleaned = state.untrustedExtracts[0]?.content ?? "";
+    expect(cleaned).toContain("본문 안전 텍스트");
+    expect(cleaned.toUpperCase()).not.toContain("AF_UNTRUSTED_WEB");
+    expect(cleaned).not.toContain("<<<");
+    expect(cleaned).not.toContain(">>>");
+  });
 });
