@@ -6,6 +6,7 @@ pub mod bots_platform;
 pub mod channels_connectors;
 pub mod channels_ops;
 pub mod connectors_runtime;
+pub mod derived_sessions;
 pub mod mobile_crypto;
 pub mod mobile_parity;
 pub mod qa_summary_turn;
@@ -896,6 +897,11 @@ pub async fn try_handle_batch3_with_headers(
         || (trimmed.starts_with("/sessions/") && trimmed.contains("/browser")))
         && let Some(resp) =
             crate::features::browser_live::workbench_routes::handle(method, trimmed, ctx).await
+    {
+        return Some(resp);
+    }
+    if trimmed.starts_with("/sessions/")
+        && let Some(resp) = derived_sessions::handle(method, trimmed, ctx).await
     {
         return Some(resp);
     }
