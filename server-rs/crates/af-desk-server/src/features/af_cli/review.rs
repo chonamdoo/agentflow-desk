@@ -23,7 +23,8 @@ use super::compositions::{read_kit_from_disk, resolve_project_root};
 
 const AFDESK_REVIEW_CAPABILITY: &str = "afdesk/6";
 const AFDESK_AGY_REVIEW_CAPABILITY: &str = "afdesk/8";
-const DEFAULT_POOL_PROVIDERS: [&str; 2] = ["claude", "codex"];
+const DEFAULT_POOL_PROVIDERS: [SupportedProvider; 2] =
+    [SupportedProvider::Claude, SupportedProvider::Codex];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewProviderInput<'a> {
@@ -85,7 +86,9 @@ pub fn evaluate_provider_usability(
     if input.logged_in != Some(true) {
         return (false, Some("logged_out"));
     }
-    if input.provider == "agy" && !input.allow_agy_review {
+    if SupportedProvider::from_id(input.provider).is_ok_and(|p| p == SupportedProvider::Agy)
+        && !input.allow_agy_review
+    {
         return (false, Some("unknown"));
     }
     (true, None)
@@ -240,10 +243,16 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
                 ctx,
             );
         };
-        let provider = provider_raw.trim().to_ascii_lowercase();
-        let allowed =
-            provider == "claude" || provider == "codex" || (provider == "agy" && allow_agy_review);
-        if !allowed {
+        let parsed_provider = SupportedProvider::from_id(provider_raw.trim());
+        let Ok(sp) = parsed_provider else {
+            return review_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_provider",
+                &format!("Unsupported review provider: {provider_raw}"),
+                ctx,
+            );
+        };
+        if sp == SupportedProvider::Agy && !allow_agy_review {
             return review_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_provider",
@@ -251,6 +260,7 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
                 ctx,
             );
         }
+        let provider = sp.descriptor().id.to_string();
         if !seen_providers.insert(provider.clone()) {
             return review_error(
                 StatusCode::BAD_REQUEST,
@@ -567,10 +577,12 @@ async fn build_review_status(
 
     let mut ordered_providers: Vec<String> = DEFAULT_POOL_PROVIDERS
         .iter()
-        .map(|s| (*s).to_string())
+        .map(|p| p.descriptor().id.to_string())
         .collect();
     for p in raw_units_by_provider.keys() {
-        if !ordered_providers.contains(p) && (p != "agy" || allow_agy_review) {
+        let is_blocked_agy = !allow_agy_review
+            && SupportedProvider::from_id(p).is_ok_and(|sp| sp == SupportedProvider::Agy);
+        if !ordered_providers.contains(p) && !is_blocked_agy {
             ordered_providers.push(p.clone());
         }
     }

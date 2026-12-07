@@ -541,6 +541,51 @@ async fn t_d2_put_config_invokes_af_review_set_and_never_writes_local_yaml() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(bad_parallel["error"]["code"], json!("invalid_max_parallel"));
 
+    let (st, dup_prov) = http_req(
+        port,
+        Method::PUT,
+        "/api/af/review/config",
+        Some(json!({
+            "projectId": pid,
+            "slots": [
+                { "provider": "claude" },
+                { "provider": "claude" }
+            ],
+            "maxParallel": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(dup_prov["error"]["code"], json!("duplicate_provider"));
+
+    let (st, bad_prov) = http_req(
+        port,
+        Method::PUT,
+        "/api/af/review/config",
+        Some(json!({
+            "projectId": pid,
+            "slots": [{ "provider": "unknown-provider" }],
+            "maxParallel": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_prov["error"]["code"], json!("invalid_provider"));
+
+    let (st, bad_model) = http_req(
+        port,
+        Method::PUT,
+        "/api/af/review/config",
+        Some(json!({
+            "projectId": pid,
+            "slots": [{ "provider": "claude", "model": "bad model:colon" }],
+            "maxParallel": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_model["error"]["code"], json!("invalid_model"));
+
     h.clear_af_log();
     let (st, ok_put) = http_req(
         port,
@@ -588,6 +633,16 @@ async fn t_d2_put_config_invokes_af_review_set_and_never_writes_local_yaml() {
         json!("confirmation_required")
     );
     assert!(h.read_af_log().is_empty());
+
+    let (st, bad_floor) = http_req(
+        port,
+        Method::POST,
+        "/api/af/review/floor",
+        Some(json!({ "projectId": pid, "floor": "invalid_mode", "confirm": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_floor["error"]["code"], json!("invalid_floor"));
 
     h.write_af_review_show(&default_show_payload(
         "single",
