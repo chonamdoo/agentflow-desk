@@ -19,6 +19,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(QaBrowserPanel, SOURCES;
     "empty", Empty, empty, || sv(&["브라우저 시작", "감지된 기기가 없어요."]), None;
     "dense", Dense, dense, || sv(&["가상 기기 · 1개 실행 중 (안 쓰면 끄기로 메모리 절약)", "열려 있는 브라우저", "QA 대시보드"]), None;
     "blocked", Blocked, blocked, || sv(&["요청을 처리하지 못했어요.", "문제 해결 정보"]), None;
+    "ios-touch-blocked", Blocked, ios_touch_blocked, || sv(&["화면 보기 전용", "터치 · 텍스트 입력 비활성화", "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다."]), None;
     "long-text", LongText, long_text, || sv(&["콘솔", &format!("[error] {LONG_LOG}")]), None;
 );
 
@@ -79,6 +80,10 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
             name: "iPhone 16".into(),
             state: "Booted".into(),
             can_touch: false,
+            touch_blocked_reason: Some(
+                "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다."
+                    .into(),
+            ),
         }];
     })
 }
@@ -104,6 +109,7 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
                 name: "Pixel 8".into(),
                 state: "device".into(),
                 can_touch: true,
+                touch_blocked_reason: None,
             },
             QaMobileDevice {
                 platform: QaPlatform::Ios,
@@ -111,6 +117,10 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
                 name: "iPhone 15".into(),
                 state: "Shutdown".into(),
                 can_touch: false,
+                touch_blocked_reason: Some(
+                    "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다."
+                        .into(),
+                ),
             },
         ];
     })
@@ -119,6 +129,23 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
 fn blocked(fx: &mut FixtureCx) -> GalleryView {
     build_panel(fx, |p, cx| {
         p.open_loopback_url("https://blocked.example.com".into(), cx);
+    })
+}
+
+fn ios_touch_blocked(fx: &mut FixtureCx) -> GalleryView {
+    build_panel(fx, |p, cx| {
+        p.devices = vec![QaMobileDevice {
+            platform: QaPlatform::Ios,
+            device_id: "sim-1".into(),
+            name: "iPhone 16".into(),
+            state: "Booted".into(),
+            can_touch: false,
+            touch_blocked_reason: Some(
+                "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다."
+                    .into(),
+            ),
+        }];
+        p.focus_mobile_device(Some("ios".into()), Some("sim-1".into()), cx);
     })
 }
 
