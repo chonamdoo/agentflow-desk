@@ -23,8 +23,9 @@ use crate::composer::{
 };
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
-    primary_action_style, radius, space, status_pill, type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors,
+    factory_incidents_layout, panel_border, primary_action_style, radius, space, status_pill,
+    type_scale,
 };
 use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::ui_components::{
@@ -3081,9 +3082,15 @@ impl FactoryIncidentsPane {
                 }),
             );
         if is_multiline {
-            box_el = box_el.min_h(px(240.0)).px(px(12.0)).py(px(10.0));
+            box_el = box_el
+                .min_h(px(factory_incidents_layout::FIELD_MULTILINE_MIN_HEIGHT_PX))
+                .px(px(space::S3U))
+                .py(px(space::S2_5U));
         } else {
-            box_el = box_el.h(px(36.0)).px(px(10.0)).py(px(6.0));
+            box_el = box_el
+                .h(px(factory_incidents_layout::FIELD_SINGLELINE_HEIGHT_PX))
+                .px(px(space::S2_5U))
+                .py(px(space::S1_5U));
         }
         box_el.child(FiFieldHook {
             pane: cx.entity().clone(),
@@ -4080,7 +4087,7 @@ impl FactoryIncidentsPane {
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .px(px(space::S2_5U))
-                                    .py(px(4.5))
+                                    .py(px(space::legacy::PX4_5))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.surface_card))
                                     .hover(|s| s.bg(rgb(palette.s3)))
@@ -4367,7 +4374,7 @@ impl FactoryIncidentsPane {
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
                                             .px(px(space::S2U))
-                                            .py(px(4.5))
+                                            .py(px(space::legacy::PX4_5))
                                             .rounded(px(radius::SM))
                                             .bg(palette.tint_bg(palette.done))
                                             .border_1()
@@ -4387,7 +4394,7 @@ impl FactoryIncidentsPane {
                                             palette,
                                         )
                                         .px(px(space::S2U))
-                                        .py(px(4.5))
+                                        .py(px(space::legacy::PX4_5))
                                         .rounded(px(radius::SM))
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
@@ -4407,7 +4414,7 @@ impl FactoryIncidentsPane {
                                         palette,
                                     )
                                     .px(px(space::S2U))
-                                    .py(px(4.5))
+                                    .py(px(space::legacy::PX4_5))
                                     .rounded(px(radius::SM))
                                     .text_color(rgb(palette.fg))
                                     .on_click(cx.listener(
@@ -4423,7 +4430,7 @@ impl FactoryIncidentsPane {
                                         palette,
                                     )
                                     .px(px(space::S2U))
-                                    .py(px(4.5))
+                                    .py(px(space::legacy::PX4_5))
                                     .rounded(px(radius::SM))
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
@@ -4438,7 +4445,7 @@ impl FactoryIncidentsPane {
                                         palette,
                                     )
                                     .px(px(space::S2U))
-                                    .py(px(4.5))
+                                    .py(px(space::legacy::PX4_5))
                                     .rounded(px(radius::SM))
                                     .text_color(rgb(palette.done))
                                     .on_click(cx.listener(
@@ -4458,7 +4465,7 @@ impl FactoryIncidentsPane {
                                         palette,
                                     )
                                     .px(px(space::S2U))
-                                    .py(px(4.5))
+                                    .py(px(space::legacy::PX4_5))
                                     .rounded(px(radius::SM))
                                     .text_color(rgb(palette.needs))
                                     .on_click(cx.listener(
@@ -4477,7 +4484,7 @@ impl FactoryIncidentsPane {
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
                                         .px(px(space::S2U))
-                                        .py(px(4.5))
+                                        .py(px(space::legacy::PX4_5))
                                         .rounded(px(radius::SM))
                                         .bg(danger_bg)
                                         .border_1()
@@ -4726,7 +4733,7 @@ impl FactoryIncidentsPane {
             .child(
                 div()
                     .w_full()
-                    .p(px(15.0))
+                    .p(px(space::legacy::PX15))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -4948,7 +4955,7 @@ impl FactoryIncidentsPane {
             col = col.child(
                 div()
                     .w_full()
-                    .p(px(15.0))
+                    .p(px(space::legacy::PX15))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -5011,7 +5018,7 @@ impl FactoryIncidentsPane {
                         .flex_shrink_0()
                         .whitespace_nowrap()
                         .px(px(space::S2_5U))
-                        .py(px(4.5))
+                        .py(px(space::legacy::PX4_5))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.surface_card))
                         .hover(|s| s.bg(rgb(palette.s3)))
@@ -5056,7 +5063,7 @@ impl FactoryIncidentsPane {
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .px(px(space::legacy::PX9))
-                    .py(px(4.5))
+                    .py(px(space::legacy::PX4_5))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.surface_card))
                     .hover(|s| s.bg(rgb(palette.s3)))
@@ -5082,7 +5089,7 @@ impl FactoryIncidentsPane {
         div()
             .w_full()
             .flex_shrink_0()
-            .px(px(18.0))
+            .px(px(space::legacy::PX18))
             .py(px(space::S2_5U))
             .bg(danger_bg)
             .border_b_1()
@@ -5327,7 +5334,7 @@ impl Render for FactoryIncidentsPane {
                     .id("fi-status-banner")
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(18.0))
+                    .px(px(space::legacy::PX18))
                     .py(px(space::legacy::PX9))
                     .bg(palette.tint_bg(palette.done))
                     .border_b_1()
