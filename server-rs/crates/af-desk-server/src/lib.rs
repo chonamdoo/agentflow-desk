@@ -25,6 +25,7 @@ pub mod host_adopt;
 pub mod host_cli;
 pub mod http1;
 pub mod lock;
+pub mod mcp_marketplace_runtime;
 pub mod model_discovery;
 pub mod oncall_repro;
 pub mod oncall_repro_switch;

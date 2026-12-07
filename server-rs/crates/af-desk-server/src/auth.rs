@@ -1035,6 +1035,9 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     if !is_read && matches_path_prefix(path, "/api/channels/pairings") {
         return true;
     }
+    if !is_read && matches_path_prefix(path, "/api/mcp-marketplace") {
+        return true;
+    }
     if scope == "mobile:readonly" && matches_path_prefix(path, "/ws/browser") {
         return true;
     }
@@ -1704,6 +1707,47 @@ mod cds_denied_path_tests {
             assert!(!is_cds_denied_path(
                 &Method::GET,
                 "/api/channels/pairings",
+                scope
+            ));
+        }
+    }
+
+    #[test]
+    fn mcp_marketplace_mutations_are_denied_for_mobile_sessions() {
+        for scope in ["mobile:standard", "mobile:readonly"] {
+            assert!(is_cds_denied_path(
+                &Method::POST,
+                "/api/mcp-marketplace/preview",
+                scope
+            ));
+            assert!(is_cds_denied_path(
+                &Method::POST,
+                "/api/mcp-marketplace/preview-test",
+                scope
+            ));
+            assert!(is_cds_denied_path(
+                &Method::POST,
+                "/api/mcp-marketplace/install",
+                scope
+            ));
+            assert!(is_cds_denied_path(
+                &Method::POST,
+                "/api/mcp-marketplace/installs/inst-1/test",
+                scope
+            ));
+            assert!(is_cds_denied_path(
+                &Method::DELETE,
+                "/api/mcp-marketplace/installs/inst-1",
+                scope
+            ));
+            assert!(!is_cds_denied_path(
+                &Method::GET,
+                "/api/mcp-marketplace/catalog",
+                scope
+            ));
+            assert!(!is_cds_denied_path(
+                &Method::GET,
+                "/api/mcp-marketplace/installs",
                 scope
             ));
         }
