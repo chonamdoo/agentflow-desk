@@ -1441,6 +1441,8 @@ pub struct BotPatchRequest {
     pub capabilities: Option<Vec<BotCapabilityInput>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_seed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_host_id: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1453,6 +1455,12 @@ pub struct BotPatchRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub model: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub account_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_config: Option<BotSubagentConfig>,
 }
@@ -1473,8 +1481,10 @@ impl BotPatchRequest {
             && self.state.is_none()
             && self.capabilities.is_none()
             && self.avatar_seed.is_none()
+            && self.exec_host_id.is_none()
             && self.agent_harness.is_none()
             && self.model.is_none()
+            && self.account_id.is_none()
             && self.subagent_config.is_none()
     }
 }
@@ -1613,6 +1623,8 @@ pub struct CreateBotRequest {
     pub exec_host_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<BotCapabilityInput>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2812,6 +2824,7 @@ mod tests {
             origin_template_id: None,
             exec_host_id: None,
             agent_harness: None,
+            account_id: None,
             capabilities: None,
             avatar_seed: None,
             subagent_config: None,
@@ -2865,6 +2878,7 @@ mod tests {
                 origin_template_id: None,
                 exec_host_id: None,
                 agent_harness: None,
+                account_id: None,
                 capabilities: None,
                 avatar_seed: None,
                 subagent_config: None,

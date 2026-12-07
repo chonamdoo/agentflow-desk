@@ -1,7 +1,7 @@
 import type { LoadedHooks } from "@codeden/contracts";
 import { AlertTriangle } from "lucide-react";
 import type { ReactNode } from "react";
-import { hookSummary } from "@/components/agents/hook-form";
+import { hookSummary } from "@/components/agents/agent-config-labels";
 
 /** One row of a What's loaded list. */
 export interface LoadedRow {

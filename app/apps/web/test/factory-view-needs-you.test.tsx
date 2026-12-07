@@ -144,7 +144,11 @@ describe("the Factory view's needs-you lane (#265)", () => {
     const p = viewPipeline(variants, asking, NOW);
     expect(p.needsYou.map((c) => [c.item.id, c.need?.kind, c.need?.label])).toEqual([
       ["escalated", "merge", "Review and merge PR #11"],
-      ["rounds", "retry", "Retry: stopped after 3 review rounds"],
+      [
+        "rounds",
+        "retry",
+        "Retry: stopped after 3 revise rounds; step back and reconsider the approach",
+      ],
       ["no-pr", "retry_or_dismiss", "Retry or dismiss: stopped without a pull request"],
       ["asking", "answer", "Answer the agent's question"],
       ["spec", "approve_spec", "Approve the spec"],
