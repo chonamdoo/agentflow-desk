@@ -5,52 +5,55 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CI_SCRIPT="${REPO_ROOT}/tools/check-server-integration-ci.sh"
 SHARDS_FILE="${REPO_ROOT}/tools/server-integration-ci-shards.txt"
+ADR_SCRIPT="${REPO_ROOT}/tools/check-adr-ci.sh"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/af-ci76-s3-smoke.XXXXXX")"
-cleanup() {
-  rm -rf "${TMP_DIR}"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+
+run_fail() {
+  local tag="$1" pattern="$2"
+  shift 2
+  set +e
+  local out rc
+  out="$(bash "${CI_SCRIPT}" --check-only "$@" 2>&1)"
+  rc=$?
+  set -e
+  [[ "${rc}" -ne 0 ]] || { echo "ERROR: expected ${tag} mutation to fail" >&2; exit 1; }
+  grep -Fq "${pattern}" <<<"${out}" || { echo "ERROR: ${tag} missing '${pattern}'" >&2; exit 1; }
+  printf '%s' "${rc}"
 }
-trap cleanup EXIT
 
 bash -n "${CI_SCRIPT}"
 bash "${CI_SCRIPT}" --check-only
 
 MISSING_SHARDS="${TMP_DIR}/shards-missing.txt"
 sed '$d' "${SHARDS_FILE}" > "${MISSING_SHARDS}"
-set +e
-OUT_MISSING="$(bash "${CI_SCRIPT}" --check-only --shards-file "${MISSING_SHARDS}" 2>&1)"
-RC_MISSING=$?
-set -e
-[[ "${RC_MISSING}" -ne 0 ]] || { echo "ERROR: expected missing-target mutation to fail" >&2; exit 1; }
-printf '%s\n' "${OUT_MISSING}" | grep -q "unlisted integration test target"
+RC_MISSING="$(run_fail missing "unlisted integration test target" --shards-file "${MISSING_SHARDS}")"
 
 DUP_SHARDS="${TMP_DIR}/shards-dup.txt"
 cp "${SHARDS_FILE}" "${DUP_SHARDS}"
 head -n 1 "${SHARDS_FILE}" >> "${DUP_SHARDS}"
-set +e
-OUT_DUP="$(bash "${CI_SCRIPT}" --check-only --shards-file "${DUP_SHARDS}" 2>&1)"
-RC_DUP=$?
-set -e
-[[ "${RC_DUP}" -ne 0 ]] || { echo "ERROR: expected duplicate-target mutation to fail" >&2; exit 1; }
-printf '%s\n' "${OUT_DUP}" | grep -q "duplicate target"
+RC_DUP="$(run_fail dup "duplicate target" --shards-file "${DUP_SHARDS}")"
 
 STALE_SHARDS="${TMP_DIR}/shards-stale.txt"
 cp "${SHARDS_FILE}" "${STALE_SHARDS}"
 printf 'shard-3\tserver-rs/Cargo.toml\taf-desk-server\tci76_nonexistent_test_bin\t-\n' >> "${STALE_SHARDS}"
-set +e
-OUT_STALE="$(bash "${CI_SCRIPT}" --check-only --shards-file "${STALE_SHARDS}" 2>&1)"
-RC_STALE=$?
-set -e
-[[ "${RC_STALE}" -ne 0 ]] || { echo "ERROR: expected stale-target mutation to fail" >&2; exit 1; }
-printf '%s\n' "${OUT_STALE}" | grep -q "stale target"
+RC_STALE="$(run_fail stale "stale target" --shards-file "${STALE_SHARDS}")"
 
 NOFEAT_SHARDS="${TMP_DIR}/shards-nofeat.txt"
 sed 's/\tskills-sync$/\t-/' "${SHARDS_FILE}" > "${NOFEAT_SHARDS}"
-set +e
-OUT_NOFEAT="$(bash "${CI_SCRIPT}" --check-only --shards-file "${NOFEAT_SHARDS}" 2>&1)"
-RC_NOFEAT=$?
-set -e
-[[ "${RC_NOFEAT}" -ne 0 ]] || { echo "ERROR: expected missing-required-feature mutation to fail" >&2; exit 1; }
-printf '%s\n' "${OUT_NOFEAT}" | grep -q "requires feature 'skills-sync'"
+RC_NOFEAT="$(run_fail nofeat "requires feature 'skills-sync'" --shards-file "${NOFEAT_SHARDS}")"
 
-echo "ci76-s3-smoke PASS: positive=ok mutations=4/4 (missing=${RC_MISSING}, dup=${RC_DUP}, stale=${RC_STALE}, nofeat=${RC_NOFEAT})"
+EMPTY_SHARDS="${TMP_DIR}/shards-empty.txt"
+sed 's/^shard-2\t/shard-1\t/' "${SHARDS_FILE}" > "${EMPTY_SHARDS}"
+RC_EMPTY="$(run_fail empty "empty shard bucket 'shard-2'" --shards-file "${EMPTY_SHARDS}")"
+
+CI1_DROPPED="${TMP_DIR}/adr-ci-dropped.sh"
+sed '/cargo test.*af-provider-exec/d' "${ADR_SCRIPT}" > "${CI1_DROPPED}"
+RC_CI1_DROP="$(run_fail ci1_drop "not executed by an active integration cargo test" --adr-ci-script "${CI1_DROPPED}")"
+
+CI1_LIBONLY="${TMP_DIR}/adr-ci-libonly.sh"
+sed 's/\(cargo test.*-p af-adr-lint\)/\1 --lib/' "${ADR_SCRIPT}" > "${CI1_LIBONLY}"
+RC_CI1_LIB="$(run_fail ci1_lib "not executed by an active integration cargo test" --adr-ci-script "${CI1_LIBONLY}")"
+
+echo "ci76-s3-smoke PASS: positive=ok mutations=7/7 (missing=${RC_MISSING}, dup=${RC_DUP}, stale=${RC_STALE}, nofeat=${RC_NOFEAT}, empty=${RC_EMPTY}, ci1_drop=${RC_CI1_DROP}, ci1_lib=${RC_CI1_LIB})"
