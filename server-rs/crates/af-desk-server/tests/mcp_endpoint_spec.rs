@@ -793,3 +793,613 @@ async fn mcp_tool_failures_return_is_error_true_and_qa_mobile_rejects_bad_bot_id
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn mcp_ping_preserves_string_zero_negative_and_positive_ids() {
+    let root = unique_temp_dir("ping-ids");
+    let server = spawn_server(test_config(&root), None)
+        .await
+        .expect("spawn server");
+    let port = server.port();
+
+    for req_id in [json!("ping-str"), json!(0), json!(-42), json!(99)] {
+        let reply = post_json(
+            port,
+            Some(TEST_TOKEN),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "ping",
+                "params": {}
+            }),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK);
+        let body = reply.json();
+        assert_eq!(body["jsonrpc"], "2.0");
+        assert_eq!(body["id"], req_id);
+        assert_eq!(body["result"], json!({}));
+    }
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn mcp_tools_list_filters_by_caller_scope() {
+    let root = unique_temp_dir("list-scope");
+    let server = spawn_server(test_config(&root), None)
+        .await
+        .expect("spawn server");
+    let port = server.port();
+    let db = DeskDb::open(
+        &root.join("data").join("agentflow.db"),
+        Some(&migrations_dir()),
+    )
+    .expect("open db");
+    let bot = db
+        .create_bot(&json!({ "name": "Scope List Bot", "kind": "specialist", "autonomyLevel": 2 }))
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("botId").to_string();
+    let (sess, _) = db
+        .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+        .expect("create sess");
+    db.issue_mcp_token("spec-bot-tok", "bot", &bot_id, None)
+        .expect("bot tok");
+    db.issue_mcp_token(
+        "spec-wi-tok",
+        af_desk_server::work_items::MCP_ROLE_SESSION_WORK_ITEMS,
+        &sess.id,
+        None,
+    )
+    .expect("wi tok");
+
+    let host_names: Vec<String> = post_json(
+        port,
+        Some(TEST_TOKEN),
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    )
+    .await
+    .json()["result"]["tools"]
+        .as_array()
+        .expect("host tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(ToString::to_string))
+        .collect();
+    assert!(host_names.contains(&"desk.snapshot".to_string()));
+    assert!(host_names.contains(&"desk.session.work_items.list".to_string()));
+    assert!(host_names.contains(&"qa_mobile_devices".to_string()));
+
+    let bot_names: Vec<String> = post_json(
+        port,
+        Some("spec-bot-tok"),
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await
+    .json()["result"]["tools"]
+        .as_array()
+        .expect("bot tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(ToString::to_string))
+        .collect();
+    assert!(!bot_names.contains(&"desk.snapshot".to_string()));
+    assert!(bot_names.contains(&"desk.bots.memory.pack".to_string()));
+
+    let wi_names: Vec<String> = post_json(
+        port,
+        Some("spec-wi-tok"),
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }),
+    )
+    .await
+    .json()["result"]["tools"]
+        .as_array()
+        .expect("wi tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(ToString::to_string))
+        .collect();
+    assert_eq!(wi_names.len(), 3, "session_work_items only: {wi_names:?}");
+    assert!(
+        wi_names
+            .iter()
+            .all(|n| n.starts_with("desk.session.work_items."))
+    );
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mcp_tools_list_descriptors_have_unique_names_and_valid_object_schemas() {
+    let payload = af_desk_server::routes_batch4::mcp_endpoint::mcp_tools_list_payload();
+    let tools = payload["tools"].as_array().expect("tools array");
+    let mut names = std::collections::BTreeSet::new();
+    for tool in tools {
+        let name = tool["name"].as_str().expect("tool name");
+        assert!(!name.trim().is_empty(), "empty tool name: {tool}");
+        assert!(names.insert(name.to_string()), "duplicate tool name {name}");
+        assert!(
+            tool["description"]
+                .as_str()
+                .is_some_and(|d| !d.trim().is_empty()),
+            "missing description for {name}"
+        );
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object", "schema type for {name}");
+        let props = schema["properties"].as_object().expect("properties");
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for req in required {
+                let key = req.as_str().expect("required key string");
+                assert!(
+                    props.contains_key(key),
+                    "{name}: required '{key}' missing from properties"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mcp_tools_call_handles_null_arguments_and_rejects_non_object_arguments() {
+    let root = unique_temp_dir("tool-args");
+    let server = spawn_server(test_config(&root), None)
+        .await
+        .expect("spawn server");
+    let port = server.port();
+
+    let null_args = post_json(
+        port,
+        Some(TEST_TOKEN),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "desk.snapshot", "arguments": null }
+        }),
+    )
+    .await;
+    assert_eq!(null_args.status, StatusCode::OK);
+    assert_eq!(null_args.json()["result"]["isError"], false);
+
+    for bad_args in [json!("string"), json!([1, 2]), json!(42), json!(true)] {
+        let reply = post_json(
+            port,
+            Some(TEST_TOKEN),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": { "name": "desk.snapshot", "arguments": bad_args }
+            }),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.json()["error"]["code"], -32602);
+    }
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn mcp_http_auth_rejects_missing_multiple_and_non_bearer_headers() {
+    let root = unique_temp_dir("auth-hdrs");
+    let server = spawn_server(test_config(&root), None)
+        .await
+        .expect("spawn server");
+    let port = server.port();
+    let payload = Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
+
+    let missing = send_raw(
+        port,
+        Method::POST,
+        "/mcp",
+        None,
+        None,
+        None,
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(missing.json()["error"]["code"], -32001);
+
+    let wrong = send_raw(
+        port,
+        Method::POST,
+        "/mcp",
+        None,
+        None,
+        Some("wrong-token"),
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(wrong.json()["error"]["code"], -32001);
+
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {TEST_TOKEN}"))
+        .header("authorization", format!("Bearer {TEST_TOKEN}"))
+        .body(Full::new(payload))
+        .expect("build multi auth");
+    let resp = sender.send_request(req).await.expect("send multi auth");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn mcp_bots_estop_enforces_host_only_release_and_rejects_conflicting_flags() {
+    let root = unique_temp_dir("estop");
+    let server = spawn_server(test_config(&root), None)
+        .await
+        .expect("spawn server");
+    let port = server.port();
+    let db = DeskDb::open(
+        &root.join("data").join("agentflow.db"),
+        Some(&migrations_dir()),
+    )
+    .expect("open db");
+    let bot = db
+        .create_bot(&json!({ "name": "Estop Bot", "kind": "specialist", "autonomyLevel": 2 }))
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("botId");
+    db.issue_mcp_token("estop-bot-tok", "bot", bot_id, None)
+        .expect("issue bot tok");
+
+    let bot_enable = post_json(
+        port,
+        Some("estop-bot-tok"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "desk.bots.estop", "arguments": { "enabled": true } }
+        }),
+    )
+    .await;
+    assert_eq!(bot_enable.json()["result"]["isError"], false);
+
+    let bot_release = post_json(
+        port,
+        Some("estop-bot-tok"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "desk.bots.estop", "arguments": { "enabled": false } }
+        }),
+    )
+    .await;
+    assert_eq!(
+        bot_release.json()["error"]["data"]["code"],
+        "desktop_owner_required"
+    );
+
+    let conflict = post_json(
+        port,
+        Some(TEST_TOKEN),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "desk.bots.estop", "arguments": { "enabled": true, "active": false } }
+        }),
+    )
+    .await;
+    assert_eq!(
+        conflict.json()["error"]["data"]["code"],
+        "conflicting_estop_flags"
+    );
+
+    let host_release = post_json(
+        port,
+        Some(TEST_TOKEN),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "desk.bots.estop", "arguments": { "estop": false } }
+        }),
+    )
+    .await;
+    assert_eq!(host_release.json()["result"]["isError"], false);
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn mcp_bots_memory_pack_and_skills_list_enforce_bot_resolution_and_token_cap() {
+    let root = unique_temp_dir("mem-cap");
+    let server = spawn_server(test_config(&root), None)
+        .await
+        .expect("spawn server");
+    let port = server.port();
+    let db = DeskDb::open(
+        &root.join("data").join("agentflow.db"),
+        Some(&migrations_dir()),
+    )
+    .expect("open db");
+    let bot = db
+        .create_bot(&json!({ "name": "Memory Bot", "kind": "specialist", "autonomyLevel": 2 }))
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+    for bad_cap in [json!(-1), json!("100"), json!(true)] {
+        let reply = post_json(
+            port,
+            Some(TEST_TOKEN),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.bots.memory.pack",
+                    "arguments": { "botId": bot_id, "tokenCap": bad_cap }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            reply.json()["error"]["data"]["code"],
+            "invalid_token_cap",
+            "bad_cap={bad_cap}"
+        );
+    }
+
+    let zero_cap = post_json(
+        port,
+        Some(TEST_TOKEN),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.bots.memory.pack",
+                "arguments": { "botId": bot_id, "tokenCap": 0 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(zero_cap.json()["result"]["isError"], false);
+
+    let skills_ok = post_json(
+        port,
+        Some(TEST_TOKEN),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.bots.skills.list",
+                "arguments": { "botId": bot_id }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(skills_ok.json()["result"]["isError"], false);
+    assert_eq!(
+        skills_ok.json()["result"]["structuredContent"]["botId"],
+        bot_id
+    );
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn mcp_session_work_items_enforce_per_session_scope_and_host_only_terminal() {
+    let root = unique_temp_dir("wi-scope");
+    let server = spawn_server(test_config(&root), None)
+        .await
+        .expect("spawn server");
+    let port = server.port();
+    let db = DeskDb::open(
+        &root.join("data").join("agentflow.db"),
+        Some(&migrations_dir()),
+    )
+    .expect("open db");
+    let (sess_a, _) = db
+        .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+        .expect("sess a");
+    let (sess_b, _) = db
+        .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+        .expect("sess b");
+    db.issue_mcp_token(
+        "wi-sess-a-tok",
+        af_desk_server::work_items::MCP_ROLE_SESSION_WORK_ITEMS,
+        &sess_a.id,
+        None,
+    )
+    .expect("wi tok");
+
+    let created = post_json(
+        port,
+        Some("wi-sess-a-tok"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.upsert",
+                "arguments": { "title": "Bound item", "status": "in_progress" }
+            }
+        }),
+    )
+    .await
+    .json();
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    let item_id = created["result"]["structuredContent"]["workItem"]["id"]
+        .as_str()
+        .expect("item id")
+        .to_string();
+
+    let idor = post_json(
+        port,
+        Some("wi-sess-a-tok"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.list",
+                "arguments": { "sessionId": sess_b.id }
+            }
+        }),
+    )
+    .await
+    .json();
+    assert!(idor.get("error").is_some(), "expected IDOR block: {idor}");
+
+    let host_only = post_json(
+        port,
+        Some("wi-sess-a-tok"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": { "itemId": item_id, "status": "verified_done" }
+            }
+        }),
+    )
+    .await
+    .json();
+    assert!(
+        host_only.get("error").is_some() || host_only["result"]["isError"] == true,
+        "agent must not set verified_done: {host_only}"
+    );
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn mcp_qa_mobile_boot_rejects_bad_bot_before_platform_and_validates_avd_prefix() {
+    let root = unique_temp_dir("qa-boot-val");
+    let server = spawn_server(test_config(&root), None)
+        .await
+        .expect("spawn server");
+    let port = server.port();
+
+    let bad_bot_first = post_json(
+        port,
+        Some(TEST_TOKEN),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "qa_mobile_boot",
+                "arguments": { "botId": "" }
+            }
+        }),
+    )
+    .await
+    .json();
+    assert_eq!(bad_bot_first["error"]["code"], -32602);
+    assert_eq!(bad_bot_first["error"]["data"]["code"], "missing_bot_id");
+
+    let bad_avd = post_json(
+        port,
+        Some(TEST_TOKEN),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "qa_mobile_boot",
+                "arguments": { "platform": "android", "id": "Pixel_NoPrefix" }
+            }
+        }),
+    )
+    .await
+    .json();
+    assert_eq!(bad_avd["error"]["code"], -32602);
+    assert_eq!(bad_avd["error"]["data"]["code"], "invalid_qa_device_id");
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn mcp_jsonrpc_rejects_batch_arrays_and_non_string_or_decimal_ids() {
+    let root = unique_temp_dir("batch-ids");
+    let server = spawn_server(test_config(&root), None)
+        .await
+        .expect("spawn server");
+    let port = server.port();
+
+    for invalid_payload in [
+        json!([]),
+        json!([{ "jsonrpc": "2.0", "id": 1, "method": "ping" }]),
+        json!({ "jsonrpc": "2.0", "id": 1.5, "method": "ping" }),
+        json!({ "jsonrpc": "2.0", "id": true, "method": "ping" }),
+        json!({ "jsonrpc": "2.0", "id": {}, "method": "ping" }),
+    ] {
+        let reply = post_json(port, Some(TEST_TOKEN), &invalid_payload).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.json()["error"]["code"], -32600, "{invalid_payload}");
+    }
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn mcp_redacts_secrets_and_reads_desk_snapshot_and_lists_for_host_token() {
+    let root = unique_temp_dir("redact-host");
+    let server = spawn_server(test_config(&root), None)
+        .await
+        .expect("spawn server");
+    let port = server.port();
+
+    for tool_name in [
+        "desk.snapshot",
+        "desk.projects.list",
+        "desk.sessions.list",
+        "desk.bots.list",
+        "desk.inbox.list",
+    ] {
+        let reply = post_json(
+            port,
+            Some(TEST_TOKEN),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": tool_name,
+                "method": "tools/call",
+                "params": { "name": tool_name, "arguments": {} }
+            }),
+        )
+        .await
+        .json();
+        assert_eq!(reply["result"]["isError"], false, "{tool_name}: {reply}");
+        assert!(reply["result"]["structuredContent"].is_object());
+    }
+
+    let scrubbed = af_desk_server::routes_batch4::mcp_endpoint::redact_mcp_output(json!({
+        "apiKey": "sk-proj-secretvalue9876543210",
+        "note": "Authorization: Bearer sk-ant-api03-verysecretvalue12345"
+    }));
+    let serialized = scrubbed.to_string();
+    assert!(!serialized.contains("sk-proj-secretvalue9876543210"));
+    assert!(!serialized.contains("sk-ant-api03-verysecretvalue12345"));
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
