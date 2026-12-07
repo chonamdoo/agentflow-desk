@@ -659,7 +659,7 @@ fn write_text_file_atomic(
     Ok(dest)
 }
 
-pub(crate) fn install_verified_skill_atomic(
+fn install_verified_skill_atomic(
     skills_root_canonical: &Path,
     skill_id: &str,
     source_dir: &Path,

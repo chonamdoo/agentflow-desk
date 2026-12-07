@@ -482,34 +482,69 @@ fn extract_skill_metadata(
         });
     }
 
-    let mut name = String::new();
-    let mut description = String::new();
-    let normalized = text.replace("\r\n", "\n");
-    for line in normalized.lines() {
-        let trimmed = line.trim();
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let (mut name, mut description, mut version) = (String::new(), String::new(), None);
+    let body = if let Some((fm, tail)) = normalized.strip_prefix("---\n").and_then(|r| {
+        let (fm, after) = r.split_once("\n---")?;
+        let ws = after.trim_start_matches([' ', '\t']);
+        let tail = ws
+            .strip_prefix('\n')
+            .or_else(|| ws.is_empty().then_some(""))?;
+        Some((fm, tail))
+    }) {
+        for line in fm
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            if let Some((k, v)) = line.split_once(':') {
+                let t = v.trim();
+                let val = if t.len() >= 2
+                    && ((t.starts_with('"') && t.ends_with('"'))
+                        || (t.starts_with('\'') && t.ends_with('\'')))
+                {
+                    t[1..t.len() - 1].trim()
+                } else {
+                    t
+                };
+                if !val.is_empty() {
+                    match k.trim().to_ascii_lowercase().as_str() {
+                        "name" if name.is_empty() => name = val.to_string(),
+                        "description" if description.is_empty() => {
+                            description = val.chars().take(500).collect()
+                        }
+                        "version" if version.is_none() => version = Some(val.to_string()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        tail
+    } else {
+        normalized.as_str()
+    };
+    for trimmed in body.lines().map(str::trim) {
         if name.is_empty()
             && let Some(h) = trimmed.strip_prefix("# ")
         {
             name = h.trim().to_string();
-        } else if description.is_empty()
-            && !trimmed.is_empty()
-            && trimmed != "---"
-            && !trimmed.starts_with('#')
-        {
-            description = trimmed.chars().take(200).collect();
+        } else if description.is_empty() && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            description = trimmed.chars().take(500).collect();
+        }
+        if !name.is_empty() && !description.is_empty() {
             break;
         }
     }
     if name.is_empty() {
         name = fallback_slug.to_string();
     }
-    let body_bytes = normalized.trim().len().clamp(1, MAX_SKILL_MD_BYTES);
+    let body_bytes = body.trim().len().clamp(1, MAX_SKILL_MD_BYTES);
     Ok(ParsedSkillMeta {
         name,
         description,
         triggers: Vec::new(),
         allowed_tools: Vec::new(),
-        version: None,
+        version,
         instructions_bytes: i64::try_from(body_bytes).unwrap_or(1),
     })
 }

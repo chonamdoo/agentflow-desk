@@ -8,8 +8,7 @@ use serde_json::{Value, json};
 
 use crate::bot_home_skills::{
     check_estop_on_conn, compute_skill_tree_sha256, ensure_contained_subdir, ensure_real_dir,
-    install_verified_skill_atomic, remove_tree_safe, set_file_readonly, validate_safe_id,
-    validate_skill_md_file,
+    remove_tree_safe, set_file_readonly, validate_safe_id, validate_skill_md_file,
 };
 use crate::migrate::{DbError, DeskDb};
 use crate::read_bots::{bot_flag_on_conn, get_bot_on_conn};
@@ -264,7 +263,6 @@ impl DeskDb {
                 message: "Imported skill bundle must contain files".to_string(),
             });
         }
-
         let bot = self.get_bot(bot_id)?;
         let resolved_bot_id = bot["botId"].as_str().unwrap_or(bot_id).to_string();
 
@@ -274,7 +272,6 @@ impl DeskDb {
 
         let stage_dir = bot_skills_root.join(format!(".tmp-import-{safe_skill_id}-{}", new_uuid()));
         fs::create_dir_all(&stage_dir)?;
-
         let stage_result = (|| -> Result<(String, Value), DbError> {
             let mut seen_lower = BTreeSet::new();
             for file in &input.files {
@@ -318,23 +315,40 @@ impl DeskDb {
             }
         };
 
-        let install_res = install_verified_skill_atomic(
-            &bot_skills_root,
-            &safe_skill_id,
-            &stage_dir,
-            &tree_sha256,
-        );
-        let _ = remove_tree_safe(&stage_dir);
-        install_res?;
-
-        let estop_check = self.with_conn(|conn| {
-            check_estop_on_conn(conn)?;
-            Ok(())
-        });
-        if let Err(err) = estop_check {
-            let dest = bot_skills_root.join(&safe_skill_id);
-            let _ = remove_tree_safe(&dest);
+        let dest_dir = bot_skills_root.join(&safe_skill_id);
+        if let Err(err) = self.with_conn(check_estop_on_conn) {
+            let _ = remove_tree_safe(&stage_dir);
             return Err(err);
+        }
+        if !dest_dir.starts_with(&bot_skills_root) {
+            let _ = remove_tree_safe(&stage_dir);
+            return Err(DbError::Forbidden {
+                code: "path_escape",
+                message: format!("Skill destination escapes root: {}", dest_dir.display()),
+            });
+        }
+        let mut backup_dir = None;
+        if let Ok(meta) = fs::symlink_metadata(&dest_dir) {
+            if meta.file_type().is_symlink() {
+                let _ = remove_tree_safe(&stage_dir);
+                return Err(DbError::Forbidden {
+                    code: "symlink_rejected",
+                    message: format!("Existing skill path is a symlink: {}", dest_dir.display()),
+                });
+            }
+            let bkp = bot_skills_root.join(format!(".old-{safe_skill_id}-{}", new_uuid()));
+            if let Err(err) = fs::rename(&dest_dir, &bkp) {
+                let _ = remove_tree_safe(&stage_dir);
+                return Err(err.into());
+            }
+            backup_dir = Some(bkp);
+        }
+        if let Err(err) = fs::rename(&stage_dir, &dest_dir) {
+            if let Some(ref bkp) = backup_dir {
+                let _ = fs::rename(bkp, &dest_dir);
+            }
+            let _ = remove_tree_safe(&stage_dir);
+            return Err(err.into());
         }
 
         let pin_res = self.pin_bot_skill(PinBotSkillInput {
@@ -354,6 +368,9 @@ impl DeskDb {
 
         match pin_res {
             Ok(_) => {
+                if let Some(bkp) = backup_dir {
+                    let _ = remove_tree_safe(&bkp);
+                }
                 let skills = self.list_bot_skills(&resolved_bot_id)?;
                 let item = skills
                     .into_iter()
@@ -371,8 +388,16 @@ impl DeskDb {
                 Ok(item)
             }
             Err(err) => {
-                let dest = bot_skills_root.join(&safe_skill_id);
-                let _ = remove_tree_safe(&dest);
+                let rollback =
+                    bot_skills_root.join(format!(".rollback-{safe_skill_id}-{}", new_uuid()));
+                if fs::rename(&dest_dir, &rollback).is_ok() {
+                    let _ = remove_tree_safe(&rollback);
+                } else {
+                    let _ = remove_tree_safe(&dest_dir);
+                }
+                if let Some(bkp) = backup_dir {
+                    let _ = fs::rename(&bkp, &dest_dir);
+                }
                 Err(err)
             }
         }
@@ -523,11 +548,92 @@ mod tests {
                 .is_file()
         );
 
+        let v1_tree = imported["treeSha256"]
+            .as_str()
+            .expect("v1 tree")
+            .to_string();
         let resolved = db
             .resolve_pinned_bot_skill_for_turn(&bot_id, &bots_root, "zip-brief")
             .expect("resolve pinned imported skill");
         assert_eq!(resolved.skill_id, "zip-brief");
         assert!(resolved.instructions_md.contains("Zip Brief"));
+
+        let v2_skill_md =
+            b"---\nname: zip-brief\ndescription: Replacement v2\n---\n\n# Zip Brief V2\n";
+        let v2_input = ImportBotSkillInput {
+            skill_id: "zip-brief".to_string(),
+            name: "zip-brief".to_string(),
+            description: "Replacement v2".to_string(),
+            triggers: vec!["/skill:zip-brief".to_string()],
+            allowed_tools: vec![],
+            version: Some("2.0.0".to_string()),
+            instructions_bytes: v2_skill_md.len() as i64,
+            files: vec![ImportBotSkillFile {
+                rel_path: "SKILL.md".to_string(),
+                bytes: v2_skill_md.to_vec(),
+            }],
+        };
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES ('estop', 'true', 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("set estop");
+        assert!(
+            db.install_imported_bot_skill(&bot_id, &bots_root, v2_input.clone())
+                .is_err()
+        );
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM desk_flags WHERE key = 'estop'", [])?;
+            Ok(())
+        })
+        .expect("clear estop");
+
+        let disk_md = fs::read(bots_root.join(&bot_id).join("skills/zip-brief/SKILL.md"))
+            .expect("active v1 SKILL.md readable after estop reject");
+        assert_eq!(disk_md.as_slice(), skill_md);
+        let after_estop = db
+            .resolve_pinned_bot_skill_for_turn(&bot_id, &bots_root, "zip-brief")
+            .expect("resolve after estop reject");
+        assert_eq!(after_estop.tree_sha256, v1_tree);
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bot_skill_catalog SET tree_sha256 = '0000000000000000000000000000000000000000000000000000000000000000' WHERE bot_id = ?1 AND skill_id = 'zip-brief'",
+                [&bot_id],
+            )?;
+            Ok(())
+        })
+        .expect("simulate catalog conflict");
+        assert!(
+            db.install_imported_bot_skill(&bot_id, &bots_root, v2_input)
+                .is_err()
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bot_skill_catalog SET tree_sha256 = ?2 WHERE bot_id = ?1 AND skill_id = 'zip-brief'",
+                params![bot_id, v1_tree],
+            )?;
+            Ok(())
+        })
+        .expect("restore catalog tree_sha256");
+        let disk_md_after_pin_err =
+            fs::read(bots_root.join(&bot_id).join("skills/zip-brief/SKILL.md"))
+                .expect("active v1 SKILL.md readable after pin rejection");
+        assert_eq!(disk_md_after_pin_err.as_slice(), skill_md);
+        assert!(
+            bots_root
+                .join(&bot_id)
+                .join("skills/zip-brief/references/notes.md")
+                .is_file()
+        );
+        let after_pin_err = db
+            .resolve_pinned_bot_skill_for_turn(&bot_id, &bots_root, "zip-brief")
+            .expect("resolve after post-swap pin rejection");
+        assert_eq!(after_pin_err.tree_sha256, v1_tree);
 
         let unpinned = db
             .unpin_bot_skill(&bot_id, "zip-brief")

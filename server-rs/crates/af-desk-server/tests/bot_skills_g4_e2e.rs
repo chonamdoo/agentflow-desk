@@ -241,12 +241,10 @@ async fn bot_skills_zip_import_and_unpin_g4_e2e() {
             .is_file()
     );
 
+    let v1_skill_md =
+        b"---\nname: stored-check\ndescription: Stored ZIP skill\n---\n\n# Stored Check\nVerify endpoints.";
     let stored_zip = build_stored_zip(&[
-        (
-            "SKILL.md",
-            b"---\nname: stored-check\ndescription: Stored ZIP skill\n---\n\n# Stored Check\nVerify endpoints.",
-            0,
-        ),
+        ("SKILL.md", v1_skill_md, 0),
         ("scripts/run.sh", b"#!/bin/sh\necho inert\n", 0),
     ]);
     let (st, stored_res) = f
@@ -261,6 +259,12 @@ async fn bot_skills_zip_import_and_unpin_g4_e2e() {
         .await;
     assert_eq!(st, StatusCode::CREATED, "{stored_res}");
     assert_eq!(stored_res["skill"]["skillId"], "stored-check");
+    assert_eq!(stored_res["skill"]["name"], "stored-check");
+    assert_eq!(stored_res["skill"]["description"], "Stored ZIP skill");
+    let v1_tree_sha = stored_res["skill"]["treeSha256"]
+        .as_str()
+        .expect("v1 treeSha256")
+        .to_string();
     assert!(
         stored_res["skill"]["manifest"]
             .as_array()
@@ -268,6 +272,30 @@ async fn bot_skills_zip_import_and_unpin_g4_e2e() {
             .iter()
             .any(|e| e["relPath"] == "scripts/run.sh" && e["inert"] == true)
     );
+
+    let minimal_fm_zip = build_stored_zip(&[(
+        "SKILL.md",
+        b"---\r\nname: \"Minimal Display\"\r\ndescription: 'Preserves minimal frontmatter: details'\r\nversion: 1.2.3\r\n---\r\n\r\n# Ignored Heading\nFallback body line.",
+        0,
+    )]);
+    let (st, minimal_res) = f
+        .request(
+            Method::POST,
+            "/api/bots/bot-g4-g1/skills/import",
+            json!({
+                "fileName": "unrelated-archive.zip",
+                "zipBase64": encode_base64(&minimal_fm_zip),
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{minimal_res}");
+    assert_eq!(minimal_res["skill"]["skillId"], "minimal-display");
+    assert_eq!(minimal_res["skill"]["name"], "Minimal Display");
+    assert_eq!(
+        minimal_res["skill"]["description"],
+        "Preserves minimal frontmatter: details"
+    );
+    assert_eq!(minimal_res["skill"]["version"], "1.2.3");
 
     let (st, listed) = f
         .request(Method::GET, "/api/bots/bot-g4-g1/skills", Value::Null)
@@ -279,7 +307,10 @@ async fn bot_skills_zip_import_and_unpin_g4_e2e() {
         .iter()
         .filter_map(|s| s["skillId"].as_str())
         .collect();
-    assert_eq!(skill_ids, vec!["deflated-skill", "stored-check"]);
+    assert_eq!(
+        skill_ids,
+        vec!["deflated-skill", "minimal-display", "stored-check"]
+    );
 
     let traversal_zip = build_stored_zip(&[("../evil/SKILL.md", b"# Bad", 0)]);
     let (st, bad_zip_res) = f
@@ -352,6 +383,60 @@ async fn bot_skills_zip_import_and_unpin_g4_e2e() {
         )
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{unpin_again}");
+
+    let (st, estop_on) = f
+        .request(
+            Method::POST,
+            "/api/bots/estop",
+            json!({ "active": true, "reason": "replacement rejection check" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{estop_on}");
+
+    let replacement_zip = build_stored_zip(&[(
+        "SKILL.md",
+        b"---\nname: stored-check\ndescription: Replaced while estop active\n---\n\n# V2",
+        0,
+    )]);
+    let (st, rejected_replace) = f
+        .request(
+            Method::POST,
+            "/api/bots/bot-g4-g1/skills/import",
+            json!({
+                "skillId": "stored-check",
+                "fileName": "stored-check.zip",
+                "zipBase64": encode_base64(&replacement_zip),
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{rejected_replace}");
+    assert_eq!(rejected_replace["error"]["code"], "estop_active");
+
+    let (st, after_reject) = f
+        .request(Method::GET, "/api/bots/bot-g4-g1/skills", Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{after_reject}");
+    let stored_entry = after_reject["skills"]
+        .as_array()
+        .expect("skills after reject")
+        .iter()
+        .find(|s| s["skillId"] == "stored-check")
+        .expect("stored-check still pinned");
+    assert_eq!(stored_entry["name"], "stored-check");
+    assert_eq!(stored_entry["description"], "Stored ZIP skill");
+    assert_eq!(stored_entry["treeSha256"], v1_tree_sha);
+    let active_skill_md = fs::read(
+        f.root
+            .join("data/bots/bot-g4-g1/skills/stored-check/SKILL.md"),
+    )
+    .expect("existing active SKILL.md remains readable after rejected replacement");
+    assert_eq!(active_skill_md.as_slice(), v1_skill_md);
+    let active_script = fs::read(
+        f.root
+            .join("data/bots/bot-g4-g1/skills/stored-check/scripts/run.sh"),
+    )
+    .expect("existing active script remains readable after rejected replacement");
+    assert_eq!(active_script.as_slice(), b"#!/bin/sh\necho inert\n");
 
     f.finish().await;
 }
