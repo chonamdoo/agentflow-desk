@@ -137,6 +137,7 @@ use crate::features::workflows::af_workflow_codec;
 use crate::features::workflows::af_workflow_modal::{
     AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowModalPaste,
 };
+use crate::features::workflows::review_slots_panel::ReviewPanelCallbacks;
 use crate::features::workflows::workflow_modal::{
     WorkflowModal, WorkflowModalPaste, WorkflowSavePayload,
 };
@@ -3570,6 +3571,22 @@ impl DeskApp {
                     }),
                 },
             )
+        });
+        let backend_review_refresh = backend.clone();
+        let backend_review_save = backend.clone();
+        let backend_review_floor = backend.clone();
+        af_workflow_modal.update(cx, |modal, _| {
+            modal.set_review_callbacks(ReviewPanelCallbacks {
+                on_refresh: Arc::new(move |connection, project_id| {
+                    backend_review_refresh.load_af_review_status(connection, project_id, true);
+                }),
+                on_save_config: Arc::new(move |connection, req| {
+                    backend_review_save.update_af_review_config(connection, req);
+                }),
+                on_set_floor: Arc::new(move |connection, req| {
+                    backend_review_floor.set_af_review_floor(connection, req);
+                }),
+            });
         });
 
         let pending_af_start_open_tasks_pr = Arc::new(AtomicBool::new(false));
@@ -8601,8 +8618,11 @@ impl DeskApp {
                         modal.state.apply_list_response(list);
                         modal.state.loading = true;
                     }
+                    modal.state.review.loading = true;
                     cx.notify();
                 });
+                self.backend
+                    .load_af_review_status(generation, project_id.clone(), false);
                 self.backend.list_af_compositions(generation, project_id);
                 if self
                     .picker_providers
@@ -8799,6 +8819,49 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::AfReviewStatusLoaded {
+                project_id, result, ..
+            } => {
+                if let Ok(status) = &result {
+                    let st = (**status).clone();
+                    self.af_start_modal.update(cx, |modal, cx| {
+                        if modal.state.project_id == project_id {
+                            modal.state.review_status = Some(st);
+                            cx.notify();
+                        }
+                    });
+                }
+                self.af_workflow_modal.update(cx, |modal, cx| {
+                    if modal.state.project_id == project_id {
+                        modal.state.review.apply_status_result(result.map(|b| *b));
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            BackendMsg::AfReviewConfigSaved {
+                project_id, result, ..
+            }
+            | BackendMsg::AfReviewFloorSaved {
+                project_id, result, ..
+            } => {
+                if let Ok(mut_res) = &result {
+                    let st = mut_res.status.clone();
+                    self.af_start_modal.update(cx, |modal, cx| {
+                        if modal.state.project_id == project_id {
+                            modal.state.review_status = Some(st);
+                            cx.notify();
+                        }
+                    });
+                }
+                self.af_workflow_modal.update(cx, |modal, cx| {
+                    if modal.state.project_id == project_id {
+                        modal.state.review.apply_mutation_result(result.map(|b| *b));
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
             BackendMsg::OpenAfStartModal { project_id } => {
                 if !self.surface_state.can_start_work() {
                     self.server_error = Some(if !self.surface_state.connection.connected {
@@ -8855,6 +8918,8 @@ impl DeskApp {
                     }
                     cx.notify();
                 });
+                self.backend
+                    .load_af_review_status(generation, project_id.clone(), false);
                 self.backend.list_af_compositions(generation, project_id);
                 if self
                     .picker_providers
@@ -10577,6 +10642,7 @@ impl DeskApp {
                         desired: r.desired.clone().unwrap_or_else(|| "-".to_string()),
                         worktree: r.worktree.clone().unwrap_or_else(|| "-".to_string()),
                         qa_verdict: self.qa_verdicts_by_run.get(&r.run).copied(),
+                        review: r.review.clone(),
                     });
                 }
             }
