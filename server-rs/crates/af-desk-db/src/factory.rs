@@ -112,7 +112,164 @@ fn is_held_factory_item(stage: &str, item: &Value) -> bool {
 }
 
 const FACTORY_WORKER_DETACHED_REASON: &str = "no_autonomous_worker_attached";
-const FACTORY_SCOUT_NOT_IMPLEMENTED_REASON: &str = "scout_not_implemented";
+
+#[derive(Debug, Clone)]
+pub struct FactoryPassOutcome {
+    pub action: String,
+    pub state: String,
+    pub executed: bool,
+    pub executed_count: usize,
+    pub intaken_queued: usize,
+    pub intaken_ignored: usize,
+    pub builds_started: usize,
+    pub fallback_reason: String,
+    pub worker: Value,
+}
+
+fn validate_factory_control_on_conn(
+    conn: &Connection,
+    project_id: &str,
+    action: &str,
+) -> Result<ProjectRecord, DbError> {
+    let project = get_project_on_conn(conn, project_id)?;
+    if project.kill_switch {
+        return Err(DbError::Conflict {
+            code: "project_kill_switch_active",
+            message: "Project kill-switch is active; resume the project factory first".to_string(),
+        });
+    }
+    if action == "scout" && project.autonomy_mode != "dark_factory" {
+        return Err(DbError::Conflict {
+            code: "not_dark_factory_mode",
+            message: "Scout requires project autonomy_mode to be dark_factory".to_string(),
+        });
+    }
+    if action == "tick"
+        && !matches!(
+            project.autonomy_mode.as_str(),
+            "software_factory" | "dark_factory"
+        )
+    {
+        return Err(DbError::Conflict {
+            code: "factory_loop_not_active",
+            message:
+                "Project must be in software_factory or dark_factory mode to run a factory tick"
+                    .to_string(),
+        });
+    }
+    Ok(project)
+}
+
+fn count_queued_factory_items_on_conn(conn: &Connection, project_id: &str) -> Result<i64, DbError> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM factory_items \
+         WHERE project_id = ?1 AND LOWER(stage) = 'queued' \
+           AND COALESCE(json_extract(item, '$.held'), 0) != 1",
+        [project_id],
+        |r| r.get(0),
+    )
+    .map_err(DbError::from)
+}
+
+fn read_factory_loop_row_on_conn(
+    conn: &Connection,
+    project_id: &str,
+) -> Result<(Option<String>, Option<String>), DbError> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT state, loop FROM factory_loops WHERE project_id = ?1",
+            [project_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((st, raw)) => (Some(st), Some(raw)),
+        None => (None, None),
+    })
+}
+
+fn write_factory_control_record_on_conn(
+    tx: &Connection,
+    project: &ProjectRecord,
+    mut loop_obj: Value,
+    outcome: &FactoryPassOutcome,
+    write_worker_into_loop: bool,
+    now: &str,
+) -> Result<Value, DbError> {
+    let project_id = project.id.as_str();
+    let state = outcome.state.as_str();
+    let queued_count = count_queued_factory_items_on_conn(tx, project_id)?;
+    let reason = outcome.fallback_reason.clone();
+    if let Some(map) = loop_obj.as_object_mut() {
+        map.insert(
+            "mode".to_string(),
+            Value::String(project.autonomy_mode.clone()),
+        );
+        map.insert(
+            "lastAction".to_string(),
+            Value::String(outcome.action.clone()),
+        );
+        map.insert("lastCheckedAt".to_string(), Value::String(now.to_string()));
+        map.insert("queuedCount".to_string(), Value::from(queued_count));
+        map.insert("executed".to_string(), Value::Bool(outcome.executed));
+        map.insert(
+            "executedCount".to_string(),
+            Value::from(outcome.executed_count),
+        );
+        map.insert(
+            "intakenQueued".to_string(),
+            Value::from(outcome.intaken_queued),
+        );
+        map.insert(
+            "intakenIgnored".to_string(),
+            Value::from(outcome.intaken_ignored),
+        );
+        map.insert(
+            "buildsStarted".to_string(),
+            Value::from(outcome.builds_started),
+        );
+        map.insert("reason".to_string(), Value::String(reason.clone()));
+        if write_worker_into_loop {
+            map.insert("worker".to_string(), outcome.worker.clone());
+        }
+    }
+    let loop_json = serde_json::to_string(&loop_obj)?;
+    tx.execute(
+        "INSERT INTO factory_loops (project_id, state, loop, updated_at) \
+         VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at",
+        params![project_id, state, loop_json, now],
+    )?;
+    append_event_on_conn(
+        tx,
+        None,
+        "factory.loop.updated",
+        &json!({
+            "projectId": project_id,
+            "state": state,
+            "action": outcome.action,
+            "executed": outcome.executed,
+            "executedCount": outcome.executed_count,
+            "queuedCount": queued_count
+        }),
+    )?;
+    Ok(json!({
+        "ok": true,
+        "projectId": project_id,
+        "state": state,
+        "action": outcome.action,
+        "executed": outcome.executed,
+        "executedCount": outcome.executed_count,
+        "queuedCount": queued_count,
+        "intakenQueued": outcome.intaken_queued,
+        "intakenIgnored": outcome.intaken_ignored,
+        "buildsStarted": outcome.builds_started,
+        "reason": reason,
+        "worker": outcome.worker,
+        "loop": loop_obj,
+        "updatedAt": now
+    }))
+}
 
 #[derive(Debug, Clone)]
 pub struct FactoryItemStateRow {
@@ -557,91 +714,28 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let project = get_project_on_conn(tx, &pid)?;
-                if project.kill_switch {
-                    return Err(DbError::Conflict {
-                        code: "project_kill_switch_active",
-                        message: "Project kill-switch is active; resume the project factory first"
-                            .to_string(),
-                    });
-                }
-                if act == "scout" && project.autonomy_mode != "dark_factory" {
-                    return Err(DbError::Conflict {
-                        code: "not_dark_factory_mode",
-                        message: "Scout requires project autonomy_mode to be dark_factory"
-                            .to_string(),
-                    });
-                }
-                if act == "tick"
-                    && !matches!(
-                        project.autonomy_mode.as_str(),
-                        "software_factory" | "dark_factory"
-                    )
-                {
-                    return Err(DbError::Conflict {
-                        code: "factory_loop_not_active",
-                        message:
-                            "Project must be in software_factory or dark_factory mode to run a factory tick"
-                                .to_string(),
-                    });
-                }
-                let queued_count: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM factory_items \
-                     WHERE project_id = ?1 AND LOWER(stage) = 'queued' \
-                       AND COALESCE(json_extract(item, '$.held'), 0) != 1",
-                    [&pid],
-                    |r| r.get(0),
-                )?;
-                let existing_loop: Option<String> = tx
-                    .query_row(
-                        "SELECT loop FROM factory_loops WHERE project_id = ?1",
-                        [&pid],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let reason = if act == "scout" {
-                    FACTORY_SCOUT_NOT_IMPLEMENTED_REASON
-                } else {
-                    FACTORY_WORKER_DETACHED_REASON
-                };
-                let mut loop_obj = parse_existing_loop_object(existing_loop);
-                if let Some(map) = loop_obj.as_object_mut() {
-                    map.insert(
-                        "mode".to_string(),
-                        Value::String(project.autonomy_mode.clone()),
-                    );
-                    map.insert("lastAction".to_string(), Value::String(act.clone()));
-                    map.insert("lastCheckedAt".to_string(), Value::String(now.clone()));
-                    map.insert("queuedCount".to_string(), Value::from(queued_count));
-                    map.insert("executed".to_string(), Value::Bool(false));
-                    map.insert("reason".to_string(), Value::String(reason.to_string()));
-                }
-                let loop_json = serde_json::to_string(&loop_obj)?;
-                tx.execute(
-                    "INSERT INTO factory_loops (project_id, state, loop, updated_at) \
-                     VALUES (?1, 'idle', ?2, ?3) \
-                     ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at",
-                    params![pid, loop_json, now],
-                )?;
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "factory.loop.updated",
-                    &json!({ "projectId": pid, "state": "idle", "action": act }),
-                )?;
+                let project = validate_factory_control_on_conn(tx, &pid, &act)?;
+                let (_, existing_loop) = read_factory_loop_row_on_conn(tx, &pid)?;
+                let loop_obj = parse_existing_loop_object(existing_loop);
                 let worker = extract_worker_status(Some(&loop_obj));
-                Ok(json!({
-                    "ok": true,
-                    "projectId": pid,
-                    "state": "idle",
-                    "action": act,
-                    "executed": false,
-                    "queuedCount": queued_count,
-                    "reason": reason,
-                    "worker": worker,
-                    "loop": loop_obj,
-                    "updatedAt": now
-                }))
+                write_factory_control_record_on_conn(
+                    tx,
+                    &project,
+                    loop_obj,
+                    &FactoryPassOutcome {
+                        action: act,
+                        state: "idle".to_string(),
+                        executed: false,
+                        executed_count: 0,
+                        intaken_queued: 0,
+                        intaken_ignored: 0,
+                        builds_started: 0,
+                        fallback_reason: FACTORY_WORKER_DETACHED_REASON.to_string(),
+                        worker,
+                    },
+                    false,
+                    &now,
+                )
             })
         })
     }
@@ -656,47 +750,12 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let project = get_project_on_conn(tx, &pid)?;
-                if project.kill_switch {
-                    return Err(DbError::Conflict {
-                        code: "project_kill_switch_active",
-                        message: "Project kill-switch is active; resume the project factory first"
-                            .to_string(),
-                    });
-                }
-                if !matches!(
-                    project.autonomy_mode.as_str(),
-                    "software_factory" | "dark_factory"
-                ) {
-                    return Err(DbError::Conflict {
-                        code: "factory_loop_not_active",
-                        message:
-                            "Project must be in software_factory or dark_factory mode to run a factory tick"
-                                .to_string(),
-                    });
-                }
-                let queued_count: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM factory_items \
-                     WHERE project_id = ?1 AND LOWER(stage) = 'queued' \
-                       AND COALESCE(json_extract(item, '$.held'), 0) != 1",
-                    [&pid],
-                    |r| r.get(0),
-                )?;
-                let existing_row: Option<(String, String)> = tx
-                    .query_row(
-                        "SELECT state, loop FROM factory_loops WHERE project_id = ?1",
-                        [&pid],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                let (existing_state, existing_loop) = match existing_row {
-                    Some((st, raw)) => (Some(st), Some(raw)),
-                    None => (None, None),
-                };
+                let project = validate_factory_control_on_conn(tx, &pid, "tick")?;
+                let (existing_state, existing_loop) = read_factory_loop_row_on_conn(tx, &pid)?;
                 let state = existing_state
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "idle".to_string());
-                let mut loop_obj = parse_existing_loop_object(existing_loop);
+                let loop_obj = parse_existing_loop_object(existing_loop);
                 let worker_val = live_worker_val
                     .clone()
                     .unwrap_or_else(|| extract_worker_status(Some(&loop_obj)));
@@ -705,45 +764,94 @@ impl DeskDb {
                     .and_then(Value::as_str)
                     .unwrap_or(FACTORY_WORKER_DETACHED_REASON)
                     .to_string();
-                if let Some(map) = loop_obj.as_object_mut() {
-                    map.insert(
-                        "mode".to_string(),
-                        Value::String(project.autonomy_mode.clone()),
-                    );
-                    map.insert("lastAction".to_string(), Value::String("tick".to_string()));
-                    map.insert("lastCheckedAt".to_string(), Value::String(now.clone()));
-                    map.insert("queuedCount".to_string(), Value::from(queued_count));
-                    map.insert("executed".to_string(), Value::Bool(false));
-                    map.insert("reason".to_string(), Value::String(reason.clone()));
-                    if let Some(live) = live_worker_val.as_ref() {
-                        map.insert("worker".to_string(), live.clone());
-                    }
-                }
-                let loop_json = serde_json::to_string(&loop_obj)?;
-                tx.execute(
-                    "INSERT INTO factory_loops (project_id, state, loop, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4) \
-                     ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at",
-                    params![pid, state, loop_json, now],
-                )?;
-                append_event_on_conn(
+                write_factory_control_record_on_conn(
                     tx,
-                    None,
-                    "factory.loop.updated",
-                    &json!({ "projectId": pid, "state": state, "action": "tick" }),
-                )?;
-                Ok(json!({
-                    "ok": true,
-                    "projectId": pid,
-                    "state": state,
-                    "action": "tick",
-                    "executed": false,
-                    "queuedCount": queued_count,
-                    "reason": reason,
-                    "worker": worker_val,
-                    "loop": loop_obj,
-                    "updatedAt": now
-                }))
+                    &project,
+                    loop_obj,
+                    &FactoryPassOutcome {
+                        action: "tick".to_string(),
+                        state,
+                        executed: false,
+                        executed_count: 0,
+                        intaken_queued: 0,
+                        intaken_ignored: 0,
+                        builds_started: 0,
+                        fallback_reason: reason,
+                        worker: worker_val,
+                    },
+                    live_worker_val.is_some(),
+                    &now,
+                )
+            })
+        })
+    }
+
+    pub fn validate_factory_control_target(
+        &self,
+        project_id: &str,
+        action: &str,
+    ) -> Result<ProjectRecord, DbError> {
+        self.with_conn(|conn| validate_factory_control_on_conn(conn, project_id, action))
+    }
+
+    pub fn record_factory_pass_outcome(
+        &self,
+        project_id: &str,
+        outcome: &FactoryPassOutcome,
+    ) -> Result<Value, DbError> {
+        let pid = project_id.to_string();
+        let outcome = outcome.clone();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let project = get_project_on_conn(tx, &pid)?;
+                let (existing_state, existing_loop) = read_factory_loop_row_on_conn(tx, &pid)?;
+                let state = existing_state
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| outcome.state.clone());
+                let loop_obj = parse_existing_loop_object(existing_loop);
+                let reason = if outcome.executed {
+                    String::new()
+                } else {
+                    loop_obj
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            outcome
+                                .worker
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .or_else(|| {
+                            loop_obj
+                                .get("pausedReason")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .or_else(|| {
+                            let fb = outcome.fallback_reason.trim();
+                            (!fb.is_empty()).then_some(fb)
+                        })
+                        .unwrap_or("")
+                        .to_string()
+                };
+                write_factory_control_record_on_conn(
+                    tx,
+                    &project,
+                    loop_obj,
+                    &FactoryPassOutcome {
+                        state,
+                        fallback_reason: reason,
+                        ..outcome
+                    },
+                    true,
+                    &now,
+                )
             })
         })
     }

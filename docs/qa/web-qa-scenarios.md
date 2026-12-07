@@ -5,10 +5,7 @@ This document defines the UI element/action inventory and executable QA scenario
 ## 1. Scope, Authorization, and Environment Boundaries
 
 - **Target Surface**: AgentFlow Desk Web UI served by `@codeden/server` over an isolated local E2E server (`CODEDEN_E2E_URL`, `CODEDEN_E2E_LAUNCH_URL`, `CODEDEN_E2E_TOKEN`, `CODEDEN_E2E_REPO`).
-- **Isolation & Safety Rules**:
-  - Zero paid LLM calls (`provider: "fake"` only, `AGENTS.md` §3).
-  - Zero real GitHub issue/PR mutations or CI runs (`CODEDEN_E2E_REPO` isolated local repository; synthetic incident fixture for `/incidents` UI).
-  - Single-core `af` state boundaries respected (`af-stub.mjs` or isolated E2E API; no ledger edits).
+- **Isolation & Safety Rules**: Enforce [`AGENTS.md`](../../AGENTS.md) §3 (fake provider, isolated `CODEDEN_E2E_REPO`, no real GH mutations) via `app/scripts/lint-single-core.mjs` & `app/scripts/lint-af-boundaries.mjs`.
 - **Target Execution Matrix**:
   - **In-Scope Required Targets**:
     - `chromium-desktop-1440x900`: Playwright Desktop Chromium (`1440x900`) against live `@codeden/server` + runner.

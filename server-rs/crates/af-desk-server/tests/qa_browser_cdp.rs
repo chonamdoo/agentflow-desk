@@ -325,8 +325,8 @@ async fn startup_sweeps_profiles_and_shutdown_closes_live_sessions() {
     assert!(profile.exists());
     let ios = fixture
         .post(
-            "/api/qa/mobile/devices/ios/8010C576-41B5-4C64-BA6C-8D3CE304109B/input",
-            json!({"kind": "tap", "x": 1, "y": 2}),
+            "/api/qa/mobile/devices/ios/8010C576-41B5-4C64-BA6C-8D3CE304109B/element-action",
+            json!({"action": "tap", "text": "Login"}),
         )
         .await
         .json_at(StatusCode::NOT_IMPLEMENTED);

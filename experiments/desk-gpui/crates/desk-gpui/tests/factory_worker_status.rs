@@ -250,16 +250,67 @@ fn control_message_checks(failures: &mut Vec<String>) {
                 "state": "idle",
                 "action": "scout",
                 "executed": false,
-                "reason": "scout_not_implemented",
-                "loop": { "executed": false, "reason": "scout_not_implemented" },
+                "reason": "github_repo_not_configured",
+                "loop": { "executed": false, "reason": "github_repo_not_configured" },
                 "updatedAt": "2026-12-05T00:00:00Z"
             }),
-            "할 일 찾기는 아직 지원하지 않아 실행하지 않았습니다.",
+            "GitHub 저장소가 연결되지 않아 할 일을 찾지 못했습니다.",
+        ),
+        (
+            "factory/scout",
+            json!({
+                "ok": true,
+                "projectId": "p1",
+                "state": "idle",
+                "action": "scout",
+                "executed": false,
+                "reason": "gh_unauthenticated",
+                "loop": { "executed": false, "reason": "gh_unauthenticated" },
+                "updatedAt": "2026-12-05T00:00:00Z"
+            }),
+            "GitHub 인증이 필요해 실행하지 못했습니다.",
+        ),
+        (
+            "factory/scout",
+            json!({
+                "ok": true,
+                "projectId": "p1",
+                "state": "idle",
+                "action": "scout",
+                "executed": false,
+                "reason": "",
+                "loop": { "executed": false, "reason": "" },
+                "updatedAt": "2026-12-05T00:00:00Z"
+            }),
+            "새로운 할 일을 찾지 못했습니다.",
+        ),
+        (
+            "factory/scout",
+            json!({
+                "projectId": "p1",
+                "state": "building",
+                "loop": {
+                    "executed": true,
+                    "intakenQueued": 2,
+                    "intakenIgnored": 1,
+                    "queuedCount": 1
+                }
+            }),
+            "할 일 찾기를 실행했습니다 (가져옴 3건 · 대기 1건).",
         ),
         (
             "factory/tick",
             json!({ "projectId": "p1", "state": "idle", "loop": { "executed": true } }),
             "다음 단계를 실행했습니다.",
+        ),
+        (
+            "factory/tick",
+            json!({
+                "projectId": "p1",
+                "state": "building",
+                "loop": { "executed": true, "executedCount": 2, "queuedCount": 1 }
+            }),
+            "다음 단계를 실행했습니다 (실행 2건 · 대기 1건).",
         ),
         (
             "factory/resume",

@@ -260,6 +260,9 @@ pub fn is_sensitive_key(key: &str) -> bool {
             | "verify_code"
             | "vault_ref"
             | "vaultref"
+            | "vault_key"
+            | "vaultkey"
+            | "afdesk_vault_key"
             | "passphrase"
             | "credential"
             | "credentials"
@@ -287,6 +290,8 @@ pub fn is_sensitive_key(key: &str) -> bool {
         || norm.ends_with("_secret_key")
         || norm.ends_with("_signing_key")
         || norm.ends_with("_auth_key")
+        || norm.ends_with("_vault_key")
+        || norm.ends_with("vaultkey")
         || norm.ends_with("_pwd")
         || norm.ends_with("_bearer")
 }

@@ -75,10 +75,9 @@ fn current_euid() -> std::io::Result<u32> {
         .ok()
         .map(|meta| meta.uid())
         .or_else(|| {
-            let out = std::process::Command::new("/usr/bin/id")
-                .arg("-u")
-                .output()
-                .ok()?;
+            let mut cmd = std::process::Command::new("/usr/bin/id");
+            crate::vault::scrub_std_command_env(&mut cmd);
+            let out = cmd.arg("-u").output().ok()?;
             if !out.status.success() {
                 return None;
             }

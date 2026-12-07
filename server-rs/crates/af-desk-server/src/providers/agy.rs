@@ -521,7 +521,9 @@ pub fn build_agy_probe_child_env(
     let publish_isolation_active = is_publish_credential_isolation_active_in_env(parent_env);
     let mut child_env = BTreeMap::new();
     for (key, value) in parent_env {
-        if is_stripped_publish_credential_env_key(key, publish_isolation_active) {
+        if is_stripped_publish_credential_env_key(key, publish_isolation_active)
+            || af_vault::is_scrubbed_vault_env_key(key)
+        {
             continue;
         }
         if !account_env.contains_key(key)
@@ -544,6 +546,7 @@ pub fn build_agy_probe_child_env(
     for (key, value) in account_env {
         child_env.insert(key.clone(), value.clone());
     }
+    af_vault::scrub_vault_env_map(&mut child_env);
     child_env
 }
 

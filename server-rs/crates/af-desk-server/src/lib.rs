@@ -57,5 +57,6 @@ pub mod storage_maintenance_task;
 pub mod tailscale_serve;
 pub mod triangulation;
 mod turn_files;
+pub mod vault;
 pub mod work_items;
 pub mod workspace_isolation;

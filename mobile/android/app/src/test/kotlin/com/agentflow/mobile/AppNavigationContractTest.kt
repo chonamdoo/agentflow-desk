@@ -122,9 +122,20 @@ class AppNavigationContractTest {
             listOf("approval", "question", "conflict", "pr_review", "run_failed", "attach_failed", "attach_stalled", "cleanup_failed", "other").forEach {
                 add(PrimaryUiLabels.notificationKindLabelKo(it))
             }
-            listOf("worker", "coordinator", "coding_coordinator", "research", "finance", "ops").forEach {
+            listOf(
+                "worker",
+                "coordinator",
+                "coding_coordinator",
+                "codebase-gardener",
+                "codebase_gardener",
+                "research",
+                "finance",
+                "ops",
+            ).forEach {
                 add(PrimaryUiLabels.botRoleLabelKo(it))
             }
+            assertEquals("코드 정원사", PrimaryUiLabels.botRoleLabelKo("codebase-gardener"))
+            assertEquals("코드 정원사", PrimaryUiLabels.botRoleLabelKo("codebase_gardener"))
             listOf("mobile:standard", "mobile:readonly").forEach {
                 val localized = PrimaryUiLabels.mobileScopeLabelKo(it)
                 assertFalse("Raw wire scope leaked: $localized", localized.contains("mobile:"))

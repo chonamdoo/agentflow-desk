@@ -172,7 +172,9 @@ use crate::provider_accounts_view::{
     ProviderSettingsAction, StatusBarQuotaMeter, StatusBarQuotaWindow,
     render_provider_accounts_settings_observed_with_search,
 };
-use crate::remote_attach::RemoteAttachProgress;
+use crate::remote_attach::{
+    RemoteAttachFailure, RemoteAttachFailureStage, RemoteAttachProgress, StartupBootstrapOutcome,
+};
 use crate::reports_pane::{
     ReportProjectOption, ReportSessionOption, ReportsPane, ReportsPaneCallbacks, ReportsPaste,
     format_tokens_compact, format_usd, format_ymd, local_today_civil, local_tz_offset_minutes,
@@ -1847,6 +1849,7 @@ pub struct DeskApp {
     surface_state: SurfaceState,
     connection_mode: ConnectionMode,
     remote_attach_progress: Option<RemoteAttachProgress>,
+    remote_attach_attempt_gen: Arc<AtomicU64>,
     qa_verdicts_by_run: HashMap<String, OverallQaVerdict>,
     pr_sha_by_run: HashMap<String, String>,
     af_attach_blocked_by_task: HashMap<(String, String), desk_protocol::AfAttachBlocked>,
@@ -2006,9 +2009,193 @@ pub(crate) struct QaPaneObservation {
     pub(crate) error_message: Option<String>,
 }
 
+enum RemoteAttachAttemptEvent {
+    Progress(RemoteAttachProgress),
+    Connected {
+        generation: u64,
+        destination: String,
+        instance_id: String,
+        local_port: u16,
+        host_mode: Option<HostMode>,
+    },
+    Failed(RemoteAttachFailure),
+}
+
 impl DeskApp {
     pub fn has_project(&self, id: &str) -> bool {
         self.projects.iter().any(|p| p.id == id)
+    }
+
+    pub fn remote_attach_progress(&self) -> Option<&RemoteAttachProgress> {
+        self.remote_attach_progress.as_ref()
+    }
+
+    pub fn connection_mode(&self) -> &ConnectionMode {
+        &self.connection_mode
+    }
+
+    pub fn is_connected_health(&self) -> bool {
+        self.surface_state.connection.connected
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        if self.theme_mode != mode {
+            self.toggle_theme(cx);
+        }
+    }
+
+    pub fn trigger_remote_attach_retry(&mut self, cx: &mut Context<Self>) {
+        self.start_remote_attach_retry(cx);
+    }
+
+    fn start_remote_attach_retry(&mut self, cx: &mut Context<Self>) {
+        let attempt_gen = self
+            .remote_attach_attempt_gen
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        let mut retry_args = self.args.clone();
+        if retry_args.remote_ssh.is_none()
+            && let Some(dest) = self.connection_mode.remote_destination()
+        {
+            retry_args.remote_ssh = Some(dest.to_string());
+        }
+        let dest = retry_args.remote_ssh.clone().unwrap_or_default();
+        let remote_port =
+            (retry_args.remote_attach_port != 0).then_some(retry_args.remote_attach_port);
+        self.remote_attach_progress =
+            Some(RemoteAttachProgress::checking_destination(dest).with_remote_port(remote_port));
+
+        let (ev_tx, ev_rx) = async_channel::unbounded::<RemoteAttachAttemptEvent>();
+        let ui_tx = self.backend.ui_tx.clone();
+        let backend = self.backend.clone();
+        let attempt_counter = self.remote_attach_attempt_gen.clone();
+
+        self.backend.runtime.spawn(async move {
+            let ev_tx_progress = ev_tx.clone();
+            let outcome = remote_attach::resolve_remote_or_local_with_autostart(
+                &retry_args,
+                Some(ui_tx),
+                move |progress| {
+                    let _ = ev_tx_progress.try_send(RemoteAttachAttemptEvent::Progress(progress));
+                },
+                || async {
+                    anyhow::bail!("local autostart is prohibited during remote attach retry")
+                },
+            )
+            .await;
+
+            match outcome {
+                Ok(StartupBootstrapOutcome::RemoteConnected(mut attached)) => {
+                    if attempt_counter.load(Ordering::Acquire) != attempt_gen {
+                        let _ =
+                            tokio::task::spawn_blocking(move || attached.tunnel.shutdown()).await;
+                        return;
+                    }
+                    let tunnel = attached.tunnel;
+                    let backend_for_tunnel = backend.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        backend_for_tunnel.set_remote_tunnel(Some(tunnel));
+                    })
+                    .await;
+                    backend.connect_client(attached.client);
+                    let generation = backend.connection_generation();
+                    let _ = ev_tx
+                        .send(RemoteAttachAttemptEvent::Connected {
+                            generation,
+                            destination: attached.destination,
+                            instance_id: attached.instance_id,
+                            local_port: attached.local_port,
+                            host_mode: attached.host_mode,
+                        })
+                        .await;
+                }
+                Ok(StartupBootstrapOutcome::RemoteFailed(failure)) => {
+                    let _ = ev_tx.send(RemoteAttachAttemptEvent::Failed(failure)).await;
+                }
+                Ok(StartupBootstrapOutcome::Local(())) => {
+                    let _ = ev_tx
+                        .send(RemoteAttachAttemptEvent::Failed(RemoteAttachFailure {
+                            destination: retry_args.remote_ssh.unwrap_or_default(),
+                            local_port: None,
+                            remote_port,
+                            stage: RemoteAttachFailureStage::Destination,
+                            reason: "원격 모드 재시도 중 로컬 모드로 전환할 수 없습니다"
+                                .to_string(),
+                        }))
+                        .await;
+                }
+                Err(err) => {
+                    let _ = ev_tx
+                        .send(RemoteAttachAttemptEvent::Failed(RemoteAttachFailure {
+                            destination: retry_args.remote_ssh.unwrap_or_default(),
+                            local_port: None,
+                            remote_port,
+                            stage: RemoteAttachFailureStage::Destination,
+                            reason: err.to_string(),
+                        }))
+                        .await;
+                }
+            }
+        });
+
+        let attempt_counter_ui = self.remote_attach_attempt_gen.clone();
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = ev_rx.recv().await {
+                if attempt_counter_ui.load(Ordering::Acquire) != attempt_gen {
+                    break;
+                }
+                let keep_going = this.update(cx, |app, cx| {
+                    if app.remote_attach_attempt_gen.load(Ordering::Acquire) != attempt_gen {
+                        return false;
+                    }
+                    match ev {
+                        RemoteAttachAttemptEvent::Progress(progress) => {
+                            app.remote_attach_progress = Some(progress);
+                            cx.notify();
+                            true
+                        }
+                        RemoteAttachAttemptEvent::Connected {
+                            generation,
+                            destination,
+                            instance_id,
+                            local_port,
+                            host_mode,
+                        } => {
+                            let _ = app.backend.ui_tx.try_send(BackendMsg::ServerReady {
+                                generation,
+                                auto_discovered: false,
+                                connection_mode: ConnectionMode::Remote {
+                                    destination,
+                                    instance_id,
+                                    local_port,
+                                },
+                                initial_host_mode: host_mode,
+                            });
+                            false
+                        }
+                        RemoteAttachAttemptEvent::Failed(failure) => {
+                            app.surface_state
+                                .on_transport_closed(failure.reason.clone());
+                            app.factory_stop
+                                .update(cx, |control, cx| control.bind(None, cx));
+                            app.remote_attach_progress = Some(failure.to_progress());
+                            app.qa_pane.update(cx, |pane, cx| {
+                                pane.connected = false;
+                                cx.notify();
+                            });
+                            cx.notify();
+                            false
+                        }
+                    }
+                });
+                match keep_going {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
     #[cfg(test)]
@@ -2957,8 +3144,12 @@ impl DeskApp {
                     mobile_ts_toggle_scoped_backend
                         .set_tailscale_enabled_with_gen(enabled, scope, req_gen);
                 }),
-                Arc::new(move |scope, req_gen| {
-                    mobile_pair_gen_backend.issue_mobile_pair_with_gen(Some(scope), req_gen);
+                Arc::new(move |scope, allow_loopback, req_gen| {
+                    mobile_pair_gen_backend.issue_mobile_pair_with_loopback_gen(
+                        Some(scope),
+                        allow_loopback,
+                        req_gen,
+                    );
                 }),
                 Arc::new(move |scope, req_gen| {
                     mobile_ts_pair_gen_backend.issue_tailscale_pair_with_gen(scope, req_gen);
@@ -3668,6 +3859,7 @@ impl DeskApp {
             surface_state,
             connection_mode: initial_connection_mode,
             remote_attach_progress: initial_remote_attach_progress,
+            remote_attach_attempt_gen: Arc::new(AtomicU64::new(0)),
             qa_verdicts_by_run: HashMap::new(),
             pr_sha_by_run: HashMap::new(),
             af_attach_blocked_by_task: HashMap::new(),
@@ -5413,11 +5605,12 @@ impl DeskApp {
                 self.surface_state.on_transport_closed(reason.clone());
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
-                self.remote_attach_progress = Some(RemoteAttachProgress::forward_failed(
-                    destination,
-                    None,
-                    reason,
-                ));
+                let remote_port =
+                    (self.args.remote_attach_port != 0).then_some(self.args.remote_attach_port);
+                self.remote_attach_progress = Some(
+                    RemoteAttachFailure::from_message(destination, None, remote_port, reason)
+                        .to_progress(),
+                );
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = false;
                     cx.notify();
@@ -5569,16 +5762,15 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::RetryRemoteAttach => {
-                if let Some(dest) = self
-                    .connection_mode
-                    .remote_destination()
-                    .map(str::to_string)
-                    .or_else(|| self.args.remote_ssh.clone())
+                if self.args.is_remote_mode()
+                    || self.args.remote_ssh.is_some()
+                    || self.connection_mode.is_remote()
                 {
-                    self.remote_attach_progress = Some(RemoteAttachProgress::connecting(dest));
+                    self.start_remote_attach_retry(cx);
+                } else {
+                    self.backend.retry_discovery(self.args.clone());
+                    cx.notify();
                 }
-                self.backend.retry_discovery(self.args.clone());
-                cx.notify();
             }
             BackendMsg::QaRequestsLoaded {
                 project_id,
@@ -15478,8 +15670,18 @@ impl Render for DeskApp {
 
         if let Some(banner) = render_disconnect_banner(&self.surface_state.connection, palette, {
             let backend = self.backend.clone();
+            let ui_tx = self.backend.ui_tx.clone();
             let args = self.args.clone();
-            move || backend.retry_discovery(args.clone())
+            let is_remote = self.args.is_remote_mode()
+                || self.args.remote_ssh.is_some()
+                || self.connection_mode.is_remote();
+            move || {
+                if is_remote {
+                    let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
+                } else {
+                    backend.retry_discovery(args.clone());
+                }
+            }
         }) {
             workspace_col = workspace_col.child(banner);
         }
@@ -16023,7 +16225,13 @@ pub fn main() -> Result<()> {
     );
 
     let (ui_tx, ui_rx) = async_channel::unbounded();
-    let resolved = resolve_connection_sync(&runtime, &args, Some(ui_tx.clone()))?;
+    let resolved = remote_attach::resolve_startup_with_autostart(
+        &runtime,
+        &args,
+        Some(ui_tx.clone()),
+        |_| {},
+        || resolve_connection_sync(&runtime, &args, Some(ui_tx.clone())),
+    )?;
     let bench = Arc::new(Mutex::new(BenchTracker::start_from(
         app_started_at,
         args.bench_report.clone(),
@@ -16046,49 +16254,88 @@ pub fn main() -> Result<()> {
         initial_host_mode,
         initial_remote_attach_progress,
     ) = match resolved {
-        ResolvedConnection::Connected(conn) => {
-            bench
-                .lock()
-                .expect("bench")
-                .mark_auto_discovered(conn.auto_discovered);
-            backend.set_managed_server(conn.managed_server);
-            backend.set_remote_tunnel(conn.remote_tunnel);
-            backend.connect_client(conn.client);
-            (None, conn.connection_mode, conn.initial_host_mode, None)
-        }
-        ResolvedConnection::DiscoveryFailed { error } => {
-            if args.bench_report.is_some() {
-                bail!("No running Desk server found: {error}");
-            }
-            (
-                Some(error),
-                ConnectionMode::Local {
-                    is_standalone: false,
-                    identity: None,
-                },
-                None,
-                None,
-            )
-        }
-        ResolvedConnection::RemoteAttachFailed { destination, error } => {
-            if args.bench_report.is_some() {
-                bail!("Remote attach failed for {destination}: {error}");
-            }
+        StartupBootstrapOutcome::RemoteConnected(attached) => {
+            bench.lock().expect("bench").mark_auto_discovered(false);
+            backend.set_remote_tunnel(Some(attached.tunnel));
+            backend.connect_client(attached.client);
             (
                 None,
                 ConnectionMode::Remote {
-                    destination: destination.clone(),
-                    instance_id: String::new(),
-                    local_port: 0,
+                    destination: attached.destination,
+                    instance_id: attached.instance_id,
+                    local_port: attached.local_port,
                 },
+                attached.host_mode,
                 None,
-                Some(RemoteAttachProgress::forward_failed(
-                    destination,
-                    None,
-                    error,
-                )),
             )
         }
+        StartupBootstrapOutcome::RemoteFailed(failure) => {
+            if args.bench_report.is_some() {
+                bail!(
+                    "Remote attach failed for {}: {}",
+                    failure.destination,
+                    failure.reason
+                );
+            }
+            let destination = failure.destination.clone();
+            let local_port = failure.local_port.unwrap_or(0);
+            let progress = failure.to_progress();
+            (
+                None,
+                ConnectionMode::Remote {
+                    destination,
+                    instance_id: String::new(),
+                    local_port,
+                },
+                None,
+                Some(progress),
+            )
+        }
+        StartupBootstrapOutcome::Local(local_resolved) => match local_resolved {
+            ResolvedConnection::Connected(conn) => {
+                bench
+                    .lock()
+                    .expect("bench")
+                    .mark_auto_discovered(conn.auto_discovered);
+                backend.set_managed_server(conn.managed_server);
+                backend.set_remote_tunnel(conn.remote_tunnel);
+                backend.connect_client(conn.client);
+                (None, conn.connection_mode, conn.initial_host_mode, None)
+            }
+            ResolvedConnection::DiscoveryFailed { error } => {
+                if args.bench_report.is_some() {
+                    bail!("No running Desk server found: {error}");
+                }
+                (
+                    Some(error),
+                    ConnectionMode::Local {
+                        is_standalone: false,
+                        identity: None,
+                    },
+                    None,
+                    None,
+                )
+            }
+            ResolvedConnection::RemoteAttachFailed { destination, error } => {
+                if args.bench_report.is_some() {
+                    bail!("Remote attach failed for {destination}: {error}");
+                }
+                let remote_port = (args.remote_attach_port != 0).then_some(args.remote_attach_port);
+                let progress =
+                    RemoteAttachFailure::from_message(&destination, None, remote_port, error)
+                        .to_progress();
+                (
+                    None,
+                    ConnectionMode::Remote {
+                        destination,
+                        instance_id: String::new(),
+                        local_port: 0,
+                    },
+                    None,
+                    Some(progress),
+                )
+            }
+        },
     };
 
     let backend_for_quit = backend.clone();

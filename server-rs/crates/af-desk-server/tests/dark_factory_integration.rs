@@ -917,7 +917,9 @@ async fn worker_status() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(scout["executed"], false);
-    assert_eq!(scout["reason"], "scout_not_implemented");
+    assert_eq!(scout["executedCount"], 0);
+    assert_eq!(scout["queuedCount"], 0);
+    assert_eq!(scout["reason"], "github_repo_not_configured");
     assert_eq!(scout["worker"], attached);
 
     let (st, manual_down) = http_req(

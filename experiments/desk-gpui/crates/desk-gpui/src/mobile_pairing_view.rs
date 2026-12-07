@@ -17,7 +17,7 @@ use gpui::{
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors,
-    primary_action_style, radius, status_pill, type_scale,
+    primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::{
     format_remote_device_name, render_block_scroll_viewport, render_device_scope_pill,
@@ -27,8 +27,7 @@ const QR_QUIET_MODULES: usize = 4;
 const ISSUANCE_QR_SIZE_PX: f32 = 168.0;
 const EXPIRY_TICK_INTERVAL: Duration = Duration::from_secs(1);
 const ISSUED_PAIR_SCOPE: MobileScope = MobileScope::MobileStandard;
-const ISSUANCE_READY_BANNER: &str =
-    "휴대폰 연결 QR을 발급했습니다. 제한 시간 안에 AgentFlow Mobile로 스캔하고, 휴대폰에 나온 코드가 대조 코드와 같은지 확인하세요.";
+const ISSUANCE_READY_BANNER: &str = "휴대폰 연결 QR을 발급했습니다. 제한 시간 안에 AgentFlow Mobile로 스캔하고, 휴대폰에 나온 코드가 대조 코드와 같은지 확인하세요.";
 const ISSUANCE_EXPIRED_NOTICE: &str =
     "QR 유효 시간이 지났습니다. 'QR 다시 발급'을 눌러 새 QR을 만들어 주세요.";
 
@@ -90,34 +89,259 @@ impl VersionSpec {
 }
 
 const VERSION_SPECS_M: [VersionSpec; 20] = [
-    VersionSpec { version: 1, level: QrEccLevel::M, total_codewords: 26, ec_per_block: 10, g1_blocks: 1, g1_data: 16, g2_blocks: 0, g2_data: 0 },
-    VersionSpec { version: 2, level: QrEccLevel::M, total_codewords: 44, ec_per_block: 16, g1_blocks: 1, g1_data: 28, g2_blocks: 0, g2_data: 0 },
-    VersionSpec { version: 3, level: QrEccLevel::M, total_codewords: 70, ec_per_block: 26, g1_blocks: 1, g1_data: 44, g2_blocks: 0, g2_data: 0 },
-    VersionSpec { version: 4, level: QrEccLevel::M, total_codewords: 100, ec_per_block: 18, g1_blocks: 2, g1_data: 32, g2_blocks: 0, g2_data: 0 },
-    VersionSpec { version: 5, level: QrEccLevel::M, total_codewords: 134, ec_per_block: 24, g1_blocks: 2, g1_data: 43, g2_blocks: 0, g2_data: 0 },
-    VersionSpec { version: 6, level: QrEccLevel::M, total_codewords: 172, ec_per_block: 16, g1_blocks: 4, g1_data: 27, g2_blocks: 0, g2_data: 0 },
-    VersionSpec { version: 7, level: QrEccLevel::M, total_codewords: 196, ec_per_block: 18, g1_blocks: 4, g1_data: 31, g2_blocks: 0, g2_data: 0 },
-    VersionSpec { version: 8, level: QrEccLevel::M, total_codewords: 242, ec_per_block: 22, g1_blocks: 2, g1_data: 38, g2_blocks: 2, g2_data: 39 },
-    VersionSpec { version: 9, level: QrEccLevel::M, total_codewords: 292, ec_per_block: 22, g1_blocks: 3, g1_data: 36, g2_blocks: 2, g2_data: 37 },
-    VersionSpec { version: 10, level: QrEccLevel::M, total_codewords: 346, ec_per_block: 26, g1_blocks: 4, g1_data: 43, g2_blocks: 1, g2_data: 44 },
-    VersionSpec { version: 11, level: QrEccLevel::M, total_codewords: 404, ec_per_block: 30, g1_blocks: 1, g1_data: 50, g2_blocks: 4, g2_data: 51 },
-    VersionSpec { version: 12, level: QrEccLevel::M, total_codewords: 466, ec_per_block: 22, g1_blocks: 6, g1_data: 36, g2_blocks: 2, g2_data: 37 },
-    VersionSpec { version: 13, level: QrEccLevel::M, total_codewords: 532, ec_per_block: 22, g1_blocks: 8, g1_data: 37, g2_blocks: 1, g2_data: 38 },
-    VersionSpec { version: 14, level: QrEccLevel::M, total_codewords: 581, ec_per_block: 24, g1_blocks: 4, g1_data: 40, g2_blocks: 5, g2_data: 41 },
-    VersionSpec { version: 15, level: QrEccLevel::M, total_codewords: 655, ec_per_block: 24, g1_blocks: 5, g1_data: 41, g2_blocks: 5, g2_data: 42 },
-    VersionSpec { version: 16, level: QrEccLevel::M, total_codewords: 733, ec_per_block: 28, g1_blocks: 7, g1_data: 45, g2_blocks: 3, g2_data: 46 },
-    VersionSpec { version: 17, level: QrEccLevel::M, total_codewords: 815, ec_per_block: 28, g1_blocks: 10, g1_data: 46, g2_blocks: 1, g2_data: 47 },
-    VersionSpec { version: 18, level: QrEccLevel::M, total_codewords: 901, ec_per_block: 26, g1_blocks: 9, g1_data: 43, g2_blocks: 4, g2_data: 44 },
-    VersionSpec { version: 19, level: QrEccLevel::M, total_codewords: 991, ec_per_block: 26, g1_blocks: 3, g1_data: 44, g2_blocks: 11, g2_data: 45 },
-    VersionSpec { version: 20, level: QrEccLevel::M, total_codewords: 1085, ec_per_block: 26, g1_blocks: 3, g1_data: 41, g2_blocks: 13, g2_data: 42 },
+    VersionSpec {
+        version: 1,
+        level: QrEccLevel::M,
+        total_codewords: 26,
+        ec_per_block: 10,
+        g1_blocks: 1,
+        g1_data: 16,
+        g2_blocks: 0,
+        g2_data: 0,
+    },
+    VersionSpec {
+        version: 2,
+        level: QrEccLevel::M,
+        total_codewords: 44,
+        ec_per_block: 16,
+        g1_blocks: 1,
+        g1_data: 28,
+        g2_blocks: 0,
+        g2_data: 0,
+    },
+    VersionSpec {
+        version: 3,
+        level: QrEccLevel::M,
+        total_codewords: 70,
+        ec_per_block: 26,
+        g1_blocks: 1,
+        g1_data: 44,
+        g2_blocks: 0,
+        g2_data: 0,
+    },
+    VersionSpec {
+        version: 4,
+        level: QrEccLevel::M,
+        total_codewords: 100,
+        ec_per_block: 18,
+        g1_blocks: 2,
+        g1_data: 32,
+        g2_blocks: 0,
+        g2_data: 0,
+    },
+    VersionSpec {
+        version: 5,
+        level: QrEccLevel::M,
+        total_codewords: 134,
+        ec_per_block: 24,
+        g1_blocks: 2,
+        g1_data: 43,
+        g2_blocks: 0,
+        g2_data: 0,
+    },
+    VersionSpec {
+        version: 6,
+        level: QrEccLevel::M,
+        total_codewords: 172,
+        ec_per_block: 16,
+        g1_blocks: 4,
+        g1_data: 27,
+        g2_blocks: 0,
+        g2_data: 0,
+    },
+    VersionSpec {
+        version: 7,
+        level: QrEccLevel::M,
+        total_codewords: 196,
+        ec_per_block: 18,
+        g1_blocks: 4,
+        g1_data: 31,
+        g2_blocks: 0,
+        g2_data: 0,
+    },
+    VersionSpec {
+        version: 8,
+        level: QrEccLevel::M,
+        total_codewords: 242,
+        ec_per_block: 22,
+        g1_blocks: 2,
+        g1_data: 38,
+        g2_blocks: 2,
+        g2_data: 39,
+    },
+    VersionSpec {
+        version: 9,
+        level: QrEccLevel::M,
+        total_codewords: 292,
+        ec_per_block: 22,
+        g1_blocks: 3,
+        g1_data: 36,
+        g2_blocks: 2,
+        g2_data: 37,
+    },
+    VersionSpec {
+        version: 10,
+        level: QrEccLevel::M,
+        total_codewords: 346,
+        ec_per_block: 26,
+        g1_blocks: 4,
+        g1_data: 43,
+        g2_blocks: 1,
+        g2_data: 44,
+    },
+    VersionSpec {
+        version: 11,
+        level: QrEccLevel::M,
+        total_codewords: 404,
+        ec_per_block: 30,
+        g1_blocks: 1,
+        g1_data: 50,
+        g2_blocks: 4,
+        g2_data: 51,
+    },
+    VersionSpec {
+        version: 12,
+        level: QrEccLevel::M,
+        total_codewords: 466,
+        ec_per_block: 22,
+        g1_blocks: 6,
+        g1_data: 36,
+        g2_blocks: 2,
+        g2_data: 37,
+    },
+    VersionSpec {
+        version: 13,
+        level: QrEccLevel::M,
+        total_codewords: 532,
+        ec_per_block: 22,
+        g1_blocks: 8,
+        g1_data: 37,
+        g2_blocks: 1,
+        g2_data: 38,
+    },
+    VersionSpec {
+        version: 14,
+        level: QrEccLevel::M,
+        total_codewords: 581,
+        ec_per_block: 24,
+        g1_blocks: 4,
+        g1_data: 40,
+        g2_blocks: 5,
+        g2_data: 41,
+    },
+    VersionSpec {
+        version: 15,
+        level: QrEccLevel::M,
+        total_codewords: 655,
+        ec_per_block: 24,
+        g1_blocks: 5,
+        g1_data: 41,
+        g2_blocks: 5,
+        g2_data: 42,
+    },
+    VersionSpec {
+        version: 16,
+        level: QrEccLevel::M,
+        total_codewords: 733,
+        ec_per_block: 28,
+        g1_blocks: 7,
+        g1_data: 45,
+        g2_blocks: 3,
+        g2_data: 46,
+    },
+    VersionSpec {
+        version: 17,
+        level: QrEccLevel::M,
+        total_codewords: 815,
+        ec_per_block: 28,
+        g1_blocks: 10,
+        g1_data: 46,
+        g2_blocks: 1,
+        g2_data: 47,
+    },
+    VersionSpec {
+        version: 18,
+        level: QrEccLevel::M,
+        total_codewords: 901,
+        ec_per_block: 26,
+        g1_blocks: 9,
+        g1_data: 43,
+        g2_blocks: 4,
+        g2_data: 44,
+    },
+    VersionSpec {
+        version: 19,
+        level: QrEccLevel::M,
+        total_codewords: 991,
+        ec_per_block: 26,
+        g1_blocks: 3,
+        g1_data: 44,
+        g2_blocks: 11,
+        g2_data: 45,
+    },
+    VersionSpec {
+        version: 20,
+        level: QrEccLevel::M,
+        total_codewords: 1085,
+        ec_per_block: 26,
+        g1_blocks: 3,
+        g1_data: 41,
+        g2_blocks: 13,
+        g2_data: 42,
+    },
 ];
 
 const VERSION_SPECS_L_HIGH: [VersionSpec; 5] = [
-    VersionSpec { version: 16, level: QrEccLevel::L, total_codewords: 733, ec_per_block: 24, g1_blocks: 5, g1_data: 98, g2_blocks: 1, g2_data: 99 },
-    VersionSpec { version: 17, level: QrEccLevel::L, total_codewords: 815, ec_per_block: 28, g1_blocks: 1, g1_data: 107, g2_blocks: 5, g2_data: 108 },
-    VersionSpec { version: 18, level: QrEccLevel::L, total_codewords: 901, ec_per_block: 30, g1_blocks: 5, g1_data: 120, g2_blocks: 1, g2_data: 121 },
-    VersionSpec { version: 19, level: QrEccLevel::L, total_codewords: 991, ec_per_block: 28, g1_blocks: 3, g1_data: 113, g2_blocks: 4, g2_data: 114 },
-    VersionSpec { version: 20, level: QrEccLevel::L, total_codewords: 1085, ec_per_block: 28, g1_blocks: 3, g1_data: 107, g2_blocks: 5, g2_data: 108 },
+    VersionSpec {
+        version: 16,
+        level: QrEccLevel::L,
+        total_codewords: 733,
+        ec_per_block: 24,
+        g1_blocks: 5,
+        g1_data: 98,
+        g2_blocks: 1,
+        g2_data: 99,
+    },
+    VersionSpec {
+        version: 17,
+        level: QrEccLevel::L,
+        total_codewords: 815,
+        ec_per_block: 28,
+        g1_blocks: 1,
+        g1_data: 107,
+        g2_blocks: 5,
+        g2_data: 108,
+    },
+    VersionSpec {
+        version: 18,
+        level: QrEccLevel::L,
+        total_codewords: 901,
+        ec_per_block: 30,
+        g1_blocks: 5,
+        g1_data: 120,
+        g2_blocks: 1,
+        g2_data: 121,
+    },
+    VersionSpec {
+        version: 19,
+        level: QrEccLevel::L,
+        total_codewords: 991,
+        ec_per_block: 28,
+        g1_blocks: 3,
+        g1_data: 113,
+        g2_blocks: 4,
+        g2_data: 114,
+    },
+    VersionSpec {
+        version: 20,
+        level: QrEccLevel::L,
+        total_codewords: 1085,
+        ec_per_block: 28,
+        g1_blocks: 3,
+        g1_data: 107,
+        g2_blocks: 5,
+        g2_data: 108,
+    },
 ];
 
 fn alignment_centers(version: usize) -> &'static [usize] {
@@ -278,7 +502,11 @@ fn encode_data_codewords(payload: &[u8], spec: VersionSpec) -> Vec<u8> {
     }
     let mut pad_idx = 0usize;
     while writer.bytes.len() < total_data {
-        let pad = if pad_idx.is_multiple_of(2) { 0xEC } else { 0x11 };
+        let pad = if pad_idx.is_multiple_of(2) {
+            0xEC
+        } else {
+            0x11
+        };
         writer.bytes.push(pad);
         pad_idx += 1;
     }
@@ -370,7 +598,11 @@ impl QrCanvas {
                 }
                 let dark = (0..=6).contains(&dr)
                     && (0..=6).contains(&dc)
-                    && (dr == 0 || dr == 6 || dc == 0 || dc == 6 || ((2..=4).contains(&dr) && (2..=4).contains(&dc)));
+                    && (dr == 0
+                        || dr == 6
+                        || dc == 0
+                        || dc == 6
+                        || ((2..=4).contains(&dr) && (2..=4).contains(&dc)));
                 self.set_func(rr as usize, cc as usize, dark);
             }
         }
@@ -843,10 +1075,7 @@ pub fn is_loopback_base_url(raw: &str) -> bool {
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))
         .unwrap_or(trimmed.as_str());
-    let authority = without_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
     let host = if authority.starts_with('[') {
         authority
             .find(']')
@@ -1044,9 +1273,13 @@ fn tailscale_probe_summary_ko(probe: &TailscaleVpnProbe) -> (String, Option<&'st
             probe.online_peer_count, probe.peer_count
         );
         let hint = if probe.peer_count == 0 {
-            Some("이 tailnet에 다른 기기가 없습니다. 휴대폰에 Tailscale을 설치하고 Mac과 같은 계정으로 로그인해 주세요.")
+            Some(
+                "이 tailnet에 다른 기기가 없습니다. 휴대폰에 Tailscale을 설치하고 Mac과 같은 계정으로 로그인해 주세요.",
+            )
         } else if probe.online_peer_count == 0 {
-            Some("온라인인 다른 기기가 없습니다. 휴대폰에서 Tailscale VPN이 켜져 있고 MagicDNS가 켜져 있는지 확인해 주세요.")
+            Some(
+                "온라인인 다른 기기가 없습니다. 휴대폰에서 Tailscale VPN이 켜져 있고 MagicDNS가 켜져 있는지 확인해 주세요.",
+            )
         } else {
             None
         };
@@ -1072,9 +1305,9 @@ pub fn tailscale_state_tone(state: TailscaleServeState) -> StatusTone {
         TailscaleServeState::PairedActive => StatusTone::Done,
         TailscaleServeState::ServeReady | TailscaleServeState::PairingOpen => StatusTone::Running,
         TailscaleServeState::Degraded => StatusTone::Failed,
-        TailscaleServeState::Checking | TailscaleServeState::Disabled | TailscaleServeState::Unknown => {
-            StatusTone::Idle
-        }
+        TailscaleServeState::Checking
+        | TailscaleServeState::Disabled
+        | TailscaleServeState::Unknown => StatusTone::Idle,
     }
 }
 
@@ -1144,7 +1377,9 @@ fn format_tailscale_raw_error_ko(raw: &str) -> String {
 
 fn format_pairing_issue_error_ko(raw: &str) -> String {
     match extract_error_code(raw) {
-        Some((code, msg)) if code.starts_with("tailscale_") => format_tailscale_error_ko(&code, &msg),
+        Some((code, msg)) if code.starts_with("tailscale_") => {
+            format_tailscale_error_ko(&code, &msg)
+        }
         _ => raw.to_string(),
     }
 }
@@ -1171,7 +1406,8 @@ pub struct RevokeDeviceUpdate {
     pub vpn_probe: Option<TailscaleVpnProbe>,
 }
 
-pub type MobilePairingClickProbe = Rc<dyn Fn(&mut MobilePairingView, &mut Context<MobilePairingView>)>;
+pub type MobilePairingClickProbe =
+    Rc<dyn Fn(&mut MobilePairingView, &mut Context<MobilePairingView>)>;
 
 /// Measured GPUI/Taffy layout snapshot emitted by [`MobilePairingView`] during prepaint.
 #[derive(Clone, Default)]
@@ -1184,12 +1420,14 @@ pub struct MobilePairingMeasuredBounds {
     pub sas_row_children: Vec<Bounds<Pixels>>,
     pub issuance_action_buttons: Vec<Bounds<Pixels>>,
     pub tailscale_toggle_btn_bounds: Option<Bounds<Pixels>>,
+    pub sim_link_btn_bounds: Option<Bounds<Pixels>>,
     pub scope_caption_bounds: Option<Bounds<Pixels>>,
     pub rendered_scope_caption: Option<String>,
     pub device_row_children: Vec<Vec<Bounds<Pixels>>>,
     pub device_meta_bounds: Vec<Bounds<Pixels>>,
     pub device_meta_texts: Vec<String>,
     pub tailscale_toggle_click: Option<MobilePairingClickProbe>,
+    pub sim_link_click: Option<MobilePairingClickProbe>,
 }
 
 impl std::fmt::Debug for MobilePairingMeasuredBounds {
@@ -1206,6 +1444,7 @@ impl std::fmt::Debug for MobilePairingMeasuredBounds {
                 "tailscale_toggle_btn_bounds",
                 &self.tailscale_toggle_btn_bounds,
             )
+            .field("sim_link_btn_bounds", &self.sim_link_btn_bounds)
             .field("scope_caption_bounds", &self.scope_caption_bounds)
             .field("rendered_scope_caption", &self.rendered_scope_caption)
             .field("device_row_children", &self.device_row_children)
@@ -1214,6 +1453,10 @@ impl std::fmt::Debug for MobilePairingMeasuredBounds {
             .field(
                 "tailscale_toggle_click",
                 &self.tailscale_toggle_click.as_ref().map(|_| "<fn>"),
+            )
+            .field(
+                "sim_link_click",
+                &self.sim_link_click.as_ref().map(|_| "<fn>"),
             )
             .finish()
     }
@@ -1235,6 +1478,7 @@ pub struct MobilePairingCallbacks {
 }
 
 pub type ScopedTailscaleToggleCallback = Arc<dyn Fn(bool, MobileScope, u64) + Send + Sync>;
+pub type ScopedMobilePairCallback = Arc<dyn Fn(MobileScope, bool, u64) + Send + Sync>;
 pub type ScopedPairCallback = Arc<dyn Fn(MobileScope, u64) + Send + Sync>;
 
 /// Standalone GPUI modal view for mobile QR pairing, Tailscale ingress, and paired-device management.
@@ -1262,7 +1506,7 @@ pub struct MobilePairingView {
     pub(crate) scroll: ScrollHandle,
     callbacks: MobilePairingCallbacks,
     on_toggle_tailscale_scoped: Option<ScopedTailscaleToggleCallback>,
-    on_issue_mobile_pair_gen: Option<ScopedPairCallback>,
+    on_issue_mobile_pair_gen: Option<ScopedMobilePairCallback>,
     on_issue_tailscale_pair_gen: Option<ScopedPairCallback>,
     pub layout_observer: Option<MobilePairingBoundsObserver>,
 }
@@ -1319,7 +1563,7 @@ impl MobilePairingView {
     pub fn set_scoped_callbacks(
         &mut self,
         on_toggle_tailscale_scoped: Arc<dyn Fn(bool, MobileScope, u64) + Send + Sync>,
-        on_issue_mobile_pair_gen: Arc<dyn Fn(MobileScope, u64) + Send + Sync>,
+        on_issue_mobile_pair_gen: ScopedMobilePairCallback,
         on_issue_tailscale_pair_gen: Arc<dyn Fn(MobileScope, u64) + Send + Sync>,
     ) {
         self.on_toggle_tailscale_scoped = Some(on_toggle_tailscale_scoped);
@@ -1476,15 +1720,13 @@ impl MobilePairingView {
         }
         let prev_enabled = self.tailscale.as_ref().is_some_and(|s| s.enabled);
         let next_enabled = tailscale.as_ref().is_some_and(|s| s.enabled);
-        let prev_base = self
-            .tailscale
-            .as_ref()
-            .and_then(|s| s.base_url.as_deref());
+        let prev_base = self.tailscale.as_ref().and_then(|s| s.base_url.as_deref());
         let next_base = tailscale.as_ref().and_then(|s| s.base_url.as_deref());
         let prev_ingress = self.tailscale.as_ref().and_then(|s| s.ts_ingress_port);
         let next_ingress = tailscale.as_ref().and_then(|s| s.ts_ingress_port);
         let port_changed = self.network.port != 0 && self.network.port != network.port;
-        if (prev_enabled && (!next_enabled || prev_base != next_base || prev_ingress != next_ingress))
+        if (prev_enabled
+            && (!next_enabled || prev_base != next_base || prev_ingress != next_ingress))
             || port_changed
         {
             self.clear_active_issuance();
@@ -1671,7 +1913,11 @@ impl MobilePairingView {
     }
 
     /// Applies the result of revoking one or all paired devices.
-    pub fn apply_device_revoked(&mut self, res: Result<RevokeDeviceUpdate, String>, cx: &mut Context<Self>) {
+    pub fn apply_device_revoked(
+        &mut self,
+        res: Result<RevokeDeviceUpdate, String>,
+        cx: &mut Context<Self>,
+    ) {
         self.devices_busy = false;
         match res {
             Ok(update) => {
@@ -1730,6 +1976,7 @@ impl MobilePairingView {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let handler: MobilePairingClickProbe = Rc::new(on_click);
+        let probe_is_sim_link = id.as_ref() == "mobile-issue-sim-link";
         div()
             .id(id)
             .flex_shrink_0()
@@ -1746,12 +1993,18 @@ impl MobilePairingView {
             .whitespace_nowrap()
             .when(enabled, |d| {
                 if let Some(slot) = click_probe {
-                    slot.borrow_mut().tailscale_toggle_click = Some(Rc::clone(&handler));
+                    let mut guard = slot.borrow_mut();
+                    if probe_is_sim_link {
+                        guard.sim_link_click = Some(Rc::clone(&handler));
+                    } else {
+                        guard.tailscale_toggle_click = Some(Rc::clone(&handler));
+                    }
                 }
                 let on_click_handler = Rc::clone(&handler);
-                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                    on_click_handler(this, cx);
-                }))
+                d.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        on_click_handler(this, cx);
+                    }))
             })
             .when(!enabled, |d| d.opacity(0.45))
             .child(label)
@@ -1925,9 +2178,7 @@ impl MobilePairingView {
                 "수동 교환 코드 복사",
                 !expired,
                 palette,
-                |this, cx| {
-                    this.copy_active_issuance(IssuanceCopyTarget::ManualCode, cx)
-                },
+                |this, cx| this.copy_active_issuance(IssuanceCopyTarget::ManualCode, cx),
                 cx,
             ))
             .child(Self::render_pill_button(
@@ -2017,16 +2268,19 @@ impl MobilePairingView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let ts_enabled = self.tailscale.as_ref().is_some_and(|s| s.enabled);
+        let is_remote = self.network.remote;
         let is_busy = if ts_enabled {
             self.pair_busy || self.tailscale_busy
         } else {
             self.tailscale_busy || self.pair_busy
         };
-        let (action_bg, action_fg) = primary_action_style(palette, !is_busy);
+        let (action_bg, action_fg) = primary_action_style(palette, !is_busy && !is_remote);
         let on_issue = self.callbacks.on_issue_mobile_pair.clone();
         let on_toggle_ts = self.callbacks.on_toggle_tailscale.clone();
         let on_issue_gen = self.on_issue_mobile_pair_gen.clone();
         let on_toggle_ts_scoped = self.on_toggle_tailscale_scoped.clone();
+        let on_issue_sim_fallback = self.callbacks.on_issue_mobile_pair.clone();
+        let on_issue_gen_sim_fallback = self.on_issue_mobile_pair_gen.clone();
         let button_label = if !ts_enabled {
             if is_busy {
                 "연결 중…"
@@ -2043,18 +2297,14 @@ impl MobilePairingView {
 
         let scope_caption = self.active_scope_description();
 
-        let mut caption_wrap = div()
-            .w_full()
-            .min_w_0()
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg2))
-                    .child(scope_caption),
-            );
+        let mut caption_wrap = div().w_full().min_w_0().child(
+            div()
+                .w_full()
+                .text_size(px(type_scale::legacy::T11_5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg2))
+                .child(scope_caption),
+        );
         if let Some(slot) = measure_slot {
             let slot_caption = Rc::clone(slot);
             caption_wrap = caption_wrap.on_children_prepainted(move |children, _, _| {
@@ -2109,43 +2359,60 @@ impl MobilePairingView {
                                     .child("일회용 페어링 코드를 발급해 AgentFlow Mobile 앱에서 즉시 연결합니다."),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("mobile-issue-qr")
-                            .flex_shrink_0()
-                            .px(px(12.0))
-                            .py(px(7.0))
-                            .rounded(px(radius::MD))
-                            .bg(action_bg)
-                            .shadow(palette.lift_1())
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(action_fg)
-                            .whitespace_nowrap()
-                            .when(!is_busy, |d| {
-                                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                    if ts_enabled {
-                                        let req_gen = this.begin_local_pair_request(cx);
-                                        if let Some(cb) = on_issue_gen.as_ref() {
-                                            cb(ISSUED_PAIR_SCOPE, req_gen);
+                    .when(!is_remote, |row| {
+                        row.child(
+                            div()
+                                .id("mobile-issue-qr")
+                                .flex_shrink_0()
+                                .px(px(space::S3U))
+                                .py(px(space::legacy::PX7))
+                                .rounded(px(radius::MD))
+                                .bg(action_bg)
+                                .shadow(palette.lift_1())
+                                .text_size(px(type_scale::legacy::T11_5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(action_fg)
+                                .whitespace_nowrap()
+                                .when(!is_busy, |d| {
+                                    d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                        if ts_enabled {
+                                            let req_gen = this.begin_local_pair_request(cx);
+                                            if let Some(cb) = on_issue_gen.as_ref() {
+                                                cb(ISSUED_PAIR_SCOPE, false, req_gen);
+                                            } else {
+                                                on_issue(ISSUED_PAIR_SCOPE);
+                                            }
                                         } else {
-                                            on_issue(ISSUED_PAIR_SCOPE);
+                                            let req_gen = this.begin_tailscale_toggle(true, cx);
+                                            if let Some(cb) = on_toggle_ts_scoped.as_ref() {
+                                                cb(true, ISSUED_PAIR_SCOPE, req_gen);
+                                            } else {
+                                                on_toggle_ts(true);
+                                            }
                                         }
-                                    } else {
-                                        let req_gen = this.begin_tailscale_toggle(true, cx);
-                                        if let Some(cb) = on_toggle_ts_scoped.as_ref() {
-                                            cb(true, ISSUED_PAIR_SCOPE, req_gen);
-                                        } else {
-                                            on_toggle_ts(true);
-                                        }
-                                    }
-                                }))
-                            })
-                            .when(is_busy, |d| d.opacity(0.55))
-                            .child(button_label),
-                    ),
+                                    }))
+                                })
+                                .child(button_label),
+                        )
+                    }),
             )
             .child(caption_wrap);
+
+        if is_remote {
+            return section.child(
+                div()
+                    .w_full()
+                    .px(px(space::S3U))
+                    .py(px(space::S2_5U))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(type_scale::legacy::T11_5))
+                    .text_color(rgb(palette.fg3))
+                    .child("원격 기기에서는 보기만 가능합니다. 새 페어링 QR 발급과 연결 변경은 호스트에서 진행하세요."),
+            );
+        }
 
         match self.active_issuance.as_ref() {
             Some(PairingIssuance::LoopbackOnly(pair)) if !ts_enabled => {
@@ -2170,11 +2437,7 @@ impl MobilePairingView {
                     })
                     .is_some_and(|s| !s.trim().is_empty());
                 let https_disabled = pair.tailscale_https_enabled == Some(false)
-                    || self
-                        .tailscale
-                        .as_ref()
-                        .and_then(|t| t.https_serve_enabled)
-                        == Some(false)
+                    || self.tailscale.as_ref().and_then(|t| t.https_serve_enabled) == Some(false)
                     || self
                         .vpn_probe
                         .as_ref()
@@ -2260,20 +2523,61 @@ impl MobilePairingView {
                 } else {
                     "위 '휴대폰 연결 켜고 QR 만들기' 버튼을 누르면 보안 연결을 켠 뒤 바로 스캔할 수 있는 QR 코드가 만들어집니다."
                 };
-                section = section.child(
-                    div()
+                let mut empty_card = div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(space::S3U))
+                    .py(px(space::S2_5U))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(type_scale::legacy::T11_5))
+                            .text_color(rgb(palette.fg3))
+                            .child(empty_hint),
+                    );
+                if !ts_enabled {
+                    let mut sim_btn_wrap = div()
                         .w_full()
                         .min_w_0()
-                        .px(px(12.0))
-                        .py(px(10.0))
-                        .rounded(px(radius::LG))
-                        .bg(rgb(palette.sunk))
-                        .border_1()
-                        .border_color(rgba(palette.line))
-                        .text_size(px(11.5))
-                        .text_color(rgb(palette.fg3))
-                        .child(empty_hint),
-                );
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(Self::render_pill_button_with_probe(
+                            SharedString::from("mobile-issue-sim-link"),
+                            "시뮬레이터용 로컬 링크",
+                            !is_busy,
+                            palette,
+                            move |this, cx| {
+                                let req_gen = this.begin_local_pair_request(cx);
+                                if let Some(cb) = on_issue_gen_sim_fallback.as_ref() {
+                                    cb(ISSUED_PAIR_SCOPE, true, req_gen);
+                                } else {
+                                    on_issue_sim_fallback(ISSUED_PAIR_SCOPE);
+                                }
+                            },
+                            measure_slot,
+                            cx,
+                        ));
+                    if let Some(slot) = measure_slot {
+                        let slot_sim = Rc::clone(slot);
+                        sim_btn_wrap =
+                            sim_btn_wrap.on_children_prepainted(move |children, _, _| {
+                                slot_sim.borrow_mut().sim_link_btn_bounds =
+                                    children.first().copied();
+                            });
+                    }
+                    empty_card = empty_card.child(sim_btn_wrap);
+                }
+                section = section.child(empty_card);
             }
         }
 
@@ -2319,8 +2623,8 @@ impl MobilePairingView {
 
         let ts_status = self.tailscale.as_ref();
         let ts_enabled = ts_status.is_some_and(|s| s.enabled);
-        let ts_serve_ready = ts_enabled
-            && ts_status.is_some_and(|s| s.ok != Some(false) && s.last_error.is_none());
+        let ts_serve_ready =
+            ts_enabled && ts_status.is_some_and(|s| s.ok != Some(false) && s.last_error.is_none());
         let ts_available = ts_status.is_some_and(TailscaleStatus::is_available);
         let ts_state = ts_status
             .map(|s| s.state)
@@ -2346,7 +2650,8 @@ impl MobilePairingView {
             None => "Tailscale 상태를 확인하는 중입니다.".to_string(),
         };
 
-        let toggle_enabled = !self.tailscale_busy && ts_state != TailscaleServeState::Checking && ts_available;
+        let toggle_enabled =
+            !self.tailscale_busy && ts_state != TailscaleServeState::Checking && ts_available;
 
         let toggle_btn_wrap = {
             let mut wrap = div()
@@ -2497,12 +2802,7 @@ impl MobilePairingView {
                                         .child(ip.clone()),
                                 )
                             })
-                            .child(status_pill(
-                                palette,
-                                "●",
-                                probe_pill_label,
-                                probe_pill_tone,
-                            )),
+                            .child(status_pill(palette, "●", probe_pill_label, probe_pill_tone)),
                     )
                     .when_some(probe_hint, |row, hint| {
                         row.child(
@@ -2626,11 +2926,7 @@ impl MobilePairingView {
                     || p.connected
             });
         let step2_done = ts_enabled
-            || self
-                .tailscale
-                .as_ref()
-                .and_then(|s| s.https_serve_enabled)
-                == Some(true)
+            || self.tailscale.as_ref().and_then(|s| s.https_serve_enabled) == Some(true)
             || self
                 .vpn_probe
                 .as_ref()
@@ -2649,7 +2945,12 @@ impl MobilePairingView {
                 .child(if phone_confirmed {
                     status_pill(palette, "✓", "휴대폰 연결 확인됨", StatusTone::Done)
                 } else {
-                    status_pill(palette, "●", "Mac 준비됨 · 휴대폰 확인 전", StatusTone::Running)
+                    status_pill(
+                        palette,
+                        "●",
+                        "Mac 준비됨 · 휴대폰 확인 전",
+                        StatusTone::Running,
+                    )
                 })
                 .child(Self::render_pill_button(
                     SharedString::from("mobile-setup-guide-toggle"),
@@ -2742,7 +3043,11 @@ impl MobilePairingView {
                 ),
                 Self::render_pill_button(
                     SharedString::from("mobile-guide-recheck"),
-                    if self.loading { "확인 중…" } else { "다시 확인" },
+                    if self.loading {
+                        "확인 중…"
+                    } else {
+                        "다시 확인"
+                    },
                     !self.loading,
                     palette,
                     move |this, cx| {
@@ -2818,17 +3123,23 @@ impl MobilePairingView {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let addresses: &[NetworkAddress] = if self.network.enabled {
-            &self.network.addresses
-        } else if !self.network.candidates.is_empty() {
-            &self.network.candidates
-        } else {
-            &self.network.addresses
-        };
+        let ts_enabled = self.tailscale.as_ref().is_some_and(|s| s.enabled);
+        let network_listening = self.network.listening == NetworkListeningMode::Network
+            || self.network.enabled
+            || ts_enabled;
+        let addresses: &[NetworkAddress] =
+            if (self.network.enabled || network_listening) && !self.network.addresses.is_empty() {
+                &self.network.addresses
+            } else if !self.network.candidates.is_empty() {
+                &self.network.candidates
+            } else {
+                &self.network.addresses
+            };
 
-        let listening_label = match self.network.listening {
-            NetworkListeningMode::Network if self.network.enabled => "네트워크 열림",
-            _ => "로컬 전용 (127.0.0.1)",
+        let listening_label = if network_listening {
+            "네트워크 열림"
+        } else {
+            "로컬 전용 (127.0.0.1)"
         };
         let password_label = if self.network.password_set {
             "비밀번호 설정됨"
@@ -2841,11 +3152,13 @@ impl MobilePairingView {
             .min_w_0()
             .flex()
             .flex_wrap()
-            .gap(px(8.0));
+            .gap(px(space::S2U));
 
         for (ix, addr) in addresses.iter().enumerate() {
             let url_copy = addr.url.clone();
-            let live = self.network.enabled || addr.kind == NetworkAddressKind::Local;
+            let live = self.network.enabled
+                || addr.kind == NetworkAddressKind::Local
+                || (addr.kind == NetworkAddressKind::Vpn && ts_enabled);
             cards = cards.child(
                 div()
                     .id(SharedString::from(format!("net-addr-{ix}")))
@@ -2943,7 +3256,7 @@ impl MobilePairingView {
                                 palette,
                                 "●",
                                 listening_label,
-                                if self.network.enabled {
+                                if network_listening {
                                     StatusTone::Done
                                 } else {
                                     StatusTone::Idle
@@ -3026,21 +3339,11 @@ impl MobilePairingView {
                             .child(display_name),
                     )
                     .when(device.current, |row| {
-                        row.child(status_pill(
-                            palette,
-                            "●",
-                            "현재 기기",
-                            StatusTone::Done,
-                        ))
+                        row.child(status_pill(palette, "●", "현재 기기", StatusTone::Done))
                     })
                     .child(render_device_scope_pill(palette, device.scope.as_deref()))
                     .when(device.biometric_key_registered, |row| {
-                        row.child(status_pill(
-                            palette,
-                            "✓",
-                            "생체인증",
-                            StatusTone::Done,
-                        ))
+                        row.child(status_pill(palette, "✓", "생체인증", StatusTone::Done))
                     }),
             )
             .child(
@@ -3080,30 +3383,35 @@ impl MobilePairingView {
             .justify_between()
             .gap(px(10.0))
             .child(info_col)
-            .child(
-                div()
-                    .id(SharedString::from(format!("mobile-revoke-device-{ix}")))
-                    .flex_shrink_0()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(radius::MD))
-                    .bg(danger_bg)
-                    .border_1()
-                    .border_color(danger_border)
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(danger_fg)
-                    .whitespace_nowrap()
-                    .when(!self.devices_busy, |d| {
-                        d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                            this.devices_busy = true;
-                            cx.notify();
-                            on_revoke(dev_id.clone());
-                        }))
-                    })
-                    .when(self.devices_busy, |d| d.opacity(0.45))
-                    .child("연결 해제"),
-            );
+            .when(!self.network.remote, |row| {
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("mobile-revoke-device-{ix}")))
+                        .flex_shrink_0()
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX5))
+                        .rounded(px(radius::MD))
+                        .bg(danger_bg)
+                        .border_1()
+                        .border_color(danger_border)
+                        .text_size(px(type_scale::legacy::T11_5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(danger_fg)
+                        .whitespace_nowrap()
+                        .when(!self.devices_busy, |d| {
+                            d.cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.devices_busy = true;
+                                    cx.notify();
+                                    on_revoke(dev_id.clone());
+                                }))
+                        })
+                        .when(self.devices_busy, |d| {
+                            d.bg(rgb(palette.s2)).text_color(rgb(palette.text_disabled))
+                        })
+                        .child("연결 해제"),
+                )
+            });
 
         if let Some(slot) = measure_slot {
             let slot_row = Rc::clone(slot);
@@ -3166,7 +3474,7 @@ impl MobilePairingView {
                                     .child("페어링된 모바일 앱과 원격 세션을 개별 또는 일괄 해제할 수 있습니다."),
                             ),
                     )
-                    .when(count > 0, |header| {
+                    .when(count > 0 && !self.network.remote, |header| {
                         header.child(
                             div()
                                 .id("mobile-revoke-all-devices")
@@ -3396,22 +3704,23 @@ impl Render for MobilePairingView {
             );
         }
 
-        let shared_measure = self
-            .layout_observer
-            .as_ref()
-            .map(|_| Rc::new(std::cell::RefCell::new(MobilePairingMeasuredBounds::default())));
+        let shared_measure = self.layout_observer.as_ref().map(|_| {
+            Rc::new(std::cell::RefCell::new(
+                MobilePairingMeasuredBounds::default(),
+            ))
+        });
 
         body_col = body_col
-            .child(self.render_local_pairing_section(palette, now_secs, shared_measure.as_ref(), cx))
-            .child(self.render_tailscale_section(palette, shared_measure.as_ref(), cx))
-            .child(self.render_setup_guide_card(palette, cx))
-            .child(self.render_network_addresses_section(palette, cx))
-            .child(self.render_devices_section(
+            .child(self.render_local_pairing_section(
                 palette,
                 now_secs,
                 shared_measure.as_ref(),
                 cx,
-            ));
+            ))
+            .child(self.render_tailscale_section(palette, shared_measure.as_ref(), cx))
+            .child(self.render_setup_guide_card(palette, cx))
+            .child(self.render_network_addresses_section(palette, cx))
+            .child(self.render_devices_section(palette, now_secs, shared_measure.as_ref(), cx));
 
         if let Some(ref slot) = shared_measure {
             let slot_sections = Rc::clone(slot);
@@ -3531,8 +3840,11 @@ mod tests {
         for (top, left) in [(0, 0), (0, qr.size - 7), (qr.size - 7, 0)] {
             for r in 0..7 {
                 for c in 0..7 {
-                    let expected =
-                        r == 0 || r == 6 || c == 0 || c == 6 || ((2..=4).contains(&r) && (2..=4).contains(&c));
+                    let expected = r == 0
+                        || r == 6
+                        || c == 0
+                        || c == 6
+                        || ((2..=4).contains(&r) && (2..=4).contains(&c));
                     assert_eq!(qr.get(top + r, left + c), expected);
                 }
             }
@@ -3559,13 +3871,19 @@ mod tests {
         let base = parse_rfc3339_unix_secs("2026-11-30T00:00:00.000Z").expect("base ts");
         let exp = "2026-11-30T00:02:05.000Z";
         let exp_secs = parse_rfc3339_unix_secs(exp);
-        assert_eq!(format_remaining_ttl_ko(exp_secs, base), "남은 유효 시간 2분 05초");
+        assert_eq!(
+            format_remaining_ttl_ko(exp_secs, base),
+            "남은 유효 시간 2분 05초"
+        );
         assert_eq!(
             format_remaining_ttl_ko(exp_secs, base + 125),
             "만료됨 · 새 QR을 발급하세요"
         );
         assert_eq!(format_remaining_ttl_ko(None, base), "유효 시간 확인 불가");
-        assert_eq!(format_relative_time_ko("2026-11-30T00:00:00.000Z", base + 180), "3분 전");
+        assert_eq!(
+            format_relative_time_ko("2026-11-30T00:00:00.000Z", base + 180),
+            "3분 전"
+        );
         assert_eq!(
             parse_device_display_name(
                 "Mozilla/5.0 (iPhone; CPU iPhone OS 19_1 like Mac OS X) Safari/605.1.15"
@@ -3614,7 +3932,8 @@ mod tests {
         assert!(format_tailscale_error_ko("tailscale_needs_login", "").contains("로그인"));
         assert!(format_tailscale_error_ko("tailscale_not_running", "").contains("켜지지"));
         assert!(
-            format_tailscale_error_ko("tailscale_https_disabled", "").contains("HTTPS Certificates")
+            format_tailscale_error_ko("tailscale_https_disabled", "")
+                .contains("HTTPS Certificates")
         );
         assert!(format_tailscale_error_ko("tailscale_magicdns_missing", "").contains("MagicDNS"));
         assert!(format_tailscale_error_ko("tailscale_route_in_use", "").contains("443"));
@@ -3795,7 +4114,11 @@ mod tests {
             ),
             Err(IssuanceBuildError::MissingPairUri)
         );
-        assert!(IssuanceBuildError::MissingPairUri.message_ko().contains("연결 링크"));
+        assert!(
+            IssuanceBuildError::MissingPairUri
+                .message_ko()
+                .contains("연결 링크")
+        );
     }
 
     #[test]

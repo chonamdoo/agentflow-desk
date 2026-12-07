@@ -638,6 +638,16 @@ mod tests {
                 Some(json!({ "kind": "text", "x": null, "y": null, "text": "테스트" })),
                 json!({ "ok": true }),
             ),
+            Exchange::json(
+                "POST /api/qa/mobile/devices/ios/test-sim/input",
+                Some(json!({ "kind": "tap", "x": 100.0, "y": 200.0, "text": null })),
+                json!({ "ok": true }),
+            ),
+            Exchange::json(
+                "POST /api/qa/mobile/devices/ios/test-sim/input",
+                Some(json!({ "kind": "text", "x": null, "y": null, "text": "hello" })),
+                json!({ "ok": true }),
+            ),
         ])
         .await;
 
@@ -669,6 +679,28 @@ mod tests {
             assert!(
                 client
                     .send_qa_mobile_input(QaPlatform::Android, "local:123", &input)
+                    .await
+                    .unwrap()
+                    .ok
+            );
+        }
+        for input in [
+            QaMobileInput {
+                kind: QaMobileInputKind::Tap,
+                x: Some(100.0),
+                y: Some(200.0),
+                text: None,
+            },
+            QaMobileInput {
+                kind: QaMobileInputKind::Text,
+                x: None,
+                y: None,
+                text: Some("hello".to_string()),
+            },
+        ] {
+            assert!(
+                client
+                    .send_qa_mobile_input(QaPlatform::Ios, "test-sim", &input)
                     .await
                     .unwrap()
                     .ok
