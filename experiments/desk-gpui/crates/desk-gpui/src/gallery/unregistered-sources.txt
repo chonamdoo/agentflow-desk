@@ -1,8 +1,2 @@
-automations_pane.rs
-inbox_pane.rs
 limit_switch_modal.rs
 main.rs
-media_preview.rs
-reports_pane.rs
-schedule_pane.rs
-theme.rs

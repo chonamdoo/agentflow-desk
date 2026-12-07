@@ -10,7 +10,6 @@ gpui GET /api/qa/mobile/devices/{param}/{param}/screenshot | unguarded_capabilit
 gpui GET /api/voice/local | unguarded_capability:voice.local_stt
 gpui GET /api/voice/voices | unguarded_capability:voice.speech
 gpui PATCH /api/bots/{param}/workflows/{param} | unguarded_capability:bots.workflow_definitions
-gpui POST /api/automations/import | unguarded_capability:automations.import
 gpui POST /api/bots/tickets/biometric-challenge | unguarded_capability:mobile.biometric
 gpui POST /api/bots/{param}/workflows/{param}/run | unguarded_capability:bots.workflow_definitions
 gpui POST /api/computer/permissions/open | unguarded_capability:bots.computer_control
@@ -33,7 +32,6 @@ web DELETE /api/bots/{param}/workflows/{param} | unguarded_capability:bots.workf
 web DELETE /api/voice/local/models/{param} | unguarded_capability:voice.local_stt
 web GET /api/automations/templates | unguarded_capability:automations.templates
 web GET /api/automations/upcoming | unguarded_capability:automations.upcoming
-web GET /api/bots/library | unguarded_capability:bots.library_index
 web GET /api/oncall/repro-runs | unguarded_capability:oncall.repro
 web GET /api/projects/{param}/factory/scout | unrouted_404
 web GET /api/projects/{param}/factory/tick | unrouted_404
@@ -42,10 +40,6 @@ web GET /api/setup/claude-sdk | unguarded_capability:setup.claude_sdk
 web GET /api/voice/local | unguarded_capability:voice.local_stt
 web GET /api/voice/voices | unguarded_capability:voice.speech
 web PATCH /api/bots/{param}/workflows/{param} | unguarded_capability:bots.workflow_definitions
-web POST /api/automations/import | unguarded_capability:automations.import
-web POST /api/automations/import/link | unguarded_capability:automations.import
-web POST /api/automations/import/preview | unguarded_capability:automations.import
-web POST /api/automations/reload | unguarded_capability:automations.import
 web POST /api/bots/{param}/onboarding/first-chat/accept | unguarded_capability:bots.onboarding
 web POST /api/bots/{param}/workflows/{param}/run | unguarded_capability:bots.workflow_definitions
 web POST /api/images/test | unguarded_capability:images.connection_test
