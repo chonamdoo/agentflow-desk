@@ -197,6 +197,8 @@ pub struct TouchGitCommit {
 pub struct FakeControl {
     pub update_script: Option<Vec<FakeScriptRule>>,
     pub af_board_mode: Option<String>,
+    pub af_cost_usd: Option<f64>,
+    pub af_cost_unknown: Option<bool>,
     pub gh_issues: Option<Vec<Value>>,
     pub gh_prs: Option<Vec<Value>>,
     pub touch_git_commit: Option<TouchGitCommit>,
@@ -207,6 +209,8 @@ impl FakeControl {
     pub fn is_empty(&self) -> bool {
         self.update_script.is_none()
             && self.af_board_mode.is_none()
+            && self.af_cost_usd.is_none()
+            && self.af_cost_unknown.is_none()
             && self.gh_issues.is_none()
             && self.gh_prs.is_none()
             && self.touch_git_commit.is_none()
@@ -431,6 +435,9 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
                     .af_board_mode
                     .as_deref()
                     .is_some_and(|m| !matches!(m, "empty" | "live" | "done" | "aborted"))
+                || fc
+                    .af_cost_usd
+                    .is_some_and(|usd| !usd.is_finite() || usd < 0.0)
             {
                 return Err(format!("step '{}' invalid fakeControl", st.id));
             }
@@ -569,6 +576,12 @@ mod tests {
         let mut bad_mode = base_doc();
         bad_mode["steps"][0]["fakeControl"] = json!({"afBoardMode": "bogus"});
         assert!(chk(bad_mode).is_err());
+        let mut bad_cost = base_doc();
+        bad_cost["steps"][0]["fakeControl"] = json!({"afCostUsd": -0.5});
+        assert!(chk(bad_cost).is_err());
+        let mut ok_cost = base_doc();
+        ok_cost["steps"][0]["fakeControl"] = json!({"afCostUsd": 22.5, "afCostUnknown": false});
+        assert!(chk(ok_cost).is_ok());
         let mut ok_bot_run = base_doc();
         ok_bot_run["steps"][0]["api"] = json!({"method": "POST", "path": "/api/bots/b/routines/r/run", "expectStatus": 201, "waitTerminal": "botRun"});
         assert!(chk(ok_bot_run).is_ok());
