@@ -3734,7 +3734,7 @@ async fn execute_room_chain(
                             .await
                             {
                                 Ok(reopened) => {
-                                    let _ = activity_tx.send_modify(|n| *n = n.wrapping_add(1));
+                                    activity_tx.send_modify(|n| *n = n.wrapping_add(1));
                                     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                                     expected_chain_id =
                                         reopened["activeChainId"].as_str().map(ToString::to_string);
@@ -3837,7 +3837,7 @@ async fn execute_room_chain(
                         })
                         .await
                         {
-                            let _ = activity_tx.send_modify(|n| *n = n.wrapping_add(1));
+                            activity_tx.send_modify(|n| *n = n.wrapping_add(1));
                             sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                             expected_chain_id = reopened
                                 .pointer("/room/activeChainId")
