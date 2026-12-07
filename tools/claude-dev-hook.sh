@@ -48,7 +48,7 @@ PORCELAIN=$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null || true)
 if [ -n "$PORCELAIN" ]; then
   CHECKED=""
   for area in server-rs app experiments/desk-gpui mobile; do
-    if printf '%s\n' "$PORCELAIN" | grep -q -E "^.. (\"?${area}/)" && [ -f "$REPO_ROOT/$area/AGENTS.md" ]; then
+    if printf '%s\n' "$PORCELAIN" | grep -q -E "^.. (\"?${area}/|.* -> \"?${area}/)" && [ -f "$REPO_ROOT/$area/AGENTS.md" ]; then
       if [ -z "$CHECKED" ]; then
         CHECKED="$area/AGENTS.md"
       else
