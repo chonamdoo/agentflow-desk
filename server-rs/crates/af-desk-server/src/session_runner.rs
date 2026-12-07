@@ -690,7 +690,7 @@ fn parse_session_mode_and_lens_from_record(
     Ok((mode, lens))
 }
 
-fn is_everyday_session_record(session: &SessionRecord) -> bool {
+pub(crate) fn is_everyday_session_record(session: &SessionRecord) -> bool {
     parse_session_mode_and_lens_from_record(session)
         .ok()
         .is_some_and(|(mode, _)| mode.is_some_and(SessionModeKind::is_everyday))
@@ -6334,6 +6334,13 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 return;
             }
         };
+        crate::routes_batch3::derived_sessions::ensure_baseline_git_checkpoint(
+            &db,
+            &realtime,
+            &session,
+            Path::new(&preferred_cwd),
+        )
+        .await;
         let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(&preferred_cwd))
         {
             Ok(cli) => cli,
@@ -7580,6 +7587,14 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     )
                     .await;
                     if committed && identity_matches {
+                        crate::routes_batch3::derived_sessions::capture_git_checkpoint_for_turn(
+                            &db,
+                            &realtime,
+                            &session,
+                            Path::new(&preferred_cwd),
+                            Some(&turn_id),
+                        )
+                        .await;
                         let d_args = (
                             session.id.clone(),
                             provider.id().to_string(),

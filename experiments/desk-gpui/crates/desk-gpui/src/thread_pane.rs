@@ -1376,6 +1376,7 @@ type ModelChangeHandler = Arc<dyn Fn(Option<String>, ModelSelection) + Send + Sy
 #[derive(Default)]
 struct ThreadModelPickerController {
     on_change_model: Option<ModelChangeHandler>,
+    provider_registry: desk_protocol::ProviderRegistry,
     picker_providers: Vec<PickerProvider>,
     model_selection: Option<ModelSelection>,
     model_picker_open: bool,
@@ -1384,6 +1385,12 @@ struct ThreadModelPickerController {
 }
 
 impl ThreadModelPickerController {
+    fn selected_provider_supports_read_only(&self) -> bool {
+        self.model_selection
+            .as_ref()
+            .is_none_or(|sel| self.provider_registry.supports_read_only(&sel.provider))
+    }
+
     fn set_state(
         &mut self,
         providers: Vec<PickerProvider>,
@@ -2824,6 +2831,17 @@ impl ThreadPane {
         self.reset_mention_nav();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
+    }
+
+    pub fn set_provider_registry(
+        &mut self,
+        registry: desk_protocol::ProviderRegistry,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model_picker.provider_registry != registry {
+            self.model_picker.provider_registry = registry;
+            cx.notify();
+        }
     }
 
     pub fn set_model_picker_state(
@@ -6549,6 +6567,24 @@ impl Render for ThreadPane {
                                 })
                             })
                             .when(
+                                !self.model_picker.selected_provider_supports_read_only(),
+                                |d| {
+                                    d.child(
+                                        div()
+                                            .id("thread-read-only-unsupported-badge")
+                                            .flex_shrink_0()
+                                            .child(status_badge(
+                                                palette,
+                                                StatusBadgeSpec {
+                                                    glyph: "!",
+                                                    label: crate::model_picker::READ_ONLY_UNSUPPORTED_BADGE_KO,
+                                                    tone: StatusTone::Needs,
+                                                },
+                                            )),
+                                    )
+                                },
+                            )
+                            .when(
                                 !self.model_picker.picker_providers.is_empty()
                                     || self.model_picker.model_selection.is_some(),
                                 |d| {
@@ -10162,6 +10198,41 @@ mod tests {
             controller.model_picker_tab_provider.as_deref(),
             Some("claude")
         );
+
+        controller.provider_registry = desk_protocol::ProviderRegistry::new(vec![
+            desk_protocol::ProviderDescriptorDto {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                enabled: true,
+                capabilities: desk_protocol::ProviderCapabilitiesDto {
+                    read_only: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                enabled: true,
+                capabilities: desk_protocol::ProviderCapabilitiesDto {
+                    read_only: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ]);
+        controller.model_selection = Some(ModelSelection {
+            provider: "agy".to_string(),
+            model: Some("gemini-4-carbon-medium".to_string()),
+            effort: None,
+        });
+        assert!(!controller.selected_provider_supports_read_only());
+        controller.model_selection = Some(ModelSelection {
+            provider: "claude".to_string(),
+            model: Some("opus".to_string()),
+            effort: None,
+        });
+        assert!(controller.selected_provider_supports_read_only());
     }
 
     #[test]

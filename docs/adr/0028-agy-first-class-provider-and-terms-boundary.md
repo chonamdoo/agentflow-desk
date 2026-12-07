@@ -3,7 +3,7 @@
 - **상태**: 채택 (Accepted)
 - **날짜**: 2026-12-05 (2026-12-06 개정: §26.7 T4 opt-in 예외 및 Class B B9 추가)
 - **적용 범위**: `server-rs` (`af-desk-server`, `af-desk-db`), GPUI·Web의 시작 창·리뷰 패널·계정 전환 설정/UI(`desk-protocol`, `desk-gpui`, `app/packages/contracts`, `app/apps/web`), 모바일 설정(`mobile` Android·iOS), `af` 코어와의 계약(`CONTRACTS.md` §3.4, §14, §18.1, §26.2, §26.6, §26.7)
-- **관련 ADR**: [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0011`](0011-agy-routing-through-per-turn-desk-mcp-tools.md), [`ADR-0013`](0013-provider-adapter-interface-and-registry.md), [`ADR-0023`](0023-large-codebase-context-scoping-and-harness-boundaries.md), [`ADR-0024`](0024-scoped-bot-workspace-write.md)
+- **관련 ADR**: [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0011`](0011-agy-routing-through-per-turn-desk-mcp-tools.md), [`ADR-0013`](0013-provider-adapter-interface-and-registry.md), [`ADR-0023`](0023-large-codebase-context-scoping-and-harness-boundaries.md), [`ADR-0024`](0024-scoped-bot-workspace-write.md), [`ADR-0027`](0027-desk-capability-flags-and-fail-closed-gate.md)
 - **설계 근거**: `design/SPEC/notes/agy-integration-tos-2026-12.md` (결정 기록 §17)
 
 **결정 한 줄:** `agy`를 `claude`, `codex`와 같은 급의 프로바이더로 두고 코딩 워커, 리뷰어, 봇, 세션에 쓰되, 모든 에이전트 실행은 수정하지 않은 `agy acp` 한 경로로 하고, 약관이 금지한 자격 증명의 런타임 밖 사용, 모델 프록시, 이용권 공유는 코드와 CI 검사로 막는다.
@@ -73,7 +73,7 @@
 | 응답 글로 실행을 정하지 않는 규칙 (T3) | ADR-0011, `agy_routing.rs` |
 | 구독 프로바이더의 소유자 전용 실행, 프로바이더별 계정 자동 전환 opt-in 관문(기본 OFF)·소진 시 즉시 중단·CLI 파일 비접근 (T4, T1) | `af-desk-db/src/write_bots.rs:1457-1499`, `af-desk-db/src/settings.rs`, `session_runner.rs`, `bot_chat_runner.rs:3572,4486,4699,5132` |
 | af의 OS 샌드박스 프로필, 호출자 HOME의 열거 집합, 그룹 정지, 빌드 게이트 | af 코어 (정본 §8.1) |
-| 기능 표지의 관문과 거절 응답 | ADR-0027 §3 (병합되면) |
+| 기능 표지의 관문과 거절 응답 | ADR-0027 §3 |
 
 **Class B (지울 수 있음).**
 

@@ -108,6 +108,12 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "/api/mcp-marketplace/installs/inst-1/test",
         "mcp_marketplace.install_test",
     ),
+    (
+        "GET",
+        "/api/sessions/s-1/checkpoints",
+        "sessions.checkpoints",
+    ),
+    ("POST", "/api/sessions/s-1/restore", "sessions.checkpoints"),
     ("POST", "/api/sessions/s-1/side-chat", "sessions.side_chat"),
     (
         "POST",
@@ -171,12 +177,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "POST",
         "/api/bots/backups/restore",
         "bots.backup_restore",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/sessions/s-1/restore",
-        "sessions.checkpoints",
         "not_built",
     ),
     (
@@ -750,8 +750,8 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
     for (method, path, capability, reason) in [
         (
             "POST",
-            "/api/sessions/s-1/restore",
-            "sessions.checkpoints",
+            "/api/sessions/s-1/handoff",
+            "sessions.handoff",
             "not_built",
         ),
         (
