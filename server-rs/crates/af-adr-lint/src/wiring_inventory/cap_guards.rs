@@ -490,7 +490,7 @@ pub(super) fn add_sites(
     map.entry((file.into(), sym)).or_default().extend(sites);
 }
 
-pub(super) fn scope_assign(
+fn scope_assign(
     scopes: &mut [BTreeMap<String, Option<CapVal>>],
     name: String,
     val: Option<CapVal>,

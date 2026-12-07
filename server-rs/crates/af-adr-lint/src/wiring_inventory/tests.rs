@@ -1810,3 +1810,98 @@ export function SameLineSplit({ caps }: Props) {
         "same-line unguarded GET must fail via (line, offset)"
     );
 }
+
+#[test]
+fn cap_guard_web_r2_nullable_unavailable_and_namespace_barrel() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/apps/web/src/lib/api/terminal-api.ts".into(),
+        r#"
+export function runTerminal() {
+    return fetch("/api/terminal/run", { method: "POST" });
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/lib/api/index.ts".into(),
+        r#"
+export { runTerminal } from "./terminal-api";
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/Nullable.tsx".into(),
+        r#"
+import * as api from "@/lib/api";
+
+export function BadItemsNotUnavailable({ caps }: Props) {
+    const ok = caps?.items?.["terminal.pty"]?.state !== "unavailable";
+    return <div>{ok && <button onClick={() => api.runTerminal()} />}</div>;
+}
+
+export function BadItemsDisabledUnavailable({ caps }: Props) {
+    return (
+        <button
+            disabled={caps?.items?.["terminal.pty"]?.state === "unavailable"}
+            onClick={() => api.runTerminal()}
+        />
+    );
+}
+
+export function BadOptChainCapStateNotUnavailable({ caps }: Props) {
+    const ok = capabilityState(caps, "terminal.pty")?.state !== "unavailable";
+    return <div>{ok && <button onClick={() => api.runTerminal()} />}</div>;
+}
+
+export function GoodItemsEqAvailable({ caps }: Props) {
+    const ok = caps?.items?.["terminal.pty"]?.state === "available";
+    return <div>{ok && <button onClick={() => api.runTerminal()} />}</div>;
+}
+
+export function GoodCapStateNotUnavailable({ caps }: Props) {
+    const ok = capabilityState(caps, "terminal.pty").state !== "unavailable";
+    return <div>{ok && <button onClick={() => api.runTerminal()} />}</div>;
+}
+
+export function GoodItemsDisabledNotAvailable({ caps }: Props) {
+    return (
+        <button
+            disabled={caps?.items?.["terminal.pty"]?.state !== "available"}
+            onClick={() => api.runTerminal()}
+        />
+    );
+}
+"#
+        .into(),
+    );
+
+    let inv = analyze_sources_guard_inventory(&files).expect("analyze web r2");
+    let audit = inv.audit_endpoint("web", "POST", "/api/terminal/run", "terminal.pty");
+    for bad in [
+        "BadItemsNotUnavailable",
+        "BadItemsDisabledUnavailable",
+        "BadOptChainCapStateNotUnavailable",
+    ] {
+        assert!(
+            audit
+                .entry_reports
+                .iter()
+                .any(|r| r.entry.entry_symbol == bad && !r.guarded),
+            "{bad} must fail closed on nullable unavailable check: {audit:?}"
+        );
+    }
+    for good in [
+        "GoodItemsEqAvailable",
+        "GoodCapStateNotUnavailable",
+        "GoodItemsDisabledNotAvailable",
+    ] {
+        assert!(
+            audit
+                .entry_reports
+                .iter()
+                .any(|r| r.entry.entry_symbol == good && r.guarded),
+            "{good} must pass via barrel namespace import: {audit:?}"
+        );
+    }
+}

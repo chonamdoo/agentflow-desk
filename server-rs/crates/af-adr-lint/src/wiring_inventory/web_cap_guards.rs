@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::cap_guards::{
     Beh, CallTarget, CapRef, CapVal, Claim, FnKey, Site, Tracker, add_sites, disabled_claims,
-    scope_assign,
 };
 use super::web_extract::{
     Delims, WebTok, WebTokKind, call_open_after_callee, extract_web_calls_with_offsets,
@@ -220,6 +219,7 @@ fn analyze_web_file(
             lex: &pf.lex,
             imports: &imports,
             ns_imports: &ns_imports,
+            exports,
             scopes: vec![BTreeMap::new()],
             local_handlers: BTreeSet::new(),
             is_component,
@@ -582,6 +582,33 @@ fn parse_top_web_fn(toks: &[WebTok], mut k: usize) -> Option<(String, usize, usi
     None
 }
 
+#[derive(Debug, Clone)]
+enum WebVal {
+    Val(CapVal),
+    NullableState(CapRef),
+}
+
+impl WebVal {
+    fn into_cap(self) -> Option<CapVal> {
+        match self {
+            Self::Val(v) => Some(v),
+            Self::NullableState(_) => None,
+        }
+    }
+}
+
+fn web_scope_assign(
+    scopes: &mut [BTreeMap<String, Option<WebVal>>],
+    name: String,
+    val: Option<WebVal>,
+) {
+    if let Some(slot) = scopes.iter_mut().rev().find_map(|s| s.get_mut(&name)) {
+        *slot = val;
+    } else if let Some(top) = scopes.last_mut() {
+        top.insert(name, val);
+    }
+}
+
 struct WebCtx<'a> {
     tr: &'a mut Tracker,
     fns: &'a mut BTreeMap<FnKey, Vec<Site>>,
@@ -590,7 +617,8 @@ struct WebCtx<'a> {
     lex: &'a LexedFile,
     imports: &'a BTreeMap<String, FnKey>,
     ns_imports: &'a BTreeMap<String, String>,
-    scopes: Vec<BTreeMap<String, Option<CapVal>>>,
+    exports: &'a ExportGraph,
+    scopes: Vec<BTreeMap<String, Option<WebVal>>>,
     local_handlers: BTreeSet<String>,
     is_component: bool,
     is_jsx_file: bool,
@@ -623,10 +651,8 @@ impl WebCtx<'_> {
 
     fn emit_ns_web(&mut self, line: usize, ns: &str, member: &str) {
         if let Some(target_file) = self.ns_imports.get(ns) {
-            self.tr.emit(
-                line,
-                CallTarget::Fn(target_file.clone(), member.into(), false),
-            );
+            let (res_file, res_sym) = self.exports.resolve(target_file, member);
+            self.tr.emit(line, CallTarget::Fn(res_file, res_sym, false));
         }
     }
 
@@ -643,33 +669,39 @@ impl WebCtx<'_> {
     }
 
     fn eval_cap(&self, expr: &[WebTok]) -> Option<CapVal> {
+        self.eval_web(expr).and_then(WebVal::into_cap)
+    }
+
+    fn eval_web(&self, expr: &[WebTok]) -> Option<WebVal> {
         let toks = strip_outer_parens_and_ts(expr);
         if toks.is_empty() {
             return None;
         }
         if let Some((lhs, rhs)) = split_logical_last(toks, b'|') {
-            return CapVal::comb(true, self.eval_cap(lhs), self.eval_cap(rhs));
+            return CapVal::comb(true, self.eval_cap(lhs), self.eval_cap(rhs)).map(WebVal::Val);
         }
         if let Some((lhs, rhs)) = split_logical_last(toks, b'&') {
-            return CapVal::comb(false, self.eval_cap(lhs), self.eval_cap(rhs));
+            return CapVal::comb(false, self.eval_cap(lhs), self.eval_cap(rhs)).map(WebVal::Val);
         }
         if let Some((lhs, rhs, eq)) = split_equality(toks) {
             if let Some(val) = self.eval_state_eq(lhs, rhs, eq) {
-                return Some(val);
+                return Some(WebVal::Val(val));
             }
             if let Some(val) = self.eval_bool_eq(lhs, rhs, eq) {
-                return Some(val);
+                return Some(WebVal::Val(val));
             }
             return None;
         }
         if tok_punct(toks, 0, b'!') {
-            return CapVal::not(self.eval_cap(&toks[1..]));
+            return CapVal::not(self.eval_cap(&toks[1..])).map(WebVal::Val);
         }
         if tok_ident(toks, 0) == Some("Boolean")
             && let Some(open) = call_open_after_callee(toks, 0)
             && matching_delim(toks, open, b'(', b')') == Some(toks.len() - 1)
         {
-            return self.eval_cap(&toks[open + 1..toks.len() - 1]);
+            return self
+                .eval_cap(&toks[open + 1..toks.len() - 1])
+                .map(WebVal::Val);
         }
         if let Some(val) = match_ts_cap_expr(toks) {
             return Some(val);
@@ -697,10 +729,19 @@ impl WebCtx<'_> {
         if es.len() >= 2
             && tok_ident(es, es.len() - 1) == Some("state")
             && is_member_dot(es, es.len() - 2)
-            && let Some(CapVal::State(cap)) = self.eval_cap(&es[..es.len() - 2])
             && let Some(lit) = str_lit(l)
             && matches!(lit.as_str(), "available" | "unavailable")
         {
+            let is_opt_chain = matches!(es[es.len() - 2].kind, WebTokKind::OptChain);
+            let recv = self.eval_web(&es[..es.len() - 2])?;
+            let (cap, nullable) = match recv {
+                WebVal::Val(CapVal::State(cap)) => (cap, is_opt_chain),
+                WebVal::NullableState(cap) => (cap, true),
+                WebVal::Val(CapVal::Bool(..)) => return None,
+            };
+            if nullable && lit == "unavailable" {
+                return None;
+            }
             return Some(CapVal::single(cap, (lit == "available") == eq));
         }
         None
@@ -774,9 +815,9 @@ impl WebCtx<'_> {
             {
                 let end = find_stmt_end(toks, i + 2);
                 let rhs = &toks[i + 2..end];
-                let val = self.eval_cap(rhs);
+                let val = self.eval_web(rhs);
                 self.scan_block_or_expr(rhs, false);
-                scope_assign(&mut self.scopes, name.into(), val);
+                web_scope_assign(&mut self.scopes, name.into(), val);
                 i = (end + usize::from(tok_punct(toks, end, b';'))).min(toks.len());
             } else if let Some(ns) = tok_ident(toks, i)
                 && !is_prop_access(toks, i)
@@ -884,7 +925,7 @@ impl WebCtx<'_> {
             return Some((stmt_end + usize::from(tok_punct(toks, stmt_end, b';'))).min(toks.len()));
         }
         let rhs = &toks[eq + 1..stmt_end];
-        let val = self.eval_cap(rhs);
+        let val = self.eval_web(rhs);
         self.scan_block_or_expr(rhs, false);
         if let Some(top) = self.scopes.last_mut() {
             top.insert(name.into(), val);
@@ -1030,7 +1071,7 @@ fn is_event_prop(attr: &str) -> bool {
     attr.starts_with("on") && attr.as_bytes().get(2).is_some_and(u8::is_ascii_uppercase)
 }
 
-fn match_ts_cap_expr(toks: &[WebTok]) -> Option<CapVal> {
+fn match_ts_cap_expr(toks: &[WebTok]) -> Option<WebVal> {
     if let Some(callee) = tok_ident(toks, 0)
         && let Some(open) = call_open_after_callee(toks, 0)
         && matching_delim(toks, open, b'(', b')') == Some(toks.len() - 1)
@@ -1043,9 +1084,9 @@ fn match_ts_cap_expr(toks: &[WebTok]) -> Option<CapVal> {
         });
         if let Some(cap_id) = cap_id {
             match callee {
-                "capabilityState" => return Some(CapVal::State(CapRef::Wire(cap_id))),
+                "capabilityState" => return Some(WebVal::Val(CapVal::State(CapRef::Wire(cap_id)))),
                 "isCapabilityAvailable" | "hasCapability" => {
-                    return Some(CapVal::single(CapRef::Wire(cap_id), true));
+                    return Some(WebVal::Val(CapVal::single(CapRef::Wire(cap_id), true)));
                 }
                 _ => {}
             }
@@ -1065,7 +1106,7 @@ fn match_ts_cap_expr(toks: &[WebTok]) -> Option<CapVal> {
             && let Some(close) = matching_delim(toks, k, b'[', b']')
             && close + 1 == toks.len()
         {
-            return str_lit(&toks[k + 1..close]).map(|w| CapVal::State(CapRef::Wire(w)));
+            return str_lit(&toks[k + 1..close]).map(|w| WebVal::NullableState(CapRef::Wire(w)));
         }
     }
     None
