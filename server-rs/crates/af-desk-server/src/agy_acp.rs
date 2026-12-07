@@ -1921,6 +1921,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             && !self.is_routing_permission(params)
             && !self.is_readonly_mcp_permission(params)
             && !self.is_session_work_items_mcp_permission(params)
+            && !self.is_skill_mcp_permission(params)
         {
             self.record_evidence(|ev| {
                 ev.permission_requests = ev.permission_requests.saturating_add(1);
