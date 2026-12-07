@@ -2,12 +2,12 @@ import type { AgentConfigScope, LoadedHooks, Session } from "@codeden/contracts"
 import { EditorView } from "@codemirror/view";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { formToHandler } from "@/components/agents/hook-form";
 import { HooksList } from "@/components/agents/hooks-list";
 import { McpServers } from "@/components/agents/mcp-servers";
 import { MemoryEditor, SkillsView } from "@/components/agents/memory-editor";
 import { PatchView } from "@/components/agents/patch-dialog";
 import { LoadedConfig } from "@/components/workbench/loaded-config";
+import { httpAgentConfigApi } from "@/lib/api/http-features";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { AgentsPage } from "@/routes/agents";
@@ -39,31 +39,15 @@ describe("McpServers", () => {
 });
 
 describe("HooksList", () => {
-  it("lists hooks by settings file and disables one after a diff preview", async () => {
+  it("lists hooks read-only by settings file without write actions", async () => {
     const client = createMockClient();
-    const diffHook = vi.spyOn(client.agentConfig, "diffHook");
-    const changeHook = vi.spyOn(client.agentConfig, "changeHook");
     renderWithClient(<HooksList projectId="p-storefront" />, client);
     expect(await screen.findByText("~/.claude/hooks/block-rm-rf.sh")).toBeTruthy();
     expect(screen.getByText("pnpm biome format --write")).toBeTruthy();
     expect(screen.getByText("Local (private)")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "Disable PreToolUse Bash" }));
-    await waitFor(() =>
-      expect(diffHook).toHaveBeenCalledWith(expect.objectContaining({ action: "disable" })),
-    );
-    const confirm = (await screen.findByRole("button", {
-      name: "Disable hook",
-    })) as HTMLButtonElement;
-    await waitFor(() => expect(confirm.disabled).toBe(false));
-    fireEvent.click(confirm);
-    await waitFor(() => expect(changeHook).toHaveBeenCalled());
-    // The change asks for this page's list back and shows it without another request.
-    expect(changeHook).toHaveBeenCalledWith(
-      expect.objectContaining({ action: "disable", listProjectId: "p-storefront" }),
-    );
-    expect(await screen.findByText("disabled")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Enable PreToolUse Bash" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Add hook/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Disable / })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Delete / })).toBeNull();
   });
 
   it("shows a file's disableAllHooks notice even when no hooks are listed", async () => {
@@ -86,100 +70,17 @@ describe("HooksList", () => {
     expect(screen.getByText(/This file sets disableAllHooks/)).toBeTruthy();
     expect(screen.getByText("C:\\Users\\you\\.claude\\settings.json")).toBeTruthy();
   });
-
-  it("keeps a handler's other fields when it is edited", () => {
-    const previous = {
-      type: "command",
-      command: "a.sh",
-      if: "Bash(git *)",
-      async: true,
-      timeout: 5,
-      custom: { keep: true },
-    };
-    const form = {
-      event: "PreToolUse",
-      matcher: "Bash",
-      type: "command" as const,
-      value: "b.sh",
-      timeout: "",
-    };
-    const edited = formToHandler(form, previous);
-    expect(edited).toEqual({
-      type: "command",
-      command: "b.sh",
-      if: "Bash(git *)",
-      async: true,
-      custom: { keep: true },
-    });
-    expect(Object.keys(formToHandler({ ...form, timeout: "9" }, previous))).toEqual(
-      Object.keys(previous),
-    );
-    // A new type drops only the old type's own fields (`command`, `async`); the rest stays.
-    expect(formToHandler({ ...form, type: "prompt", value: "Safe?" }, previous)).toEqual({
-      type: "prompt",
-      prompt: "Safe?",
-      if: "Bash(git *)",
-      custom: { keep: true },
-    });
-    // Prompt and agent share `prompt` and `model`, so switching between them keeps both.
-    const prompt = { type: "prompt", prompt: "Safe?", model: "haiku", statusMessage: "Checking" };
-    expect(
-      formToHandler({ ...form, type: "agent", value: "Safe?", timeout: "60" }, prompt),
-    ).toEqual({
-      type: "agent",
-      prompt: "Safe?",
-      model: "haiku",
-      statusMessage: "Checking",
-      timeout: 60,
-    });
-  });
 });
 
 describe("SkillsView", () => {
-  it("switches a skill off after a diff preview and shows it as off", async () => {
+  it("displays read-only skill visibility chips without switch controls", async () => {
     const client = createMockClient();
-    const diffSkillSwitch = vi.spyOn(client.agentConfig, "diffSkillSwitch");
-    const switchSkill = vi.spyOn(client.agentConfig, "switchSkill");
-    const { queryClient } = renderWithClient(<SkillsView projectId="p-storefront" />, client, {
+    renderWithClient(<SkillsView projectId="p-storefront" />, client, {
       withRouter: true,
     });
-    // A session's `/` menu cached before the switch (the composer keeps it for a minute).
-    const menu = ["commands", "s-checkout"];
-    queryClient.setQueryData(menu, [
-      { name: "playwright-e2e", description: "", kind: "skill", provider: "claude" },
-    ]);
-    const toggle = await screen.findByRole("switch", { name: "playwright-e2e: on" });
-    expect(toggle.className).toContain("tgl");
-    expect(toggle.hasAttribute("data-on")).toBe(true);
-    // A partial Claude state shows its native name; the skill stays switched on.
+    await screen.findByText("playwright-e2e");
     expect(screen.getByText("name-only")).toBeTruthy();
-    expect(screen.getByRole("switch", { name: "frontend-design: on" })).toBeTruthy();
-
-    fireEvent.click(toggle);
-    await waitFor(() =>
-      expect(diffSkillSwitch).toHaveBeenCalledWith({
-        root: "project",
-        projectId: "p-storefront",
-        path: ".claude/skills/playwright-e2e/SKILL.md",
-        provider: "claude",
-        enabled: false,
-        listProjectId: "p-storefront",
-      }),
-    );
-    expect(await screen.findByText(/applies in every project/)).toBeTruthy();
-    const confirm = (await screen.findByRole("button", {
-      name: "Switch off",
-    })) as HTMLButtonElement;
-    await waitFor(() => expect(confirm.disabled).toBe(false));
-    expect(screen.getByTestId("patch-view").textContent).toContain('"playwright-e2e": "off"');
-    fireEvent.click(confirm);
-    await waitFor(() => expect(switchSkill).toHaveBeenCalled());
-    expect(await screen.findByRole("switch", { name: "playwright-e2e: off" })).toBeTruthy();
-    expect(screen.getByText("off")).toBeTruthy();
-    const row = screen.getByText("playwright-e2e").closest("[data-muted]");
-    expect(row?.getAttribute("data-muted")).toBe("true");
-    // The cached menu is marked stale, so the composer asks again before offering the skill.
-    expect(queryClient.getQueryState(menu)?.isInvalidated).toBe(true);
+    expect(screen.queryByRole("switch")).toBeNull();
   });
 
   it("renders AGY skills without a skill switch and offers AGY when creating a skill", async () => {
@@ -468,5 +369,218 @@ describe("PatchView", () => {
     renderWithClient(<PatchView patch={"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n"} />);
     expect(screen.getByText("-old")).toBeTruthy();
     expect(screen.getByText("+new")).toBeTruthy();
+  });
+});
+
+describe("httpAgentConfigApi server contract parity", () => {
+  it("parses server hooks, skills with overrides, newly created skills, and session loaded payloads", async () => {
+    const routes: Record<string, unknown> = {
+      "/agent-config/hooks?projectId=p1": {
+        sources: [
+          {
+            provider: "claude",
+            scope: "user",
+            projectId: null,
+            file: "/home/u/.claude/settings.json",
+            exists: true,
+            disableAllHooks: false,
+          },
+          {
+            provider: "claude",
+            scope: "project",
+            projectId: "p1",
+            file: "/repo/.claude/settings.json",
+            exists: false,
+            disableAllHooks: false,
+          },
+          {
+            provider: "claude",
+            scope: "local",
+            projectId: "p1",
+            file: "/repo/.claude/settings.local.json",
+            exists: true,
+            disableAllHooks: true,
+          },
+        ],
+        hooks: [
+          {
+            provider: "claude",
+            scope: "user",
+            projectId: null,
+            file: "/home/u/.claude/settings.json",
+            event: "PreToolUse",
+            matcher: "Bash",
+            handler: { type: "command", command: "echo guard" },
+            enabled: true,
+            groupIndex: 0,
+            handlerIndex: 0,
+          },
+        ],
+        disabledBy: "/repo/.claude/settings.local.json",
+      },
+      "/agent-config/skills?projectId=p1": {
+        skills: [
+          {
+            provider: "claude",
+            scope: "project",
+            name: "lint-guard",
+            description: "Run lint",
+            file: {
+              root: "project",
+              projectId: "p1",
+              path: ".claude/skills/lint-guard/SKILL.md",
+              provider: "claude",
+              kind: "skill",
+              scope: "project",
+              name: "lint-guard",
+              absolutePath: "/repo/.claude/skills/lint-guard/SKILL.md",
+              exists: true,
+              sizeBytes: 64,
+              modifiedAt: null,
+            },
+            enabled: false,
+            setIn: "/repo/.claude/settings.local.json",
+          },
+        ],
+      },
+      "/sessions/s1/agent-config/loaded": {
+        sessionId: "s1",
+        provider: "claude",
+        cwd: "/repo",
+        memory: [
+          {
+            root: "agentflow",
+            path: "INSTRUCTIONS.md",
+            provider: "all",
+            kind: "instructions",
+            scope: "project",
+            name: "INSTRUCTIONS.md",
+            absolutePath: "/repo/.agent-flow/INSTRUCTIONS.md",
+            exists: true,
+            sizeBytes: 32,
+            modifiedAt: null,
+          },
+        ],
+        skills: [
+          {
+            provider: "claude",
+            scope: "project",
+            name: "lint-guard",
+            file: {
+              root: "project",
+              projectId: "p1",
+              path: ".claude/skills/lint-guard/SKILL.md",
+              provider: "claude",
+              kind: "skill",
+              scope: "project",
+              name: "lint-guard",
+              absolutePath: "/repo/.claude/skills/lint-guard/SKILL.md",
+              exists: true,
+              sizeBytes: 64,
+              modifiedAt: null,
+            },
+            enabled: true,
+            visibility: "name-only",
+            setIn: "/repo/.claude/settings.json",
+          },
+        ],
+        subagents: [],
+        mcpServers: [
+          {
+            provider: "claude",
+            scope: "project",
+            name: "local-tools",
+            spec: { type: "stdio", command: "node", args: ["server.js"] },
+            file: "/repo/.mcp.json",
+            projectId: "p1",
+          },
+        ],
+        hooks: {
+          sources: [
+            {
+              provider: "claude",
+              scope: "local",
+              projectId: "p1",
+              file: "/repo/.claude/settings.local.json",
+              exists: true,
+              disableAllHooks: true,
+            },
+          ],
+          hooks: [
+            {
+              provider: "claude",
+              scope: "user",
+              projectId: null,
+              file: "/home/u/.claude/settings.json",
+              event: "PreToolUse",
+              matcher: "Bash",
+              handler: { type: "command", command: "echo guard" },
+              enabled: true,
+              groupIndex: 0,
+              handlerIndex: 0,
+            },
+          ],
+          disabledBy: "/repo/.claude/settings.local.json",
+        },
+      },
+    };
+    const fakeFetcher = {
+      get: async <T,>(path: string, parse?: (v: unknown) => T) => {
+        const val = routes[path];
+        return parse ? parse(val) : (val as T);
+      },
+      post: async <T,>(_p: string, _b?: unknown, parse?: (v: unknown) => T) =>
+        (parse ? parse({}) : {}) as T,
+      call: async <T,>(_m: string, _p: string, _b?: unknown, parse?: (v: unknown) => T) =>
+        (parse ? parse({}) : {}) as T,
+      raw: async () => new Response(),
+    };
+    const api = httpAgentConfigApi(fakeFetcher as never);
+    const hooksRes = await api.listHooks("p1");
+    expect(hooksRes.sources).toHaveLength(3);
+    expect(hooksRes.hooks).toHaveLength(1);
+    const skillsRes = await api.listSkills("p1");
+    expect(skillsRes.skills[0]?.enabled).toBe(false);
+    const loadedRes = await api.loaded("s1");
+    expect(loadedRes.cwd).toBe("/repo");
+    expect(loadedRes.hooks?.disabledBy).toBe("/repo/.claude/settings.local.json");
+    expect(loadedRes.skills[0]?.visibility).toBe("name-only");
+
+    const client = createMockClient();
+    vi.spyOn(client.agentConfig, "listHooks").mockResolvedValue(hooksRes);
+    vi.spyOn(client.agentConfig, "list").mockResolvedValue({
+      files: skillsRes.skills.map((s) => s.file),
+      autoMemoryDir: null,
+    });
+    vi.spyOn(client.agentConfig, "listSkills").mockResolvedValue(skillsRes);
+    vi.spyOn(client.agentConfig, "loaded").mockResolvedValue(loadedRes);
+
+    renderWithClient(<HooksList projectId="p1" />, client);
+    expect(await screen.findByText(/This file sets disableAllHooks/)).toBeTruthy();
+    expect(screen.getByText("echo guard")).toBeTruthy();
+
+    renderWithClient(<SkillsView projectId="p1" />, client, { withRouter: true });
+    expect(await screen.findByText("off")).toBeTruthy();
+
+    renderWithClient(
+      <LoadedConfig
+        session={makeSession({
+          id: "s1",
+          projectId: "p1",
+          role: "agent",
+          status: "idle",
+          provider: "claude",
+          purpose: "Test",
+          workKey: "test:s1",
+        })}
+      />,
+      client,
+      { withRouter: true },
+    );
+    const loadedHooks = within(await screen.findByTestId("loaded-hooks"));
+    expect(loadedHooks.getByText("PreToolUse · Bash")).toBeTruthy();
+    expect(loadedHooks.getByRole("link", { name: "Edit hooks" }).getAttribute("href")).toContain(
+      "tab=hooks",
+    );
   });
 });

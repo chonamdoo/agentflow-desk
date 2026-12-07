@@ -54,10 +54,6 @@ web GET /api/sessions/{param}/github | unguarded_capability:github.sync
 web GET /api/setup/claude-sdk | unguarded_capability:setup.claude_sdk
 web GET /api/voice/local | unguarded_capability:voice.local_stt
 web GET /api/voice/voices | unguarded_capability:voice.speech
-web POST /api/agent-config/hooks | untracked_status_501
-web POST /api/agent-config/hooks/diff | untracked_status_501
-web POST /api/agent-config/skills | untracked_status_501
-web POST /api/agent-config/skills/diff | untracked_status_501
 web POST /api/automations/import | unguarded_capability:automations.import
 web POST /api/automations/import/link | unguarded_capability:automations.import
 web POST /api/automations/import/preview | unguarded_capability:automations.import
