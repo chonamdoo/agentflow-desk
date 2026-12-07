@@ -51,8 +51,19 @@ fn contains_dynamic_body_syntax(body: &str) -> Option<&'static str> {
     while i < bytes.len() {
         let b = bytes[i];
         if at_line_start {
-            if b == b' ' || b == b'\t' {
+            if b == b'\n' {
                 i += 1;
+                continue;
+            }
+            if b < 0x80 {
+                if (b as char).is_ascii_whitespace() {
+                    i += 1;
+                    continue;
+                }
+            } else if let Some(ch) = body[i..].chars().next()
+                && ch.is_whitespace()
+            {
+                i += ch.len_utf8();
                 continue;
             }
             if !has_hooks && bytes[i..].starts_with(b"hooks:") {

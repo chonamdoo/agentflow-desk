@@ -552,9 +552,12 @@ pub fn parse_manifest_mapping(text: &str) -> Result<Map<String, Value>, SkillBun
             "manifest.yaml exceeds {MAX_FRONTMATTER_BYTES} bytes"
         )));
     }
+    let bytes = text.as_bytes();
     let has_forbidden = if text.is_ascii() {
-        text.bytes()
-            .any(|b| (b < 0x20 && b != b'\n' && b != b'\r') || b == 0x7f)
+        bytes.iter().enumerate().any(|(idx, &b)| {
+            (b < 0x20 && b != b'\n' && !(b == b'\r' && bytes.get(idx + 1) == Some(&b'\n')))
+                || b == 0x7f
+        })
     } else {
         text.lines().any(contains_forbidden_unicode)
     };

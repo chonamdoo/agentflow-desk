@@ -281,6 +281,12 @@ fn open_child_at_no_follow(
 }
 
 #[cfg(unix)]
+fn dup_dir_fd_cloexec(fd: &rustix::fd::OwnedFd) -> Result<rustix::fd::OwnedFd, SkillBundleError> {
+    rustix::io::fcntl_dupfd_cloexec(fd, 0)
+        .map_err(|err| SkillBundleError::Io(std::io::Error::from(err)))
+}
+
+#[cfg(unix)]
 fn collect_desk_skill_fd_no_follow(
     fd: rustix::fd::OwnedFd,
     prefix: &str,
@@ -296,8 +302,7 @@ fn collect_desk_skill_fd_no_follow(
             "Skill directory nesting exceeds maximum depth",
         ));
     }
-    let dup_fd =
-        rustix::io::dup(&fd).map_err(|err| SkillBundleError::Io(std::io::Error::from(err)))?;
+    let dup_fd = dup_dir_fd_cloexec(&fd)?;
     let mut dir =
         Dir::new(dup_fd).map_err(|err| SkillBundleError::Io(std::io::Error::from(err)))?;
     let mut entries = Vec::new();
@@ -910,4 +915,28 @@ pub fn read_utf8_no_follow_ancestors(
             format!("File is not valid UTF-8: {}", path.display()),
         )
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use rustix::io::{FdFlags, fcntl_getfd};
+
+    use super::{dup_dir_fd_cloexec, open_dir_fd_no_follow};
+
+    #[test]
+    fn dup_dir_fd_cloexec_preserves_fd_cloexec_flag() {
+        let dir = std::env::temp_dir();
+        let fd = open_dir_fd_no_follow(&dir).expect("open temp dir");
+        assert!(
+            fcntl_getfd(&fd)
+                .expect("getfd original")
+                .contains(FdFlags::CLOEXEC)
+        );
+        let duped = dup_dir_fd_cloexec(&fd).expect("dup cloexec");
+        assert!(
+            fcntl_getfd(&duped)
+                .expect("getfd duped")
+                .contains(FdFlags::CLOEXEC)
+        );
+    }
 }

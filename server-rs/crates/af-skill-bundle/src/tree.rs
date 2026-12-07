@@ -4,7 +4,7 @@ use std::io::Write;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-fn digest_to_lower_hex(digest: &[u8]) -> String {
+fn digest_to_lower_hex(digest: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut buf = [0u8; 64];
     for (i, &byte) in digest.iter().enumerate() {
@@ -29,7 +29,8 @@ impl Write for Sha256Writer {
 
 /// Computes the lowercase hexadecimal SHA-256 digest of raw bytes.
 pub fn sha256_lower_hex(bytes: &[u8]) -> String {
-    digest_to_lower_hex(&Sha256::digest(bytes))
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    digest_to_lower_hex(&digest)
 }
 
 /// Serializes JSON deterministically with lexicographically sorted object keys.
@@ -77,7 +78,8 @@ pub(crate) fn compute_desk_tree_v1_borrowed(entries: &[(&str, u64, &str)]) -> St
         let _ = serde_json::to_writer(&mut writer, &(rel_path, role, sha256, bytes));
     }
     let _ = writer.write_all(b"]");
-    digest_to_lower_hex(&writer.0.finalize())
+    let digest: [u8; 32] = writer.0.finalize().into();
+    digest_to_lower_hex(&digest)
 }
 
 /// Computes the `desk-tree-v1` digest from `(rel_path, bytes, sha256)` entries.
