@@ -15,10 +15,11 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::bot_chat_runner::{
-    BotChatOrigin, BotChatRuntime, bot_agy_read_only_violation, execute_bot_turn,
-    prepare_bot_chat_turn,
+    BotChatOrigin, BotChatRuntime, BotTurnOutcome, bot_agy_read_only_violation,
+    execute_bot_turn_with_gate, prepare_bot_chat_turn,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::power_gate::{BeforeDeliveryGate, PowerGate};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -1637,7 +1638,7 @@ pub async fn handle_parse_schedule_route(
 }
 
 /// Tracks per-routine dispatch cursors across background scheduler ticks.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct RoutineSchedulerState {
     pub last_tick_ms: i64,
     pub last_dispatched_slot_ms: HashMap<(String, String), i64>,
@@ -1659,6 +1660,7 @@ pub struct DueRoutineSlot {
     pub bot_id: String,
     pub routine_id: String,
     pub prompt: String,
+    pub slot_ms: i64,
 }
 
 pub(crate) fn resolve_routine_prompt(routine_id: &str, meta: &Value) -> String {
@@ -1772,6 +1774,7 @@ pub fn collect_due_routine_slots(
                 bot_id: bot_id.to_string(),
                 routine_id: routine_id.to_string(),
                 prompt: prompt.clone(),
+                slot_ms,
             });
             state
                 .last_dispatched_slot_ms
@@ -2439,6 +2442,24 @@ pub(crate) async fn dispatch_bot_routine_run(
     routine_id: String,
     prompt_override: Option<String>,
 ) -> Result<Value, DbError> {
+    let gate = crate::power_gate::test_power_state_file_from_env()
+        .and_then(|_| runtime.state.power_gate())
+        .and_then(|pg| {
+            pg.power()
+                .begin_run(&format!("routine:{bot_id}:{routine_id}"))
+                .ok()
+                .map(|lease| BeforeDeliveryGate::new(Arc::clone(&pg), lease))
+        });
+    dispatch_bot_routine_run_inner(runtime, bot_id, routine_id, prompt_override, gate).await
+}
+
+pub(crate) async fn dispatch_bot_routine_run_inner(
+    runtime: BotChatRuntime,
+    bot_id: String,
+    routine_id: String,
+    prompt_override: Option<String>,
+    gate: Option<BeforeDeliveryGate>,
+) -> Result<Value, DbError> {
     let db_ref = Arc::clone(&runtime.db);
     let bid_req = bot_id.clone();
     let rid_req = routine_id.clone();
@@ -2513,10 +2534,26 @@ pub(crate) async fn dispatch_bot_routine_run(
             run_id,
             prompt,
             deep_drill,
+            gate,
         ));
     }
 
     Ok(run)
+}
+
+async fn finish_routine_run(
+    runtime: &BotChatRuntime,
+    run_id: &str,
+    terminal_state: &str,
+    summary: Option<String>,
+) {
+    let finish_id = run_id.to_string();
+    let state = terminal_state.to_string();
+    let _ = run_db(&runtime.db, move |db| {
+        db.finish_bot_run(&finish_id, &state, summary.as_deref())
+    })
+    .await;
+    sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
 }
 
 async fn execute_dispatched_routine_run(
@@ -2526,7 +2563,21 @@ async fn execute_dispatched_routine_run(
     run_id: String,
     prompt: String,
     deep_drill: bool,
+    gate: Option<BeforeDeliveryGate>,
 ) {
+    if let Some(ref g) = gate
+        && let Err(reason) = g.revalidate().await
+    {
+        drop(gate);
+        finish_routine_run(
+            &runtime,
+            &run_id,
+            "CANCELLED",
+            Some(format!("power_gate_deferred:{reason}")),
+        )
+        .await;
+        return;
+    }
     let prep_bot_id = bot_id.clone();
     let prep_body = json!({
         "content": prompt,
@@ -2555,16 +2606,11 @@ async fn execute_dispatched_routine_run(
             turn
         }
         Ok((_, None)) => {
-            let finish_id = run_id.clone();
-            let _ = run_db(&runtime.db, move |db| {
-                db.finish_bot_run(&finish_id, "DONE", None)
-            })
-            .await;
-            sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+            finish_routine_run(&runtime, &run_id, "DONE", None).await;
             return;
         }
         Err(err) => {
-            let terminal_state = if matches!(
+            let state = if matches!(
                 err,
                 DbError::Forbidden {
                     code: "estop_active",
@@ -2575,20 +2621,29 @@ async fn execute_dispatched_routine_run(
             } else {
                 "FAILED"
             };
-            let summary = err.to_string();
-            let finish_id = run_id.clone();
-            let _ = run_db(&runtime.db, move |db| {
-                db.finish_bot_run(&finish_id, terminal_state, Some(&summary))
-            })
-            .await;
-            sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+            finish_routine_run(&runtime, &run_id, state, Some(err.to_string())).await;
             return;
         }
     };
 
-    let outcome = execute_bot_turn(&runtime, &turn, None).await;
+    let _manual_awake_guard = gate
+        .is_none()
+        .then(|| {
+            runtime
+                .state
+                .power_gate()
+                .map(|pg| pg.power().hold_awake("manual-routine-run"))
+        })
+        .flatten();
+
+    let outcome = execute_bot_turn_with_gate(&runtime, &turn, None, gate.as_ref()).await;
+    drop(_manual_awake_guard);
+    drop(gate);
     let (terminal_state, error_summary) = match outcome {
-        Ok(_) => ("DONE", None),
+        Ok(BotTurnOutcome::Completed(_)) => ("DONE", None),
+        Ok(BotTurnOutcome::Deferred { reason }) => {
+            ("CANCELLED", Some(format!("power_gate_deferred:{reason}")))
+        }
         Err(err) => {
             let state = match err.code {
                 "estop_active" => "ESTOPPED",
@@ -2598,80 +2653,109 @@ async fn execute_dispatched_routine_run(
             (state, Some(format!("{}: {}", err.code, err.message)))
         }
     };
-    let finish_id = run_id.clone();
-    let _ = run_db(&runtime.db, move |db| {
-        db.finish_bot_run(&finish_id, terminal_state, error_summary.as_deref())
-    })
-    .await;
-    sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+    finish_routine_run(&runtime, &run_id, terminal_state, error_summary).await;
 }
 
-/// Spawns the 30-second background routine scheduler task that exits cleanly on `shutdown_rx`.
+pub(crate) async fn run_routine_scheduler_tick(
+    runtime: &BotChatRuntime,
+    power_gate: &Arc<PowerGate>,
+    scheduler_state: &mut RoutineSchedulerState,
+    tick_now: i64,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    power_gate.refresh().await;
+    let power = power_gate.power();
+    if !power.check_full_wake() {
+        return;
+    }
+    let initial_epoch = power.current_epoch();
+    let prev_state = scheduler_state.clone();
+    let tick_db = Arc::clone(&runtime.db);
+    let Ok((next_state, due_res)) = tokio::task::spawn_blocking(move || {
+        let mut st = prev_state;
+        let due = collect_due_routine_slots(&tick_db, &mut st, tick_now);
+        (st, due)
+    })
+    .await
+    else {
+        *scheduler_state = RoutineSchedulerState::new(now_millis());
+        return;
+    };
+    let Some(due_slots) = due_res.ok().filter(|s| !s.is_empty()) else {
+        *scheduler_state = next_state;
+        return;
+    };
+    power_gate.refresh().await;
+    let current_power = power_gate.power();
+    if !current_power.check_full_wake() || current_power.current_epoch() != initial_epoch {
+        return;
+    }
+    let mut interrupted = false;
+    for slot in due_slots {
+        let reason = format!("routine:{}:{}", slot.bot_id, slot.routine_id);
+        let Ok(lease) = (!*shutdown_rx.borrow())
+            .then(|| current_power.begin_run(&reason).ok())
+            .flatten()
+            .ok_or(())
+        else {
+            interrupted = true;
+            break;
+        };
+        let slot_key = (slot.bot_id.clone(), slot.routine_id.clone());
+        let slot_ms = slot.slot_ms;
+        let rt = BotChatRuntime {
+            db: Arc::clone(&runtime.db),
+            state: Arc::clone(&runtime.state),
+            realtime: Arc::clone(&runtime.realtime),
+            data_dir: runtime.data_dir.clone(),
+        };
+        if dispatch_bot_routine_run_inner(
+            rt,
+            slot.bot_id,
+            slot.routine_id,
+            Some(slot.prompt),
+            Some(BeforeDeliveryGate::new(Arc::clone(power_gate), lease)),
+        )
+        .await
+        .is_ok()
+        {
+            scheduler_state
+                .last_dispatched_slot_ms
+                .entry(slot_key)
+                .and_modify(|prev| *prev = (*prev).max(slot_ms))
+                .or_insert(slot_ms);
+        }
+    }
+    if !interrupted {
+        *scheduler_state = next_state;
+    }
+}
+
 pub fn spawn_routine_scheduler(
     db: Arc<DeskDb>,
     state: Arc<Batch3State>,
     realtime: Arc<Batch4State>,
     data_dir: PathBuf,
-    mut shutdown_rx: watch::Receiver<bool>,
+    power_gate: Arc<PowerGate>,
+    shutdown_rx: watch::Receiver<bool>,
 ) {
-    tokio::spawn(async move {
-        let mut scheduler_state = RoutineSchedulerState::new(now_millis());
-        let mut ticker = tokio::time::interval(Duration::from_secs(SCHEDULER_TICK_SECS));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                    let tick_now = now_millis();
-                    let prev_state = std::mem::take(&mut scheduler_state);
-                    let tick_db = Arc::clone(&db);
-                    let res = tokio::task::spawn_blocking(move || {
-                        let mut st = prev_state;
-                        let due = collect_due_routine_slots(&tick_db, &mut st, tick_now);
-                        (st, due)
-                    })
-                    .await;
-                    match res {
-                        Ok((next_state, Ok(due_slots))) => {
-                            scheduler_state = next_state;
-                            for slot in due_slots {
-                                if *shutdown_rx.borrow() {
-                                    break;
-                                }
-                                let runtime = BotChatRuntime {
-                                    db: Arc::clone(&db),
-                                    state: Arc::clone(&state),
-                                    realtime: Arc::clone(&realtime),
-                                    data_dir: data_dir.clone(),
-                                };
-                                let _ = dispatch_bot_routine_run(
-                                    runtime,
-                                    slot.bot_id,
-                                    slot.routine_id,
-                                    Some(slot.prompt),
-                                )
-                                .await;
-                            }
-                        }
-                        Ok((next_state, Err(_))) => {
-                            scheduler_state = next_state;
-                        }
-                        Err(_) => {
-                            scheduler_state = RoutineSchedulerState::new(now_millis());
-                        }
-                    }
-                }
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
+    let runtime = BotChatRuntime {
+        db,
+        state,
+        realtime,
+        data_dir,
+    };
+    let rx = shutdown_rx.clone();
+    let sched_state = RoutineSchedulerState::new(now_millis());
+    crate::power_gate::spawn_interval_loop(
+        Duration::from_secs(SCHEDULER_TICK_SECS),
+        (runtime, sched_state, power_gate, rx),
+        shutdown_rx,
+        |(rt, mut st, pg, rx)| async move {
+            run_routine_scheduler_tick(&rt, &pg, &mut st, now_millis(), &rx).await;
+            (rt, st, pg, rx)
+        },
+    );
 }
 
 #[cfg(test)]
@@ -3697,6 +3781,237 @@ mod tests {
         assert_eq!(archived["dryRun"]["wouldExecute"], false);
         assert!(archived["dryRun"]["nextRunAtMs"].is_null());
         assert!(has_code(&archived, "warnings", "bot_archived"));
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn routine_scheduler_tick_defers_dark_wake_holds_awake_and_aborts_before_delivery_on_epoch_flip()
+     {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use af_desk_db::DeskDb;
+        use tokio::sync::watch;
+
+        use super::{
+            BotChatRuntime, RoutineSchedulerState, dispatch_bot_routine_run_inner,
+            run_routine_scheduler_tick,
+        };
+        use crate::event_hub::Batch4State;
+        use crate::power_gate::{
+            BeforeDeliveryGate, FakePowerStateProvider, PowerGate, PowerStateProvider,
+        };
+        use crate::routes_batch3::Batch3State;
+
+        let dir = std::env::temp_dir().join(format!("sched-power-gate-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+
+        let count_file = dir.join("cli-calls.txt");
+        let cli = dir.join("fake-codex.sh");
+        fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 printf 'call\\n' >> \"{}\"\n\
+                 printf '%s\\n' '{{\"thread_id\":\"pg-1\",\"last_agent_message\":\"ok\"}}'\n",
+                count_file.display()
+            ),
+        )
+        .expect("write cli");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Power Gate Bot",
+                "role": "assistant",
+                "agentHarness": "codex"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "every-15m",
+                "title": "Power Gate Routine",
+                "scheduleMode": "interval",
+                "intervalMinutes": 15,
+                "timezone": "UTC",
+                "paused": false,
+                "promptMd": "Check status"
+            }),
+        )
+        .expect("create routine");
+
+        let fake = FakePowerStateProvider::new(true, true, 1);
+        let power_gate = Arc::new(PowerGate::from_provider(
+            Arc::clone(&fake) as Arc<dyn PowerStateProvider>
+        ));
+        let (_tx, shutdown_rx) = watch::channel(false);
+
+        let tick_runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::clone(&realtime),
+            data_dir: dir.clone(),
+        };
+        let t0 = 1_764_000_000_000i64;
+        let mut sched_state = RoutineSchedulerState::new(t0 - 10_000);
+        run_routine_scheduler_tick(
+            &tick_runtime,
+            &power_gate,
+            &mut sched_state,
+            t0 + 905_000,
+            &shutdown_rx,
+        )
+        .await;
+        assert!(db.list_bot_runs(&bot_id).expect("runs").is_empty());
+        assert_eq!(fake.stats().total_holds_acquired, 0);
+        assert_eq!(sched_state.last_tick_ms, t0 - 10_000);
+
+        fake.set_dark_wake(false);
+        fake.set_settled(false);
+        run_routine_scheduler_tick(
+            &tick_runtime,
+            &power_gate,
+            &mut sched_state,
+            t0 + 905_000,
+            &shutdown_rx,
+        )
+        .await;
+        assert!(db.list_bot_runs(&bot_id).expect("runs").is_empty());
+        assert_eq!(fake.stats().total_holds_acquired, 0);
+
+        fake.set_settled(true);
+        run_routine_scheduler_tick(
+            &tick_runtime,
+            &power_gate,
+            &mut sched_state,
+            t0 + 905_000,
+            &shutdown_rx,
+        )
+        .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let runs = db.list_bot_runs(&bot_id).expect("list runs");
+            if runs.iter().any(|r| r["state"] == "DONE") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for full-wake scheduled run"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(fake.stats().total_holds_acquired, 1);
+        assert_eq!(fake.stats().active_holds, 0);
+        assert_eq!(fake.stats().total_holds_released, 1);
+        assert_eq!(
+            fs::read_to_string(&count_file)
+                .expect("count")
+                .lines()
+                .count(),
+            1
+        );
+
+        let lease = power_gate
+            .power()
+            .begin_run("epoch-flip-test")
+            .expect("begin run");
+        fake.bump_epoch();
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::clone(&realtime),
+            data_dir: dir.clone(),
+        };
+        let aborted_run = dispatch_bot_routine_run_inner(
+            runtime,
+            bot_id.clone(),
+            "every-15m".to_string(),
+            Some("Should defer".to_string()),
+            Some(BeforeDeliveryGate::new(Arc::clone(&power_gate), lease)),
+        )
+        .await
+        .expect("dispatch gated run");
+        let aborted_id = aborted_run["runId"].as_str().expect("runId").to_string();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let runs = db.list_bot_runs(&bot_id).expect("list runs");
+            if let Some(run) = runs.iter().find(|r| r["runId"] == aborted_id)
+                && run["state"] == "CANCELLED"
+            {
+                let events = db
+                    .list_bot_run_events_after(&bot_id, 0)
+                    .expect("list run events");
+                assert!(
+                    events.iter().any(|ev| ev["type"] == "bot.run.cancelled"
+                        && ev["runId"] == aborted_id
+                        && ev["payload"]["error"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("power_epoch_changed"))),
+                    "expected bot.run.cancelled event with power_epoch_changed: {events:?}"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for epoch-deferred run cancellation"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(fake.stats().active_holds, 0);
+        assert_eq!(fake.stats().total_holds_released, 2);
+        assert_eq!(
+            fs::read_to_string(&count_file)
+                .expect("count")
+                .lines()
+                .count(),
+            1,
+            "deferred run must not invoke provider CLI"
+        );
+        let msgs = db
+            .list_bot_chat_messages(&bot_id, None)
+            .expect("list chat messages");
+        assert!(
+            !msgs.iter().any(|m| {
+                let text = m["content"].as_str().unwrap_or("");
+                text.contains("생각 중") || text.contains("실행 실패")
+            }),
+            "deferred run must never persist pending placeholder or abandoned failure: {msgs:?}"
+        );
+
+        let (_shutdown_tx, shutdown_active) = watch::channel(true);
+        let mut cursor_state = RoutineSchedulerState::new(t0 - 10_000);
+        run_routine_scheduler_tick(
+            &tick_runtime,
+            &power_gate,
+            &mut cursor_state,
+            t0 + 905_000,
+            &shutdown_active,
+        )
+        .await;
+        assert_eq!(
+            cursor_state.last_tick_ms,
+            t0 - 10_000,
+            "interrupted dispatch loop must not advance scheduler cursor"
+        );
+        assert!(
+            cursor_state.last_dispatched_slot_ms.is_empty(),
+            "interrupted dispatch loop must not mark undispatched slots as dispatched"
+        );
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");

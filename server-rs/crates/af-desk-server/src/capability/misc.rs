@@ -1,6 +1,6 @@
 use super::{
-    Capability, Row, Verb, available, disabled, missing_dependency, not_built, oncall_repro,
-    qa_headless_browser, qa_mobile_tooling, route,
+    Capability, Row, Verb, automations_power_gate, available, disabled, missing_dependency,
+    not_built, oncall_repro, qa_headless_browser, qa_mobile_tooling, route,
 };
 
 pub(super) const ROWS: &[Row] = &[
@@ -72,7 +72,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::AutomationsPowerGate,
         routes: &[route(Verb::Get, "/api/automations/power-gate")],
-        state: not_built,
+        state: automations_power_gate,
     },
     Row {
         capability: Capability::AgentConfigDiff,

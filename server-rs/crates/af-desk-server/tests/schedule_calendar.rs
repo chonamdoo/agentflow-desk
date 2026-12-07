@@ -1180,3 +1180,228 @@ async fn routine_dry_run_validates_ownership_policies_invalid_types_and_preserve
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn routine_power_gate_defers_queued_and_post_prepare_without_chat_failure() {
+    use std::sync::Arc;
+
+    use af_desk_server::power_gate::{
+        BeforeDeliveryGate, FakePowerStateProvider, PowerStateProvider,
+    };
+
+    let root = temp_dir("power-gate-e2e");
+    let inv_log = root.join("invocations.jsonl");
+    let started_flag = root.join("hold-started.flag");
+    let release_flag = root.join("hold-release.flag");
+    let fake_cli = root.join("fake-codex-pg.sh");
+    write_fake_cli(
+        &fake_cli,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             last=\"\"\n\
+             for arg in \"$@\"; do last=\"$arg\"; done\n\
+             case \"$last\" in\n\
+               *\"AFTER_DEFER\"*)\n\
+                 printf 'call:FOLLOW_UP\\n' >> \"{}\"\n\
+                 printf '%s\\n' '{{\"thread_id\":\"pg-ok\",\"last_agent_message\":\"follow up ok\"}}'\n\
+                 ;;\n\
+               *\"PG_ROUTINE_PROMPT\"*|*\"EPOCH_DEFER_PROMPT\"*)\n\
+                 printf 'call:DEFERRED_UNEXPECTED\\n' >> \"{}\"\n\
+                 printf '%s\\n' '{{\"thread_id\":\"pg-bad\",\"last_agent_message\":\"unexpected\"}}'\n\
+                 ;;\n\
+               *\"HOLD_CHAT\"*)\n\
+                 printf 'call:HOLD_CHAT\\n' >> \"{}\"\n\
+                 touch \"{}\"\n\
+                 while [ ! -f \"{}\" ]; do /bin/sleep 0.01; done\n\
+                 printf '%s\\n' '{{\"thread_id\":\"pg-hold\",\"last_agent_message\":\"hold done\"}}'\n\
+                 ;;\n\
+             esac\n",
+            inv_log.display(),
+            inv_log.display(),
+            inv_log.display(),
+            started_flag.display(),
+            release_flag.display(),
+        ),
+    );
+    let server = spawn_test_server(&root, Some(fake_cli)).await;
+    let port = server.port();
+
+    let fake = FakePowerStateProvider::new(true, true, 1);
+    server.set_test_power_provider(Some(Arc::clone(&fake) as Arc<dyn PowerStateProvider>));
+
+    let bot_id = create_codex_bot(port, "Power Gate HTTP Bot").await;
+    let routine_id = create_routine_ok(
+        port,
+        &bot_id,
+        json!({
+            "routineId": "pg-every-15m",
+            "title": "PG Interval Routine",
+            "scheduleMode": "interval",
+            "intervalMinutes": 15,
+            "timezone": "UTC",
+            "paused": false,
+            "promptMd": "PG_ROUTINE_PROMPT"
+        }),
+    )
+    .await;
+
+    let t0 = 1_764_000_000_000i64;
+    let mut sched_state = RoutineSchedulerState::new(t0 - 10_000);
+    server
+        .run_test_routine_scheduler_tick(&mut sched_state, t0 + 905_000)
+        .await;
+    assert!(
+        get_auth_ok(port, &format!("/api/bots/{bot_id}/runs")).await["runs"]
+            .as_array()
+            .expect("runs")
+            .is_empty()
+    );
+    assert_eq!(fake.stats().total_holds_acquired, 0);
+
+    fake.set_dark_wake(false);
+    let (chat_st, _) = post_auth(
+        port,
+        &format!("/api/bots/{bot_id}/messages"),
+        json!({ "content": "HOLD_CHAT" }),
+    )
+    .await;
+    assert_eq!(chat_st, StatusCode::CREATED);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !started_flag.exists() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    server
+        .run_test_routine_scheduler_tick(&mut sched_state, t0 + 905_000)
+        .await;
+    let runs_mid = get_auth_ok(port, &format!("/api/bots/{bot_id}/runs")).await["runs"]
+        .as_array()
+        .expect("runs mid")
+        .clone();
+    assert_eq!(runs_mid.len(), 1);
+    let queued_run_id = runs_mid[0]["runId"].as_str().expect("runId").to_string();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    fake.set_dark_wake(true);
+    fs::write(&release_flag, b"go").expect("release chat");
+
+    wait_for_run_terminal_state(port, &bot_id, &queued_run_id, "CANCELLED").await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let msgs = get_auth_ok(port, &format!("/api/bots/{bot_id}/messages")).await["messages"]
+            .as_array()
+            .expect("messages")
+            .clone();
+        if msgs.len() == 2 && msgs[1]["phase"] == "done" {
+            assert_eq!(msgs[0]["content"], "HOLD_CHAT");
+            assert_eq!(msgs[1]["content"], "hold done");
+            assert!(
+                !msgs.iter().any(|m| {
+                    m["phase"] == "failed"
+                        || m["phase"] == "pending"
+                        || m["content"].as_str().is_some_and(|c| {
+                            c.contains("실행 실패") || c.contains("PG_ROUTINE_PROMPT")
+                        })
+                }),
+                "HTTP chat readback must contain zero deferred failures or pending rows: {msgs:?}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for retracted queued run and done HOLD_CHAT: {msgs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(fake.stats().active_holds, 0);
+    assert_eq!(read_invocation_lines(&inv_log).len(), 1);
+
+    fake.set_dark_wake(false);
+    let epoch_lease = server
+        .power_gate()
+        .power()
+        .begin_run("post-prepare-epoch")
+        .expect("begin run");
+    fake.bump_epoch();
+    let epoch_run = server
+        .dispatch_test_gated_routine_run(
+            &bot_id,
+            &routine_id,
+            Some("EPOCH_DEFER_PROMPT".to_string()),
+            BeforeDeliveryGate::new(Arc::clone(server.power_gate()), epoch_lease),
+        )
+        .await
+        .expect("dispatch gated");
+    let epoch_run_id = epoch_run["runId"].as_str().expect("runId").to_string();
+    wait_for_run_terminal_state(port, &bot_id, &epoch_run_id, "CANCELLED").await;
+    assert_eq!(fake.stats().active_holds, 0);
+    assert_eq!(read_invocation_lines(&inv_log).len(), 1);
+
+    let db = DeskDb::open(&root.join("data/agentflow.db"), None).expect("open db");
+    let run_events = db
+        .list_bot_run_events_after(&bot_id, 0)
+        .expect("run events");
+    assert!(
+        run_events.iter().any(|ev| ev["type"] == "bot.run.cancelled"
+            && ev["runId"] == queued_run_id
+            && ev["payload"]["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("power_gate_deferred:dark_wake"))),
+        "{run_events:?}"
+    );
+    assert!(
+        run_events.iter().any(|ev| ev["type"] == "bot.run.cancelled"
+            && ev["runId"] == epoch_run_id
+            && ev["payload"]["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("power_gate_deferred:power_epoch_changed"))),
+        "{run_events:?}"
+    );
+    let hub_events = db.list_events_after(0, 500).expect("hub events");
+    assert!(
+        hub_events
+            .iter()
+            .any(|ev| ev.event_type == "bot.chat.message"
+                && ev.payload["botId"] == bot_id
+                && ev.payload["phase"] == "pending"
+                && ev.payload["isFinal"] == true
+                && ev.payload["toolEvents"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)),
+        "{hub_events:?}"
+    );
+    drop(db);
+
+    let (follow_st, _) = post_auth(
+        port,
+        &format!("/api/bots/{bot_id}/messages"),
+        json!({ "content": "AFTER_DEFER" }),
+    )
+    .await;
+    assert_eq!(follow_st, StatusCode::CREATED);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let msgs = get_auth_ok(port, &format!("/api/bots/{bot_id}/messages")).await["messages"]
+            .as_array()
+            .expect("messages")
+            .clone();
+        if msgs.len() == 4 && msgs[3]["phase"] == "done" {
+            assert_eq!(msgs[3]["content"], "follow up ok");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for follow-up chat turn after deferral: {msgs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(read_invocation_lines(&inv_log).len(), 2);
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

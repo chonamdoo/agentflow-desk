@@ -280,6 +280,7 @@ export function applyLatestBotMessagesPage(
   }
 
   const incomingMin = minPageSeqBigInt(filtered);
+  const incomingMax = maxPageSeqBigInt(filtered);
   const localMax = maxPageSeqBigInt(state.rows);
   const isGap = resp.hasMore && incomingMin !== null && localMax !== null && incomingMin > localMax;
 
@@ -298,6 +299,18 @@ export function applyLatestBotMessagesPage(
     };
   }
 
+  const retractableIds = findRetractablePendingIds(
+    state.rows,
+    filtered,
+    resp.hasMore,
+    incomingMin,
+    incomingMax,
+  );
+  const survivingRows =
+    retractableIds.size > 0
+      ? state.rows.filter((row) => !retractableIds.has(row.messageId))
+      : state.rows;
+
   const nextOlderCursor = !resp.hasMore
     ? null
     : localMax === null
@@ -309,7 +322,7 @@ export function applyLatestBotMessagesPage(
     state: {
       ...state,
       conversationId: target,
-      rows: mergeBotChatMessages(state.rows, filtered),
+      rows: mergeBotChatMessages(survivingRows, filtered),
       olderCursor: nextOlderCursor,
       olderLoadGeneration: cursorChanged
         ? state.olderLoadGeneration + 1
@@ -319,6 +332,58 @@ export function applyLatestBotMessagesPage(
     applied: true,
     resetGap: false,
   };
+}
+
+function findRetractablePendingIds(
+  rows: readonly BotChatMessageRow[],
+  incoming: readonly BotChatMessageRow[],
+  hasMore: boolean,
+  incomingMin: bigint | null,
+  incomingMax: bigint | null,
+): Set<string> {
+  if (hasMore && incomingMax === null) return new Set();
+  const sorted = [...rows].sort(compareBotChatMessages);
+  const incomingIds = new Set(incoming.map((row) => row.messageId));
+  const minSeq = incoming.reduce((m, r) => Math.min(m, r.seq), Number.POSITIVE_INFINITY);
+  const maxSeq = incoming.reduce((m, r) => Math.max(m, r.seq), Number.NEGATIVE_INFINITY);
+  const inWindow = (row: BotChatMessageRow): boolean => {
+    if (!hasMore) return true;
+    if (incomingMin === null) return false;
+    const p = parsePageSeqBigInt(row.pageSeq);
+    return p !== null ? p >= incomingMin : incoming.length > 0 && row.seq >= minSeq;
+  };
+  const newerThanIncoming = (row: BotChatMessageRow): boolean => {
+    if (incoming.length === 0) return true;
+    const p = parsePageSeqBigInt(row.pageSeq);
+    return incomingMax !== null && p !== null ? p > incomingMax : row.seq > maxSeq;
+  };
+  const candidates = new Set<string>();
+  for (let i = 0; i < sorted.length; i += 1) {
+    const a = sorted[i];
+    if (
+      a?.role !== "assistant" ||
+      resolveBotMessagePhase(a) !== "pending" ||
+      incomingIds.has(a.messageId) ||
+      !inWindow(a)
+    ) {
+      continue;
+    }
+    candidates.add(a.messageId);
+    const u = i > 0 ? sorted[i - 1] : undefined;
+    if (
+      u &&
+      u.role === "user" &&
+      u.conversationId === a.conversationId &&
+      u.seq < a.seq &&
+      !incomingIds.has(u.messageId) &&
+      inWindow(u)
+    ) {
+      candidates.add(u.messageId);
+    }
+  }
+  return sorted.some((row) => !candidates.has(row.messageId) && newerThanIncoming(row))
+    ? new Set()
+    : candidates;
 }
 
 export function beginOlderBotMessagesRequest(state: BotTranscriptState): {
@@ -422,8 +487,11 @@ export function upsertLocalBotMessages(
       : { ...state, conversationId: target };
   const filtered = filterBotMessagesByConversation(messages, target);
   if (filtered.length === 0) return base;
+  const existingIds = new Set(base.rows.map((row) => row.messageId));
+  const addsNew = filtered.some((row) => !existingIds.has(row.messageId));
   return {
     ...base,
     rows: mergeBotChatMessages(base.rows, filtered),
+    ...(addsNew ? { olderLoadGeneration: base.olderLoadGeneration + 1, olderRequest: null } : {}),
   };
 }
