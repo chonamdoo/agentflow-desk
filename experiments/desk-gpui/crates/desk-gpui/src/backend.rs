@@ -18,23 +18,23 @@ use desk_protocol::{
     BotBrowserWallEvent, BotBundlePreviewRequest, BotCapability, BotCapabilityInput,
     BotChannelBinding, BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse,
     BotIntegrationRecord, BotLinkPreviewRequest, BotMessagesPage, BotPatchRequest,
-    BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary, BotSummary,
-    BotTemplatePreviewRequest, BotTemplatesResponse, BotToneFile, CommitRoomCardRequest,
-    ComputerStatusDto, ConnectionState, CreateBotRequest, CreateBotRoutineRequest,
-    CreateBotWorkflowRequest, CreateProviderAccountRequest, CreateQaRequestBody, CreateRoomRequest,
-    DeskClient, DeskConfig, DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk,
-    ExternalConnectorKind, ExternalConnectorStatus, FactorySettings, GenUiBlock,
-    GitHubConnectionResponse, HostMode, HostResumeResponse, HostStatusResponse,
-    ImageEnginesResponse, ImageTestResponse, ImportBundleFile, InstallIntentPreview, Item,
-    ItemStatus, KillSwitchResponse, McpCatalogEntry, McpMarketplaceCatalogResponse,
-    McpMarketplaceInstallRequest, McpMarketplaceInstallView, McpMarketplacePreviewRequest,
-    McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest, McpMarketplaceToggleRequest,
-    McpPreviewServer, McpServerTestResult, MobilePairResponse, MobileScope, NetworkPutRequest,
-    NetworkSettingsResponse, NetworkStatus, OAuthCompleteRequest, OAuthStartRequest,
-    OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest, PatchBotWorkflowRequest,
-    ProjectAddFailure, ProjectPatchResult, ProjectRemoveBlocker, ProjectSettingsPatch,
-    ProviderAccountsListResponse, ProviderFailoverEvent, QaNodesResponse, QaPlatform, QaRequest,
-    RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice,
+    BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary, BotSkillItem,
+    BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse, BotToneFile,
+    CommitRoomCardRequest, ComputerStatusDto, ConnectionState, CreateBotRequest,
+    CreateBotRoutineRequest, CreateBotWorkflowRequest, CreateProviderAccountRequest,
+    CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig, DeskError, DeskState,
+    DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind, ExternalConnectorStatus,
+    FactorySettings, GenUiBlock, GitHubConnectionResponse, HostMode, HostResumeResponse,
+    HostStatusResponse, ImageEnginesResponse, ImageTestResponse, ImportBotSkillZipRequest,
+    ImportBundleFile, InstallIntentPreview, Item, ItemStatus, KillSwitchResponse, McpCatalogEntry,
+    McpMarketplaceCatalogResponse, McpMarketplaceInstallRequest, McpMarketplaceInstallView,
+    McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
+    McpMarketplaceToggleRequest, McpPreviewServer, McpServerTestResult, MobilePairResponse,
+    MobileScope, NetworkPutRequest, NetworkSettingsResponse, NetworkStatus, OAuthCompleteRequest,
+    OAuthStartRequest, OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest,
+    PatchBotWorkflowRequest, ProjectAddFailure, ProjectPatchResult, ProjectRemoveBlocker,
+    ProjectSettingsPatch, ProviderAccountsListResponse, ProviderFailoverEvent, QaNodesResponse,
+    QaPlatform, QaRequest, RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice,
     RefreshProviderModelsResponse, ResumableSessionEntry, ResumeRecoveryResponse,
     RoomCardCommitResult, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage,
     RoomProgressEvent, RoomSummary, RuntimeResponse, ScheduleCalendarResponse, SecretsListResponse,
@@ -446,6 +446,7 @@ pub enum BackendMsg {
         subagent_config: Option<BotSubagentConfig>,
         integrations: Vec<BotIntegrationRecord>,
         automations: Vec<AutomationItemRecord>,
+        skills: Vec<BotSkillItem>,
         tone_file: Option<BotToneFile>,
     },
     BotModelPatchFailed {
@@ -511,6 +512,10 @@ pub enum BackendMsg {
         progress: Option<BotChatProgress>,
     },
     BotScopeChanged(String),
+    BotSkillsLoaded {
+        bot_id: String,
+        skills: Vec<BotSkillItem>,
+    },
     BotToneLoaded {
         bot_id: String,
         tone_file: Option<BotToneFile>,
@@ -4534,6 +4539,63 @@ impl BackendController {
         });
     }
 
+    pub fn import_bot_skill_zip(&self, bot_id: String, zip_base64: String, filename: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let req = ImportBotSkillZipRequest {
+                zip_base64,
+                file_name: (!filename.trim().is_empty()).then_some(filename),
+                skill_id: None,
+            };
+            let result = match client.import_bot_skill_zip(&bot_id, &req).await {
+                Ok(_) => match client.list_bot_skills(&bot_id).await {
+                    Ok(skills) => {
+                        let _ = tx
+                            .send(BackendMsg::BotSkillsLoaded { bot_id, skills })
+                            .await;
+                        Ok(())
+                    }
+                    Err(err) => Err(err.to_string()),
+                },
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn unpin_bot_skill(&self, bot_id: String, skill_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let result = match client.unpin_bot_skill(&bot_id, &skill_id).await {
+                Ok(_) => match client.list_bot_skills(&bot_id).await {
+                    Ok(skills) => {
+                        let _ = tx
+                            .send(BackendMsg::BotSkillsLoaded { bot_id, skills })
+                            .await;
+                        Ok(())
+                    }
+                    Err(err) => Err(err.to_string()),
+                },
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
     pub fn upload_bot_tone_file(&self, bot_id: String, filename: String, content: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
@@ -7778,6 +7840,7 @@ async fn fetch_and_emit_bot_scope(
         integrations_res,
         automations_res,
         mcp_preview_res,
+        skills_res,
     ) = tokio::join!(
         client.list_bot_runs(bot_id),
         fetch_and_emit_bot_messages(client, bot_id, requested_conversation_id, None, tx),
@@ -7790,6 +7853,7 @@ async fn fetch_and_emit_bot_scope(
         client.get_bot_integrations(bot_id),
         client.list_automations_filtered(None, Some(bot_id)),
         client.preview_mcp_servers(None, Some(bot_id)),
+        client.list_bot_skills(bot_id),
     );
     let runs = runs_res.map_err(|e| e.to_string())?;
     let genui_blocks = genui_res.unwrap_or_default();
@@ -7831,6 +7895,7 @@ async fn fetch_and_emit_bot_scope(
         .map(|resp| resp.merged_entries())
         .unwrap_or_default();
     let automations = automations_res.unwrap_or_default();
+    let skills = skills_res.unwrap_or_default();
     let _ = tx
         .send(BackendMsg::BotScopeLoaded {
             bot_id: bot_id.to_string(),
@@ -7847,6 +7912,7 @@ async fn fetch_and_emit_bot_scope(
             subagent_config,
             integrations,
             automations,
+            skills,
             tone_file,
         })
         .await;
