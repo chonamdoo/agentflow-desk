@@ -44,6 +44,60 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
     Ok(out)
 }
 
+pub fn base64url_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut padded_key = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = Sha256::digest(key);
+        padded_key[..32].copy_from_slice(&hashed);
+    } else {
+        padded_key[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= padded_key[i];
+        opad[i] ^= padded_key[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+pub fn extract_pem_der(pem: &str, expected_label: &str) -> Result<Vec<u8>, &'static str> {
+    let normalized = pem.replace("\\n", "\n");
+    let header = format!("-----BEGIN {expected_label}-----");
+    let footer = format!("-----END {expected_label}-----");
+    let start = normalized.find(&header).ok_or("missing PEM BEGIN marker")? + header.len();
+    let rest = &normalized[start..];
+    let end = rest.find(&footer).ok_or("missing PEM END marker")?;
+    base64_decode(&rest[..end])
+}
+
 struct DerCursor<'a> {
     bytes: &'a [u8],
 }
@@ -114,10 +168,30 @@ impl<'a> DerCursor<'a> {
         }
         Ok(stripped)
     }
+
+    fn read_uint_be_allow_zero(&mut self) -> Result<&'a [u8], &'static str> {
+        let raw = self.read_tlv(0x02)?;
+        if raw.is_empty() || (raw[0] & 0x80 != 0) {
+            return Err("invalid DER unsigned integer");
+        }
+        if raw.len() > 1 && raw[0] == 0x00 && (raw[1] & 0x80 == 0) {
+            return Err("non-minimal DER integer");
+        }
+        Ok(if raw[0] == 0x00 && raw.len() > 1 {
+            &raw[1..]
+        } else {
+            raw
+        })
+    }
 }
 
 const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 const OID_PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const SHA256_DIGEST_INFO_PREFIX: &[u8] = &[
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
+    0x00, 0x04, 0x20,
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BigUint {
@@ -152,6 +226,25 @@ impl BigUint {
         let mut out = Self { limbs };
         out.trim();
         out
+    }
+
+    fn to_be_bytes(&self, len: usize) -> Result<Vec<u8>, &'static str> {
+        let mut out = vec![0u8; len];
+        let mut idx = len;
+        for &limb in &self.limbs {
+            let bytes = limb.to_be_bytes();
+            for &b in bytes.iter().rev() {
+                if idx == 0 {
+                    if b != 0 {
+                        return Err("integer overflow");
+                    }
+                    continue;
+                }
+                idx -= 1;
+                out[idx] = b;
+            }
+        }
+        Ok(out)
     }
 
     fn trim(&mut self) {
@@ -317,7 +410,7 @@ impl<'a> MontCtx<'a> {
         for i in 0..k {
             let ai = *a.get(i).unwrap_or(&0) as u128;
             let mut carry = 0u128;
-            for (j, tj) in t[..k].iter_mut().enumerate() {
+            for (j, tj) in t.iter_mut().enumerate().take(k) {
                 let bj = *b.get(j).unwrap_or(&0) as u128;
                 let prod = *tj as u128 + ai * bj + carry;
                 *tj = prod as u64;
@@ -342,14 +435,14 @@ impl<'a> MontCtx<'a> {
         let mut res = t[..k].to_vec();
         if t[k] > 0 || BigUint::cmp_slice(&res, self.modulus) != Ordering::Less {
             let mut borrow = 0u128;
-            for (r, &m) in res.iter_mut().zip(self.modulus.iter()) {
-                let av = *r as u128;
-                let bv = m as u128 + borrow;
+            for (i, ri) in res.iter_mut().enumerate() {
+                let av = *ri as u128;
+                let bv = self.modulus[i] as u128 + borrow;
                 if av >= bv {
-                    *r = (av - bv) as u64;
+                    *ri = (av - bv) as u64;
                     borrow = 0;
                 } else {
-                    *r = ((1u128 << 64) + av - bv) as u64;
+                    *ri = ((1u128 << 64) + av - bv) as u64;
                     borrow = 1;
                 }
             }
@@ -409,38 +502,30 @@ struct P256Curve {
 
 impl P256Curve {
     fn new() -> Self {
-        let limb4 = |limbs: [u64; 4]| BigUint {
-            limbs: limbs.to_vec(),
-        };
-        let p = limb4([
-            0xffffffffffffffff,
-            0x00000000ffffffff,
-            0x0,
-            0xffffffff00000001,
+        let p = BigUint::from_be_bytes(&[
+            0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff,
         ]);
-        let n = limb4([
-            0xf3b9cac2fc632551,
-            0xbce6faada7179e84,
-            0xffffffffffffffff,
-            0xffffffff00000000,
+        let n = BigUint::from_be_bytes(&[
+            0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2,
+            0xfc, 0x63, 0x25, 0x51,
         ]);
-        let b = limb4([
-            0x3bce3c3e27d2604b,
-            0x651d06b0cc53b0f6,
-            0xb3ebbd55769886bc,
-            0x5ac635d8aa3a93e7,
+        let b = BigUint::from_be_bytes(&[
+            0x5a, 0xc6, 0x35, 0xd8, 0xaa, 0x3a, 0x93, 0xe7, 0xb3, 0xeb, 0xbd, 0x55, 0x76, 0x98,
+            0x86, 0xbc, 0x65, 0x1d, 0x06, 0xb0, 0xcc, 0x53, 0xb0, 0xf6, 0x3b, 0xce, 0x3c, 0x3e,
+            0x27, 0xd2, 0x60, 0x4b,
         ]);
-        let gx = limb4([
-            0xf4a13945d898c296,
-            0x77037d812deb33a0,
-            0xf8bce6e563a440f2,
-            0x6b17d1f2e12c4247,
+        let gx = BigUint::from_be_bytes(&[
+            0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
+            0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45,
+            0xd8, 0x98, 0xc2, 0x96,
         ]);
-        let gy = limb4([
-            0xcbb6406837bf51f5,
-            0x2bce33576b315ece,
-            0x8ee7eb4a7c0f9e16,
-            0x4fe342e2fe1a7f9b,
+        let gy = BigUint::from_be_bytes(&[
+            0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f,
+            0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68,
+            0x37, 0xbf, 0x51, 0xf5,
         ]);
         let two = BigUint::from_u64(2);
         let p_minus_2 = p.sub_val(&two);
@@ -698,4 +783,186 @@ pub fn verify_p256_der_signature(
         return Err("ECDSA signature verification failed");
     }
     Ok(())
+}
+
+fn parse_p256_private_scalar(pem: &str) -> Result<Vec<u8>, &'static str> {
+    if let Ok(der) = extract_pem_der(pem, "PRIVATE KEY") {
+        let mut root = DerCursor::new(&der);
+        let pkcs8 = root.read_tlv(0x30)?;
+        if !root.is_empty() {
+            return Err("trailing bytes in PKCS8");
+        }
+        let mut cur = DerCursor::new(pkcs8);
+        let _ver = cur.read_uint_be_allow_zero()?;
+        let alg = cur.read_tlv(0x30)?;
+        let ec_key_bytes = cur.read_tlv(0x04)?;
+        let mut alg_cur = DerCursor::new(alg);
+        let alg_oid = alg_cur.read_tlv(0x06)?;
+        let curve_oid = alg_cur.read_tlv(0x06)?;
+        if alg_oid != OID_EC_PUBLIC_KEY || curve_oid != OID_PRIME256V1 {
+            return Err("PKCS8 key is not P-256");
+        }
+        return parse_sec1_ec_scalar(ec_key_bytes);
+    }
+    let sec1 = extract_pem_der(pem, "EC PRIVATE KEY")?;
+    parse_sec1_ec_scalar(&sec1)
+}
+
+fn parse_sec1_ec_scalar(der: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut root = DerCursor::new(der);
+    let seq = root.read_tlv(0x30)?;
+    if !root.is_empty() {
+        return Err("trailing bytes in EC key");
+    }
+    let mut cur = DerCursor::new(seq);
+    let _ver = cur.read_positive_int_be()?;
+    let priv_octets = cur.read_tlv(0x04)?;
+    if priv_octets.is_empty() || priv_octets.len() > 32 {
+        return Err("invalid P-256 private scalar length");
+    }
+    let mut scalar = vec![0u8; 32];
+    scalar[32 - priv_octets.len()..].copy_from_slice(priv_octets);
+    Ok(scalar)
+}
+
+fn rfc6979_p256_k(curve: &P256Curve, priv_scalar: &[u8], h1: &[u8; 32]) -> BigUint {
+    let mut x = [0u8; 32];
+    x.copy_from_slice(priv_scalar);
+    let mut v = [0x01u8; 32];
+    let mut k_hmac = [0x00u8; 32];
+
+    let mut msg0 = Vec::with_capacity(97);
+    msg0.extend_from_slice(&v);
+    msg0.push(0x00);
+    msg0.extend_from_slice(&x);
+    msg0.extend_from_slice(h1);
+    k_hmac = hmac_sha256(&k_hmac, &msg0);
+    v = hmac_sha256(&k_hmac, &v);
+
+    let mut msg1 = Vec::with_capacity(97);
+    msg1.extend_from_slice(&v);
+    msg1.push(0x01);
+    msg1.extend_from_slice(&x);
+    msg1.extend_from_slice(h1);
+    k_hmac = hmac_sha256(&k_hmac, &msg1);
+    v = hmac_sha256(&k_hmac, &v);
+
+    loop {
+        v = hmac_sha256(&k_hmac, &v);
+        let candidate = BigUint::from_be_bytes(&v);
+        if !candidate.is_zero() && candidate.cmp_val(&curve.n) == Ordering::Less {
+            return candidate;
+        }
+        let mut retry = Vec::with_capacity(33);
+        retry.extend_from_slice(&v);
+        retry.push(0x00);
+        k_hmac = hmac_sha256(&k_hmac, &retry);
+        v = hmac_sha256(&k_hmac, &v);
+    }
+}
+
+pub fn sign_jwt_es256(
+    header_json: &str,
+    claims_json: &str,
+    pem: &str,
+) -> Result<String, &'static str> {
+    let curve = P256Curve::new();
+    let d_bytes = parse_p256_private_scalar(pem)?;
+    let d = BigUint::from_be_bytes(&d_bytes);
+    if d.is_zero() || d.cmp_val(&curve.n) != Ordering::Less {
+        return Err("P-256 private scalar out of range");
+    }
+    let signing_input = format!(
+        "{}.{}",
+        base64url_encode(header_json.as_bytes()),
+        base64url_encode(claims_json.as_bytes())
+    );
+    let digest: [u8; 32] = Sha256::digest(signing_input.as_bytes()).into();
+    let z = BigUint::from_be_bytes(&digest).mod_reduce(&curve.n);
+    let h1 = z.to_be_bytes(32)?;
+    let mut h1_arr = [0u8; 32];
+    h1_arr.copy_from_slice(&h1);
+
+    let mont_p = MontCtx::new(&curve.p)?;
+    let mont_n = MontCtx::new(&curve.n)?;
+    let mut k = rfc6979_p256_k(&curve, &d_bytes, &h1_arr);
+    loop {
+        let pt = curve.scalar_mul(&mont_p, &k, &curve.gx, &curve.gy);
+        if let Some((rx, _)) = curve.to_affine(&mont_p, &pt) {
+            let r = rx.mod_reduce(&curve.n);
+            if !r.is_zero() {
+                let k_inv = mont_n.mod_pow(&k, &curve.n_minus_2, &curve.n);
+                let rd = mont_n.mod_mul(&r, &d);
+                let rhs = z.mod_add(&rd, &curve.n);
+                let s = mont_n.mod_mul(&k_inv, &rhs);
+                if !s.is_zero() {
+                    let mut raw_sig = Vec::with_capacity(64);
+                    raw_sig.extend_from_slice(&r.to_be_bytes(32)?);
+                    raw_sig.extend_from_slice(&s.to_be_bytes(32)?);
+                    return Ok(format!("{signing_input}.{}", base64url_encode(&raw_sig)));
+                }
+            }
+        }
+        k = k.mod_add(&BigUint::from_u64(1), &curve.n);
+    }
+}
+
+pub fn sign_jwt_rs256(
+    header_json: &str,
+    claims_json: &str,
+    pem: &str,
+) -> Result<String, &'static str> {
+    let der = extract_pem_der(pem, "PRIVATE KEY")?;
+    let mut root = DerCursor::new(&der);
+    let pkcs8 = root.read_tlv(0x30)?;
+    if !root.is_empty() {
+        return Err("trailing bytes in RSA PKCS8");
+    }
+    let mut cur = DerCursor::new(pkcs8);
+    let _ver = cur.read_uint_be_allow_zero()?;
+    let alg = cur.read_tlv(0x30)?;
+    let rsa_der = cur.read_tlv(0x04)?;
+    let mut alg_cur = DerCursor::new(alg);
+    if alg_cur.read_tlv(0x06)? != OID_RSA_ENCRYPTION {
+        return Err("PKCS8 key is not RSA");
+    }
+
+    let mut rsa_root = DerCursor::new(rsa_der);
+    let rsa_seq = rsa_root.read_tlv(0x30)?;
+    if !rsa_root.is_empty() {
+        return Err("trailing bytes in RSA key");
+    }
+    let mut rsa_cur = DerCursor::new(rsa_seq);
+    let _rsa_ver = rsa_cur.read_uint_be_allow_zero()?;
+    let n_bytes = rsa_cur.read_positive_int_be()?;
+    let _e_bytes = rsa_cur.read_positive_int_be()?;
+    let d_bytes = rsa_cur.read_positive_int_be()?;
+    let n = BigUint::from_be_bytes(n_bytes);
+    let d = BigUint::from_be_bytes(d_bytes);
+    let k_len = n_bytes.len();
+    if k_len < SHA256_DIGEST_INFO_PREFIX.len() + 32 + 11 {
+        return Err("RSA modulus too small for RS256");
+    }
+
+    let signing_input = format!(
+        "{}.{}",
+        base64url_encode(header_json.as_bytes()),
+        base64url_encode(claims_json.as_bytes())
+    );
+    let digest: [u8; 32] = Sha256::digest(signing_input.as_bytes()).into();
+    let t_len = SHA256_DIGEST_INFO_PREFIX.len() + 32;
+    let ps_len = k_len - t_len - 3;
+    let mut em = Vec::with_capacity(k_len);
+    em.push(0x00);
+    em.push(0x01);
+    em.extend(std::iter::repeat_n(0xff, ps_len));
+    em.push(0x00);
+    em.extend_from_slice(SHA256_DIGEST_INFO_PREFIX);
+    em.extend_from_slice(&digest);
+
+    let msg = BigUint::from_be_bytes(&em);
+    let mont = MontCtx::new(&n)?;
+    let sig_int = mont.mod_pow(&msg, &d, &n);
+    let sig_bytes = sig_int.to_be_bytes(k_len)?;
+    Ok(format!("{signing_input}.{}", base64url_encode(&sig_bytes)))
 }

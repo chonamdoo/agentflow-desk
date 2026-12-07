@@ -309,14 +309,6 @@ pub async fn handle(
     if path == "/mobile/biometric-key" && matches!(*method, Method::POST | Method::DELETE) {
         return Some(handle_mobile_biometric_key(method, ctx));
     }
-    if path == "/mobile/push-token" && matches!(*method, Method::POST | Method::DELETE) {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
 
     if path.starts_with("/agent-config") {
         return handle_agent_config(method, path, ctx).await;
@@ -3641,6 +3633,8 @@ async fn revoke_single_device(did: &str, ctx: &Batch2Context<'_>) -> Response<Fu
     };
     let sid_db = did.to_string();
     let _ = run_db(ctx.db, move |db| db.revoke_qa_node_by_session_id(&sid_db)).await;
+    let sid_push = did.to_string();
+    let _ = run_db(ctx.db, move |db| db.delete_mobile_push_token(&sid_push)).await;
     let attach_revoked = ctx
         .ssh_attach
         .is_some_and(|manager| manager.revoke_session(did));

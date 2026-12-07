@@ -3,18 +3,26 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::routes_batch3::mobile_crypto::{
+    base64_decode, sign_jwt_es256, sign_jwt_rs256, verify_p256_der_signature,
+};
+use af_desk_server::routes_batch3::mobile_parity::{ApnsConfig, FcmConfig, PushConfig};
 use af_desk_server::server::{RunningServer, spawn_server};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
-use http::{Request, StatusCode};
+use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use hyper_util::rt::TokioIo;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{Value, json};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -569,5 +577,610 @@ async fn p256_biometric_estop_and_approval_ticket_journey() {
     assert!(verify_p256_der_signature(&kp_a.spki_b64, b"tampered", &t_sig).is_err());
     assert!(verify_p256_der_signature("not-base64!", t_payload.as_bytes(), &t_sig).is_err());
 
+    h.stop().await;
+}
+
+fn trim_leading_zeros(slice: &[u8]) -> Vec<u8> {
+    let pos = slice
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(slice.len().saturating_sub(1));
+    slice[pos..].to_vec()
+}
+
+fn raw_rs_to_der(r: &[u8], s: &[u8]) -> Vec<u8> {
+    let mut r_enc = trim_leading_zeros(r);
+    if r_enc[0] & 0x80 != 0 {
+        r_enc.insert(0, 0x00);
+    }
+    let mut s_enc = trim_leading_zeros(s);
+    if s_enc[0] & 0x80 != 0 {
+        s_enc.insert(0, 0x00);
+    }
+    let inner_len = 2 + r_enc.len() + 2 + s_enc.len();
+    let mut out = vec![0x30, inner_len as u8, 0x02, r_enc.len() as u8];
+    out.extend_from_slice(&r_enc);
+    out.push(0x02);
+    out.push(s_enc.len() as u8);
+    out.extend_from_slice(&s_enc);
+    out
+}
+
+#[test]
+fn openssl_cross_checks_p256_verify_es256_sign_and_rs256_sign() {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "af-mobile-crypto-test-{}-{seq}-{nanos}",
+        std::process::id(),
+    ));
+    fs::create_dir_all(&dir).expect("temp dir");
+
+    let ec_key_path = dir.join("ec_key.pem");
+    let ec_pub_path = dir.join("ec_pub.der");
+    let msg_path = dir.join("msg.bin");
+    let sig_path = dir.join("sig.der");
+    assert!(
+        Command::new("openssl")
+            .args([
+                "ecparam",
+                "-name",
+                "prime256v1",
+                "-genkey",
+                "-noout",
+                "-out"
+            ])
+            .arg(&ec_key_path)
+            .status()
+            .expect("openssl ecparam")
+            .success()
+    );
+    let ec_pkcs8_path = dir.join("ec_pkcs8.pem");
+    assert!(
+        Command::new("openssl")
+            .args(["pkcs8", "-topk8", "-nocrypt", "-in"])
+            .arg(&ec_key_path)
+            .arg("-out")
+            .arg(&ec_pkcs8_path)
+            .status()
+            .expect("openssl pkcs8")
+            .success()
+    );
+    assert!(
+        Command::new("openssl")
+            .args(["ec", "-in"])
+            .arg(&ec_pkcs8_path)
+            .args(["-pubout", "-outform", "DER", "-out"])
+            .arg(&ec_pub_path)
+            .status()
+            .expect("openssl pubout")
+            .success()
+    );
+    let msg = b"agentflow-bio-v1\ntbc_123\nestop-release:4\n-";
+    fs::write(&msg_path, msg).expect("msg");
+    assert!(
+        Command::new("openssl")
+            .args(["dgst", "-sha256", "-sign"])
+            .arg(&ec_pkcs8_path)
+            .arg("-out")
+            .arg(&sig_path)
+            .arg(&msg_path)
+            .status()
+            .expect("openssl sign")
+            .success()
+    );
+
+    let spki_der = fs::read(&ec_pub_path).expect("spki");
+    let spki_b64 = base64_std(&spki_der);
+    let sig_der = fs::read(&sig_path).expect("sig");
+    let sig_b64 = base64_std(&sig_der);
+    verify_p256_der_signature(&spki_b64, msg, &sig_b64).expect("verify real openssl p256");
+    assert!(verify_p256_der_signature(&spki_b64, b"tampered", &sig_b64).is_err());
+
+    let ec_pem = fs::read_to_string(&ec_pkcs8_path).expect("ec pem");
+    let jwt_es256 = sign_jwt_es256(
+        r#"{"alg":"ES256","kid":"K1"}"#,
+        r#"{"iss":"T1","iat":1700000000}"#,
+        &ec_pem,
+    )
+    .expect("es256 jwt");
+    let parts: Vec<&str> = jwt_es256.split('.').collect();
+    assert_eq!(parts.len(), 3);
+    let raw_es256 = base64_decode(parts[2]).expect("raw");
+    assert_eq!(raw_es256.len(), 64);
+    let der_es256 = raw_rs_to_der(&raw_es256[..32], &raw_es256[32..]);
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    verify_p256_der_signature(&spki_b64, signing_input.as_bytes(), &base64_std(&der_es256))
+        .expect("es256 jwt must verify with same P-256 public key");
+
+    let rsa_key_path = dir.join("rsa_pkcs8.pem");
+    let rsa_pub_path = dir.join("rsa_pub.pem");
+    assert!(
+        Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+                "-out",
+            ])
+            .arg(&rsa_key_path)
+            .status()
+            .expect("openssl rsa")
+            .success()
+    );
+    assert!(
+        Command::new("openssl")
+            .args(["pkey", "-in"])
+            .arg(&rsa_key_path)
+            .args(["-pubout", "-out"])
+            .arg(&rsa_pub_path)
+            .status()
+            .expect("openssl rsa pub")
+            .success()
+    );
+    let rsa_pem = fs::read_to_string(&rsa_key_path).expect("rsa pem");
+    let jwt_rs256 = sign_jwt_rs256(
+        r#"{"alg":"RS256","typ":"JWT"}"#,
+        r#"{"iss":"bot@proj.iam.gserviceaccount.com"}"#,
+        &rsa_pem,
+    )
+    .expect("rs256 jwt");
+    let rparts: Vec<&str> = jwt_rs256.split('.').collect();
+    let rs_input_path = dir.join("rs_in.txt");
+    let rs_sig_path = dir.join("rs_sig.bin");
+    fs::write(&rs_input_path, format!("{}.{}", rparts[0], rparts[1])).expect("rs in");
+    let rs_sig = base64_decode(rparts[2]).expect("rs sig");
+    fs::write(&rs_sig_path, &rs_sig).expect("rs sig file");
+    assert!(
+        Command::new("openssl")
+            .args(["dgst", "-sha256", "-verify"])
+            .arg(&rsa_pub_path)
+            .arg("-signature")
+            .arg(&rs_sig_path)
+            .arg(&rs_input_path)
+            .status()
+            .expect("openssl verify rs256")
+            .success()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mobile_push_token_lifecycle_and_live_apns_fcm_dispatch() {
+    let h = TestHarness::start("push-live").await;
+
+    let captured: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock push");
+    let push_port = listener.local_addr().expect("addr").port();
+    let captured_srv = Arc::clone(&captured);
+    let mock_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let cap = Arc::clone(&captured_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let cap_inner = Arc::clone(&cap);
+                    async move {
+                        let path = req.uri().path().to_string();
+                        let body = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|b| b.to_bytes())
+                            .unwrap_or_default();
+                        if path == "/oauth/token" {
+                            let body_json = json!({
+                                "access_token": "mock-fcm-access-token",
+                                "expires_in": 3600
+                            })
+                            .to_string();
+                            return Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from(
+                                body_json,
+                            ))));
+                        }
+                        let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        let gone = path == "/3/device/apns-gone-410";
+                        if let Ok(mut list) = cap_inner.lock() {
+                            list.push((path, val));
+                        }
+                        if gone {
+                            let resp = Response::builder()
+                                .status(StatusCode::GONE)
+                                .body(Full::new(Bytes::from(r#"{"reason":"Unregistered"}"#)))
+                                .expect("410 resp");
+                            return Ok(resp);
+                        }
+                        Ok(Response::new(Full::new(Bytes::from("{}"))))
+                    }
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let ec_raw = h.root().join("apns_raw.pem");
+    let ec_p8 = h.root().join("apns.p8");
+    assert!(
+        Command::new("openssl")
+            .args([
+                "ecparam",
+                "-name",
+                "prime256v1",
+                "-genkey",
+                "-noout",
+                "-out"
+            ])
+            .arg(&ec_raw)
+            .status()
+            .expect("ecparam")
+            .success()
+    );
+    assert!(
+        Command::new("openssl")
+            .args(["pkcs8", "-topk8", "-nocrypt", "-in"])
+            .arg(&ec_raw)
+            .arg("-out")
+            .arg(&ec_p8)
+            .status()
+            .expect("pkcs8")
+            .success()
+    );
+
+    let rsa_key = h.root().join("fcm_rsa.pem");
+    assert!(
+        Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+                "-out",
+            ])
+            .arg(&rsa_key)
+            .status()
+            .expect("rsa")
+            .success()
+    );
+    let rsa_pem = fs::read_to_string(&rsa_key).expect("rsa pem");
+    let sa_path = h.root().join("fcm-sa.json");
+    fs::write(
+        &sa_path,
+        json!({
+            "client_email": "push@agentflow.iam.gserviceaccount.com",
+            "private_key": rsa_pem,
+            "project_id": "agentflow-push-test",
+        })
+        .to_string(),
+    )
+    .expect("write sa");
+
+    h.srv.set_mobile_push_config_override(Some(PushConfig {
+        apns: Some(ApnsConfig {
+            key_path: ec_p8.display().to_string(),
+            key_id: "APNSKEY1".to_string(),
+            team_id: "TEAMID1".to_string(),
+            topic: "ai.agentflow.ios".to_string(),
+            sandbox: false,
+            base_url_override: Some(format!("http://127.0.0.1:{push_port}")),
+        }),
+        fcm: Some(FcmConfig {
+            service_account_path: sa_path.display().to_string(),
+            token_url_override: Some(format!("http://127.0.0.1:{push_port}/oauth/token")),
+            send_url_override: Some(format!("http://127.0.0.1:{push_port}/fcm/send")),
+        }),
+    }));
+
+    let (sid_ios, tok_ios) = pair_mobile(h.port(), "dev-ios", None).await;
+    let (_sid_and, tok_and) = pair_mobile(h.port(), "dev-android", None).await;
+
+    let (st, m_err) = send_http(
+        h.port(),
+        "GET",
+        "/api/mobile/push-token",
+        Some(&tok_ios),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED, "{m_err}");
+    assert_eq!(m_err["error"]["code"], "method_not_allowed");
+
+    let (st, dev_req_err) = send_http(
+        h.port(),
+        "POST",
+        "/api/mobile/push-token",
+        Some(TEST_TOKEN),
+        Some(&json!({ "platform": "apns", "token": "tok" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{dev_req_err}");
+    assert_eq!(dev_req_err["error"]["code"], "device_id_required");
+
+    let (st, plat_err) = send_http(
+        h.port(),
+        "POST",
+        "/api/mobile/push-token",
+        Some(&tok_ios),
+        Some(&json!({ "platform": "windows", "token": "tok" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{plat_err}");
+    assert_eq!(plat_err["error"]["code"], "invalid_push_platform");
+
+    let (st, tok_err) = send_http(
+        h.port(),
+        "POST",
+        "/api/mobile/push-token",
+        Some(&tok_ios),
+        Some(&json!({ "platform": "apns", "token": "bad token" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{tok_err}");
+    assert_eq!(tok_err["error"]["code"], "invalid_push_token");
+
+    let (st, reg_ios) = send_http(
+        h.port(),
+        "POST",
+        "/api/mobile/push-token",
+        Some(&tok_ios),
+        Some(&json!({ "platform": "apns", "token": "apns-tok-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reg_ios}");
+    assert_eq!(reg_ios["registered"], true);
+    assert_eq!(reg_ios["platform"], "apns");
+    assert_eq!(reg_ios["serverPushEnabled"], true);
+
+    let (st, reg_and) = send_http(
+        h.port(),
+        "POST",
+        "/api/mobile/push-token",
+        Some(&tok_and),
+        Some(&json!({ "platform": "fcm", "token": "fcm-tok-2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reg_and}");
+    assert_eq!(reg_and["registered"], true);
+
+    let (st, dev_list) =
+        send_http(h.port(), "GET", "/api/mobile/devices", Some(&tok_ios), None).await;
+    assert_eq!(st, StatusCode::OK, "{dev_list}");
+    assert_eq!(dev_list["push"]["apns"], true);
+    assert_eq!(dev_list["push"]["fcm"], true);
+
+    let (st, del_ios) = send_http(
+        h.port(),
+        "DELETE",
+        "/api/mobile/push-token",
+        Some(&tok_ios),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_ios}");
+    assert_eq!(del_ios["removed"], true);
+
+    let (st, reg_ios2) = send_http(
+        h.port(),
+        "POST",
+        "/api/mobile/push-token",
+        Some(&tok_ios),
+        Some(&json!({ "platform": "apns", "token": "apns-tok-1b" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reg_ios2}");
+
+    let (st, created_bot) = send_http(
+        h.port(),
+        "POST",
+        "/api/bots",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "name": "Push Bot",
+            "role": "ops",
+            "provider": "claude",
+            "permissionTier": "T1",
+            "domains": ["inbox"],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_bot}");
+    let bot_id = created_bot["bot"]["botId"].as_str().expect("botId");
+
+    let (st, eval_resp) = send_http(
+        h.port(),
+        "POST",
+        &format!("/api/bots/{bot_id}/tools/evaluate"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "tool": "computer_click",
+            "turnKey": "tk-push-1",
+            "slot": 0,
+            "actionClass": "write_scoped",
+            "reversible": false,
+            "route": "host",
+            "target": { "kind": "app", "value": "com.apple.Safari" },
+            "args": { "bundleId": "com.apple.Safari", "x": 1, "y": 2 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{eval_resp}");
+    let approval_id = eval_resp["approvalId"].as_str().expect("approvalId");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if captured.lock().expect("cap").len() >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for APNs and FCM push delivery: {:?}",
+            captured.lock().expect("cap")
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    {
+        let pushes = captured.lock().expect("cap");
+        let expected_card = format!("apr:{approval_id}");
+        let apns_hit = pushes
+            .iter()
+            .find(|(p, _)| p == "/3/device/apns-tok-1b")
+            .expect("apns push");
+        assert_eq!(apns_hit.1["cardId"], expected_card);
+        assert_eq!(
+            apns_hit.1["aps"]["alert"]["body"],
+            "Push Bot: 되돌릴 수 없게 지우기 승인 필요"
+        );
+        let fcm_hit = pushes
+            .iter()
+            .find(|(p, _)| p == "/fcm/send")
+            .expect("fcm push");
+        assert_eq!(fcm_hit.1["message"]["token"], "fcm-tok-2");
+        assert_eq!(fcm_hit.1["message"]["data"]["cardId"], expected_card);
+        assert_eq!(
+            fcm_hit.1["message"]["notification"]["body"],
+            "Push Bot: 되돌릴 수 없게 지우기 승인 필요"
+        );
+    }
+
+    let (st, revoked) = send_http(
+        h.port(),
+        "DELETE",
+        &format!("/api/mobile/devices/{sid_ios}"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{revoked}");
+
+    captured.lock().expect("cap").clear();
+    let (st, eval_resp2) = send_http(
+        h.port(),
+        "POST",
+        &format!("/api/bots/{bot_id}/tools/evaluate"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "tool": "computer_click",
+            "turnKey": "tk-push-2",
+            "slot": 0,
+            "actionClass": "write_scoped",
+            "reversible": false,
+            "route": "host",
+            "target": { "kind": "app", "value": "com.apple.Safari" },
+            "args": { "bundleId": "com.apple.Safari", "x": 3, "y": 4 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{eval_resp2}");
+
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !captured.lock().expect("cap").is_empty() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    {
+        let pushes = captured.lock().expect("cap");
+        assert!(
+            pushes.iter().all(|(p, _)| p == "/fcm/send"),
+            "revoked ios token must not receive push: {pushes:?}"
+        );
+    }
+
+    let (_sid_gone, tok_gone) = pair_mobile(h.port(), "dev-gone", None).await;
+    let (st, reg_gone) = send_http(
+        h.port(),
+        "POST",
+        "/api/mobile/push-token",
+        Some(&tok_gone),
+        Some(&json!({ "platform": "apns", "token": "apns-gone-410" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reg_gone}");
+    captured.lock().expect("cap").clear();
+    let (st, eval_resp3) = send_http(
+        h.port(),
+        "POST",
+        &format!("/api/bots/{bot_id}/tools/evaluate"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "tool": "computer_click",
+            "turnKey": "tk-push-3",
+            "slot": 0,
+            "actionClass": "write_scoped",
+            "reversible": false,
+            "route": "host",
+            "target": { "kind": "app", "value": "com.apple.Safari" },
+            "args": { "bundleId": "com.apple.Safari", "x": 5, "y": 6 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{eval_resp3}");
+    let deadline3 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if captured
+            .lock()
+            .expect("cap")
+            .iter()
+            .any(|(p, _)| p == "/3/device/apns-gone-410")
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline3);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    captured.lock().expect("cap").clear();
+    let (st, eval_resp4) = send_http(
+        h.port(),
+        "POST",
+        &format!("/api/bots/{bot_id}/tools/evaluate"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "tool": "computer_click",
+            "turnKey": "tk-push-4",
+            "slot": 0,
+            "actionClass": "write_scoped",
+            "reversible": false,
+            "route": "host",
+            "target": { "kind": "app", "value": "com.apple.Safari" },
+            "args": { "bundleId": "com.apple.Safari", "x": 7, "y": 8 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{eval_resp4}");
+    let deadline4 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !captured.lock().expect("cap").is_empty() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline4);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    {
+        let pushes = captured.lock().expect("cap");
+        assert!(
+            pushes.iter().all(|(p, _)| p == "/fcm/send"),
+            "410-pruned token must not be retried: {pushes:?}"
+        );
+    }
+
+    mock_task.abort();
     h.stop().await;
 }
