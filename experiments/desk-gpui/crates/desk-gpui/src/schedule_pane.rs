@@ -445,6 +445,28 @@ impl SchedulePane {
         }
     }
 
+    #[cfg(feature = "gallery")]
+    pub(crate) fn seed_preview_calendar(
+        &mut self,
+        today: CivilDate,
+        anchor_date: CivilDate,
+        tz_offset_minutes: i32,
+        view_mode: ScheduleViewMode,
+        resp: ScheduleCalendarResponse,
+        cx: &mut Context<Self>,
+    ) {
+        self.today = today;
+        self.anchor_date = anchor_date;
+        self.tz_offset_minutes = tz_offset_minutes;
+        self.view_mode = view_mode;
+        self.timezone_label = resp.timezone;
+        self.routines = resp.routines;
+        self.occurrences = resp.occurrences;
+        self.upcoming = resp.upcoming;
+        self.loading = false;
+        cx.notify();
+    }
+
     fn is_pending_delete(&self, bot_id: &str, routine_id: &str) -> bool {
         self.pending_delete_routine
             .as_ref()
