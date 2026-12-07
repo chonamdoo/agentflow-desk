@@ -392,7 +392,7 @@ impl LiveCdpClient {
     }
 
     pub(super) async fn close_tab(&self, tab_id: &str) -> LiveBrowserResult<bool> {
-        let (target_id, remaining_after) = {
+        let (target_id, next_active_target_id, remaining_after) = {
             let mut state = self.shared.lock().await;
             let Some(pos) = state.tabs.iter().position(|t| t.tab_id == tab_id) else {
                 return Err(LiveBrowserError::not_found(
@@ -402,15 +402,31 @@ impl LiveCdpClient {
             };
             let removed = state.tabs.remove(pos);
             state.dialogs.retain(|_, d| d.tab_id != tab_id);
-            if removed.active && !state.tabs.is_empty() {
+            let next_target = if removed.active && !state.tabs.is_empty() {
                 let next_idx = pos.min(state.tabs.len() - 1);
                 state.tabs[next_idx].active = true;
-            }
-            (removed.target_id, state.tabs.len())
+                Some(state.tabs[next_idx].target_id.clone())
+            } else {
+                state
+                    .tabs
+                    .iter()
+                    .find(|t| t.active)
+                    .map(|t| t.target_id.clone())
+            };
+            (removed.target_id, next_target, state.tabs.len())
         };
         let _ = self
             .send("Target.closeTarget", json!({ "targetId": target_id }), None)
             .await;
+        if let Some(next_target) = next_active_target_id {
+            let _ = self
+                .send(
+                    "Target.activateTarget",
+                    json!({ "targetId": next_target }),
+                    None,
+                )
+                .await;
+        }
         self.broadcast_tabs().await;
         if remaining_after > 0 {
             self.sync_viewport_and_screencast(false).await;
@@ -616,11 +632,19 @@ impl LiveCdpClient {
                 .send("Page.stopScreencast", json!({}), Some(prev_session))
                 .await;
         }
-        for session_id in sessions {
-            let _ = self.apply_viewport_to_session(&session_id, vp).await;
+        for session_id in &sessions {
+            let _ = self.apply_viewport_to_session(session_id, vp).await;
         }
         if watching {
-            if let Ok(frame) = self.capture_frame_png().await {
+            if let Ok(mut frame) = self.capture_frame_png().await {
+                if (frame.width, frame.height) != (vp.width, vp.height) {
+                    for session_id in &sessions {
+                        let _ = self.apply_viewport_to_session(session_id, vp).await;
+                    }
+                    if let Ok(retried) = self.capture_frame_png().await {
+                        frame = retried;
+                    }
+                }
                 let _ = self.events.send(CdpEvent::Frame(frame));
             }
             self.restart_active_screencast_if_watching().await;
