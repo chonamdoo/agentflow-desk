@@ -6,6 +6,7 @@ pub mod channels_ops;
 pub mod connectors_runtime;
 pub mod qa_summary_turn;
 pub mod sessions_inbox_orch;
+pub mod studios_smalls;
 pub mod studios_workbench_factory;
 
 use std::collections::{BTreeMap, HashMap};
@@ -924,6 +925,9 @@ pub async fn try_handle_batch3_with_headers(
         && let Some(resp) =
             crate::self_improvement::handle_project_route(method, trimmed, ctx).await
     {
+        return Some(resp);
+    }
+    if let Some(resp) = studios_smalls::handle(method, trimmed, ctx) {
         return Some(resp);
     }
     studios_workbench_factory::handle(method, trimmed, ctx).await

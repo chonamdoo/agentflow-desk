@@ -1026,6 +1026,7 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         || matches_path_prefix(path, "/api/fs")
         || matches_path_prefix(path, "/api/skills/sync/trust-key")
         || matches_path_prefix(path, "/api/bots/backups")
+        || matches_path_prefix(path, "/api/studios/backup")
     {
         return true;
     }

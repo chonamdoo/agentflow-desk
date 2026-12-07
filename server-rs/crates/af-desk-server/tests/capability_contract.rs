@@ -142,6 +142,12 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "/api/providers/codex/history/hide",
         "providers.history",
     ),
+    (
+        "POST",
+        "/api/studios/backup/verify",
+        "studios.backup_verify",
+    ),
+    ("POST", "/api/studios/bot/command", "studios.bot_command"),
 ];
 
 const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
