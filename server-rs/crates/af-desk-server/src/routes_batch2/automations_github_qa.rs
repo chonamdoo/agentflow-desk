@@ -1228,7 +1228,12 @@ async fn handle_automations(
                 crate::automation_engine::cancel_automation_run_with_turn(rt.as_ref(), ctx.db, rid)
                     .await;
             return Some(match res {
-                Ok(run) => json_response_opts(StatusCode::OK, &run, ctx.csp_host, ctx.skip_csp),
+                Ok(run) => json_response_opts(
+                    StatusCode::OK,
+                    &crate::automation_engine::run_to_contract(&run),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -1236,7 +1241,12 @@ async fn handle_automations(
             let run_id = rest.to_string();
             let res = run_db(ctx.db, move |db| db.get_automation_run(&run_id)).await;
             return Some(match res {
-                Ok(run) => json_response_opts(StatusCode::OK, &run, ctx.csp_host, ctx.skip_csp),
+                Ok(run) => json_response_opts(
+                    StatusCode::OK,
+                    &crate::automation_engine::run_to_contract(&run),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -1364,36 +1374,32 @@ async fn handle_automations(
                         )
                         .await
                         {
-                            Ok(ManualRunOutcome::Started(run)) => {
-                                json_response_opts(StatusCode::OK, &run, ctx.csp_host, ctx.skip_csp)
+                            Ok(outcome) => {
+                                let out_body = match outcome {
+                                    ManualRunOutcome::Started(run) => {
+                                        json!({ "status": "started", "run": crate::automation_engine::run_to_contract(&run), "sessionId": run.session_id })
+                                    }
+                                    ManualRunOutcome::Skipped(run) => {
+                                        json!({ "status": "skipped", "run": crate::automation_engine::run_to_contract(&run) })
+                                    }
+                                    ManualRunOutcome::Queued {
+                                        run,
+                                        session_id,
+                                        behind,
+                                    } => {
+                                        json!({ "status": "queued", "run": crate::automation_engine::run_to_contract(&run), "sessionId": session_id, "behind": behind })
+                                    }
+                                    ManualRunOutcome::Joined { session_id } => {
+                                        json!({ "status": "joined", "sessionId": session_id })
+                                    }
+                                };
+                                json_response_opts(
+                                    StatusCode::OK,
+                                    &out_body,
+                                    ctx.csp_host,
+                                    ctx.skip_csp,
+                                )
                             }
-                            Ok(ManualRunOutcome::Skipped(run)) => json_response_opts(
-                                StatusCode::OK,
-                                &json!({ "status": "skipped", "run": run }),
-                                ctx.csp_host,
-                                ctx.skip_csp,
-                            ),
-                            Ok(ManualRunOutcome::Queued {
-                                run,
-                                session_id,
-                                behind,
-                            }) => json_response_opts(
-                                StatusCode::OK,
-                                &json!({
-                                    "status": "queued",
-                                    "run": run,
-                                    "sessionId": session_id,
-                                    "behind": behind,
-                                }),
-                                ctx.csp_host,
-                                ctx.skip_csp,
-                            ),
-                            Ok(ManualRunOutcome::Joined { session_id }) => json_response_opts(
-                                StatusCode::OK,
-                                &json!({ "status": "joined", "sessionId": session_id }),
-                                ctx.csp_host,
-                                ctx.skip_csp,
-                            ),
                             Err(AutomationExecuteError::Conflict(existing)) => json_response_opts(
                                 StatusCode::CONFLICT,
                                 &json!({

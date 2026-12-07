@@ -32,7 +32,6 @@ pub struct AutomationRuntime {
 pub struct AutomationSchedulerState {
     pub last_checked_ms: i64,
 }
-
 impl AutomationSchedulerState {
     pub fn new(now_ms: i64) -> Self {
         Self {
@@ -46,7 +45,6 @@ pub enum AutomationExecuteError {
     Conflict(Vec<Value>),
     Db(DbError),
 }
-
 impl From<DbError> for AutomationExecuteError {
     fn from(value: DbError) -> Self {
         Self::Db(value)
@@ -59,6 +57,14 @@ struct RunDispatchOpts<'a> {
     slot_work_key: Option<&'a str>,
     force_when_paused: bool,
     check_overlap: bool,
+}
+
+struct ReadyTurn {
+    run: AutomationRunRecord,
+    session: af_desk_db::SessionRecord,
+    thread_id: String,
+    turn_id: String,
+    prompt: String,
 }
 
 pub enum ManualRunOutcome {
@@ -86,6 +92,16 @@ pub fn bad_db(code: &'static str, msg: impl Into<String>) -> DbError {
         code,
         message: msg.into(),
     }
+}
+
+async fn run_db_err<T: Send + 'static>(
+    db: &Arc<DeskDb>,
+    f: impl FnOnce(&DeskDb) -> Result<T, DbError> + Send + 'static,
+) -> Result<T, DbError> {
+    let db = Arc::clone(db);
+    tokio::task::spawn_blocking(move || f(&db))
+        .await
+        .map_err(|e| bad_db("internal_error", format!("db join failed: {e}")))?
 }
 
 pub fn slugify(raw: &str) -> String {
@@ -139,28 +155,35 @@ fn normalize_work_key(raw: Option<&str>, fallback_id: &str) -> String {
     }
 }
 
+fn run_spec<'a>(
+    automation_id: &'a str,
+    project_id: Option<&'a str>,
+    triggered_by: &'a str,
+    status: &'a str,
+    session_id: Option<&'a str>,
+    skip_reason: Option<&'a str>,
+    work_key_override: Option<&'a str>,
+) -> AutomationRunSpec<'a> {
+    AutomationRunSpec {
+        automation_id,
+        project_id,
+        triggered_by,
+        status,
+        session_id,
+        skip_reason,
+        work_key_override,
+    }
+}
+
 pub fn run_to_work_summary(run: &AutomationRunRecord) -> Value {
-    let started_by = match jstr(&run.started_by, "kind") {
-        Some("user" | "orchestrator" | "pm" | "automation") => run.started_by.clone(),
-        _ => json!({ "kind": "user" }),
-    };
-    let scope = if run.scope.get("projectId").is_some() {
-        run.scope.clone()
-    } else {
-        json!({ "projectId": run.project_id })
-    };
+    let mut c = run_to_contract(run);
+    let obj = c.as_object_mut().expect("object");
     json!({
-        "kind": "automation_run",
-        "id": run.id,
-        "sessionId": run.session_id,
-        "projectId": run.project_id,
-        "startedBy": started_by,
-        "purpose": run.purpose,
-        "workKey": normalize_work_key(Some(&run.work_key), &run.automation_id),
-        "scope": scope,
-        "progress": run.progress,
-        "status": run.status,
-        "startedAt": run.started_at,
+        "kind": "automation_run", "id": run.id, "sessionId": run.session_id,
+        "projectId": run.project_id, "startedBy": obj.remove("startedBy").unwrap_or(Value::Null),
+        "purpose": run.purpose, "workKey": obj.remove("workKey").unwrap_or(Value::Null),
+        "scope": obj.remove("scope").unwrap_or(Value::Null), "progress": run.progress,
+        "status": run.status, "startedAt": run.started_at,
     })
 }
 
@@ -181,10 +204,7 @@ pub fn normalize_trigger_for_contract(trigger: &Value) -> Value {
             out
         }
         "event" => {
-            let mut out = json!({
-                "type": "event",
-                "event": jstr(trigger, "event").unwrap_or("session.finished"),
-            });
+            let mut out = json!({ "type": "event", "event": jstr(trigger, "event").unwrap_or("session.finished") });
             if let Some(f) = trigger.get("filter").filter(|v| v.is_object()) {
                 out["filter"] = f.clone();
             }
@@ -196,10 +216,9 @@ pub fn normalize_trigger_for_contract(trigger: &Value) -> Value {
 
 fn normalize_action_for_contract(action: &Value, fallback_name: &str) -> Value {
     match jstr(action, "type").unwrap_or("start_session") {
-        "message_pm" => json!({
-            "type": "message_pm",
-            "message": jstr(action, "message").unwrap_or(fallback_name),
-        }),
+        "message_pm" => {
+            json!({ "type": "message_pm", "message": jstr(action, "message").unwrap_or(fallback_name) })
+        }
         "triage" => {
             let mut out = json!({ "type": "triage" });
             if let Some(p) = action.get("policy").filter(|v| v.is_object()) {
@@ -226,6 +245,33 @@ fn normalize_action_for_contract(action: &Value, fallback_name: &str) -> Value {
     }
 }
 
+pub fn run_to_contract(r: &AutomationRunRecord) -> Value {
+    let mut v = serde_json::to_value(r).unwrap_or(Value::Null);
+    if let Some(obj) = v.as_object_mut() {
+        if !matches!(
+            jstr(&r.started_by, "kind"),
+            Some("user" | "orchestrator" | "pm" | "automation")
+        ) {
+            obj.insert("startedBy".into(), json!({ "kind": "user" }));
+        }
+        if r.scope.get("projectId").is_none() {
+            obj.insert("scope".into(), json!({ "projectId": r.project_id }));
+        }
+        obj.insert(
+            "workKey".into(),
+            json!(normalize_work_key(Some(&r.work_key), &r.automation_id)),
+        );
+        if r.status == "skipped" {
+            let reason = match r.skip_reason.as_deref() {
+                Some("skip_next") | None => "skipped_by_pm",
+                Some(other) => other,
+            };
+            obj.insert("skipReason".into(), json!(reason));
+        }
+    }
+    v
+}
+
 pub fn automation_to_list_item(
     db: &DeskDb,
     auto: &AutomationRecord,
@@ -245,55 +291,16 @@ pub fn automation_to_list_item(
     };
     let states: Vec<Value> = jstr(&target, "projectId")
         .map(|pid| {
-            let paused = db
-                .is_automation_paused(&auto.id, Some(pid))
-                .unwrap_or(false);
-            json!({
-                "projectId": pid,
-                "enabled": auto.enabled && !paused,
-                "enabledOverride": Value::Null,
-                "paused": paused,
-                "nextRunAt": Value::Null,
-                "skipNextAt": Value::Null,
-            })
+            let paused = db.is_automation_paused(&auto.id, Some(pid)).unwrap_or(false);
+            json!({ "projectId": pid, "enabled": auto.enabled && !paused, "enabledOverride": Value::Null, "paused": paused, "nextRunAt": Value::Null, "skipNextAt": Value::Null })
         })
         .into_iter()
         .collect();
-    let last_run_val = last_run.map(|r| {
-        let mut v = serde_json::to_value(r).unwrap_or(Value::Null);
-        if let Some(obj) = v.as_object_mut() {
-            if !matches!(
-                jstr(&r.started_by, "kind"),
-                Some("user" | "orchestrator" | "pm" | "automation")
-            ) {
-                obj.insert("startedBy".into(), json!({ "kind": "user" }));
-            }
-            if r.scope.get("projectId").is_none() {
-                obj.insert("scope".into(), json!({ "projectId": r.project_id }));
-            }
-            obj.insert(
-                "workKey".into(),
-                json!(normalize_work_key(Some(&r.work_key), &r.automation_id)),
-            );
-            if r.status == "skipped" && r.skip_reason.as_deref() == Some("skip_next") {
-                obj.insert("skipReason".into(), json!("skipped_by_pm"));
-            }
-        }
-        v
-    });
     let mut auto_json = json!({
-        "id": auto.id,
-        "name": auto.name,
-        "description": auto.description,
-        "enabled": auto.enabled,
-        "source": source,
-        "templateId": auto.template_id,
-        "trigger": normalize_trigger_for_contract(&auto.trigger),
-        "action": normalize_action_for_contract(&auto.action, &auto.name),
-        "target": target,
-        "guards": default_guards_value(Some(&auto.guards)),
-        "createdAt": auto.created_at,
-        "updatedAt": auto.updated_at,
+        "id": auto.id, "name": auto.name, "description": auto.description, "enabled": auto.enabled,
+        "source": source, "templateId": auto.template_id, "trigger": normalize_trigger_for_contract(&auto.trigger),
+        "action": normalize_action_for_contract(&auto.action, &auto.name), "target": target,
+        "guards": default_guards_value(Some(&auto.guards)), "createdAt": auto.created_at, "updatedAt": auto.updated_at,
     });
     if let Some(wk) = auto.work_key.as_deref() {
         auto_json["workKey"] = json!(normalize_work_key(Some(wk), &auto.id));
@@ -304,13 +311,7 @@ pub fn automation_to_list_item(
     if let Some(aa) = auto.approved_autonomy.as_deref() {
         auto_json["approvedAutonomy"] = json!(aa);
     }
-    json!({
-        "automation": auto_json,
-        "states": states,
-        "lastRun": last_run_val,
-        "path": Value::Null,
-        "readOnly": false,
-    })
+    json!({ "automation": auto_json, "states": states, "lastRun": last_run.map(run_to_contract), "path": Value::Null, "readOnly": false })
 }
 
 pub fn build_automation_list_response(db: &DeskDb) -> Result<(usize, Vec<Value>), DbError> {
@@ -365,9 +366,53 @@ fn resolve_effective_project_id(
         })
 }
 
+fn resolve_template_value(ctx: &Value, path: &str) -> Option<String> {
+    let val = ctx
+        .get(path)
+        .or_else(|| path.split('.').try_fold(ctx, |c, s| c.get(s)))?;
+    match val {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Array(arr) => Some(
+            arr.iter()
+                .filter_map(|i| i.as_str().or_else(|| i.get("name").and_then(Value::as_str)))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        Value::Object(_) => Some(val.to_string()),
+        Value::Null => None,
+    }
+}
+
+fn render_template_placeholders(template: &str, ctx: &Value) -> String {
+    let (mut out, mut rest) = (String::with_capacity(template.len()), template);
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let key = after[..end].trim();
+        let ok_key = !key.is_empty()
+            && !key
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '{' | '}'));
+        match ok_key.then(|| resolve_template_value(ctx, key)).flatten() {
+            Some(rep) => out.push_str(&rep),
+            None => out.push_str(&rest[start..start + 4 + end]),
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn build_automation_prompt(auto: &AutomationRecord, trigger_context: Option<&Value>) -> String {
     let base = jstr(&auto.action, "prompt")
         .or_else(|| jstr(&auto.action, "text"))
+        .or_else(|| jstr(&auto.action, "message"))
         .or_else(|| jstr(&auto.action, "command"))
         .or_else(|| {
             auto.description
@@ -376,16 +421,15 @@ fn build_automation_prompt(auto: &AutomationRecord, trigger_context: Option<&Val
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or(&auto.name);
-    match trigger_context {
-        Some(ctx) if !ctx.is_null() => {
-            let s = serde_json::to_string(ctx).unwrap_or_default();
-            if s.is_empty() || s == "{}" {
-                base.to_string()
-            } else {
-                format!("{base}\n\nTrigger context: {s}")
-            }
-        }
-        _ => base.to_string(),
+    let Some(ctx) = trigger_context.filter(|c| !c.is_null()) else {
+        return base.to_string();
+    };
+    let rendered = render_template_placeholders(base, ctx);
+    let s = serde_json::to_string(ctx).unwrap_or_default();
+    if s.is_empty() || s == "{}" {
+        rendered
+    } else {
+        format!("{rendered}\n\nTrigger context: {s}")
     }
 }
 
@@ -415,26 +459,24 @@ pub async fn execute_manual_automation_run(
             }
         }
         Some("skip") => {
-            let (db, aid, pid_opt) = (
-                Arc::clone(&runtime.db),
+            let (aid, pid_opt) = (
                 automation_id.to_string(),
                 project_id.map(ToString::to_string),
             );
-            let run = tokio::task::spawn_blocking(move || {
+            let run = run_db_err(&runtime.db, move |db| {
                 let auto = db.get_automation(&aid)?;
-                let eff = resolve_effective_project_id(&db, &auto, pid_opt.as_deref());
-                db.create_automation_run_with_details(AutomationRunSpec {
-                    automation_id: &auto.id,
-                    project_id: eff.as_deref(),
-                    triggered_by: "manual",
-                    status: "skipped",
-                    session_id: None,
-                    skip_reason: Some("conflict_skip"),
-                    work_key_override: None,
-                })
+                let eff = resolve_effective_project_id(db, &auto, pid_opt.as_deref());
+                db.create_automation_run_with_details(run_spec(
+                    &auto.id,
+                    eff.as_deref(),
+                    "manual",
+                    "skipped",
+                    None,
+                    Some("conflict_skip"),
+                    None,
+                ))
             })
-            .await
-            .map_err(|e| bad_db("internal_error", format!("skip join failed: {e}")))??;
+            .await?;
             return Ok(ManualRunOutcome::Skipped(run));
         }
         Some("join") => {
@@ -450,43 +492,24 @@ pub async fn execute_manual_automation_run(
             return Ok(ManualRunOutcome::Joined { session_id: sid });
         }
         Some("wait") => {
-            let (db, aid, pid_opt) = (
-                Arc::clone(&runtime.db),
+            let (aid, pid_opt) = (
                 automation_id.to_string(),
                 project_id.map(ToString::to_string),
             );
-            let (run, session_id, behind) = tokio::task::spawn_blocking(move || {
+            let (run, session_id, behind) = run_db_err(&runtime.db, move |db| {
                 let auto = db.get_automation(&aid)?;
-                let eff = resolve_effective_project_id(&db, &auto, pid_opt.as_deref());
+                let eff = resolve_effective_project_id(db, &auto, pid_opt.as_deref());
                 let wk = normalize_work_key(auto.work_key.as_deref(), &auto.id);
-                let behind: Vec<String> = db
-                    .find_active_automation_runs(&auto.id, &wk, eff.as_deref())?
-                    .into_iter()
-                    .map(|r| r.id)
-                    .collect();
-                let mut si = json!({
-                    "title": format!("[자동화] {}", auto.name),
-                    "provider": resolve_automation_provider(&auto),
-                    "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised"),
-                    "status": "queued",
-                });
+                let behind: Vec<String> = db.find_active_automation_runs(&auto.id, &wk, eff.as_deref())?.into_iter().map(|r| r.id).collect();
+                let mut si = json!({ "title": format!("[자동화] {}", auto.name), "provider": resolve_automation_provider(&auto), "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised"), "status": "queued" });
                 if let Some(ref pid) = eff {
                     si["projectId"] = json!(pid);
                 }
                 let (sess, _) = db.create_session(&si)?;
-                let run = db.create_automation_run_with_details(AutomationRunSpec {
-                    automation_id: &auto.id,
-                    project_id: eff.as_deref(),
-                    triggered_by: "manual",
-                    status: "queued",
-                    session_id: Some(&sess.id),
-                    skip_reason: None,
-                    work_key_override: None,
-                })?;
-                Ok::<_, DbError>((run, sess.id, behind))
+                let run = db.create_automation_run_with_details(run_spec(&auto.id, eff.as_deref(), "manual", "queued", Some(&sess.id), None, None))?;
+                Ok((run, sess.id, behind))
             })
-            .await
-            .map_err(|e| bad_db("internal_error", format!("wait join failed: {e}")))??;
+            .await?;
             return Ok(ManualRunOutcome::Queued {
                 run,
                 session_id,
@@ -564,73 +587,58 @@ async fn execute_automation_run_inner(
         if !force_when_paused && db.is_automation_paused(&auto.id, eff_pid.as_deref())? {
             return Err(AutomationExecuteError::Paused);
         }
+        let rendered_wk = wk_clone.clone().or_else(|| {
+            ctx_clone.as_ref().zip(auto.work_key.as_deref()).and_then(|(ctx, raw)| {
+                raw.contains("{{").then(|| render_template_placeholders(raw, ctx))
+            })
+        });
+        let wk = normalize_work_key(auto.work_key.as_deref(), &auto.id);
         if check_overlap {
-            let wk = normalize_work_key(wk_clone.as_deref().or(auto.work_key.as_deref()), &auto.id);
             let active = db.find_active_automation_runs(&auto.id, &wk, eff_pid.as_deref())?;
             if !active.is_empty() {
-                return Err(AutomationExecuteError::Conflict(
-                    active.iter().map(run_to_work_summary).collect(),
-                ));
+                return Err(AutomationExecuteError::Conflict(active.iter().map(run_to_work_summary).collect()));
             }
+        } else if trig == "cron"
+            && jstr(&auto.guards, "overlapPolicy").unwrap_or("skip-if-running") != "run-anyway"
+            && !db.find_active_automation_runs(&auto.id, &wk, eff_pid.as_deref())?.is_empty()
+        {
+            let skipped = db.create_automation_run_with_details(run_spec(&auto.id, eff_pid.as_deref(), &trig, "skipped", None, Some("overlap"), rendered_wk.as_deref()))?;
+            return Ok(Err(skipped));
         }
-        let mut session_input = json!({
-            "title": format!("[자동화] {}", auto.name),
-            "provider": resolve_automation_provider(&auto),
-            "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised"),
-        });
+        let mut session_input = json!({ "title": format!("[자동화] {}", auto.name), "provider": resolve_automation_provider(&auto), "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised") });
         if let Some(ref pid) = eff_pid {
             session_input["projectId"] = json!(pid);
         }
         let (session, _) = db.create_session(&session_input)?;
-        let run = db.create_automation_run_with_details(AutomationRunSpec {
-            automation_id: &auto.id,
-            project_id: eff_pid.as_deref(),
-            triggered_by: &trig,
-            status: "running",
-            session_id: Some(&session.id),
-            skip_reason: None,
-            work_key_override: wk_clone.as_deref(),
-        })?;
+        let run = db.create_automation_run_with_details(run_spec(&auto.id, eff_pid.as_deref(), &trig, "running", Some(&session.id), None, rendered_wk.as_deref()))?;
         let prompt = build_automation_prompt(&auto, ctx_clone.as_ref());
-        let turn_val = db.append_session_turn_with_model(
-            &session.id,
-            "message",
-            &json!({
-                "text": prompt,
-                "clientMessageId": format!("auto-run-{}", run.id),
-                "backgroundTrigger": trig != "manual",
-            }),
-            None,
-            &TurnEffortPatch::default(),
-        )?;
-        let thread_id = jstr(&turn_val, "threadId")
-            .unwrap_or(&session.id)
-            .to_string();
-        let turn_id = jstr(&turn_val, "turnId").unwrap_or_default().to_string();
-        Ok((
+        let turn_val = db.append_session_turn_with_model(&session.id, "message", &json!({ "text": prompt, "clientMessageId": format!("auto-run-{}", run.id), "backgroundTrigger": trig != "manual" }), None, &TurnEffortPatch::default())?;
+        Ok(Ok(ReadyTurn {
             run,
-            db.get_session(&session.id)?,
-            thread_id,
-            turn_id,
+            session: db.get_session(&session.id)?,
+            thread_id: jstr(&turn_val, "threadId").unwrap_or(&session.id).to_string(),
+            turn_id: jstr(&turn_val, "turnId").unwrap_or_default().to_string(),
             prompt,
-        ))
+        }))
     })
     .await
-    .map_err(|e| {
-        bad_db(
-            "internal_error",
-            format!("automation dispatch join failed: {e}"),
-        )
-    })??;
+    .map_err(|e| bad_db("internal_error", format!("automation dispatch join failed: {e}")))??;
 
-    let (run, session, thread_id, turn_id, prompt) = prepared;
+    let ready = match prepared {
+        Err(skipped) => {
+            sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+            return Ok(skipped);
+        }
+        Ok(ready) => ready,
+    };
+    let (run, session_id) = (ready.run, ready.session.id.clone());
     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
     let mut rx = runtime.realtime.subscribe();
     let (watch_db, watch_rt, watch_rid, watch_sid) = (
         Arc::clone(&runtime.db),
         Arc::clone(&runtime.realtime),
         run.id.clone(),
-        session.id.clone(),
+        session_id,
     );
 
     spawn_session_turn(SpawnTurnParams {
@@ -638,10 +646,10 @@ async fn execute_automation_run_inner(
         state: Arc::clone(&runtime.state),
         realtime: Arc::clone(&runtime.realtime),
         data_dir: runtime.data_dir.clone(),
-        session,
-        thread_id,
-        turn_id,
-        prompt,
+        session: ready.session,
+        thread_id: ready.thread_id,
+        turn_id: ready.turn_id,
+        prompt: ready.prompt,
         attachments: Vec::new(),
         is_queued_recovery: false,
     });
@@ -668,17 +676,16 @@ async fn execute_automation_run_inner(
                             _ => None,
                         };
                     if let Some((final_status, err_val)) = terminal {
-                        let (db_fin, rid, sid, st) = (
-                            Arc::clone(&watch_db),
+                        let (rid, sid, st) = (
                             watch_rid.clone(),
                             watch_sid.clone(),
                             final_status.to_string(),
                         );
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Ok(cur) = db_fin.get_automation_run(&rid)
+                        let _ = run_db_err(&watch_db, move |db| {
+                            if let Ok(cur) = db.get_automation_run(&rid)
                                 && matches!(cur.status.as_str(), "queued" | "running")
                             {
-                                let _ = db_fin.update_automation_run_state(
+                                let _ = db.update_automation_run_state(
                                     &rid,
                                     &st,
                                     Some(&sid),
@@ -686,6 +693,7 @@ async fn execute_automation_run_inner(
                                     true,
                                 );
                             }
+                            Ok(())
                         })
                         .await;
                         sync_db_events_and_notify(&watch_db, &watch_rt).await;
@@ -705,14 +713,11 @@ pub async fn cancel_automation_run_with_turn(
     db: &Arc<DeskDb>,
     run_id: &str,
 ) -> Result<AutomationRunRecord, DbError> {
-    let (rid_l, db_l) = (run_id.to_string(), Arc::clone(db));
-    let existing = tokio::task::spawn_blocking(move || db_l.get_automation_run(&rid_l))
-        .await
-        .map_err(|e| bad_db("internal_error", format!("cancel lookup failed: {e}")))??;
-    let session_lock = match (runtime, existing.session_id.as_deref()) {
-        (Some(rt), Some(sid)) => Some(rt.state.session_lock(sid)),
-        _ => None,
-    };
+    let rid_l = run_id.to_string();
+    let existing = run_db_err(db, move |conn| conn.get_automation_run(&rid_l)).await?;
+    let session_lock = runtime
+        .zip(existing.session_id.as_deref())
+        .map(|(rt, sid)| rt.state.session_lock(sid));
     let _guard = match session_lock.as_ref() {
         Some(lock) => Some(lock.lock().await),
         None => None,
@@ -721,11 +726,11 @@ pub async fn cancel_automation_run_with_turn(
         cancel_active_turn(&rt.state, sid);
         rt.realtime.pty_sessions.kill_for_session(sid).await;
     }
-    let (rid, db_c) = (run_id.to_string(), Arc::clone(db));
-    let cancelled = tokio::task::spawn_blocking(move || {
-        let run = db_c.cancel_automation_run(&rid)?;
+    let rid = run_id.to_string();
+    let cancelled = run_db_err(db, move |conn| {
+        let run = conn.cancel_automation_run(&rid)?;
         if let Some(sid) = run.session_id.as_deref() {
-            let _ = db_c.append_session_turn_with_model(
+            let _ = conn.append_session_turn_with_model(
                 sid,
                 "stop",
                 &json!({}),
@@ -733,10 +738,9 @@ pub async fn cancel_automation_run_with_turn(
                 &TurnEffortPatch::default(),
             );
         }
-        Ok::<_, DbError>(run)
+        Ok(run)
     })
-    .await
-    .map_err(|e| bad_db("internal_error", format!("cancel join failed: {e}")))??;
+    .await?;
     if let Some(rt) = runtime {
         sync_db_events_and_notify(&rt.db, &rt.realtime).await;
     }
@@ -788,25 +792,23 @@ pub async fn run_automation_scheduler_tick(
             continue;
         };
         let slot_key = format!("cron:{}:{}", auto.id, latest_due / 60_000);
-        let (db_check, auto_check, sk_check) =
-            (Arc::clone(&runtime.db), auto.clone(), slot_key.clone());
-        let Ok(Ok((paused, already, skip_next, eff_pid))) =
-            tokio::task::spawn_blocking(move || -> Result<_, DbError> {
-                let eff_pid = resolve_effective_project_id(&db_check, &auto_check, None);
-                if db_check.is_automation_paused(&auto_check.id, eff_pid.as_deref())? {
-                    return Ok((true, false, false, eff_pid));
-                }
-                if db_check.has_automation_run_for_work_key(&auto_check.id, &sk_check)? {
-                    return Ok((false, true, false, eff_pid));
-                }
-                Ok((
-                    false,
-                    false,
-                    db_check.consume_automation_skip_next(&auto_check.id, eff_pid.as_deref())?,
-                    eff_pid,
-                ))
-            })
-            .await
+        let (auto_c, sk_c) = (auto.clone(), slot_key.clone());
+        let Ok((paused, already, skip_next, eff_pid)) = run_db_err(&runtime.db, move |db| {
+            let eff_pid = resolve_effective_project_id(db, &auto_c, None);
+            if db.is_automation_paused(&auto_c.id, eff_pid.as_deref())? {
+                return Ok((true, false, false, eff_pid));
+            }
+            if db.has_automation_run_for_work_key(&auto_c.id, &sk_c)? {
+                return Ok((false, true, false, eff_pid));
+            }
+            Ok((
+                false,
+                false,
+                db.consume_automation_skip_next(&auto_c.id, eff_pid.as_deref())?,
+                eff_pid,
+            ))
+        })
+        .await
         else {
             continue;
         };
@@ -814,22 +816,17 @@ pub async fn run_automation_scheduler_tick(
             continue;
         }
         if skip_next {
-            let (db_s, aid_s, pid_s, wk_s) = (
-                Arc::clone(&runtime.db),
-                auto.id.clone(),
-                eff_pid.clone(),
-                slot_key.clone(),
-            );
-            if let Ok(Ok(skipped)) = tokio::task::spawn_blocking(move || {
-                db_s.create_automation_run_with_details(AutomationRunSpec {
-                    automation_id: &aid_s,
-                    project_id: pid_s.as_deref(),
-                    triggered_by: "cron",
-                    status: "skipped",
-                    session_id: None,
-                    skip_reason: Some("skip_next"),
-                    work_key_override: Some(&wk_s),
-                })
+            let (aid_s, pid_s, wk_s) = (auto.id.clone(), eff_pid.clone(), slot_key.clone());
+            if let Ok(skipped) = run_db_err(&runtime.db, move |db| {
+                db.create_automation_run_with_details(run_spec(
+                    &aid_s,
+                    pid_s.as_deref(),
+                    "cron",
+                    "skipped",
+                    None,
+                    Some("skip_next"),
+                    Some(&wk_s),
+                ))
             })
             .await
             {
@@ -865,6 +862,75 @@ fn is_internal_lifecycle_event(event_type: &str) -> bool {
         )
 }
 
+fn push_payload_vals(v: &Value, out: &mut Vec<String>) {
+    if let Some(arr) = v.as_array() {
+        arr.iter().for_each(|i| push_payload_vals(i, out));
+    } else if let Some(s) = v
+        .as_str()
+        .or_else(|| v.get("name").and_then(Value::as_str))
+        .or_else(|| v.get("login").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(s.to_string());
+    }
+}
+
+fn matches_event_filter(trigger: &Value, payload: &Value) -> bool {
+    let Some(filter) = trigger.get("filter").and_then(Value::as_object) else {
+        return true;
+    };
+    let specs = [
+        (
+            "labels",
+            "/label|/labels|/issue/labels|/pull_request/labels|/pr/labels",
+            false,
+        ),
+        (
+            "branches",
+            "/branch|/ref|/baseRefName|/headRefName|/pull_request/base/ref|/pull_request/head/ref|/pr/baseRefName|/pr/headRefName|/pr/branch|/branches",
+            true,
+        ),
+        (
+            "authors",
+            "/author|/user|/sender|/issue/author|/issue/user|/pr/author|/pr/user|/pull_request/user|/authors",
+            false,
+        ),
+    ];
+    specs.iter().all(|&(key, ptrs, strip_refs)| {
+        let want: Vec<&str> = filter
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if want.is_empty() {
+            return true;
+        }
+        let mut actual = Vec::new();
+        for p in ptrs.split('|') {
+            if let Some(v) = payload.pointer(p) {
+                push_payload_vals(v, &mut actual);
+            }
+        }
+        want.iter().any(|w| {
+            actual.iter().any(|a| {
+                let n = if strip_refs {
+                    a.strip_prefix("refs/heads/")
+                        .or_else(|| a.strip_prefix("refs/tags/"))
+                        .unwrap_or(a)
+                } else {
+                    a.as_str()
+                };
+                n.eq_ignore_ascii_case(w)
+            })
+        })
+    })
+}
+
 pub async fn dispatch_automation_event(
     runtime: &AutomationRuntime,
     event_type: &str,
@@ -874,9 +940,7 @@ pub async fn dispatch_automation_event(
     if is_internal_lifecycle_event(event_type) {
         return Vec::new();
     }
-    let db_list = Arc::clone(&runtime.db);
-    let Ok(Ok(automations)) = tokio::task::spawn_blocking(move || db_list.list_automations()).await
-    else {
+    let Ok(automations) = run_db_err(&runtime.db, DeskDb::list_automations).await else {
         return Vec::new();
     };
     let mut dispatched = Vec::new();
@@ -885,10 +949,9 @@ pub async fn dispatch_automation_event(
             || !jstr(&auto.trigger, "type")
                 .unwrap_or("manual")
                 .eq_ignore_ascii_case("event")
+            || jstr(&auto.trigger, "event") != Some(event_type)
+            || !matches_event_filter(&auto.trigger, payload)
         {
-            continue;
-        }
-        if jstr(&auto.trigger, "event") != Some(event_type) {
             continue;
         }
         let target_pid = jstr(&auto.target, "projectId");
@@ -938,40 +1001,25 @@ pub fn spawn_automation_scheduler(
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
+                    if *shutdown_rx.borrow() { break; }
                     let _ = run_automation_scheduler_tick(&runtime, &power_gate, &mut sched_state, now_millis()).await;
                 }
                 ev_res = event_rx.recv(), if events_open => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
+                    if *shutdown_rx.borrow() { break; }
                     match ev_res {
                         Ok(ev) => {
-                            if let Some(sid) = ev.session_id.clone() {
-                                let db_own = Arc::clone(&runtime.db);
-                                if tokio::task::spawn_blocking(move || db_own.is_automation_run_session(&sid).unwrap_or(false)).await.unwrap_or(false) {
-                                    continue;
-                                }
+                            if let Some(sid) = ev.session_id.clone()
+                                && run_db_err(&runtime.db, move |db| db.is_automation_run_session(&sid)).await.unwrap_or(false)
+                            {
+                                continue;
                             }
-                            let _ = dispatch_automation_event(
-                                &runtime,
-                                &ev.event_type,
-                                ev.payload.get("projectId").and_then(Value::as_str),
-                                &ev.payload,
-                            )
-                            .await;
+                            let _ = dispatch_automation_event(&runtime, &ev.event_type, ev.payload.get("projectId").and_then(Value::as_str), &ev.payload).await;
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => events_open = false,
                     }
                 }
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
+                changed = shutdown_rx.changed() => if changed.is_err() || *shutdown_rx.borrow() { break; }
             }
         }
     });

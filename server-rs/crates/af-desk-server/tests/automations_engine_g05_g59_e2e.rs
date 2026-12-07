@@ -211,10 +211,15 @@ async fn g05_automations_engine_run_pause_cron_event_and_list_response_e2e() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{manual_run}");
-    assert_eq!(manual_run["status"], "running");
-    assert_eq!(manual_run["triggeredBy"], "manual");
-    let manual_run_id = manual_run["id"].as_str().expect("run id").to_string();
+    assert_eq!(manual_run["status"], "started");
+    assert_eq!(manual_run["run"]["status"], "running");
+    assert_eq!(manual_run["run"]["triggeredBy"], "manual");
+    let manual_run_id = manual_run["run"]["id"]
+        .as_str()
+        .expect("run id")
+        .to_string();
     let manual_sid = manual_run["sessionId"].as_str().expect("sid").to_string();
+    assert_eq!(manual_run["run"]["sessionId"], manual_sid);
 
     let created_sess = db.get_session(&manual_sid).expect("session in db");
     assert_eq!(created_sess.project_id.as_deref(), Some(pid.as_str()));
@@ -406,7 +411,11 @@ async fn g05_automations_engine_run_pause_cron_event_and_list_response_e2e() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{fail_run}");
-    let fail_run_id = fail_run["id"].as_str().expect("fail run id").to_string();
+    assert_eq!(fail_run["status"], "started");
+    let fail_run_id = fail_run["run"]["id"]
+        .as_str()
+        .expect("fail run id")
+        .to_string();
     let fail_sid = fail_run["sessionId"]
         .as_str()
         .expect("fail sid")
@@ -607,6 +616,158 @@ async fn g05_manual_overlap_conflict_and_cancel_stops_session_turn_regression() 
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0]["status"], "interrupted");
     assert!(turns[0]["completedAt"].is_string());
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g05_cron_overlap_skips_and_event_filter_placeholders_regression() {
+    let (root, port, state, srv_task, pid) = start_test_server("cron-event-reg").await;
+    let db = state.db.as_ref().expect("db");
+
+    let (st, cron_auto) = send_req(
+        port,
+        "POST",
+        "/api/automations",
+        Some(&json!({
+            "name": "Overlap Cron",
+            "enabled": true,
+            "workKey": "automation:overlap-cron",
+            "trigger": { "type": "cron", "expression": "* * * * *" },
+            "action": { "type": "start_session", "prompt": "Run periodic sweep" },
+            "target": { "type": "project", "projectId": pid }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{cron_auto}");
+    let cron_id = cron_auto["id"].as_str().expect("cron id").to_string();
+
+    let (st, manual_resp) = send_req(
+        port,
+        "POST",
+        &format!("/api/automations/{cron_id}/run"),
+        Some(&json!({ "projectId": pid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{manual_resp}");
+    assert_eq!(manual_resp["status"], "started");
+    assert_eq!(manual_resp["run"]["status"], "running");
+    let sessions_before = db
+        .list_sessions(Some(&pid), None, None, false)
+        .expect("sessions")
+        .len();
+    assert_eq!(sessions_before, 1);
+
+    let runtime = AutomationRuntime {
+        db: Arc::clone(db),
+        state: Arc::clone(&state.batch3_state),
+        realtime: Arc::clone(&state.batch4_state),
+        data_dir: state.data_dir.clone().expect("data_dir"),
+    };
+    let awake_provider = FakePowerStateProvider::new(false, true, 1);
+    let awake_gate =
+        PowerGate::from_provider(Arc::clone(&awake_provider) as Arc<dyn PowerStateProvider>);
+    let base_ms: i64 = 1_765_200_000_000;
+    let mut sched = AutomationSchedulerState::new(base_ms);
+    let cron_runs =
+        run_automation_scheduler_tick(&runtime, &awake_gate, &mut sched, base_ms + 60_000).await;
+    assert_eq!(cron_runs.len(), 1);
+    assert_eq!(cron_runs[0].automation_id, cron_id);
+    assert_eq!(cron_runs[0].triggered_by, "cron");
+    assert_eq!(cron_runs[0].status, "skipped");
+    assert_eq!(cron_runs[0].skip_reason.as_deref(), Some("overlap"));
+    assert!(cron_runs[0].session_id.is_none());
+    assert_eq!(
+        db.list_sessions(Some(&pid), None, None, false)
+            .expect("sessions after overlap")
+            .len(),
+        1
+    );
+
+    let (st, ev_auto) = send_req(
+        port,
+        "POST",
+        "/api/automations",
+        Some(&json!({
+            "name": "Bug Triage",
+            "enabled": true,
+            "trigger": {
+                "type": "event",
+                "event": "issue.opened",
+                "filter": { "labels": ["bug"] }
+            },
+            "action": {
+                "type": "start_session",
+                "prompt": "Investigate issue #{{issue.number}}: {{issue.title}}"
+            },
+            "target": { "type": "project", "projectId": pid }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ev_auto}");
+    let ev_id = ev_auto["id"].as_str().expect("ev id").to_string();
+
+    let (st, rejected) = send_req(
+        port,
+        "POST",
+        "/api/automations/events",
+        Some(&json!({
+            "event": "issue.opened",
+            "projectId": pid,
+            "payload": {
+                "labels": ["documentation"],
+                "issue": { "number": 41, "title": "Update README" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rejected}");
+    assert_eq!(rejected["count"], 0);
+    assert_eq!(
+        db.list_sessions(Some(&pid), None, None, false)
+            .expect("sessions after filtered event")
+            .len(),
+        1
+    );
+
+    let (st, matched) = send_req(
+        port,
+        "POST",
+        "/api/automations/events",
+        Some(&json!({
+            "event": "issue.opened",
+            "projectId": pid,
+            "payload": {
+                "labels": ["bug"],
+                "issue": { "number": 42, "title": "Fix crash on startup" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{matched}");
+    assert_eq!(matched["count"], 1);
+    assert_eq!(matched["runs"][0]["automationId"], ev_id);
+    let ev_sid = matched["runs"][0]["sessionId"]
+        .as_str()
+        .expect("ev_sid")
+        .to_string();
+    let items = db.list_items(&ev_sid).expect("items");
+    let prompt_text = items
+        .iter()
+        .find_map(|it| {
+            (it.item.get("kind").and_then(Value::as_str) == Some("user_message"))
+                .then(|| it.item.pointer("/input/text").and_then(Value::as_str))
+                .flatten()
+        })
+        .expect("user_message prompt");
+    assert!(
+        prompt_text.contains("Investigate issue #42: Fix crash on startup"),
+        "unexpected prompt: {prompt_text}"
+    );
+    assert!(!prompt_text.contains("{{issue.number}}"));
+    assert!(!prompt_text.contains("{{issue.title}}"));
 
     let _ = state.shutdown_tx.send(true);
     srv_task.abort();
