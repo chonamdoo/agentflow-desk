@@ -1186,3 +1186,46 @@ fn registry_builders_reject_purged_without_active_successor() {
         "purged_requires_revoked"
     );
 }
+
+#[test]
+fn codebase_gardener_bundle_is_non_executable_self_contained_and_matches_lock() {
+    let rel = find_reviewed_release("codebase-gardener", "1.0.0")
+        .expect("reviewed releases")
+        .expect("codebase-gardener@1.0.0 release");
+    assert!(!rel.release.revoked);
+    assert!(!rel.release.purged);
+    assert_eq!(rel.parsed.name, "codebase-gardener");
+    assert_eq!(rel.parsed.version, "1.0.0");
+    assert_eq!(rel.files.len(), 2);
+    assert!(
+        rel.files
+            .iter()
+            .all(|(p, _)| !p.starts_with("scripts/") && p.ends_with(".md")),
+        "codebase-gardener must remain non-executable markdown only"
+    );
+    let skill_text = std::str::from_utf8(rel.raw_skill_md).expect("SKILL.md utf8");
+    assert!(skill_text.lines().count() <= 500);
+    let (_, tpl_bytes) = rel
+        .files
+        .iter()
+        .find(|(p, _)| *p == "references/report-template.md")
+        .expect("references/report-template.md");
+    let tpl_text = std::str::from_utf8(tpl_bytes).expect("template utf8");
+    let html_start =
+        tpl_text.find("```html\n").expect("html fenced block start") + "```html\n".len();
+    let html_end = tpl_text[html_start..]
+        .find("\n```")
+        .map(|off| html_start + off)
+        .expect("html fenced block end");
+    let html_lower = tpl_text[html_start..html_end].to_ascii_lowercase();
+    assert!(html_lower.contains("<!doctype html>"));
+    assert!(!html_lower.contains("<script"));
+    assert!(!html_lower.contains("http://"));
+    assert!(!html_lower.contains("https://"));
+    assert!(html_lower.contains("<svg"));
+    assert!(tpl_text.contains("Strong"));
+    assert!(tpl_text.contains("Worth exploring"));
+    assert!(tpl_text.contains("Speculative"));
+    assert!(tpl_text.contains("verifiedScope"));
+    assert!(tpl_text.contains("unverifiedScope"));
+}

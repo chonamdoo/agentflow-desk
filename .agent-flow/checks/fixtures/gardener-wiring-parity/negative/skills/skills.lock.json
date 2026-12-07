@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "skills": [
+    {
+      "id": "codebase-gardener",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/codebase-gardener/1.0.0",
+            "baseCommit": "0000000000000000000000000000000000000000"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "cf452deeb27399e932f4c8c229ba65779318962505fd7ed1bb98c9763746efc3",
+              "bytes": 265
+            },
+            {
+              "relPath": "references/report-template.md",
+              "sha256": "97d71609e2e86d5a89e5af094b68b3f51311e49097fe4327929a31953ed82903",
+              "bytes": 80
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "467933219d662e42c60fd74fc92c8592d0016338dcf5959999a4526f3952df75"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "3fe518e41ebc32c98d9e41d5b0cbdbfa117834d6b16ebd9696106c0d81c816d7",
+            "bytes": 79
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
+        }
+      ]
+    }
+  ]
+}

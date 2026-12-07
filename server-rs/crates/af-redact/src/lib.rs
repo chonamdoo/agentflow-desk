@@ -4068,4 +4068,36 @@ mod tests {
         assert!(!safe.as_str().contains("xoxe-1-My0y"));
         assert!(inspect_text_clean(safe.as_str()).is_ok());
     }
+
+    #[test]
+    fn redacts_afdesk_vault_key_in_env_json_and_query_forms() {
+        let raw_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let samples = [
+            format!("AFDESK_VAULT_KEY={raw_key}"),
+            format!("export AFDESK_VAULT_KEY=\"{raw_key}\""),
+            format!(r#"{{"AFDESK_VAULT_KEY":"{raw_key}"}}"#),
+            format!(r#"{{"vault_key":"{raw_key}"}}"#),
+            format!("https://localhost:8080/health?afdesk_vault_key={raw_key}"),
+        ];
+        for sample in &samples {
+            assert!(
+                matches!(
+                    inspect_text_for_persistence(sample),
+                    SecretVerdict::Sensitive { .. }
+                ),
+                "expected sensitive verdict for {sample}"
+            );
+            let safe = RedactedText::redact(sample);
+            assert!(
+                !safe.as_str().contains(raw_key),
+                "leaked raw AFDESK_VAULT_KEY in {}",
+                safe.as_str()
+            );
+            assert!(
+                inspect_text_clean(safe.as_str()).is_ok(),
+                "redacted text must pass clean inspection: {}",
+                safe.as_str()
+            );
+        }
+    }
 }

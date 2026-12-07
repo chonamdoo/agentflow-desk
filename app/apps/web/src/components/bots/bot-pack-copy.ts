@@ -8,6 +8,7 @@ export const BUILTIN_BOT_PACK_IDS = [
   "ops_incident",
   "data_analyst",
   "coding_coordinator",
+  "codebase_gardener",
   "tinkerbot",
   "eggbot",
 ] as const;
@@ -94,6 +95,15 @@ const PACK_KEYS = new Map<BuiltinBotPackId, PackMessageKeys>([
     },
   ],
   [
+    "codebase_gardener",
+    {
+      title: "bots.pack.codebase_gardener.title",
+      summary: "bots.pack.codebase_gardener.summary",
+      starter1: "bots.pack.codebase_gardener.starter1",
+      starter2: "bots.pack.codebase_gardener.starter2",
+    },
+  ],
+  [
     "tinkerbot",
     {
       title: "bots.pack.tinkerbot.title",
@@ -122,6 +132,7 @@ const PACK_CANONICAL_ROLE = new Map<BuiltinBotPackId, string>([
   ["ops_incident", "ops_incident"],
   ["data_analyst", "data_analysis"],
   ["coding_coordinator", "coding"],
+  ["codebase_gardener", "codebase_gardener"],
   ["tinkerbot", "tool_builder"],
   ["eggbot", "ops_doctor"],
 ]);
@@ -142,6 +153,11 @@ const FALLBACK_ALIASES = new Map<string, BuiltinBotPackId>([
   ["코딩", "coding_coordinator"],
   ["코딩 봇", "coding_coordinator"],
   ["코딩 조정 봇", "coding_coordinator"],
+  ["codebase gardener", "codebase_gardener"],
+  ["codebase gardener bot", "codebase_gardener"],
+  ["codebase-gardener", "codebase_gardener"],
+  ["코드 정원사", "codebase_gardener"],
+  ["코드 정원사 봇", "codebase_gardener"],
   ["tinkerbot (inert tool spec builder)", "tinkerbot"],
   ["tinkerbot (http 도구 명세 작성)", "tinkerbot"],
   ["dr. eggbot (0-llm routine doctor)", "eggbot"],

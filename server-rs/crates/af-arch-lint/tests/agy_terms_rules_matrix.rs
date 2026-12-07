@@ -218,6 +218,40 @@ fn t1_keychain_each_vector_is_individually_detected() {
             "pub fn a() { let _ = \"security\"; } trait T { fn ok(); } pub fn clean() { let _ = std::process::Command::new(\"git\").output(); }\n",
         )],
     );
+
+    const VAULT_TOML: &str = "server-rs/crates/af-vault/Cargo.toml";
+    const VAULT_OS: &str = "server-rs/crates/af-vault/src/os_keystore.rs";
+    const VAULT_OTHER: &str = "server-rs/crates/af-vault/src/vault.rs";
+
+    assert_clean(
+        "kc-narrow-allowlist-af-vault-keyring-only",
+        "agy-no-keychain",
+        CRED_SH,
+        "keychain",
+        &[
+            (
+                VAULT_TOML,
+                "[package]\nname = \"af-vault\"\nversion = \"0.1.0\"\n\n[dependencies]\nkeyring = { version = \"3.6\", default-features = false, features = [\"apple-native\", \"windows-native\", \"async-secret-service\", \"async-io\", \"crypto-rust\"] }\n",
+            ),
+            (
+                VAULT_OS,
+                "use keyring::{Entry, Error};\npub fn ok(s: &str, a: &str) -> Result<Entry, Error> { keyring::Entry::new(s, a) }\n",
+            ),
+        ],
+    );
+
+    #[rustfmt::skip]
+    let vault_negative_cases: &[(&str, &str, &str, usize, &str)] = &[
+        ("vault-cargo-security-framework-still-forbidden", VAULT_TOML, "[dependencies]\nsecurity-framework = \"3\"\n", 2, "keychain crate dependency"),
+        ("vault-cargo-oo7-still-forbidden", VAULT_TOML, "[dependencies]\noo7 = \"0.4\"\n", 2, "keychain crate dependency"),
+        ("vault-cargo-win32-creds-still-forbidden", VAULT_TOML, "[dependencies]\nwindows = { version = \"0.58\", features = [\"Win32_Security_Credentials\"] }\n", 2, "Windows Credentials feature"),
+        ("vault-non-os-module-keyring-forbidden", VAULT_OTHER, "use keyring::Entry;\npub fn sneak() {}\n", 1, "keychain query API"),
+        ("vault-os-module-security-framework-forbidden", VAULT_OS, "use security_framework::passwords;\npub fn sneak() {}\n", 1, "keychain query API"),
+        ("vault-os-module-security-cli-forbidden", VAULT_OS, r#"pub fn sneak() { let _ = std::process::Command::new("security").arg("find-generic-password").output(); }"#, 1, "OS keychain CLI"),
+        ("vault-os-module-secret-tool-cli-forbidden", VAULT_OS, r#"pub fn sneak() { let _ = std::process::Command::new("secret-tool").arg("lookup").output(); }"#, 1, "OS keychain CLI"),
+        ("vault-os-module-raw-secitem-forbidden", VAULT_OS, "pub fn sneak() { let _ = SecItemCopyMatching(); }\n", 1, "keychain query API"),
+    ];
+    assert_cases("agy-no-keychain", CRED_SH, "keychain", vault_negative_cases);
 }
 
 #[test]

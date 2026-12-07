@@ -12,6 +12,8 @@ pub(crate) const PROVIDERS_CLAUDE_PATH: &str =
 pub(crate) const AF_CLI_PATH: &str = "server-rs/crates/af-desk-server/src/features/af_cli/cli.rs";
 pub(crate) const ATTACH_PLAN_PATH: &str =
     "server-rs/crates/af-desk-server/src/features/af_cli/attach_plan.rs";
+pub(crate) const VAULT_CARGO_TOML_PATH: &str = "server-rs/crates/af-vault/Cargo.toml";
+pub(crate) const VAULT_OS_KEYSTORE_PATH: &str = "server-rs/crates/af-vault/src/os_keystore.rs";
 
 pub(crate) const GOOGLEAPIS_HOST: &str = "googleapis.com";
 pub(crate) const ANTIGRAVITY_HOST: &str = "antigravity.google";

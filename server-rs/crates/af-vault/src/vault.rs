@@ -1,0 +1,324 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::aead::{EncryptedVaultEnvelope, decrypt_envelope, encrypt_envelope};
+use crate::keystore::{
+    EnvLookup, KeySource, MasterKeyResolver, MasterKeyStore, ProcessEnvLookup, UnavailableKeyStore,
+};
+use crate::os_keystore::OsKeyringMasterKeyStore;
+use crate::storage::{read_file_no_symlink, refuse_symlink, write_file_atomic_0600};
+use crate::{VAULT_FILE_NAME, VaultError, is_valid_secret_key};
+
+const VAULT_FILE_AAD_CONTEXT: &str = "desk.vault.secrets.v1";
+
+/// Controls whether a secret stays in memory for this run or opts into encrypted persistence.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistenceMode {
+    #[default]
+    MemoryOnly,
+    Remember,
+}
+
+/// Machine-readable warning code emitted when persistence falls back fail-closed to memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultWarningCode {
+    ProtectedStorageUnavailable,
+    InvalidVaultKeyEnv,
+    NoDataDirConfigured,
+}
+
+/// Non-secret warning describing why a secret was kept in memory instead of persisted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultWarning {
+    pub code: VaultWarningCode,
+    pub message: String,
+}
+
+/// Storage state reported after writing a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretStorageState {
+    MemoryOnly,
+    EncryptedOnDisk { backend: KeySource },
+    MemoryOnlyFallback { warning: VaultWarning },
+}
+
+/// Result of storing a secret in `SecretVault`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretWriteOutcome {
+    pub storage: SecretStorageState,
+    pub warning: Option<VaultWarning>,
+}
+
+/// Non-secret metadata for a configured vault entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultEntryMeta {
+    pub key: String,
+    pub persisted: bool,
+}
+
+/// Summary returned when loading an existing encrypted vault file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultLoadReport {
+    pub loaded_count: usize,
+    pub backend: Option<KeySource>,
+}
+
+impl VaultLoadReport {
+    /// Returns an empty load report when no encrypted vault file exists.
+    pub const fn empty() -> Self {
+        Self {
+            loaded_count: 0,
+            backend: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct VaultState {
+    memory: BTreeMap<String, Zeroizing<String>>,
+    persisted: BTreeMap<String, Zeroizing<String>>,
+}
+
+/// Thread-safe secret vault defaulting to memory-only with opt-in AEAD encrypted persistence.
+pub struct SecretVault {
+    vault_path: Option<PathBuf>,
+    resolver: MasterKeyResolver,
+    state: Mutex<VaultState>,
+}
+
+impl SecretVault {
+    /// Creates a production vault backed by OS protected storage and optional `AFDESK_VAULT_KEY`.
+    pub fn new_production(data_dir: Option<PathBuf>) -> Self {
+        Self::new_with_backends(
+            data_dir,
+            Arc::new(OsKeyringMasterKeyStore::new()),
+            Arc::new(ProcessEnvLookup),
+        )
+    }
+
+    /// Creates a strictly memory-only vault with no disk path and no OS keystore access.
+    pub fn new_memory_only() -> Self {
+        Self::new_with_backends(
+            None,
+            Arc::new(UnavailableKeyStore),
+            Arc::new(crate::keystore::MapEnvLookup::empty()),
+        )
+    }
+
+    /// Creates a vault with injectable keystore and environment lookup backends for testing.
+    pub fn new_with_backends(
+        data_dir: Option<PathBuf>,
+        keystore: Arc<dyn MasterKeyStore>,
+        env: Arc<dyn EnvLookup>,
+    ) -> Self {
+        let vault_path = data_dir.map(|dir| dir.join(VAULT_FILE_NAME));
+        Self {
+            vault_path,
+            resolver: MasterKeyResolver::new(keystore, env),
+            state: Mutex::new(VaultState::default()),
+        }
+    }
+
+    /// Returns the encrypted vault file path if a data directory was configured.
+    pub fn vault_path(&self) -> Option<&Path> {
+        self.vault_path.as_deref()
+    }
+
+    /// Hydrates secrets from an existing encrypted vault file without touching the keystore if absent.
+    pub fn load_persisted(&self) -> Result<VaultLoadReport, VaultError> {
+        let Some(ref path) = self.vault_path else {
+            return Ok(VaultLoadReport::empty());
+        };
+        let Some(raw) = read_file_no_symlink(path)? else {
+            return Ok(VaultLoadReport::empty());
+        };
+        let envelope: EncryptedVaultEnvelope = serde_json::from_slice(&raw)
+            .map_err(|_| VaultError::InvalidEnvelope("vault file is not a valid JSON envelope"))?;
+        let (master_key, backend) = self.resolver.load_existing()?;
+        let plaintext = decrypt_envelope(&master_key, VAULT_FILE_AAD_CONTEXT, &envelope)?;
+        let decoded: BTreeMap<String, String> = serde_json::from_slice(&plaintext)
+            .map_err(|_| VaultError::InvalidEnvelope("decrypted vault payload is invalid JSON"))?;
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = 0usize;
+        for (k, v) in decoded {
+            if !is_valid_secret_key(&k) {
+                return Err(VaultError::InvalidSecretKey);
+            }
+            let z = Zeroizing::new(v);
+            guard.persisted.insert(k.clone(), z.clone());
+            guard.memory.insert(k, z);
+            count += 1;
+        }
+        Ok(VaultLoadReport {
+            loaded_count: count,
+            backend: Some(backend),
+        })
+    }
+
+    /// Stores a secret in memory and persists it encrypted only when `mode == PersistenceMode::Remember`.
+    pub fn set_secret(
+        &self,
+        key: &str,
+        value: &str,
+        mode: PersistenceMode,
+    ) -> Result<SecretWriteOutcome, VaultError> {
+        if !is_valid_secret_key(key) {
+            return Err(VaultError::InvalidSecretKey);
+        }
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(VaultError::EmptySecretValue);
+        }
+
+        let secret_val = Zeroizing::new(trimmed.to_string());
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.memory.insert(key.to_string(), secret_val.clone());
+
+        match mode {
+            PersistenceMode::MemoryOnly => {
+                if guard.persisted.remove(key).is_some()
+                    && let Some(ref path) = self.vault_path
+                {
+                    let _ = self.flush_persisted_map(path, &guard.persisted);
+                }
+                Ok(SecretWriteOutcome {
+                    storage: SecretStorageState::MemoryOnly,
+                    warning: None,
+                })
+            }
+            PersistenceMode::Remember => {
+                let Some(ref path) = self.vault_path else {
+                    let warning = VaultWarning {
+                        code: VaultWarningCode::NoDataDirConfigured,
+                        message: "Vault data directory is not configured; secret kept in memory for this run only.".to_string(),
+                    };
+                    return Ok(SecretWriteOutcome {
+                        storage: SecretStorageState::MemoryOnlyFallback {
+                            warning: warning.clone(),
+                        },
+                        warning: Some(warning),
+                    });
+                };
+
+                let (master_key, backend) = match self.resolver.acquire_or_create() {
+                    Ok(pair) => pair,
+                    Err(VaultError::InvalidEnvKey(reason)) => {
+                        let warning = VaultWarning {
+                            code: VaultWarningCode::InvalidVaultKeyEnv,
+                            message: format!(
+                                "AFDESK_VAULT_KEY is invalid ({reason}); secret kept in memory for this run only without writing plaintext to disk."
+                            ),
+                        };
+                        return Ok(SecretWriteOutcome {
+                            storage: SecretStorageState::MemoryOnlyFallback {
+                                warning: warning.clone(),
+                            },
+                            warning: Some(warning),
+                        });
+                    }
+                    Err(VaultError::ProtectedStorageUnavailable(reason)) => {
+                        let warning = VaultWarning {
+                            code: VaultWarningCode::ProtectedStorageUnavailable,
+                            message: format!(
+                                "Protected OS key storage is unavailable ({reason}) and AFDESK_VAULT_KEY is not set; secret kept in memory for this run only without writing plaintext to disk."
+                            ),
+                        };
+                        return Ok(SecretWriteOutcome {
+                            storage: SecretStorageState::MemoryOnlyFallback {
+                                warning: warning.clone(),
+                            },
+                            warning: Some(warning),
+                        });
+                    }
+                    Err(other) => return Err(other),
+                };
+
+                let mut next_persisted = guard.persisted.clone();
+                next_persisted.insert(key.to_string(), secret_val);
+                write_encrypted_map(path, &master_key, &next_persisted)?;
+                guard.persisted = next_persisted;
+                Ok(SecretWriteOutcome {
+                    storage: SecretStorageState::EncryptedOnDisk { backend },
+                    warning: None,
+                })
+            }
+        }
+    }
+
+    /// Retrieves a secret value by key from the vault.
+    pub fn get_secret(&self, key: &str) -> Option<Zeroizing<String>> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.memory.get(key).cloned()
+    }
+
+    /// Removes a secret from memory and, if persisted, updates or removes the encrypted vault file.
+    pub fn delete_secret(&self, key: &str) -> Result<bool, VaultError> {
+        if !is_valid_secret_key(key) {
+            return Err(VaultError::InvalidSecretKey);
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let removed_mem = guard.memory.remove(key).is_some();
+        let removed_disk = guard.persisted.remove(key).is_some();
+        if removed_disk && let Some(ref path) = self.vault_path {
+            self.flush_persisted_map(path, &guard.persisted)?;
+        }
+        Ok(removed_mem || removed_disk)
+    }
+
+    /// Lists configured secret keys and whether each is persisted in encrypted storage.
+    pub fn list_entries(&self) -> Vec<VaultEntryMeta> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .memory
+            .keys()
+            .map(|k| VaultEntryMeta {
+                key: k.clone(),
+                persisted: guard.persisted.contains_key(k),
+            })
+            .collect()
+    }
+
+    fn flush_persisted_map(
+        &self,
+        path: &Path,
+        persisted: &BTreeMap<String, Zeroizing<String>>,
+    ) -> Result<(), VaultError> {
+        if persisted.is_empty() {
+            refuse_symlink(path)?;
+            match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(VaultError::IoFailure(err.to_string())),
+            }
+        } else {
+            let (master_key, _) = self.resolver.acquire_or_create()?;
+            write_encrypted_map(path, &master_key, persisted)
+        }
+    }
+}
+
+fn write_encrypted_map(
+    path: &Path,
+    master_key: &crate::VaultMasterKey,
+    persisted: &BTreeMap<String, Zeroizing<String>>,
+) -> Result<(), VaultError> {
+    let plain_map: BTreeMap<&str, &str> = persisted
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let payload = Zeroizing::new(
+        serde_json::to_vec(&plain_map).map_err(|e| VaultError::IoFailure(e.to_string()))?,
+    );
+    let envelope = encrypt_envelope(master_key, VAULT_FILE_AAD_CONTEXT, &payload)?;
+    let encoded =
+        serde_json::to_vec_pretty(&envelope).map_err(|e| VaultError::IoFailure(e.to_string()))?;
+    write_file_atomic_0600(path, &encoded)
+}
