@@ -36,6 +36,8 @@ export const SkillHealthEntrySchema = z.object({
   activeBots: z.array(z.string()),
   healthyBots: z.number(),
   failingBots: z.number(),
+  sampleCount: z.number().optional(),
+  activationCount: z.number().optional(),
 });
 export type SkillHealthEntry = z.infer<typeof SkillHealthEntrySchema>;
 
@@ -206,6 +208,45 @@ export const HillClimbRunsResponseSchema = z.object({
 });
 export type HillClimbRunsResponse = z.infer<typeof HillClimbRunsResponseSchema>;
 
+export interface StartHillClimbInput {
+  readonly skillId?: string;
+  readonly skillPath?: string;
+  readonly benchmarkPath?: string;
+  readonly sealPath?: string;
+  readonly tracesPath?: string;
+  readonly candidatePaths?: readonly string[];
+  readonly maxRounds?: number;
+}
+
+const StartHillClimbResponseSchema = z.object({
+  run: HillClimbRunSummarySchema,
+  exitCode: z.number(),
+});
+export type StartHillClimbResponse = z.infer<typeof StartHillClimbResponseSchema>;
+
+export function normalizeHillClimbVerdict(raw: string): string {
+  const trimmed = raw.trim();
+  switch (trimmed.toLowerCase()) {
+    case "pass":
+      return "PASS";
+    case "improved":
+      return "IMPROVED";
+    case "discarded":
+      return "DISCARDED";
+    case "escalate_step_back":
+      return "ESCALATE_STEP_BACK";
+    case "blocked_arch_or_ci_gap":
+    case "blocked_arch_gap":
+      return "BLOCKED_ARCH_GAP";
+    case "benchmark_tampered":
+      return "BENCHMARK_TAMPERED";
+    case "budget_exceeded":
+      return "BUDGET_EXCEEDED";
+    default:
+      return trimmed;
+  }
+}
+
 const ApiErrorEnvelopeSchema = z.object({
   error: z
     .object({
@@ -218,7 +259,8 @@ const ApiErrorEnvelopeSchema = z.object({
 const USER_ERROR_MESSAGES_KO: Readonly<Record<string, string>> = {
   capability_unavailable: "현재 확장 기능이 비활성화되어 온콜 자동 재현을 사용할 수 없습니다.",
   host_boot_hold: "호스트가 대기 잠금 상태입니다. 잠금을 해제한 뒤 다시 시도해 주세요.",
-  owner_approval_required: "데스크톱 소유자 세션에서만 재현 계획을 승인하거나 거절할 수 있습니다.",
+  owner_approval_required:
+    "데스크톱 소유자 세션에서만 승인, 거절, 스킬 개선 실행을 처리할 수 있습니다.",
   invalid_git_ref: "기준 커밋 또는 비교 대상 이름 형식이 올바르지 않습니다.",
   invalid_target_url:
     "허용되지 않거나 올바르지 않은 URL입니다. 로컬 또는 공개 http/https 주소만 입력해 주세요.",
@@ -227,11 +269,33 @@ const USER_ERROR_MESSAGES_KO: Readonly<Record<string, string>> = {
     "입력 내용이 허용 크기(32KB)를 넘었습니다. 핵심 로그만 추려 다시 입력해 주세요.",
   already_decided: "이미 승인 또는 거절 처리가 끝난 계획입니다.",
   plan_not_found: "요청한 재현 계획을 찾지 못했습니다. 새로고침해 목록을 확인해 주세요.",
+  invalid_plan_id: "재현 계획 ID 형식이 올바르지 않습니다.",
   repro_queue_full: "승인 대기 중인 계획이 최대치에 도달했습니다. 기존 계획을 먼저 처리해 주세요.",
   invalid_window_days: "집계 기간은 1일에서 90일 사이로 선택해 주세요.",
   invalid_limit: "조회 개수 설정이 올바르지 않습니다.",
   invalid_json: "요청 데이터 형식이 올바르지 않습니다.",
+  invalid_request: "요청 입력값이 올바르지 않습니다. 입력 내용을 확인한 뒤 다시 시도해 주세요.",
+  method_not_allowed: "지원하지 않는 요청 방식입니다.",
   secret_redaction_failed: "민감 정보가 남아 있어 안전을 위해 요청을 차단했습니다.",
+  skill_eval_runner_unavailable:
+    "오프라인 스킬 평가 실행 파일을 찾지 못했습니다. 서버 설치 구성을 확인해 주세요.",
+  missing_hill_climb_inputs:
+    "스킬 파일과 봉인된 기준 파일 경로를 모두 지정해야 시험을 실행할 수 있습니다.",
+  offline_layer_zero_required:
+    "스킬 자동 개선은 유료 호출이 없는 오프라인 기본 모드로만 실행할 수 있습니다.",
+  invalid_max_rounds: "반복 횟수는 1회에서 3회 사이로만 지정할 수 있습니다.",
+  invalid_candidates: "후보 스킬 경로는 최대 3개까지 비어 있지 않은 문자열로 입력해 주세요.",
+  invalid_skill_id: "스킬 ID에 사용할 수 없는 문자가 들어 있습니다.",
+  invalid_skill_path: "스킬 파일 경로 형식이 올바르지 않습니다.",
+  invalid_seal_path: "기준 봉인 파일 경로 형식이 올바르지 않습니다.",
+  invalid_traces_path: "실행 추적 파일 경로 형식이 올바르지 않습니다.",
+  hill_climb_read_failed:
+    "스킬 개선 시험 기록을 읽지 못했습니다. 데이터 폴더 상태를 확인해 주세요.",
+  hill_climb_exec_failed:
+    "스킬 개선 시험 실행 중 오류가 발생했습니다. 입력 파일을 확인한 뒤 다시 시도해 주세요.",
+  path_escape: "허용된 작업 폴더 바깥 경로에는 접근할 수 없습니다.",
+  symlink_rejected: "보안을 위해 심볼릭 링크 경로는 허용되지 않습니다.",
+  task_join_failed: "요청 처리 중 내부 작업이 중단되었습니다. 잠시 후 다시 시도해 주세요.",
   unauthorized: "인증이 필요합니다. 데스크톱에서 다시 연결해 주세요.",
   forbidden: "이 작업을 수행할 권한이 없습니다.",
 };
@@ -322,4 +386,16 @@ export async function fetchHillClimbRuns(limit = 50): Promise<HillClimbRunsRespo
     credentials: "include",
   });
   return readApiJson(res, HillClimbRunsResponseSchema);
+}
+
+export async function startHillClimbRun(
+  input: StartHillClimbInput,
+): Promise<StartHillClimbResponse> {
+  const res = await fetch(`${serverOrigin}/api/bots/hill-climb-runs`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return readApiJson(res, StartHillClimbResponseSchema);
 }

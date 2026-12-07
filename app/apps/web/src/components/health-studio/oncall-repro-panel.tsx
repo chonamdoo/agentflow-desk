@@ -47,6 +47,7 @@ export interface OncallReproPanelProps {
   readonly data: OncallReproRunsResponse | null;
   readonly loading: boolean;
   readonly error: string | null;
+  readonly loadError?: string | null;
   readonly decisionError?: string | null;
   readonly submitting: boolean;
   readonly decidingPlanId: string | null;
@@ -62,6 +63,7 @@ export function OncallReproPanel({
   data,
   loading,
   error,
+  loadError = null,
   decisionError = null,
   submitting,
   decidingPlanId,
@@ -74,6 +76,25 @@ export function OncallReproPanel({
   const runs = data?.runs ?? [];
   const selectedPlan = runs.find((run) => run.planId === selectedPlanId) ?? runs[0] ?? null;
   const activeReason = selectedPlan ? (decisionReasons[selectedPlan.planId] ?? "") : "";
+
+  if (loading && !data) {
+    return (
+      <div className="space-y-4" data-testid="health-studio-repro-loading">
+        <RowSkeleton count={2} />
+      </div>
+    );
+  }
+
+  if (loadError && !data) {
+    return (
+      <EmptyView
+        iconName="warn"
+        title="온콜 자동 재현을 사용할 수 없습니다"
+        description={loadError}
+        data-testid="health-studio-repro-error"
+      />
+    );
+  }
 
   function updateReason(planId: string, value: string) {
     setDecisionReasons((prev) => ({ ...prev, [planId]: value }));
@@ -237,6 +258,21 @@ export function OncallReproPanel({
                     </div>
                   </Well>
                 )}
+
+                {selectedPlan.approvalStatus !== "awaiting_owner_approval" &&
+                  (selectedPlan.decisionActor || selectedPlan.decisionReason) && (
+                    <Well
+                      tone={APPROVAL_META[selectedPlan.approvalStatus].tone}
+                      className="space-y-1 border border-line text-xs text-fg2"
+                      data-testid="oncall-repro-decision-summary"
+                    >
+                      <p className="font-medium text-fg">
+                        {APPROVAL_META[selectedPlan.approvalStatus].label}
+                        {selectedPlan.decisionActor ? ` · ${selectedPlan.decisionActor}` : ""}
+                      </p>
+                      {selectedPlan.decisionReason && <p>{selectedPlan.decisionReason}</p>}
+                    </Well>
+                  )}
 
                 <div className="space-y-2">
                   <h3 className="text-xs font-semibold text-fg">
