@@ -146,8 +146,12 @@ describe("M3 C22 UI: 3-tier tree, per-project INBOX badges, global hold, and unr
     expect(within(projects).getByText("Alpha Repo")).toBeTruthy();
     expect(within(projects).getByText("Beta Repo")).toBeTruthy();
     expect(screen.queryByTestId("sidebar-af-card")).toBeNull();
-    expect(screen.queryByText("Attached worker a1")).toBeNull();
-    expect(screen.queryByText("Standalone worker a1")).toBeNull();
+    const tasksA = screen.getByTestId("sidebar-project-tasks-proj-a");
+    expect(within(tasksA).getByText("Attached worker a1")).toBeTruthy();
+    expect(within(tasksA).getByText("Standalone worker a1")).toBeTruthy();
+    expect(within(tasksA).queryByText("Alpha card one")).toBeNull();
+    const tasksB = screen.getByTestId("sidebar-project-tasks-proj-b");
+    expect(within(tasksB).getByText("Beta card one")).toBeTruthy();
 
     const badges = screen.getAllByTestId("sidebar-project-inbox-badge");
     expect(badges).toHaveLength(2);
