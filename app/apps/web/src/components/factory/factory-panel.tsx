@@ -1,4 +1,4 @@
-import type { Project } from "@codeden/contracts";
+import { type Project, spendTodayTokens, spendTodayUsd } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation } from "@tanstack/react-router";
 import { AlertTriangle, Factory, FileText, Newspaper, Play, SlidersHorizontal } from "lucide-react";
@@ -122,6 +122,9 @@ export function FactoryPanel({ project }: { project: Project }) {
   ).length;
   const budgetUsd = f.limits.dailyBudget.usd;
   const budgetTokens = f.limits.dailyBudget.tokens;
+  const spendUsd = spendTodayUsd(f.spendToday);
+  const spendTokens = spendTodayTokens(f.spendToday);
+  const useTokenSpend = !budgetUsd && Boolean(budgetTokens) && spendTokens !== null;
 
   return (
     <section
@@ -192,7 +195,12 @@ export function FactoryPanel({ project }: { project: Project }) {
                   : `Paused: ${f.pausedReason}`}
             </span>
             {globalFactory?.killSwitch && (
-              <KillSwitchButton scope="global" on revision={globalFactory.killSwitchRevision} size="xs" />
+              <KillSwitchButton
+                scope="global"
+                on
+                revision={globalFactory.killSwitchRevision}
+                size="xs"
+              />
             )}
           </div>
         )}
@@ -216,12 +224,14 @@ export function FactoryPanel({ project }: { project: Project }) {
         <div className="flex flex-wrap gap-2">
           <Meter
             label="Spend today"
-            value={budgetUsd ? f.spendToday.usd : f.spendToday.tokens}
-            max={budgetUsd ?? budgetTokens ?? 0}
+            value={useTokenSpend ? (spendTokens ?? 0) : spendUsd}
+            max={budgetUsd ?? (useTokenSpend ? (budgetTokens ?? 0) : 0)}
             display={
               budgetUsd
-                ? `${usd(f.spendToday.usd)} / ${usd(budgetUsd)}`
-                : `${compact(f.spendToday.tokens)} / ${compact(budgetTokens ?? 0)}`
+                ? `${usd(spendUsd)} / ${usd(budgetUsd)}`
+                : useTokenSpend
+                  ? `${compact(spendTokens ?? 0)} / ${compact(budgetTokens ?? 0)}`
+                  : `${usd(spendUsd)}`
             }
           />
           <Meter
@@ -291,7 +301,10 @@ export function FactoryPanel({ project }: { project: Project }) {
           </details>
         )}
         <p className="text-3xs text-muted-foreground/80">
-          {compact(f.spendToday.tokens)} tokens today · trusted:{" "}
+          {spendTokens !== null && spendUsd === 0 && spendTokens > 0
+            ? `${compact(spendTokens)} tokens today`
+            : `${usd(spendUsd)} spent today`}{" "}
+          · trusted:{" "}
           {[f.githubLogin, ...f.limits.trustedAuthors]
             .filter(Boolean)
             .map((l) => `@${l}`)

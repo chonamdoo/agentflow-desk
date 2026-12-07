@@ -29,6 +29,8 @@ import {
   ScoutStatus,
   SetAutonomyModeRequest,
   sameFollowUpTitle,
+  spendTodayTokens,
+  spendTodayUsd,
   truncateReviewSummary,
 } from "../src";
 import { ts } from "./fixtures";
@@ -639,6 +641,26 @@ describe("factory API contracts (§10.1)", () => {
       lastTickAt: null,
     });
     expect(status.tuning.requireCi).toBe(true);
+    for (const [raw, expected] of [
+      [12.5, 12.5],
+      [0, 0],
+      [-0, 0],
+      [null, 0],
+      [undefined, 0],
+    ] as const) {
+      const parsed = FactoryStatus.parse({ ...status, spendToday: raw });
+      expect(parsed.spendToday).toBe(expected);
+      expect(Object.is(parsed.spendToday, -0)).toBe(false);
+      expect(spendTodayUsd(parsed.spendToday)).toBe(expected);
+      expect(spendTodayTokens(parsed.spendToday)).toBeNull();
+    }
+    const negZeroObj = FactoryStatus.parse({ ...status, spendToday: { usd: -0, tokens: 0 } });
+    expect(Object.is(spendTodayUsd(negZeroObj.spendToday), -0)).toBe(false);
+    expect(spendTodayUsd(status.spendToday)).toBe(1.5);
+    expect(spendTodayTokens(status.spendToday)).toBe(1000);
+    for (const invalid of [-1, Number.NaN, Number.POSITIVE_INFINITY, "12.5", { tokens: 10 }]) {
+      expect(FactoryStatus.safeParse({ ...status, spendToday: invalid }).success).toBe(false);
+    }
     // A status from before drains reads as not draining; a draining one round-trips.
     expect(status.drain).toBeNull();
     const draining = FactoryStatus.parse({

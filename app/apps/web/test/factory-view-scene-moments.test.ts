@@ -153,6 +153,20 @@ describe("the floor's scene (#264)", () => {
     expect(budgetGauge(tokens)).toBeCloseTo(0.5);
     expect(budgetGauge(status({ limits: FactoryLimits.parse({}) }))).toBeNull();
     expect(budgetGauge(status({ spendToday: { usd: 50, tokens: 0 } }))).toBe(1);
+    expect(budgetGauge(status({ spendToday: 12 }))).toBeCloseTo(0.6);
+    expect(budgetGauge(status({ spendToday: 0 }))).toBe(0);
+    expect(budgetGauge(status({ spendToday: 50 }))).toBe(1);
+    expect(
+      budgetGauge(status({ spendToday: null as unknown as FactoryStatus["spendToday"] })),
+    ).toBe(0);
+    expect(
+      budgetGauge(
+        status({
+          spendToday: 12,
+          limits: FactoryLimits.parse({ dailyBudget: { tokens: 1_800_000 } }),
+        }),
+      ),
+    ).toBeNull();
   });
 });
 

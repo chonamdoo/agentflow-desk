@@ -1,4 +1,4 @@
-import type { FactoryStatus } from "@codeden/contracts";
+import { type FactoryStatus, spendTodayTokens, spendTodayUsd } from "@codeden/contracts";
 import { compact, plural, usd } from "@/lib/format";
 
 /**
@@ -48,6 +48,9 @@ export function mergePathNote(stats: FactoryStatus["stats"]): string | undefined
 export function viewStats(f: FactoryStatus): StatTile[] {
   const budgetUsd = f.limits.dailyBudget.usd;
   const budgetTokens = f.limits.dailyBudget.tokens;
+  const spendUsd = spendTodayUsd(f.spendToday);
+  const spendTokens = spendTodayTokens(f.spendToday);
+  const useTokenSpend = !budgetUsd && Boolean(budgetTokens) && spendTokens !== null;
   const open = openPrs(f);
   const queued = open.filter((p) => p.queuePosition !== null).length;
   const forYou = open.filter((p) => p.state === "waiting_for_you" || p.state === "stuck").length;
@@ -57,15 +60,15 @@ export function viewStats(f: FactoryStatus): StatTile[] {
     {
       id: "spend",
       label: "Spend today",
-      value: budgetUsd ? usd(f.spendToday.usd) : compact(f.spendToday.tokens),
+      value: useTokenSpend ? compact(spendTokens) : usd(spendUsd),
       detail: budgetUsd
         ? `of ${usd(budgetUsd)}`
         : budgetTokens
           ? `of ${compact(budgetTokens)} tokens`
           : "no budget set",
       bar: {
-        value: budgetUsd ? f.spendToday.usd : f.spendToday.tokens,
-        max: budgetUsd ?? budgetTokens ?? 0,
+        value: useTokenSpend ? spendTokens : spendUsd,
+        max: budgetUsd ?? (useTokenSpend ? (budgetTokens ?? 0) : 0),
         warn: true,
       },
     },
