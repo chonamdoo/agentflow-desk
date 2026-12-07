@@ -90,6 +90,7 @@ struct ActiveRoomRunGuard {
     state: Arc<Batch3State>,
     room_id: String,
     run_id: String,
+    _activity_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl Drop for ActiveRoomRunGuard {
@@ -117,6 +118,36 @@ pub fn has_active_room_run(state: &Batch3State, room_id: &str) -> bool {
         .contains_key(room_id)
 }
 
+/// Returns true if `room_id` has an active room turn running, awaiting any post-`COMPLETED` runner teardown.
+pub async fn has_blocking_active_room_run(
+    db: &Arc<DeskDb>,
+    state: &Batch3State,
+    room_id: &str,
+) -> bool {
+    loop {
+        let mut rx = {
+            let guard = state
+                .active_room_runs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(handle) = guard.get(room_id) else {
+                return false;
+            };
+            let mut rx = handle.activity_rx.clone();
+            rx.borrow_and_update();
+            rx
+        };
+        let rid = room_id.to_string();
+        let Ok(room) = run_db(db, move |d| d.get_p4_room(&rid)).await else {
+            return false;
+        };
+        if room["state"].as_str() == Some("TURN_ACTIVE") {
+            return true;
+        }
+        let _ = rx.changed().await;
+    }
+}
+
 /// Cancels any currently running multi-bot execution task for `room_id`.
 pub fn cancel_active_room_run(state: &Batch3State, room_id: &str) -> bool {
     let mut guard = state
@@ -134,6 +165,7 @@ pub fn cancel_active_room_run(state: &Batch3State, room_id: &str) -> bool {
 pub fn spawn_room_run(runtime: RoomRunnerRuntime, req: RoomRunRequest) {
     let run_id = format!("rrun_{}", new_uuid());
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    let (activity_tx, activity_rx) = tokio::sync::watch::channel(0u64);
     {
         let mut guard = runtime
             .state
@@ -148,6 +180,7 @@ pub fn spawn_room_run(runtime: RoomRunnerRuntime, req: RoomRunRequest) {
             ActiveRoomRunHandle {
                 run_id: run_id.clone(),
                 cancel_tx,
+                activity_rx,
             },
         );
     }
@@ -158,13 +191,14 @@ pub fn spawn_room_run(runtime: RoomRunnerRuntime, req: RoomRunRequest) {
             state: Arc::clone(&runtime.state),
             room_id: req.room_id.clone(),
             run_id,
+            _activity_tx: activity_tx.clone(),
         };
         let room_lock = runtime.state.room_lock(&req.room_id);
         let _room_guard = room_lock.lock_owned().await;
         if cancel_rx.try_recv().is_ok() {
             return;
         }
-        execute_room_chain(&runtime, &req, &exec_run_id, &mut cancel_rx).await;
+        execute_room_chain(&runtime, &req, &exec_run_id, &mut cancel_rx, &activity_tx).await;
     });
 }
 
@@ -2971,6 +3005,7 @@ async fn execute_room_chain(
     req: &RoomRunRequest,
     run_id: &str,
     cancel_rx: &mut oneshot::Receiver<()>,
+    activity_tx: &tokio::sync::watch::Sender<u64>,
 ) {
     let room_id = req.room_id.clone();
     let initial_check = run_db(&runtime.db, move |db| {
@@ -3699,6 +3734,7 @@ async fn execute_room_chain(
                             .await
                             {
                                 Ok(reopened) => {
+                                    let _ = activity_tx.send_modify(|n| *n = n.wrapping_add(1));
                                     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                                     expected_chain_id =
                                         reopened["activeChainId"].as_str().map(ToString::to_string);
@@ -3801,6 +3837,7 @@ async fn execute_room_chain(
                         })
                         .await
                         {
+                            let _ = activity_tx.send_modify(|n| *n = n.wrapping_add(1));
                             sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                             expected_chain_id = reopened
                                 .pointer("/room/activeChainId")
@@ -5930,5 +5967,87 @@ mod tests {
         assert_eq!(unknown_blocked.handoff_brief, None);
         assert_eq!(unknown_blocked.control, None);
         assert!(unknown_blocked.action_proposal.is_none());
+    }
+
+    #[tokio::test]
+    async fn blocking_active_room_run_waits_for_completed_teardown_and_blocks_turn_active() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(DeskDb::open(&dir.path().join("desk.db")).expect("open db"));
+        db.create_p4_bot(&json!({
+            "id": "bot-a",
+            "displayName": "Bot A",
+            "provider": "claude",
+            "autonomyLevel": "supervised"
+        }))
+        .expect("create bot");
+        db.create_p4_room(&json!({
+            "id": "room-race-1",
+            "name": "Race Room",
+            "mode": "pipeline",
+            "memberBotIds": ["bot-a"]
+        }))
+        .expect("create room");
+
+        let state = Arc::new(Batch3State::default());
+        assert!(!has_blocking_active_room_run(&db, &state, "room-race-1").await);
+
+        let (_tx1, rx1) = tokio::sync::watch::channel(0u64);
+        let (cancel_tx1, _cancel_rx1) = oneshot::channel();
+        {
+            let mut guard = state.active_room_runs.lock().expect("lock");
+            guard.insert(
+                "room-race-1".to_string(),
+                ActiveRoomRunHandle {
+                    run_id: "r-active".to_string(),
+                    cancel_tx: cancel_tx1,
+                    activity_rx: rx1,
+                },
+            );
+        }
+        db.send_p4_room_message(
+            "room-race-1",
+            &json!({ "senderRole": "user", "content": "Run turn" }),
+        )
+        .expect("open turn");
+        assert!(has_blocking_active_room_run(&db, &state, "room-race-1").await);
+
+        db.commit_p4_room_bot_turn(&af_desk_db::rooms::RoomBotTurnCommit {
+            room_id: "room-race-1".to_string(),
+            turn_seq: 1,
+            expected_chain_id: None,
+            bot_id: "bot-a".to_string(),
+            message_id: "msg-done".to_string(),
+            content: "finished".to_string(),
+            status: "completed".to_string(),
+            handoff_to: None,
+            handoff_summary: None,
+            meta: Default::default(),
+            next: None,
+            action_proposal: None,
+            tokens_used: 10,
+            duration_ms: Some(5),
+        })
+        .expect("commit completed");
+
+        let db2 = Arc::clone(&db);
+        let state2 = Arc::clone(&state);
+        let handle = tokio::spawn(async move {
+            has_blocking_active_room_run(&db2, &state2, "room-race-1").await
+        });
+        tokio::task::yield_now().await;
+        {
+            let guard = ActiveRoomRunGuard {
+                state: Arc::clone(&state),
+                room_id: "room-race-1".to_string(),
+                run_id: "r-active".to_string(),
+                _activity_tx: _tx1,
+            };
+            drop(guard);
+        }
+        let blocked = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("did not deadlock")
+            .expect("join");
+        assert!(!blocked);
     }
 }
