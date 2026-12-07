@@ -12,7 +12,7 @@ use gpui::{
 use crate::add_bot_modal::{AddBotField, AddBotModal};
 use crate::composer::ComposerBuffer;
 use crate::theme::{
-    ThemePalette, danger_pill_colors, primary_action_style, radius, space, type_scale,
+    ThemePalette, border, danger_pill_colors, primary_action_style, radius, space, type_scale,
 };
 
 pub type LoadTemplatesHandler = Arc<dyn Fn() + Send + Sync>;
@@ -235,15 +235,20 @@ pub fn render_gallery_tab(
         import_state.selected_category.clone()
     };
 
-    let mut cat_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
+    let mut cat_row = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_wrap()
+        .gap(px(space::S1_5U));
     for (cat_id, label_ko) in categories {
         let active = current_cat == cat_id;
         let click_cat = cat_id.clone();
         cat_row = cat_row.child(
             div()
                 .id(gpui::SharedString::from(format!("tpl-cat-{cat_id}")))
-                .px_2p5()
-                .py_1()
+                .px(px(space::S2_5U))
+                .py(px(space::S1U))
                 .rounded(px(radius::SM))
                 .bg(if active {
                     rgb(palette.s3)
@@ -257,7 +262,7 @@ pub fn render_gallery_tab(
                 } else {
                     rgba(palette.line2)
                 })
-                .text_xs()
+                .text_size(px(type_scale::legacy::T12))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -298,26 +303,26 @@ pub fn render_gallery_tab(
     if import_state.loading_templates && total_count == 0 {
         grid_body = grid_body.child(
             div()
-                .px_3()
-                .py_4()
+                .px(px(space::S3U))
+                .py(px(space::S4U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
                 .border_1()
                 .border_color(rgba(palette.line))
-                .text_xs()
+                .text_size(px(type_scale::legacy::T12))
                 .text_color(rgb(palette.fg3))
                 .child("추천 봇 팩 목록을 불러오는 중입니다…"),
         );
     } else if filtered.is_empty() {
         grid_body = grid_body.child(
             div()
-                .px_3()
-                .py_4()
+                .px(px(space::S3U))
+                .py(px(space::S4U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
                 .border_1()
                 .border_color(rgba(palette.line))
-                .text_xs()
+                .text_size(px(type_scale::legacy::T12))
                 .text_color(rgb(palette.fg3))
                 .child("조건에 맞는 추천 봇 템플릿이 없습니다."),
         );
@@ -338,16 +343,20 @@ pub fn render_gallery_tab(
                 None
             };
 
-            let mut badges = div().flex_shrink_0().flex().items_center().gap_1();
+            let mut badges = div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(space::S1U));
             if let Some(src) = source_badge {
                 badges = badges.child(
                     div()
                         .flex_shrink_0()
-                        .px_1p5()
-                        .py_0p5()
+                        .px(px(space::S1_5U))
+                        .py(px(space::S0_5U))
                         .rounded(px(radius::XS))
                         .bg(rgb(palette.s3))
-                        .text_size(px(10.0))
+                        .text_size(px(type_scale::XS3))
                         .text_color(rgb(palette.fg2))
                         .whitespace_nowrap()
                         .child(src),
@@ -356,11 +365,11 @@ pub fn render_gallery_tab(
             badges = badges.child(
                 div()
                     .flex_shrink_0()
-                    .px_1p5()
-                    .py_0p5()
+                    .px(px(space::S1_5U))
+                    .py(px(space::S0_5U))
                     .rounded(px(radius::XS))
                     .bg(rgb(palette.s3))
-                    .text_size(px(10.0))
+                    .text_size(px(type_scale::XS3))
                     .text_color(if tpl.needs_setup {
                         rgb(palette.needs)
                     } else {
@@ -380,8 +389,8 @@ pub fn render_gallery_tab(
                     .w_full()
                     .min_w_0()
                     .flex_shrink_0()
-                    .px_3()
-                    .py_2()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(if is_selected {
                         rgb(palette.s3)
@@ -406,13 +415,13 @@ pub fn render_gallery_tab(
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_2()
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(tpl.title_ko.clone()),
@@ -423,8 +432,8 @@ pub fn render_gallery_tab(
                         div()
                             .w_full()
                             .min_w_0()
-                            .pt_1()
-                            .text_size(px(11.5))
+                            .pt(px(space::S1U))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.fg3))
                             .child(tpl.summary_ko.clone()),
                     ),
@@ -446,7 +455,7 @@ pub fn render_gallery_tab(
         .min_w_0()
         .flex()
         .flex_col()
-        .gap_2p5()
+        .gap(px(space::S2_5U))
         .child(
             div()
                 .w_full()
@@ -454,13 +463,13 @@ pub fn render_gallery_tab(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap(px(space::S2U))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg2))
                         .child(format!("큐레이션 봇 갤러리 ({total_count}개)")),
@@ -469,14 +478,14 @@ pub fn render_gallery_tab(
                     div()
                         .id("reload-gallery-templates")
                         .flex_shrink_0()
-                        .px_2()
-                        .py_0p5()
+                        .px(px(space::S2U))
+                        .py(px(space::S0_5U))
                         .rounded(px(radius::XS))
                         .bg(rgb(palette.s2))
                         .hover(|s| s.bg(rgb(palette.s3)))
                         .border_1()
                         .border_color(rgba(palette.line))
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
                         .whitespace_nowrap()
                         .cursor_pointer()
@@ -505,14 +514,19 @@ pub fn render_import_tab(
     cx: &mut Context<AddBotModal>,
 ) -> Div {
     let import_state = &modal.state.import_state;
-    let mut mode_row = div().w_full().flex().flex_wrap().items_center().gap_1p5();
+    let mut mode_row = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(space::S1_5U));
     for mode in ImportInputMode::ALL {
         let active = import_state.import_mode == mode;
         mode_row = mode_row.child(
             div()
                 .id(gpui::SharedString::from(format!("import-mode-{mode:?}")))
-                .px_2p5()
-                .py_1()
+                .px(px(space::S2_5U))
+                .py(px(space::S1U))
                 .rounded(px(radius::SM))
                 .bg(if active {
                     rgb(palette.s3)
@@ -526,7 +540,7 @@ pub fn render_import_tab(
                 } else {
                     rgba(palette.line2)
                 })
-                .text_xs()
+                .text_size(px(type_scale::legacy::T12))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -553,13 +567,13 @@ pub fn render_import_tab(
 
     let can_preview = !import_state.preview_loading && import_state.has_preview_input();
     let (btn_bg, btn_fg) = primary_action_style(palette, can_preview);
-    let mut form = div().flex().flex_col().gap_2();
+    let mut form = div().flex().flex_col().gap(px(space::S2U));
     match import_state.import_mode {
         ImportInputMode::Link => {
             form = form
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg2))
                         .child("링크에서 가져오기 (HTTPS 또는 커밋 고정 GitHub blob/raw URL)"),
@@ -574,7 +588,7 @@ pub fn render_import_tab(
                 ))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg3))
                         .child("예상 SHA-256 해시 (선택, 64자리 hex)"),
@@ -592,7 +606,7 @@ pub fn render_import_tab(
             form = form
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg2))
                         .child("YAML (agents.yaml / skills.yaml), BOT.md 또는 JSON 설정 붙여넣기"),
@@ -614,11 +628,11 @@ pub fn render_import_tab(
             div()
                 .id("import-run-preview")
                 .flex_shrink_0()
-                .px_3p5()
-                .py_1p5()
+                .px(px(space::S3_5U))
+                .py(px(space::S1_5U))
                 .rounded(px(radius::MD))
                 .bg(btn_bg)
-                .text_xs()
+                .text_size(px(type_scale::legacy::T12))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(btn_fg)
                 .whitespace_nowrap()
@@ -673,10 +687,10 @@ fn render_preview_inspection(
         .bg(rgb(palette.s2))
         .border_1()
         .border_color(rgba(palette.line2))
-        .p_3()
+        .p(px(space::S3U))
         .flex()
         .flex_col()
-        .gap_1p5()
+        .gap(px(space::S1_5U))
         .child(
             div()
                 .w_full()
@@ -684,13 +698,13 @@ fn render_preview_inspection(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap(px(space::S2U))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.fg))
                         .child(format!("안전 권한 요약 · {}", preview.title_ko)),
@@ -698,11 +712,11 @@ fn render_preview_inspection(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .px_2()
-                        .py_0p5()
+                        .px(px(space::S2U))
+                        .py(px(space::S0_5U))
                         .rounded(px(radius::XS))
                         .bg(rgb(palette.s3))
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .text_color(rgb(palette.fg2))
                         .whitespace_nowrap()
                         .child(preview.source_label.clone()),
@@ -710,7 +724,7 @@ fn render_preview_inspection(
         )
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.fg2))
                 .child(format!(
                     "자율 수준: 매번 확인 ({autonomy}) · 활성 권한: {caps_count}개 · 루틴: {} · 스크립트: {}",
@@ -722,7 +736,7 @@ fn render_preview_inspection(
     if !preview.summary_ko.trim().is_empty() {
         summary_card = summary_card.child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg3))
                 .child(preview.summary_ko.clone()),
         );
@@ -731,7 +745,7 @@ fn render_preview_inspection(
     if removed_secrets > 0 {
         summary_card = summary_card.child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg3))
                 .child(format!("제거된 비밀 키·환경변수: {removed_secrets}건")),
         );
@@ -745,7 +759,7 @@ fn render_preview_inspection(
             .collect();
         summary_card = summary_card.child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.needs))
                 .child(format!("필요한 연동 슬롯: {}", slots.join(", "))),
         );
@@ -754,21 +768,26 @@ fn render_preview_inspection(
     if let Some(loss) = &inst.loss_report
         && !loss.split_agent_previews.is_empty()
     {
-        let mut picker = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1();
+        let mut picker = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S1U));
         for agent in &loss.split_agent_previews {
             let slug = agent.agent_slug.clone();
             let title = agent.title.clone();
             picker = picker.child(
                 div()
                     .id(gpui::SharedString::from(format!("split-agent-{slug}")))
-                    .px_2()
-                    .py_0p5()
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
                     .rounded(px(radius::XS))
                     .bg(rgb(palette.s3))
                     .hover(|s| s.bg(rgb(palette.s1)))
                     .border_1()
                     .border_color(rgba(palette.line2))
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(rgb(palette.fg))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -781,10 +800,10 @@ fn render_preview_inspection(
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(px(space::S1U))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
                         .child("여러 봇 중 가져올 봇을 선택하세요 (단일 봇으로 분리):"),
                 )
@@ -792,7 +811,11 @@ fn render_preview_inspection(
         );
     }
 
-    let mut container = div().flex().flex_col().gap_2().child(summary_card);
+    let mut container = div()
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .child(summary_card);
 
     let mut blockers = preview.blockers.clone();
     for b in inst.blocker_messages() {
@@ -803,18 +826,18 @@ fn render_preview_inspection(
     if !blockers.is_empty() {
         let mut blocker_box = div()
             .id("gpui-import-blocker-alerts")
-            .px_3()
-            .py_2()
+            .px(px(space::S3U))
+            .py(px(space::S2U))
             .rounded(px(radius::MD))
             .bg(danger_bg)
             .border_1()
             .border_color(danger_border)
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(space::S1U))
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .font_weight(FontWeight::BOLD)
                     .text_color(danger_fg)
                     .child("차단 항목이 감지되어 승인할 수 없습니다"),
@@ -822,7 +845,7 @@ fn render_preview_inspection(
         for item in blockers.iter().take(5) {
             blocker_box = blocker_box.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(danger_fg)
                     .child(format!("• {item}")),
             );
@@ -842,21 +865,21 @@ fn render_preview_inspection(
                 .bg(rgb(palette.sunk))
                 .border_1()
                 .border_color(rgba(palette.line2))
-                .border_l_2()
-                .p_2p5()
+                .border_l(px(border::THICK))
+                .p(px(space::S2_5U))
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(px(space::S1U))
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg3))
                         .child("가져온 지침 원문 (검토용 · 자동 실행 안 됨)"),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
                         .child(snippet),
                 ),
