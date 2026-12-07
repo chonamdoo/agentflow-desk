@@ -198,15 +198,22 @@ impl ProjectAddFailure {
             },
             DeskError::HttpStatus {
                 status, message, ..
-            } => Self {
-                summary_ko: format!("프로젝트 요청을 처리하지 못했습니다 (HTTP {status})."),
-                guidance_ko: Some(
-                    "아래 문제 해결 정보에서 자세한 원인을 확인할 수 있습니다.".to_string(),
-                ),
-                raw_detail: non_empty_trimmed(&message),
-                v1_registration: None,
-                retry_path,
-            },
+            } => {
+                if let Some(failure) =
+                    parse_project_add_http_error(status, &message, retry_path.clone())
+                {
+                    return failure;
+                }
+                Self {
+                    summary_ko: format!("프로젝트 요청을 처리하지 못했습니다 (HTTP {status})."),
+                    guidance_ko: Some(
+                        "아래 문제 해결 정보에서 자세한 원인을 확인할 수 있습니다.".to_string(),
+                    ),
+                    raw_detail: non_empty_trimmed(&message),
+                    v1_registration: None,
+                    retry_path,
+                }
+            }
             DeskError::SessionRevoked => Self::plain("세션이 만료되었습니다. 다시 연결해 주세요."),
             DeskError::Protocol(message) => {
                 let trimmed = message.trim();
@@ -252,6 +259,118 @@ fn non_empty_trimmed(raw: &str) -> Option<String> {
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+fn parse_project_add_http_error(
+    _status: u16,
+    message: &str,
+    retry_path: Option<String>,
+) -> Option<ProjectAddFailure> {
+    let val: Value = serde_json::from_str(message.trim()).ok()?;
+    let diag = val.get("diagnostic");
+    let code = diag
+        .and_then(|d| d.get("code"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            val.get("error")
+                .and_then(|e| e.get("code").or(Some(e)))
+                .and_then(Value::as_str)
+        })?;
+    let expected_lock_path = diag
+        .and_then(|d| d.get("expectedLockPath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let remediation_cmd = diag
+        .and_then(|d| d.get("remediationCommand"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("af tools resolve");
+    let env_var_hint = diag
+        .and_then(|d| d.get("envVarHint"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("AF_BIN");
+    let raw_detail = non_empty_trimmed(message);
+
+    match code {
+        "tools_lock_missing" => Some(ProjectAddFailure {
+            summary_ko: "AgentFlow 실행 설정(tools.lock.json)을 찾지 못해 프로젝트를 추가할 수 없습니다."
+                .to_string(),
+            guidance_ko: Some(match expected_lock_path {
+                Some(lock_path) => format!(
+                    "터미널에서 `{remediation_cmd}`를 실행해 `{lock_path}`를 생성하거나 `{env_var_hint}` 환경 변수를 설정한 뒤 다시 시도해 주세요."
+                ),
+                None => format!(
+                    "터미널에서 `{remediation_cmd}`를 실행해 `tools.lock.json`을 생성하거나 `{env_var_hint}` 환경 변수를 설정한 뒤 다시 시도해 주세요."
+                ),
+            }),
+            raw_detail,
+            v1_registration: None,
+            retry_path,
+        }),
+        "tools_lock_invalid" => Some(ProjectAddFailure {
+            summary_ko: "AgentFlow 실행 설정(tools.lock.json)이 올바르지 않아 프로젝트를 추가할 수 없습니다."
+                .to_string(),
+            guidance_ko: Some(match expected_lock_path {
+                Some(lock_path) => format!(
+                    "`{lock_path}` 설정과 `{env_var_hint}` 경로를 확인한 뒤 `{remediation_cmd}`를 실행해 다시 시도해 주세요."
+                ),
+                None => format!(
+                    "`tools.lock.json` 설정과 `{env_var_hint}` 경로를 확인한 뒤 `{remediation_cmd}`를 실행해 다시 시도해 주세요."
+                ),
+            }),
+            raw_detail,
+            v1_registration: None,
+            retry_path,
+        }),
+        "af_not_executable" => Some(ProjectAddFailure {
+            summary_ko: "등록된 AgentFlow(af) 실행 파일을 실행할 수 없습니다.".to_string(),
+            guidance_ko: Some(match expected_lock_path {
+                Some(lock_path) => format!(
+                    "`{lock_path}`의 실행 파일 권한을 확인하거나 `{remediation_cmd}` 또는 `{env_var_hint}` 설정 후 다시 시도해 주세요."
+                ),
+                None => format!(
+                    "`tools.lock.json`의 실행 파일 권한을 확인하거나 `{remediation_cmd}` 또는 `{env_var_hint}` 설정 후 다시 시도해 주세요."
+                ),
+            }),
+            raw_detail,
+            v1_registration: None,
+            retry_path,
+        }),
+        "state_root_resolution_failed" => Some(ProjectAddFailure {
+            summary_ko: "AgentFlow 상태 경로(AGENT_FLOW_STATE_ROOT)를 확인하지 못했습니다."
+                .to_string(),
+            guidance_ko: Some(
+                "`AGENT_FLOW_STATE_ROOT` 환경 변수가 올바른 절대 경로인지 확인한 뒤 다시 시도해 주세요."
+                    .to_string(),
+            ),
+            raw_detail,
+            v1_registration: None,
+            retry_path,
+        }),
+        "kit_upgrade_blocked" => Some(ProjectAddFailure {
+            summary_ko: "진행 중인 작업이 있어 프로젝트 구성을 업데이트할 수 없습니다."
+                .to_string(),
+            guidance_ko: Some("진행 중인 작업을 마치거나 중단한 뒤 다시 시도해 주세요.".to_string()),
+            raw_detail,
+            v1_registration: None,
+            retry_path,
+        }),
+        "state_root_mismatch" => Some(ProjectAddFailure {
+            summary_ko: "이 저장소는 다른 상태 경로에 등록되어 있습니다.".to_string(),
+            guidance_ko: Some(
+                "환경 설정을 맞추거나 `af project add --rebind`로 저장소 연결을 다시 지정한 뒤 시도해 주세요."
+                    .to_string(),
+            ),
+            raw_detail,
+            v1_registration: None,
+            retry_path,
+        }),
+        _ => None,
     }
 }
 
@@ -2970,6 +3089,210 @@ mod tests {
             classify_project_remove_op(&forced),
             AfProjectRemoveOutcome::Removed
         );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn add_project_by_path_detailed_surfaces_korean_remediation_from_http_diagnostics() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                (
+                    "502 Bad Gateway",
+                    serde_json::json!({
+                        "error": {
+                            "code": "tools_lock_missing",
+                            "message": "Missing tools.lock.json at /tmp/desk/tools.lock.json and AF_BIN is not set"
+                        },
+                        "diagnostic": {
+                            "code": "tools_lock_missing",
+                            "reason": "Missing tools.lock.json at /tmp/desk/tools.lock.json and AF_BIN is not set",
+                            "expectedLockPath": "/tmp/desk/tools.lock.json",
+                            "remediationCommand": "af tools resolve",
+                            "envVarHint": "AF_BIN"
+                        }
+                    })
+                    .to_string(),
+                ),
+                (
+                    "502 Bad Gateway",
+                    serde_json::json!({
+                        "error": {
+                            "code": "tools_lock_invalid",
+                            "message": "Invalid JSON in /tmp/desk/tools.lock.json"
+                        },
+                        "diagnostic": {
+                            "code": "tools_lock_invalid",
+                            "reason": "Invalid JSON in /tmp/desk/tools.lock.json",
+                            "expectedLockPath": "/tmp/desk/tools.lock.json",
+                            "remediationCommand": "af tools resolve",
+                            "envVarHint": "AF_BIN"
+                        }
+                    })
+                    .to_string(),
+                ),
+                (
+                    "502 Bad Gateway",
+                    serde_json::json!({
+                        "error": {
+                            "code": "af_not_executable",
+                            "message": "Locked af path is not executable: /tmp/bin/af"
+                        },
+                        "diagnostic": {
+                            "code": "af_not_executable",
+                            "reason": "Locked af path is not executable: /tmp/bin/af",
+                            "expectedLockPath": "/tmp/desk/tools.lock.json",
+                            "remediationCommand": "af tools resolve",
+                            "envVarHint": "AF_BIN"
+                        }
+                    })
+                    .to_string(),
+                ),
+                (
+                    "409 Conflict",
+                    serde_json::json!({
+                        "error": {
+                            "code": "kit_upgrade_blocked",
+                            "message": "active run exists"
+                        },
+                        "diagnostic": {
+                            "code": "kit_upgrade_blocked",
+                            "exitCode": 78,
+                            "reason": "active run exists",
+                            "remediationCommand": "af status --all"
+                        }
+                    })
+                    .to_string(),
+                ),
+                (
+                    "409 Conflict",
+                    serde_json::json!({
+                        "error": {
+                            "code": "state_root_mismatch",
+                            "message": "state root differs"
+                        },
+                        "diagnostic": {
+                            "code": "state_root_mismatch",
+                            "exitCode": 2,
+                            "reason": "state root differs",
+                            "remediationCommand": "af project add --rebind",
+                            "envVarHint": "AGENT_FLOW_STATE_ROOT"
+                        }
+                    })
+                    .to_string(),
+                ),
+            ];
+
+            for (status_text, resp_body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await.unwrap();
+                let http_resp = format!(
+                    "HTTP/1.1 {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        let missing = client
+            .add_project_by_path_detailed("/Users/dev/repo")
+            .await
+            .unwrap_err();
+        assert!(missing.summary_ko.contains("tools.lock.json"));
+        let missing_guidance = missing.guidance_ko.as_deref().unwrap_or("");
+        assert!(missing_guidance.contains("af tools resolve"));
+        assert!(missing_guidance.contains("/tmp/desk/tools.lock.json"));
+        assert!(missing_guidance.contains("AF_BIN"));
+        assert!(
+            missing
+                .raw_detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("tools_lock_missing")
+        );
+
+        let invalid = client
+            .add_project_by_path_detailed("/Users/dev/repo")
+            .await
+            .unwrap_err();
+        assert!(invalid.summary_ko.contains("tools.lock.json"));
+        assert!(
+            invalid
+                .guidance_ko
+                .as_deref()
+                .unwrap_or("")
+                .contains("af tools resolve")
+        );
+
+        let non_exec = client
+            .add_project_by_path_detailed("/Users/dev/repo")
+            .await
+            .unwrap_err();
+        assert!(non_exec.summary_ko.contains("실행"));
+        assert!(
+            non_exec
+                .guidance_ko
+                .as_deref()
+                .unwrap_or("")
+                .contains("af tools resolve")
+        );
+
+        let blocked = client
+            .add_project_by_path_detailed("/Users/dev/repo")
+            .await
+            .unwrap_err();
+        assert!(blocked.summary_ko.contains("진행 중인 작업"));
+
+        let mismatch = client
+            .add_project_by_path_detailed("/Users/dev/repo")
+            .await
+            .unwrap_err();
+        assert!(mismatch.summary_ko.contains("다른 상태 경로"));
+
+        let state_root_err = ProjectAddFailure::from_desk_error(
+            DeskError::HttpStatus {
+                status: 502,
+                message: serde_json::json!({
+                    "error": {
+                        "code": "state_root_resolution_failed",
+                        "message": "AGENT_FLOW_STATE_ROOT must be an absolute path: rel"
+                    },
+                    "diagnostic": {
+                        "code": "state_root_resolution_failed",
+                        "reason": "AGENT_FLOW_STATE_ROOT must be an absolute path: rel",
+                        "envVarHint": "AGENT_FLOW_STATE_ROOT"
+                    }
+                })
+                .to_string(),
+            },
+            None,
+        );
+        assert!(state_root_err.summary_ko.contains("AGENT_FLOW_STATE_ROOT"));
+        assert!(
+            state_root_err
+                .guidance_ko
+                .as_deref()
+                .unwrap_or("")
+                .contains("AGENT_FLOW_STATE_ROOT")
+        );
+
+        let generic = ProjectAddFailure::from_desk_error(
+            DeskError::HttpStatus {
+                status: 500,
+                message: "internal failure".to_string(),
+            },
+            None,
+        );
+        assert!(generic.summary_ko.contains("HTTP 500"));
+        assert_eq!(generic.raw_detail.as_deref(), Some("internal failure"));
 
         server.await.unwrap();
     }
