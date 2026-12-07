@@ -1292,3 +1292,166 @@ impl Render for EarlyReturnThenCall {
         "same-line unguarded GET call must fail via (line, col)"
     );
 }
+
+#[test]
+fn cap_guard_r2_or_patterns_and_matches_macro_fail_closed() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/client.rs".into(),
+        r#"
+impl DeskClient {
+    pub async fn run_terminal(&self) -> Result<(), DeskError> {
+        let url = self.config.http_url("api/terminal/run")?;
+        let _ = self.authorized_request(Method::POST, url)?.send().await;
+        Ok(())
+    }
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/patterns.rs".into(),
+        r#"
+impl Render for BadMatchOrUnavail {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        match capability_state(CapabilityId::TerminalPty) {
+            CapabilityState::Available | CapabilityState::Unavailable { .. } => {
+                div().on_click(move |_, _, _| self.client.run_terminal())
+            }
+        }
+    }
+}
+
+impl Render for BadMatchOrWild {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        match capability_state(CapabilityId::TerminalPty) {
+            CapabilityState::Available | _ => {
+                div().on_click(move |_, _, _| self.client.run_terminal())
+            }
+        }
+    }
+}
+
+impl Render for BadIfLetOr {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let st = capability_state(CapabilityId::TerminalPty);
+        if let CapabilityState::Available | CapabilityState::Unavailable { .. } = st {
+            div().on_click(move |_, _, _| self.client.run_terminal())
+        } else {
+            div()
+        }
+    }
+}
+
+impl Render for BadMatchesMacroOrUnavail {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let st = capability_state(CapabilityId::TerminalPty);
+        if matches!(st, CapabilityState::Available | CapabilityState::Unavailable { .. }) {
+            div().on_click(move |_, _, _| self.client.run_terminal())
+        } else {
+            div()
+        }
+    }
+}
+
+impl Render for BadMatchesMacroOrWild {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let st = capability_state(CapabilityId::TerminalPty);
+        if matches!(st, CapabilityState::Available | _) {
+            div().on_click(move |_, _, _| self.client.run_terminal())
+        } else {
+            div()
+        }
+    }
+}
+
+impl Render for BadMatchesMacroGuard {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let st = capability_state(CapabilityId::TerminalPty);
+        if !matches!(st, CapabilityState::Unavailable { .. } if self.flag) {
+            div().on_click(move |_, _, _| self.client.run_terminal())
+        } else {
+            div()
+        }
+    }
+}
+
+impl Render for BadMatchesMacroNarrowUnavail {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let st = capability_state(CapabilityId::TerminalPty);
+        if !matches!(st, CapabilityState::Unavailable { reason: CapabilityUnavailableReason::Disabled }) {
+            div().on_click(move |_, _, _| self.client.run_terminal())
+        } else {
+            div()
+        }
+    }
+}
+
+impl Render for GoodMatchesAvail {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let st = capability_state(CapabilityId::TerminalPty);
+        if matches!(st, CapabilityState::Available) {
+            div().on_click(move |_, _, _| self.client.run_terminal())
+        } else {
+            div()
+        }
+    }
+}
+
+impl Render for GoodMatchesNotUnavail {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let st = capability_state(CapabilityId::TerminalPty);
+        if !matches!(st, CapabilityState::Unavailable { .. }) {
+            div().on_click(move |_, _, _| self.client.run_terminal())
+        } else {
+            div()
+        }
+    }
+}
+
+impl Render for GoodMatchesSomeAvail {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if matches!(self.caps.items.get(&CapabilityId::TerminalPty.id()), Some(CapabilityState::Available)) {
+            div().on_click(move |_, _, _| self.client.run_terminal())
+        } else {
+            div()
+        }
+    }
+}
+"#
+        .into(),
+    );
+
+    let inv = analyze_sources_guard_inventory(&files).expect("analyze r2 pattern soundness");
+    let audit = inv.audit_endpoint("gpui", "POST", "/api/terminal/run", "terminal.pty");
+    for bad in [
+        "BadMatchOrUnavail::render",
+        "BadMatchOrWild::render",
+        "BadIfLetOr::render",
+        "BadMatchesMacroOrUnavail::render",
+        "BadMatchesMacroOrWild::render",
+        "BadMatchesMacroGuard::render",
+        "BadMatchesMacroNarrowUnavail::render",
+    ] {
+        assert!(
+            audit
+                .entry_reports
+                .iter()
+                .any(|r| r.entry.entry_symbol == bad && !r.guarded),
+            "{bad} must fail closed as unguarded: {audit:?}"
+        );
+    }
+    for good in [
+        "GoodMatchesAvail::render",
+        "GoodMatchesNotUnavail::render",
+        "GoodMatchesSomeAvail::render",
+    ] {
+        assert!(
+            audit
+                .entry_reports
+                .iter()
+                .any(|r| r.entry.entry_symbol == good && r.guarded),
+            "{good} must pass as guarded: {audit:?}"
+        );
+    }
+}

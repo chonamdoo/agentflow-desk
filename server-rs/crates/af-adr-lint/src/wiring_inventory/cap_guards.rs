@@ -750,16 +750,16 @@ impl RsFnV<'_> {
                 _ => None,
             },
             Expr::Macro(em) if em.mac.path.is_ident("matches") => {
-                let s = em.mac.tokens.to_string();
-                let (lhs, rhs) = s.split_once(',')?;
-                let CapVal::State(c) = self.eval_cap(&syn::parse_str(lhs).ok()?)? else {
+                let (lhs, pat) = parse_matches_macro(&em.mac.tokens)?;
+                let CapVal::State(c) = self.eval_cap(&lhs)? else {
                     return None;
                 };
-                if rhs.contains("Available") {
+                if pat_avail(&pat) {
                     Some(CapVal::single(c, true))
+                } else if pat_unavail(&pat) {
+                    Some(CapVal::single(c, false))
                 } else {
-                    rhs.contains("Unavailable")
-                        .then(|| CapVal::single(c, false))
+                    None
                 }
             }
             Expr::MethodCall(mc) => {
@@ -1097,16 +1097,80 @@ fn extract_cap_ref(expr: &Expr) -> Option<CapRef> {
     }
 }
 
+fn parse_matches_macro(tokens: &proc_macro2::TokenStream) -> Option<(Expr, Pat)> {
+    syn::parse::Parser::parse2(
+        |input: syn::parse::ParseStream<'_>| {
+            let expr: Expr = input.parse()?;
+            let _: Comma = input.parse()?;
+            let pat = Pat::parse_multi(input)?;
+            if input.peek(Comma) {
+                let _: Comma = input.parse()?;
+            }
+            if !input.is_empty() {
+                return Err(input.error("unexpected tokens in matches!"));
+            }
+            Ok((expr, pat))
+        },
+        tokens.clone(),
+    )
+    .ok()
+}
+
 fn pat_avail(pat: &Pat) -> bool {
     match pat {
         Pat::Paren(p) => pat_avail(&p.pat),
         Pat::Reference(r) => pat_avail(&r.pat),
         Pat::Path(p) => last_ident(&p.path).is_some_and(|s| s == "Available"),
-        Pat::Ident(pi) => pi.ident == "Available",
-        Pat::TupleStruct(pts) if last_ident(&pts.path).as_deref() == Some("Some") => {
-            pts.elems.first().is_some_and(pat_avail)
+        Pat::Ident(pi) => {
+            pi.by_ref.is_none()
+                && pi.mutability.is_none()
+                && ((pi.subpat.is_none() && pi.ident == "Available")
+                    || pi.subpat.as_ref().is_some_and(|(_, p)| pat_avail(p)))
         }
-        Pat::Or(po) => po.cases.iter().any(pat_avail),
+        Pat::TupleStruct(pts) if last_ident(&pts.path).as_deref() == Some("Some") => {
+            pts.elems.len() == 1 && pts.elems.first().is_some_and(pat_avail)
+        }
+        Pat::Or(po) => !po.cases.is_empty() && po.cases.iter().all(pat_avail),
+        _ => false,
+    }
+}
+
+fn pat_field_irrefutable(pat: &Pat) -> bool {
+    match pat {
+        Pat::Wild(_) | Pat::Rest(_) => true,
+        Pat::Paren(p) => pat_field_irrefutable(&p.pat),
+        Pat::Reference(r) => pat_field_irrefutable(&r.pat),
+        Pat::Ident(pi) => match &pi.subpat {
+            None => pi
+                .ident
+                .to_string()
+                .chars()
+                .next()
+                .is_some_and(|c| c == '_' || c.is_ascii_lowercase()),
+            Some((_, p)) => pat_field_irrefutable(p),
+        },
+        _ => false,
+    }
+}
+
+fn pat_unavail(pat: &Pat) -> bool {
+    match pat {
+        Pat::Paren(p) => pat_unavail(&p.pat),
+        Pat::Reference(r) => pat_unavail(&r.pat),
+        Pat::Path(p) => last_ident(&p.path).is_some_and(|s| s == "Unavailable"),
+        Pat::Ident(pi) => {
+            pi.by_ref.is_none()
+                && pi.mutability.is_none()
+                && ((pi.subpat.is_none() && pi.ident == "Unavailable")
+                    || pi.subpat.as_ref().is_some_and(|(_, p)| pat_unavail(p)))
+        }
+        Pat::Struct(ps) if last_ident(&ps.path).as_deref() == Some("Unavailable") => {
+            ps.fields.iter().all(|f| pat_field_irrefutable(&f.pat))
+        }
+        Pat::TupleStruct(pts) if last_ident(&pts.path).as_deref() == Some("Unavailable") => {
+            pts.elems.iter().all(pat_field_irrefutable)
+        }
+        Pat::Or(po) => !po.cases.is_empty() && po.cases.iter().all(pat_unavail),
         _ => false,
     }
 }
