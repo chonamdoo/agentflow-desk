@@ -466,13 +466,12 @@ fn scan_tokens(toks: &[WebTok], ctx: &mut Context, out: &mut ScanOut<'_>) {
         {
             bind_fetcher_params_into_pending(&toks[i + 1..close], ctx);
         }
-        if tok_punct(toks, i, b'{') {
-            ctx.push_scope();
-            i += 1;
-            continue;
-        }
-        if tok_punct(toks, i, b'}') {
-            ctx.pop_scope();
+        if matches!(toks[i].kind, WebTokKind::Punct(b'{' | b'}')) {
+            if tok_punct(toks, i, b'{') {
+                ctx.push_scope();
+            } else {
+                ctx.pop_scope();
+            }
             i += 1;
             continue;
         }
@@ -700,19 +699,13 @@ fn find_fn_body_brace(toks: &[WebTok], mut b: usize) -> Option<usize> {
             if t.is_punct(b':') {
                 saw_colon = true;
             } else if t.is_punct(b'{') {
-                let c = matching_delim(toks, b, b'{', b'}');
-                let is_type = saw_colon
-                    && c.is_some_and(|x| {
-                        tok_punct(toks, x + 1, b'{')
-                            || tok_punct(toks, x + 1, b'>')
-                            || tok_ident(toks, b + 1) == Some("readonly")
-                    });
-                if !is_type {
-                    return Some(b);
-                }
-                if let Some(x) = c {
-                    b = x + 1;
-                    saw_colon = false;
+                if saw_colon
+                    && let Some(x) = matching_delim(toks, b, b'{', b'}')
+                    && (tok_punct(toks, x + 1, b'{')
+                        || tok_punct(toks, x + 1, b'>')
+                        || tok_ident(toks, b + 1) == Some("readonly"))
+                {
+                    (b, saw_colon) = (x + 1, false);
                     continue;
                 }
                 return Some(b);
