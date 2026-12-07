@@ -1,14 +1,16 @@
+use std::cell::RefCell;
 use std::fs;
-use std::io::{BufRead, BufReader, Cursor, Write};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_leader_mcp::config::LeaderBridgeConfig;
 use af_leader_mcp::guards::build_pr_merge_args;
 use af_leader_mcp::tools::LeaderBridgeState;
-use af_leader_mcp::transport::{MAX_STDIO_LINE_BYTES, serve_stdio};
+use af_leader_mcp::transport::{MAX_STDIO_LINE_BYTES, dispatch_request, serve_stdio};
 use serde_json::{Value, json};
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -844,4 +846,230 @@ fn transport_negative_cases_and_bounded_stdio_line() {
     assert_eq!(lines[10].pointer("/error/code").unwrap(), -32602);
     assert_eq!(lines[11].get("id").unwrap(), 9);
     assert!(lines[11].get("result").unwrap().is_object());
+}
+
+#[derive(Default)]
+struct FlushSpyLog {
+    pending: Vec<u8>,
+    flushed: Vec<u8>,
+    flush_snapshots: Vec<String>,
+}
+
+struct FlushSpyWriter {
+    log: Rc<RefCell<FlushSpyLog>>,
+}
+
+impl Write for FlushSpyWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.log.borrow_mut().pending.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let mut log = self.log.borrow_mut();
+        if !log.pending.is_empty() {
+            let chunk = std::mem::take(&mut log.pending);
+            log.flushed.extend_from_slice(&chunk);
+            log.flush_snapshots
+                .push(String::from_utf8(chunk).expect("utf8 flushed line"));
+        }
+        Ok(())
+    }
+}
+
+struct StepAssertReader<'a> {
+    chunks: &'a [&'a [u8]],
+    expected_flushes_before_step: &'a [usize],
+    step: usize,
+    log: Rc<RefCell<FlushSpyLog>>,
+}
+
+impl Read for StepAssertReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.step >= self.chunks.len() {
+            let log = self.log.borrow();
+            assert!(
+                log.pending.is_empty(),
+                "unflushed bytes remaining before EOF"
+            );
+            assert_eq!(
+                log.flush_snapshots.len(),
+                *self.expected_flushes_before_step.last().unwrap(),
+                "unexpected final flush count"
+            );
+            return Ok(0);
+        }
+        {
+            let log = self.log.borrow();
+            assert!(
+                log.pending.is_empty(),
+                "unflushed bytes before reading step {}",
+                self.step
+            );
+            assert_eq!(
+                log.flush_snapshots.len(),
+                self.expected_flushes_before_step[self.step],
+                "prior response must be flushed before reading step {}",
+                self.step
+            );
+        }
+        let chunk = self.chunks[self.step];
+        self.step += 1;
+        let n = chunk.len().min(buf.len());
+        buf[..n].copy_from_slice(&chunk[..n]);
+        Ok(n)
+    }
+}
+
+#[test]
+fn serve_stdio_flushes_each_response_line_before_reading_next_request() {
+    let state = LeaderBridgeState::new(LeaderBridgeConfig::from_env());
+    let log = Rc::new(RefCell::new(FlushSpyLog::default()));
+    let chunks: &[&[u8]] = &[
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\r\n",
+        b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n",
+        b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{}}\n",
+        b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}\n",
+        b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"unknown/op\",\"params\":{}}\n",
+        b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}}}\n",
+    ];
+    let expected_flushes_before_step = &[0, 1, 1, 2, 3, 4, 5];
+    let reader = StepAssertReader {
+        chunks,
+        expected_flushes_before_step,
+        step: 0,
+        log: Rc::clone(&log),
+    };
+    let writer = FlushSpyWriter {
+        log: Rc::clone(&log),
+    };
+
+    serve_stdio(&state, reader, writer).expect("serve_stdio");
+
+    let recorded = log.borrow();
+    assert_eq!(recorded.flush_snapshots.len(), 5);
+    for (idx, snap) in recorded.flush_snapshots.iter().enumerate() {
+        assert!(snap.ends_with('\n'), "flush {idx} must end with newline");
+        assert_eq!(
+            snap.matches('\n').count(),
+            1,
+            "flush {idx} must emit exactly one response line"
+        );
+    }
+}
+
+#[test]
+fn serve_stdio_wire_bytes_and_error_parity_with_dispatch_request() {
+    let state = LeaderBridgeState::new(LeaderBridgeConfig::from_env());
+    let rpc_cases = [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"init-2\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"extra\":123}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"unsupported\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\",\"params\":{\"protocolVersion\":123}}",
+        "{\"params\":{\"protocolVersion\":\"2024-11-05\"},\"method\":\"initialize\",\"id\":7,\"jsonrpc\":\"2.0\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}",
+        "{\"params\":{},\"method\":\"ping\",\"id\":-9,\"jsonrpc\":\"2.0\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":9223372036854775807,\"method\":\"ping\",\"params\":{\"ignored\":[1,2,3]}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":18446744073709551615,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":-9223372036854775808,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"esc-\\\"q\\\"-\\\\-\\n\",\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}}}",
+        "{\"params\":{\"name\":\"bridge_worker_read\",\"arguments\":{\"target\":\"a\",\"bogus\":1}},\"method\":\"tools/call\",\"id\":12,\"jsonrpc\":\"2.0\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"unknown/op\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"bad\\\"method\\n\\\\x\"}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":[]}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}",
+        "[]",
+        "123",
+        "null",
+        "\"str\"",
+        "true",
+        "{\"jsonrpc\":\"1.0\",\"id\":17,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"1.0\",\"id\":true,\"method\":\"ping\"}",
+        "{\"jsonrpc\":123,\"id\":18,\"method\":\"ping\"}",
+        "{\"id\":19,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":20}",
+        "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":123}",
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":[],\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"ping\",\"params\":null}",
+        "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"ping\",\"params\":[]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"ping\",\"params\":\"str\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"id\":25,\"method\":\"ping\",\"method\":\"unknown/op\",\"jsonrpc\":\"2.0\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"ping\",\"method\":123}",
+    ];
+
+    let mut stream = Vec::new();
+    let mut expected_lines = Vec::new();
+    for (idx, line) in rpc_cases.iter().enumerate() {
+        stream.extend_from_slice(line.as_bytes());
+        if idx % 2 == 0 {
+            stream.extend_from_slice(b"\r\n\n");
+        } else {
+            stream.extend_from_slice(b"\n   \r\n");
+        }
+        let val: Value = serde_json::from_str(line).expect("valid test json");
+        if let Some(resp) = dispatch_request(&state, &val) {
+            expected_lines.push(serde_json::to_string(&resp).expect("serialize expected"));
+        }
+    }
+
+    let mut actual_out = Vec::new();
+    serve_stdio(&state, Cursor::new(stream), &mut actual_out).expect("serve_stdio parity");
+    let actual_text = String::from_utf8(actual_out).expect("utf8 output");
+    let actual_lines: Vec<&str> = actual_text.lines().collect();
+    assert_eq!(actual_lines.len(), expected_lines.len());
+    for (idx, (actual, expected)) in actual_lines.iter().zip(expected_lines.iter()).enumerate() {
+        assert_eq!(actual, expected, "wire byte mismatch at response {idx}");
+    }
+
+    let max_pad = MAX_STDIO_LINE_BYTES
+        - "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"pad\":\"\"}".len();
+    let exact_ok = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"pad\":\"{}\"}}\r\n",
+        "a".repeat(max_pad)
+    );
+    let mut exact_out = Vec::new();
+    serve_stdio(&state, Cursor::new(exact_ok.as_bytes()), &mut exact_out).expect("exact limit");
+    assert_eq!(
+        String::from_utf8(exact_out).unwrap(),
+        "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{}}\n"
+    );
+
+    let too_big = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"pad\":\"{}\"}}\n",
+        "a".repeat(max_pad + 1)
+    );
+    let mut framing_in = too_big.into_bytes();
+    framing_in.extend_from_slice(b"\xff\xfe\n");
+    framing_in.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"} trailing\n");
+    framing_in.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}");
+
+    let mut framing_out = Vec::new();
+    serve_stdio(&state, Cursor::new(framing_in), &mut framing_out).expect("framing errors");
+    let framing_text = String::from_utf8(framing_out).unwrap();
+    let framing_lines: Vec<&str> = framing_text.lines().collect();
+    assert_eq!(framing_lines.len(), 4);
+    assert_eq!(
+        framing_lines[0],
+        "{\"error\":{\"code\":-32600,\"message\":\"Line too large\"},\"id\":null,\"jsonrpc\":\"2.0\"}"
+    );
+    assert_eq!(
+        framing_lines[1],
+        "{\"error\":{\"code\":-32700,\"message\":\"Invalid UTF-8\"},\"id\":null,\"jsonrpc\":\"2.0\"}"
+    );
+    assert!(framing_lines[2].contains("\"code\":-32700"));
+    assert!(framing_lines[2].contains("\"Parse: "));
+    assert_eq!(
+        framing_lines[3],
+        "{\"id\":99,\"jsonrpc\":\"2.0\",\"result\":{}}"
+    );
 }

@@ -1,11 +1,22 @@
+use std::borrow::Cow;
+use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 
+use serde::Deserialize;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 
 use crate::tools::LeaderBridgeState;
 
 pub const MAX_STDIO_LINE_BYTES: usize = 1024 * 1024;
 const VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+
+const ERR_LINE_TOO_LARGE: &[u8] =
+    b"{\"error\":{\"code\":-32600,\"message\":\"Line too large\"},\"id\":null,\"jsonrpc\":\"2.0\"}\n";
+const ERR_INVALID_UTF8: &[u8] =
+    b"{\"error\":{\"code\":-32700,\"message\":\"Invalid UTF-8\"},\"id\":null,\"jsonrpc\":\"2.0\"}\n";
+const ERR_INVALID_REQUEST: &[u8] =
+    b"{\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"},\"id\":null,\"jsonrpc\":\"2.0\"}\n";
 
 fn is_valid_id(v: &Value) -> bool {
     v.is_string() || v.is_i64() || v.is_u64()
@@ -31,7 +42,7 @@ pub fn dispatch_request(state: &LeaderBridgeState, req: &Value) -> Option<Value>
         return Some(rpc_err(Value::Null, -32600, "Invalid id"));
     }
     let id = id_val.clone();
-    let empty = json!({});
+    let empty = Value::Object(serde_json::Map::new());
     let params = match obj.get("params") {
         None => &empty,
         Some(v) if v.is_object() => v,
@@ -90,13 +101,19 @@ pub fn serve_stdio<R: Read, W: Write>(
     reader: R,
     mut w: W,
 ) -> io::Result<()> {
-    let mut br = BufReader::with_capacity(4096, reader);
+    let mut br = BufReader::with_capacity(16 * 1024, reader);
+    let mut out_buf = Vec::with_capacity(512);
     let (mut line, mut over) = (Vec::new(), false);
     loop {
         let avail = br.fill_buf()?;
         if avail.is_empty() {
             if !over && !line.is_empty() {
-                process_line(state, line.strip_suffix(b"\r").unwrap_or(&line), &mut w)?;
+                process_line(
+                    state,
+                    line.strip_suffix(b"\r").unwrap_or(&line),
+                    &mut out_buf,
+                    &mut w,
+                )?;
             }
             break;
         }
@@ -107,11 +124,15 @@ pub fn serve_stdio<R: Read, W: Write>(
             if over {
                 over = false;
             } else if !big {
-                line.extend_from_slice(&avail[..nl]);
-                process_line(state, &line, &mut w)?;
-                line.clear();
-                if line.capacity() > 64 * 1024 {
-                    line = Vec::new();
+                if line.is_empty() {
+                    process_line(state, &avail[..nl], &mut out_buf, &mut w)?;
+                } else {
+                    line.extend_from_slice(&avail[..nl]);
+                    process_line(state, &line, &mut out_buf, &mut w)?;
+                    line.clear();
+                    if line.capacity() > 64 * 1024 {
+                        line = Vec::new();
+                    }
                 }
             }
             (nl + 1, big)
@@ -128,35 +149,493 @@ pub fn serve_stdio<R: Read, W: Write>(
         };
         if emit {
             line = Vec::new();
-            write_line(&mut w, &rpc_err(Value::Null, -32600, "Line too large"))?;
+            write_raw_line(&mut w, ERR_LINE_TOO_LARGE)?;
         }
         br.consume(consume);
     }
     w.flush()
 }
 
-fn process_line<W: Write>(state: &LeaderBridgeState, raw: &[u8], w: &mut W) -> io::Result<()> {
+fn process_line<W: Write>(
+    state: &LeaderBridgeState,
+    raw: &[u8],
+    out_buf: &mut Vec<u8>,
+    w: &mut W,
+) -> io::Result<()> {
     let Ok(text) = std::str::from_utf8(raw.strip_suffix(b"\r").unwrap_or(raw)) else {
-        return write_line(w, &rpc_err(Value::Null, -32700, "Invalid UTF-8"));
+        return write_raw_line(w, ERR_INVALID_UTF8);
     };
     let t = text.trim();
     if t.is_empty() {
         return Ok(());
     }
-    match serde_json::from_str::<Value>(t) {
-        Ok(req) => {
-            if let Some(r) = dispatch_request(state, &req) {
-                write_line(w, &r)?;
+    match serde_json::from_str::<ParsedFrame<'_>>(t) {
+        Ok(ParsedFrame::NotObject) => write_raw_line(w, ERR_INVALID_REQUEST),
+        Ok(ParsedFrame::Object(req)) => dispatch_parsed_object(state, req, out_buf, w),
+        Err(e) => write_rpc_err(w, out_buf, None, -32700, &format!("Parse: {e}")),
+    }
+}
+
+fn dispatch_parsed_object<W: Write>(
+    state: &LeaderBridgeState,
+    req: RpcObject<'_>,
+    out_buf: &mut Vec<u8>,
+    w: &mut W,
+) -> io::Result<()> {
+    let eid = req.id.as_ref().filter(|id| id.is_valid());
+    if !req.jsonrpc_ok {
+        return write_rpc_err(w, out_buf, eid, -32600, "jsonrpc must be 2.0");
+    }
+    let Some(method) = req.method else {
+        return write_rpc_err(w, out_buf, eid, -32600, "Missing method");
+    };
+    let Some(id_val) = req.id else {
+        return Ok(());
+    };
+    if !id_val.is_valid() {
+        return write_rpc_err(w, out_buf, None, -32600, "Invalid id");
+    }
+    let (protocol_version, params_value) = match req.params {
+        ParamsVal::Missing => (None, None),
+        ParamsVal::Invalid => {
+            return write_rpc_err(w, out_buf, Some(&id_val), -32602, "params must be object");
+        }
+        ParamsVal::Object {
+            protocol_version,
+            value,
+        } => (protocol_version, value),
+    };
+    match method.as_ref() {
+        "initialize" => {
+            let v = protocol_version.unwrap_or("2025-11-25");
+            write_rpc_ok_start(out_buf, &id_val)?;
+            out_buf.extend_from_slice(
+                b"{\"capabilities\":{\"tools\":{\"listChanged\":false}},\"protocolVersion\":\"",
+            );
+            out_buf.extend_from_slice(v.as_bytes());
+            out_buf
+                .extend_from_slice(b"\",\"serverInfo\":{\"name\":\"af-leader-mcp\",\"version\":");
+            push_json_str(out_buf, env!("CARGO_PKG_VERSION"))?;
+            out_buf.extend_from_slice(b"}}}\n");
+            write_raw_line(w, out_buf)
+        }
+        "ping" => {
+            write_rpc_ok_start(out_buf, &id_val)?;
+            out_buf.extend_from_slice(b"{}}\n");
+            write_raw_line(w, out_buf)
+        }
+        "tools/list" => {
+            write_rpc_ok_start(out_buf, &id_val)?;
+            out_buf.extend_from_slice(LeaderBridgeState::tool_definitions_json().as_bytes());
+            out_buf.extend_from_slice(b"}\n");
+            write_raw_line(w, out_buf)
+        }
+        "tools/call" => {
+            let empty = Value::Object(serde_json::Map::new());
+            let params_ref = params_value.as_ref().unwrap_or(&empty);
+            match handle_tools_call(state, params_ref) {
+                Ok(p) => {
+                    write_rpc_ok_start(out_buf, &id_val)?;
+                    serde_json::to_writer(&mut *out_buf, &p).map_err(io::Error::other)?;
+                    out_buf.extend_from_slice(b"}\n");
+                    write_raw_line(w, out_buf)
+                }
+                Err((c, m)) => write_rpc_err(w, out_buf, Some(&id_val), c, &m),
             }
         }
-        Err(e) => write_line(w, &rpc_err(Value::Null, -32700, &format!("Parse: {e}")))?,
+        other => write_method_not_found(w, out_buf, &id_val, other),
     }
+}
+
+fn write_raw_line<W: Write>(w: &mut W, line_with_nl: &[u8]) -> io::Result<()> {
+    w.write_all(line_with_nl)?;
+    w.flush()
+}
+
+fn write_rpc_ok_start(buf: &mut Vec<u8>, id: &RpcId<'_>) -> io::Result<()> {
+    buf.clear();
+    buf.extend_from_slice(b"{\"id\":");
+    push_rpc_id(buf, Some(id))?;
+    buf.extend_from_slice(b",\"jsonrpc\":\"2.0\",\"result\":");
     Ok(())
 }
 
-fn write_line<W: Write>(w: &mut W, value: &Value) -> io::Result<()> {
-    let enc = serde_json::to_string(value).map_err(io::Error::other)?;
-    w.write_all(enc.as_bytes())?;
-    w.write_all(b"\n")?;
-    w.flush()
+fn write_rpc_err<W: Write>(
+    w: &mut W,
+    buf: &mut Vec<u8>,
+    id: Option<&RpcId<'_>>,
+    code: i64,
+    message: &str,
+) -> io::Result<()> {
+    buf.clear();
+    buf.extend_from_slice(b"{\"error\":{\"code\":");
+    push_i64(buf, code);
+    buf.extend_from_slice(b",\"message\":");
+    push_json_str(buf, message)?;
+    buf.extend_from_slice(b"},\"id\":");
+    push_rpc_id(buf, id)?;
+    buf.extend_from_slice(b",\"jsonrpc\":\"2.0\"}\n");
+    write_raw_line(w, buf)
+}
+
+fn write_method_not_found<W: Write>(
+    w: &mut W,
+    buf: &mut Vec<u8>,
+    id: &RpcId<'_>,
+    method: &str,
+) -> io::Result<()> {
+    buf.clear();
+    buf.extend_from_slice(b"{\"error\":{\"code\":-32601,\"message\":");
+    if is_plain_json_str(method) {
+        buf.extend_from_slice(b"\"Method not found: ");
+        buf.extend_from_slice(method.as_bytes());
+        buf.push(b'"');
+    } else {
+        let full = format!("Method not found: {method}");
+        serde_json::to_writer(&mut *buf, &full).map_err(io::Error::other)?;
+    }
+    buf.extend_from_slice(b"},\"id\":");
+    push_rpc_id(buf, Some(id))?;
+    buf.extend_from_slice(b",\"jsonrpc\":\"2.0\"}\n");
+    write_raw_line(w, buf)
+}
+
+fn is_plain_json_str(s: &str) -> bool {
+    s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\')
+}
+
+fn push_json_str(buf: &mut Vec<u8>, s: &str) -> io::Result<()> {
+    if is_plain_json_str(s) {
+        buf.push(b'"');
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(b'"');
+        Ok(())
+    } else {
+        serde_json::to_writer(&mut *buf, s).map_err(io::Error::other)
+    }
+}
+
+fn push_rpc_id(buf: &mut Vec<u8>, id: Option<&RpcId<'_>>) -> io::Result<()> {
+    match id {
+        None | Some(RpcId::Invalid) => {
+            buf.extend_from_slice(b"null");
+            Ok(())
+        }
+        Some(RpcId::U64(n)) => {
+            push_u64(buf, *n);
+            Ok(())
+        }
+        Some(RpcId::I64(n)) => {
+            push_i64(buf, *n);
+            Ok(())
+        }
+        Some(RpcId::Str(s)) => push_json_str(buf, s.as_ref()),
+    }
+}
+
+fn push_u64(buf: &mut Vec<u8>, mut n: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    buf.extend_from_slice(&tmp[i..]);
+}
+
+fn push_i64(buf: &mut Vec<u8>, n: i64) {
+    if n < 0 {
+        buf.push(b'-');
+    }
+    push_u64(buf, n.unsigned_abs());
+}
+
+enum RpcId<'de> {
+    Str(Cow<'de, str>),
+    I64(i64),
+    U64(u64),
+    Invalid,
+}
+
+impl RpcId<'_> {
+    fn is_valid(&self) -> bool {
+        !matches!(self, Self::Invalid)
+    }
+}
+
+enum ParamsVal {
+    Missing,
+    Invalid,
+    Object {
+        protocol_version: Option<&'static str>,
+        value: Option<Value>,
+    },
+}
+
+struct RpcObject<'de> {
+    jsonrpc_ok: bool,
+    method: Option<Cow<'de, str>>,
+    id: Option<RpcId<'de>>,
+    params: ParamsVal,
+}
+
+enum ParsedFrame<'de> {
+    NotObject,
+    Object(RpcObject<'de>),
+}
+
+impl<'de> Deserialize<'de> for ParsedFrame<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ParsedFrameVisitor)
+    }
+}
+
+struct ParsedFrameVisitor;
+
+impl<'de> Visitor<'de> for ParsedFrameVisitor {
+    type Value = ParsedFrame<'de>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(ParsedFrame::NotObject)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(ParsedFrame::NotObject)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(ParsedFrame::NotObject)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(ParsedFrame::NotObject)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(ParsedFrame::NotObject)
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(ParsedFrame::NotObject)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(ParsedFrame::NotObject)
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut jsonrpc_ok = false;
+        let mut method: Option<Cow<'de, str>> = None;
+        let mut id: Option<RpcId<'de>> = None;
+        let mut params = ParamsVal::Missing;
+
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            match key.as_ref() {
+                "jsonrpc" => {
+                    jsonrpc_ok = map.next_value_seed(OptCowStr)?.as_deref() == Some("2.0");
+                }
+                "method" => {
+                    method = map.next_value_seed(OptCowStr)?;
+                }
+                "id" => {
+                    id = Some(map.next_value_seed(RpcIdSeed)?);
+                }
+                "params" => {
+                    params = map.next_value_seed(ParamsSeed {
+                        method: method.as_deref(),
+                    })?;
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(ParsedFrame::Object(RpcObject {
+            jsonrpc_ok,
+            method,
+            id,
+            params,
+        }))
+    }
+}
+
+struct OptCowStr;
+
+impl<'de> DeserializeSeed<'de> for OptCowStr {
+    type Value = Option<Cow<'de, str>>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for OptCowStr {
+    type Value = Option<Cow<'de, str>>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+        Ok(Some(Cow::Borrowed(v)))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Some(Cow::Owned(v.to_owned())))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Some(Cow::Owned(v)))
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct RpcIdSeed;
+
+impl<'de> DeserializeSeed<'de> for RpcIdSeed {
+    type Value = RpcId<'de>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RpcIdSeed {
+    type Value = RpcId<'de>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON-RPC id")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(RpcId::Invalid)
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(RpcId::I64(v))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(RpcId::U64(v))
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(RpcId::Invalid)
+    }
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+        Ok(RpcId::Str(Cow::Borrowed(v)))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(RpcId::Str(Cow::Owned(v.to_owned())))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(RpcId::Str(Cow::Owned(v)))
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(RpcId::Invalid)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(RpcId::Invalid)
+    }
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(RpcId::Invalid)
+    }
+}
+
+struct ParamsSeed<'a> {
+    method: Option<&'a str>,
+}
+
+impl<'de> DeserializeSeed<'de> for ParamsSeed<'_> {
+    type Value = ParamsVal;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ParamsSeed<'_> {
+    type Value = ParamsVal;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JSON-RPC params")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(ParamsVal::Invalid)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(ParamsVal::Invalid)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(ParamsVal::Invalid)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(ParamsVal::Invalid)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(ParamsVal::Invalid)
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(ParamsVal::Invalid)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(ParamsVal::Invalid)
+    }
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        match self.method {
+            Some("initialize") => {
+                let mut pv = None;
+                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                    if k.as_ref() == "protocolVersion" {
+                        pv = map
+                            .next_value_seed(OptCowStr)?
+                            .as_deref()
+                            .and_then(|s| VERSIONS.iter().copied().find(|&ver| ver == s));
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(ParamsVal::Object {
+                    protocol_version: pv,
+                    value: None,
+                })
+            }
+            Some(m) if m != "tools/call" => {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(ParamsVal::Object {
+                    protocol_version: None,
+                    value: None,
+                })
+            }
+            _ => {
+                let mut obj = serde_json::Map::new();
+                while let Some((k, v)) = map.next_entry::<String, Value>()? {
+                    obj.insert(k, v);
+                }
+                let pv = obj
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .and_then(|s| VERSIONS.iter().copied().find(|&v| v == s));
+                Ok(ParamsVal::Object {
+                    protocol_version: pv,
+                    value: (!obj.is_empty()).then_some(Value::Object(obj)),
+                })
+            }
+        }
+    }
 }
