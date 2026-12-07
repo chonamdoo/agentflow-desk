@@ -137,6 +137,7 @@ use crate::features::workflows::af_workflow_codec;
 use crate::features::workflows::af_workflow_modal::{
     AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowModalPaste,
 };
+use crate::features::workflows::review_slots_panel::ReviewPanelCallbacks;
 use crate::features::workflows::workflow_modal::{
     WorkflowModal, WorkflowModalPaste, WorkflowSavePayload,
 };
@@ -3073,6 +3074,22 @@ impl DeskApp {
                     );
                 }
             }));
+            let backend_for_skill_import = backend.clone();
+            pane.on_import_bot_skill_zip = Some(Arc::new(move |bot_id, zip_base64, filename| {
+                backend_for_skill_import.import_bot_skill_zip(bot_id, zip_base64, filename);
+            }));
+            let backend_for_skill_unpin = backend.clone();
+            pane.on_unpin_bot_skill = Some(Arc::new(move |bot_id, skill_id| {
+                backend_for_skill_unpin.unpin_bot_skill(bot_id, skill_id);
+            }));
+            let backend_for_tone_upload = backend.clone();
+            pane.on_upload_bot_tone = Some(Arc::new(move |bot_id, filename, content| {
+                backend_for_tone_upload.upload_bot_tone_file(bot_id, filename, content);
+            }));
+            let backend_for_tone_remove = backend.clone();
+            pane.on_remove_bot_tone = Some(Arc::new(move |bot_id| {
+                backend_for_tone_remove.remove_bot_tone_file(bot_id);
+            }));
             pane
         });
 
@@ -3596,6 +3613,22 @@ impl DeskApp {
                     }),
                 },
             )
+        });
+        let backend_review_refresh = backend.clone();
+        let backend_review_save = backend.clone();
+        let backend_review_floor = backend.clone();
+        af_workflow_modal.update(cx, |modal, _| {
+            modal.set_review_callbacks(ReviewPanelCallbacks {
+                on_refresh: Arc::new(move |connection, project_id| {
+                    backend_review_refresh.load_af_review_status(connection, project_id, true);
+                }),
+                on_save_config: Arc::new(move |connection, req| {
+                    backend_review_save.update_af_review_config(connection, req);
+                }),
+                on_set_floor: Arc::new(move |connection, req| {
+                    backend_review_floor.set_af_review_floor(connection, req);
+                }),
+            });
         });
 
         let pending_af_start_open_tasks_pr = Arc::new(AtomicBool::new(false));
@@ -8452,6 +8485,8 @@ impl DeskApp {
                 provider_preference,
                 provider_binding,
                 subagent_config,
+                skills,
+                tone_file,
             } => {
                 let run_views: Vec<BotRunItemView> =
                     runs.into_iter().map(bot_run_to_view).collect();
@@ -8471,6 +8506,7 @@ impl DeskApp {
                         }
                         if detail_loaded {
                             pane.set_bot_subagent_config(&bot_id, subagent_config, cx);
+                            pane.set_bot_tone_file(&bot_id, tone_file, cx);
                         }
                     }
                     pane.set_genui_blocks(&bot_id, genui_blocks, cx);
@@ -8481,6 +8517,7 @@ impl DeskApp {
                         automations,
                         cx,
                     );
+                    pane.set_bot_skills(&bot_id, skills, cx);
                     pane.set_workflows(&bot_id, workflows, workflow_runs, cx);
                     if allow_model_snapshot {
                         pane.set_bot_model_preference(
@@ -8495,6 +8532,18 @@ impl DeskApp {
                 if has_verified_settings {
                     self.auto_upgrade_legacy_template_bots(&[bot_id], cx);
                 }
+                cx.notify();
+            }
+            BackendMsg::BotSkillsLoaded { bot_id, skills } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_bot_skills(&bot_id, skills, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::BotToneLoaded { bot_id, tone_file } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_bot_tone_file(&bot_id, tone_file, cx);
+                });
                 cx.notify();
             }
             BackendMsg::BotModelPatchFailed { bot_id, message } => {
@@ -8736,8 +8785,11 @@ impl DeskApp {
                         modal.state.apply_list_response(list);
                         modal.state.loading = true;
                     }
+                    modal.state.review.loading = true;
                     cx.notify();
                 });
+                self.backend
+                    .load_af_review_status(generation, project_id.clone(), false);
                 self.backend.list_af_compositions(generation, project_id);
                 if self
                     .picker_providers
@@ -8934,6 +8986,49 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::AfReviewStatusLoaded {
+                project_id, result, ..
+            } => {
+                if let Ok(status) = &result {
+                    let st = (**status).clone();
+                    self.af_start_modal.update(cx, |modal, cx| {
+                        if modal.state.project_id == project_id {
+                            modal.state.review_status = Some(st);
+                            cx.notify();
+                        }
+                    });
+                }
+                self.af_workflow_modal.update(cx, |modal, cx| {
+                    if modal.state.project_id == project_id {
+                        modal.state.review.apply_status_result(result.map(|b| *b));
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            BackendMsg::AfReviewConfigSaved {
+                project_id, result, ..
+            }
+            | BackendMsg::AfReviewFloorSaved {
+                project_id, result, ..
+            } => {
+                if let Ok(mut_res) = &result {
+                    let st = mut_res.status.clone();
+                    self.af_start_modal.update(cx, |modal, cx| {
+                        if modal.state.project_id == project_id {
+                            modal.state.review_status = Some(st);
+                            cx.notify();
+                        }
+                    });
+                }
+                self.af_workflow_modal.update(cx, |modal, cx| {
+                    if modal.state.project_id == project_id {
+                        modal.state.review.apply_mutation_result(result.map(|b| *b));
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
             BackendMsg::OpenAfStartModal { project_id } => {
                 if !self.surface_state.can_start_work() {
                     self.server_error = Some(if !self.surface_state.connection.connected {
@@ -8990,6 +9085,8 @@ impl DeskApp {
                     }
                     cx.notify();
                 });
+                self.backend
+                    .load_af_review_status(generation, project_id.clone(), false);
                 self.backend.list_af_compositions(generation, project_id);
                 if self
                     .picker_providers
@@ -10713,6 +10810,7 @@ impl DeskApp {
                         desired: r.desired.clone().unwrap_or_else(|| "-".to_string()),
                         worktree: r.worktree.clone().unwrap_or_else(|| "-".to_string()),
                         qa_verdict: self.qa_verdicts_by_run.get(&r.run).copied(),
+                        review: r.review.clone(),
                     });
                 }
             }

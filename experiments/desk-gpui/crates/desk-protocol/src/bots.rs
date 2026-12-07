@@ -821,6 +821,124 @@ pub struct BotUsageSummary {
     pub detector_alert: Option<String>,
 }
 
+/// Pinned skill summary returned by `GET /api/bots/:id/skills` (`Bot G-4`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSkillItem {
+    #[serde(default)]
+    pub bot_id: String,
+    pub skill_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub tree_sha256: String,
+    #[serde(default)]
+    pub instructions_bytes: i64,
+    #[serde(default)]
+    pub pinned_at: i64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub triggers: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub allowed_tools: Vec<String>,
+}
+
+/// Request payload for `POST /api/bots/:id/skills/import` (`Bot G-4`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBotSkillZipRequest {
+    pub zip_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_id: Option<String>,
+}
+
+/// Response returned by `POST /api/bots/:id/skills/import`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBotSkillZipResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub bot_id: String,
+    pub skill: BotSkillItem,
+}
+
+/// Response returned by `DELETE /api/bots/:id/skills/:skillId`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnpinBotSkillResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub bot_id: String,
+    #[serde(default)]
+    pub skill_id: String,
+    #[serde(default)]
+    pub unpinned: bool,
+}
+
+/// Per-bot tone guidance file persisted via `/api/bots/:id/tone` (`Bot G-1`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotToneFile {
+    pub file_name: String,
+    pub content: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub bytes: usize,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// Request payload for `PUT`/`POST /api/bots/:id/tone` (`Bot G-1`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadBotToneRequest {
+    pub file_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_base64: Option<String>,
+}
+
+/// Response returned by `PUT`/`POST /api/bots/:id/tone`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadBotToneResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub bot_id: String,
+    pub tone: BotToneFile,
+}
+
+/// Response returned by `DELETE /api/bots/:id/tone`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveBotToneResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub bot_id: String,
+    #[serde(default)]
+    pub removed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BotSkillsEnvelope {
+    #[serde(default)]
+    skills: Vec<BotSkillItem>,
+}
+
 /// Full bot detail payload returned by `GET /api/bots/:id`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -832,6 +950,8 @@ pub struct BotDetail {
     pub provider_preference: Option<BotProviderPreference>,
     #[serde(default)]
     pub instructions_md: Option<String>,
+    #[serde(default)]
+    pub tone_file: Option<BotToneFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_mode: Option<String>,
     #[serde(default)]
@@ -1679,6 +1799,71 @@ impl DeskClient {
             .map(BotRoutineSummary::resolve_meta_fields)
             .collect();
         Ok(detail)
+    }
+
+    /// Calls `GET /api/bots/:id/skills` to list pinned skills for a bot.
+    pub async fn list_bot_skills(&self, bot_id: &str) -> Result<Vec<BotSkillItem>, DeskError> {
+        let url = self.bot_scoped_url(bot_id, Some("skills"))?;
+        let envelope: BotSkillsEnvelope = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        Ok(envelope.skills)
+    }
+
+    /// Calls `POST /api/bots/:id/skills/import` to import and pin a skill ZIP bundle (`Bot G-4`).
+    pub async fn import_bot_skill_zip(
+        &self,
+        bot_id: &str,
+        req: &ImportBotSkillZipRequest,
+    ) -> Result<ImportBotSkillZipResponse, DeskError> {
+        if req.zip_base64.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "zip_base64 must not be empty".to_string(),
+            ));
+        }
+        let url = self.bot_scoped_url(bot_id, Some("skills/import"))?;
+        self.bots_send_json(Method::POST, url, Some(req)).await
+    }
+
+    /// Calls `DELETE /api/bots/:id/skills/:skillId` to unpin a skill from a bot (`Bot G-4`).
+    pub async fn unpin_bot_skill(
+        &self,
+        bot_id: &str,
+        skill_id: &str,
+    ) -> Result<UnpinBotSkillResponse, DeskError> {
+        let trimmed = skill_id.trim();
+        if trimmed.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "skill_id must not be empty".to_string(),
+            ));
+        }
+        let encoded_skill = percent_encode_path_segment(trimmed);
+        let tail = format!("skills/{encoded_skill}");
+        let url = self.bot_scoped_url(bot_id, Some(&tail))?;
+        self.bots_send_json(Method::DELETE, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Calls `PUT /api/bots/:id/tone` to upload or replace a bot tone file (`Bot G-1`).
+    pub async fn upload_bot_tone(
+        &self,
+        bot_id: &str,
+        req: &UploadBotToneRequest,
+    ) -> Result<UploadBotToneResult, DeskError> {
+        if req.file_name.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "file_name must not be empty".to_string(),
+            ));
+        }
+        let url = self.bot_scoped_url(bot_id, Some("tone"))?;
+        self.bots_send_json(Method::PUT, url, Some(req)).await
+    }
+
+    /// Calls `DELETE /api/bots/:id/tone` to remove a bot tone file (`Bot G-1`).
+    pub async fn remove_bot_tone(&self, bot_id: &str) -> Result<RemoveBotToneResponse, DeskError> {
+        let url = self.bot_scoped_url(bot_id, Some("tone"))?;
+        self.bots_send_json(Method::DELETE, url, Option::<&()>::None)
+            .await
     }
 
     pub async fn list_bot_routines(
@@ -3411,5 +3596,74 @@ mod tests {
         };
         let v_none = serde_json::to_value(&without_conv).expect("serialize without conv");
         assert!(v_none.get("conversationId").is_none());
+    }
+
+    #[test]
+    fn bot_skills_g4_dtos_roundtrip_camel_case() {
+        let skill_json = serde_json::json!({
+            "botId": "bot-1",
+            "skillId": "tone-helper",
+            "name": "Tone Helper",
+            "description": "Formats release notes",
+            "version": "1.0.0",
+            "origin": "zip",
+            "treeSha256": "abc123",
+            "instructionsBytes": 240,
+            "pinnedAt": 1700000000,
+            "triggers": ["release"],
+            "allowedTools": ["Read"]
+        });
+        let skill: BotSkillItem = serde_json::from_value(skill_json).expect("decode skill");
+        assert_eq!(skill.skill_id, "tone-helper");
+        assert_eq!(skill.origin, "zip");
+        assert_eq!(skill.triggers, vec!["release".to_string()]);
+
+        let import_req = ImportBotSkillZipRequest {
+            zip_base64: "UEsFBg==".to_string(),
+            file_name: Some("skill.zip".to_string()),
+            skill_id: None,
+        };
+        let encoded_req = serde_json::to_value(&import_req).expect("encode import req");
+        assert_eq!(
+            encoded_req.get("zipBase64").and_then(Value::as_str),
+            Some("UEsFBg==")
+        );
+        assert_eq!(
+            encoded_req.get("fileName").and_then(Value::as_str),
+            Some("skill.zip")
+        );
+        assert!(encoded_req.get("skillId").is_none());
+    }
+
+    #[test]
+    fn bot_tone_dtos_roundtrip_camel_case() {
+        let tone_req = UploadBotToneRequest {
+            file_name: "voice.md".to_string(),
+            content: Some("짧고 분명하게 답하세요.".to_string()),
+            content_base64: None,
+        };
+        let encoded = serde_json::to_value(&tone_req).expect("encode tone req");
+        assert_eq!(
+            encoded.get("fileName").and_then(Value::as_str),
+            Some("voice.md")
+        );
+        assert!(encoded.get("contentBase64").is_none());
+
+        let tone_res_json = serde_json::json!({
+            "ok": true,
+            "botId": "bot-1",
+            "tone": {
+                "fileName": "voice.md",
+                "content": "짧고 분명하게 답하세요.",
+                "sha256": "deadbeef",
+                "bytes": 32,
+                "updatedAt": 1700000100
+            }
+        });
+        let tone_res: UploadBotToneResult =
+            serde_json::from_value(tone_res_json).expect("decode tone result");
+        assert!(tone_res.ok);
+        assert_eq!(tone_res.tone.file_name, "voice.md");
+        assert_eq!(tone_res.tone.bytes, 32);
     }
 }

@@ -27,6 +27,7 @@ use super::af_workflow_codec::{
     clamp_af_effort_for_model, format_start_refusal_ko, lookup_workflow_default,
     normalize_af_provider_id, parse_v2_composition_yaml, resolve_af_models_for_provider,
 };
+use super::review_slots_panel::render_preflight_banner;
 
 actions!(desk_af_start_modal, [AfStartModalPaste]);
 
@@ -144,6 +145,8 @@ pub struct AfStartModalState {
     pub validation_error_ko: Option<String>,
     pub refusal_banner: Option<StartRefusalBannerKo>,
     pub diagnostics_open: bool,
+    pub review_status: Option<desk_protocol::AfReviewStatusResponse>,
+    pub review_preflight: Option<desk_protocol::AfReviewPreflightSummary>,
 }
 
 impl AfStartModalState {
@@ -172,6 +175,8 @@ impl AfStartModalState {
         self.validation_error_ko = None;
         self.refusal_banner = None;
         self.diagnostics_open = false;
+        self.review_status = None;
+        self.review_preflight = None;
         self.apply_workflow_default_for_selected();
     }
 
@@ -490,7 +495,8 @@ impl AfStartModalState {
     pub fn apply_start_result(&mut self, result: Result<AfStartRunOutcome, String>) -> bool {
         self.submitting = false;
         match result {
-            Ok(AfStartRunOutcome::Started(_)) => {
+            Ok(AfStartRunOutcome::Started(op)) => {
+                self.review_preflight = op.review_preflight;
                 self.validation_error_ko = None;
                 self.refusal_banner = None;
                 self.diagnostics_open = false;
@@ -1777,6 +1783,14 @@ impl Render for AfStartTaskModal {
                     )
                     .child(effort_row),
             );
+        }
+
+        if let Some(banner) = render_preflight_banner(
+            self.state.review_status.as_ref(),
+            self.state.review_preflight.as_ref(),
+            palette,
+        ) {
+            body_col = body_col.child(banner);
         }
 
         let scroll = crate::ui_components::render_block_scroll_viewport(

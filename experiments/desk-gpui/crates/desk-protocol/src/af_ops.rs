@@ -906,6 +906,160 @@ pub struct AfDeleteCompositionResponse {
     pub rel_path: String,
 }
 
+/// Configured reviewer slot stored via `af review set`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfReviewDeclaredSlot {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+/// Declared review configuration block from `af review show`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfReviewDeclaredConfig {
+    #[serde(default)]
+    pub slots: Vec<AfReviewDeclaredSlot>,
+    #[serde(default)]
+    pub max_parallel: u64,
+}
+
+/// Discoverable model entry attached to review status for a reviewer provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfReviewModelOption {
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
+}
+
+/// Combined af + Desk usability snapshot for a candidate reviewer provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfReviewUnit {
+    pub provider: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub launcher: Option<String>,
+    #[serde(default)]
+    pub credential: String,
+    #[serde(default)]
+    pub logged_in: Option<bool>,
+    #[serde(default)]
+    pub login_expires_at: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub usable: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub supports_effort: bool,
+    #[serde(default)]
+    pub account_count: usize,
+    #[serde(default)]
+    pub account_labels: Vec<String>,
+}
+
+/// Response returned by `GET /api/af/review/status?projectId=<id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfReviewStatusResponse {
+    pub project_id: String,
+    #[serde(default)]
+    pub supports_review_config: bool,
+    #[serde(default)]
+    pub degraded_reason: Option<String>,
+    #[serde(default)]
+    pub kit_capabilities: Vec<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
+    pub floor: String,
+    #[serde(default)]
+    pub required: u64,
+    #[serde(default)]
+    pub usable_count: usize,
+    #[serde(default)]
+    pub max_parallel_cap: usize,
+    #[serde(default)]
+    pub recommended_max_parallel: u64,
+    #[serde(default)]
+    pub drift: String,
+    #[serde(default)]
+    pub declared: AfReviewDeclaredConfig,
+    #[serde(default)]
+    pub units: Vec<AfReviewUnit>,
+    #[serde(default)]
+    pub available_models: HashMap<String, Vec<AfReviewModelOption>>,
+    #[serde(default)]
+    pub supports_effort: HashMap<String, bool>,
+    #[serde(default)]
+    pub checked_at: String,
+}
+
+/// Preflight summary attached to `POST /api/af/start` responses when `afdesk/6` is present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfReviewPreflightSummary {
+    #[serde(default)]
+    pub supports_review_config: bool,
+    #[serde(default)]
+    pub floor: String,
+    #[serde(default)]
+    pub required: u64,
+    #[serde(default)]
+    pub usable_count: usize,
+    #[serde(default)]
+    pub recommended_max_parallel: u64,
+    #[serde(default)]
+    pub drift: String,
+    #[serde(default)]
+    pub declared: AfReviewDeclaredConfig,
+    #[serde(default)]
+    pub units: Vec<AfReviewUnit>,
+    #[serde(default)]
+    pub checked_at: String,
+}
+
+/// Request payload for `PUT /api/af/review/config`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAfReviewConfigRequest {
+    pub project_id: String,
+    pub slots: Vec<AfReviewDeclaredSlot>,
+    pub max_parallel: u64,
+}
+
+/// Request payload for `POST /api/af/review/floor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAfReviewFloorRequest {
+    pub project_id: String,
+    pub floor: String,
+    pub confirm: bool,
+}
+
+/// Mutation response returned by `PUT /api/af/review/config` and `POST /api/af/review/floor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfReviewMutationResponse {
+    pub ok: bool,
+    pub status: AfReviewStatusResponse,
+}
+
 /// Structured outcome of `POST /api/af/start`, preserving `422`/`409` refusal diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AfStartRunOutcome {
@@ -945,6 +1099,8 @@ pub struct AfOperationResult {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_preflight: Option<AfReviewPreflightSummary>,
 }
 
 /// Classified Model 12 outcome of an `af abort` request.
@@ -2076,6 +2232,64 @@ impl DeskClient {
             .append_pair("project", &clean_project);
         let response = self
             .authorized_request(Method::DELETE, endpoint)?
+            .timeout(AF_PROJECT_ADD_TIMEOUT)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    /// Reads reviewer subscription status and declared config (`GET /api/af/review/status`).
+    pub async fn get_af_review_status(
+        &self,
+        project_id: &str,
+        refresh: bool,
+    ) -> Result<AfReviewStatusResponse, DeskError> {
+        let clean_project = validate_project_id(project_id)?;
+        let mut endpoint = self.config().http_url("api/af/review/status")?;
+        {
+            let mut pairs = endpoint.query_pairs_mut();
+            pairs.append_pair("projectId", &clean_project);
+            if refresh {
+                pairs.append_pair("refresh", "1");
+            }
+        }
+        let response = self
+            .authorized_request(Method::GET, endpoint)?
+            .timeout(AF_PROJECT_ADD_TIMEOUT)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    /// Updates project review slot config via `PUT /api/af/review/config`.
+    pub async fn update_af_review_config(
+        &self,
+        request: &UpdateAfReviewConfigRequest,
+    ) -> Result<AfReviewMutationResponse, DeskError> {
+        let _ = validate_project_id(&request.project_id)?;
+        let endpoint = self.config().http_url("api/af/review/config")?;
+        let response = self
+            .authorized_request(Method::PUT, endpoint)?
+            .json(request)
+            .timeout(AF_PROJECT_ADD_TIMEOUT)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    /// Updates project review floor with explicit confirmation (`POST /api/af/review/floor`).
+    pub async fn set_af_review_floor(
+        &self,
+        request: &UpdateAfReviewFloorRequest,
+    ) -> Result<AfReviewMutationResponse, DeskError> {
+        let _ = validate_project_id(&request.project_id)?;
+        let endpoint = self.config().http_url("api/af/review/floor")?;
+        let response = self
+            .authorized_request(Method::POST, endpoint)?
+            .json(request)
             .timeout(AF_PROJECT_ADD_TIMEOUT)
             .send()
             .await
@@ -3295,5 +3509,48 @@ mod tests {
         assert_eq!(generic.raw_detail.as_deref(), Some("internal failure"));
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn af_run_review_and_status_roundtrip_preserve_board_fields() {
+        let run_json = serde_json::json!({
+            "run": "r-100",
+            "project": "proj-1",
+            "card_state": "WAITING",
+            "review": {
+                "floor": "single",
+                "required": 1,
+                "max_parallel": 2,
+                "independence": "single",
+                "slots": [
+                    {
+                        "reviewer": "claude",
+                        "model_requested": "claude-sonnet-4-6",
+                        "model_observed": "claude-sonnet-4-6",
+                        "effort": "high",
+                        "verdict": "approve",
+                        "seq": 1
+                    },
+                    {
+                        "reviewer": "codex",
+                        "model_requested": null,
+                        "model_observed": null,
+                        "effort": null,
+                        "verdict": "unavailable",
+                        "seq": 2
+                    }
+                ]
+            }
+        });
+        let parsed: crate::types::AfRun = serde_json::from_value(run_json).expect("decode AfRun");
+        let rev = parsed.review.expect("review field present");
+        assert_eq!(rev.floor.as_deref(), Some("single"));
+        assert_eq!(rev.required, Some(1));
+        assert_eq!(rev.max_parallel, Some(2));
+        assert_eq!(rev.independence.as_deref(), Some("single"));
+        assert_eq!(rev.slots.len(), 2);
+        assert_eq!(rev.slots[0].reviewer, "claude");
+        assert_eq!(rev.slots[0].verdict.as_deref(), Some("approve"));
+        assert_eq!(rev.slots[1].verdict.as_deref(), Some("unavailable"));
     }
 }
