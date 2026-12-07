@@ -27,11 +27,25 @@ pub struct GateReport {
     pub errors: Vec<String>,
 }
 
+impl GateReport {
+    fn failed(errors: Vec<String>) -> Self {
+        Self {
+            ok: false,
+            checked_symbols: 0,
+            drift_count: 0,
+            pending_count: 0,
+            base_pending_count: None,
+            unallowed_drifts: Vec::new(),
+            stale_pending: Vec::new(),
+            errors,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingEntry {
     g_id: String,
     drift_key: String,
-    reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,41 +55,122 @@ enum GenConst {
     StrArray(Vec<String>),
 }
 
+type ObjectFields = BTreeMap<String, FieldShape>;
+type ObjectUnionVariants = BTreeMap<String, ObjectFields>;
+
+#[derive(Default)]
+struct TsDelims {
+    brace: usize,
+    paren: usize,
+    bracket: usize,
+    angle: usize,
+}
+
+impl TsDelims {
+    fn is_top(&self, track_angle: bool) -> bool {
+        self.brace == 0 && self.paren == 0 && self.bracket == 0 && (!track_angle || self.angle == 0)
+    }
+
+    fn step(&mut self, bytes: &[u8], pos: usize, track_angle: bool) -> Result<(), String> {
+        match bytes[pos] {
+            b'{' => self.brace += 1,
+            b'}' => self.brace = self.brace.saturating_sub(1),
+            b'(' => self.paren += 1,
+            b')' if self.paren == 0 => return Err("unbalanced `)` inside expression".to_string()),
+            b')' => self.paren -= 1,
+            b'[' => self.bracket += 1,
+            b']' if self.bracket == 0 => return Err("unbalanced `]` inside expression".to_string()),
+            b']' => self.bracket -= 1,
+            b'<' if track_angle => self.angle += 1,
+            b'>' if track_angle && !(pos > 0 && bytes[pos - 1] == b'=') => {
+                self.angle = self.angle.saturating_sub(1);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn require_sources<'a>(
+    generated: &'a ContractSources,
+    hand_sources: &'a BTreeMap<String, String>,
+    file: &str,
+    errors: &mut Vec<String>,
+) -> Option<(&'a str, &'a str)> {
+    let Some(gen_src) = generated.files.get(file) else {
+        errors.push(format!("missing generated file `{file}`"));
+        return None;
+    };
+    let Some(hand_src) = hand_sources.get(file) else {
+        errors.push(format!("missing hand-written file `{file}`"));
+        return None;
+    };
+    Some((gen_src, hand_src))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FieldShape {
+    optional: bool,
+    nullable: bool,
+    ty: NormalizedType,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum NormalizedType {
+    String,
+    Number,
+    Boolean,
+    LiteralStr(String),
+    LiteralBool(bool),
+    Named(String),
+    Record(Box<NormalizedType>, Box<NormalizedType>),
+    Array(Box<NormalizedType>),
+}
+
+const HAND_CONTRACT_FILES: [&str; 5] = [
+    "capabilities.ts",
+    "checks.ts",
+    "host-mode.ts",
+    "input.ts",
+    "settings.ts",
+];
+
 struct ContractSources {
     files: BTreeMap<String, String>,
     consts: BTreeMap<String, GenConst>,
 }
 
 pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
-    let mut repo_root = PathBuf::from(".");
-    let mut base_ref: Option<String> = None;
-    let mut json_out = false;
-    let mut i = 0usize;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "--repo-root" => {
-                let Some(val) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+    let (mut repo_root, mut base_ref, mut json_out, mut rest) =
+        (PathBuf::from("."), None, false, args);
+    while let Some((arg, after)) = rest.split_first() {
+        match arg.as_str() {
+            "--repo-root" => match after.split_first().filter(|(v, _)| !v.is_empty()) {
+                Some((v, tail)) => {
+                    repo_root = PathBuf::from(v);
+                    rest = tail;
+                }
+                None => {
                     let _ = writeln!(stderr, "ERROR: --repo-root requires a path");
                     return 2;
-                };
-                repo_root = PathBuf::from(val);
-                i += 2;
-            }
-            "--base" => {
-                let Some(val) = args
-                    .get(i + 1)
-                    .filter(|s| !s.is_empty() && !s.starts_with('-'))
-                else {
+                }
+            },
+            "--base" => match after
+                .split_first()
+                .filter(|(v, _)| !v.is_empty() && !v.starts_with('-'))
+            {
+                Some((v, tail)) => {
+                    base_ref = Some(v.clone());
+                    rest = tail;
+                }
+                None => {
                     let _ = writeln!(stderr, "ERROR: --base requires a valid git ref");
                     return 2;
-                };
-                base_ref = Some(val.clone());
-                i += 2;
-            }
+                }
+            },
             "--json" => {
                 json_out = true;
-                i += 1;
+                rest = after;
             }
             "-h" | "--help" => {
                 let _ = writeln!(
@@ -124,16 +219,7 @@ pub fn check_repo(repo_root: &Path, base_ref: Option<&str>) -> GateReport {
         Ok(p) => p,
         Err(err) => {
             errors.push(format!("failed to canonicalize repo root: {err}"));
-            return GateReport {
-                ok: false,
-                checked_symbols: 0,
-                drift_count: 0,
-                pending_count: 0,
-                base_pending_count: None,
-                unallowed_drifts,
-                stale_pending,
-                errors,
-            };
+            return GateReport::failed(errors);
         }
     };
 
@@ -166,7 +252,7 @@ pub fn check_repo(repo_root: &Path, base_ref: Option<&str>) -> GateReport {
     };
 
     let mut hand_sources = BTreeMap::new();
-    for file in ["capabilities.ts", "host-mode.ts", "settings.ts"] {
+    for file in HAND_CONTRACT_FILES {
         let rel = format!("{HAND_CONTRACTS_DIR}/{file}");
         match read_safe_repo_file(&canon_root, repo_root, &rel) {
             Ok(raw) => {
@@ -178,17 +264,17 @@ pub fn check_repo(repo_root: &Path, base_ref: Option<&str>) -> GateReport {
 
     let mut observed_drifts = BTreeSet::new();
     let mut checked_symbols = 0usize;
-    if hand_sources.len() == 3 {
-        let gen_consts = match generated_files.get("constants.ts") {
-            Some(raw) => parse_generated_constants(raw, &mut errors),
-            None => {
+    if hand_sources.len() == HAND_CONTRACT_FILES.len() {
+        let consts = generated_files
+            .get("constants.ts")
+            .map(|raw| parse_generated_constants(raw, &mut errors))
+            .unwrap_or_else(|| {
                 errors.push("missing generated constants.ts".to_string());
                 BTreeMap::new()
-            }
-        };
+            });
         let generated = ContractSources {
             files: generated_files,
-            consts: gen_consts,
+            consts,
         };
         checked_symbols = collect_hand_contract_drifts(
             &generated,
@@ -198,39 +284,39 @@ pub fn check_repo(repo_root: &Path, base_ref: Option<&str>) -> GateReport {
         );
     }
 
+    let mut pending_by_key = BTreeMap::new();
+    for e in &pending_entries {
+        if let Some(prev) = pending_by_key.insert(e.drift_key.as_str(), e.g_id.as_str()) {
+            errors.push(format!(
+                "{PENDING_PATH}: duplicate key `{}` ({prev}, {})",
+                e.drift_key, e.g_id
+            ));
+        }
+    }
+    for key in observed_drifts
+        .iter()
+        .filter(|k| !pending_by_key.contains_key(k.as_str()))
+    {
+        unallowed_drifts.push(key.clone());
+        errors.push(format!(
+            "unallowed contract drift `{key}` not in {PENDING_PATH}"
+        ));
+    }
+    for e in pending_entries
+        .iter()
+        .filter(|e| !observed_drifts.contains(&e.drift_key))
+    {
+        stale_pending.push(e.g_id.clone());
+        errors.push(format!(
+            "stale allowlist entry `{}` (`{}`) in {PENDING_PATH}",
+            e.g_id, e.drift_key
+        ));
+    }
+
     let pending_map: BTreeMap<String, String> = pending_entries
         .iter()
-        .map(|item| (item.g_id.clone(), item.drift_key.clone()))
+        .map(|i| (i.g_id.clone(), i.drift_key.clone()))
         .collect();
-    let mut pending_by_key: BTreeMap<&str, &str> = BTreeMap::new();
-    for entry in &pending_entries {
-        if let Some(prev_id) = pending_by_key.insert(entry.drift_key.as_str(), entry.g_id.as_str())
-        {
-            errors.push(format!(
-                "{PENDING_PATH}: duplicate drift key `{}` on `{prev_id}` and `{}`",
-                entry.drift_key, entry.g_id
-            ));
-        }
-    }
-
-    for drift_key in &observed_drifts {
-        if !pending_by_key.contains_key(drift_key.as_str()) {
-            unallowed_drifts.push(drift_key.clone());
-            errors.push(format!(
-                "unallowed contract drift `{drift_key}` not in {PENDING_PATH}"
-            ));
-        }
-    }
-    for entry in &pending_entries {
-        if !observed_drifts.contains(&entry.drift_key) {
-            stale_pending.push(entry.g_id.clone());
-            errors.push(format!(
-                "stale allowlist entry `{}` (`{}`) in {PENDING_PATH} is no longer drifted",
-                entry.g_id, entry.drift_key
-            ));
-        }
-    }
-
     let base_pending_count = base_ref.and_then(|base| {
         check_shrink_only_against_base(repo_root, base, &pending_map, &mut errors)
     });
@@ -254,7 +340,7 @@ fn collect_hand_contract_drifts(
     errors: &mut Vec<String>,
 ) -> usize {
     let mut checked = 0usize;
-    let enum_specs: [(&str, &str); 7] = [
+    for (file, symbol) in [
         ("capabilities.ts", "CapabilityId"),
         ("capabilities.ts", "CapabilityUnavailableReason"),
         ("host-mode.ts", "HostMode"),
@@ -262,42 +348,62 @@ fn collect_hand_contract_drifts(
         ("settings.ts", "ReadAloudContent"),
         ("settings.ts", "ResponseStylePreset"),
         ("settings.ts", "UiLanguage"),
-    ];
-    for (file, symbol) in enum_specs {
+    ] {
         checked += 1;
         compare_enum(generated, hand_sources, file, symbol, drifts, errors);
     }
-
-    let obj_specs: [(&str, &str); 6] = [
+    for (file, symbol) in [
         ("capabilities.ts", "Capabilities"),
         ("host-mode.ts", "HostStatusResponse"),
         ("host-mode.ts", "HostResumeResponse"),
         ("host-mode.ts", "HostModeChangedPayload"),
         ("settings.ts", "AfAttachBackoffSettings"),
         ("settings.ts", "AfProgressSettings"),
-    ];
-    for (file, symbol) in obj_specs {
+    ] {
         checked += 1;
         compare_object(generated, hand_sources, file, symbol, drifts, errors);
     }
-
-    let const_specs: [(&str, &str); 6] = [
+    for (file, symbol) in [
         ("capabilities.ts", "CAPABILITIES_SCHEMA"),
         ("capabilities.ts", "CAPABILITY_UNAVAILABLE_CODE"),
+        ("checks.ts", "MAX_REVIEW_ROUNDS"),
+        ("checks.ts", "MAX_FACTORY_FIX_ATTEMPTS"),
+        ("input.ts", "MAX_ATTACHMENTS_PER_MESSAGE"),
         ("settings.ts", "READ_ALOUD_SUMMARY_MAX_CHARS"),
         ("settings.ts", "READ_ALOUD_FULL_MAX_CHARS"),
         ("settings.ts", "RESPONSE_STYLE_MAX_CUSTOM_CHARS"),
         ("settings.ts", "RESPONSE_STYLE_PRESETS"),
-    ];
-    for (file, symbol) in const_specs {
+    ] {
         checked += 1;
         compare_constant(generated, hand_sources, file, symbol, drifts, errors);
     }
 
     checked += 1;
-    compare_capability_error_wrapper(hand_sources, drifts, errors);
+    compare_capability_state(generated, hand_sources, drifts, errors);
+
+    checked += 1;
+    compare_capability_error_wrapper(generated, hand_sources, drifts, errors);
 
     checked
+}
+
+fn parse_both<G, H>(
+    generated: &ContractSources,
+    hand_sources: &BTreeMap<String, String>,
+    file: &str,
+    symbol: &str,
+    errors: &mut Vec<String>,
+    parse_gen: impl FnOnce(&str) -> Result<G, String>,
+    parse_hand: impl FnOnce(&str) -> Result<H, String>,
+) -> Option<(G, H)> {
+    let (gen_src, hand_src) = require_sources(generated, hand_sources, file, errors)?;
+    let g = parse_gen(gen_src)
+        .map_err(|e| errors.push(format!("generated {file}:{symbol}: {e}")))
+        .ok()?;
+    let h = parse_hand(hand_src)
+        .map_err(|e| errors.push(format!("{HAND_CONTRACTS_DIR}/{file}:{symbol}: {e}")))
+        .ok()?;
+    Some((g, h))
 }
 
 fn compare_enum(
@@ -308,27 +414,16 @@ fn compare_enum(
     drifts: &mut BTreeSet<String>,
     errors: &mut Vec<String>,
 ) {
-    let Some(gen_src) = generated.files.get(file) else {
-        errors.push(format!("missing generated file `{file}`"));
+    let Some((gen_set, hand_set)) = parse_both(
+        generated,
+        hand_sources,
+        file,
+        symbol,
+        errors,
+        |s| parse_generated_union_variants(s, symbol),
+        |s| parse_hand_zod_enum_variants(s, symbol),
+    ) else {
         return;
-    };
-    let Some(hand_src) = hand_sources.get(file) else {
-        errors.push(format!("missing hand-written file `{file}`"));
-        return;
-    };
-    let gen_set = match parse_generated_union_variants(gen_src, symbol) {
-        Ok(set) => set,
-        Err(err) => {
-            errors.push(format!("generated {file}:{symbol}: {err}"));
-            return;
-        }
-    };
-    let hand_set = match parse_hand_zod_enum_variants(hand_src, symbol) {
-        Ok(set) => set,
-        Err(err) => {
-            errors.push(format!("{HAND_CONTRACTS_DIR}/{file}:{symbol}: {err}"));
-            return;
-        }
     };
     for v in gen_set.difference(&hand_set) {
         drifts.insert(format!("{file}:{symbol}:missing:{v}"));
@@ -346,33 +441,43 @@ fn compare_object(
     drifts: &mut BTreeSet<String>,
     errors: &mut Vec<String>,
 ) {
-    let Some(gen_src) = generated.files.get(file) else {
-        errors.push(format!("missing generated file `{file}`"));
+    let Some((gen_fields, hand_fields)) = parse_both(
+        generated,
+        hand_sources,
+        file,
+        symbol,
+        errors,
+        |s| parse_generated_object_body(find_export_type_rhs(s, symbol)?, symbol),
+        |s| {
+            let raw = extract_zod_object_raw_props(find_export_const_init(s, symbol)?, symbol)?;
+            parse_zod_props_map(s, &raw)
+        },
+    ) else {
         return;
     };
-    let Some(hand_src) = hand_sources.get(file) else {
-        errors.push(format!("missing hand-written file `{file}`"));
-        return;
-    };
-    let gen_fields = match parse_generated_object_fields(gen_src, symbol) {
-        Ok(set) => set,
-        Err(err) => {
-            errors.push(format!("generated {file}:{symbol}: {err}"));
-            return;
+    diff_object_fields(file, symbol, &gen_fields, &hand_fields, drifts);
+}
+
+fn diff_object_fields(
+    file: &str,
+    symbol: &str,
+    gen_fields: &BTreeMap<String, FieldShape>,
+    hand_fields: &BTreeMap<String, FieldShape>,
+    drifts: &mut BTreeSet<String>,
+) {
+    for (name, gen_shape) in gen_fields {
+        match hand_fields.get(name) {
+            None => {
+                drifts.insert(format!("{file}:{symbol}:missing_field:{name}"));
+            }
+            Some(hand_shape) if hand_shape != gen_shape => {
+                drifts.insert(format!("{file}:{symbol}:field_mismatch:{name}"));
+            }
+            Some(_) => {}
         }
-    };
-    let hand_fields = match parse_hand_zod_object_fields(hand_src, symbol) {
-        Ok(set) => set,
-        Err(err) => {
-            errors.push(format!("{HAND_CONTRACTS_DIR}/{file}:{symbol}: {err}"));
-            return;
-        }
-    };
-    for f in gen_fields.difference(&hand_fields) {
-        drifts.insert(format!("{file}:{symbol}:missing_field:{f}"));
     }
-    for f in hand_fields.difference(&gen_fields) {
-        drifts.insert(format!("{file}:{symbol}:extra_field:{f}"));
+    for name in hand_fields.keys().filter(|n| !gen_fields.contains_key(*n)) {
+        drifts.insert(format!("{file}:{symbol}:extra_field:{name}"));
     }
 }
 
@@ -392,238 +497,570 @@ fn compare_constant(
         errors.push(format!("missing hand-written file `{file}`"));
         return;
     };
-    let actual = match parse_hand_constant(hand_src, symbol) {
-        Ok(val) => val,
-        Err(err) => {
-            errors.push(format!("{HAND_CONTRACTS_DIR}/{file}:{symbol}: {err}"));
-            return;
+    match parse_hand_constant_depth(hand_src, symbol, 0) {
+        Ok(actual) if actual != *expected => {
+            let formatted = match &actual {
+                GenConst::UInt(n) => n.to_string(),
+                GenConst::Str(s) => s.clone(),
+                GenConst::StrArray(items) => items.join("|"),
+            };
+            drifts.insert(format!("{file}:{symbol}:const_mismatch:{formatted}"));
         }
-    };
-    if actual != *expected {
-        drifts.insert(format!(
-            "{file}:{symbol}:const_mismatch:{}",
-            format_gen_const(&actual)
-        ));
+        Ok(_) => {}
+        Err(err) => errors.push(format!("{HAND_CONTRACTS_DIR}/{file}:{symbol}: {err}")),
     }
 }
 
-fn compare_capability_error_wrapper(
+fn compare_capability_state(
+    generated: &ContractSources,
     hand_sources: &BTreeMap<String, String>,
     drifts: &mut BTreeSet<String>,
     errors: &mut Vec<String>,
 ) {
-    let Some(hand_src) = hand_sources.get("capabilities.ts") else {
+    let Some((gen_variants, (discriminant, hand_variants))) = parse_both(
+        generated,
+        hand_sources,
+        "capabilities.ts",
+        "CapabilityState",
+        errors,
+        |s| parse_generated_object_union(s, "CapabilityState"),
+        |s| parse_hand_discriminated_union(s, "CapabilityState"),
+    ) else {
         return;
     };
-    match parse_hand_zod_object_fields(hand_src, "CapabilityUnavailableError") {
-        Ok(fields) => {
-            if !fields.contains("error") {
-                drifts.insert(
-                    "capabilities.ts:CapabilityUnavailableError:missing_field:error".to_string(),
-                );
+    if discriminant != "state" {
+        drifts.insert(format!(
+            "capabilities.ts:CapabilityState:discriminant_mismatch:{discriminant}"
+        ));
+        return;
+    }
+    for (tag, gf) in &gen_variants {
+        match hand_variants.get(tag) {
+            None => {
+                drifts.insert(format!("capabilities.ts:CapabilityState:missing:{tag}"));
             }
-            for extra in fields.iter().filter(|f| f.as_str() != "error") {
-                drifts.insert(format!(
-                    "capabilities.ts:CapabilityUnavailableError:extra_field:{extra}"
-                ));
-            }
+            Some(hf) => diff_object_fields(
+                "capabilities.ts",
+                &format!("CapabilityState.{tag}"),
+                gf,
+                hf,
+                drifts,
+            ),
         }
-        Err(err) => errors.push(format!(
-            "{HAND_CONTRACTS_DIR}/capabilities.ts:CapabilityUnavailableError: {err}"
-        )),
+    }
+    for tag in hand_variants
+        .keys()
+        .filter(|t| !gen_variants.contains_key(*t))
+    {
+        drifts.insert(format!("capabilities.ts:CapabilityState:extra:{tag}"));
     }
 }
 
-fn format_gen_const(val: &GenConst) -> String {
-    match val {
-        GenConst::UInt(n) => n.to_string(),
-        GenConst::Str(s) => s.clone(),
-        GenConst::StrArray(items) => items.join("|"),
+fn compare_capability_error_wrapper(
+    generated: &ContractSources,
+    hand_sources: &BTreeMap<String, String>,
+    drifts: &mut BTreeSet<String>,
+    errors: &mut Vec<String>,
+) {
+    let Some((gen_src, hand_src)) =
+        require_sources(generated, hand_sources, "capabilities.ts", errors)
+    else {
+        return;
+    };
+    let Ok(gen_body) = find_export_type_rhs(gen_src, "CapabilityUnavailableErrorBody")
+        .and_then(|rhs| parse_generated_object_body(rhs, "CapabilityUnavailableErrorBody"))
+        .map_err(|e| {
+            errors.push(format!(
+                "generated capabilities.ts:CapabilityUnavailableErrorBody: {e}"
+            ))
+        })
+    else {
+        return;
+    };
+    let Ok(raw_outer) = find_export_const_init(hand_src, "CapabilityUnavailableError")
+        .and_then(|init| extract_zod_object_raw_props(init, "CapabilityUnavailableError"))
+        .map_err(|e| {
+            errors.push(format!(
+                "{HAND_CONTRACTS_DIR}/capabilities.ts:CapabilityUnavailableError: {e}"
+            ))
+        })
+    else {
+        return;
+    };
+    let Some(error_expr) = raw_outer.get("error") else {
+        drifts.insert("capabilities.ts:CapabilityUnavailableError:missing_field:error".to_string());
+        return;
+    };
+    for extra in raw_outer.keys().filter(|k| k.as_str() != "error") {
+        drifts.insert(format!(
+            "capabilities.ts:CapabilityUnavailableError:extra_field:{extra}"
+        ));
     }
+    let Ok(hand_body) = extract_zod_object_raw_props(error_expr, "CapabilityUnavailableErrorBody")
+        .and_then(|props| parse_zod_props_map(hand_src, &props))
+        .map_err(|e| {
+            errors.push(format!(
+                "{HAND_CONTRACTS_DIR}/capabilities.ts:CapabilityUnavailableErrorBody: {e}"
+            ))
+        })
+    else {
+        return;
+    };
+    diff_object_fields(
+        "capabilities.ts",
+        "CapabilityUnavailableErrorBody",
+        &gen_body,
+        &hand_body,
+        drifts,
+    );
+}
+
+fn strip_delimited<'a>(expr: &'a str, open: u8, close: u8, label: &str) -> Result<&'a str, String> {
+    let bytes = expr.as_bytes();
+    let start = skip_ts_ws_comments(bytes, 0);
+    if bytes.get(start) != Some(&open) {
+        return Err(format!("expected `{}` for {label}", open as char));
+    }
+    let end = find_matching_delim(bytes, start, open, close)
+        .ok_or_else(|| format!("unclosed `{}` for {label}", open as char))?;
+    if skip_ts_ws_comments(bytes, end + 1) != bytes.len() {
+        return Err(format!("trailing expression after {label}"));
+    }
+    Ok(&expr[start + 1..end])
+}
+
+fn extract_call_args<'a>(expr: &'a str, callee: &str, symbol: &str) -> Result<&'a str, String> {
+    let bytes = expr.as_bytes();
+    let mut pos = skip_ts_ws_comments(bytes, 0);
+    if !expr[pos..].starts_with(callee) {
+        return Err(format!("expected `{callee}(...)` on `{symbol}`"));
+    }
+    pos = skip_ts_ws_comments(bytes, pos + callee.len());
+    strip_delimited(
+        &expr[pos..],
+        b'(',
+        b')',
+        &format!("`{callee}(...)` on `{symbol}`"),
+    )
+    .map(str::trim)
+}
+
+fn parse_exact_string_literal(raw: &str, label: &str) -> Result<String, String> {
+    let t = raw.trim();
+    let (s, next) = parse_ts_string_literal(t, 0)?;
+    (skip_ts_ws_comments(t.as_bytes(), next) == t.len())
+        .then_some(s)
+        .ok_or_else(|| format!("trailing tokens after string literal in {label}"))
 }
 
 fn parse_generated_constants(raw: &str, errors: &mut Vec<String>) -> BTreeMap<String, GenConst> {
     let mut out = BTreeMap::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some(rest) = trimmed.strip_prefix("export const ") else {
-            continue;
-        };
-        let Some((name, rhs_raw)) = rest.split_once('=') else {
+    for trimmed in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let Some((name, rhs_raw)) = trimmed
+            .strip_prefix("export const ")
+            .and_then(|r| r.split_once('='))
+        else {
             continue;
         };
-        let name = name.trim();
-        let rhs = rhs_raw
-            .trim()
-            .trim_end_matches(';')
-            .trim()
+        let rhs_no_semi = rhs_raw.trim().trim_end_matches(';').trim();
+        let rhs = rhs_no_semi
             .strip_suffix("as const")
-            .unwrap_or(rhs_raw.trim().trim_end_matches(';'))
+            .unwrap_or(rhs_no_semi)
             .trim();
         match parse_ts_const_expr(rhs) {
             Ok(val) => {
-                out.insert(name.to_string(), val);
+                out.insert(name.trim().to_string(), val);
             }
-            Err(err) => errors.push(format!("generated constants.ts:{name}: {err}")),
+            Err(err) => errors.push(format!("generated constants.ts:{}: {err}", name.trim())),
         }
     }
     out
 }
 
-fn parse_generated_union_variants(src: &str, symbol: &str) -> Result<BTreeSet<String>, String> {
-    let rhs = find_export_type_rhs(src, symbol)?;
-    let mut out = BTreeSet::new();
-    let bytes = rhs.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        pos = skip_ts_ws_comments(bytes, pos);
-        if pos >= bytes.len() {
-            break;
-        }
-        if bytes[pos] == b'|' {
-            pos += 1;
-            continue;
-        }
-        if matches!(bytes[pos], b'"' | b'\'') {
-            let (s, next) = parse_ts_string_literal(rhs, pos)?;
-            out.insert(s);
-            pos = next;
-            continue;
-        }
-        return Err(format!("unexpected token in union type `{symbol}`"));
-    }
-    if out.is_empty() {
-        return Err(format!("empty string union `{symbol}`"));
-    }
-    Ok(out)
+fn split_trimmed(src: &str, sep: u8) -> Vec<&str> {
+    split_top_level_bytes(src, sep)
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
-fn parse_generated_object_fields(src: &str, symbol: &str) -> Result<BTreeSet<String>, String> {
-    let rhs = find_export_type_rhs(src, symbol)?;
-    let bytes = rhs.as_bytes();
-    let open = skip_ts_ws_comments(bytes, 0);
-    if bytes.get(open) != Some(&b'{') {
-        return Err(format!("expected object type for `{symbol}`"));
+fn parse_generated_union_variants(src: &str, symbol: &str) -> Result<BTreeSet<String>, String> {
+    let mut out = BTreeSet::new();
+    for part in split_trimmed(find_export_type_rhs(src, symbol)?, b'|') {
+        out.insert(parse_exact_string_literal(part, symbol)?);
     }
-    let close = find_matching_delim(bytes, open, b'{', b'}')
-        .ok_or_else(|| format!("unclosed object type for `{symbol}`"))?;
-    parse_ts_object_key_names(&rhs[open + 1..close])
+    (!out.is_empty())
+        .then_some(out)
+        .ok_or_else(|| format!("empty string union `{symbol}`"))
+}
+
+fn parse_generated_object_body(rhs: &str, symbol: &str) -> Result<ObjectFields, String> {
+    let inner = strip_delimited(rhs, b'{', b'}', &format!("object type `{symbol}`"))?;
+    parse_ts_object_raw_props(inner)?
+        .into_iter()
+        .map(|(n, (opt, ty))| Ok((n, parse_generated_field_shape(opt, &ty)?)))
+        .collect()
+}
+
+fn parse_generated_object_union(src: &str, symbol: &str) -> Result<ObjectUnionVariants, String> {
+    let mut variants = BTreeMap::new();
+    for trimmed in split_trimmed(find_export_type_rhs(src, symbol)?, b'|') {
+        let fields = parse_generated_object_body(trimmed, symbol)?;
+        let Some(FieldShape {
+            optional: false,
+            nullable: false,
+            ty: NormalizedType::LiteralStr(tag),
+        }) = fields.get("state")
+        else {
+            return Err(format!("missing `state` literal in `{symbol}`"));
+        };
+        variants.insert(tag.clone(), fields);
+    }
+    (!variants.is_empty())
+        .then_some(variants)
+        .ok_or_else(|| format!("empty object union `{symbol}`"))
 }
 
 fn find_export_type_rhs<'a>(src: &'a str, symbol: &str) -> Result<&'a str, String> {
     let prefix = format!("export type {symbol} =");
-    for line in src.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix(&prefix) {
-            return Ok(rest.trim().trim_end_matches(';').trim());
-        }
-    }
-    Err(format!("missing `export type {symbol}`"))
+    src.lines()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix(&prefix)
+                .map(|r| r.trim().trim_end_matches(';').trim())
+        })
+        .ok_or_else(|| format!("missing `export type {symbol}`"))
 }
 
 fn parse_hand_zod_enum_variants(src: &str, symbol: &str) -> Result<BTreeSet<String>, String> {
-    let init = find_export_const_init(src, symbol)?;
-    let bytes = init.as_bytes();
-    let mut pos = skip_ts_ws_comments(bytes, 0);
-    if !init[pos..].starts_with("z.enum") {
-        return Err(format!("expected `z.enum(...)` on `{symbol}`"));
-    }
-    pos = skip_ts_ws_comments(bytes, pos + 6);
-    if bytes.get(pos) != Some(&b'(') {
-        return Err(format!("expected `(` after `z.enum` on `{symbol}`"));
-    }
-    let arg_start = skip_ts_ws_comments(bytes, pos + 1);
-    let arg_end = find_matching_delim(bytes, pos, b'(', b')')
-        .ok_or_else(|| format!("unclosed `z.enum(...)` on `{symbol}`"))?;
-    let arg = init[arg_start..arg_end].trim();
+    let arg = extract_call_args(find_export_const_init(src, symbol)?, "z.enum", symbol)?;
     let items = if arg.starts_with('[') {
         parse_ts_string_array_expr(arg)?
-    } else if is_ident_start_byte(arg.as_bytes().first().copied().unwrap_or(0))
-        && arg.bytes().all(is_ident_byte)
-    {
-        match parse_hand_constant(src, arg)? {
+    } else if is_ident_expr(arg) {
+        match parse_hand_constant_depth(src, arg, 0)? {
             GenConst::StrArray(vals) => vals,
-            _ => {
-                return Err(format!(
-                    "constant `{arg}` for `{symbol}` is not a string array"
-                ));
-            }
+            _ => return Err(format!("`{arg}` for `{symbol}` is not a string array")),
         }
     } else {
-        return Err(format!("unsupported `z.enum` argument on `{symbol}`"));
+        return Err(format!("unsupported `z.enum` arg on `{symbol}`"));
     };
-    if items.is_empty() {
-        return Err(format!("empty `z.enum` on `{symbol}`"));
-    }
-    Ok(items.into_iter().collect())
+    (!items.is_empty())
+        .then(|| items.into_iter().collect())
+        .ok_or_else(|| format!("empty `z.enum` on `{symbol}`"))
 }
 
-fn parse_hand_zod_object_fields(src: &str, symbol: &str) -> Result<BTreeSet<String>, String> {
-    let init = find_export_const_init(src, symbol)?;
-    let bytes = init.as_bytes();
-    let mut pos = skip_ts_ws_comments(bytes, 0);
-    if !init[pos..].starts_with("z.object") {
-        return Err(format!("expected `z.object(...)` on `{symbol}`"));
-    }
-    pos = skip_ts_ws_comments(bytes, pos + 8);
-    if bytes.get(pos) != Some(&b'(') {
-        return Err(format!("expected `(` after `z.object` on `{symbol}`"));
-    }
-    let obj_start = skip_ts_ws_comments(bytes, pos + 1);
-    if bytes.get(obj_start) != Some(&b'{') {
-        return Err(format!("expected `z.object({{ ... }})` on `{symbol}`"));
-    }
-    let obj_close = find_matching_delim(bytes, obj_start, b'{', b'}')
-        .ok_or_else(|| format!("unclosed `z.object({{ ... }})` on `{symbol}`"))?;
-    parse_ts_object_key_names(&init[obj_start + 1..obj_close])
+fn extract_zod_object_raw_props(
+    expr: &str,
+    symbol: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let arg = extract_call_args(expr, "z.object", symbol)?;
+    let inner = strip_delimited(arg, b'{', b'}', symbol)?;
+    parse_ts_object_raw_props(inner)?
+        .into_iter()
+        .map(|(k, (opt, v))| {
+            if opt {
+                Err(format!("unexpected `?` on Zod key `{k}` in `{symbol}`"))
+            } else {
+                Ok((k, v))
+            }
+        })
+        .collect()
 }
 
-fn parse_hand_constant(src: &str, symbol: &str) -> Result<GenConst, String> {
+fn parse_zod_props_map(
+    hand_src: &str,
+    raw: &BTreeMap<String, String>,
+) -> Result<ObjectFields, String> {
+    raw.iter()
+        .map(|(k, e)| Ok((k.clone(), parse_zod_field_shape(hand_src, e)?)))
+        .collect()
+}
+
+fn parse_hand_discriminated_union(
+    src: &str,
+    symbol: &str,
+) -> Result<(String, ObjectUnionVariants), String> {
+    let args_str = extract_call_args(
+        find_export_const_init(src, symbol)?,
+        "z.discriminatedUnion",
+        symbol,
+    )?;
+    let args = split_top_level_bytes(args_str, b',');
+    if args.len() != 2 {
+        return Err(format!(
+            "expected 2 args in `z.discriminatedUnion` `{symbol}`"
+        ));
+    }
+    let disc = parse_exact_string_literal(args[0], symbol)?;
+    let arr_inner = strip_delimited(args[1].trim(), b'[', b']', symbol)?;
+    let mut variants = BTreeMap::new();
+    for item in split_trimmed(arr_inner, b',') {
+        let fields = parse_zod_props_map(src, &extract_zod_object_raw_props(item, symbol)?)?;
+        let Some(FieldShape {
+            optional: false,
+            nullable: false,
+            ty: NormalizedType::LiteralStr(tag),
+        }) = fields.get(&disc)
+        else {
+            return Err(format!("missing `z.literal` for `{disc}` in `{symbol}`"));
+        };
+        variants.insert(tag.clone(), fields);
+    }
+    Ok((disc, variants))
+}
+
+fn parse_generated_field_shape(opt: bool, raw_ty: &str) -> Result<FieldShape, String> {
+    let (mut optional, mut nullable, mut main_parts) = (opt, false, Vec::new());
+    for t in split_trimmed(raw_ty, b'|') {
+        match t {
+            "null" => nullable = true,
+            "undefined" => optional = true,
+            _ => main_parts.push(t),
+        }
+    }
+    if main_parts.len() != 1 {
+        return Err(format!("unsupported generated field union `{raw_ty}`"));
+    }
+    Ok(FieldShape {
+        optional,
+        nullable,
+        ty: parse_generated_type_expr(main_parts[0])?,
+    })
+}
+
+fn parse_generated_type_expr(raw: &str) -> Result<NormalizedType, String> {
+    let t = raw.trim();
+    if let Some(elem) = t.strip_suffix("[]") {
+        return Ok(NormalizedType::Array(Box::new(parse_generated_type_expr(
+            elem,
+        )?)));
+    }
+    if let Some(inner) = t.strip_prefix("Record<").and_then(|s| s.strip_suffix('>')) {
+        let args = split_top_level_bytes(inner, b',');
+        if args.len() == 2 {
+            return Ok(NormalizedType::Record(
+                Box::new(parse_generated_type_expr(args[0])?),
+                Box::new(parse_generated_type_expr(args[1])?),
+            ));
+        }
+    }
+    if let Some(after_in) = t
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .map(str::trim)
+        .and_then(|i| i.strip_prefix("[key in "))
+        && let Some((key_ty, rest)) = after_in.split_once(']')
+        && let Some(val_ty) = rest.trim().strip_prefix(':')
+    {
+        return Ok(NormalizedType::Record(
+            Box::new(parse_generated_type_expr(key_ty)?),
+            Box::new(parse_generated_type_expr(val_ty)?),
+        ));
+    }
+    match t {
+        "string" => Ok(NormalizedType::String),
+        "number" => Ok(NormalizedType::Number),
+        "boolean" => Ok(NormalizedType::Boolean),
+        "true" => Ok(NormalizedType::LiteralBool(true)),
+        "false" => Ok(NormalizedType::LiteralBool(false)),
+        _ if t.starts_with('"') || t.starts_with('\'') => Ok(NormalizedType::LiteralStr(
+            parse_exact_string_literal(t, t)?,
+        )),
+        _ if is_ident_expr(t) => Ok(NormalizedType::Named(t.to_string())),
+        _ => Err(format!("unsupported generated type `{t}`")),
+    }
+}
+
+fn split_call<'a>(expr: &'a str, label: &str) -> Result<(&'a str, &'a str), String> {
+    let open = expr
+        .find('(')
+        .ok_or_else(|| format!("unsupported {label} `{expr}`"))?;
+    if find_matching_delim(expr.as_bytes(), open, b'(', b')') != Some(expr.len() - 1) {
+        return Err(format!("malformed {label} `{expr}`"));
+    }
+    Ok((expr[..open].trim(), &expr[open + 1..expr.len() - 1]))
+}
+
+fn parse_zod_field_shape(hand_src: &str, raw: &str) -> Result<FieldShape, String> {
+    let segs = split_top_level_bytes(raw.trim(), b'.');
+    if segs.is_empty() {
+        return Err("empty Zod field expression".to_string());
+    }
+    let (base, chains) = if segs[0].trim() == "z" {
+        if segs.len() < 2 {
+            return Err("incomplete `z.` expression".to_string());
+        }
+        (format!("z.{}", segs[1].trim()), &segs[2..])
+    } else {
+        (segs[0].trim().to_string(), &segs[1..])
+    };
+    let (mut optional, mut nullable) = (false, false);
+    for chain in chains {
+        let (method, _) = split_call(chain.trim(), "Zod chain")?;
+        match method {
+            "optional" => optional = true,
+            "nullable" => nullable = true,
+            "nullish" => {
+                optional = true;
+                nullable = true;
+            }
+            "positive" | "nonnegative" | "min" | "max" | "trim" | "default" | "catch"
+            | "describe" | "refine" | "superRefine" => {}
+            _ => return Err(format!("unsupported Zod modifier `.{method}(...)`")),
+        }
+    }
+    Ok(FieldShape {
+        optional,
+        nullable,
+        ty: parse_zod_base_type(hand_src, &base)?,
+    })
+}
+
+fn parse_zod_base_type(hand_src: &str, base: &str) -> Result<NormalizedType, String> {
+    let b = base.trim();
+    if is_ident_expr(b) {
+        return Ok(NormalizedType::Named(b.to_string()));
+    }
+    let (callee, args_str) = split_call(b, "Zod type")?;
+    match callee {
+        "z.string" if args_str.trim().is_empty() => Ok(NormalizedType::String),
+        "z.number" | "z.int" if args_str.trim().is_empty() => Ok(NormalizedType::Number),
+        "z.boolean" if args_str.trim().is_empty() => Ok(NormalizedType::Boolean),
+        "z.array" => Ok(NormalizedType::Array(Box::new(
+            parse_zod_field_shape(hand_src, args_str)?.ty,
+        ))),
+        "z.record" => {
+            let args = split_top_level_bytes(args_str, b',');
+            if args.len() != 2 {
+                return Err(format!("expected 2 args in `{b}`"));
+            }
+            let k = parse_zod_field_shape(hand_src, args[0])?.ty;
+            let v = parse_zod_field_shape(hand_src, args[1])?.ty;
+            Ok(NormalizedType::Record(Box::new(k), Box::new(v)))
+        }
+        "z.literal" => {
+            let a = args_str.trim();
+            match a {
+                "true" => Ok(NormalizedType::LiteralBool(true)),
+                "false" => Ok(NormalizedType::LiteralBool(false)),
+                _ if a.starts_with('"') || a.starts_with('\'') => Ok(NormalizedType::LiteralStr(
+                    parse_exact_string_literal(a, "z.literal")?,
+                )),
+                _ if is_ident_expr(a) => match parse_hand_constant_depth(hand_src, a, 0)? {
+                    GenConst::Str(s) => Ok(NormalizedType::LiteralStr(s)),
+                    _ => Err(format!("non-string constant `{a}` in `z.literal`")),
+                },
+                _ => Err(format!("unsupported `z.literal` arg `{a}`")),
+            }
+        }
+        _ => Err(format!("unsupported Zod constructor `{callee}`")),
+    }
+}
+
+fn is_ident_expr(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty() && is_ident_start_byte(b[0]) && b.iter().copied().all(is_ident_byte)
+}
+
+fn split_top_level_bytes(src: &str, sep: u8) -> Vec<&str> {
+    let (bytes, mut parts, mut d, mut start, mut pos) = (
+        src.as_bytes(),
+        Vec::new(),
+        TsDelims::default(),
+        0usize,
+        0usize,
+    );
+    while pos < bytes.len() {
+        let next = skip_ts_non_code(bytes, pos);
+        if next > pos {
+            pos = next;
+            continue;
+        }
+        if bytes[pos] == sep && d.is_top(true) {
+            parts.push(&src[start..pos]);
+            start = pos + 1;
+        } else {
+            let _ = d.step(bytes, pos, true);
+        }
+        pos += 1;
+    }
+    parts.push(&src[start..]);
+    parts
+}
+
+fn parse_hand_constant_depth(src: &str, symbol: &str, depth: usize) -> Result<GenConst, String> {
+    if depth > 4 {
+        return Err(format!("constant recursion limit at `{symbol}`"));
+    }
     let init = find_export_const_init(src, symbol)?;
     let trimmed = init
         .trim()
         .strip_suffix("as const")
         .unwrap_or(init.trim())
         .trim();
-    parse_ts_const_expr(trimmed)
+    if let Ok(val) = parse_ts_const_expr(trimmed) {
+        return Ok(val);
+    }
+    for (op, is_sub) in [(" - ", true), (" + ", false)] {
+        if let Some((lhs_raw, rhs_raw)) = trimmed.split_once(op) {
+            let lhs = resolve_hand_uint_atom(src, lhs_raw.trim(), depth + 1)?;
+            let rhs = resolve_hand_uint_atom(src, rhs_raw.trim(), depth + 1)?;
+            let res = if is_sub {
+                lhs.checked_sub(rhs)
+            } else {
+                lhs.checked_add(rhs)
+            };
+            return res
+                .map(GenConst::UInt)
+                .ok_or_else(|| format!("arithmetic error in `{trimmed}`"));
+        }
+    }
+    Err(format!("unsupported constant expression `{trimmed}`"))
+}
+
+fn resolve_hand_uint_atom(src: &str, atom: &str, depth: usize) -> Result<u64, String> {
+    if let Ok(n) = atom
+        .chars()
+        .filter(|c| *c != '_')
+        .collect::<String>()
+        .parse::<u64>()
+    {
+        return Ok(n);
+    }
+    if is_ident_expr(atom)
+        && let GenConst::UInt(n) = parse_hand_constant_depth(src, atom, depth)?
+    {
+        return Ok(n);
+    }
+    Err(format!("invalid numeric operand `{atom}`"))
 }
 
 fn find_export_const_init<'a>(src: &'a str, symbol: &str) -> Result<&'a str, String> {
-    let bytes = src.as_bytes();
-    let mut pos = 0usize;
+    let (bytes, mut pos) = (src.as_bytes(), 0usize);
     while pos < bytes.len() {
-        pos = skip_ts_non_code(bytes, pos);
-        if pos >= bytes.len() {
-            break;
+        let next = skip_ts_non_code(bytes, pos);
+        if next > pos {
+            pos = next;
+            continue;
         }
-        if is_ident_start_byte(bytes[pos]) && is_word_boundary_before(bytes, pos) {
+        if is_ident_start_byte(bytes[pos]) && (pos == 0 || !is_ident_byte(bytes[pos - 1])) {
             let end = scan_ident_end(bytes, pos);
-            if &src[pos..end] == "export" {
-                let mut cur = skip_ts_ws_comments(bytes, end);
-                if cur < bytes.len() && is_ident_start_byte(bytes[cur]) {
-                    let kw_end = scan_ident_end(bytes, cur);
-                    if &src[cur..kw_end] == "const" {
-                        cur = skip_ts_ws_comments(bytes, kw_end);
-                        if cur < bytes.len() && is_ident_start_byte(bytes[cur]) {
-                            let name_end = scan_ident_end(bytes, cur);
-                            if &src[cur..name_end] == symbol {
-                                let after_name = skip_ts_ws_comments(bytes, name_end);
-                                let eq_pos = if bytes.get(after_name) == Some(&b':') {
-                                    find_top_level_char(bytes, after_name + 1, b'=')
-                                } else {
-                                    (bytes.get(after_name) == Some(&b'=')).then_some(after_name)
-                                };
-                                if let Some(eq) = eq_pos {
-                                    let val_start = skip_ts_ws_comments(bytes, eq + 1);
-                                    let stmt_end = find_ts_stmt_end(bytes, val_start)?;
-                                    return Ok(src[val_start..stmt_end].trim());
-                                }
-                            }
-                        }
-                    }
+            if &src[pos..end] == "export"
+                && let Some(c1) = next_ident_at(src, bytes, end, "const")
+                && let Some(c2) = next_ident_at(src, bytes, c1, symbol)
+            {
+                let after = skip_ts_ws_comments(bytes, c2);
+                let eq = if bytes.get(after) == Some(&b':') {
+                    find_top_level_char(bytes, after + 1, b'=')
+                } else {
+                    (bytes.get(after) == Some(&b'=')).then_some(after)
+                };
+                if let Some(eq_pos) = eq {
+                    let start = skip_ts_ws_comments(bytes, eq_pos + 1);
+                    let stmt_end = find_top_level_stop(bytes, start, b";", false)?
+                        .ok_or_else(|| "unterminated export const statement".to_string())?;
+                    return Ok(src[start..stmt_end].trim());
                 }
             }
             pos = end;
@@ -634,61 +1071,48 @@ fn find_export_const_init<'a>(src: &'a str, symbol: &str) -> Result<&'a str, Str
     Err(format!("missing `export const {symbol}`"))
 }
 
+fn next_ident_at(src: &str, bytes: &[u8], pos: usize, expected: &str) -> Option<usize> {
+    let cur = skip_ts_ws_comments(bytes, pos);
+    if cur < bytes.len() && is_ident_start_byte(bytes[cur]) {
+        let end = scan_ident_end(bytes, cur);
+        (&src[cur..end] == expected).then_some(end)
+    } else {
+        None
+    }
+}
+
 fn parse_ts_const_expr(expr: &str) -> Result<GenConst, String> {
     let trimmed = expr.trim();
-    if let Some(first) = trimmed.as_bytes().first().copied() {
-        if matches!(first, b'"' | b'\'') {
-            let (s, next) = parse_ts_string_literal(trimmed, 0)?;
-            if skip_ts_ws_comments(trimmed.as_bytes(), next) == trimmed.len() {
-                return Ok(GenConst::Str(s));
-            }
-            return Err(format!("trailing tokens in string constant `{trimmed}`"));
-        }
-        if first == b'[' {
-            return Ok(GenConst::StrArray(parse_ts_string_array_expr(trimmed)?));
-        }
-        if first.is_ascii_digit() {
+    match trimmed.as_bytes().first().copied() {
+        Some(b'"' | b'\'') => Ok(GenConst::Str(parse_exact_string_literal(trimmed, trimmed)?)),
+        Some(b'[') => Ok(GenConst::StrArray(parse_ts_string_array_expr(trimmed)?)),
+        Some(b) if b.is_ascii_digit() => {
             let clean: String = trimmed.chars().filter(|c| *c != '_').collect();
-            if let Ok(n) = clean.parse::<u64>() {
-                return Ok(GenConst::UInt(n));
-            }
+            clean
+                .parse::<u64>()
+                .map(GenConst::UInt)
+                .map_err(|_| format!("unsupported constant `{trimmed}`"))
         }
+        _ => Err(format!("unsupported constant expression `{trimmed}`")),
     }
-    Err(format!("unsupported constant expression `{trimmed}`"))
 }
 
 fn parse_ts_string_array_expr(expr: &str) -> Result<Vec<String>, String> {
-    let bytes = expr.as_bytes();
-    let open = skip_ts_ws_comments(bytes, 0);
-    if bytes.get(open) != Some(&b'[') {
-        return Err("expected `[` for string array".to_string());
-    }
-    let close =
-        find_matching_delim(bytes, open, b'[', b']').ok_or("unclosed `[` in string array")?;
-    let mut out = Vec::new();
-    let mut pos = skip_ts_ws_comments(bytes, open + 1);
-    while pos < close {
-        if bytes[pos] == b',' {
-            pos = skip_ts_ws_comments(bytes, pos + 1);
-            continue;
-        }
-        let (item, next) = parse_ts_string_literal(expr, pos)?;
-        out.push(item);
-        pos = skip_ts_ws_comments(bytes, next);
-        if pos < close && bytes[pos] != b',' {
-            return Err("expected `,` between array items".to_string());
-        }
-        if pos < close {
-            pos = skip_ts_ws_comments(bytes, pos + 1);
-        }
-    }
-    Ok(out)
+    let inner = strip_delimited(expr, b'[', b']', "string array")?;
+    split_top_level_bytes(inner, b',')
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| parse_exact_string_literal(s, "string array"))
+        .collect()
 }
 
-fn parse_ts_object_key_names(inner: &str) -> Result<BTreeSet<String>, String> {
-    let bytes = inner.as_bytes();
-    let mut out = BTreeSet::new();
-    let mut pos = skip_ts_ws_comments(bytes, 0);
+fn parse_ts_object_raw_props(inner: &str) -> Result<BTreeMap<String, (bool, String)>, String> {
+    let (bytes, mut out, mut pos) = (
+        inner.as_bytes(),
+        BTreeMap::new(),
+        skip_ts_ws_comments(inner.as_bytes(), 0),
+    );
     while pos < bytes.len() {
         let key = if matches!(bytes[pos], b'"' | b'\'') {
             let (s, next) = parse_ts_string_literal(inner, pos)?;
@@ -700,110 +1124,83 @@ fn parse_ts_object_key_names(inner: &str) -> Result<BTreeSet<String>, String> {
             pos = end;
             s
         } else {
-            return Err(format!("expected object property key near byte {pos}"));
+            return Err(format!("expected property key near byte {pos}"));
         };
-
         pos = skip_ts_ws_comments(bytes, pos);
-        if bytes.get(pos) == Some(&b'?') {
+        let optional = bytes.get(pos) == Some(&b'?');
+        if optional {
             pos = skip_ts_ws_comments(bytes, pos + 1);
         }
         if bytes.get(pos) != Some(&b':') {
-            return Err(format!("expected `:` after object key `{key}`"));
+            return Err(format!("expected `:` after `{key}`"));
         }
         let val_start = skip_ts_ws_comments(bytes, pos + 1);
-        let prop_end = find_top_level_prop_end(bytes, val_start)?;
-        out.insert(key);
+        let prop_end = find_top_level_stop(bytes, val_start, b"},;", true)?.unwrap_or(bytes.len());
+        out.insert(
+            key,
+            (optional, inner[val_start..prop_end].trim().to_string()),
+        );
         pos = if matches!(bytes.get(prop_end), Some(b',' | b';')) {
             skip_ts_ws_comments(bytes, prop_end + 1)
         } else {
             prop_end
         };
     }
-    if out.is_empty() {
-        return Err("empty object schema".to_string());
-    }
-    Ok(out)
+    (!out.is_empty())
+        .then_some(out)
+        .ok_or_else(|| "empty object schema".to_string())
 }
 
-fn find_top_level_prop_end(bytes: &[u8], mut pos: usize) -> Result<usize, String> {
-    let (mut brace, mut paren, mut bracket) = (0usize, 0usize, 0usize);
+fn find_top_level_stop(
+    bytes: &[u8],
+    mut pos: usize,
+    stops: &[u8],
+    check_bal: bool,
+) -> Result<Option<usize>, String> {
+    let mut d = TsDelims::default();
     while pos < bytes.len() {
         let next = skip_ts_non_code(bytes, pos);
         if next > pos {
             pos = next;
             continue;
         }
-        match bytes[pos] {
-            b'{' => brace += 1,
-            b'}' if brace == 0 && paren == 0 && bracket == 0 => return Ok(pos),
-            b'}' => brace = brace.saturating_sub(1),
-            b'(' => paren += 1,
-            b')' if paren == 0 => return Err("unbalanced `)` inside property type".to_string()),
-            b')' => paren -= 1,
-            b'[' => bracket += 1,
-            b']' if bracket == 0 => return Err("unbalanced `]` inside property type".to_string()),
-            b']' => bracket -= 1,
-            b',' | b';' if brace == 0 && paren == 0 && bracket == 0 => return Ok(pos),
-            _ => {}
+        if d.is_top(false) && stops.contains(&bytes[pos]) {
+            return Ok(Some(pos));
+        }
+        let res = d.step(bytes, pos, false);
+        if check_bal {
+            res?;
         }
         pos += 1;
     }
-    if brace != 0 || paren != 0 || bracket != 0 {
-        return Err("unclosed delimiter inside object property".to_string());
+    if check_bal && !d.is_top(false) {
+        return Err("unclosed delimiter inside property".to_string());
     }
-    Ok(bytes.len())
+    Ok(None)
 }
 
 fn find_top_level_char(bytes: &[u8], mut pos: usize, target: u8) -> Option<usize> {
-    let (mut brace, mut paren, mut bracket, mut angle) = (0usize, 0usize, 0usize, 0usize);
+    let mut d = TsDelims::default();
     while pos < bytes.len() {
         let next = skip_ts_non_code(bytes, pos);
         if next > pos {
             pos = next;
             continue;
         }
-        let ch = bytes[pos];
-        if ch == target && brace == 0 && paren == 0 && bracket == 0 && angle == 0 {
+        if bytes[pos] == b'=' && bytes.get(pos + 1) == Some(&b'>') {
+            pos += 2;
+            continue;
+        }
+        if bytes[pos] == target && d.is_top(true) {
             return Some(pos);
         }
-        match ch {
-            b'{' => brace += 1,
-            b'}' => brace = brace.saturating_sub(1),
-            b'(' => paren += 1,
-            b')' => paren = paren.saturating_sub(1),
-            b'[' => bracket += 1,
-            b']' => bracket = bracket.saturating_sub(1),
-            b'<' => angle += 1,
-            b'>' if !(pos > 0 && bytes[pos - 1] == b'=') => angle = angle.saturating_sub(1),
-            b';' if brace == 0 && paren == 0 && bracket == 0 => return None,
-            _ => {}
+        if bytes[pos] == b';' && d.is_top(false) {
+            return None;
         }
+        let _ = d.step(bytes, pos, true);
         pos += 1;
     }
     None
-}
-
-fn find_ts_stmt_end(bytes: &[u8], mut pos: usize) -> Result<usize, String> {
-    let (mut brace, mut paren, mut bracket) = (0usize, 0usize, 0usize);
-    while pos < bytes.len() {
-        let next = skip_ts_non_code(bytes, pos);
-        if next > pos {
-            pos = next;
-            continue;
-        }
-        match bytes[pos] {
-            b'{' => brace += 1,
-            b'}' => brace = brace.saturating_sub(1),
-            b'(' => paren += 1,
-            b')' => paren = paren.saturating_sub(1),
-            b'[' => bracket += 1,
-            b']' => bracket = bracket.saturating_sub(1),
-            b';' if brace == 0 && paren == 0 && bracket == 0 => return Ok(pos),
-            _ => {}
-        }
-        pos += 1;
-    }
-    Err("unterminated export const statement".to_string())
 }
 
 fn parse_ts_string_literal(src: &str, start: usize) -> Result<(String, usize), String> {
@@ -862,23 +1259,19 @@ fn skip_ts_non_code(bytes: &[u8], pos: usize) -> usize {
 
 fn skip_ts_comment(bytes: &[u8], pos: usize) -> Option<usize> {
     if bytes[pos..].starts_with(b"//") {
-        let mut idx = pos + 2;
-        while idx < bytes.len() && bytes[idx] != b'\n' {
-            idx += 1;
-        }
-        return Some(idx);
+        return Some(
+            pos + bytes[pos..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .unwrap_or(bytes.len() - pos),
+        );
     }
-    if bytes[pos..].starts_with(b"/*") {
-        let mut idx = pos + 2;
-        while idx + 1 < bytes.len() {
-            if bytes[idx..].starts_with(b"*/") {
-                return Some(idx + 2);
-            }
-            idx += 1;
-        }
-        return Some(bytes.len());
-    }
-    None
+    bytes[pos..].starts_with(b"/*").then(|| {
+        pos + bytes[pos + 2..]
+            .windows(2)
+            .position(|w| w == b"*/")
+            .map_or(bytes.len() - pos, |i| i + 4)
+    })
 }
 
 fn scan_quoted_end(bytes: &[u8], mut idx: usize, quote: u8) -> usize {
@@ -926,10 +1319,6 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
-fn is_word_boundary_before(bytes: &[u8], pos: usize) -> bool {
-    pos == 0 || !is_ident_byte(bytes[pos - 1])
-}
-
 fn scan_ident_end(bytes: &[u8], start: usize) -> usize {
     let mut pos = start + 1;
     while pos < bytes.len() && is_ident_byte(bytes[pos]) {
@@ -939,7 +1328,13 @@ fn scan_ident_end(bytes: &[u8], start: usize) -> usize {
 }
 
 fn read_safe_repo_file(canon_root: &Path, repo_root: &Path, rel: &str) -> Result<String, String> {
-    if !is_safe_rel_path(rel) {
+    let safe = !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.contains('\\')
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)));
+    if !safe {
         return Err(format!("unsafe relative path `{rel}`"));
     }
     let joined = repo_root.join(rel);
@@ -955,60 +1350,50 @@ fn read_safe_repo_file(canon_root: &Path, repo_root: &Path, rel: &str) -> Result
     fs::read_to_string(&canon_file).map_err(|e| format!("read failed: {e}"))
 }
 
-fn is_safe_rel_path(rel: &str) -> bool {
-    !rel.is_empty()
-        && !rel.starts_with('/')
-        && !rel.contains('\\')
-        && Path::new(rel)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-}
-
-fn parse_g_id_num(s: &str) -> Option<u64> {
-    let digits = s.strip_prefix("G2-")?;
-    (digits.len() >= 3 && digits.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| digits.parse::<u64>().ok())
-        .flatten()
-}
-
 fn parse_pending_list(raw: &str, label: &str, errors: &mut Vec<String>) -> Vec<PendingEntry> {
-    let mut entries = Vec::new();
-    let mut seen_ids = BTreeSet::new();
-    let mut prev_num: Option<(u64, String)> = None;
-    for (idx, raw_line) in raw.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let line_no = idx + 1;
+    let (mut entries, mut seen_ids, mut seen_nums, mut prev_num) = (
+        Vec::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        None::<(u64, String)>,
+    );
+    for (idx, line) in raw
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l.trim()))
+        .filter(|(_, l)| !l.is_empty())
+    {
         let cols: Vec<&str> = line.split('\t').collect();
         if cols.len() != 3 || cols.iter().any(|c| c.trim().is_empty()) {
-            errors.push(format!("{label}:{line_no}: expected 3 non-empty tab-separated columns (G2-NNN<TAB>drift_key<TAB>reason)"));
-            continue;
-        }
-        let (g_id, drift_key, reason) = (cols[0].trim(), cols[1].trim(), cols[2].trim());
-        let Some(num) = parse_g_id_num(g_id) else {
             errors.push(format!(
-                "{label}:{line_no}: invalid pending ID `{g_id}` (expected G2-NNN)"
+                "{label}:{idx}: expected 3 non-empty tab-separated columns"
             ));
             continue;
+        }
+        let (g_id, drift_key) = (cols[0].trim(), cols[1].trim());
+        let Some(num) = g_id
+            .strip_prefix("G2-")
+            .filter(|d| d.len() >= 3 && d.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|d| d.parse::<u64>().ok())
+        else {
+            errors.push(format!("{label}:{idx}: invalid pending ID `{g_id}`"));
+            continue;
         };
-        if !seen_ids.insert(g_id.to_string()) {
-            errors.push(format!("{label}:{line_no}: duplicate pending ID `{g_id}`"));
+        if !seen_ids.insert(g_id.to_string()) || !seen_nums.insert(num) {
+            errors.push(format!("{label}:{idx}: duplicate pending ID `{g_id}`"));
             continue;
         }
         if let Some((prev_n, prev_id)) = prev_num.as_ref()
-            && num < *prev_n
+            && num <= *prev_n
         {
             errors.push(format!(
-                "{label}:{line_no}: pending IDs must be sorted (`{g_id}` follows `{prev_id}`)"
+                "{label}:{idx}: `{g_id}` must sort after `{prev_id}`"
             ));
         }
         prev_num = Some((num, g_id.to_string()));
         entries.push(PendingEntry {
             g_id: g_id.to_string(),
             drift_key: drift_key.to_string(),
-            reason: reason.to_string(),
         });
     }
     entries
@@ -1052,30 +1437,29 @@ fn check_shrink_only_against_base(
         return None;
     }
     let rev_arg = format!("{base_ref}^{{commit}}");
+    let ctx = format!("invalid git base ref `{base_ref}`");
     let base_sha = run_git_stdout(
         repo_root,
         &["rev-parse", "--verify", "--end-of-options", &rev_arg],
-        &format!("invalid git base ref `{base_ref}`"),
+        &ctx,
         errors,
     )?
     .trim()
     .to_string();
-
     let tree_stdout = run_git_stdout(
         repo_root,
         &["ls-tree", "--name-only", &base_sha, "--", PENDING_PATH],
-        &format!("failed to inspect base tree `{base_sha}`"),
+        "inspect base tree",
         errors,
     )?;
     if !tree_stdout.lines().any(|line| line.trim() == PENDING_PATH) {
         return None;
     }
-
     let spec = format!("{base_sha}:{PENDING_PATH}");
     let raw_base = run_git_stdout(
         repo_root,
         &["show", &spec],
-        &format!("failed to read `{spec}`"),
+        &format!("read `{spec}`"),
         errors,
     )?;
     let base_entries = parse_pending_list(&raw_base, &spec, errors);
@@ -1083,15 +1467,10 @@ fn check_shrink_only_against_base(
         .iter()
         .map(|i| (i.g_id.clone(), i.drift_key.clone()))
         .collect();
-
     for (g_id, drift_key) in current_map {
         match base_map.get(g_id) {
-            None => errors.push(format!(
-                "shrink-only violation against `{base_ref}`: new pending ID `{g_id}` (`{drift_key}`) added in {PENDING_PATH}"
-            )),
-            Some(base_key) if base_key != drift_key => errors.push(format!(
-                "shrink-only violation against `{base_ref}`: pending ID `{g_id}` changed key from `{base_key}` to `{drift_key}`"
-            )),
+            None => errors.push(format!("shrink-only violation against `{base_ref}`: new pending ID `{g_id}` (`{drift_key}`) added in {PENDING_PATH}")),
+            Some(base_key) if base_key != drift_key => errors.push(format!("shrink-only violation against `{base_ref}`: pending ID `{g_id}` changed key from `{base_key}` to `{drift_key}`")),
             Some(_) => {}
         }
     }

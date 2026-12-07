@@ -88,7 +88,7 @@ fn live_workspace_contract_parity_gate_passes() {
     let root = workspace_root();
     let report = check_repo(&root, None);
     assert!(report.ok, "expected pass, errors: {:?}", report.errors);
-    assert_eq!(report.checked_symbols, 20);
+    assert_eq!(report.checked_symbols, 24);
     assert_eq!(report.drift_count, 2);
     assert_eq!(report.pending_count, 2);
     assert!(report.unallowed_drifts.is_empty());
@@ -112,7 +112,7 @@ fn cli_json_and_bad_flags_handled() {
     assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
     let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
     assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["checkedSymbols"], 20);
+    assert_eq!(parsed["checkedSymbols"], 24);
     assert_eq!(parsed["pendingCount"], 2);
 
     let mut help_out = Vec::new();
@@ -330,4 +330,153 @@ fn disable_to_fail_shrink_only_and_base_ref_guard() {
     assert!(shrunk.ok, "errors: {:?}", shrunk.errors);
     assert_eq!(shrunk.pending_count, 1);
     assert_eq!(shrunk.base_pending_count, Some(2));
+}
+
+#[test]
+fn r1_field_shape_and_literal_drift_rejected() {
+    let tmp = TempDir::new("r1-shape");
+    stage_live_copy(&tmp.path);
+    let host_mode = tmp.path.join(HAND_CONTRACTS_DIR).join("host-mode.ts");
+    let orig = fs::read_to_string(&host_mode).expect("read host-mode");
+    let mutated = orig
+        .replace(
+            "  headlessHost: z.boolean(),",
+            "  headlessHost: z.boolean().nullable().optional(),",
+        )
+        .replace("  ok: z.literal(true),", "  ok: z.boolean(),");
+    assert_ne!(mutated, orig);
+    fs::write(&host_mode, mutated).expect("write mutated");
+
+    let r = check_repo(&tmp.path, None);
+    assert!(!r.ok);
+    assert!(
+        r.unallowed_drifts
+            .contains(&"host-mode.ts:HostStatusResponse:field_mismatch:headlessHost".to_string()),
+        "{:?}",
+        r.unallowed_drifts
+    );
+    assert!(
+        r.unallowed_drifts
+            .contains(&"host-mode.ts:HostResumeResponse:field_mismatch:ok".to_string()),
+        "{:?}",
+        r.unallowed_drifts
+    );
+}
+
+#[test]
+fn r1_capability_union_and_nested_error_body_checked() {
+    let tmp = TempDir::new("r1-cap-union");
+    stage_live_copy(&tmp.path);
+    let cap = tmp.path.join(HAND_CONTRACTS_DIR).join("capabilities.ts");
+    let orig = fs::read_to_string(&cap).expect("read capabilities");
+    let mutated = orig
+        .replace(
+            "reason: CapabilityUnavailableReason }),",
+            "reason: CapabilityUnavailableReason.optional() }),",
+        )
+        .replace(
+            "    reason: CapabilityUnavailableReason,",
+            "    reason: z.string(),",
+        );
+    assert_ne!(mutated, orig);
+    fs::write(&cap, mutated).expect("write mutated");
+
+    let r = check_repo(&tmp.path, None);
+    assert!(!r.ok);
+    assert!(
+        r.unallowed_drifts.contains(
+            &"capabilities.ts:CapabilityState.unavailable:field_mismatch:reason".to_string()
+        ),
+        "{:?}",
+        r.unallowed_drifts
+    );
+    assert!(
+        r.unallowed_drifts.contains(
+            &"capabilities.ts:CapabilityUnavailableErrorBody:field_mismatch:reason".to_string()
+        ),
+        "{:?}",
+        r.unallowed_drifts
+    );
+}
+
+#[test]
+fn r1_checks_and_input_consts_plus_chain_arrow_and_pending_collision_rejected() {
+    let tmp = TempDir::new("r1-misc");
+    stage_live_copy(&tmp.path);
+    let checks = tmp.path.join(HAND_CONTRACTS_DIR).join("checks.ts");
+    let checks_orig = fs::read_to_string(&checks).expect("read checks");
+    fs::write(
+        &checks,
+        checks_orig.replace("MAX_REVIEW_ROUNDS - 1", "MAX_REVIEW_ROUNDS + 1"),
+    )
+    .expect("mutate checks");
+    let r_checks = check_repo(&tmp.path, None);
+    assert!(!r_checks.ok);
+    assert!(
+        r_checks
+            .unallowed_drifts
+            .contains(&"checks.ts:MAX_FACTORY_FIX_ATTEMPTS:const_mismatch:4".to_string()),
+        "{:?}",
+        r_checks.unallowed_drifts
+    );
+    fs::write(&checks, checks_orig).expect("restore checks");
+
+    let input = tmp.path.join(HAND_CONTRACTS_DIR).join("input.ts");
+    let input_orig = fs::read_to_string(&input).expect("read input");
+    fs::write(
+        &input,
+        format!(
+            "export const HelperFn: (x: number) => void = () => {{}};\n{}",
+            input_orig.replace("= 4;", "= 12;")
+        ),
+    )
+    .expect("mutate input");
+    let r_input = check_repo(&tmp.path, None);
+    assert!(!r_input.ok);
+    assert!(
+        r_input
+            .unallowed_drifts
+            .contains(&"input.ts:MAX_ATTACHMENTS_PER_MESSAGE:const_mismatch:12".to_string()),
+        "{:?}",
+        r_input.unallowed_drifts
+    );
+    fs::write(&input, input_orig).expect("restore input");
+
+    let host_mode = tmp.path.join(HAND_CONTRACTS_DIR).join("host-mode.ts");
+    let hm_orig = fs::read_to_string(&host_mode).expect("read host-mode");
+    let mutated_extend = hm_orig.replace(
+        "  restarting: z.literal(true),\n});",
+        "  restarting: z.literal(true),\n}).extend({ extra: z.string() });",
+    );
+    assert_ne!(mutated_extend, hm_orig);
+    fs::write(&host_mode, mutated_extend).expect("mutate extend");
+    let r_extend = check_repo(&tmp.path, None);
+    assert!(!r_extend.ok);
+    assert!(
+        r_extend
+            .errors
+            .iter()
+            .any(|e| e.contains("trailing expression")),
+        "{:?}",
+        r_extend.errors
+    );
+    fs::write(&host_mode, hm_orig).expect("restore host-mode");
+
+    let pending = tmp.path.join(PENDING_PATH);
+    let p_orig = fs::read_to_string(&pending).expect("read pending");
+    fs::write(
+        &pending,
+        format!("{p_orig}G2-0001\thost-mode.ts:HostMode:extra:x\tdup\n"),
+    )
+    .expect("write collision");
+    let r_coll = check_repo(&tmp.path, None);
+    assert!(!r_coll.ok);
+    assert!(
+        r_coll
+            .errors
+            .iter()
+            .any(|e| e.contains("duplicate pending ID `G2-0001`")),
+        "{:?}",
+        r_coll.errors
+    );
 }
