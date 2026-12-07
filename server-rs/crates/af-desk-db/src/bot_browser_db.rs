@@ -61,7 +61,7 @@ impl DeskDb {
         })
     }
 
-    pub fn get_bot_run_state(
+    pub fn get_bot_browser_run_wall_state(
         &self,
         bot_id: &str,
         run_id: &str,

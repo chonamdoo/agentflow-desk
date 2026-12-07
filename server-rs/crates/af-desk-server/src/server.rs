@@ -2779,6 +2779,12 @@ async fn handle_http_request(
                 drain_early_body(&parts.headers, body).await;
                 ctx.chunk_watch.prune_before(req_id + 1);
                 if is_ws_upgrade {
+                    if resp.status() == StatusCode::FORBIDDEN {
+                        return Ok(ws_capability_rejected_response(
+                            boxed_response(resp),
+                            is_head,
+                        ));
+                    }
                     return Ok(ws_rejected_response(boxed_response(resp), is_head));
                 }
                 return Ok(finalize_local_response(resp, is_head));

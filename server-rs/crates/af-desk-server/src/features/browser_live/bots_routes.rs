@@ -317,7 +317,11 @@ async fn handle_action(
     let run_state = if let Some(ref rid) = run_id {
         let b_clone = policy.bot_id.clone();
         let r_clone = rid.clone();
-        match run_db(ctx.db, move |db| db.get_bot_run_state(&b_clone, &r_clone)).await {
+        match run_db(ctx.db, move |db| {
+            db.get_bot_browser_run_wall_state(&b_clone, &r_clone)
+        })
+        .await
+        {
             Ok(row) => Some(row.state),
             Err(err) => return db_error_response(err, b1),
         }
