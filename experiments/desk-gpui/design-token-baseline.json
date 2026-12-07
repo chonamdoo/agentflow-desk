@@ -4,7 +4,7 @@
     "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/mod.rs": { "P1": 120, "P2": 0, "P3": 0, "P4": 397 },
     "experiments/desk-gpui/crates/desk-gpui/src/add_project_modal.rs": { "P1": 28, "P2": 0, "P3": 0, "P4": 55 },
     "experiments/desk-gpui/crates/desk-gpui/src/agent_config_pane.rs": { "P1": 247, "P2": 26, "P3": 0, "P4": 1 },
-    "experiments/desk-gpui/crates/desk-gpui/src/automations_pane.rs": { "P1": 101, "P2": 0, "P3": 0, "P4": 0 },
+    "experiments/desk-gpui/crates/desk-gpui/src/automations_pane.rs": { "P1": 111, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/banners.rs": { "P1": 93, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/bot_avatars.rs": { "P1": 4, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/bot_import_views.rs": { "P1": 16, "P2": 0, "P3": 0, "P4": 56 },

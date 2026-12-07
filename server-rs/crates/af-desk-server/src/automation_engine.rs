@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,17 +8,25 @@ use std::time::Duration;
 use af_desk_db::write::{AutomationRunSpec, now_millis};
 use af_desk_db::write_sessions::TurnEffortPatch;
 use af_desk_db::{AutomationRecord, AutomationRunRecord, DbError, DeskDb};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, watch};
+use url::Url;
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::power_gate::PowerGate;
+use crate::qa_browser::policy::decode_base64;
 use crate::routes_batch3::Batch3State;
 use crate::schedule::{ParsedCron, resolve_timezone_offset};
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn, spawn_session_turn};
 
 const AUTOMATION_SCHEDULER_TICK_SECS: u64 = 15;
 const RUN_WATCHER_TIMEOUT_SECS: u64 = 600;
+const MAX_IMPORT_ITEMS: usize = 200;
+const MAX_IMPORT_FILES: usize = 50;
+const MAX_IMPORT_FILE_CHARS: usize = 128 * 1024;
+const MAX_IMPORT_TOTAL_CHARS: usize = 1024 * 1024;
+const MAX_IMPORT_ZIP_BYTES: usize = 1024 * 1024;
+const MAX_IMPORT_ZIP_ENTRIES: usize = 200;
 
 #[derive(Clone)]
 pub struct AutomationRuntime {
@@ -74,21 +82,21 @@ pub enum ManualRunOutcome {
     },
 }
 
-pub fn jstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+fn jstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k)
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
-pub fn bad_db(code: &'static str, msg: impl Into<String>) -> DbError {
+fn bad_db(code: &'static str, msg: impl Into<String>) -> DbError {
     DbError::InvalidInput {
         code,
         message: msg.into(),
     }
 }
 
-pub fn slugify(raw: &str) -> String {
+fn slugify(raw: &str) -> String {
     let mut out = String::new();
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() {
@@ -105,7 +113,7 @@ pub fn slugify(raw: &str) -> String {
     }
 }
 
-pub fn is_valid_work_key(wk: &str) -> bool {
+fn is_valid_work_key(wk: &str) -> bool {
     wk.len() <= 200
         && wk.split_once(':').is_some_and(|(p, r)| {
             !r.trim().is_empty()
@@ -115,7 +123,7 @@ pub fn is_valid_work_key(wk: &str) -> bool {
         })
 }
 
-pub fn default_guards_value(overrides: Option<&Value>) -> Value {
+fn default_guards_value(overrides: Option<&Value>) -> Value {
     let mut base = json!({
         "overlapPolicy": "skip-if-running",
         "maxConcurrent": 1,
@@ -181,10 +189,7 @@ pub fn normalize_trigger_for_contract(trigger: &Value) -> Value {
             out
         }
         "event" => {
-            let mut out = json!({
-                "type": "event",
-                "event": jstr(trigger, "event").unwrap_or("session.finished"),
-            });
+            let mut out = json!({ "type": "event", "event": jstr(trigger, "event").unwrap_or("session.finished") });
             if let Some(f) = trigger.get("filter").filter(|v| v.is_object()) {
                 out["filter"] = f.clone();
             }
@@ -196,10 +201,9 @@ pub fn normalize_trigger_for_contract(trigger: &Value) -> Value {
 
 fn normalize_action_for_contract(action: &Value, fallback_name: &str) -> Value {
     match jstr(action, "type").unwrap_or("start_session") {
-        "message_pm" => json!({
-            "type": "message_pm",
-            "message": jstr(action, "message").unwrap_or(fallback_name),
-        }),
+        "message_pm" => {
+            json!({ "type": "message_pm", "message": jstr(action, "message").unwrap_or(fallback_name) })
+        }
         "triage" => {
             let mut out = json!({ "type": "triage" });
             if let Some(p) = action.get("policy").filter(|v| v.is_object()) {
@@ -304,13 +308,7 @@ pub fn automation_to_list_item(
     if let Some(aa) = auto.approved_autonomy.as_deref() {
         auto_json["approvedAutonomy"] = json!(aa);
     }
-    json!({
-        "automation": auto_json,
-        "states": states,
-        "lastRun": last_run_val,
-        "path": Value::Null,
-        "readOnly": false,
-    })
+    json!({ "automation": auto_json, "states": states, "lastRun": last_run_val, "path": Value::Null, "readOnly": false })
 }
 
 pub fn build_automation_list_response(db: &DeskDb) -> Result<(usize, Vec<Value>), DbError> {
@@ -333,6 +331,604 @@ pub fn build_automation_list_response(db: &DeskDb) -> Result<(usize, Vec<Value>)
         ));
     }
     Ok((active, items))
+}
+
+pub fn is_sharing_source_payload(body: &Value) -> bool {
+    body.as_object().is_some_and(|o| {
+        ["source", "files", "zipBase64", "text"]
+            .iter()
+            .any(|k| o.contains_key(*k))
+    })
+}
+
+fn parse_yaml_scalar(raw: &str) -> Value {
+    let s = raw.trim();
+    if s.is_empty() || matches!(s, "null" | "~") {
+        return Value::Null;
+    }
+    if s == "true" || s == "false" {
+        return Value::Bool(s == "true");
+    }
+    if ((s.starts_with('{') && s.ends_with('}')) || (s.starts_with('[') && s.ends_with(']')))
+        && let Ok(v) = serde_json::from_str::<Value>(s)
+    {
+        return v;
+    }
+    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        return Value::String(
+            serde_json::from_str::<String>(s).unwrap_or_else(|_| s[1..s.len() - 1].into()),
+        );
+    }
+    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        return Value::String(s[1..s.len() - 1].replace("''", "'"));
+    }
+    s.parse::<i64>()
+        .map(|n| json!(n))
+        .or_else(|_| s.parse::<f64>().map(|f| json!(f)))
+        .unwrap_or_else(|_| json!(s))
+}
+
+fn parse_yaml_block(
+    lines: &[(usize, &str)],
+    idx: &mut usize,
+    min_indent: usize,
+) -> Result<Value, String> {
+    if *idx < lines.len() && (lines[*idx].1.starts_with("- ") || lines[*idx].1 == "-") {
+        let mut arr = Vec::new();
+        while *idx < lines.len() && lines[*idx].0 == min_indent {
+            let Some(rest) = lines[*idx].1.strip_prefix('-').map(str::trim) else {
+                break;
+            };
+            *idx += 1;
+            if rest.is_empty() && *idx < lines.len() && lines[*idx].0 > min_indent {
+                let next = lines[*idx].0;
+                arr.push(parse_yaml_block(lines, idx, next)?);
+            } else {
+                arr.push(parse_yaml_scalar(rest));
+            }
+        }
+        return Ok(Value::Array(arr));
+    }
+    let mut map = Map::new();
+    while *idx < lines.len() && lines[*idx].0 == min_indent {
+        let (k_raw, v_raw) = lines[*idx]
+            .1
+            .split_once(':')
+            .ok_or_else(|| format!("Invalid YAML line: {}", lines[*idx].1))?;
+        let key = k_raw
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_string();
+        if key.is_empty() {
+            return Err("Empty YAML key".to_string());
+        }
+        let val_str = v_raw.trim();
+        *idx += 1;
+        let val = if val_str.is_empty() && *idx < lines.len() && lines[*idx].0 > min_indent {
+            let next = lines[*idx].0;
+            parse_yaml_block(lines, idx, next)?
+        } else {
+            parse_yaml_scalar(val_str)
+        };
+        map.insert(key, val);
+    }
+    Ok(Value::Object(map))
+}
+
+fn parse_yaml_frontmatter(content: &str) -> Result<(Map<String, Value>, &str), String> {
+    let rest = content
+        .strip_prefix("---\r\n")
+        .or_else(|| content.strip_prefix("---\n"))
+        .ok_or_else(|| "Missing YAML frontmatter (the file must start with ---)".to_string())?;
+    let mut off = 0usize;
+    let mut found = None;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            found = Some((&rest[..off], &rest[off + line.len()..]));
+            break;
+        }
+        off += line.len();
+    }
+    let (yaml_str, body) = found
+        .or_else(|| (rest.trim_end_matches('\r') == "---").then_some(("", "")))
+        .ok_or_else(|| "Unclosed YAML frontmatter (missing closing ---)".to_string())?;
+    let lines: Vec<(usize, &str)> = yaml_str
+        .lines()
+        .filter_map(|raw| {
+            let s = raw.trim_end_matches('\r');
+            let t = s.trim();
+            (!t.is_empty() && !t.starts_with('#'))
+                .then_some((s.len() - s.trim_start_matches(' ').len(), t))
+        })
+        .collect();
+    if lines.is_empty() {
+        return Err("Empty YAML frontmatter".to_string());
+    }
+    let mut idx = 0usize;
+    let Value::Object(map) = parse_yaml_block(&lines, &mut idx, lines[0].0)? else {
+        return Err("Frontmatter must be a YAML mapping".to_string());
+    };
+    if idx < lines.len() {
+        return Err(format!(
+            "Unexpected YAML indentation near '{}'",
+            lines[idx].1
+        ));
+    }
+    Ok((map, body))
+}
+
+pub fn parse_markdown_automation_item(file_name: &str, content: &str) -> Value {
+    let fail = |msg: String| json!({ "fileName": file_name, "automation": Value::Null, "error": msg, "fullPermissions": false });
+    let (fm, body_raw) = match parse_yaml_frontmatter(content) {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    let fm_val = Value::Object(fm);
+    let Some(name) = jstr(&fm_val, "name").map(ToString::to_string) else {
+        return fail("name is required".to_string());
+    };
+    let trigger = match fm_val.get("trigger") {
+        Some(Value::String(s)) if s.trim() == "manual" => json!({ "type": "manual" }),
+        Some(t @ Value::Object(_)) => match jstr(t, "type").unwrap_or("") {
+            "cron" => {
+                let Some(expr) = jstr(t, "expression").or_else(|| jstr(t, "cron")) else {
+                    return fail("cron trigger requires expression".to_string());
+                };
+                if let Err(e) = ParsedCron::parse(expr) {
+                    return fail(format!("Invalid cron expression: {e}"));
+                }
+                let mut out = json!({ "type": "cron", "expression": expr });
+                if let Some(tz) = jstr(t, "timezone") {
+                    out["timezone"] = json!(tz);
+                }
+                out
+            }
+            "event" => {
+                let Some(ev) = jstr(t, "event") else {
+                    return fail("event trigger requires event".to_string());
+                };
+                let mut out = json!({ "type": "event", "event": ev });
+                if let Some(f) = t.get("filter").filter(|v| v.is_object()) {
+                    out["filter"] = f.clone();
+                }
+                out
+            }
+            "manual" => json!({ "type": "manual" }),
+            other => return fail(format!("Unsupported trigger type '{other}'")),
+        },
+        _ => return fail("trigger is required".to_string()),
+    };
+    let body = body_raw.trim();
+    let action_kind = fm_val
+        .get("action")
+        .and_then(|v| v.as_str().or_else(|| jstr(v, "type")))
+        .unwrap_or("start_session")
+        .trim();
+    let action = match action_kind {
+        "start_session" | "prompt" => {
+            if body.is_empty() {
+                return fail("The Markdown body (the prompt) is empty".to_string());
+            }
+            let mut act = json!({ "type": "start_session", "prompt": body });
+            for k in ["title", "provider", "model", "effort", "autonomy"] {
+                if let Some(v) = fm_val
+                    .get("action")
+                    .and_then(|a| jstr(a, k))
+                    .or_else(|| jstr(&fm_val, k))
+                {
+                    act[k] = json!(v);
+                }
+            }
+            act
+        }
+        "message_pm" => {
+            if body.is_empty() {
+                return fail("The Markdown body (the message) is empty".to_string());
+            }
+            json!({ "type": "message_pm", "message": body })
+        }
+        "triage" => {
+            let mut act = json!({ "type": "triage" });
+            if let Some(p) = fm_val.get("policy").filter(|v| v.is_object()) {
+                act["policy"] = p.clone();
+            }
+            if !body.is_empty() {
+                act["instructions"] = json!(body);
+            }
+            act
+        }
+        other => return fail(format!("Unsupported action '{other}'")),
+    };
+    let stem = file_name.rsplit_once('.').map_or(file_name, |(s, _)| s);
+    let work_key = match fm_val.get("workKey").and_then(Value::as_str).map(str::trim) {
+        Some(wk) if is_valid_work_key(wk) => wk.to_string(),
+        Some(bad) => return fail(format!("Invalid workKey '{bad}'")),
+        None => format!("automation:{}", slugify(stem)),
+    };
+    json!({
+        "fileName": file_name,
+        "automation": {
+            "name": name,
+            "description": jstr(&fm_val, "description"),
+            "trigger": trigger,
+            "action": action,
+            "guards": default_guards_value(fm_val.get("guards")),
+            "workKey": work_key,
+        },
+        "error": Value::Null,
+        "fullPermissions": jstr(&action, "autonomy") == Some("full"),
+    })
+}
+
+fn u16_le(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+fn u32_le(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+pub fn extract_zip_markdown_files(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
+    if bytes.len() > MAX_IMPORT_ZIP_BYTES {
+        return Err("Zip exceeds 1 MB limit".to_string());
+    }
+    let eocd = (bytes.len().saturating_sub(65_557)..=bytes.len().saturating_sub(22))
+        .rev()
+        .find(|&i| &bytes[i..i + 4] == b"PK\x05\x06")
+        .ok_or_else(|| "Invalid zip archive".to_string())?;
+    let entries = u16_le(bytes, eocd + 10) as usize;
+    if entries > MAX_IMPORT_ZIP_ENTRIES {
+        return Err(format!(
+            "Zip exceeds maximum of {MAX_IMPORT_ZIP_ENTRIES} entries"
+        ));
+    }
+    let (cd_size, cd_off) = (
+        u32_le(bytes, eocd + 12) as usize,
+        u32_le(bytes, eocd + 16) as usize,
+    );
+    if cd_off.saturating_add(cd_size) > bytes.len() {
+        return Err("Corrupt zip central directory".to_string());
+    }
+    let (mut cur, mut out) = (cd_off, Vec::new());
+    for _ in 0..entries {
+        if cur + 46 > cd_off + cd_size || &bytes[cur..cur + 4] != b"PK\x01\x02" {
+            return Err("Corrupt zip central header".to_string());
+        }
+        let (method, comp_size) = (u16_le(bytes, cur + 10), u32_le(bytes, cur + 20) as usize);
+        let (nl, el, cl) = (
+            u16_le(bytes, cur + 28) as usize,
+            u16_le(bytes, cur + 30) as usize,
+            u16_le(bytes, cur + 32) as usize,
+        );
+        let lfh_off = u32_le(bytes, cur + 42) as usize;
+        let name_end = cur + 46 + nl;
+        if name_end > bytes.len() {
+            return Err("Corrupt zip entry name".to_string());
+        }
+        let ename = String::from_utf8_lossy(&bytes[cur + 46..name_end]).into_owned();
+        cur = name_end + el + cl;
+        if ename.ends_with('/')
+            || ename.starts_with("__MACOSX/")
+            || !ename.to_ascii_lowercase().ends_with(".md")
+        {
+            continue;
+        }
+        if method != 0 {
+            return Err(
+                "Compressed zip entries are not supported; upload .md files or an uncompressed zip"
+                    .to_string(),
+            );
+        }
+        if lfh_off + 30 > bytes.len() || &bytes[lfh_off..lfh_off + 4] != b"PK\x03\x04" {
+            return Err("Corrupt zip local header".to_string());
+        }
+        let start = lfh_off
+            + 30
+            + u16_le(bytes, lfh_off + 26) as usize
+            + u16_le(bytes, lfh_off + 28) as usize;
+        let end = start.saturating_add(comp_size);
+        if end > bytes.len() {
+            return Err("Corrupt zip entry data".to_string());
+        }
+        let content = String::from_utf8(bytes[start..end].to_vec())
+            .map_err(|_| format!("Zip entry '{ename}' is not valid UTF-8"))?;
+        out.push((
+            ename.rsplit('/').next().unwrap_or(&ename).to_string(),
+            content,
+        ));
+    }
+    Ok(out)
+}
+
+pub fn extract_import_source_files(source: &Value) -> Result<Vec<(String, String)>, String> {
+    let mut raw = Vec::new();
+    if let Some(files) = source.get("files").and_then(Value::as_array) {
+        if files.len() > MAX_IMPORT_FILES {
+            return Err(format!("Cannot import more than {MAX_IMPORT_FILES} files"));
+        }
+        for (idx, f) in files.iter().enumerate() {
+            let name = jstr(f, "name")
+                .filter(|s| s.len() <= 255)
+                .ok_or_else(|| format!("Import file #{idx} requires a valid name"))?
+                .to_string();
+            let content = f
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("Import file '{name}' requires string content"))?
+                .to_string();
+            raw.push((name, content));
+        }
+    }
+    if let Some(zip_b64) = jstr(source, "zipBase64") {
+        let bytes =
+            decode_base64(zip_b64).ok_or_else(|| "Invalid zipBase64 payload".to_string())?;
+        raw.extend(extract_zip_markdown_files(&bytes)?);
+    }
+    if let Some(text) = jstr(source, "text") {
+        let hint = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("name:"))
+            .map(|s| s.trim().trim_matches('"').trim_matches('\''))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("pasted");
+        raw.push((
+            format!("{}.md", slugify(hint)),
+            source["text"].as_str().unwrap_or(text).to_string(),
+        ));
+    }
+    if raw.is_empty() {
+        return Err("Pass files, a zip or pasted text".to_string());
+    }
+    if raw.len() > MAX_IMPORT_FILES {
+        return Err(format!("Cannot import more than {MAX_IMPORT_FILES} files"));
+    }
+    let (mut total_chars, mut seen, mut out) =
+        (0usize, HashSet::new(), Vec::with_capacity(raw.len()));
+    for (name, content) in raw {
+        if content.len() > MAX_IMPORT_FILE_CHARS {
+            return Err(format!("File '{name}' exceeds 128 KB limit"));
+        }
+        total_chars = total_chars.saturating_add(content.len());
+        if total_chars > MAX_IMPORT_TOTAL_CHARS {
+            return Err("Import exceeds 1 MB total character limit".to_string());
+        }
+        let candidate = if seen.insert(name.clone()) {
+            name
+        } else {
+            let (stem, ext) = name
+                .rsplit_once('.')
+                .map_or((name.as_str(), ""), |(s, e)| (s, e));
+            let mut n = 2usize;
+            loop {
+                let next = if ext.is_empty() {
+                    format!("{stem} ({n})")
+                } else {
+                    format!("{stem} ({n}).{ext}")
+                };
+                if seen.insert(next.clone()) {
+                    break next;
+                }
+                n += 1;
+            }
+        };
+        out.push((candidate, content));
+    }
+    Ok(out)
+}
+
+pub fn preview_sharing_source(source: &Value) -> Result<Vec<Value>, String> {
+    Ok(extract_import_source_files(source)?
+        .into_iter()
+        .map(|(n, c)| parse_markdown_automation_item(&n, &c))
+        .collect())
+}
+
+pub fn import_sharing_source(
+    db: &DeskDb,
+    source: &Value,
+    project_id: Option<&str>,
+    select: Option<&[String]>,
+) -> Result<(Vec<Value>, Vec<Value>), DbError> {
+    let items = preview_sharing_source(source).map_err(|msg| bad_db("invalid_request", msg))?;
+    let target = match project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pid) => json!({ "type": "project", "projectId": pid }),
+        None => json!({ "type": "all_projects" }),
+    };
+    let (mut created, mut failed) = (Vec::new(), Vec::new());
+    for item in items {
+        let fname = item["fileName"].as_str().unwrap_or_default().to_string();
+        if let Some(sel) = select
+            && !sel.iter().any(|s| s == &fname)
+        {
+            continue;
+        }
+        if let Some(err) = item["error"].as_str() {
+            failed.push(json!({ "fileName": fname, "error": err }));
+            continue;
+        }
+        let d = &item["automation"];
+        let rec = db.create_automation(&json!({
+            "name": d["name"], "description": d["description"], "enabled": false,
+            "source": "database", "createdBy": "import", "trigger": d["trigger"],
+            "action": d["action"], "target": target, "guards": d["guards"], "workKey": d["workKey"],
+        }))?;
+        created.push(automation_to_list_item(db, &rec, None));
+    }
+    Ok((created, failed))
+}
+
+pub fn rewrite_automation_link_url(raw_url: &str) -> Result<(String, bool), String> {
+    let parsed = Url::parse(raw_url).map_err(|_| "Invalid URL".to_string())?;
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let segs: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    if host == "github.com" && segs.len() >= 5 && segs[2] == "blob" {
+        return Ok((
+            format!(
+                "https://raw.githubusercontent.com/{}/{}/{}",
+                segs[0],
+                segs[1],
+                segs[3..].join("/")
+            ),
+            false,
+        ));
+    }
+    if host == "gist.github.com" && !segs.is_empty() {
+        let gid = if segs.len() >= 2 && segs[1] != "raw" {
+            segs[1]
+        } else {
+            segs[0]
+        };
+        if !gid.is_empty()
+            && gid
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return Ok((format!("https://api.github.com/gists/{gid}"), true));
+        }
+    }
+    Ok((raw_url.to_string(), false))
+}
+
+fn json_item_to_markdown(item: &Value) -> String {
+    let name = jstr(item, "name").unwrap_or("automation");
+    let trigger = normalize_trigger_for_contract(item.get("trigger").unwrap_or(&Value::Null));
+    let action = item.get("action").unwrap_or(&Value::Null);
+    let prompt = jstr(action, "prompt")
+        .or_else(|| jstr(action, "message"))
+        .or_else(|| jstr(action, "text"))
+        .unwrap_or(name);
+    let act_kind = match jstr(action, "type") {
+        Some("message_pm") => "message_pm",
+        Some("triage") => "triage",
+        _ => "start_session",
+    };
+    let mut lines = vec![
+        format!("name: {}", serde_json::to_string(name).unwrap_or_default()),
+        format!("trigger: {trigger}"),
+        format!("action: {act_kind}"),
+    ];
+    if let Some(desc) = jstr(item, "description") {
+        lines.push(format!(
+            "description: {}",
+            serde_json::to_string(desc).unwrap_or_default()
+        ));
+    }
+    if let Some(wk) = jstr(item, "workKey") {
+        lines.push(format!(
+            "workKey: {}",
+            serde_json::to_string(wk).unwrap_or_default()
+        ));
+    }
+    format!("---\n{}\n---\n{prompt}\n", lines.join("\n"))
+}
+
+pub fn parse_downloaded_link_payload(
+    url: &str,
+    is_gist_api: bool,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(Value, Vec<Value>), String> {
+    let ct = content_type.to_ascii_lowercase();
+    if ct.contains("text/html") || ct.contains("application/xhtml+xml") {
+        return Err(
+            "Web pages cannot be imported; link to a raw .md, .zip, GitHub file, or gist"
+                .to_string(),
+        );
+    }
+    let files: Vec<Value> = if is_gist_api {
+        let gist: Value =
+            serde_json::from_slice(body).map_err(|_| "Invalid gist response".to_string())?;
+        let map = gist
+            .get("files")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "Gist has no files".to_string())?;
+        let mut out = Vec::new();
+        for (fname, fobj) in map {
+            if fname.to_ascii_lowercase().ends_with(".md") {
+                if fobj.get("truncated").and_then(Value::as_bool) == Some(true) {
+                    return Err(format!("Gist file '{fname}' is truncated"));
+                }
+                if let Some(content) = fobj.get("content").and_then(Value::as_str) {
+                    out.push(json!({ "name": fname, "content": content }));
+                }
+            }
+        }
+        if out.is_empty() {
+            return Err("Gist contains no .md automation files".to_string());
+        }
+        out
+    } else if body.starts_with(b"PK\x03\x04") || body.starts_with(b"PK\x05\x06") {
+        extract_zip_markdown_files(body)?
+            .into_iter()
+            .map(|(n, c)| json!({ "name": n, "content": c }))
+            .collect()
+    } else {
+        let text = std::str::from_utf8(body)
+            .map_err(|_| "Downloaded file is not UTF-8 text".to_string())?;
+        let lower = text.trim_start().to_ascii_lowercase();
+        if lower.starts_with("<!doctype") || lower.starts_with("<html") {
+            return Err(
+                "Web pages cannot be imported; link to a raw .md, .zip, GitHub file, or gist"
+                    .to_string(),
+            );
+        }
+        if (lower.starts_with('{') || lower.starts_with('['))
+            && let Ok(val) = serde_json::from_str::<Value>(text)
+            && let Ok(json_items) = extract_import_items(&val)
+        {
+            json_items.iter().map(|it| json!({ "name": format!("{}.md", slugify(jstr(it, "name").unwrap_or("automation"))), "content": json_item_to_markdown(it) })).collect()
+        } else {
+            let last = Url::parse(url)
+                .ok()
+                .and_then(|u| {
+                    u.path_segments()
+                        .and_then(|mut s| s.rfind(|p| !p.is_empty()).map(ToString::to_string))
+                })
+                .unwrap_or_else(|| "shared.md".into());
+            let name = if last.to_ascii_lowercase().ends_with(".md") {
+                last
+            } else {
+                format!("{}.md", slugify(&last))
+            };
+            vec![json!({ "name": name, "content": text })]
+        }
+    };
+    let source = json!({ "files": files });
+    let items = preview_sharing_source(&source)?;
+    Ok((source, items))
+}
+
+pub fn extract_import_items(payload: &Value) -> Result<Vec<Value>, String> {
+    let items: Vec<Value> = if let Some(arr) = payload.as_array() {
+        arr.clone()
+    } else if let Some(arr) = payload.get("automations").and_then(Value::as_array) {
+        arr.clone()
+    } else if payload
+        .as_object()
+        .is_some_and(|o| o.get("name").and_then(Value::as_str).is_some())
+    {
+        vec![payload.clone()]
+    } else {
+        return Err("Expected a JSON array, an object with an automations array, or a single automation object".to_string());
+    };
+    if items.is_empty() || items.len() > MAX_IMPORT_ITEMS {
+        return Err(format!(
+            "Automation import must contain 1 to {MAX_IMPORT_ITEMS} items"
+        ));
+    }
+    for (idx, item) in items.iter().enumerate() {
+        if jstr(item, "name").is_none() {
+            return Err(format!("Automation item #{idx} requires a non-empty name"));
+        }
+        if let Some(trig) = item.get("trigger") {
+            validate_trigger_spec(trig).map_err(|e| format!("Automation item #{idx}: {e}"))?;
+        }
+    }
+    Ok(items)
 }
 
 pub fn validate_trigger_spec(trigger: &Value) -> Result<(), String> {
@@ -459,34 +1055,18 @@ pub async fn execute_manual_automation_run(
                 let auto = db.get_automation(&aid)?;
                 let eff = resolve_effective_project_id(&db, &auto, pid_opt.as_deref());
                 let wk = normalize_work_key(auto.work_key.as_deref(), &auto.id);
-                let behind: Vec<String> = db
-                    .find_active_automation_runs(&auto.id, &wk, eff.as_deref())?
-                    .into_iter()
-                    .map(|r| r.id)
-                    .collect();
-                let mut si = json!({
-                    "title": format!("[자동화] {}", auto.name),
-                    "provider": resolve_automation_provider(&auto),
-                    "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised"),
-                    "status": "queued",
-                });
+                let behind: Vec<String> = db.find_active_automation_runs(&auto.id, &wk, eff.as_deref())?.into_iter().map(|r| r.id).collect();
+                let mut si = json!({ "title": format!("[자동화] {}", auto.name), "provider": resolve_automation_provider(&auto), "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised"), "status": "queued" });
                 if let Some(ref pid) = eff {
                     si["projectId"] = json!(pid);
                 }
                 let (sess, _) = db.create_session(&si)?;
                 let run = db.create_automation_run_with_details(AutomationRunSpec {
-                    automation_id: &auto.id,
-                    project_id: eff.as_deref(),
-                    triggered_by: "manual",
-                    status: "queued",
-                    session_id: Some(&sess.id),
-                    skip_reason: None,
-                    work_key_override: None,
+                    automation_id: &auto.id, project_id: eff.as_deref(), triggered_by: "manual",
+                    status: "queued", session_id: Some(&sess.id), skip_reason: None, work_key_override: None,
                 })?;
                 Ok::<_, DbError>((run, sess.id, behind))
-            })
-            .await
-            .map_err(|e| bad_db("internal_error", format!("wait join failed: {e}")))??;
+            }).await.map_err(|e| bad_db("internal_error", format!("wait join failed: {e}")))??;
             return Ok(ManualRunOutcome::Queued {
                 run,
                 session_id,
@@ -557,7 +1137,8 @@ async fn execute_automation_run_inner(
         opts.trigger_context.cloned(),
         opts.slot_work_key.map(ToString::to_string),
     );
-    let (force_when_paused, check_overlap) = (opts.force_when_paused, opts.check_overlap);
+    let force_when_paused = opts.force_when_paused;
+    let check_overlap = opts.check_overlap;
     let prepared = tokio::task::spawn_blocking(move || {
         let auto = db.get_automation(&aid)?;
         let eff_pid = resolve_effective_project_id(&db, &auto, pid_opt.as_deref());
@@ -568,9 +1149,7 @@ async fn execute_automation_run_inner(
             let wk = normalize_work_key(wk_clone.as_deref().or(auto.work_key.as_deref()), &auto.id);
             let active = db.find_active_automation_runs(&auto.id, &wk, eff_pid.as_deref())?;
             if !active.is_empty() {
-                return Err(AutomationExecuteError::Conflict(
-                    active.iter().map(run_to_work_summary).collect(),
-                ));
+                return Err(AutomationExecuteError::Conflict(active.iter().map(run_to_work_summary).collect()));
             }
         }
         let mut session_input = json!({
@@ -583,45 +1162,19 @@ async fn execute_automation_run_inner(
         }
         let (session, _) = db.create_session(&session_input)?;
         let run = db.create_automation_run_with_details(AutomationRunSpec {
-            automation_id: &auto.id,
-            project_id: eff_pid.as_deref(),
-            triggered_by: &trig,
-            status: "running",
-            session_id: Some(&session.id),
-            skip_reason: None,
-            work_key_override: wk_clone.as_deref(),
+            automation_id: &auto.id, project_id: eff_pid.as_deref(), triggered_by: &trig,
+            status: "running", session_id: Some(&session.id), skip_reason: None, work_key_override: wk_clone.as_deref(),
         })?;
         let prompt = build_automation_prompt(&auto, ctx_clone.as_ref());
         let turn_val = db.append_session_turn_with_model(
-            &session.id,
-            "message",
-            &json!({
-                "text": prompt,
-                "clientMessageId": format!("auto-run-{}", run.id),
-                "backgroundTrigger": trig != "manual",
-            }),
-            None,
-            &TurnEffortPatch::default(),
+            &session.id, "message",
+            &json!({ "text": prompt, "clientMessageId": format!("auto-run-{}", run.id), "backgroundTrigger": trig != "manual" }),
+            None, &TurnEffortPatch::default(),
         )?;
-        let thread_id = jstr(&turn_val, "threadId")
-            .unwrap_or(&session.id)
-            .to_string();
+        let thread_id = jstr(&turn_val, "threadId").unwrap_or(&session.id).to_string();
         let turn_id = jstr(&turn_val, "turnId").unwrap_or_default().to_string();
-        Ok((
-            run,
-            db.get_session(&session.id)?,
-            thread_id,
-            turn_id,
-            prompt,
-        ))
-    })
-    .await
-    .map_err(|e| {
-        bad_db(
-            "internal_error",
-            format!("automation dispatch join failed: {e}"),
-        )
-    })??;
+        Ok((run, db.get_session(&session.id)?, thread_id, turn_id, prompt))
+    }).await.map_err(|e| bad_db("internal_error", format!("automation dispatch join failed: {e}")))??;
 
     let (run, session, thread_id, turn_id, prompt) = prepared;
     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
@@ -938,15 +1491,11 @@ pub fn spawn_automation_scheduler(
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
+                    if *shutdown_rx.borrow() { break; }
                     let _ = run_automation_scheduler_tick(&runtime, &power_gate, &mut sched_state, now_millis()).await;
                 }
                 ev_res = event_rx.recv(), if events_open => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
+                    if *shutdown_rx.borrow() { break; }
                     match ev_res {
                         Ok(ev) => {
                             if let Some(sid) = ev.session_id.clone() {
@@ -955,22 +1504,14 @@ pub fn spawn_automation_scheduler(
                                     continue;
                                 }
                             }
-                            let _ = dispatch_automation_event(
-                                &runtime,
-                                &ev.event_type,
-                                ev.payload.get("projectId").and_then(Value::as_str),
-                                &ev.payload,
-                            )
-                            .await;
+                            let _ = dispatch_automation_event(&runtime, &ev.event_type, ev.payload.get("projectId").and_then(Value::as_str), &ev.payload).await;
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => events_open = false,
                     }
                 }
                 changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        break;
-                    }
+                    if changed.is_err() || *shutdown_rx.borrow() { break; }
                 }
             }
         }
