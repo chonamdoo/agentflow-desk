@@ -427,13 +427,13 @@ fn render_segmented_chip(
     };
     div()
         .id(id)
-        .px(px(10.0))
-        .py(px(5.0))
+        .px(px(space::S2_5U))
+        .py(px(space::legacy::PX5))
         .rounded(px(radius::MD))
         .bg(bg)
         .border_1()
         .border_color(border)
-        .text_size(px(11.5))
+        .text_size(px(type_scale::legacy::T11_5))
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
@@ -571,6 +571,31 @@ impl ReportsPane {
 
     pub fn set_registry(&mut self, registry: ProviderRegistry) {
         self.registry = registry;
+    }
+
+    #[cfg(feature = "gallery")]
+    pub(crate) fn seed_preview_dates_and_data(
+        &mut self,
+        from_date: String,
+        to_date: String,
+        tz_offset_minutes: i32,
+        report: Option<UsageReportResponse>,
+        breakdown: Option<UsageBreakdownResponse>,
+        limits: Option<UsageLimitsResponse>,
+        budgets: Option<UsageBudgetsResponse>,
+        report_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.from_date = from_date;
+        self.to_date = to_date;
+        self.tz_offset_minutes = tz_offset_minutes;
+        self.report = report;
+        self.breakdown = breakdown;
+        self.limits = limits;
+        self.budgets = budgets;
+        self.report_error = report_error;
+        self.report_loading = false;
+        cx.notify();
     }
 
     /// Updates project and session lists from the latest snapshot.
@@ -1396,7 +1421,7 @@ fn render_kpi_tile(
     div()
         .flex_1()
         .min_w(px(150.0))
-        .p(px(14.0))
+        .p(px(space::S3_5U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
         .border_1()
@@ -1404,10 +1429,10 @@ fn render_kpi_tile(
         .shadow(palette.lift_1())
         .flex()
         .flex_col()
-        .gap(px(4.0))
+        .gap(px(space::S1U))
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg3))
                 .whitespace_nowrap()
@@ -1426,7 +1451,7 @@ fn render_kpi_tile(
         .child(
             div()
                 .font_family(MONO_FONT_FAMILY)
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .text_color(rgb(palette.fg4))
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -1445,7 +1470,7 @@ fn render_kpi_row(
         .min_w_0()
         .flex()
         .flex_wrap()
-        .gap(px(10.0))
+        .gap(px(space::S2_5U))
         .child(render_kpi_tile(
             "집계 비용 (추정 포함)",
             format_usd(totals.cost_usd),
@@ -1491,10 +1516,10 @@ fn render_daily_bar_chart(
     if by_day.is_empty() {
         return div()
             .w_full()
-            .py(px(28.0))
+            .py(px(space::legacy::PX28))
             .flex()
             .justify_center()
-            .text_size(px(12.0))
+            .text_size(px(type_scale::legacy::T12))
             .text_color(rgb(palette.fg3))
             .child("선택한 기간의 일별 사용량 기록이 없습니다.");
     }
@@ -1519,7 +1544,7 @@ fn render_daily_bar_chart(
         .h(px(bar_max_h + 18.0))
         .flex()
         .items_end()
-        .gap(px(4.0));
+        .gap(px(space::S1U));
 
     let stride = if visible_days.len() > 14 {
         (visible_days.len() / 6).max(1)
@@ -1614,15 +1639,20 @@ fn render_breakdown_rows(
     if buckets.is_empty() {
         return div()
             .w_full()
-            .py(px(20.0))
+            .py(px(space::S5U))
             .flex()
             .justify_center()
-            .text_size(px(12.0))
+            .text_size(px(type_scale::legacy::T12))
             .text_color(rgb(palette.fg3))
             .child("세부 분류 항목이 없습니다.");
     }
 
-    let mut list = div().w_full().min_w_0().flex().flex_col().gap(px(6.0));
+    let mut list = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S1_5U));
     for (ix, bucket) in buckets.iter().enumerate() {
         let share = match metric {
             ReportChartMetric::Cost => {
@@ -1651,8 +1681,8 @@ fn render_breakdown_rows(
             div()
                 .w_full()
                 .min_w_0()
-                .px(px(10.0))
-                .py(px(7.0))
+                .px(px(space::S2_5U))
+                .py(px(space::legacy::PX7))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.sunk))
                 .border_1()
@@ -1660,14 +1690,14 @@ fn render_breakdown_rows(
                 .flex()
                 .items_center()
                 .flex_wrap()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
                         .min_w(px(110.0))
                         .flex_1()
                         .flex()
                         .items_center()
-                        .gap(px(7.0))
+                        .gap(px(space::legacy::PX7))
                         .child(div().size(px(8.0)).rounded(px(2.0)).bg(rgb(color)))
                         .child(
                             div()
@@ -1675,7 +1705,7 @@ fn render_breakdown_rows(
                                 .min_w_0()
                                 .truncate()
                                 .font_family(MONO_FONT_FAMILY)
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(rgb(palette.fg))
                                 .child(truncate_utf8_preview(label, 34, "…")),
                         ),
@@ -1686,7 +1716,7 @@ fn render_breakdown_rows(
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .child(
                             div()
                                 .flex_1()
@@ -1710,7 +1740,7 @@ fn render_breakdown_rows(
                             div()
                                 .w(px(34.0))
                                 .font_family(MONO_FONT_FAMILY)
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.fg3))
                                 .whitespace_nowrap()
                                 .child(format_fraction_percent(Some(share))),
@@ -1719,7 +1749,7 @@ fn render_breakdown_rows(
                 .child(
                     div()
                         .font_family(MONO_FONT_FAMILY)
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
                         .whitespace_nowrap()
@@ -1728,7 +1758,7 @@ fn render_breakdown_rows(
                 .child(
                     div()
                         .font_family(MONO_FONT_FAMILY)
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
                         .whitespace_nowrap()
                         .child(format!(
@@ -1788,7 +1818,11 @@ fn render_rate_limits_section(
     limits_error: Option<&str>,
     palette: &'static ThemePalette,
 ) -> Div {
-    let mut header_right = div().flex().items_center().flex_wrap().gap(px(6.0));
+    let mut header_right = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(space::S1_5U));
     if limits_error.is_none() && windows.is_empty() {
         header_right =
             header_right.child(status_pill(palette, "•", "확인 안 됨", StatusTone::Idle));
@@ -1801,7 +1835,7 @@ fn render_rate_limits_section(
     let card = div()
         .w_full()
         .min_w_0()
-        .p(px(16.0))
+        .p(px(space::S4U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
         .border_1()
@@ -1809,17 +1843,17 @@ fn render_rate_limits_section(
         .shadow(palette.lift_1())
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(space::S2_5U))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .flex_wrap()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(type_scale::legacy::T13))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
                         .child("계정별 남은 한도"),
@@ -1831,12 +1865,12 @@ fn render_rate_limits_section(
         return card.child(
             div()
                 .w_full()
-                .p(px(12.0))
+                .p(px(space::S3U))
                 .rounded(px(radius::MD))
                 .bg(palette.danger_bg())
                 .border_1()
                 .border_color(palette.danger_border())
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.failed))
                 .child(format!("한도 정보를 불러오지 못했습니다: {err}")),
         );
@@ -1846,12 +1880,12 @@ fn render_rate_limits_section(
         return card.child(
             div()
                 .w_full()
-                .p(px(12.0))
+                .p(px(space::S3U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.sunk))
                 .border_1()
                 .border_color(rgba(palette.line))
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.fg3))
                 .child("아직 확인된 한도 정보가 없습니다. 프로바이더가 한도를 알려주면 여기에 표시됩니다."),
         );
@@ -1884,7 +1918,12 @@ pub(crate) fn render_quota_grid(
     for a in accounts.iter().filter(|a| a.subscribed) {
         groups.entry((&a.provider, &a.id)).or_default();
     }
-    let mut grid = div().w_full().min_w_0().flex().flex_wrap().gap(px(10.0));
+    let mut grid = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .gap(px(space::S2_5U));
     for ((prov, id), mut items) in groups {
         sorted_report_quota_windows(&mut items, now);
         let account = accounts.iter().find(|a| a.id == id && a.provider == prov);
@@ -1948,18 +1987,18 @@ pub(crate) fn render_quota_grid(
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
                             .flex_wrap()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg2))
                                     .child(period.to_string()),
                             )
@@ -1972,7 +2011,7 @@ pub(crate) fn render_quota_grid(
                         row.child(
                             div()
                                 .font_family(MONO_FONT_FAMILY)
-                                .text_size(px(10.0))
+                                .text_size(px(type_scale::XS3))
                                 .text_color(rgb(palette.fg4))
                                 .child(format!("{reset} 초기화")),
                         )
@@ -2039,7 +2078,11 @@ pub fn render_reports_inner(
     let (action_bg, action_fg) = primary_action_style(palette, true);
     let pane_entity = live.as_ref().map(|l| l.pane.clone());
 
-    let mut preset_row = div().flex().items_center().flex_wrap().gap(px(5.0));
+    let mut preset_row = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(space::legacy::PX5));
     for (ix, p) in ReportRangePreset::ALL.iter().enumerate() {
         let preset_val = *p;
         let mut chip = render_segmented_chip(
@@ -2091,7 +2134,7 @@ pub fn render_reports_inner(
         .flex()
         .items_center()
         .flex_wrap()
-        .gap(px(6.0))
+        .gap(px(space::S1_5U))
         .child(preset_row)
         .child(export_btn);
 
@@ -2099,8 +2142,8 @@ pub fn render_reports_inner(
         right_actions = right_actions.child(
             div()
                 .id("reports-refresh-btn")
-                .px(px(10.0))
-                .py(px(5.0))
+                .px(px(space::S2_5U))
+                .py(px(space::legacy::PX5))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
                 .hover(|s| s.bg(rgb(palette.s3)))
@@ -2108,8 +2151,8 @@ pub fn render_reports_inner(
                 .border_color(rgba(palette.line2))
                 .flex()
                 .items_center()
-                .gap(px(5.0))
-                .text_size(px(11.5))
+                .gap(px(space::legacy::PX5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg))
                 .whitespace_nowrap()
@@ -2128,19 +2171,19 @@ pub fn render_reports_inner(
         );
     }
 
-    let mut title_left = div().flex().items_center().flex_wrap().gap(px(8.0));
+    let mut title_left = div().flex().items_center().flex_wrap().gap(px(space::S2U));
     if let Some(pane) = pane_entity.clone() {
         title_left = title_left.child(
             div()
                 .id("reports-back-settings-btn")
-                .px(px(10.0))
-                .py(px(5.0))
+                .px(px(space::S2_5U))
+                .py(px(space::legacy::PX5))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
                 .hover(|s| s.bg(rgb(palette.s3)))
                 .border_1()
                 .border_color(rgba(palette.line))
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.fg2))
                 .whitespace_nowrap()
                 .cursor_pointer()
@@ -2172,7 +2215,7 @@ pub fn render_reports_inner(
         .items_center()
         .justify_between()
         .flex_wrap()
-        .gap(px(10.0))
+        .gap(px(space::S2_5U))
         .child(title_left)
         .child(right_actions);
 
@@ -2196,10 +2239,10 @@ pub fn render_reports_inner(
         .flex()
         .items_center()
         .flex_wrap()
-        .gap(px(6.0))
+        .gap(px(space::S1_5U))
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg3))
                 .whitespace_nowrap()
@@ -2227,7 +2270,11 @@ pub fn render_reports_inner(
         project_row = project_row.child(chip);
     }
 
-    let mut dim_row = div().flex().items_center().flex_wrap().gap(px(5.0));
+    let mut dim_row = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(space::legacy::PX5));
     for (ix, d) in UsageBreakdownDimension::ALL.iter().enumerate() {
         let dim = *d;
         let mut chip = render_segmented_chip(
@@ -2286,7 +2333,7 @@ pub fn render_reports_inner(
     let mut spend_card = div()
         .w_full()
         .min_w_0()
-        .p(px(16.0))
+        .p(px(space::S4U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
         .border_1()
@@ -2294,17 +2341,17 @@ pub fn render_reports_inner(
         .shadow(palette.lift_1())
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(space::S3U))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .flex_wrap()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(type_scale::legacy::T13))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
                         .child(if report_loading {
@@ -2318,7 +2365,7 @@ pub fn render_reports_inner(
                         .flex()
                         .items_center()
                         .flex_wrap()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(dim_row)
                         .child(
                             div()
@@ -2410,10 +2457,10 @@ pub fn render_reports_inner(
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .child(
             div()
-                .text_size(px(13.0))
+                .text_size(px(type_scale::legacy::T13))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
                 .child("예산 · 알림"),
@@ -2422,11 +2469,11 @@ pub fn render_reports_inner(
         budgets_header = budgets_header.child(
             div()
                 .id("reports-add-budget-btn")
-                .px(px(9.0))
-                .py(px(4.0))
+                .px(px(space::legacy::PX9))
+                .py(px(space::S1U))
                 .rounded(px(radius::SM))
                 .bg(action_bg)
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(action_fg)
                 .cursor_pointer()
@@ -2445,7 +2492,7 @@ pub fn render_reports_inner(
     let mut budgets_card = div()
         .flex_1()
         .min_w(px(260.0))
-        .p(px(16.0))
+        .p(px(space::S4U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
         .border_1()
@@ -2453,7 +2500,7 @@ pub fn render_reports_inner(
         .shadow(palette.lift_1())
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .child(budgets_header);
 
     let budgets_error = live.as_ref().and_then(|l| l.budgets_error);
@@ -2461,19 +2508,19 @@ pub fn render_reports_inner(
         budgets_card = budgets_card.child(
             div()
                 .w_full()
-                .p(px(10.0))
+                .p(px(space::S2_5U))
                 .rounded(px(radius::MD))
                 .bg(palette.danger_bg())
                 .border_1()
                 .border_color(palette.danger_border())
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.failed))
                 .child(format!("예산 정보를 불러오지 못했습니다: {err}")),
         );
     } else if snap.budgets.is_empty() && !adding_budget {
         budgets_card = budgets_card.child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.fg3))
                 .child("설정된 예산 한도가 없습니다."),
         );
@@ -2571,24 +2618,24 @@ pub fn render_reports_inner(
         budgets_card = budgets_card.child(
             div()
                 .w_full()
-                .p(px(10.0))
+                .p(px(space::S2_5U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.sunk))
                 .border_1()
                 .border_color(rgba(palette.line))
                 .flex()
                 .flex_col()
-                .gap(px(5.0))
+                .gap(px(space::legacy::PX5))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
                         .flex_wrap()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
                                 .child(format!(
@@ -2616,7 +2663,7 @@ pub fn render_reports_inner(
                 .child(
                     div()
                         .font_family(MONO_FONT_FAMILY)
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .text_color(rgb(palette.fg4))
                         .child(if has_server_spend {
                             format!(
@@ -2653,7 +2700,7 @@ pub fn render_reports_inner(
             .flex()
             .items_center()
             .flex_wrap()
-            .gap(px(5.0))
+            .gap(px(space::legacy::PX5))
             .child(scope_all);
         for (ix, proj) in snap.projects.iter().enumerate() {
             let pid = proj.id.clone();
@@ -2676,7 +2723,7 @@ pub fn render_reports_inner(
         let period_row = div()
             .flex()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(space::legacy::PX5))
             .child(
                 render_segmented_chip(
                     "budget-period-daily",
@@ -2713,7 +2760,7 @@ pub fn render_reports_inner(
             .flex()
             .items_center()
             .flex_wrap()
-            .gap(px(8.0));
+            .gap(px(space::S2U));
         if let Some(el) = live_ref.limit_box.take() {
             form_row = form_row.child(el);
         }
@@ -2724,12 +2771,12 @@ pub fn render_reports_inner(
             .child(
                 div()
                     .id("budget-cancel-btn")
-                    .px(px(10.0))
-                    .py(px(5.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX5))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)))
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg2))
                     .cursor_pointer()
                     .on_click(move |_, _, app| {
@@ -2743,11 +2790,11 @@ pub fn render_reports_inner(
             .child(
                 div()
                     .id("budget-save-btn")
-                    .px(px(12.0))
-                    .py(px(5.0))
+                    .px(px(space::S3U))
+                    .py(px(space::legacy::PX5))
                     .rounded(px(radius::SM))
                     .bg(action_bg)
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(action_fg)
                     .cursor_pointer()
@@ -2768,14 +2815,14 @@ pub fn render_reports_inner(
         budgets_card = budgets_card.child(
             div()
                 .w_full()
-                .p(px(12.0))
+                .p(px(space::S3U))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.sunk))
                 .border_1()
                 .border_color(rgba(palette.line2))
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(scope_row)
                 .child(period_row)
                 .child(form_row),
@@ -2789,17 +2836,17 @@ pub fn render_reports_inner(
         budgets_card = budgets_card.child(
             div()
                 .w_full()
-                .pt(px(6.0))
+                .pt(px(space::S1_5U))
                 .border_t_1()
                 .border_color(rgba(palette.line))
                 .flex()
                 .items_center()
                 .justify_between()
                 .flex_wrap()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .text_color(rgb(palette.fg2))
                         .child("호출 한도 경고 임계치 (%)"),
                 )
@@ -2807,19 +2854,19 @@ pub fn render_reports_inner(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .child(rate_box)
                         .child(
                             div()
                                 .id("rate-warn-save-btn")
-                                .px(px(10.0))
-                                .py(px(5.0))
+                                .px(px(space::S2_5U))
+                                .py(px(space::legacy::PX5))
                                 .rounded(px(radius::SM))
                                 .bg(rgb(palette.s2))
                                 .hover(|s| s.bg(rgb(palette.s3)))
                                 .border_1()
                                 .border_color(rgba(palette.line2))
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(palette.fg))
                                 .cursor_pointer()
@@ -2843,7 +2890,7 @@ pub fn render_reports_inner(
             .flex()
             .items_center()
             .flex_wrap()
-            .gap(px(5.0));
+            .gap(px(space::legacy::PX5));
         for (ix, sess) in live_ref.sessions.iter().enumerate() {
             let sid = sess.id.clone();
             let active = live_ref.selected_session_id == Some(sid.as_str());
@@ -2880,10 +2927,10 @@ pub fn render_reports_inner(
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
-                    .text_size(px(13.0))
+                    .text_size(px(type_scale::legacy::T13))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
                     .child("세션별 사용량 상세"),
@@ -2895,14 +2942,14 @@ pub fn render_reports_inner(
             session_header = session_header.child(
                 div()
                     .id("reports-open-session-btn")
-                    .px(px(9.0))
-                    .py(px(4.0))
+                    .px(px(space::legacy::PX9))
+                    .py(px(space::S1U))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .border_1()
                     .border_color(rgba(palette.line2))
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg))
                     .cursor_pointer()
                     .on_click(move |_, _, app| {
@@ -2918,7 +2965,7 @@ pub fn render_reports_inner(
         let mut session_card = div()
             .flex_1()
             .min_w(px(260.0))
-            .p(px(16.0))
+            .p(px(space::S4U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -2926,7 +2973,7 @@ pub fn render_reports_inner(
             .shadow(palette.lift_1())
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(session_header)
             .child(session_chips);
 
@@ -2934,12 +2981,12 @@ pub fn render_reports_inner(
             session_card = session_card.child(
                 div()
                     .w_full()
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(palette.danger_bg())
                     .border_1()
                     .border_color(palette.danger_border())
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.failed))
                     .child(format!("세션 사용량을 불러오지 못했습니다: {err}")),
             );
@@ -2947,14 +2994,14 @@ pub fn render_reports_inner(
             session_card = session_card.child(
                 div()
                     .w_full()
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(rgba(palette.line))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(
                         div()
                             .flex()
@@ -2963,7 +3010,7 @@ pub fn render_reports_inner(
                             .child(
                                 div()
                                     .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(12.0))
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(format_usd(su.totals.cost_usd)),
@@ -2971,7 +3018,7 @@ pub fn render_reports_inner(
                             .child(
                                 div()
                                     .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg3))
                                     .child(format!("{}턴", su.turns)),
                             ),
@@ -2979,7 +3026,7 @@ pub fn render_reports_inner(
                     .child(
                         div()
                             .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg3))
                             .child(format!(
                                 "입력 {} · 출력 {} · 캐시 읽기 {} · 캐시 쓰기 {} · 추론 {}",
@@ -2994,7 +3041,7 @@ pub fn render_reports_inner(
         } else {
             session_card = session_card.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg3))
                     .child(if live_ref.session_loading {
                         "세션 사용량을 불러오는 중…"
@@ -3009,7 +3056,7 @@ pub fn render_reports_inner(
             .min_w_0()
             .flex()
             .flex_wrap()
-            .gap(px(14.0))
+            .gap(px(space::S3_5U))
             .child(session_card)
             .child(budgets_card)
     } else {
@@ -3021,10 +3068,10 @@ pub fn render_reports_inner(
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .child(
             div()
-                .text_size(px(13.0))
+                .text_size(px(type_scale::legacy::T13))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
                 .child(format!("모델 단가표 ({}개)", snap.bundled_prices.len())),
@@ -3033,14 +3080,14 @@ pub fn render_reports_inner(
         prices_header = prices_header.child(
             div()
                 .id("reports-toggle-prices-btn")
-                .px(px(9.0))
-                .py(px(4.0))
+                .px(px(space::legacy::PX9))
+                .py(px(space::S1U))
                 .rounded(px(radius::SM))
                 .bg(rgb(palette.s2))
                 .hover(|s| s.bg(rgb(palette.s3)))
                 .border_1()
                 .border_color(rgba(palette.line))
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg2))
                 .cursor_pointer()
                 .on_click(move |_, _, app| {
@@ -3060,7 +3107,7 @@ pub fn render_reports_inner(
     let mut prices_card = div()
         .w_full()
         .min_w_0()
-        .p(px(16.0))
+        .p(px(space::S4U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
         .border_1()
@@ -3068,18 +3115,18 @@ pub fn render_reports_inner(
         .shadow(palette.lift_1())
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .child(prices_header);
     if show_prices {
         if snap.bundled_prices.is_empty() {
             prices_card = prices_card.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg3))
                     .child("등록된 기준 단가 정보가 없습니다."),
             );
         } else {
-            let mut chips = div().w_full().flex().flex_wrap().gap(px(6.0));
+            let mut chips = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
             for p in snap.bundled_prices {
                 chips = chips.child(neutral_chip(
                     palette,
@@ -3103,7 +3150,7 @@ pub fn render_reports_inner(
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(space::S3_5U))
         .child(header_controls)
         .child(project_row);
 
@@ -3125,13 +3172,13 @@ pub fn render_reports_inner(
             root = root.child(
                 div()
                     .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(bg)
                     .border_1()
                     .border_color(border)
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(fg)
                     .child(msg.clone()),
             );
@@ -3140,12 +3187,12 @@ pub fn render_reports_inner(
             root = root.child(
                 div()
                     .w_full()
-                    .p(px(14.0))
+                    .p(px(space::S3_5U))
                     .rounded(px(radius::LG))
                     .bg(palette.danger_bg())
                     .border_1()
                     .border_color(palette.danger_border())
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.failed))
                     .child(format!("리포트를 불러오지 못했습니다: {err}")),
             );
@@ -3160,7 +3207,7 @@ pub fn render_reports_inner(
             root = root.child(
                 div()
                     .w_full()
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.s1))
                     .border_1()
@@ -3169,10 +3216,10 @@ pub fn render_reports_inner(
                     .items_center()
                     .justify_between()
                     .flex_wrap()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .child(format!("프로젝트 누적: {proj_name}")),
@@ -3180,7 +3227,7 @@ pub fn render_reports_inner(
                     .child(
                         div()
                             .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.fg2))
                             .child(format!(
                                 "{} · {} · {}턴",
@@ -3221,8 +3268,8 @@ pub fn render_reports_surface(
     let body_row = div()
         .w_full()
         .min_w_0()
-        .px(px(20.0))
-        .py(px(20.0))
+        .px(px(space::S5U))
+        .py(px(space::S5U))
         .flex()
         .justify_center()
         .child(inner);

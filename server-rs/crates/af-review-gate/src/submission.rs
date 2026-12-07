@@ -23,7 +23,20 @@ impl ReviewerRef {
 }
 
 pub fn normalize_provider(raw: &str) -> String {
-    raw.trim().to_ascii_lowercase()
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "claude" | "anthropic" | "claude-code" | "claude_code" => "anthropic".to_string(),
+        "codex" | "openai" | "openai-codex" | "openai_codex" => "openai".to_string(),
+        "agy" | "antigravity" | "google" | "gemini" | "vertex" | "vertex-ai" | "vertex_ai" => {
+            "google".to_string()
+        }
+        _ => trimmed,
+    }
+}
+
+fn has_digit_suffix(tok: &str, prefix: &str) -> bool {
+    tok.strip_prefix(prefix)
+        .is_some_and(|rest| !rest.is_empty() && rest.as_bytes()[0].is_ascii_digit())
 }
 
 pub fn normalize_model_family(raw: &str) -> String {
@@ -53,13 +66,36 @@ pub fn normalize_model_family(raw: &str) -> String {
         "deepseek" => Some("deepseek"),
         "mistral" | "codestral" | "mixtral" => Some("mistral"),
         "grok" => Some("grok"),
-        "o1" | "o3" | "o4" => Some("openai-o"),
+        "glm" => Some("glm"),
+        "kimi" | "moonshot" => Some("kimi"),
+        "minimax" => Some("minimax"),
+        "nova" => Some("nova"),
+        "sonar" => Some("perplexity"),
+        _ if tok.starts_with('o')
+            && tok.len() >= 2
+            && tok[1..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Some("openai-o")
+        }
         _ if tok.starts_with("gpt")
             && tok.len() > 3
             && tok[3..].bytes().all(|b| b.is_ascii_digit() || b == b'o') =>
         {
             Some("gpt")
         }
+        _ if has_digit_suffix(tok, "claude")
+            || has_digit_suffix(tok, "opus")
+            || has_digit_suffix(tok, "sonnet")
+            || has_digit_suffix(tok, "haiku") =>
+        {
+            Some("claude")
+        }
+        _ if has_digit_suffix(tok, "gemini") => Some("gemini"),
+        _ if has_digit_suffix(tok, "llama") => Some("llama"),
+        _ if has_digit_suffix(tok, "qwen") => Some("qwen"),
+        _ if has_digit_suffix(tok, "deepseek") => Some("deepseek"),
+        _ if has_digit_suffix(tok, "grok") => Some("grok"),
+        _ if has_digit_suffix(tok, "glm") => Some("glm"),
         _ => None,
     }) {
         return canonical.to_string();

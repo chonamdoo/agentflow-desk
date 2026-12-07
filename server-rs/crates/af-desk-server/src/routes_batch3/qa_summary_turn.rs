@@ -77,7 +77,7 @@ impl TextOnlyModelExecutor for UnwiredModelExecutor {
     }
 }
 
-fn parse_leading_slash_skill(content: &str) -> Option<&str> {
+pub(crate) fn parse_leading_slash_skill(content: &str) -> Option<&str> {
     let trimmed = content.trim_start();
     let rest = trimmed.strip_prefix("/skill:")?;
     let end = rest
@@ -138,12 +138,19 @@ pub fn provider_capabilities_for_harness(harness: &str) -> ProviderTextOnlyCapab
     ProviderTextOnlyCapabilities { text_only_one_shot }
 }
 
-/// Loads primary/failover provider targets from the bot's configured binding using read-only SQL.
+/// Loads primary/failover provider targets from the bot's configured binding or preference using read-only SQL.
 pub fn resolve_bot_text_only_targets(db: &DeskDb, bot_id: &str) -> Vec<TextOnlyProviderTarget> {
     let harness = db
         .get_active_bot_binding_harness(bot_id)
         .ok()
         .flatten()
+        .or_else(|| {
+            db.get_bot_provider_preference(bot_id)
+                .ok()
+                .flatten()
+                .and_then(|pref| pref.harness)
+                .filter(|h| !h.trim().is_empty())
+        })
         .unwrap_or_else(|| "unconfigured".to_string());
     let caps = provider_capabilities_for_harness(&harness);
     vec![TextOnlyProviderTarget {
@@ -285,7 +292,7 @@ pub fn execute_qa_summary_turn(params: QaSummaryTurnParams<'_>) -> Result<Value,
                 .get("role")
                 .and_then(Value::as_str)
                 .unwrap_or("assistant");
-            let schema_line = "Available tool: get_qa_request(args: {\"requestId\": string}).";
+            let schema_line = "Available tool: get_qa_request(args: {\"requestId\": string}). Respond with a JSON object {\"tool\":\"get_qa_request\",\"args\":{\"requestId\":\"<id>\"}} to inspect a QA request.";
             let instructions_md = format!(
                 "Role: {role_block}\n\n{}\n\n{schema_line}",
                 binding.instructions_md

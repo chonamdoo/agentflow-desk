@@ -15,7 +15,7 @@ use crate::bot_avatars::{render_resolved_bot_avatar, resolve_bot_avatar};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors,
-    primary_action_style, radius, status_pill, type_scale,
+    primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::render_block_scroll_viewport;
 
@@ -445,6 +445,28 @@ impl SchedulePane {
         }
     }
 
+    #[cfg(feature = "gallery")]
+    pub(crate) fn seed_preview_calendar(
+        &mut self,
+        today: CivilDate,
+        anchor_date: CivilDate,
+        tz_offset_minutes: i32,
+        view_mode: ScheduleViewMode,
+        resp: ScheduleCalendarResponse,
+        cx: &mut Context<Self>,
+    ) {
+        self.today = today;
+        self.anchor_date = anchor_date;
+        self.tz_offset_minutes = tz_offset_minutes;
+        self.view_mode = view_mode;
+        self.timezone_label = resp.timezone;
+        self.routines = resp.routines;
+        self.occurrences = resp.occurrences;
+        self.upcoming = resp.upcoming;
+        self.loading = false;
+        cx.notify();
+    }
+
     fn is_pending_delete(&self, bot_id: &str, routine_id: &str) -> bool {
         self.pending_delete_routine
             .as_ref()
@@ -576,8 +598,8 @@ impl SchedulePane {
         let mut mode_switcher = div()
             .flex()
             .items_center()
-            .gap(px(2.0))
-            .p(px(2.0))
+            .gap(px(space::S0_5U))
+            .p(px(space::S0_5U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
             .border_1()
@@ -588,8 +610,8 @@ impl SchedulePane {
             mode_switcher = mode_switcher.child(
                 div()
                     .id(("schedule-mode-btn", ix))
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::SM))
                     .bg(if active {
                         rgb(palette.surface_card)
@@ -626,8 +648,8 @@ impl SchedulePane {
         div()
             .w_full()
             .flex_shrink_0()
-            .px(px(20.0))
-            .py(px(11.0))
+            .px(px(space::S5U))
+            .py(px(space::legacy::PX11))
             .bg(rgb(palette.surface_card))
             .border_b_1()
             .border_color(rgba(palette.border_subtle))
@@ -635,14 +657,14 @@ impl SchedulePane {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(12.0))
+                    .gap(px(space::S3U))
                     .child(
                         div()
                             .flex()
@@ -654,7 +676,7 @@ impl SchedulePane {
                             .child(
                                 div()
                                     .id("schedule-nav-prev")
-                                    .px(px(9.0))
+                                    .px(px(space::legacy::PX9))
                                     .h(px(28.0))
                                     .rounded_l(px(radius::MD))
                                     .flex()
@@ -673,7 +695,7 @@ impl SchedulePane {
                             .child(
                                 div()
                                     .id("schedule-nav-today")
-                                    .px(px(10.0))
+                                    .px(px(space::S2_5U))
                                     .h(px(28.0))
                                     .border_x_1()
                                     .border_color(rgba(palette.line))
@@ -694,7 +716,7 @@ impl SchedulePane {
                             .child(
                                 div()
                                     .id("schedule-nav-next")
-                                    .px(px(9.0))
+                                    .px(px(space::legacy::PX9))
                                     .h(px(28.0))
                                     .rounded_r(px(radius::MD))
                                     .flex()
@@ -727,7 +749,7 @@ impl SchedulePane {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .text_size(px(type_scale::XS2))
@@ -740,7 +762,7 @@ impl SchedulePane {
                         div()
                             .id("schedule-open-automations-btn")
                             .h(px(30.0))
-                            .px(px(10.0))
+                            .px(px(space::S2_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
@@ -762,13 +784,13 @@ impl SchedulePane {
                         div()
                             .id("schedule-new-btn")
                             .h(px(30.0))
-                            .px(px(11.0))
+                            .px(px(space::legacy::PX11))
                             .rounded(px(radius::MD))
                             .bg(cta_bg)
                             .text_color(cta_fg)
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(space::legacy::PX5))
                             .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .whitespace_nowrap()
@@ -794,7 +816,7 @@ impl SchedulePane {
             .min_h_0()
             .w_full()
             .flex()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .when_some(self.layout_probe.clone(), |el, probe| {
                 el.on_children_prepainted(move |children, _, _| {
                     if let Ok(mut map) = probe.lock()
@@ -814,16 +836,16 @@ impl SchedulePane {
             let mut cards_col = div()
                 .w_full()
                 .min_w_0()
-                .p(px(7.0))
+                .p(px(space::legacy::PX7))
                 .flex()
                 .flex_col()
-                .gap(px(6.0));
+                .gap(px(space::S1_5U));
 
             if visible.is_empty() {
                 cards_col = cards_col.child(
                     div()
-                        .pt(px(8.0))
-                        .px(px(4.0))
+                        .pt(px(space::S2U))
+                        .px(px(space::S1U))
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg4))
                         .child("일정 없음"),
@@ -845,7 +867,7 @@ impl SchedulePane {
                         div()
                             .id(("schedule-week-card", col_ix * 100 + item_ix))
                             .w_full()
-                            .p(px(7.0))
+                            .p(px(space::legacy::PX7))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
@@ -853,7 +875,7 @@ impl SchedulePane {
                             .border_color(rgba(palette.line))
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(space::S1U))
                             .cursor_pointer()
                             .on_click(move |_, _, _| {
                                 edit_cb(bot_id.clone(), routine_id.clone());
@@ -864,18 +886,18 @@ impl SchedulePane {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(4.0))
+                                    .gap(px(space::S1U))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(px(space::S1U))
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(type_scale::legacy::T10_5))
                                                     .text_color(rgb(palette.tone_hex(tone)))
                                                     .child(glyph),
                                             )
@@ -885,25 +907,23 @@ impl SchedulePane {
                                                     .min_w_0()
                                                     .truncate()
                                                     .font_family(MONO_FONT_FAMILY)
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(type_scale::legacy::T10_5))
                                                     .text_color(rgb(palette.fg3))
                                                     .child(time_str),
                                             ),
                                     )
-                                    .child(div().flex_shrink_0().child(render_resolved_bot_avatar(
-                                        &avatar,
-                                        palette,
-                                        None,
-                                        16.0,
-                                        palette.s2,
-                                    ))),
+                                    .child(div().flex_shrink_0().child(
+                                        render_resolved_bot_avatar(
+                                            &avatar, palette, None, 16.0, palette.s2,
+                                        ),
+                                    )),
                             )
                             .child(
                                 div()
                                     .w_full()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg))
                                     .child(occ.title.clone()),
@@ -916,13 +936,13 @@ impl SchedulePane {
                         div()
                             .id(("schedule-week-more", col_ix))
                             .w_full()
-                            .px(px(8.0))
-                            .py(px(4.0))
+                            .px(px(space::S2U))
+                            .py(px(space::S1U))
                             .rounded(px(radius::SM))
                             .bg(palette.tint_bg(palette.ember))
                             .border_1()
                             .border_color(palette.tint_border(palette.ember))
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.ember))
                             .cursor_pointer()
@@ -953,14 +973,14 @@ impl SchedulePane {
                     div()
                         .id(("schedule-week-head", col_ix))
                         .w_full()
-                        .px(px(10.0))
-                        .py(px(9.0))
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX9))
                         .border_b_1()
                         .border_color(rgba(palette.border_subtle))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(4.0))
+                        .gap(px(space::S1U))
                         .hover(|s| s.bg(rgb(palette.s2)))
                         .rounded_t(px(radius::LG))
                         .cursor_pointer()
@@ -973,7 +993,7 @@ impl SchedulePane {
                                 .min_w_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
+                                .gap(px(space::S1U))
                                 .child(
                                     div()
                                         .flex_shrink_0()
@@ -991,8 +1011,8 @@ impl SchedulePane {
                                     div()
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
+                                        .px(px(space::legacy::PX5))
+                                        .py(px(space::legacy::PX1))
                                         .rounded(px(radius::PILL))
                                         .bg(if is_today {
                                             palette.tint_bg(palette.ember)
@@ -1050,8 +1070,8 @@ impl SchedulePane {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .pb(px(12.0));
+            .gap(px(space::S2U))
+            .pb(px(space::S3U));
 
         if day_items.is_empty() {
             let on_new = self.callbacks.on_new_schedule.clone();
@@ -1059,7 +1079,7 @@ impl SchedulePane {
             body_col = body_col.child(
                 div()
                     .w_full()
-                    .p(px(28.0))
+                    .p(px(space::legacy::PX28))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -1067,7 +1087,7 @@ impl SchedulePane {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(icon_svg(
                         IconName::Calendar,
                         22.0,
@@ -1083,8 +1103,8 @@ impl SchedulePane {
                     .child(
                         div()
                             .id("schedule-day-empty-cta")
-                            .px(px(12.0))
-                            .py(px(6.0))
+                            .px(px(space::S3U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(cta_bg)
                             .text_color(cta_fg)
@@ -1141,7 +1161,7 @@ impl SchedulePane {
                     div()
                         .id(("schedule-day-row", ix))
                         .w_full()
-                        .p(px(12.0))
+                        .p(px(space::S3U))
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.surface_card))
                         .border_1()
@@ -1150,20 +1170,20 @@ impl SchedulePane {
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(px(10.0))
+                        .gap(px(space::S2_5U))
                         .child(
                             div()
                                 .min_w_0()
                                 .flex_1()
                                 .flex()
                                 .items_center()
-                                .gap(px(12.0))
+                                .gap(px(space::S3U))
                                 .child(
                                     div()
                                         .w(px(46.0))
                                         .flex_shrink_0()
                                         .font_family(MONO_FONT_FAMILY)
-                                        .text_size(px(13.0))
+                                        .text_size(px(type_scale::legacy::T13))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .child(time_str),
@@ -1189,7 +1209,7 @@ impl SchedulePane {
                                         .flex_1()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(2.0))
+                                        .gap(px(space::S0_5U))
                                         .child(
                                             div()
                                                 .truncate()
@@ -1212,13 +1232,13 @@ impl SchedulePane {
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(space::S1_5U))
                                 .child(status_pill(palette, glyph, status_label, tone))
                                 .child(
                                     div()
                                         .id(("schedule-day-run", ix))
-                                        .px(px(8.0))
-                                        .py(px(4.0))
+                                        .px(px(space::S2U))
+                                        .py(px(space::S1U))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s2))
                                         .hover(|s| s.bg(rgb(palette.s3)))
@@ -1226,7 +1246,7 @@ impl SchedulePane {
                                         .border_color(rgba(palette.line2))
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
+                                        .gap(px(space::S1U))
                                         .text_size(px(type_scale::XS2))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(palette.fg))
@@ -1245,8 +1265,8 @@ impl SchedulePane {
                                 .child(
                                     div()
                                         .id(("schedule-day-pause", ix))
-                                        .px(px(8.0))
-                                        .py(px(4.0))
+                                        .px(px(space::S2U))
+                                        .py(px(space::S1U))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s2))
                                         .hover(|s| s.bg(rgb(palette.s3)))
@@ -1254,7 +1274,7 @@ impl SchedulePane {
                                         .border_color(rgba(palette.line2))
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
+                                        .gap(px(space::S1U))
                                         .text_size(px(type_scale::XS2))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(palette.fg2))
@@ -1281,8 +1301,8 @@ impl SchedulePane {
                                 .child(
                                     div()
                                         .id(("schedule-day-edit", ix))
-                                        .px(px(8.0))
-                                        .py(px(4.0))
+                                        .px(px(space::S2U))
+                                        .py(px(space::S1U))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s2))
                                         .hover(|s| s.bg(rgb(palette.s3)))
@@ -1290,7 +1310,7 @@ impl SchedulePane {
                                         .border_color(rgba(palette.line2))
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
+                                        .gap(px(space::S1U))
                                         .text_size(px(type_scale::XS2))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(palette.fg2))
@@ -1312,8 +1332,8 @@ impl SchedulePane {
                                     d.child(
                                         div()
                                             .id(("schedule-day-delete", ix))
-                                            .px(px(8.0))
-                                            .py(px(4.0))
+                                            .px(px(space::S2U))
+                                            .py(px(space::S1U))
                                             .rounded(px(radius::SM))
                                             .bg(rgb(palette.s2))
                                             .hover(|s| s.bg(danger_bg))
@@ -1321,7 +1341,7 @@ impl SchedulePane {
                                             .border_color(rgba(palette.line2))
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(px(space::S1U))
                                             .text_size(px(type_scale::XS2))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(danger_fg)
@@ -1334,7 +1354,11 @@ impl SchedulePane {
                                                     cx,
                                                 );
                                             }))
-                                            .child(icon_svg(IconName::Trash, 11.0, Hsla::from(danger_fg)))
+                                            .child(icon_svg(
+                                                IconName::Trash,
+                                                11.0,
+                                                Hsla::from(danger_fg),
+                                            ))
                                             .child("삭제"),
                                     )
                                 })
@@ -1344,8 +1368,8 @@ impl SchedulePane {
                                     d.child(
                                         div()
                                             .id(("schedule-day-delete-confirm", ix))
-                                            .px(px(8.0))
-                                            .py(px(4.0))
+                                            .px(px(space::S2U))
+                                            .py(px(space::S1U))
                                             .rounded(px(radius::SM))
                                             .bg(danger_bg)
                                             .border_1()
@@ -1367,8 +1391,8 @@ impl SchedulePane {
                                     .child(
                                         div()
                                             .id(("schedule-day-delete-cancel", ix))
-                                            .px(px(7.0))
-                                            .py(px(4.0))
+                                            .px(px(space::legacy::PX7))
+                                            .py(px(space::S1U))
                                             .rounded(px(radius::SM))
                                             .bg(rgb(palette.s2))
                                             .hover(|s| s.bg(rgb(palette.s3)))
@@ -1415,15 +1439,15 @@ impl SchedulePane {
             .w_full()
             .flex_shrink_0()
             .flex()
-            .gap(px(6.0))
-            .pb(px(6.0));
+            .gap(px(space::S1_5U))
+            .pb(px(space::S1_5U));
         for label in WEEKDAY_LABELS_KO {
             header_row = header_row.child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .px(px(6.0))
+                    .px(px(space::S1_5U))
                     .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg3))
@@ -1435,8 +1459,8 @@ impl SchedulePane {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .pb(px(8.0));
+            .gap(px(space::S1_5U))
+            .pb(px(space::S2U));
 
         for week_ix in 0..week_count {
             let mut row = div()
@@ -1444,7 +1468,7 @@ impl SchedulePane {
                 .flex_shrink_0()
                 .w_full()
                 .flex()
-                .gap(px(6.0));
+                .gap(px(space::S1_5U));
 
             for day_ix in 0..7usize {
                 let cell_ix = week_ix * 7 + day_ix;
@@ -1462,7 +1486,7 @@ impl SchedulePane {
                     .h_full()
                     .overflow_hidden()
                     .rounded(px(radius::MD))
-                    .p(px(6.0))
+                    .p(px(space::S1_5U))
                     .bg(if in_month {
                         rgb(palette.surface_card)
                     } else {
@@ -1477,7 +1501,7 @@ impl SchedulePane {
                     })
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_day(cell_date, cx);
@@ -1492,8 +1516,8 @@ impl SchedulePane {
                                 div()
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
+                                    .px(px(space::legacy::PX5))
+                                    .py(px(space::legacy::PX1))
                                     .rounded(px(radius::PILL))
                                     .bg(if is_today {
                                         palette.tint_bg(palette.ember)
@@ -1535,13 +1559,13 @@ impl SchedulePane {
                     cell = cell.child(
                         div()
                             .w_full()
-                            .px(px(5.0))
-                            .py(px(2.0))
+                            .px(px(space::legacy::PX5))
+                            .py(px(space::S0_5U))
                             .rounded(px(radius::XS))
                             .bg(rgb(palette.s2))
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(space::S1U))
                             .min_w_0()
                             .child(
                                 div()
@@ -1599,22 +1623,22 @@ impl SchedulePane {
         let mut header = div()
             .w_full()
             .flex_shrink_0()
-            .px(px(14.0))
-            .py(px(11.0))
+            .px(px(space::S3_5U))
+            .py(px(space::legacy::PX11))
             .border_b_1()
             .border_color(rgba(palette.border_subtle))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(px(type_scale::legacy::T13))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .child("예정된 실행"),
@@ -1622,8 +1646,8 @@ impl SchedulePane {
                     .when(!self.upcoming.is_empty(), |d| {
                         d.child(
                             div()
-                                .px(px(6.0))
-                                .py(px(1.0))
+                                .px(px(space::S1_5U))
+                                .py(px(space::legacy::PX1))
                                 .rounded(px(radius::PILL))
                                 .bg(rgb(palette.s2))
                                 .font_family(MONO_FONT_FAMILY)
@@ -1663,12 +1687,12 @@ impl SchedulePane {
             let (cta_bg, cta_fg) = primary_action_style(palette, true);
             div()
                 .flex_1()
-                .p(px(18.0))
+                .p(px(space::legacy::PX18))
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
                         .size(px(36.0))
@@ -1703,9 +1727,9 @@ impl SchedulePane {
                 .child(
                     div()
                         .id("schedule-sidebar-empty-cta")
-                        .mt(px(4.0))
-                        .px(px(12.0))
-                        .py(px(7.0))
+                        .mt(px(space::S1U))
+                        .px(px(space::S3U))
+                        .py(px(space::legacy::PX7))
                         .rounded(px(radius::MD))
                         .bg(cta_bg)
                         .text_color(cta_fg)
@@ -1725,10 +1749,10 @@ impl SchedulePane {
         } else if self.upcoming.is_empty() {
             let mut paused_col = div()
                 .w_full()
-                .p(px(12.0))
+                .p(px(space::S3U))
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
                         .text_size(px(type_scale::XS2))
@@ -1768,7 +1792,7 @@ impl SchedulePane {
                     div()
                         .id(("schedule-routine-fallback", ix))
                         .w_full()
-                        .p(px(9.0))
+                        .p(px(space::legacy::PX9))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
                         .hover(|s| s.bg(rgb(palette.s3)))
@@ -1776,7 +1800,7 @@ impl SchedulePane {
                         .border_color(rgba(palette.line))
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .cursor_pointer()
                         .on_click(move |_, _, _| {
                             edit_cb(bot_id.clone(), routine_id.clone());
@@ -1787,18 +1811,18 @@ impl SchedulePane {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(8.0))
+                                .gap(px(space::S2U))
                                 .child(
                                     div()
                                         .min_w_0()
                                         .flex_1()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(2.0))
+                                        .gap(px(space::S0_5U))
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(12.0))
+                                                .text_size(px(type_scale::legacy::T12))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(palette.fg2))
                                                 .child(routine.title.clone()),
@@ -1812,11 +1836,7 @@ impl SchedulePane {
                                         ),
                                 )
                                 .child(render_resolved_bot_avatar(
-                                    &avatar,
-                                    palette,
-                                    None,
-                                    22.0,
-                                    palette.s2,
+                                    &avatar, palette, None, 22.0, palette.s2,
                                 )),
                         )
                         .child(
@@ -1826,12 +1846,12 @@ impl SchedulePane {
                                 .flex_wrap()
                                 .items_center()
                                 .justify_end()
-                                .gap(px(4.0))
+                                .gap(px(space::S1U))
                                 .child(
                                     div()
                                         .id(("schedule-fallback-pause", ix))
-                                        .px(px(7.0))
-                                        .py(px(2.5))
+                                        .px(px(space::legacy::PX7))
+                                        .py(px(space::legacy::PX2_5))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s1))
                                         .hover(|s| s.bg(rgb(palette.s3)))
@@ -1839,7 +1859,7 @@ impl SchedulePane {
                                         .border_color(rgba(palette.line))
                                         .flex()
                                         .items_center()
-                                        .gap(px(3.0))
+                                        .gap(px(space::legacy::PX3))
                                         .text_size(px(type_scale::XS3))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(palette.fg2))
@@ -1864,8 +1884,8 @@ impl SchedulePane {
                                     d.child(
                                         div()
                                             .id(("schedule-fallback-delete", ix))
-                                            .px(px(7.0))
-                                            .py(px(2.5))
+                                            .px(px(space::legacy::PX7))
+                                            .py(px(space::legacy::PX2_5))
                                             .rounded(px(radius::SM))
                                             .bg(rgb(palette.s1))
                                             .hover(|s| s.bg(danger_bg))
@@ -1873,7 +1893,7 @@ impl SchedulePane {
                                             .border_color(rgba(palette.line))
                                             .flex()
                                             .items_center()
-                                            .gap(px(3.0))
+                                            .gap(px(space::legacy::PX3))
                                             .text_size(px(type_scale::XS3))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(danger_fg)
@@ -1899,8 +1919,8 @@ impl SchedulePane {
                                     d.child(
                                         div()
                                             .id(("schedule-fallback-delete-confirm", ix))
-                                            .px(px(7.0))
-                                            .py(px(2.5))
+                                            .px(px(space::legacy::PX7))
+                                            .py(px(space::legacy::PX2_5))
                                             .rounded(px(radius::SM))
                                             .bg(danger_bg)
                                             .border_1()
@@ -1926,8 +1946,8 @@ impl SchedulePane {
                                     .child(
                                         div()
                                             .id(("schedule-fallback-delete-cancel", ix))
-                                            .px(px(6.0))
-                                            .py(px(2.5))
+                                            .px(px(space::S1_5U))
+                                            .py(px(space::legacy::PX2_5))
                                             .rounded(px(radius::SM))
                                             .bg(rgb(palette.s1))
                                             .hover(|s| s.bg(rgb(palette.s3)))
@@ -1965,10 +1985,10 @@ impl SchedulePane {
         } else {
             let mut list_col = div()
                 .w_full()
-                .p(px(10.0))
+                .p(px(space::S2_5U))
                 .flex()
                 .flex_col()
-                .gap(px(6.0));
+                .gap(px(space::S1_5U));
 
             for (ix, item) in self.upcoming.iter().enumerate() {
                 let is_running = item.status.trim().eq_ignore_ascii_case("running");
@@ -2011,7 +2031,7 @@ impl SchedulePane {
                     div()
                         .id(("schedule-upcoming-item", ix))
                         .w_full()
-                        .p(px(9.0))
+                        .p(px(space::legacy::PX9))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
                         .hover(|s| s.bg(rgb(palette.s3)))
@@ -2019,7 +2039,7 @@ impl SchedulePane {
                         .border_color(rgba(palette.line))
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .cursor_pointer()
                         .on_click(move |_, _, _| {
                             edit_cb(bot_id.clone(), routine_id.clone());
@@ -2030,17 +2050,17 @@ impl SchedulePane {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(8.0))
+                                .gap(px(space::S2U))
                                 .child(
                                     div()
                                         .min_w_0()
                                         .flex_1()
                                         .flex()
                                         .items_start()
-                                        .gap(px(8.0))
+                                        .gap(px(space::S2U))
                                         .child(
                                             div()
-                                                .mt(px(5.0))
+                                                .mt(px(space::legacy::PX5))
                                                 .size(px(7.0))
                                                 .flex_shrink_0()
                                                 .rounded_full()
@@ -2052,11 +2072,11 @@ impl SchedulePane {
                                                 .flex_1()
                                                 .flex()
                                                 .flex_col()
-                                                .gap(px(2.0))
+                                                .gap(px(space::S0_5U))
                                                 .child(
                                                     div()
                                                         .truncate()
-                                                        .text_size(px(12.0))
+                                                        .text_size(px(type_scale::legacy::T12))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(rgb(palette.fg))
                                                         .child(item.title.clone()),
@@ -2078,29 +2098,25 @@ impl SchedulePane {
                                         ),
                                 )
                                 .child(render_resolved_bot_avatar(
-                                    &avatar,
-                                    palette,
-                                    None,
-                                    22.0,
-                                    palette.s2,
+                                    &avatar, palette, None, 22.0, palette.s2,
                                 )),
                         )
                         .child(
                             div()
                                 .w_full()
-                                .pt(px(4.0))
+                                .pt(px(space::S1U))
                                 .border_t_1()
                                 .border_color(rgba(palette.line))
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
                                 .justify_end()
-                                .gap(px(4.0))
+                                .gap(px(space::S1U))
                                 .child(
                                     div()
                                         .id(("schedule-upcoming-run", ix))
-                                        .px(px(7.0))
-                                        .py(px(2.5))
+                                        .px(px(space::legacy::PX7))
+                                        .py(px(space::legacy::PX2_5))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s1))
                                         .hover(|s| s.bg(rgb(palette.s3)))
@@ -2108,7 +2124,7 @@ impl SchedulePane {
                                         .border_color(rgba(palette.line))
                                         .flex()
                                         .items_center()
-                                        .gap(px(3.0))
+                                        .gap(px(space::legacy::PX3))
                                         .text_size(px(type_scale::XS3))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(palette.fg2))
@@ -2131,8 +2147,8 @@ impl SchedulePane {
                                 .child(
                                     div()
                                         .id(("schedule-upcoming-pause", ix))
-                                        .px(px(7.0))
-                                        .py(px(2.5))
+                                        .px(px(space::legacy::PX7))
+                                        .py(px(space::legacy::PX2_5))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s1))
                                         .hover(|s| s.bg(rgb(palette.s3)))
@@ -2140,7 +2156,7 @@ impl SchedulePane {
                                         .border_color(rgba(palette.line))
                                         .flex()
                                         .items_center()
-                                        .gap(px(3.0))
+                                        .gap(px(space::legacy::PX3))
                                         .text_size(px(type_scale::XS3))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(palette.fg2))
@@ -2174,8 +2190,8 @@ impl SchedulePane {
                                     d.child(
                                         div()
                                             .id(("schedule-upcoming-delete", ix))
-                                            .px(px(7.0))
-                                            .py(px(2.5))
+                                            .px(px(space::legacy::PX7))
+                                            .py(px(space::legacy::PX2_5))
                                             .rounded(px(radius::SM))
                                             .bg(rgb(palette.s1))
                                             .hover(|s| s.bg(danger_bg))
@@ -2183,7 +2199,7 @@ impl SchedulePane {
                                             .border_color(rgba(palette.line))
                                             .flex()
                                             .items_center()
-                                            .gap(px(3.0))
+                                            .gap(px(space::legacy::PX3))
                                             .text_size(px(type_scale::XS3))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(danger_fg)
@@ -2200,7 +2216,11 @@ impl SchedulePane {
                                                     cx,
                                                 );
                                             }))
-                                            .child(icon_svg(IconName::Trash, 10.0, Hsla::from(danger_fg)))
+                                            .child(icon_svg(
+                                                IconName::Trash,
+                                                10.0,
+                                                Hsla::from(danger_fg),
+                                            ))
                                             .child("삭제"),
                                     )
                                 })
@@ -2210,8 +2230,8 @@ impl SchedulePane {
                                     d.child(
                                         div()
                                             .id(("schedule-upcoming-delete-confirm", ix))
-                                            .px(px(7.0))
-                                            .py(px(2.5))
+                                            .px(px(space::legacy::PX7))
+                                            .py(px(space::legacy::PX2_5))
                                             .rounded(px(radius::SM))
                                             .bg(danger_bg)
                                             .border_1()
@@ -2237,8 +2257,8 @@ impl SchedulePane {
                                     .child(
                                         div()
                                             .id(("schedule-upcoming-delete-cancel", ix))
-                                            .px(px(6.0))
-                                            .py(px(2.5))
+                                            .px(px(space::S1_5U))
+                                            .py(px(space::legacy::PX2_5))
                                             .rounded(px(radius::SM))
                                             .bg(rgb(palette.s1))
                                             .hover(|s| s.bg(rgb(palette.s3)))
@@ -2415,15 +2435,15 @@ impl Render for SchedulePane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(20.0))
-                    .py(px(8.0))
+                    .px(px(space::S5U))
+                    .py(px(space::S2U))
                     .bg(palette.danger_bg())
                     .border_b_1()
                     .border_color(palette.danger_border())
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .min_w_0()
@@ -2436,8 +2456,8 @@ impl Render for SchedulePane {
                     .child(
                         div()
                             .id("schedule-error-retry")
-                            .px(px(8.0))
-                            .py(px(3.0))
+                            .px(px(space::S2U))
+                            .py(px(space::legacy::PX3))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.surface_card))
                             .border_1()
@@ -2458,9 +2478,9 @@ impl Render for SchedulePane {
             .flex_1()
             .min_h_0()
             .w_full()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .flex()
-            .gap(px(14.0));
+            .gap(px(space::S3_5U));
         if compact_stack {
             split = split.flex_col();
         } else {
@@ -2584,11 +2604,7 @@ mod tests {
             "내일 09:30"
         );
         assert_eq!(
-            format_upcoming_time_ko(
-                kst_0930 + 2 * MS_PER_DAY,
-                CivilDate::new(2026, 11, 29),
-                540
-            ),
+            format_upcoming_time_ko(kst_0930 + 2 * MS_PER_DAY, CivilDate::new(2026, 11, 29), 540),
             "12월 1일 (화) 09:30"
         );
 

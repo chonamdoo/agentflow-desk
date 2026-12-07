@@ -11,7 +11,7 @@ use gpui::{
     prelude::*, px, rgb, rgba, size,
 };
 
-use crate::theme::{ThemeMode, ThemePalette, radius, space, transparent};
+use crate::theme::{ThemeMode, ThemePalette, border, radius, space, transparent, type_scale};
 
 pub type SharedChatTextSelection = Rc<RefCell<ChatTextSelection>>;
 
@@ -405,7 +405,9 @@ impl ChatTextSelection {
 }
 
 pub fn make_block_id(card_ix: usize, section: u8, block_ix: usize) -> u64 {
-    ((section as u64) << 56) | (((card_ix as u64) & 0x0fff_ffff) << 24) | ((block_ix as u64) & 0x00ff_ffff)
+    ((section as u64) << 56)
+        | (((card_ix as u64) & 0x0fff_ffff) << 24)
+        | ((block_ix as u64) & 0x00ff_ffff)
 }
 
 pub fn selection_highlight_color(mode: ThemeMode) -> Rgba {
@@ -420,10 +422,7 @@ pub struct ContextMenuTarget {
 }
 
 pub fn excerpt_for_followup(text: &str, max_chars: usize) -> String {
-    let compact: String = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if compact.is_empty() {
         return String::new();
     }
@@ -449,7 +448,7 @@ pub fn context_menu_container(
         .id(id)
         .relative()
         .w(px(CONTEXT_MENU_WIDTH_PX))
-        .p(px(5.0))
+        .p(px(space::legacy::PX5))
         .rounded(px(radius::LG))
         .bg(rgb(palette.s1))
         .border_1()
@@ -465,18 +464,18 @@ pub fn context_menu_header(
     palette: &'static ThemePalette,
 ) -> Div {
     let mut hd = div()
-        .px(px(9.0))
-        .pt(px(9.0))
-        .pb(px(7.0))
-        .mb(px(5.0))
+        .px(px(space::legacy::PX9))
+        .pt(px(space::legacy::PX9))
+        .pb(px(space::legacy::PX7))
+        .mb(px(space::legacy::PX5))
         .border_b_1()
         .border_color(rgba(palette.line))
         .flex()
         .flex_col()
-        .gap(px(3.0))
+        .gap(px(space::legacy::PX3))
         .child(
             div()
-                .text_size(px(12.0))
+                .text_size(px(type_scale::legacy::T12))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
                 .truncate()
@@ -486,7 +485,7 @@ pub fn context_menu_header(
         hd = hd.child(
             div()
                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .text_color(rgb(palette.fg4))
                 .truncate()
                 .child(sub.into()),
@@ -498,18 +497,23 @@ pub fn context_menu_header(
 pub fn context_menu_divider(palette: &'static ThemePalette) -> Div {
     div()
         .w_full()
-        .h(px(1.0))
-        .my(px(5.0))
-        .px(px(7.0))
-        .child(div().w_full().h(px(1.0)).bg(rgba(palette.line)))
+        .h(px(border::HAIRLINE))
+        .my(px(space::legacy::PX5))
+        .px(px(space::legacy::PX7))
+        .child(
+            div()
+                .w_full()
+                .h(px(border::HAIRLINE))
+                .bg(rgba(palette.line)),
+        )
 }
 
 pub fn context_menu_section_label(label: &'static str, palette: &'static ThemePalette) -> Div {
     div()
-        .px(px(9.0))
-        .pt(px(8.0))
-        .pb(px(5.0))
-        .text_size(px(10.0))
+        .px(px(space::legacy::PX9))
+        .pt(px(space::S2U))
+        .pb(px(space::legacy::PX5))
+        .text_size(px(type_scale::XS3))
         .font_weight(FontWeight::BOLD)
         .text_color(rgb(palette.fg4))
         .child(label)
@@ -525,13 +529,13 @@ pub fn context_menu_item(
     let mut row = div()
         .id(id)
         .w_full()
-        .px(px(9.0))
-        .py(px(7.0))
+        .px(px(space::legacy::PX9))
+        .py(px(space::legacy::PX7))
         .rounded(px(radius::MD))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(10.0))
+        .gap(px(space::S2_5U))
         .hover(|s| s.bg(rgb(palette.s2)))
         .active(|s| s.bg(rgb(palette.s3)))
         .cursor_pointer()
@@ -546,7 +550,7 @@ pub fn context_menu_item(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(12.5))
+                .text_size(px(type_scale::UI))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg2))
                 .truncate()
@@ -557,7 +561,7 @@ pub fn context_menu_item(
         row = row.child(
             div()
                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .text_color(rgb(palette.fg4))
                 .whitespace_nowrap()
                 .child(kbd),
@@ -578,12 +582,12 @@ pub fn context_menu_toggle_item(
     div()
         .id(id)
         .w_full()
-        .px(px(9.0))
-        .py(px(7.0))
+        .px(px(space::legacy::PX9))
+        .py(px(space::legacy::PX7))
         .rounded(px(radius::MD))
         .flex()
         .items_center()
-        .gap(px(10.0))
+        .gap(px(space::S2_5U))
         .hover(|s| s.bg(rgb(palette.s2)))
         .active(|s| s.bg(rgb(palette.s3)))
         .cursor_pointer()
@@ -600,7 +604,7 @@ pub fn context_menu_toggle_item(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.0))
+                .text_size(px(type_scale::legacy::T12))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(palette.ember))
                 .child(if checked { "✓" } else { "" }),
@@ -609,7 +613,7 @@ pub fn context_menu_toggle_item(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(12.5))
+                .text_size(px(type_scale::UI))
                 .font_weight(if checked {
                     FontWeight::SEMIBOLD
                 } else {
@@ -635,12 +639,12 @@ pub fn context_menu_human_item(
     div()
         .id(id)
         .w_full()
-        .px(px(9.0))
-        .py(px(7.0))
+        .px(px(space::legacy::PX9))
+        .py(px(space::legacy::PX7))
         .rounded(px(radius::MD))
         .flex()
         .items_center()
-        .gap(px(10.0))
+        .gap(px(space::S2_5U))
         .hover(|s| s.bg(rgb(palette.s2)))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -656,7 +660,7 @@ pub fn context_menu_human_item(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.0))
+                .text_size(px(type_scale::legacy::T12))
                 .text_color(rgb(palette.needs))
                 .child("●"),
         )
@@ -664,7 +668,7 @@ pub fn context_menu_human_item(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(12.5))
+                .text_size(px(type_scale::UI))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg2))
                 .truncate()
@@ -682,12 +686,12 @@ pub fn context_menu_danger_item(
     div()
         .id(id)
         .w_full()
-        .px(px(9.0))
-        .py(px(7.0))
+        .px(px(space::legacy::PX9))
+        .py(px(space::legacy::PX7))
         .rounded(px(radius::MD))
         .flex()
         .items_center()
-        .gap(px(10.0))
+        .gap(px(space::S2_5U))
         .hover(|s| s.bg(palette.tint_bg(palette.failed)))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -701,7 +705,7 @@ pub fn context_menu_danger_item(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(12.5))
+                .text_size(px(type_scale::UI))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.failed))
                 .truncate()
@@ -722,9 +726,9 @@ pub fn context_menu_disabled_item(
         .child(
             div()
                 .w_full()
-                .px(px(9.0))
-                .py(px(7.0))
-                .text_size(px(12.5))
+                .px(px(space::legacy::PX9))
+                .py(px(space::legacy::PX7))
+                .text_size(px(type_scale::UI))
                 .text_color(rgb(palette.fg4))
                 .truncate()
                 .child(label.into()),
@@ -732,8 +736,8 @@ pub fn context_menu_disabled_item(
         .child(
             div()
                 .px(px(space::legacy::PX9))
-                .pb(px(7.0))
-                .text_size(px(10.5))
+                .pb(px(space::legacy::PX7))
+                .text_size(px(type_scale::legacy::T10_5))
                 .text_color(rgb(palette.fg4))
                 .child(reason.into()),
         )
@@ -747,8 +751,8 @@ pub fn render_copy_chip(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .px(px(7.0))
-        .py(px(2.0))
+        .px(px(space::legacy::PX7))
+        .py(px(space::S0_5U))
         .rounded(px(radius::SM))
         .bg(if copied {
             palette.tint_bg(palette.done)
@@ -762,7 +766,7 @@ pub fn render_copy_chip(
         } else {
             transparent()
         })
-        .text_size(px(10.5))
+        .text_size(px(type_scale::legacy::T10_5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(if copied {
             rgb(palette.done)
@@ -918,12 +922,15 @@ impl Element for SelectableText {
                 Ok(ix) | Err(ix) => ix,
             };
             let hit_target = if event.click_count == 1 {
-                layout_down.index_for_position(event.position).ok().and_then(|offset| {
-                    links_down
-                        .iter()
-                        .find(|(range, _)| offset >= range.start && offset < range.end)
-                        .map(|(_, target)| target.clone())
-                })
+                layout_down
+                    .index_for_position(event.position)
+                    .ok()
+                    .and_then(|offset| {
+                        links_down
+                            .iter()
+                            .find(|(range, _)| offset >= range.start && offset < range.end)
+                            .map(|(_, target)| target.clone())
+                    })
             } else {
                 None
             };
@@ -1054,7 +1061,10 @@ fn compute_selection_rects(layout: &TextLayout, range: Range<usize>) -> Vec<Boun
     if (end_pos.y - start_pos.y).abs() < same_line_eps {
         let x0 = start_pos.x.max(bounds.left());
         let x1 = end_pos.x.min(bounds.right()).max(x0 + px(2.0));
-        return vec![Bounds::new(point(x0, start_pos.y), size(x1 - x0, line_height))];
+        return vec![Bounds::new(
+            point(x0, start_pos.y),
+            size(x1 - x0, line_height),
+        )];
     }
 
     let mut rects = Vec::new();
@@ -1148,7 +1158,10 @@ pub fn word_range_at(text: &str, byte_offset: usize) -> Range<usize> {
     let pivot = if clamped < text.len() {
         clamped
     } else {
-        text.char_indices().next_back().map(|(ix, _)| ix).unwrap_or(0)
+        text.char_indices()
+            .next_back()
+            .map(|(ix, _)| ix)
+            .unwrap_or(0)
     };
     let Some(pivot_char) = text[pivot..].chars().next() else {
         return 0..0;
@@ -1297,7 +1310,13 @@ mod tests {
         sel.register_test_block(1, "상단 블록", rect(20.0, 10.0, 100.0, 20.0));
 
         let above = sel.hit_test(point(px(40.0), px(2.0))).unwrap();
-        assert_eq!(above, TextCursorPos { block_id: 1, offset: 0 });
+        assert_eq!(
+            above,
+            TextCursorPos {
+                block_id: 1,
+                offset: 0
+            }
+        );
 
         let below = sel.hit_test(point(px(40.0), px(95.0))).unwrap();
         assert_eq!(
@@ -1341,7 +1360,10 @@ mod tests {
             excerpt_for_followup("  첫 줄\n   둘째   줄  ", 40),
             "> \"첫 줄 둘째 줄\"\n\n"
         );
-        assert_eq!(excerpt_for_followup("가나다라마바사", 4), "> \"가나다라…\"\n\n");
+        assert_eq!(
+            excerpt_for_followup("가나다라마바사", 4),
+            "> \"가나다라…\"\n\n"
+        );
         assert_eq!(excerpt_for_followup("   ", 10), "");
         assert!(matches_chat_search("에이전트", "우리 에이전트 상태"));
         assert!(matches_chat_search("agent", "AgentFlow Desk"));
@@ -1360,7 +1382,8 @@ mod tests {
         sel.register_test_block(10, "근거 보기", rect(0.0, 0.0, 120.0, 20.0));
         sel.finish_drag();
         assert_eq!(
-            sel.resolve_link_click_on_release(10, Some("https://docs.example.org/spec")).as_deref(),
+            sel.resolve_link_click_on_release(10, Some("https://docs.example.org/spec"))
+                .as_deref(),
             Some("https://docs.example.org/spec")
         );
         assert_eq!(
@@ -1373,7 +1396,8 @@ mod tests {
         sel.begin_frame();
         sel.register_test_block(10, "근거 보기", rect(0.0, 0.0, 120.0, 20.0));
         assert_eq!(
-            sel.resolve_link_click_on_release(10, Some("https://docs.example.org/spec")).as_deref(),
+            sel.resolve_link_click_on_release(10, Some("https://docs.example.org/spec"))
+                .as_deref(),
             Some("https://docs.example.org/spec")
         );
         assert!(!sel.is_dragging());

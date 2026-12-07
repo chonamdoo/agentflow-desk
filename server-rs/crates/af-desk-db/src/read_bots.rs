@@ -63,7 +63,7 @@ fn row_to_bot_page_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
-fn row_to_workflow_run_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+pub(crate) fn row_to_workflow_run_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
         "workflowRunId": r.get::<_, String>(0)?,
         "workflowId": r.get::<_, String>(1)?,
@@ -711,7 +711,7 @@ pub(crate) fn bot_requires_owner_only_chat_on_conn(
     bot_requires_owner_only_chat_with_disabled_on_conn(conn, &disabled, bot_id)
 }
 
-fn bot_flag_on_conn(
+pub(crate) fn bot_flag_on_conn(
     conn: &Connection,
     prefix: &str,
     bot_id: &str,
@@ -810,6 +810,7 @@ impl DeskDb {
             Ok(json!({
                 "bot": bot,
                 "instructionsMd": bot_flag_on_conn(conn, "bot_soul", id)?,
+                "toneFile": crate::bot_skills_tone::bot_tone_file_on_conn(conn, id)?,
                 "executionMode": bot["executionMode"],
                 "toolProfile": bot["toolProfile"],
                 "writeMode": bot["writeMode"],
@@ -1288,6 +1289,11 @@ impl DeskDb {
                     message: format!("Workflow run {run_id} not found"),
                 })?;
 
+            let def_steps = run["workflowId"]
+                .as_str()
+                .and_then(|wid| crate::bot_workflows::get_definition_steps_on_conn(conn, wid).ok().flatten())
+                .unwrap_or_default();
+
             let mut step_stmt = conn.prepare(
                 "SELECT workflow_run_id, step_index, attempt, kind, status, input_sha256, \
                  output_sha256, output_json, llm_calls, started_at, ended_at \
@@ -1296,16 +1302,33 @@ impl DeskDb {
             )?;
             let steps = step_stmt
                 .query_map([run_id], |r| {
+                    let step_index: i64 = r.get(1)?;
                     let out_raw: String = r.get(7)?;
+                    let out_parsed = parse_json_str(&out_raw, json!({}));
+                    let def_step = usize::try_from(step_index).ok().and_then(|idx| def_steps.get(idx));
+                    let step_name = out_parsed
+                        .get("stepName")
+                        .and_then(Value::as_str)
+                        .or_else(|| def_step.and_then(|s| s.get("stepName")).and_then(Value::as_str))
+                        .unwrap_or("")
+                        .to_string();
+                    let output_key = out_parsed
+                        .get("outputKey")
+                        .and_then(Value::as_str)
+                        .or_else(|| def_step.and_then(|s| s.get("outputKey")).and_then(Value::as_str))
+                        .map(ToString::to_string);
                     Ok(json!({
                         "workflowRunId": r.get::<_, String>(0)?,
-                        "stepIndex": r.get::<_, i64>(1)?,
+                        "stepIndex": step_index,
                         "attempt": r.get::<_, i64>(2)?,
+                        "stepName": step_name,
                         "kind": r.get::<_, String>(3)?,
                         "status": r.get::<_, String>(4)?,
+                        "outputKey": output_key,
                         "inputSha256": r.get::<_, String>(5)?,
                         "outputSha256": r.get::<_, String>(6)?,
-                        "output": parse_json_str(&out_raw, json!({})),
+                        "output": out_parsed,
+                        "outputJson": out_raw,
                         "llmCalls": r.get::<_, i64>(8)?,
                         "startedAt": r.get::<_, i64>(9)?,
                         "endedAt": r.get::<_, i64>(10)?
@@ -1323,17 +1346,21 @@ impl DeskDb {
                 .query_map([run_id], |r| {
                     let goal_raw: String = r.get(5)?;
                     let res_raw: Option<String> = r.get(9)?;
+                    let goal_parsed = parse_json_str(&goal_raw, json!({}));
+                    let res_parsed = parse_json_or(res_raw.clone(), Value::Null);
                     Ok(json!({
                         "handoffId": r.get::<_, String>(0)?,
                         "workflowRunId": r.get::<_, String>(1)?,
                         "stepIndex": r.get::<_, i64>(2)?,
                         "generation": r.get::<_, i64>(3)?,
                         "kind": r.get::<_, String>(4)?,
-                        "goal": parse_json_str(&goal_raw, json!({})),
+                        "goal": goal_parsed,
+                        "goalJson": goal_raw,
                         "deadlineAt": r.get::<_, i64>(6)?,
                         "state": r.get::<_, String>(7)?,
                         "escalationCardId": r.get::<_, Option<String>>(8)?,
-                        "result": parse_json_or(res_raw, Value::Null),
+                        "result": res_parsed,
+                        "resultJson": res_raw,
                         "createdAt": r.get::<_, i64>(10)?,
                         "updatedAt": r.get::<_, i64>(11)?
                     }))

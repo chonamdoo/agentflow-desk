@@ -298,15 +298,6 @@ pub async fn handle(
         return Some(handle_sign_out(ctx));
     }
 
-    if path == "/mobile/devices" && *method == Method::GET {
-        let net = sanitize_network_response(read_network_json(ctx.data_dir, ctx.port));
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "devices": net["devices"] }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
     if let Some(did) = path.strip_prefix("/mobile/devices/")
         && *method == Method::DELETE
     {
@@ -317,14 +308,6 @@ pub async fn handle(
     }
     if path == "/mobile/biometric-key" && matches!(*method, Method::POST | Method::DELETE) {
         return Some(handle_mobile_biometric_key(method, ctx));
-    }
-    if path == "/mobile/push-token" && matches!(*method, Method::POST | Method::DELETE) {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
     }
 
     if path.starts_with("/agent-config") {
@@ -684,6 +667,22 @@ async fn handle_agent_config(
                         ctx.skip_csp,
                     ));
                 }
+                let backup_path = if *method == Method::PUT {
+                    match backup_agent_config_file(ctx.data_dir, &resolved.target_path) {
+                        Ok(bp) => bp,
+                        Err((status, code, msg)) => {
+                            return Some(json_error_opts(
+                                status,
+                                code,
+                                &msg,
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
                 if let Err(err) =
                     write_regular_file_atomic(&resolved.target_path, content.as_bytes())
                 {
@@ -700,6 +699,7 @@ async fn handle_agent_config(
                     &json!({
                         "ok": true,
                         "sha256": sha256_lower_hex(content.as_bytes()),
+                        "backupPath": backup_path,
                     }),
                     ctx.csp_host,
                     ctx.skip_csp,
@@ -736,6 +736,7 @@ async fn handle_agent_config(
                     Err(resp) => return Some(resp),
                 };
                 let mut deleted = false;
+                let mut backup_path: Option<String> = None;
                 if let Ok(meta) = fs::symlink_metadata(&resolved.target_path) {
                     if meta.file_type().is_symlink() {
                         return Some(json_error_opts(
@@ -747,6 +748,19 @@ async fn handle_agent_config(
                         ));
                     }
                     if meta.is_file() {
+                        backup_path =
+                            match backup_agent_config_file(ctx.data_dir, &resolved.target_path) {
+                                Ok(bp) => bp,
+                                Err((status, code, msg)) => {
+                                    return Some(json_error_opts(
+                                        status,
+                                        code,
+                                        &msg,
+                                        ctx.csp_host,
+                                        ctx.skip_csp,
+                                    ));
+                                }
+                            };
                         if let Err(err) = fs::remove_file(&resolved.target_path) {
                             return Some(json_error_opts(
                                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -761,7 +775,7 @@ async fn handle_agent_config(
                 }
                 Some(json_response_opts(
                     StatusCode::OK,
-                    &json!({ "ok": true, "deleted": deleted }),
+                    &json!({ "ok": true, "deleted": deleted, "backupPath": backup_path }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ))
@@ -1617,6 +1631,66 @@ fn read_agent_config_file_text(path: &Path) -> Result<Option<LoadedConfigText>, 
         )
     })?;
     Ok(Some(LoadedConfigText { content, sha256 }))
+}
+
+fn backup_agent_config_file(
+    data_dir: &Path,
+    target: &Path,
+) -> Result<Option<String>, ConfigRouteError> {
+    let meta = match fs::symlink_metadata(target) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_write_failed",
+                err.to_string(),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Symlinked file cannot be backed up".to_string(),
+        ));
+    }
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let bytes = fs::read(target).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_write_failed",
+            format!("Cannot read file for backup: {err}"),
+        )
+    })?;
+    let backups_parent = data_dir.join("backups");
+    ensure_non_symlink_dir(&backups_parent)
+        .map_err(|err| (StatusCode::BAD_REQUEST, "invalid_path", err))?;
+    let backup_root = backups_parent.join("agent-config");
+    ensure_non_symlink_dir(&backup_root)
+        .map_err(|err| (StatusCode::BAD_REQUEST, "invalid_path", err))?;
+    let stamp = Utc::now()
+        .to_rfc3339_opts(SecondsFormat::Millis, true)
+        .replace([':', '.'], "-");
+    let base_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && !s.contains(['/', '\\', '\0']))
+        .unwrap_or("config");
+    let mut backup_path = backup_root.join(format!("{stamp}-{base_name}"));
+    if backup_path.exists() {
+        backup_path = backup_root.join(format!("{stamp}-{}-{base_name}", Uuid::new_v4()));
+    }
+    write_regular_file_atomic(&backup_path, &bytes).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_write_failed",
+            err,
+        )
+    })?;
+    Ok(Some(backup_path.display().to_string()))
 }
 
 fn write_regular_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -3650,6 +3724,8 @@ async fn revoke_single_device(did: &str, ctx: &Batch2Context<'_>) -> Response<Fu
     };
     let sid_db = did.to_string();
     let _ = run_db(ctx.db, move |db| db.revoke_qa_node_by_session_id(&sid_db)).await;
+    let sid_push = did.to_string();
+    let _ = run_db(ctx.db, move |db| db.delete_mobile_push_token(&sid_push)).await;
     let attach_revoked = ctx
         .ssh_attach
         .is_some_and(|manager| manager.revoke_session(did));
@@ -4053,7 +4129,7 @@ fn is_valid_device_id(did: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn sanitize_network_response(mut net: Value) -> Value {
+pub(crate) fn sanitize_network_response(mut net: Value) -> Value {
     if let Some(obj) = net.as_object_mut() {
         obj.remove("passwordHash");
     }
@@ -4102,7 +4178,7 @@ fn read_network_json_for_update(data_dir: &Path, port: u16) -> Result<Value, Str
     }
 }
 
-fn read_network_json(data_dir: &Path, port: u16) -> Value {
+pub(crate) fn read_network_json(data_dir: &Path, port: u16) -> Value {
     let file = data_dir.join("remote-access.json");
     if let Ok(raw) = fs::read_to_string(file)
         && let Ok(val) = serde_json::from_str::<Value>(&raw)

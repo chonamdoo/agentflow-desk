@@ -1,11 +1,19 @@
 pub mod bot_approvals;
+pub mod bot_genui_skills;
+pub mod bot_skills_tone;
 pub mod bot_templates;
+pub mod bot_workflows;
 pub mod bots_platform;
 pub mod channels_connectors;
 pub mod channels_ops;
 pub mod connectors_runtime;
+pub mod derived_sessions;
+pub mod mobile_crypto;
+pub mod mobile_parity;
 pub mod qa_summary_turn;
+pub mod room_summary;
 pub mod sessions_inbox_orch;
+pub mod studios_smalls;
 pub mod studios_workbench_factory;
 pub mod voice;
 
@@ -40,6 +48,7 @@ pub struct ActiveTurnHandle {
 pub struct ActiveRoomRunHandle {
     pub run_id: String,
     pub cancel_tx: tokio::sync::oneshot::Sender<()>,
+    pub activity_rx: tokio::sync::watch::Receiver<u64>,
 }
 
 #[derive(Default)]
@@ -48,7 +57,6 @@ pub struct Batch3State {
     pub recipes: Mutex<BTreeMap<String, Value>>,
     pub qa_evidence: Mutex<BTreeMap<String, Value>>,
     pub bot_routines: Mutex<BTreeMap<String, Value>>,
-    pub bot_genui: Mutex<BTreeMap<String, Value>>,
     pub bot_backups: Mutex<Vec<Value>>,
     pub studios_loaded: AtomicBool,
     pub active_turns: Mutex<HashMap<String, ActiveTurnHandle>>,
@@ -82,6 +90,7 @@ pub struct Batch3State {
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
     pub tool_approvals: Arc<crate::tool_approvals::ToolApprovalBroker>,
     pub voice_state: Arc<crate::routes_batch3::voice::VoiceEngineState>,
+    pub mobile_parity: Arc<crate::routes_batch3::mobile_parity::MobileParityState>,
 }
 
 impl Batch3State {
@@ -343,6 +352,7 @@ pub struct Batch3Context<'a> {
     pub port: u16,
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
+    pub bearer_token: Option<&'a str>,
     pub raw_query: Option<&'a str>,
     pub body: &'a [u8],
 }
@@ -360,7 +370,7 @@ impl<'a> Batch3Context<'a> {
             actor: self.actor,
             origin: None,
             peer_ip: None,
-            bearer_token: None,
+            bearer_token: self.bearer_token,
             tailscale_ingress_host: None,
             tailscale_authenticated: false,
             data_dir: self.data_dir,
@@ -892,6 +902,11 @@ pub async fn try_handle_batch3_with_headers(
     {
         return Some(resp);
     }
+    if trimmed.starts_with("/sessions/")
+        && let Some(resp) = derived_sessions::handle(method, trimmed, ctx).await
+    {
+        return Some(resp);
+    }
     if let Some(resp) = bot_approvals::try_handle(method, trimmed, ctx).await {
         return Some(resp);
     }
@@ -903,6 +918,22 @@ pub async fn try_handle_batch3_with_headers(
         || trimmed == "/conflicts"
         || trimmed.starts_with("/conflicts/"))
         && let Some(resp) = sessions_inbox_orch::handle(method, trimmed, ctx).await
+    {
+        return Some(resp);
+    }
+    if (trimmed == "/mobile/devices"
+        || trimmed == "/mobile/push-token"
+        || trimmed == "/bots/estop"
+        || trimmed == "/bots/estop/release-challenge"
+        || trimmed == "/bots/tickets/biometric-challenge"
+        || trimmed == "/bots/tickets/issue"
+        || trimmed == "/bots/tickets/dispatch")
+        && let Some(resp) = mobile_parity::handle(method, trimmed, ctx).await
+    {
+        return Some(resp);
+    }
+    if trimmed.starts_with("/bots/")
+        && let Some(resp) = bot_skills_tone::handle(method, trimmed, ctx).await
     {
         return Some(resp);
     }
@@ -935,6 +966,9 @@ pub async fn try_handle_batch3_with_headers(
         || trimmed == "/utility/speech-summary")
         && let Some(resp) = voice::handle(method, trimmed, headers, ctx).await
     {
+        return Some(resp);
+    }
+    if let Some(resp) = studios_smalls::handle(method, trimmed, ctx) {
         return Some(resp);
     }
     studios_workbench_factory::handle(method, trimmed, ctx).await

@@ -862,14 +862,14 @@ impl QaBrowserPanel {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_1p5()
+                .gap(px(space::S1_5U))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap(px(space::S1_5U))
                         .child(
                             div()
                                 .flex_1()
@@ -889,7 +889,7 @@ impl QaBrowserPanel {
                     div()
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .gap(px(space::S1U))
                         .flex_shrink_0()
                         .when(show_shutdown, |actions| {
                             actions.child(
@@ -917,7 +917,12 @@ impl QaBrowserPanel {
                         ),
                 );
         }
-        let mut toolbar = div().w_full().min_w_0().flex().flex_col().gap_1p5();
+        let mut toolbar = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(space::S1_5U));
         if self.session.is_none() {
             return toolbar.child(self.address.clone()).child(
                 div().flex().items_center().child(
@@ -940,7 +945,7 @@ impl QaBrowserPanel {
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap_1p5()
+                .gap(px(space::S1_5U))
                 .child(div().flex_1().min_w_0().child(self.address.clone()))
                 .child(
                     control("qa-browser-go", "이동", ready, true, palette)
@@ -979,7 +984,7 @@ impl QaBrowserPanel {
             div()
                 .flex()
                 .flex_wrap()
-                .gap_1()
+                .gap(px(space::S1U))
                 .child(back)
                 .child(reload)
                 .child(close),
@@ -1004,9 +1009,15 @@ impl QaBrowserPanel {
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(px(space::S1U))
                 .child(section_label("화면 크기", palette))
-                .child(div().flex().flex_wrap().gap_1().children(presets)),
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(space::S1U))
+                        .children(presets),
+                ),
         )
     }
 
@@ -1031,7 +1042,7 @@ impl QaBrowserPanel {
                 return div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .max_w_full()
                     .child(
                         control(
@@ -1072,10 +1083,10 @@ impl QaBrowserPanel {
             div()
                 .flex()
                 .items_center()
-                .gap_1()
+                .gap(px(space::S1U))
                 .max_w_full()
-                .px_1p5()
-                .py_0p5()
+                .px(px(space::S1_5U))
+                .py(px(space::S0_5U))
                 .rounded(px(radius::SM))
                 .border_1()
                 .border_color(rgba(palette.line))
@@ -1131,7 +1142,7 @@ impl QaBrowserPanel {
         div()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(space::S1U))
             .when_some(self.layout_probe.clone(), |el, probe| {
                 el.on_children_prepainted(move |children, _, _| {
                     if let Ok(mut map) = probe.lock()
@@ -1166,7 +1177,7 @@ impl QaBrowserPanel {
                             .min_w_0()
                             .flex()
                             .flex_wrap()
-                            .gap_1()
+                            .gap(px(space::S1U))
                             .when_some(self.layout_probe.clone(), |el, probe| {
                                 el.on_children_prepainted(move |children, _, _| {
                                     if let Ok(mut map) = probe.lock() {
@@ -1215,7 +1226,7 @@ impl QaBrowserPanel {
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(px(space::S1U))
                 .child(section_label("열려 있는 브라우저", palette))
                 .child(
                     div()
@@ -1232,7 +1243,7 @@ impl QaBrowserPanel {
                                 .min_w_0()
                                 .flex()
                                 .flex_wrap()
-                                .gap_1()
+                                .gap(px(space::S1U))
                                 .children(sessions),
                         ),
                 ),
@@ -1281,7 +1292,7 @@ impl QaBrowserPanel {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .px_2()
+                    .px(px(space::S2U))
                     .text_center()
                     .child(section_label(label, palette)),
             );
@@ -1400,13 +1411,13 @@ impl QaBrowserPanel {
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(px(space::S1U))
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap_1()
+                        .gap(px(space::S1U))
                         .child(
                             div()
                                 .text_size(px(type_scale::XS2))
@@ -1476,11 +1487,11 @@ impl QaBrowserPanel {
             .min_h_0()
             .min_w_0()
             .w_full()
-            .gap_1p5()
+            .gap(px(space::S1_5U))
             .border_t_1()
             .border_color(rgba(palette.line))
-            .pt_1p5()
-            .child(div().flex().flex_wrap().gap_1().children(tabs));
+            .pt(px(space::S1_5U))
+            .child(div().flex().flex_wrap().gap(px(space::S1U)).children(tabs));
         if let Some(tab) = self.diagnostics_tab {
             drawer = drawer
                 .h(gpui::relative(0.20))
@@ -1542,14 +1553,14 @@ impl QaBrowserPanel {
         div()
             .flex()
             .flex_col()
-            .gap_1p5()
+            .gap(px(space::S1_5U))
             .child(self.expected_text.clone())
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_1p5()
+                    .gap(px(space::S1_5U))
                     .child(
                         control(
                             "qa-browser-run-assertion",
@@ -1590,7 +1601,7 @@ impl Render for QaBrowserPanel {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(space::S2U))
             .flex_shrink()
             .child(self.render_toolbar(palette, cx))
             .children(self.render_presets(palette, cx))
@@ -1624,8 +1635,8 @@ impl Render for QaBrowserPanel {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .gap_2()
-            .p_2()
+            .gap(px(space::S2U))
+            .p(px(space::S2U))
             .text_size(px(type_scale::UI))
             .text_color(rgb(palette.fg))
             .bg(rgb(palette.s1))
@@ -1647,7 +1658,7 @@ impl Render for QaBrowserPanel {
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap(px(space::S1_5U))
                             .flex_shrink_0()
                             .child(div().flex_1().min_w_0().child(self.text.clone()))
                             .child(
@@ -1831,7 +1842,7 @@ fn section_label(text: impl Into<SharedString>, palette: &ThemePalette) -> Div {
 
 fn diagnostic_line(text: String, palette: &ThemePalette, failed: bool) -> Div {
     div()
-        .py_0p5()
+        .py(px(space::S0_5U))
         .max_w_full()
         .overflow_hidden()
         .font_family(MONO_FONT_FAMILY)
@@ -1854,8 +1865,8 @@ fn shutdown_control(
         .id(id)
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px_2()
-        .py_1()
+        .px(px(space::S2U))
+        .py(px(space::S1U))
         .rounded(px(radius::SM))
         .border_1()
         .border_color(border)
@@ -1883,9 +1894,9 @@ fn control(
         .id(id)
         .flex()
         .items_center()
-        .gap_1()
-        .px_2()
-        .py_1()
+        .gap(px(space::S1U))
+        .px(px(space::S2U))
+        .py(px(space::S1U))
         .flex_shrink_0()
         .max_w_full()
         .rounded(px(radius::SM))

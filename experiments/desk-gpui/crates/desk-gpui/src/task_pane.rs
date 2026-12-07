@@ -451,6 +451,7 @@ pub struct TaskRunItem {
     pub desired: String,
     pub worktree: String,
     pub qa_verdict: Option<OverallQaVerdict>,
+    pub review: Option<desk_protocol::AfBoardRunReview>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1526,7 +1527,7 @@ impl Render for TaskListPane {
                                 .id("tasks-filter-clear")
                                 .flex_shrink_0()
                                 .size(px(18.0))
-                                .rounded_sm()
+                                .rounded(px(radius::legacy::R4))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1675,11 +1676,11 @@ impl Render for TaskListPane {
                 div()
                     .flex_shrink_0()
                     .px(px(space::S2U))
-                    .py_1p5()
+                    .py(px(space::S1_5U))
                     .bg(danger_bg)
                     .border_b_1()
                     .border_color(danger_border)
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
@@ -1698,9 +1699,9 @@ impl Render for TaskListPane {
                     .flex_1()
                     .min_h_0()
                     .size_full()
-                    .px_2()
-                    .pt_2()
-                    .pb(px(28.0))
+                    .px(px(space::S2U))
+                    .pt(px(space::S2U))
+                    .pb(px(space::legacy::PX28))
                     .child(
                         uniform_list(
                             "task-list-items",
@@ -1729,7 +1730,7 @@ impl Render for TaskListPane {
                             ),
                         )
                         .track_scroll(self.scroll_handle.clone())
-                        .pb(px(36.0))
+                        .pb(px(space::legacy::PX36))
                         .size_full(),
                     )
             };
@@ -1901,7 +1902,7 @@ impl Render for TaskListPane {
                         div()
                             .id("sidebar-add-project-btn")
                             .size(px(22.0))
-                            .rounded(px(6.0))
+                            .rounded(px(radius::legacy::R6))
                             .hover(|s| s.bg(rgb(palette.s2)))
                             .active(|s| s.bg(rgb(palette.s3)))
                             .flex()
@@ -2474,7 +2475,7 @@ fn render_primary_sidebar_row(
         .w_full()
         .flex_shrink_0()
         .px(px(space::S2_5U))
-        .py(px(7.5))
+        .py(px(space::legacy::PX7_5))
         .rounded(px(radius::MD))
         .flex()
         .items_center()
@@ -2688,7 +2689,7 @@ fn render_collapsible_section_header(
         toggle = toggle.child(
             div()
                 .flex_shrink_0()
-                .px(px(5.5))
+                .px(px(space::legacy::PX5_5))
                 .py(px(space::legacy::PX1))
                 .rounded_full()
                 .bg(rgb(palette.s2))
@@ -2735,7 +2736,7 @@ fn render_collapsible_section_header(
                     .id(spec.action_id)
                     .flex_shrink_0()
                     .size(px(22.0))
-                    .rounded(px(6.0))
+                    .rounded(px(radius::legacy::R6))
                     .hover(|s| s.bg(rgb(palette.s2)))
                     .active(|s| s.bg(rgb(palette.s3)))
                     .flex()
@@ -3070,7 +3071,7 @@ fn render_sidebar_bot_row(
             div()
                 .flex_shrink_0()
                 .px(px(space::S1_5U))
-                .py(px(1.5))
+                .py(px(space::legacy::PX1_5))
                 .rounded_full()
                 .bg(bg)
                 .border_1()
@@ -3088,7 +3089,7 @@ fn render_sidebar_bot_row(
             .id(params.delete_id)
             .size(px(22.0))
             .flex_shrink_0()
-            .rounded(px(6.0))
+            .rounded(px(radius::legacy::R6))
             .hover(|s| s.bg(danger_bg))
             .active(|s| s.bg(rgb(palette.s2)))
             .flex()
@@ -3234,7 +3235,7 @@ fn render_flat_entity_row(
             div()
                 .flex_shrink_0()
                 .px(px(space::S1_5U))
-                .py(px(1.5))
+                .py(px(space::legacy::PX1_5))
                 .rounded_full()
                 .bg(bg)
                 .border_1()
@@ -3251,7 +3252,7 @@ fn render_flat_entity_row(
         .id(delete_id)
         .size(px(22.0))
         .flex_shrink_0()
-        .rounded(px(6.0))
+        .rounded(px(radius::legacy::R6))
         .hover(|s| s.bg(danger_bg))
         .active(|s| s.bg(rgb(palette.s2)))
         .flex()
@@ -3279,7 +3280,7 @@ fn render_flat_entity_row(
                     .id(new_task_id)
                     .size(px(22.0))
                     .flex_shrink_0()
-                    .rounded(px(6.0))
+                    .rounded(px(radius::legacy::R6))
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .active(|s| s.bg(rgb(palette.s2)))
                     .flex()
@@ -3432,7 +3433,7 @@ fn render_sidebar_project_task_row(
                     .id(delete_id)
                     .size(px(18.0))
                     .flex_shrink_0()
-                    .rounded(px(4.0))
+                    .rounded(px(radius::legacy::R4))
                     .hover(|s| s.bg(danger_bg))
                     .active(|s| s.bg(rgb(palette.s2)))
                     .flex()
@@ -3463,7 +3464,7 @@ fn render_sidebar_project_task_row(
                     .id(delete_id)
                     .size(px(18.0))
                     .flex_shrink_0()
-                    .rounded(px(4.0))
+                    .rounded(px(radius::legacy::R4))
                     .hover(|s| s.bg(danger_bg))
                     .active(|s| s.bg(rgb(palette.s2)))
                     .flex()
@@ -3516,8 +3517,8 @@ fn render_empty_sidebar(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap_2()
-        .px_5()
+        .gap(px(space::S2U))
+        .px(px(space::S5U))
         .child(
             div()
                 .size(px(34.0))
@@ -3532,24 +3533,29 @@ fn render_empty_sidebar(
         )
         .child(
             div()
-                .text_xs()
+                .text_size(px(type_scale::legacy::T12))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg2))
                 .child(title),
         )
-        .child(div().text_xs().text_color(rgb(palette.fg3)).child(helper))
+        .child(
+            div()
+                .text_size(px(type_scale::legacy::T12))
+                .text_color(rgb(palette.fg3))
+                .child(helper),
+        )
         .child(if has_query {
             div()
                 .id("tasks-empty-clear-filter")
-                .mt_1()
-                .px_2p5()
-                .py_1()
-                .rounded_md()
+                .mt(px(space::S1U))
+                .px(px(space::S2_5U))
+                .py(px(space::S1U))
+                .rounded(px(radius::legacy::R6))
                 .bg(rgb(palette.s2))
                 .hover(|s| s.bg(rgb(palette.s3)))
                 .border_1()
                 .border_color(rgba(palette.line2))
-                .text_xs()
+                .text_size(px(type_scale::legacy::T12))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg))
                 .cursor_pointer()
@@ -3560,15 +3566,15 @@ fn render_empty_sidebar(
         } else {
             div()
                 .id("tasks-empty-new-session")
-                .mt_1()
-                .px_2p5()
-                .py_1()
-                .rounded_md()
+                .mt(px(space::S1U))
+                .px(px(space::S2_5U))
+                .py(px(space::S1U))
+                .rounded(px(radius::legacy::R6))
                 .bg(rgb(palette.s2))
                 .hover(|s| s.bg(rgb(palette.s3)))
                 .border_1()
                 .border_color(rgba(palette.line2))
-                .text_xs()
+                .text_size(px(type_scale::legacy::T12))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg))
                 .cursor_pointer()
@@ -3588,12 +3594,13 @@ fn render_task_row(
     probe: Option<crate::bots_pane::LayoutProbe>,
     cx: &mut Context<TaskListPane>,
 ) -> gpui::Stateful<gpui::Div> {
-    let (title, subtitle, spec, qa_verdict, is_active, is_run) = match entry {
+    let (title, subtitle, spec, qa_verdict, review_info, is_active, is_run) = match entry {
         TaskEntry::Run(run) => (
             run.run_id.clone(),
             clean_run_subtitle(run),
             badge_for_card_state(&run.card_state),
             run.qa_verdict,
+            run.review.as_ref(),
             false,
             true,
         ),
@@ -3601,6 +3608,7 @@ fn render_task_row(
             display_session_title(&session.title),
             None,
             session_status_spec(&session.status),
+            None,
             None,
             active_sid == Some(session.id.as_str()),
             false,
@@ -3637,7 +3645,7 @@ fn render_task_row(
         .flex()
         .flex_col()
         .justify_center()
-        .gap_0p5()
+        .gap(px(space::S0_5U))
         .overflow_hidden()
         .child(
             div()
@@ -3645,18 +3653,18 @@ fn render_task_row(
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap_1p5()
+                .gap(px(space::S1_5U))
                 .overflow_hidden()
                 .when(is_run, |d| {
                     d.child(
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px_1()
-                            .rounded_sm()
+                            .px(px(space::S1U))
+                            .rounded(px(radius::legacy::R4))
                             .bg(rgba(palette.line2))
                             .text_color(rgb(palette.fg3))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .child("작업"),
                     )
                 })
@@ -3689,7 +3697,7 @@ fn render_task_row(
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(if highlighted {
                             FontWeight::SEMIBOLD
                         } else {
@@ -3706,11 +3714,17 @@ fn render_task_row(
                 .w_full()
                 .min_w_0()
                 .truncate()
-                .text_xs()
+                .text_size(px(type_scale::legacy::T12))
                 .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_color(rgb(palette.fg4))
                 .child(sub),
         );
+    }
+
+    if let Some(rev_el) =
+        crate::features::workflows::review_slots_panel::render_run_reviewers(review_info, palette)
+    {
+        content = content.child(rev_el);
     }
 
     let probe_for_row = probe.clone();
@@ -3747,8 +3761,8 @@ fn render_task_row(
                 .id(("task-row", ix))
                 .h_full()
                 .w_full()
-                .px_2p5()
-                .rounded_lg()
+                .px(px(space::S2_5U))
+                .rounded(px(radius::legacy::R8))
                 .bg(card_bg)
                 .hover(|s| s.bg(rgb(palette.s2)))
                 .border_1()
@@ -3761,14 +3775,14 @@ fn render_task_row(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap(px(space::S2U))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(px(space::S2U))
                         .overflow_hidden()
                         .child(
                             div()
@@ -3782,13 +3796,13 @@ fn render_task_row(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .px_1p5()
-                        .py_0p5()
+                        .px(px(space::S1_5U))
+                        .py(px(space::S0_5U))
                         .rounded_full()
                         .bg(badge_bg)
                         .border_1()
                         .border_color(badge_border)
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(badge_fg)
                         .whitespace_nowrap()
@@ -3814,6 +3828,7 @@ mod tests {
             desired: "approve".to_string(),
             worktree: "wt/auth".to_string(),
             qa_verdict: None,
+            review: None,
         }];
         let sessions = vec![
             TaskSessionItem {
@@ -3875,6 +3890,7 @@ mod tests {
             desired: "-".to_string(),
             worktree: "-".to_string(),
             qa_verdict: None,
+            review: None,
         };
         assert_eq!(clean_run_subtitle(&blank_run), None);
 
@@ -3884,6 +3900,7 @@ mod tests {
             desired: "merge".to_string(),
             worktree: "wt/payments".to_string(),
             qa_verdict: Some(OverallQaVerdict::Pass),
+            review: None,
         };
         assert_eq!(clean_run_subtitle(&wt_run).as_deref(), Some("wt/payments"));
     }

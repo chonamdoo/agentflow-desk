@@ -1,6 +1,9 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use http::StatusCode;
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -17,12 +20,13 @@ use crate::providers::drivers::{
     json_object_has_error_signal, non_empty_trimmed,
 };
 use crate::providers::{
-    AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, CodexCodeModeExperiment,
-    ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy,
-    IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy,
-    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
-    QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout, StreamDialect,
-    SupportedProvider, TurnLauncher, TurnRequest, TurnSpec, TurnTransport, UsageMode,
+    AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec,
+    CodexCodeModeExperiment, ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel,
+    InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy,
+    ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
+    ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
+    StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher, TurnRequest, TurnSpec,
+    TurnTransport, UsageMode,
 };
 use crate::readonly_brief_mcp::READONLY_BRIEF_TOKEN_ENV_VAR;
 use crate::session_runner::{
@@ -187,6 +191,7 @@ impl ProviderAdapter for CodexAdapter {
             af_coding_delegation: true,
             text_only_one_shot: false,
             supports_isolated_bot_resume: false,
+            read_only: true,
             usage_mode: UsageMode::CumulativeThread,
         },
     };
@@ -641,6 +646,9 @@ pub(crate) fn parse_codex_output(
     let mut resume_token: Option<String> = None;
     let mut last_text: Option<String> = None;
     let mut tool_events = Vec::new();
+    let mut completed_item_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut started_fallback_items: Vec<Value> = Vec::new();
     for line in stdout.lines() {
         let candidate = line.trim();
         if candidate.is_empty() {
@@ -658,9 +666,23 @@ pub(crate) fn parse_codex_output(
         {
             resume_token = Some(tid);
         }
+        if val.get("type").and_then(Value::as_str) == Some("item.started")
+            && let Some(item) = val.get("item")
+        {
+            started_fallback_items.push(item.clone());
+            continue;
+        }
         if val.get("type").and_then(Value::as_str) == Some("item.completed")
             && let Some(item) = val.get("item")
         {
+            if let Some(id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                completed_item_ids.insert(id.to_string());
+            }
             if matches!(
                 item.get("type").and_then(Value::as_str),
                 Some("agent_message" | "assistant_message")
@@ -680,6 +702,16 @@ pub(crate) fn parse_codex_output(
             .or_else(|| non_empty_trimmed(val.get("result")))
         {
             last_text = Some(txt);
+        }
+    }
+    for item in started_fallback_items {
+        let already_completed = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|id| completed_item_ids.contains(id));
+        if !already_completed {
+            extract_codex_item_tool_event(&item, &mut tool_events);
         }
     }
     let fallback_text = if streamed_files
@@ -1085,6 +1117,228 @@ async fn discover_codex_models(
     }
 }
 
+const CODEX_ARCHIVE_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) struct CodexThreadArchiveOutcome {
+    pub hidden: Vec<String>,
+    pub missing: Vec<String>,
+    pub failed: Vec<Value>,
+}
+
+pub(crate) fn is_codex_archived_thread_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("is archived")
+        && (lower.contains("unarchive")
+            || lower.contains("thread/resume")
+            || lower.contains("-32600"))
+}
+
+pub(crate) async fn set_codex_threads_archived(
+    mut cmd: Command,
+    thread_ids: &[String],
+    archived: bool,
+    timeout: Duration,
+) -> Result<CodexThreadArchiveOutcome, (StatusCode, &'static str, String)> {
+    let mut seen = HashSet::new();
+    let unique_ids: Vec<String> = thread_ids
+        .iter()
+        .filter(|id| seen.insert((*id).clone()))
+        .cloned()
+        .collect();
+    if unique_ids.is_empty() {
+        return Ok(CodexThreadArchiveOutcome {
+            hidden: Vec::new(),
+            missing: Vec::new(),
+            failed: Vec::new(),
+        });
+    }
+
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "provider_history_failed",
+            format!("Failed to spawn codex app-server: {e}"),
+        )
+    })?;
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "provider_history_failed",
+            "Failed to open codex stdin".to_string(),
+        )
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "provider_history_failed",
+            "Failed to open codex stdout".to_string(),
+        )
+    })?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let method = if archived {
+        "thread/archive"
+    } else {
+        "thread/unarchive"
+    };
+    let timeout_msg = if archived {
+        "Timed out hiding Codex history"
+    } else {
+        "Timed out unarchiving Codex thread"
+    };
+    let outcome = tokio::time::timeout(timeout, async {
+        initialize_codex_metadata(&mut stdin, &mut lines, false)
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, "provider_history_failed", e))?;
+        let mut hidden = Vec::new();
+        let mut missing = Vec::new();
+        let mut failed = Vec::new();
+        for (idx, thread_id) in unique_ids.iter().enumerate() {
+            let req_id = (idx as i64) + 2;
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method,
+                "params": { "threadId": thread_id },
+            });
+            let line = serde_json::to_string(&req).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "provider_history_failed",
+                    e.to_string(),
+                )
+            })?;
+            stdin.write_all(line.as_bytes()).await.map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "provider_history_failed",
+                    e.to_string(),
+                )
+            })?;
+            stdin.write_all(b"\n").await.map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "provider_history_failed",
+                    e.to_string(),
+                )
+            })?;
+            stdin.flush().await.map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "provider_history_failed",
+                    e.to_string(),
+                )
+            })?;
+            let resp = read_json_line_matching(&mut lines, |v| {
+                v.get("id").and_then(Value::as_i64) == Some(req_id)
+            })
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, "provider_history_failed", e))?;
+            if let Some(err_obj) = resp.get("error") {
+                let message = err_obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Failed to update thread archive state");
+                let lower = message.to_ascii_lowercase();
+                if lower.contains("no rollout found")
+                    || lower.contains("no archived rollout found")
+                    || lower.contains("thread not found")
+                {
+                    missing.push(thread_id.clone());
+                } else {
+                    let bounded: String = message.chars().take(300).collect();
+                    failed.push(json!({
+                        "resumeToken": thread_id,
+                        "message": bounded,
+                    }));
+                }
+            } else {
+                hidden.push(thread_id.clone());
+            }
+        }
+        Ok(CodexThreadArchiveOutcome {
+            hidden,
+            missing,
+            failed,
+        })
+    })
+    .await;
+
+    drop(stdin);
+    terminate_child(&mut child).await;
+    match outcome {
+        Ok(res) => res,
+        Err(_) => Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            "provider_history_timeout",
+            timeout_msg.to_string(),
+        )),
+    }
+}
+
+pub(crate) async fn unarchive_codex_thread(
+    cli: &crate::providers::drivers::ProviderCli,
+    account_env: &AccountRuntimeEnv,
+    thread_id: &str,
+) -> Result<(), String> {
+    let rpc_cmd = cli.command_from_spec(&ProcessSpec {
+        args: vec!["app-server".to_string()],
+        env: account_env.env.clone(),
+        env_remove: account_env.env_remove.clone(),
+    });
+    let ids = vec![thread_id.to_string()];
+    if let Ok(outcome) =
+        set_codex_threads_archived(rpc_cmd, &ids, false, CODEX_ARCHIVE_RPC_TIMEOUT).await
+        && outcome.hidden.iter().any(|id| id == thread_id)
+    {
+        return Ok(());
+    }
+
+    let mut unarchive_cmd = cli.command_from_spec(&ProcessSpec {
+        args: vec!["unarchive".to_string(), thread_id.to_string()],
+        env: account_env.env.clone(),
+        env_remove: account_env.env_remove.clone(),
+    });
+    let out = tokio::time::timeout(Duration::from_secs(10), unarchive_cmd.output())
+        .await
+        .map_err(|_| "Timed out running codex unarchive".to_string())?
+        .map_err(|e| format!("Failed to run codex unarchive: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        Err(format!("codex unarchive failed: {detail}"))
+    }
+}
+
+pub(crate) async fn archive_codex_thread(
+    cli: &crate::providers::drivers::ProviderCli,
+    account_env: &AccountRuntimeEnv,
+    thread_id: &str,
+) -> Result<(), String> {
+    let rpc_cmd = cli.command_from_spec(&ProcessSpec {
+        args: vec!["app-server".to_string()],
+        env: account_env.env.clone(),
+        env_remove: account_env.env_remove.clone(),
+    });
+    let ids = vec![thread_id.to_string()];
+    match set_codex_threads_archived(rpc_cmd, &ids, true, CODEX_ARCHIVE_RPC_TIMEOUT).await {
+        Ok(outcome) if outcome.failed.is_empty() => Ok(()),
+        Ok(outcome) => Err(format!("Failed to archive thread: {:?}", outcome.failed)),
+        Err((_, _, msg)) => Err(msg),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1405,6 +1659,50 @@ mod tests {
         );
         assert!(skills_dir.is_dir());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_codex_archived_thread_errors() {
+        assert!(is_codex_archived_thread_error(
+            "Error: thread/resume: thread/resume failed: session 58aba2fc is archived. Run `codex unarchive 58aba2fc` to unarchive it first. (code -32600)"
+        ));
+        assert!(is_codex_archived_thread_error(
+            "session [session] is archived (-32600)"
+        ));
+        assert!(!is_codex_archived_thread_error("rate limit exceeded"));
+        assert!(!is_codex_archived_thread_error("unsupported_model: o99"));
+    }
+
+    #[tokio::test]
+    async fn unarchive_codex_thread_falls_back_to_cli_subcommand() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("af-codex-unarchive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let marker = root.join("cli-unarchived.txt");
+        let bin = root.join("codex");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"app-server\" ]; then\n  exit 0\nfi\nif [ \"$1\" = \"unarchive\" ] && [ \"$2\" = \"th-fb-1\" ]; then\n  printf '%s' \"$2\" > \"{}\"\n  exit 0\nfi\nexit 1\n",
+            marker.display()
+        );
+        std::fs::write(&bin, script).expect("write script");
+        let mut perms = std::fs::metadata(&bin).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).expect("chmod");
+
+        let cli = crate::providers::drivers::ProviderCli {
+            binary: bin,
+            path: "/usr/bin:/bin".to_string(),
+            cwd: root.clone(),
+            test_exec_env: None,
+        };
+        let env_spec = AccountRuntimeEnv::default();
+        unarchive_codex_thread(&cli, &env_spec, "th-fb-1")
+            .await
+            .expect("fallback unarchive succeeds");
+        assert_eq!(std::fs::read_to_string(&marker).expect("marker"), "th-fb-1");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

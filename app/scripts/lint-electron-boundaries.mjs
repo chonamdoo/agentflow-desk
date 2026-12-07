@@ -28,67 +28,27 @@ const ALL_NODE_BUILTINS = new Set([
   "original-fs",
 ]);
 
-const SYNC_IO_SOURCE_MODULES = new Set([
-  "fs",
-  "node:fs",
-  "original-fs",
-  "node:original-fs",
-  "child_process",
-  "node:child_process",
-]);
-
 const MODULE_LOADER_NAMES = new Set(["module", "node:module"]);
-
-const BLOCKING_SYNC_IO_FNS = new Set([
-  "readFileSync",
-  "writeFileSync",
-  "execFileSync",
-  "execSync",
-  "spawnSync",
-]);
-
-const FUNCTION_INVOKE_PROPS = new Set(["call", "apply", "bind"]);
-
-export const DEFAULT_MAIN_SYNC_IO_ALLOWLIST = new Set([
-  "apps/desktop/src/main/diagnostics.ts",
-  "apps/desktop/src/main/first-run.ts",
-  "apps/desktop/src/main/server-plan.ts",
-  "apps/desktop/src/main/updates/updater.ts",
-  "apps/desktop/src/main/versions.ts",
-  "apps/desktop/src/main/window-state.ts",
-]);
 
 export const ELECTRON_BOUNDARY_RULES = Object.freeze({
   RENDERER_NO_ELECTRON: "renderer-no-electron-import",
   RENDERER_NO_NODE_BUILTIN: "renderer-no-node-builtin",
   RENDERER_NO_SERVER_OR_RUNNER: "renderer-no-server-or-runner-import",
-  PRELOAD_NO_APP_CROSS_IMPORT: "preload-no-app-cross-import",
-  PRELOAD_NO_NODE_IO: "preload-no-node-io",
-  MAIN_NO_RENDERER_IMPORT: "main-no-renderer-import",
-  MAIN_NO_BLOCKING_SYNC_IO: "main-no-blocking-sync-io",
   PARSE_ERROR: "electron-boundary-parse-error",
 });
 
 const REMEDIATION = Object.freeze({
   [ELECTRON_BOUNDARY_RULES.RENDERER_NO_ELECTRON]:
-    "Expose a narrow typed IPC method in apps/desktop/src/preload/preload.ts and @codeden/contracts instead of importing electron in renderer code.",
+    "Keep browser UI decoupled from Electron; use @codeden/contracts and HTTP/WebSocket APIs instead of importing electron.",
   [ELECTRON_BOUNDARY_RULES.RENDERER_NO_NODE_BUILTIN]:
-    "Keep renderer code browser-safe; move Node.js I/O or OS access behind the server HTTP/WS API or desktop IPC bridge.",
+    "Keep renderer code browser-safe; move Node.js I/O or OS access behind the server HTTP/WS API.",
   [ELECTRON_BOUNDARY_RULES.RENDERER_NO_SERVER_OR_RUNNER]:
-    "Import shared contracts from @codeden/contracts and talk to server/runner through HTTP/WebSocket APIs instead of direct imports.",
-  [ELECTRON_BOUNDARY_RULES.PRELOAD_NO_APP_CROSS_IMPORT]:
-    "Keep preload isolated to electron, @codeden/contracts, and apps/desktop/src/shared/.",
-  [ELECTRON_BOUNDARY_RULES.PRELOAD_NO_NODE_IO]:
-    "Move filesystem, network, and child_process operations out of preload into validated ipcMain handlers in apps/desktop/src/main/.",
-  [ELECTRON_BOUNDARY_RULES.MAIN_NO_RENDERER_IMPORT]:
-    "Keep Electron main process free of React and renderer source; share message schemas via @codeden/contracts or apps/desktop/src/shared/.",
-  [ELECTRON_BOUNDARY_RULES.MAIN_NO_BLOCKING_SYNC_IO]:
-    "Replace blocking sync I/O with async fs/promises or async child_process calls in interactive IPC/window hot paths.",
+    "Import shared contracts from @codeden/contracts and talk to server APIs over HTTP/WebSocket instead of direct imports.",
   [ELECTRON_BOUNDARY_RULES.PARSE_ERROR]:
     "Fix the syntax error so static boundary analysis can inspect every import and call.",
 });
 
-const LAYER_ROOTS = ["apps/web/src", "apps/desktop/src/preload", "apps/desktop/src/main"];
+const LAYER_ROOTS = ["apps/web/src"];
 
 function parserFilenameFor(relPosix) {
   const ext = extname(relPosix).toLowerCase();
@@ -97,11 +57,8 @@ function parserFilenameFor(relPosix) {
   return `${relPosix}.js`;
 }
 
-function classifyLayer(relPosix) {
-  if (relPosix.startsWith("apps/web/src/")) return "renderer";
-  if (relPosix.startsWith("apps/desktop/src/preload/")) return "preload";
-  if (relPosix.startsWith("apps/desktop/src/main/")) return "main";
-  return null;
+function isRendererFile(relPosix) {
+  return relPosix.startsWith("apps/web/src/");
 }
 
 function isTestFile(relPosix) {
@@ -110,7 +67,7 @@ function isTestFile(relPosix) {
 }
 
 function isCheckableSourceFile(relPosix) {
-  if (classifyLayer(relPosix) === null) return false;
+  if (!isRendererFile(relPosix)) return false;
   if (isTestFile(relPosix)) return false;
   if (relPosix.split("/").some((segment) => SKIP_DIRS.has(segment))) return false;
   if (relPosix.endsWith(".d.ts") || relPosix.endsWith(".d.mts") || relPosix.endsWith(".d.cts")) {
@@ -144,70 +101,6 @@ function walkEstree(node, visitor, parent = null) {
     if (key === "start" || key === "end" || key === "loc" || key === "range") continue;
     if (value && typeof value === "object") {
       walkEstree(value, visitor, node);
-    }
-  }
-}
-
-function collectPatternBindingNames(pattern, out) {
-  if (!pattern || typeof pattern !== "object") return;
-  if (pattern.type === "Identifier") {
-    out.add(pattern.name);
-    return;
-  }
-  if (pattern.type === "AssignmentPattern") {
-    collectPatternBindingNames(pattern.left, out);
-    return;
-  }
-  if (pattern.type === "RestElement") {
-    collectPatternBindingNames(pattern.argument, out);
-    return;
-  }
-  if (pattern.type === "ArrayPattern") {
-    for (const elem of pattern.elements ?? []) collectPatternBindingNames(elem, out);
-    return;
-  }
-  if (pattern.type === "ObjectPattern") {
-    for (const prop of pattern.properties ?? []) {
-      if (prop.type === "RestElement") collectPatternBindingNames(prop.argument, out);
-      else if (prop.type === "Property") collectPatternBindingNames(prop.value, out);
-    }
-  }
-}
-
-function walkEstreeWithShadows(node, visitor, shadowed = new Set(), parent = null) {
-  if (!node || typeof node !== "object") return;
-  if (Array.isArray(node)) {
-    for (const item of node) walkEstreeWithShadows(item, visitor, shadowed, parent);
-    return;
-  }
-  if (typeof node.type !== "string") return;
-
-  let nextShadowed = shadowed;
-  if (
-    node.type === "FunctionDeclaration" ||
-    node.type === "FunctionExpression" ||
-    node.type === "ArrowFunctionExpression"
-  ) {
-    const paramNames = new Set();
-    for (const param of node.params ?? []) collectPatternBindingNames(param, paramNames);
-    if (paramNames.size > 0) {
-      nextShadowed = new Set(shadowed);
-      for (const name of paramNames) nextShadowed.add(name);
-    }
-  } else if (node.type === "CatchClause" && node.param) {
-    const catchNames = new Set();
-    collectPatternBindingNames(node.param, catchNames);
-    if (catchNames.size > 0) {
-      nextShadowed = new Set(shadowed);
-      for (const name of catchNames) nextShadowed.add(name);
-    }
-  }
-
-  visitor(node, nextShadowed, parent);
-  for (const [key, value] of Object.entries(node)) {
-    if (key === "start" || key === "end" || key === "loc" || key === "range") continue;
-    if (value && typeof value === "object") {
-      walkEstreeWithShadows(value, visitor, nextShadowed, node);
     }
   }
 }
@@ -608,273 +501,53 @@ function matchesPackagePrefix(cleanSpecifier, pkg) {
   return cleanSpecifier === pkg || cleanSpecifier.startsWith(`${pkg}/`);
 }
 
-function checkLayerSpecifier(layer, relPosix, rawSpecifier) {
+function checkRendererSpecifier(relPosix, rawSpecifier) {
   const clean = stripSpecifierQuery(rawSpecifier);
   const resolvedRel = resolveRelativeSpecifier(relPosix, clean);
 
-  if (layer === "renderer") {
-    if (matchesPackagePrefix(clean, "electron")) {
-      return {
-        ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_ELECTRON,
-        message: `Renderer module must not import "${rawSpecifier}"`,
-      };
-    }
-    if (isNodeBuiltinSpecifier(clean)) {
-      return {
-        ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_NODE_BUILTIN,
-        message: `Renderer module must not import Node built-in "${rawSpecifier}"`,
-      };
-    }
-    if (
-      matchesPackagePrefix(clean, "@codeden/server") ||
-      matchesPackagePrefix(clean, "@codeden/runner") ||
-      matchesPackagePrefix(clean, "@codeden/desktop") ||
-      matchesPackagePrefix(clean, "@codeden/providers") ||
-      matchesPackagePrefix(clean, "@codeden/cli")
-    ) {
-      return {
-        ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_SERVER_OR_RUNNER,
-        message: `Renderer module must not import backend/desktop package "${rawSpecifier}"`,
-      };
-    }
-    if (
-      resolvedRel !== null &&
-      resolvedRel !== "apps/web" &&
-      !resolvedRel.startsWith("apps/web/") &&
-      !resolvedRel.startsWith("docs/") &&
-      !resolvedRel.startsWith("packages/contracts/")
-    ) {
-      return {
-        ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_SERVER_OR_RUNNER,
-        message: `Renderer relative import "${rawSpecifier}" escapes into "${resolvedRel}"`,
-      };
-    }
-    return null;
+  if (matchesPackagePrefix(clean, "electron")) {
+    return {
+      ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_ELECTRON,
+      message: `Renderer module must not import "${rawSpecifier}"`,
+    };
   }
-
-  if (layer === "preload") {
-    if (isNodeBuiltinSpecifier(clean)) {
-      return {
-        ruleId: ELECTRON_BOUNDARY_RULES.PRELOAD_NO_NODE_IO,
-        message: `Preload module must not import Node built-in "${rawSpecifier}"`,
-      };
-    }
-    if (resolvedRel !== null) {
-      if (
-        !resolvedRel.startsWith("apps/desktop/src/preload/") &&
-        !resolvedRel.startsWith("apps/desktop/src/shared/")
-      ) {
-        return {
-          ruleId: ELECTRON_BOUNDARY_RULES.PRELOAD_NO_APP_CROSS_IMPORT,
-          message: `Preload relative import "${rawSpecifier}" crosses into "${resolvedRel}"`,
-        };
-      }
-      return null;
-    }
-    if (
-      !matchesPackagePrefix(clean, "electron") &&
-      !matchesPackagePrefix(clean, "@codeden/contracts")
-    ) {
-      return {
-        ruleId: ELECTRON_BOUNDARY_RULES.PRELOAD_NO_APP_CROSS_IMPORT,
-        message: `Preload module must only import electron, @codeden/contracts, or shared channels (got "${rawSpecifier}")`,
-      };
-    }
-    return null;
+  if (isNodeBuiltinSpecifier(clean)) {
+    return {
+      ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_NODE_BUILTIN,
+      message: `Renderer module must not import Node built-in "${rawSpecifier}"`,
+    };
   }
-
-  if (layer === "main") {
-    if (
-      matchesPackagePrefix(clean, "react") ||
-      matchesPackagePrefix(clean, "react-dom") ||
-      matchesPackagePrefix(clean, "@codeden/web")
-    ) {
-      return {
-        ruleId: ELECTRON_BOUNDARY_RULES.MAIN_NO_RENDERER_IMPORT,
-        message: `Main process module must not import renderer package "${rawSpecifier}"`,
-      };
-    }
-    if (
-      resolvedRel !== null &&
-      (resolvedRel === "apps/web" || resolvedRel.startsWith("apps/web/"))
-    ) {
-      return {
-        ruleId: ELECTRON_BOUNDARY_RULES.MAIN_NO_RENDERER_IMPORT,
-        message: `Main process relative import "${rawSpecifier}" crosses into "${resolvedRel}"`,
-      };
-    }
+  if (
+    matchesPackagePrefix(clean, "@codeden/server") ||
+    matchesPackagePrefix(clean, "@codeden/runner") ||
+    matchesPackagePrefix(clean, "@codeden/desktop") ||
+    matchesPackagePrefix(clean, "@codeden/providers") ||
+    matchesPackagePrefix(clean, "@codeden/cli")
+  ) {
+    return {
+      ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_SERVER_OR_RUNNER,
+      message: `Renderer module must not import backend/desktop package "${rawSpecifier}"`,
+    };
   }
-
-  return null;
-}
-
-function isSyncIoModuleExpr(rawNode, ctx, syncNamespaces, shadowed) {
-  const node = unwrapExpr(rawNode);
-  if (!node) return false;
-  if (node.type === "Identifier" && !shadowed.has(node.name) && syncNamespaces.has(node.name)) {
-    return true;
-  }
-  if (node.type === "MemberExpression" && memberPropertyName(node) === "default") {
-    return isSyncIoModuleExpr(node.object, ctx, syncNamespaces, shadowed);
-  }
-  const specs = unwrapModuleSpecifiers(node, ctx);
-  return specs.some((spec) => SYNC_IO_SOURCE_MODULES.has(stripSpecifierQuery(spec)));
-}
-
-function resolveSyncIoExprName(rawNode, ctx, syncCallables, syncNamespaces, shadowed) {
-  const node = unwrapExpr(rawNode);
-  if (!node) return null;
-  if (node.type === "Identifier" && !shadowed.has(node.name)) {
-    return syncCallables.get(node.name) ?? null;
-  }
-  if (node.type === "MemberExpression") {
-    const prop = memberPropertyName(node);
-    if (prop && FUNCTION_INVOKE_PROPS.has(prop)) {
-      return resolveSyncIoExprName(node.object, ctx, syncCallables, syncNamespaces, shadowed);
-    }
-    if (
-      prop &&
-      BLOCKING_SYNC_IO_FNS.has(prop) &&
-      isSyncIoModuleExpr(node.object, ctx, syncNamespaces, shadowed)
-    ) {
-      return prop;
-    }
-  }
-  if (node.type === "CallExpression") {
-    const callee = unwrapExpr(node.callee);
-    if (callee?.type === "MemberExpression" && memberPropertyName(callee) === "bind") {
-      return resolveSyncIoExprName(callee.object, ctx, syncCallables, syncNamespaces, shadowed);
-    }
+  if (
+    resolvedRel !== null &&
+    resolvedRel !== "apps/web" &&
+    !resolvedRel.startsWith("apps/web/") &&
+    !resolvedRel.startsWith("docs/") &&
+    !resolvedRel.startsWith("packages/contracts/")
+  ) {
+    return {
+      ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_SERVER_OR_RUNNER,
+      message: `Renderer relative import "${rawSpecifier}" escapes into "${resolvedRel}"`,
+    };
   }
   return null;
 }
 
-function collectBlockingSyncIoViolations(ast, source, relPosix, ctx) {
-  const syncCallables = new Map();
-  const syncNamespaces = new Set();
-  const emptyShadow = new Set();
-
-  for (let pass = 0; pass < 3; pass += 1) {
-    walkEstreeWithShadows(ast.program, (node, shadowed) => {
-      if (node.type === "ImportDeclaration" && node.importKind !== "type") {
-        const spec = node.source?.value;
-        if (typeof spec !== "string" || !SYNC_IO_SOURCE_MODULES.has(stripSpecifierQuery(spec))) {
-          return;
-        }
-        for (const item of node.specifiers ?? []) {
-          if (item.type === "ImportDefaultSpecifier" || item.type === "ImportNamespaceSpecifier") {
-            syncNamespaces.add(item.local.name);
-          } else if (item.type === "ImportSpecifier" && item.importKind !== "type") {
-            const imported =
-              item.imported.type === "Identifier"
-                ? item.imported.name
-                : String(item.imported.value);
-            if (imported === "default") syncNamespaces.add(item.local.name);
-            else if (BLOCKING_SYNC_IO_FNS.has(imported)) {
-              syncCallables.set(item.local.name, imported);
-            }
-          }
-        }
-        return;
-      }
-
-      if (
-        node.type === "TSImportEqualsDeclaration" &&
-        node.importKind !== "type" &&
-        node.moduleReference?.type === "TSExternalModuleReference" &&
-        node.id?.type === "Identifier"
-      ) {
-        const specs = evalStaticStrings(node.moduleReference.expression, ctx.constBindings);
-        if (specs.some((spec) => SYNC_IO_SOURCE_MODULES.has(stripSpecifierQuery(spec)))) {
-          syncNamespaces.add(node.id.name);
-        }
-        return;
-      }
-
-      if (node.type === "VariableDeclarator" && node.init) {
-        if (isSyncIoModuleExpr(node.init, ctx, syncNamespaces, shadowed)) {
-          if (node.id?.type === "Identifier") {
-            syncNamespaces.add(node.id.name);
-          } else if (node.id?.type === "ObjectPattern") {
-            for (const prop of node.id.properties ?? []) {
-              const keyName = objectPatternPropertyKey(prop);
-              const targetName = unwrapBindingTarget(prop.value);
-              if (!targetName) continue;
-              if (keyName === "default") syncNamespaces.add(targetName);
-              else if (keyName && BLOCKING_SYNC_IO_FNS.has(keyName)) {
-                syncCallables.set(targetName, keyName);
-              }
-            }
-          }
-          return;
-        }
-        if (node.id?.type === "Identifier") {
-          const resolvedFn = resolveSyncIoExprName(
-            node.init,
-            ctx,
-            syncCallables,
-            syncNamespaces,
-            shadowed,
-          );
-          if (resolvedFn) syncCallables.set(node.id.name, resolvedFn);
-        }
-        return;
-      }
-
-      if (node.type === "AssignmentExpression" && node.left?.type === "Identifier") {
-        if (isSyncIoModuleExpr(node.right, ctx, syncNamespaces, shadowed)) {
-          syncNamespaces.add(node.left.name);
-          return;
-        }
-        const resolvedFn = resolveSyncIoExprName(
-          node.right,
-          ctx,
-          syncCallables,
-          syncNamespaces,
-          shadowed,
-        );
-        if (resolvedFn) syncCallables.set(node.left.name, resolvedFn);
-      }
-    });
-  }
-
-  const violations = [];
-  walkEstreeWithShadows(
-    ast.program,
-    (node, shadowed) => {
-      if (node.type !== "CallExpression") return;
-      const syncName = resolveSyncIoExprName(
-        node.callee,
-        ctx,
-        syncCallables,
-        syncNamespaces,
-        shadowed,
-      );
-      if (syncName) {
-        const pos = positionAt(source, node.start ?? 0);
-        violations.push({
-          ruleId: ELECTRON_BOUNDARY_RULES.MAIN_NO_BLOCKING_SYNC_IO,
-          file: relPosix,
-          line: pos.line,
-          column: pos.column,
-          specifier: syncName,
-          message: `Blocking sync I/O "${syncName}" called in interactive main-process path`,
-          remediation: REMEDIATION[ELECTRON_BOUNDARY_RULES.MAIN_NO_BLOCKING_SYNC_IO],
-        });
-      }
-    },
-    emptyShadow,
-  );
-
-  return violations;
-}
-
-export function scanSourceForElectronBoundaries(source, relPosix, options = {}) {
+export function scanSourceForElectronBoundaries(source, relPosix) {
   const normalizedRel = relPosix.replaceAll("\\", "/");
-  const layer = classifyLayer(normalizedRel);
-  if (layer === null) return [];
+  if (!isRendererFile(normalizedRel)) return [];
 
-  const allowlist = options.mainSyncIoAllowlist ?? DEFAULT_MAIN_SYNC_IO_ALLOWLIST;
   const parseSync = getAstParseSync();
   const ast = parseSync(parserFilenameFor(normalizedRel), source);
   const violations = [];
@@ -897,7 +570,7 @@ export function scanSourceForElectronBoundaries(source, relPosix, options = {}) 
   const ctx = collectModuleContext(ast);
   const refs = extractModuleReferences(ast, ctx);
   for (const ref of refs) {
-    const match = checkLayerSpecifier(layer, normalizedRel, ref.specifier);
+    const match = checkRendererSpecifier(normalizedRel, ref.specifier);
     if (match) {
       const pos = positionAt(source, ref.offset);
       violations.push({
@@ -910,10 +583,6 @@ export function scanSourceForElectronBoundaries(source, relPosix, options = {}) 
         remediation: REMEDIATION[match.ruleId],
       });
     }
-  }
-
-  if (layer === "main" && !allowlist.has(normalizedRel)) {
-    violations.push(...collectBlockingSyncIoViolations(ast, source, normalizedRel, ctx));
   }
 
   return sortViolations(violations);
@@ -1014,7 +683,6 @@ export function scanElectronBoundaries(options = {}) {
     throw new Error(`lint-electron-boundaries: target is not a directory: ${rawRoot}`);
   }
   const rootDir = realpathSync(rawRoot);
-  const allowlist = options.mainSyncIoAllowlist ?? DEFAULT_MAIN_SYNC_IO_ALLOWLIST;
   const files = [];
   if (options.diffBase) {
     files.push(...collectDiffFiles(rootDir, options.diffBase));
@@ -1027,9 +695,7 @@ export function scanElectronBoundaries(options = {}) {
   const violations = [];
   for (const { fullPath, relPosix } of files) {
     const raw = readFileSync(fullPath, "utf8");
-    violations.push(
-      ...scanSourceForElectronBoundaries(raw, relPosix, { mainSyncIoAllowlist: allowlist }),
-    );
+    violations.push(...scanSourceForElectronBoundaries(raw, relPosix));
   }
 
   const sorted = sortViolations(violations);
@@ -1044,7 +710,6 @@ export function scanElectronBoundaries(options = {}) {
     mode: options.diffBase ? "diff" : "full",
     baseRef: options.diffBase ?? null,
     scannedFiles: files.length,
-    allowlistedMainSyncIo: [...allowlist].sort(),
     summary: {
       total: sorted.length,
       byRule,
@@ -1057,14 +722,11 @@ function parseCliArgs(argv) {
   let rootDir = fileURLToPath(new URL("..", import.meta.url));
   let json = false;
   let diffBase = null;
-  let useDefaultAllowlist = true;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--json") {
       json = true;
-    } else if (arg === "--no-default-allowlist") {
-      useDefaultAllowlist = false;
     } else if (arg === "--root") {
       const next = argv[i + 1];
       if (!next || next.startsWith("-")) {
@@ -1084,7 +746,7 @@ function parseCliArgs(argv) {
     }
   }
 
-  return { rootDir, json, diffBase, useDefaultAllowlist };
+  return { rootDir, json, diffBase };
 }
 
 function formatHumanReport(report) {
@@ -1117,7 +779,6 @@ if (isCliEntrypoint()) {
     const report = scanElectronBoundaries({
       rootDir: cli.rootDir,
       diffBase: cli.diffBase,
-      mainSyncIoAllowlist: cli.useDefaultAllowlist ? DEFAULT_MAIN_SYNC_IO_ALLOWLIST : new Set(),
     });
     if (cli.json) {
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);

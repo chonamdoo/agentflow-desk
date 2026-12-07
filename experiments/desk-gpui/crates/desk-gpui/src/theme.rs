@@ -288,6 +288,40 @@ pub mod channels_ops {
 pub mod thread_layout {
     pub const READING_MAX_WIDTH_PX: f32 = 780.0;
     pub const OTHER_BODY_LINE_HEIGHT_PX: f32 = 19.0;
+    pub const SLASH_POPUP_WIDTH_PX: f32 = 380.0;
+    pub const SLASH_FALLBACK_ANCHOR_X_PX: f32 = 280.0;
+    pub const SLASH_FALLBACK_ANCHOR_Y_PX: f32 = 420.0;
+}
+
+pub mod modal_layout {
+    pub const LIMIT_SWITCH_MAX_WIDTH_PX: f32 = 480.0;
+}
+
+pub mod workspace_empty {
+    pub const CARD_MAX_WIDTH_PX: f32 = 380.0;
+    pub const BRAND_TILE_SIZE_PX: f32 = 56.0;
+    pub const BRAND_MARK_ICON_PX: f32 = 28.0;
+    pub const BUTTON_ICON_PX: f32 = 13.5;
+    pub const SHORTCUTS_MAX_WIDTH_PX: f32 = 270.0;
+}
+
+pub mod bot_slash_popup {
+    pub const POPUP_WIDTH_PX: f32 = 360.0;
+    pub const FALLBACK_BOTTOM_PX: f32 = 64.0;
+}
+
+pub mod diff_layout {
+    pub const TOOLBAR_ROW_HEIGHT_PX: f32 = 26.0;
+}
+
+pub mod factory_incidents_layout {
+    pub const FIELD_MULTILINE_MIN_HEIGHT_PX: f32 = 240.0;
+    pub const FIELD_SINGLELINE_HEIGHT_PX: f32 = 36.0;
+}
+
+pub mod recovery_layout {
+    pub const FIELD_MAX_HEIGHT_PX: f32 = 44.0;
+    pub const LIST_MAX_HEIGHT_PX: f32 = 180.0;
 }
 
 pub mod radius {

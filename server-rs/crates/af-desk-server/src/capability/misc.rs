@@ -28,7 +28,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::ImagesConnectionTest,
         routes: &[route(Verb::Post, "/api/images/test")],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::AppSelfUpdate,
@@ -42,7 +42,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::QaSummaryModel,
         routes: &[],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::AutomationsImport,
@@ -98,7 +98,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Get, "/api/setup/claude-sdk"),
             route(Verb::Post, "/api/setup/claude-sdk/install"),
         ],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::ProvidersHistory,
@@ -106,7 +106,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Get, "/api/providers/*/history"),
             route(Verb::Post, "/api/providers/*/history/hide"),
         ],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::QaHeadlessBrowser,

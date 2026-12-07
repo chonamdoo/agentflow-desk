@@ -18,13 +18,14 @@ use desk_protocol::{
     BotBrowserWallEvent, BotBundlePreviewRequest, BotCapability, BotCapabilityInput,
     BotChannelBinding, BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse,
     BotIntegrationRecord, BotLinkPreviewRequest, BotMessagesPage, BotPatchRequest,
-    BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary, BotSummary,
-    BotTemplatePreviewRequest, BotTemplatesResponse, CommitRoomCardRequest, ComputerStatusDto,
-    ConnectionState, CreateBotRequest, CreateBotRoutineRequest, CreateBotWorkflowRequest,
-    CreateProviderAccountRequest, CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig,
-    DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind,
-    ExternalConnectorStatus, FactorySettings, GenUiBlock, GitHubConnectionResponse, HostMode,
-    HostResumeResponse, HostStatusResponse, ImageEnginesResponse, ImageTestResponse,
+    BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary, BotSkillItem,
+    BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse, BotToneFile,
+    CommitRoomCardRequest, ComputerStatusDto, ConnectionState, CreateBotRequest,
+    CreateBotRoutineRequest, CreateBotWorkflowRequest, CreateProviderAccountRequest,
+    CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig, DeskError, DeskState,
+    DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind, ExternalConnectorStatus,
+    FactorySettings, GenUiBlock, GitHubConnectionResponse, HostMode, HostResumeResponse,
+    HostStatusResponse, ImageEnginesResponse, ImageTestResponse, ImportBotSkillZipRequest,
     ImportBundleFile, InstallIntentPreview, Item, ItemStatus, KillSwitchResponse, McpCatalogEntry,
     McpMarketplaceCatalogResponse, McpMarketplaceInstallRequest, McpMarketplaceInstallView,
     McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
@@ -41,17 +42,18 @@ use desk_protocol::{
     SendExecuteRequest, SendRoomMessageRequest, ServerTranscriptSearchQuery,
     ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus, SessionWorkItem,
     SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse,
-    SetupLoginCommandResponse, SetupStatusResponse, StartSessionOutcome, StartSessionRequest,
-    TailscalePairRequest, TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe,
-    ToolCallItemFields, ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse,
-    UpdateNotesResponse, UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest,
-    UpdateStatusResponse, UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest,
-    UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary,
-    UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
-    UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
-    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
-    classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
-    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
+    SetupLoginCommandResponse, SetupStatusResponse, SlashCommand, StartSessionOutcome,
+    StartSessionRequest, StartSideChatRequest, TailscalePairRequest, TailscalePairResponse,
+    TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields, ToolOutputBlobResponse, TurnStatus,
+    UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
+    UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UploadBotToneRequest,
+    UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse,
+    UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
+    UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
+    VoiceInventoryResponse, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
+    WorkflowRunStepsResponse, classify_project_remove_blocker, classify_project_remove_op,
+    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
+    parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -205,6 +207,18 @@ pub enum BackendMsg {
         bot_id: Option<String>,
     },
     OrchestratorStartedFresh(Result<Option<String>, String>),
+    SlashCommandsLoaded {
+        scope_key: String,
+        commands: Vec<SlashCommand>,
+    },
+    SideChatStarted {
+        parent_session_id: String,
+        result: Result<String, String>,
+    },
+    SessionCompacted {
+        session_id: String,
+        result: Result<(), String>,
+    },
     SelectSession(String),
     JumpToSearchHit {
         session_id: String,
@@ -432,6 +446,8 @@ pub enum BackendMsg {
         subagent_config: Option<BotSubagentConfig>,
         integrations: Vec<BotIntegrationRecord>,
         automations: Vec<AutomationItemRecord>,
+        skills: Vec<BotSkillItem>,
+        tone_file: Option<BotToneFile>,
     },
     BotModelPatchFailed {
         bot_id: String,
@@ -496,6 +512,14 @@ pub enum BackendMsg {
         progress: Option<BotChatProgress>,
     },
     BotScopeChanged(String),
+    BotSkillsLoaded {
+        bot_id: String,
+        skills: Vec<BotSkillItem>,
+    },
+    BotToneLoaded {
+        bot_id: String,
+        tone_file: Option<BotToneFile>,
+    },
     AutomationsChanged,
     ConnectorsChanged,
     WorkflowChanged {
@@ -631,6 +655,21 @@ pub enum BackendMsg {
     AfCompositionDeleted {
         project_id: String,
         result: Result<String, String>,
+    },
+    AfReviewStatusLoaded {
+        connection: u64,
+        project_id: String,
+        result: Result<Box<desk_protocol::AfReviewStatusResponse>, String>,
+    },
+    AfReviewConfigSaved {
+        connection: u64,
+        project_id: String,
+        result: Result<Box<desk_protocol::AfReviewMutationResponse>, String>,
+    },
+    AfReviewFloorSaved {
+        connection: u64,
+        project_id: String,
+        result: Result<Box<desk_protocol::AfReviewMutationResponse>, String>,
     },
     OpenAfStartModal {
         project_id: String,
@@ -784,6 +823,18 @@ impl BackendMsg {
                 ..
             }
             | Self::AfWorkflowModelDefaultsPatched {
+                connection: generation,
+                ..
+            }
+            | Self::AfReviewStatusLoaded {
+                connection: generation,
+                ..
+            }
+            | Self::AfReviewConfigSaved {
+                connection: generation,
+                ..
+            }
+            | Self::AfReviewFloorSaved {
                 connection: generation,
                 ..
             }
@@ -1705,6 +1756,136 @@ impl BackendController {
         });
     }
 
+    pub fn compact_session(&self, session_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionCompacted {
+                session_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let result = match client.compact_session(&session_id).await {
+                Ok(()) => {
+                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    Ok(())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::SessionCompacted { session_id, result })
+                .await;
+        });
+    }
+
+    pub fn start_side_chat(&self, session_id: String, question: Option<String>) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SideChatStarted {
+                parent_session_id: session_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let req = StartSideChatRequest {
+                question,
+                turn_id: None,
+            };
+            let result = match client.start_side_chat(&session_id, &req).await {
+                Ok(res) => {
+                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    Ok(res.session_id)
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::SideChatStarted {
+                    parent_session_id: session_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_session_slash_commands(&self, scope_key: String, session_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            if let Ok(commands) = client.list_session_slash_commands(&session_id).await {
+                let _ = tx
+                    .send(BackendMsg::SlashCommandsLoaded {
+                        scope_key,
+                        commands,
+                    })
+                    .await;
+            }
+        });
+    }
+
+    pub fn load_project_slash_commands(
+        &self,
+        scope_key: String,
+        project_id: String,
+        provider: String,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            if let Ok(commands) = client
+                .list_project_slash_commands(&project_id, &provider)
+                .await
+            {
+                let _ = tx
+                    .send(BackendMsg::SlashCommandsLoaded {
+                        scope_key,
+                        commands,
+                    })
+                    .await;
+            }
+        });
+    }
+
+    pub fn load_global_slash_commands(&self, scope_key: String, provider: Option<String>) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            if let Ok(commands) = client.list_global_slash_commands(provider.as_deref()).await {
+                let _ = tx
+                    .send(BackendMsg::SlashCommandsLoaded {
+                        scope_key,
+                        commands,
+                    })
+                    .await;
+            }
+        });
+    }
+
+    fn extract_factory_spec_target(item: &InboxItemView) -> Option<(String, String)> {
+        let pid = item
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let factory_prefix = format!("factory:{pid}:");
+        let item_id = item
+            .id
+            .strip_prefix(&factory_prefix)
+            .or_else(|| item.id.strip_prefix("inbox:factory-spec:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some((pid.to_string(), item_id.to_string()))
+    }
+
     pub fn decide_inbox(&self, item: InboxItemView, approve: bool) {
         let item_id = item.id.clone();
         if item.is_af_managed() {
@@ -1724,22 +1905,72 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
-            let res = if let (Some(sid), Some(req_id)) = (&item.session_id, &item.request_id) {
-                let decision = if approve {
-                    ApprovalDecision::AllowOnce
+            let kind_norm = item.kind.trim().to_ascii_lowercase();
+            let res = if kind_norm == "spec_approval" {
+                if let Some((pid, fi_id)) = Self::extract_factory_spec_target(&item) {
+                    let decision = if approve {
+                        "approve"
+                    } else {
+                        "changes_requested"
+                    };
+                    let feedback = if approve { None } else { Some("수정 요청") };
+                    match client
+                        .decide_factory_item_spec(&pid, &fi_id, decision, feedback)
+                        .await
+                    {
+                        Ok(_) => {
+                            let _ = client
+                                .resolve_inbox_item(
+                                    &item.id,
+                                    serde_json::json!({
+                                        "approved": approve,
+                                        "decision": decision,
+                                    }),
+                                )
+                                .await;
+                            Ok(())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
                 } else {
-                    ApprovalDecision::Deny
+                    client
+                        .resolve_inbox_item(
+                            &item.id,
+                            serde_json::json!({
+                                "approved": approve,
+                                "decision": if approve { "approve" } else { "changes_requested" },
+                            }),
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+            } else if let (Some(sid), Some(req_id)) = (&item.session_id, &item.request_id) {
+                let payload = if kind_norm == "question" {
+                    if approve {
+                        RuntimeResponse::Answer {
+                            answers: std::collections::BTreeMap::from([(
+                                "default".to_string(),
+                                vec!["approve".to_string()],
+                            )]),
+                        }
+                    } else {
+                        RuntimeResponse::Cancel
+                    }
+                } else {
+                    let decision = if approve {
+                        ApprovalDecision::AllowOnce
+                    } else {
+                        ApprovalDecision::Deny
+                    };
+                    RuntimeResponse::Approval {
+                        decision,
+                        message: None,
+                        decided_by: Some(ApprovalDecider::User),
+                    }
                 };
                 client
-                    .respond_session_request(
-                        sid,
-                        req_id,
-                        RuntimeResponse::Approval {
-                            decision,
-                            message: None,
-                            decided_by: Some(ApprovalDecider::User),
-                        },
-                    )
+                    .respond_session_request(sid, req_id, payload)
                     .await
                     .map_err(|e| e.to_string())
             } else {
@@ -4335,6 +4566,120 @@ impl BackendController {
         });
     }
 
+    pub fn import_bot_skill_zip(&self, bot_id: String, zip_base64: String, filename: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let req = ImportBotSkillZipRequest {
+                zip_base64,
+                file_name: (!filename.trim().is_empty()).then_some(filename),
+                skill_id: None,
+            };
+            let result = match client.import_bot_skill_zip(&bot_id, &req).await {
+                Ok(_) => match client.list_bot_skills(&bot_id).await {
+                    Ok(skills) => {
+                        let _ = tx
+                            .send(BackendMsg::BotSkillsLoaded { bot_id, skills })
+                            .await;
+                        Ok(())
+                    }
+                    Err(err) => Err(err.to_string()),
+                },
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn unpin_bot_skill(&self, bot_id: String, skill_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let result = match client.unpin_bot_skill(&bot_id, &skill_id).await {
+                Ok(_) => match client.list_bot_skills(&bot_id).await {
+                    Ok(skills) => {
+                        let _ = tx
+                            .send(BackendMsg::BotSkillsLoaded { bot_id, skills })
+                            .await;
+                        Ok(())
+                    }
+                    Err(err) => Err(err.to_string()),
+                },
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn upload_bot_tone_file(&self, bot_id: String, filename: String, content: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let req = UploadBotToneRequest {
+                file_name: filename,
+                content: Some(content),
+                content_base64: None,
+            };
+            let result = match client.upload_bot_tone(&bot_id, &req).await {
+                Ok(resp) => {
+                    let _ = tx
+                        .send(BackendMsg::BotToneLoaded {
+                            bot_id,
+                            tone_file: Some(resp.tone),
+                        })
+                        .await;
+                    Ok(())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn remove_bot_tone_file(&self, bot_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let result = match client.remove_bot_tone(&bot_id).await {
+                Ok(_) => {
+                    let _ = tx
+                        .send(BackendMsg::BotToneLoaded {
+                            bot_id,
+                            tone_file: None,
+                        })
+                        .await;
+                    Ok(())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
     pub fn delete_bot(&self, bot_id: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotDeleted {
@@ -4677,7 +5022,20 @@ impl BackendController {
         self.decide_bot_approval_card(card, true);
     }
 
+    pub fn answer_bot_approval_card(&self, card: BotApprovalCard, selected_option: String) {
+        self.decide_bot_approval_with_option(card, true, Some(selected_option));
+    }
+
     pub fn decide_bot_approval_card(&self, card: BotApprovalCard, approve: bool) {
+        self.decide_bot_approval_with_option(card, approve, None);
+    }
+
+    fn decide_bot_approval_with_option(
+        &self,
+        card: BotApprovalCard,
+        approve: bool,
+        selected_option: Option<String>,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
                 "Desk 서버에 연결되지 않았습니다.".to_string(),
@@ -4691,9 +5049,30 @@ impl BackendController {
         let conv = self.active_bot_conversation(&card.bot_id);
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
-            let is_needs_you =
-                card.source == "needs_you_run" || card.approval_id.starts_with("needs_you:");
-            let result = if is_needs_you {
+            let is_needs_you = card.source == "needs_you_run"
+                || card.approval_id.starts_with("needs_you:")
+                || card.descriptor.action_class == "resume_run";
+            let result = if let Some(chosen) = selected_option.as_deref() {
+                if is_needs_you {
+                    client
+                        .answer_needs_you_card(&card, chosen)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                } else {
+                    client
+                        .decide_bot_approval(
+                            &card.approval_id,
+                            &card.payload_sha256,
+                            card.policy_epoch,
+                            if approve { "approve" } else { "deny" },
+                            Some(chosen),
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+            } else if is_needs_you {
                 client
                     .answer_needs_you_card(&card, if approve { "continue" } else { "cancel" })
                     .await
@@ -4729,6 +5108,11 @@ impl BackendController {
                             .await
                             .map(|_| ())
                             .map_err(|e| e.to_string()),
+                        Err(err) if err.to_string().contains("is already approved") => client
+                            .execute_connector_send(&preview.connector_id, &req)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string()),
                         Err(err) => Err(err.to_string()),
                     }
                 } else {
@@ -4744,7 +5128,7 @@ impl BackendController {
                         .map_err(|e| e.to_string())
                 }
             } else {
-                client
+                match client
                     .decide_bot_approval(
                         &card.approval_id,
                         &card.payload_sha256,
@@ -4753,8 +5137,21 @@ impl BackendController {
                         Some("rejected_from_gpui"),
                     )
                     .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+                {
+                    Ok(_) => Ok(()),
+                    Err(err) if err.to_string().contains("is already approved") => client
+                        .deny_bot_approval(
+                            (!card.bot_id.trim().is_empty()).then_some(card.bot_id.as_str()),
+                            &card.approval_id,
+                            Some(&card.payload_sha256),
+                            Some(card.policy_epoch),
+                            Some("rejected_from_gpui"),
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string()),
+                    Err(err) => Err(err.to_string()),
+                }
             };
             refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
             let _ = fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
@@ -5810,6 +6207,94 @@ impl BackendController {
         });
     }
 
+    pub fn load_af_review_status(&self, connection: u64, project_id: String, refresh: bool) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::AfReviewStatusLoaded {
+                connection,
+                project_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_af_review_status(&project_id, refresh)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::AfReviewStatusLoaded {
+                    connection,
+                    project_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn update_af_review_config(
+        &self,
+        connection: u64,
+        req: desk_protocol::UpdateAfReviewConfigRequest,
+    ) {
+        let project_id = req.project_id.clone();
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::AfReviewConfigSaved {
+                connection,
+                project_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .update_af_review_config(&req)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::AfReviewConfigSaved {
+                    connection,
+                    project_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn set_af_review_floor(
+        &self,
+        connection: u64,
+        req: desk_protocol::UpdateAfReviewFloorRequest,
+    ) {
+        let project_id = req.project_id.clone();
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::AfReviewFloorSaved {
+                connection,
+                project_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .set_af_review_floor(&req)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::AfReviewFloorSaved {
+                    connection,
+                    project_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
     pub fn install_project_kit(&self, project_id: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::AfKitInstalled {
@@ -6662,6 +7147,57 @@ impl BackendController {
         });
     }
 
+    pub fn summarize_room_chain(&self, room_id: String, stop_active: bool) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client
+                .summarize_room_chain(&room_id, stop_active, None, None)
+                .await
+            {
+                Ok(_) => {
+                    if let Ok(detail) = client.get_room(&room_id).await {
+                        let _ = tx.send(BackendMsg::RoomActionResult(Ok(detail))).await;
+                    }
+                    if let Ok(rooms) = client.list_rooms(None).await {
+                        let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::RoomActionResult(Err(err.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
+    pub fn delete_room_queue_item(&self, room_id: String, queue_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client.delete_room_queue_item(&room_id, &queue_id).await {
+                Ok(_) => {
+                    if let Ok(detail) = client.get_room(&room_id).await {
+                        let _ = tx.send(BackendMsg::RoomActionResult(Ok(detail))).await;
+                    }
+                    if let Ok(rooms) = client.list_rooms(None).await {
+                        let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::RoomActionResult(Err(err.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
     /// Fetches network status, paired devices, Tailscale status, and VPN probe.
     pub fn refresh_network_status(&self) {
         let net_gen = self.network_status_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -7419,6 +7955,7 @@ async fn fetch_and_emit_bot_scope(
         integrations_res,
         automations_res,
         mcp_preview_res,
+        skills_res,
     ) = tokio::join!(
         client.list_bot_runs(bot_id),
         fetch_and_emit_bot_messages(client, bot_id, requested_conversation_id, None, tx),
@@ -7431,11 +7968,12 @@ async fn fetch_and_emit_bot_scope(
         client.get_bot_integrations(bot_id),
         client.list_automations_filtered(None, Some(bot_id)),
         client.preview_mcp_servers(None, Some(bot_id)),
+        client.list_bot_skills(bot_id),
     );
     let runs = runs_res.map_err(|e| e.to_string())?;
     let genui_blocks = genui_res.unwrap_or_default();
     let detail_loaded = detail_res.is_ok();
-    let (routines, provider_preference, provider_binding, subagent_config, settings) =
+    let (routines, provider_preference, provider_binding, subagent_config, settings, tone_file) =
         if let Ok(detail) = detail_res {
             let _ = tx
                 .send(BackendMsg::BotBrowserCapabilities {
@@ -7456,9 +7994,10 @@ async fn fetch_and_emit_bot_scope(
                     execution_mode: detail.execution_mode.or(detail.bot.execution_mode),
                     instructions_md: detail.instructions_md,
                 }),
+                detail.tone_file,
             )
         } else {
-            (Vec::new(), None, None, None, None)
+            (Vec::new(), None, None, None, None, None)
         };
     let workflows = workflows_res.unwrap_or_default();
     let workflow_runs = wf_runs_res
@@ -7471,6 +8010,7 @@ async fn fetch_and_emit_bot_scope(
         .map(|resp| resp.merged_entries())
         .unwrap_or_default();
     let automations = automations_res.unwrap_or_default();
+    let skills = skills_res.unwrap_or_default();
     let _ = tx
         .send(BackendMsg::BotScopeLoaded {
             bot_id: bot_id.to_string(),
@@ -7487,6 +8027,8 @@ async fn fetch_and_emit_bot_scope(
             subagent_config,
             integrations,
             automations,
+            skills,
+            tone_file,
         })
         .await;
     let _ = tx
@@ -9025,12 +9567,21 @@ fn item_to_view(
                 file_evidence: None,
             })
         }
-        Item::Other(v) => format_other_item(
-            id,
-            rec.item.kind_name(),
-            v,
-            turn.is_some_and(|t| t.status != TurnStatus::Running),
-        ),
+        Item::Other(v) => {
+            let kind = match rec.item.kind_name() {
+                "unknown" => v
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown"),
+                other => other,
+            };
+            format_other_item(
+                id,
+                kind,
+                v,
+                turn.is_some_and(|t| t.status != TurnStatus::Running),
+            )
+        }
     }
 }
 
@@ -9069,10 +9620,22 @@ fn parse_thread_minute_timestamp(raw: &str) -> Option<DateTime<chrono::FixedOffs
 
 fn format_tool_call_item(id: String, t: &ToolCallItemFields) -> ThreadItemView {
     let tool_name = t.tool_name.trim();
-    let badge = if tool_name.is_empty() {
-        "도구".to_string()
-    } else {
-        tool_name.to_string()
+    let badge = match tool_name.to_ascii_lowercase().as_str() {
+        "" | "mcp_tool_call" => t
+            .tool
+            .as_deref()
+            .and_then(clean_non_json_inline)
+            .unwrap_or_else(|| {
+                if tool_name.is_empty() {
+                    "도구".to_string()
+                } else {
+                    "MCP 도구".to_string()
+                }
+            }),
+        "command_execution" => "명령 실행".to_string(),
+        "file_change" => "파일 변경".to_string(),
+        "web_search" => "웹 검색".to_string(),
+        _ => tool_name.to_string(),
     };
 
     let summary = t
@@ -9081,8 +9644,11 @@ fn format_tool_call_item(id: String, t: &ToolCallItemFields) -> ThreadItemView {
         .and_then(clean_non_json_inline)
         .or_else(|| t.command.as_deref().and_then(clean_non_json_inline))
         .or_else(|| t.path.as_deref().and_then(clean_non_json_inline))
+        .or_else(|| t.changes.as_deref().and_then(summarize_file_changes_slice))
         .or_else(|| t.query.as_deref().and_then(clean_non_json_inline))
         .or_else(|| t.url.as_deref().and_then(clean_non_json_inline))
+        .or_else(|| format_mcp_target(t.server.as_deref(), t.tool.as_deref()))
+        .or_else(|| t.action.as_deref().and_then(clean_non_json_inline))
         .or_else(|| t.input.as_ref().and_then(summarize_json_value))
         .or_else(|| {
             t.output
@@ -9162,6 +9728,32 @@ fn format_other_item(
         });
     }
 
+    let lower_kind = kind.trim().to_ascii_lowercase();
+    if lower_kind == "todo_list"
+        && let Some(todo_summary) = format_codex_todo_list_summary(v)
+    {
+        return Some(ThreadItemView {
+            id,
+            badge: "할 일".to_string(),
+            role_kind: ThreadRoleKind::Other,
+            body: truncate_inline(&todo_summary, MAX_INLINE_SUMMARY_CHARS),
+            meta: None,
+            file_evidence: None,
+        });
+    }
+    if lower_kind == "plan"
+        && let Some(plan_summary) = format_codex_plan_summary(v)
+    {
+        return Some(ThreadItemView {
+            id,
+            badge: "계획".to_string(),
+            role_kind: ThreadRoleKind::Other,
+            body: truncate_inline(&plan_summary, MAX_INLINE_SUMMARY_CHARS),
+            meta: None,
+            file_evidence: None,
+        });
+    }
+
     let readable = [
         "title",
         "message",
@@ -9178,10 +9770,12 @@ fn format_other_item(
             .and_then(clean_non_json_inline)
     })?;
 
-    let badge = match kind.to_ascii_lowercase().as_str() {
+    let badge = match lower_kind.as_str() {
         "approval_request" => classify_approval_request_badge(v, turn_ended),
         "user_question" => "질문",
         "todo_list" => "할 일",
+        "plan" => "계획",
+        "reasoning" => "생각",
         "subagent" => "하위 에이전트",
         _ => "기록",
     };
@@ -9246,6 +9840,103 @@ fn summarize_output_text(raw: &str) -> Option<String> {
     first_meaningful_line(trimmed)
 }
 
+fn format_codex_todo_list_summary(v: &serde_json::Value) -> Option<String> {
+    let items = v.get("items").and_then(serde_json::Value::as_array)?;
+    let formatted: Vec<String> = items
+        .iter()
+        .filter_map(|entry| {
+            let text = entry
+                .get("text")
+                .or_else(|| entry.get("title"))
+                .or_else(|| entry.get("summary"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(clean_non_json_inline)?;
+            let done = entry
+                .get("completed")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let marker = if done { "[✓]" } else { "[ ]" };
+            Some(format!("{marker} {text}"))
+        })
+        .collect();
+    if formatted.is_empty() {
+        return None;
+    }
+    let total = formatted.len();
+    let preview = formatted
+        .into_iter()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if total > 3 {
+        Some(format!("{preview} 외 {}건", total - 3))
+    } else {
+        Some(preview)
+    }
+}
+
+fn format_codex_plan_summary(v: &serde_json::Value) -> Option<String> {
+    if let Some(text) = v
+        .get("text")
+        .or_else(|| v.get("summary"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(clean_non_json_inline)
+    {
+        return Some(text);
+    }
+    let steps = v
+        .get("steps")
+        .or_else(|| v.get("items"))
+        .and_then(serde_json::Value::as_array)?;
+    let lines: Vec<String> = steps
+        .iter()
+        .filter_map(|s| {
+            s.as_str().and_then(clean_non_json_inline).or_else(|| {
+                s.get("text")
+                    .or_else(|| s.get("step"))
+                    .or_else(|| s.get("title"))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(clean_non_json_inline)
+            })
+        })
+        .take(3)
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join(" · "))
+    }
+}
+
+fn summarize_file_changes_slice(changes: &[serde_json::Value]) -> Option<String> {
+    let paths: Vec<String> = changes
+        .iter()
+        .filter_map(|c| {
+            c.get("path")
+                .and_then(serde_json::Value::as_str)
+                .and_then(first_meaningful_line)
+        })
+        .collect();
+    if paths.is_empty() {
+        None
+    } else if paths.len() == 1 {
+        Some(paths[0].clone())
+    } else {
+        Some(format!("{} 외 {}개 파일", paths[0], paths.len() - 1))
+    }
+}
+
+fn format_mcp_target(server: Option<&str>, tool: Option<&str>) -> Option<String> {
+    let clean_tool = tool.and_then(first_meaningful_line);
+    let clean_server = server.and_then(first_meaningful_line);
+    match (clean_server, clean_tool) {
+        (Some(srv), Some(t)) => Some(format!("{srv}/{t}")),
+        (None, Some(t)) => Some(t),
+        (Some(srv), None) => Some(srv),
+        (None, None) => None,
+    }
+}
+
 fn summarize_json_value(val: &serde_json::Value) -> Option<String> {
     match val {
         serde_json::Value::String(s) => first_meaningful_line(s),
@@ -9273,6 +9964,20 @@ fn summarize_json_value(val: &serde_json::Value) -> Option<String> {
                 {
                     return Some(text);
                 }
+            }
+            if let Some(changes) = map.get("changes").and_then(serde_json::Value::as_array)
+                && let Some(summary) = summarize_file_changes_slice(changes)
+            {
+                return Some(summary);
+            }
+            if let Some(target) = format_mcp_target(
+                map.get("server").and_then(serde_json::Value::as_str),
+                map.get("tool").and_then(serde_json::Value::as_str),
+            ) {
+                return Some(target);
+            }
+            if let Some(todo) = format_codex_todo_list_summary(val) {
+                return Some(todo);
             }
             None
         }
@@ -10323,6 +11028,7 @@ mod tests {
             base_branch: None,
             runner_id: None,
             root_thread_id: None,
+            forked_from: None,
             archived_at: None,
             af_run: None,
             created_at: "2026-11-26T20:00:00Z".to_string(),
@@ -13181,5 +13887,396 @@ Idle: 2
             .expect("zero timeout")
             .expect("zero msg");
         assert!(matches!(zero_msg, BackendMsg::QaActionResult(Err(_))));
+    }
+
+    #[test]
+    fn inbox_spec_approval_question_and_bot_approval_send_preview_deny_hit_expected_endpoints() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        let requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_log = Arc::clone(&requests);
+
+        let base_url = runtime.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let req_log = Arc::clone(&req_log);
+                    tokio::spawn(async move {
+                        let mut raw_bytes = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut header_end: Option<usize> = None;
+                        let mut content_length: usize = 0;
+                        loop {
+                            let n = stream.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            raw_bytes.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) =
+                                    raw_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&raw_bytes[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((name, value)) = line.split_once(':')
+                                        && name.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_length = value.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end
+                                && raw_bytes.len() >= end + content_length
+                            {
+                                break;
+                            }
+                        }
+                        let raw = String::from_utf8_lossy(&raw_bytes).into_owned();
+                        let first_line = raw.lines().next().unwrap_or("").to_string();
+                        let body = header_end
+                            .map(|end| {
+                                let slice_end = (end + content_length).min(raw_bytes.len());
+                                String::from_utf8_lossy(&raw_bytes[end..slice_end]).into_owned()
+                            })
+                            .unwrap_or_default();
+                        req_log
+                            .lock()
+                            .expect("log")
+                            .push((first_line.clone(), body.clone()));
+                        let (status, payload) = if first_line
+                            .starts_with("POST /api/projects/proj-1/factory/items/item-7/spec ")
+                        {
+                            ("200 OK", r#"{"id":"item-7","stage":"queued"}"#)
+                        } else if first_line
+                            .starts_with("POST /api/inbox/factory:proj-1:item-7/resolve ")
+                        {
+                            (
+                                "200 OK",
+                                r#"{"id":"factory:proj-1:item-7","kind":"spec_approval","status":"resolved","title":"명세 승인"}"#,
+                            )
+                        } else if first_line.starts_with("POST /api/sessions/sess-9/respond ") {
+                            ("200 OK", r#"{"ok":true,"inboxId":"inb-q9","status":"resolved"}"#)
+                        } else if first_line.starts_with("POST /api/bots/tickets/issue ") {
+                            ("200 OK", r#"{"ticket":{"ticketId":"tk-apr-retry"}}"#)
+                        } else if first_line.starts_with("POST /api/bots/tickets/dispatch ")
+                            && body.contains("tk-apr-retry")
+                        {
+                            (
+                                "409 Conflict",
+                                r#"{"error":{"code":"approval_state","message":"approval apr-retry is already approved"}}"#,
+                            )
+                        } else if first_line
+                            .starts_with("POST /api/connectors/slack-1/send-execute ")
+                        {
+                            (
+                                "200 OK",
+                                r#"{"executed":true,"receipt":{"connectorId":"slack-1"}}"#,
+                            )
+                        } else if first_line.starts_with("POST /api/bots/bot-1/approvals/apr-deny/deny ") {
+                            (
+                                "200 OK",
+                                r#"{"approval":{"approvalId":"apr-deny","status":"denied"},"denied":true}"#,
+                            )
+                        } else if first_line.starts_with("POST /api/bots/tickets/dispatch ") {
+                            ("200 OK", r#"{"ok":true,"dispatched":true}"#)
+                        } else if first_line.starts_with("GET /api/bots/approvals") {
+                            ("200 OK", r#"{"approvals":[],"cards":[]}"#)
+                        } else if first_line.starts_with("GET /api/bots/bot-1") {
+                            ("200 OK", r#"{"bot":{"botId":"bot-1","slug":"b1","displayName":"봇"}}"#)
+                        } else if first_line.starts_with("GET /api/snapshot ") {
+                            (
+                                "200 OK",
+                                r#"{"seq":1,"serverVersion":"1","generatedAt":"2026-12-07T00:00:00Z","settings":{},"projects":[],"sessions":[],"inbox":[],"runner":{"state":"connected"}}"#,
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"ok":true}"#,
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            format!("http://127.0.0.1:{}", addr.port())
+        });
+
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), tx);
+        let client = DeskClient::new(DeskConfig::new(&base_url, "test-token").unwrap()).unwrap();
+        install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+
+        let spec_item = InboxItemView {
+            id: "factory:proj-1:item-7".to_string(),
+            kind: "spec_approval".to_string(),
+            status: "open".to_string(),
+            priority: "high".to_string(),
+            title: "명세 승인".to_string(),
+            body: String::new(),
+            project_id: Some("proj-1".to_string()),
+            session_id: None,
+            request_id: None,
+        };
+        backend.decide_inbox(spec_item.clone(), true);
+
+        let question_item = InboxItemView {
+            id: "inb-q9".to_string(),
+            kind: "question".to_string(),
+            status: "open".to_string(),
+            priority: "normal".to_string(),
+            title: "진행할까요?".to_string(),
+            body: String::new(),
+            project_id: Some("proj-1".to_string()),
+            session_id: Some("sess-9".to_string()),
+            request_id: Some("req-9".to_string()),
+        };
+        backend.decide_inbox(question_item.clone(), true);
+
+        let preview_card: BotApprovalCard = serde_json::from_value(serde_json::json!({
+            "cardId": "apr-retry",
+            "approvalId": "apr-retry",
+            "kind": "send_preview",
+            "botId": "bot-1",
+            "botName": "비서",
+            "runId": "run-1",
+            "descriptor": {
+                "tool": "connector_send",
+                "actionClass": "send",
+                "target": "#general"
+            },
+            "payloadSha256": "d".repeat(64),
+            "policyEpoch": 2,
+            "source": "bot_approval",
+            "sendPreview": {
+                "connectorId": "slack-1",
+                "kind": "slack",
+                "accountLabel": "team-bot",
+                "recipientsOrTarget": ["#general"],
+                "bodyPreview": "hello team",
+                "payloadSha256": "d".repeat(64)
+            }
+        }))
+        .expect("preview card");
+        backend.decide_bot_approval_card(preview_card, true);
+
+        let deny_card: BotApprovalCard = serde_json::from_value(serde_json::json!({
+            "cardId": "apr-deny",
+            "approvalId": "apr-deny",
+            "kind": "approval",
+            "botId": "bot-1",
+            "botName": "비서",
+            "runId": "run-2",
+            "payloadSha256": "e".repeat(64),
+            "policyEpoch": 2,
+            "source": "bot_approval"
+        }))
+        .expect("deny card");
+        backend.decide_bot_approval_card(deny_card, false);
+
+        let question_card: BotApprovalCard = serde_json::from_value(serde_json::json!({
+            "cardId": "needs_you:run-q",
+            "approvalId": "needs_you:run-q",
+            "kind": "question",
+            "botId": "bot-1",
+            "botName": "비서",
+            "runId": "run-q",
+            "questionOptions": ["오전 9시", "오후 2시"],
+            "payloadSha256": "f".repeat(64),
+            "policyEpoch": 2,
+            "source": "needs_you_run"
+        }))
+        .expect("question card");
+        backend.answer_bot_approval_card(question_card, "오후 2시".to_string());
+
+        let mut inbox_ok = 0usize;
+        let mut bot_ok = 0usize;
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline && (inbox_ok < 2 || bot_ok < 3) {
+                if let Ok(Ok(msg)) =
+                    tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                {
+                    match msg {
+                        BackendMsg::InboxActionResult { item_id, result }
+                            if item_id == spec_item.id || item_id == question_item.id =>
+                        {
+                            result.expect("inbox action succeeds");
+                            inbox_ok += 1;
+                        }
+                        BackendMsg::BotsActionResult(res) => {
+                            res.expect("bot action succeeds");
+                            bot_ok += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        assert_eq!(inbox_ok, 2);
+        assert_eq!(bot_ok, 3);
+
+        let recorded = requests.lock().expect("recorded").clone();
+        assert!(recorded.iter().any(|(req, body)| {
+            req.starts_with("POST /api/projects/proj-1/factory/items/item-7/spec ")
+                && body.contains("\"decision\":\"approve\"")
+        }));
+        assert!(
+            recorded
+                .iter()
+                .any(|(req, _)| req.starts_with("POST /api/inbox/factory:proj-1:item-7/resolve "))
+        );
+        assert!(recorded.iter().any(|(req, body)| {
+            req.starts_with("POST /api/sessions/sess-9/respond ")
+                && body.contains("\"kind\":\"answer\"")
+                && body.contains("\"requestId\":\"req-9\"")
+        }));
+        assert!(
+            recorded
+                .iter()
+                .any(|(req, _)| { req.starts_with("POST /api/bots/tickets/issue ") })
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|(req, _)| { req.starts_with("POST /api/connectors/slack-1/send-execute ") })
+        );
+        assert!(
+            recorded.iter().any(|(req, _)| {
+                req.starts_with("POST /api/bots/bot-1/approvals/apr-deny/deny ")
+            })
+        );
+        assert!(recorded.iter().any(|(req, body)| {
+            req.starts_with("POST /api/bots/tickets/dispatch ") && body.contains("오후 2시")
+        }));
+    }
+
+    #[test]
+    fn item_to_view_formats_codex_tool_calls_todo_list_plan_and_reasoning() {
+        let mut days = HashSet::new();
+        let mk_record = |item: Item| ItemRecord {
+            session_id: "s1".to_string(),
+            thread_id: "th1".to_string(),
+            turn_id: "t1".to_string(),
+            position: 0,
+            created_at: "2026-12-08T01:00:00Z".to_string(),
+            updated_at: "2026-12-08T01:00:00Z".to_string(),
+            item,
+        };
+
+        let todo = item_to_view(
+            &mk_record(Item::Other(serde_json::json!({
+                "id": "todo-1",
+                "kind": "todo_list",
+                "items": [
+                    { "text": "Inspect providers", "completed": true },
+                    { "text": "Wire WorkingCard", "completed": false }
+                ]
+            }))),
+            None,
+            &mut days,
+        )
+        .expect("todo_list view");
+        assert_eq!(todo.badge, "할 일");
+        assert_eq!(todo.body, "[✓] Inspect providers · [ ] Wire WorkingCard");
+
+        let plan = item_to_view(
+            &mk_record(Item::Other(serde_json::json!({
+                "id": "plan-1",
+                "type": "plan",
+                "steps": [{ "text": "Parse CodexJsonl" }, { "text": "Update GPUI" }]
+            }))),
+            None,
+            &mut days,
+        )
+        .expect("plan view");
+        assert_eq!(plan.badge, "계획");
+        assert_eq!(plan.body, "Parse CodexJsonl · Update GPUI");
+
+        let reasoning = item_to_view(
+            &mk_record(Item::Other(serde_json::json!({
+                "id": "reason-1",
+                "type": "reasoning",
+                "summary": "Comparing Codex item schemas"
+            }))),
+            None,
+            &mut days,
+        )
+        .expect("reasoning view");
+        assert_eq!(reasoning.badge, "생각");
+        assert_eq!(reasoning.body, "Comparing Codex item schemas");
+
+        let file_change = item_to_view(
+            &mk_record(Item::ToolCall(Box::new(ToolCallItemFields {
+                id: "fc-1".to_string(),
+                status: ItemStatus::Completed,
+                tool_name: "file_change".to_string(),
+                tool_kind: ToolKind::Unknown,
+                title: None,
+                input: None,
+                output: None,
+                error: None,
+                duration_ms: Some(120),
+                command: None,
+                cwd: None,
+                exit_code: None,
+                path: None,
+                query: None,
+                url: None,
+                server: None,
+                tool: None,
+                action: None,
+                changes: Some(vec![
+                    serde_json::json!({ "path": "src/drivers.rs", "kind": "update" }),
+                    serde_json::json!({ "path": "src/thread_pane.rs", "kind": "update" }),
+                ]),
+            }))),
+            None,
+            &mut days,
+        )
+        .expect("file_change tool view");
+        assert_eq!(file_change.badge, "파일 변경");
+        assert_eq!(file_change.body, "src/drivers.rs 외 1개 파일");
+        assert_eq!(file_change.meta.as_deref(), Some("120ms"));
+
+        let mcp = item_to_view(
+            &mk_record(Item::ToolCall(Box::new(ToolCallItemFields {
+                id: "mcp-1".to_string(),
+                status: ItemStatus::InProgress,
+                tool_name: "mcp_tool_call".to_string(),
+                tool_kind: ToolKind::Unknown,
+                title: None,
+                input: None,
+                output: None,
+                error: None,
+                duration_ms: None,
+                command: None,
+                cwd: None,
+                exit_code: None,
+                path: None,
+                query: None,
+                url: None,
+                server: Some("docs".to_string()),
+                tool: Some("search_docs".to_string()),
+                action: None,
+                changes: None,
+            }))),
+            None,
+            &mut days,
+        )
+        .expect("mcp tool view");
+        assert_eq!(mcp.badge, "search_docs");
+        assert_eq!(mcp.body, "docs/search_docs");
+        assert_eq!(mcp.meta.as_deref(), Some("실행 중"));
     }
 }

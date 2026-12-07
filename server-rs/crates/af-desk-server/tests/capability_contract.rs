@@ -113,6 +113,27 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ("GET", "/api/voice/voices", "voice.speech"),
     ("POST", "/api/utility/speech-summary", "voice.speech"),
     ("GET", "/api/voice/local", "voice.local_stt"),
+    (
+        "GET",
+        "/api/sessions/s-1/checkpoints",
+        "sessions.checkpoints",
+    ),
+    ("POST", "/api/sessions/s-1/restore", "sessions.checkpoints"),
+    ("POST", "/api/sessions/s-1/review", "sessions.review"),
+    ("POST", "/api/sessions/s-1/handoff", "sessions.handoff"),
+    ("POST", "/api/sessions/s-1/promote", "sessions.promote"),
+    ("POST", "/api/sessions/s-1/side-chat", "sessions.side_chat"),
+    (
+        "POST",
+        "/api/bots/estop/release-challenge",
+        "mobile.biometric",
+    ),
+    (
+        "POST",
+        "/api/bots/tickets/biometric-challenge",
+        "mobile.biometric",
+    ),
+    ("POST", "/api/mobile/push-token", "mobile.push"),
     ("GET", "/api/bots/library", "bots.library_index"),
     ("POST", "/api/automations/import", "automations.import"),
     (
@@ -127,6 +148,7 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ("GET", "/api/sessions/s-1/github", "github.sync"),
     ("GET", "/api/prs/pr-1", "github.sync"),
     ("POST", "/api/prs/pr-1/merge", "github.pr_merge"),
+    ("POST", "/api/bots/cap-probe/messages", "qa.summary_model"),
     ("GET", "/api/bots/templates", "bots.templates"),
     ("GET", "/api/bots/role-packs", "bots.templates"),
     ("POST", "/api/bots/packs/preview", "bots.templates"),
@@ -137,6 +159,41 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ),
     ("POST", "/api/bots/packs/commit", "bots.templates"),
     ("POST", "/api/bots/draft", "bots.templates"),
+    ("POST", "/api/images/test", "images.connection_test"),
+    ("GET", "/api/setup/claude-sdk", "setup.claude_sdk"),
+    ("POST", "/api/setup/claude-sdk/install", "setup.claude_sdk"),
+    (
+        "GET",
+        "/api/bots/b-1/workflows/w-1",
+        "bots.workflow_definitions",
+    ),
+    (
+        "PATCH",
+        "/api/bots/b-1/workflows/w-1",
+        "bots.workflow_definitions",
+    ),
+    (
+        "DELETE",
+        "/api/bots/b-1/workflows/w-1",
+        "bots.workflow_definitions",
+    ),
+    (
+        "POST",
+        "/api/bots/b-1/workflows/w-1/run",
+        "bots.workflow_definitions",
+    ),
+    ("GET", "/api/providers/codex/history", "providers.history"),
+    (
+        "POST",
+        "/api/providers/codex/history/hide",
+        "providers.history",
+    ),
+    (
+        "POST",
+        "/api/studios/backup/verify",
+        "studios.backup_verify",
+    ),
+    ("POST", "/api/studios/bot/command", "studios.bot_command"),
 ];
 
 const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
@@ -144,31 +201,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "POST",
         "/api/bots/backups/restore",
         "bots.backup_restore",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/bots/estop/release-challenge",
-        "mobile.biometric",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/bots/tickets/biometric-challenge",
-        "mobile.biometric",
-        "not_built",
-    ),
-    ("POST", "/api/mobile/push-token", "mobile.push", "not_built"),
-    (
-        "POST",
-        "/api/sessions/s-1/restore",
-        "sessions.checkpoints",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/sessions/s-1/side-chat",
-        "sessions.side_chat",
         "not_built",
     ),
     (
@@ -193,12 +225,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "POST",
         "/api/projects/a/b/automations/starter",
         "automations.starter",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/sessions//review",
-        "sessions.review",
         "not_built",
     ),
     ("POST", "/api/af/gc", "af.gc_run", "missing_dependency"),
@@ -531,9 +557,7 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
 
     for (method, path) in [
         ("HEAD", "/api/automations/upcoming"),
-        ("PUT", "/api/bots/b-1/workflows/w-1"),
-        ("DELETE", "/api/bots/b-1/workflows/w-1"),
-        ("PATCH", "/api/bots/b-1/workflows/w-1"),
+        ("HEAD", "/api/automations/templates"),
     ] {
         let row = rows()
             .find(|row| {
@@ -734,9 +758,9 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
     let rows_before = db_row_total(&h.data_dir);
     for (method, path, capability, reason) in [
         (
-            "POST",
-            "/api/sessions/s-1/restore",
-            "sessions.checkpoints",
+            "GET",
+            "/api/automations/templates",
+            "automations.templates",
             "not_built",
         ),
         (
@@ -745,7 +769,6 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
             "bots.backup_restore",
             "not_built",
         ),
-        ("POST", "/api/mobile/push-token", "mobile.push", "not_built"),
     ] {
         let (status, body) = request(h.port(), Some(TOKEN), method, path).await;
         assert_rejected(

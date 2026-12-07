@@ -1012,6 +1012,7 @@ struct BotTurnModelOverride {
     attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     extra_readable_dirs: Vec<PathBuf>,
     file_sink: Option<FileEvidenceSink>,
+    pinned_skill: Option<(String, String)>,
 }
 
 impl Default for BotTurnModelOverride {
@@ -1025,6 +1026,7 @@ impl Default for BotTurnModelOverride {
             attachments: Vec::new(),
             extra_readable_dirs: Vec::new(),
             file_sink: None,
+            pinned_skill: None,
         }
     }
 }
@@ -1036,6 +1038,7 @@ pub struct BotChatTurn {
     pub(crate) attachment_context: Option<String>,
     pub(crate) attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     pub(crate) file_sink: FileEvidenceSink,
+    pub(crate) pinned_skill: Option<(String, String)>,
     direct_cwd: Option<PathBuf>,
     bot: Value,
     conversation_id: String,
@@ -1090,6 +1093,7 @@ impl BotChatTurn {
             attachment_context: self.attachment_context.clone(),
             attachments: self.attachments.clone(),
             file_sink: Arc::clone(&self.file_sink),
+            pinned_skill: self.pinned_skill.clone(),
             direct_cwd: self.direct_cwd.clone(),
             bot: self.bot.clone(),
             conversation_id: self.conversation_id.clone(),
@@ -1192,6 +1196,7 @@ pub fn prepare_bot_chat_turn_with_registry(
         attachment_context: None,
         attachments: Vec::new(),
         file_sink: FileEvidenceSink::default(),
+        pinned_skill: None,
         direct_cwd,
         bot,
         conversation_id: result["conversationId"]
@@ -2403,6 +2408,7 @@ impl BotCliTurn {
         let attachments = model_override.attachments;
         let extra_readable_dirs = model_override.extra_readable_dirs;
         let file_sink = model_override.file_sink;
+        let pinned_skill = model_override.pinned_skill;
         let has_explicit_selection = selection.is_some();
         let explicit_subscription = has_explicit_selection && model_override.subscription_only;
         let (provider, raw_model, account_id, effort, instructions, skill_events) =
@@ -2423,12 +2429,29 @@ impl BotCliTurn {
                 };
                 let mut skill_events = Vec::new();
                 collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
+                let base_instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
+                let instructions = match pinned_skill {
+                    Some((skill_label, skill_body)) => {
+                        push_activity_event(
+                            &mut skill_events,
+                            "skill",
+                            &skill_label,
+                            "고정 릴리스",
+                        );
+                        let section = format!("[Active Pinned Skill: {skill_label}]\n{skill_body}");
+                        Some(match base_instructions {
+                            Some(base) if !base.trim().is_empty() => format!("{base}\n\n{section}"),
+                            _ => section,
+                        })
+                    }
+                    None => base_instructions,
+                };
                 Ok((
                     provider,
                     model,
                     account_id,
                     effort,
-                    db.get_bot_instructions_md(&bot_id_for_db)?,
+                    instructions,
                     skill_events,
                 ))
             })
@@ -2515,6 +2538,7 @@ impl BotCliTurn {
                 attachments: turn.attachments.clone(),
                 extra_readable_dirs,
                 file_sink: Some(Arc::clone(&turn.file_sink)),
+                pinned_skill: turn.pinned_skill.clone(),
             },
         )
         .await
@@ -2541,6 +2565,7 @@ impl BotCliTurn {
                 attachments: turn.attachments.clone(),
                 extra_readable_dirs,
                 file_sink: Some(Arc::clone(&turn.file_sink)),
+                pinned_skill: turn.pinned_skill.clone(),
             },
         )
         .await
@@ -7760,6 +7785,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget(
             ),
             file_sink: FileEvidenceSink::default(),
+            pinned_skill: None,
         };
         let target = find_direct_delegation_target(&turn, &bots).expect("no estop error");
         assert!(target.is_none());

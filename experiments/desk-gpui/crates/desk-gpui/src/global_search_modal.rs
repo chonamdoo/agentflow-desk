@@ -914,13 +914,13 @@ fn render_filter_pill(
     };
     div()
         .id(id)
-        .px(px(9.0))
-        .py(px(3.5))
+        .px(px(space::legacy::PX9))
+        .py(px(space::legacy::PX3_5))
         .rounded(px(radius::PILL))
         .bg(bg)
         .border_1()
         .border_color(border)
-        .text_size(px(11.0))
+        .text_size(px(type_scale::XS2))
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
@@ -978,13 +978,13 @@ pub fn build_global_search_card_shell(
             div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(14.0))
-                .py(px(10.0))
+                .px(px(space::S3_5U))
+                .py(px(space::S2_5U))
                 .border_b_1()
                 .border_color(rgba(palette.line))
                 .flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(icon_svg(
                     IconName::Search,
                     15.0,
@@ -1028,7 +1028,7 @@ pub fn render_global_search_surface(
             .items_center()
             .overflow_hidden()
             .whitespace_nowrap()
-            .text_size(px(13.5))
+            .text_size(px(type_scale::legacy::T13_5))
             .text_color(rgb(palette.fg))
             .child(if snap.query.is_empty() {
                 "전체 대화·도구·명령·파일 검색…".to_string()
@@ -1041,14 +1041,14 @@ pub fn render_global_search_surface(
     let clear_btn = (!snap.query.is_empty()).then(|| {
         let mut btn = div()
             .id("global-search-clear-btn")
-            .px(px(7.0))
-            .py(px(3.0))
+            .px(px(space::legacy::PX7))
+            .py(px(space::legacy::PX3))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
             .hover(|s| s.bg(rgb(palette.s3)))
             .border_1()
             .border_color(rgba(palette.line))
-            .text_size(px(11.0))
+            .text_size(px(type_scale::XS2))
             .text_color(rgb(palette.fg3))
             .cursor_pointer()
             .child("지우기");
@@ -1094,7 +1094,7 @@ pub fn render_global_search_surface(
         .min_w_0()
         .flex()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .child(div().flex_1().min_w_0().overflow_hidden().child(input_el))
         .when_some(clear_btn, |d, btn| d.child(btn))
         .child(close_btn);
@@ -1102,13 +1102,13 @@ pub fn render_global_search_surface(
     let mut filter_rows = div()
         .w_full()
         .flex_shrink_0()
-        .px(px(14.0))
-        .py(px(8.0))
+        .px(px(space::S3_5U))
+        .py(px(space::S2U))
         .border_b_1()
         .border_color(rgba(palette.line))
         .flex()
         .flex_col()
-        .gap(px(6.0));
+        .gap(px(space::S1_5U));
 
     let mut proj_all_pill = render_filter_pill(
         "global-search-proj-all",
@@ -1129,10 +1129,10 @@ pub fn render_global_search_surface(
         .flex()
         .items_center()
         .flex_wrap()
-        .gap(px(5.0))
+        .gap(px(space::legacy::PX5))
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg3))
                 .whitespace_nowrap()
@@ -1179,10 +1179,10 @@ pub fn render_global_search_surface(
         .flex()
         .items_center()
         .flex_wrap()
-        .gap(px(5.0))
+        .gap(px(space::legacy::PX5))
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg3))
                 .whitespace_nowrap()
@@ -1236,7 +1236,7 @@ pub fn render_global_search_surface(
             .flex()
             .items_center()
             .flex_wrap()
-            .gap(px(5.0))
+            .gap(px(space::legacy::PX5))
             .child(kind_all);
         for (ix, (label, count)) in location_counts.iter().enumerate() {
             let target_label = (*label).to_string();
@@ -1275,18 +1275,18 @@ pub fn render_global_search_surface(
         .py(px(space::S3U))
         .flex()
         .flex_col()
-        .gap(px(8.0));
+        .gap(px(space::S2U));
 
     if let Some(err) = snap.error {
         results_col = results_col.child(
             div()
                 .w_full()
-                .p(px(12.0))
+                .p(px(space::S3U))
                 .rounded(px(radius::MD))
                 .bg(palette.danger_bg())
                 .border_1()
                 .border_color(palette.danger_border())
-                .text_size(px(12.0))
+                .text_size(px(type_scale::legacy::T12))
                 .text_color(rgb(palette.failed))
                 .child(format!("검색 오류: {err}")),
         );
@@ -1297,7 +1297,7 @@ pub fn render_global_search_surface(
             .items_center()
             .justify_center()
             .flex_wrap()
-            .gap(px(6.0));
+            .gap(px(space::S1_5U));
         for label in [
             "메시지",
             "답변",
@@ -1313,21 +1313,21 @@ pub fn render_global_search_surface(
         results_col = results_col.child(
             div()
                 .w_full()
-                .py(px(36.0))
+                .py(px(space::legacy::PX36))
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(12.0))
+                .gap(px(space::S3U))
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(type_scale::legacy::T13))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
                         .child("전체 대화 기록 검색"),
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg3))
                         .child(
                             "모든 프로젝트와 세션의 메시지, 명령, 파일 변경, 승인 기록을 찾습니다.",
@@ -1339,10 +1339,10 @@ pub fn render_global_search_surface(
         results_col = results_col.child(
             div()
                 .w_full()
-                .py(px(36.0))
+                .py(px(space::legacy::PX36))
                 .flex()
                 .justify_center()
-                .text_size(px(12.0))
+                .text_size(px(type_scale::legacy::T12))
                 .text_color(rgb(palette.fg3))
                 .child("검색 중…"),
         );
@@ -1350,21 +1350,21 @@ pub fn render_global_search_surface(
         results_col = results_col.child(
             div()
                 .w_full()
-                .py(px(36.0))
+                .py(px(space::legacy::PX36))
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(type_scale::legacy::T13))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
                         .child("일치하는 대화 기록이 없습니다"),
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg3))
                         .child("검색어나 프로젝트·프로바이더 필터를 바꿔 다시 확인해 보세요."),
                 ),
@@ -1388,14 +1388,14 @@ pub fn render_global_search_surface(
             let loading_more = snap.loading_more;
             let mut more_btn = div()
                 .id("global-search-load-more")
-                .px(px(14.0))
-                .py(px(7.0))
+                .px(px(space::S3_5U))
+                .py(px(space::legacy::PX7))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
                 .hover(|s| s.bg(rgb(palette.s3)))
                 .border_1()
                 .border_color(rgba(palette.line2))
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg))
                 .cursor_pointer()
@@ -1413,7 +1413,7 @@ pub fn render_global_search_surface(
             results_col = results_col.child(
                 div()
                     .w_full()
-                    .pt(px(4.0))
+                    .pt(px(space::S1U))
                     .flex()
                     .justify_center()
                     .child(more_btn),
@@ -1426,18 +1426,18 @@ pub fn render_global_search_surface(
     let footer = div()
         .w_full()
         .flex_shrink_0()
-        .px(px(14.0))
-        .py(px(8.0))
+        .px(px(space::S3_5U))
+        .py(px(space::S2U))
         .border_t_1()
         .border_color(rgba(palette.line))
         .flex()
         .items_center()
         .justify_between()
         .flex_wrap()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg3))
                 .child(if visible.is_empty() {
                     "전역 검색".to_string()
@@ -1449,7 +1449,7 @@ pub fn render_global_search_surface(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .child(kbd_chip(palette, "↑↓ 이동"))
                 .child(kbd_chip(palette, "Enter 열기"))
                 .child(kbd_chip(palette, "Esc 닫기")),
@@ -1491,13 +1491,13 @@ fn render_hit_card(
         .flex()
         .items_center()
         .flex_wrap()
-        .gap(px(6.0))
+        .gap(px(space::S1_5U))
         .child(
             div()
                 .min_w(px(140.0))
                 .max_w_full()
                 .flex_1()
-                .text_size(px(12.5))
+                .text_size(px(type_scale::UI))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
                 .child(truncate_utf8_preview(session_title, 48, "…")),
@@ -1506,14 +1506,14 @@ fn render_hit_card(
     if let Some(pname) = project_name {
         header = header.child(
             div()
-                .px(px(6.0))
-                .py(px(1.5))
+                .px(px(space::S1_5U))
+                .py(px(space::legacy::PX1_5))
                 .rounded(px(radius::XS))
                 .bg(rgb(palette.s2))
                 .border_1()
                 .border_color(rgba(palette.line))
                 .font_family(MONO_FONT_FAMILY)
-                .text_size(px(10.0))
+                .text_size(px(type_scale::XS3))
                 .text_color(rgb(palette.fg3))
                 .whitespace_nowrap()
                 .child(pname.to_string()),
@@ -1524,11 +1524,11 @@ fn render_hit_card(
     }
     header = header.child(
         div()
-            .px(px(6.0))
-            .py(px(1.5))
+            .px(px(space::S1_5U))
+            .py(px(space::legacy::PX1_5))
             .rounded(px(radius::PILL))
             .bg(rgb(palette.s2))
-            .text_size(px(10.0))
+            .text_size(px(type_scale::XS3))
             .text_color(rgb(palette.fg3))
             .whitespace_nowrap()
             .child(role_label),
@@ -1540,7 +1540,7 @@ fn render_hit_card(
         div()
             .ml_auto()
             .font_family(MONO_FONT_FAMILY)
-            .text_size(px(10.0))
+            .text_size(px(type_scale::XS3))
             .text_color(rgb(palette.fg4))
             .whitespace_nowrap()
             .child(ts_label),
@@ -1551,18 +1551,18 @@ fn render_hit_card(
         .min_w_0()
         .flex()
         .items_start()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .child(
             div()
                 .flex_shrink_0()
-                .px(px(6.0))
-                .py(px(2.0))
+                .px(px(space::S1_5U))
+                .py(px(space::S0_5U))
                 .rounded(px(radius::XS))
                 .bg(palette.tint_bg(palette.running))
                 .border_1()
                 .border_color(palette.tint_border(palette.running))
                 .font_family(MONO_FONT_FAMILY)
-                .text_size(px(10.0))
+                .text_size(px(type_scale::XS3))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.running))
                 .whitespace_nowrap()
@@ -1573,8 +1573,8 @@ fn render_hit_card(
                 .flex_1()
                 .min_w_0()
                 .font_family(MONO_FONT_FAMILY)
-                .text_size(px(11.5))
-                .line_height(px(17.0))
+                .text_size(px(type_scale::legacy::T11_5))
+                .line_height(px(type_scale::legacy::LH_17))
                 .text_color(rgb(palette.fg2))
                 .child(StyledText::new(snippet_text).with_highlights(highlights)),
         );
@@ -1583,8 +1583,8 @@ fn render_hit_card(
         .id(("global-search-hit", ix))
         .w_full()
         .min_w_0()
-        .px(px(12.0))
-        .py(px(10.0))
+        .px(px(space::S3U))
+        .py(px(space::S2_5U))
         .rounded(px(radius::LG))
         .bg(if selected {
             rgb(palette.s2)
@@ -1601,7 +1601,7 @@ fn render_hit_card(
         .cursor_pointer()
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(space::S1_5U))
         .child(header)
         .child(snippet_row)
 }

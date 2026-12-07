@@ -105,13 +105,27 @@
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
 | GPUI | `gpui-id:add-bot-curated-packs-btn`, `gpui-id:bots-open-mcp-marketplace`, `gpui-id:mcp-marketplace-pane`, `gpui-id:mcp-search-box`, `gpui-id:mcp-marketplace-refresh`, `gpui-id:agent-config-pane-root`, `gpui-id:agent-file-save`, `gpui-id:loaded-session-fetch-btn` | 봇 또는 설정·에이전트 구성 진입 | `gpui-id:add-bot-curated-packs-btn`에서 추천 봇 팩 확인 → `gpui-id:bots-open-mcp-marketplace`로 `gpui-id:mcp-marketplace-pane` 열고 `gpui-id:mcp-search-box` 검색 → `gpui-id:agent-config-pane-root`에서 스킬·에이전트 파일 편집 및 `gpui-id:loaded-session-fetch-btn`으로 로드된 스킬 확인 |
-| Web | `testid:bot-pack-gallery`, `testid:bot-pack-installer-modal`, `testid:bot-skills-panel`, `testid:skill-switch`, `testid:agents-mcp-subtab-marketplace`, `testid:mcp-marketplace-view`, `testid:mcp-marketplace-search`, `testid:mcp-marketplace-status` | `/bots` 또는 `/agents` 경로 진입 | `testid:bot-pack-gallery`에서 팩 설치 모달(`testid:bot-pack-installer-modal`) 열기 → `testid:bot-skills-panel`에서 `testid:skill-switch` 토글 확인 → `testid:agents-mcp-subtab-marketplace`에서 `testid:mcp-marketplace-view` 검색(`testid:mcp-marketplace-search`) |
+| Web | `testid:bot-pack-gallery`, `testid:bot-pack-installer-modal`, `testid:bot-skills-panel`, `testid:agents-page`, `testid:config-file-editor`, `testid:agents-mcp-subtab-marketplace`, `testid:mcp-marketplace-view`, `testid:mcp-marketplace-search`, `testid:mcp-marketplace-status` | `/bots` 또는 `/agents` 경로 진입 | `testid:bot-pack-gallery`에서 팩 설치 모달(`testid:bot-pack-installer-modal`) 열기 → `testid:bot-skills-panel` 및 `testid:agents-page`(`testid:config-file-editor`)에서 읽기 전용 스킬 목록·파일 확인 → `testid:agents-mcp-subtab-marketplace`에서 `testid:mcp-marketplace-view` 검색(`testid:mcp-marketplace-search`) |
 | iOS | `ios-id:bot-catalog-desktop-only-banner`, `ios-id:pre-send-mcp-preview-card` | 페어링된 iOS 세션 | 봇 카탈로그에서 데스크톱 전용 안내(`ios-id:bot-catalog-desktop-only-banner`) 확인, MCP 도구 사전 미리보기 카드(`ios-id:pre-send-mcp-preview-card`) 노출 확인 |
 | Android | 전용 `testTag` 없음 (Compose 의미 라벨·텍스트 계층으로 확인) | 페어링된 Android 세션 | 봇 스레드에서 시장 조사 봇 선택 및 응답 산출물 확인(데스크톱 전용 카탈로그 경계 준수) |
 | Server API | `api:/api/agent-config/skills`, `api:/api/agent-config/mcp`, `api:/api/mcp-marketplace/catalog` | 인증된 세션 | 번들 스킬 목록(`control-desk` 포함), MCP 카탈로그 반환 (`/api/skills/sync/*`는 기본 빌드 비활성 `404 feature_disabled`, `--features skills-sync` 빌드 전용) |
 
 ---
 
-## 8. 정적 검증 포인터
+## 8. 구독 기반 병렬 리뷰 슬롯 설정 (Subscription-Aware Parallel Review)
+
+로그인된 Claude·Codex·AGY 구독 상태를 읽어 리뷰 단계 슬롯·모델·추론 강도와 순차/병렬 실행 상한(`max_parallel`), 프로젝트 `single` 리뷰 하한을 제어하고 실행 카드에 원장 스냅샷 기반 리뷰어 배지를 표시하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| GPUI | `gpui-id:af-workflow-modal`, `gpui-id:af-review-panel`, `gpui-id:af-review-subscription-summary`, `gpui-id:af-review-refresh-status`, `gpui-id:af-review-parallel-1`, `gpui-id:af-review-parallel-2`, `gpui-id:af-review-degraded-notice`, `gpui-id:af-review-floor-toggle`, `gpui-id:af-review-stage-summary`, `gpui-id:af-review-preflight-banner`, `gpui-id:af-run-reviewers`, `gpui-id:af-run-review-independence` | 프로젝트 열림, `afdesk/6` 지원 | `gpui-id:af-workflow-modal` 리뷰 단계에서 `gpui-id:af-review-panel`·`gpui-id:af-review-subscription-summary`·`gpui-id:af-review-stage-summary` 확인, `usable_count < 2` 시 `gpui-id:af-review-parallel-2` 숨김 및 `gpui-id:af-review-degraded-notice` 표시, `gpui-id:af-review-floor-toggle` 확인 모달 거쳐 전환, 시작 모달 `gpui-id:af-review-preflight-banner`·작업 목록 `gpui-id:af-run-reviewers`/`gpui-id:af-run-review-independence` 표시 |
+| Web | `testid:af-review-panel`, `testid:af-review-subscription-summary`, `testid:af-review-refresh-status`, `testid:af-review-parallel-1`, `testid:af-review-parallel-2`, `testid:af-review-degraded-notice`, `testid:af-review-floor-toggle`, `testid:af-review-stage-summary`, `testid:af-review-preflight-banner`, `testid:af-run-reviewers`, `testid:af-run-review-independence` | `/af` 또는 작업 시작·흐름 편집 다이얼로그 열림 | `testid:af-review-panel`에서 사용 가능 구독(`testid:af-review-subscription-summary`)과 새로고침(`testid:af-review-refresh-status`) 확인, `usableCount < 2`일 때 `testid:af-review-parallel-2` 숨김·`testid:af-review-degraded-notice` 노출, 실행 카드에서 원장 스냅샷(`testid:af-run-reviewers`, `testid:af-run-review-independence`)만 렌더링 |
+| iOS | 데스크톱(`GPUI`/`Web`) 전용 리뷰 슬롯 제어(모바일은 실행 목록 상태 배지만 조회) | 페어링된 iOS 세션 | 실행 요약 카드에서 원장 기반 실행 상태를 표시하고 데스크톱 전용 리뷰 구성 경계 유지 |
+| Android | 전용 `testTag` 없음 (Compose 의미 라벨·텍스트 계층으로 확인) | 페어링된 Android 세션 | 실행 상태 조회 화면과 데스크톱 전용 리뷰 구성 경계 일치 확인 |
+| Server API | `api:/api/af/review` | 인증된 세션, 프로젝트 ID 지정 | `/status`·`/config`·`/floor`: 구독·로그인 기반 `units`·`usableCount`·`drift` 반환, `PUT` 비사용 가능 공급자 `409 provider_unusable`·잘못된 강도 `422 invalid_effort` 거부, `POST` `confirm: true` 필수 검증 |
+
+---
+
+## 9. 정적 검증 포인터
 
 `sh tools/check-skills-ci.sh`(`af-feature-map-check --self-test` 포함)와 `.agent-flow/checks/control-desk-sync.sh`가 누락 토큰과 번들 락 불일치를 비영 종료 코드(`1`)로 차단합니다.

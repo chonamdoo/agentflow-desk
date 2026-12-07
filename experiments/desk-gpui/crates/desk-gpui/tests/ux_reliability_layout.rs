@@ -5,6 +5,8 @@
 mod banners;
 #[path = "../src/bot_avatars.rs"]
 mod bot_avatars;
+#[path = "../src/bot_genui_skills_view.rs"]
+mod bot_genui_skills_view;
 #[path = "../src/bots_pane.rs"]
 mod bots_pane;
 #[path = "../src/channels_ops_view.rs"]
@@ -41,6 +43,7 @@ mod provider_accounts_view;
 mod features {
     pub mod qa;
     pub mod workflows {
+        pub mod review_slots_panel;
         pub mod workflow_progress;
     }
 }
@@ -52,6 +55,8 @@ mod schedule_pane;
 mod selectable_text;
 #[path = "../src/settings_pane.rs"]
 mod settings_pane;
+#[path = "../src/slash_commands.rs"]
+mod slash_commands;
 #[path = "../src/surface_state.rs"]
 mod surface_state;
 #[path = "../src/task_pane.rs"]

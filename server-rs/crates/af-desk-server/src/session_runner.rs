@@ -690,7 +690,7 @@ fn parse_session_mode_and_lens_from_record(
     Ok((mode, lens))
 }
 
-fn is_everyday_session_record(session: &SessionRecord) -> bool {
+pub(crate) fn is_everyday_session_record(session: &SessionRecord) -> bool {
     parse_session_mode_and_lens_from_record(session)
         .ok()
         .is_some_and(|(mode, _)| mode.is_some_and(SessionModeKind::is_everyday))
@@ -1887,6 +1887,8 @@ pub(crate) fn extract_codex_item_tool_event(item: &Value, out: &mut Vec<Value>) 
         Some("mcp_tool_call") => {
             let name = item
                 .get("tool")
+                .or_else(|| item.get("name"))
+                .or_else(|| item.get("toolName"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("mcp_tool_call");
@@ -1895,7 +1897,9 @@ pub(crate) fn extract_codex_item_tool_event(item: &Value, out: &mut Vec<Value>) 
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned)
-                .unwrap_or_else(|| summarize_tool_input(item.get("arguments")));
+                .unwrap_or_else(|| {
+                    summarize_tool_input(item.get("arguments").or_else(|| item.get("input")))
+                });
             push_activity_event(out, "tool", name, &detail);
         }
         Some("web_search") => {
@@ -1914,7 +1918,7 @@ pub(crate) fn extract_codex_item_tool_event(item: &Value, out: &mut Vec<Value>) 
                 }
             }
         }
-        Some("tool_call" | "function_call" | "tool_use") => {
+        Some("tool_call" | "function_call" | "tool_use" | "custom_tool_call") => {
             extract_tool_entry_from_object(item, out);
         }
         _ => {}
@@ -3738,6 +3742,12 @@ pub fn infer_session_auto_skills_policy(
 
     let mut pinned_skill_ids = Vec::new();
     let mut seen_pins = HashSet::new();
+    if let Some(slug) =
+        turn_prompt.and_then(crate::routes_batch3::qa_summary_turn::parse_leading_slash_skill)
+        && seen_pins.insert(slug.to_string())
+    {
+        pinned_skill_ids.push(slug.to_string());
+    }
     if let Some(meta) = meta_obj {
         for key in ["pinnedSkills", "skills"] {
             if let Some(arr) = meta.get(key).and_then(Value::as_array) {
@@ -4351,14 +4361,26 @@ async fn prepare_session_turn_context_with_options(
         .await
     };
 
+    let explicit_slash_skill =
+        crate::routes_batch3::qa_summary_turn::parse_leading_slash_skill(prompt);
+    let skill_scan_dir = project_meta.skill_scan_dir.clone().or_else(|| {
+        explicit_slash_skill.map(|_| {
+            project_meta
+                .project_path
+                .clone()
+                .or_else(|| (!is_placeholder_session_cwd(cwd)).then(|| PathBuf::from(cwd)))
+                .unwrap_or_else(|| data_dir.to_path_buf())
+        })
+    });
     let allows_staged_skills_index = !options.auto_skills_class_b_off
+        && explicit_slash_skill.is_none()
         && options.skill_mcp_permission.is_none_or(|perm| {
             perm.profile() != ToolProfile::NoTools
                 && perm.policy() != TurnPermissionPolicy::UnattendedReject
         });
     let (auto_injection, mut staged_skills_dir) = if options.auto_skills_class_b_off {
         (None, None)
-    } else if let Some(dir) = project_meta.skill_scan_dir.clone() {
+    } else if let Some(dir) = skill_scan_dir {
         let data_dir_owned = data_dir.to_path_buf();
         let settings = read_settings_json(data_dir);
         let turn_policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
@@ -4784,7 +4806,60 @@ async fn resolve_handoff_context_for_session(
     if session.resume_token.is_some() && !official.descriptor().instructions.handoff_on_resume {
         return Ok((None, 0));
     }
-    load_session_handoff_context_with_floor(db, &session.id, turn_id, structured_reseed).await
+    let (context, floor) =
+        load_session_handoff_context_with_floor(db, &session.id, turn_id, structured_reseed)
+            .await?;
+    if context.is_none()
+        && session.resume_token.is_none()
+        && let Some(forked) = session.forked_from.as_ref()
+        && forked.get("kind").and_then(Value::as_str) == Some("side_chat")
+        && let Some(parent_id) = forked.get("sessionId").and_then(Value::as_str)
+    {
+        let up_to_turn = forked
+            .get("turnId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let parent_ctx =
+            load_side_chat_parent_handoff_context(db, parent_id, up_to_turn.as_deref()).await?;
+        return Ok((parent_ctx, floor));
+    }
+    Ok((context, floor))
+}
+
+async fn load_side_chat_parent_handoff_context(
+    db: &Arc<DeskDb>,
+    parent_session_id: &str,
+    up_to_turn_id: Option<&str>,
+) -> Result<Option<String>, DbError> {
+    let parent_id = parent_session_id.to_string();
+    let cutoff_turn = up_to_turn_id.map(ToString::to_string);
+    run_db(db, move |d| {
+        let mut turns_raw = d.list_turns(&parent_id)?;
+        if let Some(cutoff) = cutoff_turn.as_deref()
+            && let Some(idx) = turns_raw.iter().position(|t| t.id == cutoff)
+        {
+            turns_raw.truncate(idx + 1);
+        }
+        let allowed_turn_ids: HashSet<String> = turns_raw.iter().map(|t| t.id.clone()).collect();
+        let turns: Vec<_> = turns_raw
+            .into_iter()
+            .map(|turn| json!({ "id": turn.id, "status": turn.status, "error": turn.error }))
+            .collect();
+        let mut items_raw = d.list_items(&parent_id)?;
+        if cutoff_turn.is_some() {
+            items_raw.retain(|rec| allowed_turn_ids.contains(&rec.turn_id));
+        }
+        let all_items: Vec<_> = items_raw
+            .into_iter()
+            .map(|record| {
+                json!({"turnId": record.turn_id, "position": record.position, "item": record.item})
+            })
+            .collect();
+        Ok(build_conversation_handoff_context_with_paths(
+            &all_items, &turns, "", false,
+        ))
+    })
+    .await
 }
 
 async fn load_session_handoff_context(
@@ -6259,6 +6334,13 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 return;
             }
         };
+        crate::routes_batch3::derived_sessions::ensure_baseline_git_checkpoint(
+            &db,
+            &realtime,
+            &session,
+            Path::new(&preferred_cwd),
+        )
+        .await;
         let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(&preferred_cwd))
         {
             Ok(cli) => cli,
@@ -7505,6 +7587,14 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     )
                     .await;
                     if committed && identity_matches {
+                        crate::routes_batch3::derived_sessions::capture_git_checkpoint_for_turn(
+                            &db,
+                            &realtime,
+                            &session,
+                            Path::new(&preferred_cwd),
+                            Some(&turn_id),
+                        )
+                        .await;
                         let d_args = (
                             session.id.clone(),
                             provider.id().to_string(),
@@ -11172,6 +11262,20 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert_eq!(agy.tool_events[0]["kind"], "tool");
         assert_eq!(agy.tool_events[0]["name"], "read_file");
         assert_eq!(agy.tool_events[0]["detail"], "README.md");
+
+        let codex_started_fallback = concat!(
+            r#"{"type":"item.started","item":{"id":"s1","type":"mcp_tool_call","tool":"fetch_spec","arguments":{"path":"docs/spec.md"}}}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"c1","type":"custom_tool_call","name":"apply_patch","arguments":{"path":"src/lib.rs"}}}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"partial"}}"#
+        );
+        let codex_fb = super::parse_cli_output("codex", codex_started_fallback);
+        assert_eq!(codex_fb.tool_events.len(), 2);
+        assert_eq!(codex_fb.tool_events[0]["name"], "apply_patch");
+        assert_eq!(codex_fb.tool_events[0]["detail"], "src/lib.rs");
+        assert_eq!(codex_fb.tool_events[1]["name"], "fetch_spec");
+        assert_eq!(codex_fb.tool_events[1]["detail"], "docs/spec.md");
     }
 
     #[test]

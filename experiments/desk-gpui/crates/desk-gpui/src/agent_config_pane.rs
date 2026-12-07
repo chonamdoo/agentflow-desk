@@ -22,9 +22,9 @@ use tokio::runtime::Runtime;
 use crate::composer::{ComposerBuffer, CursorBlink, floor_char_boundary};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, card_surface, danger_pill_colors,
-    is_primary_shortcut_modifier, neutral_chip, primary_action_style, radius, status_pill,
-    well_surface,
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, border, card_surface,
+    danger_pill_colors, is_primary_shortcut_modifier, neutral_chip, primary_action_style, radius,
+    space, status_pill, type_scale, well_surface,
 };
 use crate::ui_components::{render_centered_block_scroll_viewport, truncate_utf8_preview};
 
@@ -2255,10 +2255,10 @@ impl AgentConfigPane {
                 .max_w_full()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(space::S1U))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.fg3))
                         .child(label),
@@ -2314,19 +2314,19 @@ impl AgentConfigPane {
             div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(12.0))
-                .py(px(9.0))
+                .px(px(space::S3U))
+                .py(px(space::legacy::PX9))
                 .rounded(px(radius::LG))
                 .bg(tone_bg)
                 .border_1()
                 .border_color(tone_border)
                 .flex()
                 .items_start()
-                .gap(px(9.0))
+                .gap(px(space::legacy::PX9))
                 .child(
                     div()
                         .flex_shrink_0()
-                        .pt(px(2.0))
+                        .pt(px(space::S0_5U))
                         .child(icon_svg(icon, 14.0, tone_fg)),
                 )
                 .child(
@@ -2334,8 +2334,8 @@ impl AgentConfigPane {
                         .flex_1()
                         .min_w(px(200.0))
                         .max_w_full()
-                        .text_size(px(12.0))
-                        .line_height(px(18.0))
+                        .text_size(px(type_scale::legacy::T12))
+                        .line_height(px(type_scale::LH_UI))
                         .text_color(rgb(palette.fg))
                         .child(message),
                 ),
@@ -2365,7 +2365,7 @@ impl AgentConfigPane {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(12.0));
+            .gap(px(space::S3U));
         root = root.child(self.render_policy_notice_banner(
             "files-cli-sync-notice",
             IconName::Alert,
@@ -2384,20 +2384,20 @@ impl AgentConfigPane {
             well_surface(palette)
                 .w_full()
                 .flex_shrink_0()
-                .px(px(12.0))
-                .py(px(9.0))
+                .px(px(space::S3U))
+                .py(px(space::legacy::PX9))
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(200.0))
                         .max_w_full()
-                        .text_size(px(12.0))
-                        .line_height(px(17.5))
+                        .text_size(px(type_scale::legacy::T12))
+                        .line_height(px(type_scale::legacy::LH_17_5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.fg))
                         .child(style_summary),
@@ -2419,20 +2419,20 @@ impl AgentConfigPane {
             root = root.child(
                 card_surface(palette)
                     .w_full()
-                    .p(px(14.0))
+                    .p(px(space::S3_5U))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(type_scale::legacy::T13))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
                                     .child("새 에이전트 구성 파일 만들기"),
@@ -2455,7 +2455,7 @@ impl AgentConfigPane {
                             .flex()
                             .flex_wrap()
                             .items_end()
-                            .gap(px(10.0))
+                            .gap(px(space::S2_5U))
                             .child(self.render_small_input(
                                 SmallInputSpec {
                                     id: "agent-new-file-path",
@@ -2480,11 +2480,11 @@ impl AgentConfigPane {
                             .child(
                                 div()
                                     .id("agent-new-file-submit")
-                                    .px(px(12.0))
-                                    .py(px(7.0))
+                                    .px(px(space::S3U))
+                                    .py(px(space::legacy::PX7))
                                     .rounded(px(radius::MD))
                                     .bg(action_bg)
-                                    .text_size(px(12.0))
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(action_fg)
                                     .whitespace_nowrap()
@@ -2508,7 +2508,7 @@ impl AgentConfigPane {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 self.probe_children(
                     "files-list-hdr",
@@ -2517,12 +2517,12 @@ impl AgentConfigPane {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(80.0))
-                                .text_size(px(12.0))
+                                .text_size(px(type_scale::legacy::T12))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg2))
                                 .child("공통 지침"),
@@ -2544,8 +2544,8 @@ impl AgentConfigPane {
             list_col = list_col.child(
                 well_surface(palette)
                     .w_full()
-                    .p(px(10.0))
-                    .text_size(px(11.5))
+                    .p(px(space::S2_5U))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg3))
                     .child("감지된 구성 파일이 없습니다."),
             );
@@ -2569,16 +2569,16 @@ impl AgentConfigPane {
             if !legacy_indices.is_empty() {
                 let mut legacy_box = well_surface(palette)
                     .w_full()
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(
                         self.probe_children(
                             "files-legacy-hdr",
                             div()
                                 .w_full()
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg3))
                                 .child("기존 CLI 지침 가져오기"),
@@ -2601,7 +2601,7 @@ impl AgentConfigPane {
                 div()
                     .w_full()
                     .font_family(MONO_FONT_FAMILY)
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(rgb(palette.fg4))
                     .child(format!("자동 메모리: {dir}")),
             );
@@ -2610,10 +2610,10 @@ impl AgentConfigPane {
         let mut editor_col = card_surface(palette)
             .flex_1()
             .min_w(px(280.0))
-            .p(px(14.0))
+            .p(px(space::S3_5U))
             .flex()
             .flex_col()
-            .gap(px(10.0));
+            .gap(px(space::S2_5U));
 
         if let Some((sel_root, sel_path)) = &self.selected_file {
             let header_label = format_file_header_label(
@@ -2639,7 +2639,7 @@ impl AgentConfigPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         self.probe_children(
                             "files-toolbar-left",
@@ -2649,13 +2649,13 @@ impl AgentConfigPane {
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(space::S1_5U))
                                 .child(
                                     div()
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
                                         .font_family(MONO_FONT_FAMILY)
-                                        .text_size(px(11.5))
+                                        .text_size(px(type_scale::legacy::T11_5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .child(truncate_utf8_preview(&header_label, 42, "…")),
@@ -2708,7 +2708,7 @@ impl AgentConfigPane {
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(space::S1_5U))
                                 .when(sel_is_legacy && exists, |row| {
                                     row.child(render_action_chip(
                                         "agent-file-import-primary",
@@ -2751,13 +2751,13 @@ impl AgentConfigPane {
                                         row.child(
                                             div()
                                                 .id("agent-file-delete")
-                                                .px(px(9.0))
-                                                .py(px(5.0))
+                                                .px(px(space::legacy::PX9))
+                                                .py(px(space::legacy::PX5))
                                                 .rounded(px(radius::MD))
                                                 .bg(danger_bg)
                                                 .border_1()
                                                 .border_color(danger_border)
-                                                .text_size(px(11.5))
+                                                .text_size(px(type_scale::legacy::T11_5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(danger_fg)
                                                 .whitespace_nowrap()
@@ -2784,11 +2784,11 @@ impl AgentConfigPane {
                                     .child(
                                         div()
                                             .id("agent-file-save")
-                                            .px(px(12.0))
-                                            .py(px(6.0))
+                                            .px(px(space::S3U))
+                                            .py(px(space::S1_5U))
                                             .rounded(px(radius::MD))
                                             .bg(action_bg)
-                                            .text_size(px(11.5))
+                                            .text_size(px(type_scale::legacy::T11_5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(action_fg)
                                             .whitespace_nowrap()
@@ -2826,10 +2826,10 @@ impl AgentConfigPane {
                     well_surface(palette)
                         .w_full()
                         .flex_shrink_0()
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .text_size(px(11.5))
-                        .line_height(px(17.0))
+                        .px(px(space::S2_5U))
+                        .py(px(space::S2U))
+                        .text_size(px(type_scale::legacy::T11_5))
+                        .line_height(px(type_scale::legacy::LH_17))
                         .text_color(rgb(palette.fg2))
                         .child(format_empty_primary_instructions_hint(&self.registry)),
                 ));
@@ -2867,9 +2867,9 @@ impl AgentConfigPane {
                                 .on_scroll_wheel(cx.listener(|this, event, window, cx| {
                                     let _ = this.handle_editor_scroll_wheel(event, window, cx);
                                 }))
-                                .p(px(12.0))
+                                .p(px(space::S3U))
                                 .font_family(MONO_FONT_FAMILY)
-                                .text_size(px(12.0))
+                                .text_size(px(type_scale::legacy::T12))
                                 .line_height(px(EDITOR_LINE_HEIGHT_PX))
                                 .text_color(if empty_preview {
                                     rgb(palette.fg4)
@@ -2953,9 +2953,9 @@ impl AgentConfigPane {
                     well_surface(palette)
                         .w_full()
                         .min_w_0()
-                        .p(px(10.0))
+                        .p(px(space::S2_5U))
                         .font_family(MONO_FONT_FAMILY)
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg2))
                         .child(diff_text),
                 );
@@ -2964,8 +2964,8 @@ impl AgentConfigPane {
             editor_col = editor_col.child(
                 well_surface(palette)
                     .w_full()
-                    .p(px(18.0))
-                    .text_size(px(12.0))
+                    .p(px(space::legacy::PX18))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child("왼쪽에서 구성 파일을 선택하면 Markdown 내용을 조회하고 편집할 수 있습니다."),
             );
@@ -2981,7 +2981,7 @@ impl AgentConfigPane {
                         .flex()
                         .flex_wrap()
                         .items_start()
-                        .gap(px(14.0))
+                        .gap(px(space::S3_5U))
                         .child(self.probe_children("files-list-col", list_col))
                         .child(editor_col),
                 ),
@@ -3017,8 +3017,8 @@ impl AgentConfigPane {
 
         div()
             .w_full()
-            .px(px(10.0))
-            .py(px(9.0))
+            .px(px(space::S2_5U))
+            .py(px(space::legacy::PX9))
             .rounded(px(radius::MD))
             .bg(if selected {
                 rgb(palette.s2)
@@ -3033,7 +3033,7 @@ impl AgentConfigPane {
             })
             .flex()
             .flex_col()
-            .gap(px(5.0))
+            .gap(px(space::legacy::PX5))
             .child(
                 div()
                     .id(("agent-file-row", ix))
@@ -3044,7 +3044,7 @@ impl AgentConfigPane {
                     }))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(
                         self.probe_children(
                             "files-row-hdr",
@@ -3053,12 +3053,12 @@ impl AgentConfigPane {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.0))
+                                .gap(px(space::S1_5U))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w(px(100.0))
-                                        .text_size(px(12.0))
+                                        .text_size(px(type_scale::legacy::T12))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if file.exists || is_primary {
                                             rgb(palette.fg)
@@ -3097,7 +3097,7 @@ impl AgentConfigPane {
                         col.child(
                             div()
                                 .w_full()
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.fg2))
                                 .child(format_common_instructions_subtitle(&self.registry)),
                         )
@@ -3106,7 +3106,7 @@ impl AgentConfigPane {
                         div()
                             .w_full()
                             .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg4))
                             .child(if is_primary {
                                 format!(
@@ -3147,8 +3147,8 @@ impl AgentConfigPane {
 
         div()
             .w_full()
-            .px(px(8.0))
-            .py(px(7.0))
+            .px(px(space::S2U))
+            .py(px(space::legacy::PX7))
             .rounded(px(radius::MD))
             .bg(if selected {
                 rgb(palette.s2)
@@ -3163,7 +3163,7 @@ impl AgentConfigPane {
             })
             .flex()
             .flex_col()
-            .gap(px(5.0))
+            .gap(px(space::legacy::PX5))
             .child(
                 div()
                     .id(("agent-legacy-row", ix))
@@ -3180,13 +3180,13 @@ impl AgentConfigPane {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.0))
+                                .gap(px(space::S1_5U))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w(px(90.0))
                                         .font_family(MONO_FONT_FAMILY)
-                                        .text_size(px(11.5))
+                                        .text_size(px(type_scale::legacy::T11_5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if file.exists {
                                             rgb(palette.fg)
@@ -3245,7 +3245,7 @@ impl AgentConfigPane {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(12.0));
+            .gap(px(space::S3U));
         let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
@@ -3258,24 +3258,24 @@ impl AgentConfigPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(200.0))
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(space::S0_5U))
                             .child(
                                 div()
-                                    .text_size(px(14.0))
+                                    .text_size(px(type_scale::BODY))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
                                     .child("MCP 서버 구성 (.mcp.json / agent-config-mcp.json)"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.fg3))
                                     .child("외부 MCP 서버 참고 구성을 추가·수정·제거합니다."),
                             ),
@@ -3285,7 +3285,7 @@ impl AgentConfigPane {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(render_action_chip(
                                 "agent-mcp-reset",
                                 "전체 초기화",
@@ -3298,11 +3298,11 @@ impl AgentConfigPane {
                             .child(
                                 div()
                                     .id("agent-mcp-add-toggle")
-                                    .px(px(12.0))
-                                    .py(px(6.0))
+                                    .px(px(space::S3U))
+                                    .py(px(space::S1_5U))
                                     .rounded(px(radius::MD))
                                     .bg(action_bg)
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(action_fg)
                                     .whitespace_nowrap()
@@ -3333,20 +3333,20 @@ impl AgentConfigPane {
             root = root.child(
                 card_surface(palette)
                     .w_full()
-                    .p(px(14.0))
+                    .p(px(space::S3_5U))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(type_scale::legacy::T13))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
                                     .child("MCP 서버 추가 / 수정"),
@@ -3356,7 +3356,7 @@ impl AgentConfigPane {
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(space::S1_5U))
                                     .child(render_action_chip(
                                         "mcp-transport-toggle",
                                         if self.mcp_transport_http {
@@ -3392,7 +3392,7 @@ impl AgentConfigPane {
                             .w_full()
                             .flex()
                             .flex_wrap()
-                            .gap(px(10.0))
+                            .gap(px(space::S2_5U))
                             .child(self.render_small_input(
                                 SmallInputSpec {
                                     id: "mcp-name-input",
@@ -3442,7 +3442,7 @@ impl AgentConfigPane {
                             .w_full()
                             .flex()
                             .justify_end()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(render_action_chip(
                                 "mcp-form-cancel",
                                 "취소",
@@ -3456,11 +3456,11 @@ impl AgentConfigPane {
                             .child(
                                 div()
                                     .id("mcp-form-save")
-                                    .px(px(12.0))
-                                    .py(px(6.5))
+                                    .px(px(space::S3U))
+                                    .py(px(space::legacy::PX6_5))
                                     .rounded(px(radius::MD))
                                     .bg(action_bg)
-                                    .text_size(px(12.0))
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(action_fg)
                                     .whitespace_nowrap()
@@ -3482,8 +3482,8 @@ impl AgentConfigPane {
             root = root.child(
                 well_surface(palette)
                     .w_full()
-                    .p(px(16.0))
-                    .text_size(px(12.0))
+                    .p(px(space::S4U))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child("등록된 MCP 서버가 없습니다. 상단 '+ MCP 서버 추가'를 눌러 새 서버를 등록하세요."),
             );
@@ -3504,10 +3504,10 @@ impl AgentConfigPane {
                         card_surface(palette)
                             .w_full()
                             .min_w_0()
-                            .p(px(14.0))
+                            .p(px(space::S3_5U))
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(space::S1U))
                             .child(
                                 div()
                                     .w_full()
@@ -3515,7 +3515,7 @@ impl AgentConfigPane {
                                     .flex_wrap()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(10.0))
+                                    .gap(px(space::S2_5U))
                                     .child(
                                         self.probe_children(
                                             "mcp-card-hdr",
@@ -3525,12 +3525,12 @@ impl AgentConfigPane {
                                                 .flex()
                                                 .flex_wrap()
                                                 .items_center()
-                                                .gap(px(6.0))
+                                                .gap(px(space::S1_5U))
                                                 .child(
                                                     div()
                                                         .flex_shrink_0()
                                                         .whitespace_nowrap()
-                                                        .text_size(px(13.0))
+                                                        .text_size(px(type_scale::legacy::T13))
                                                         .font_weight(FontWeight::BOLD)
                                                         .text_color(rgb(palette.fg))
                                                         .child(truncate_utf8_preview(
@@ -3567,7 +3567,7 @@ impl AgentConfigPane {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
+                                                .gap(px(space::S1_5U))
                                                 .flex_shrink_0()
                                                 .child(render_action_chip(
                                                     ("mcp-edit", ix),
@@ -3595,13 +3595,13 @@ impl AgentConfigPane {
                                                 .child(
                                                     div()
                                                         .id(("mcp-del-btn", ix))
-                                                        .px(px(9.0))
-                                                        .py(px(5.0))
+                                                        .px(px(space::legacy::PX9))
+                                                        .py(px(space::legacy::PX5))
                                                         .rounded(px(radius::MD))
                                                         .bg(danger_bg)
                                                         .border_1()
                                                         .border_color(danger_border)
-                                                        .text_size(px(11.5))
+                                                        .text_size(px(type_scale::legacy::T11_5))
                                                         .text_color(danger_fg)
                                                         .whitespace_nowrap()
                                                         .flex_shrink_0()
@@ -3627,7 +3627,7 @@ impl AgentConfigPane {
                                     .w_full()
                                     .min_w(px(120.0))
                                     .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg2))
                                     .child(summary),
                             )
@@ -3635,7 +3635,7 @@ impl AgentConfigPane {
                                 div()
                                     .w_full()
                                     .min_w(px(120.0))
-                                    .text_size(px(10.5))
+                                    .text_size(px(type_scale::legacy::T10_5))
                                     .text_color(rgb(palette.fg4))
                                     .child(format!("출처: {} · {}", srv.provider, srv.file)),
                             ),
@@ -3657,7 +3657,7 @@ impl AgentConfigPane {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(12.0));
+            .gap(px(space::S3U));
         let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
 
         let displayed_sessions: Vec<&AgentConfigSessionRef> =
@@ -3668,7 +3668,7 @@ impl AgentConfigPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0));
+            .gap(px(space::S1_5U));
         for (ix, sess) in displayed_sessions.iter().enumerate() {
             let sid = sess.id.clone();
             let active = self.loaded_session_id.text().trim() == sid;
@@ -3681,8 +3681,8 @@ impl AgentConfigPane {
                     .id(("loaded-sess-pill", ix))
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(10.0))
-                    .py(px(4.5))
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX4_5))
                     .rounded(px(radius::PILL))
                     .bg(if active {
                         palette.tint_bg(palette.ember)
@@ -3695,7 +3695,7 @@ impl AgentConfigPane {
                     } else {
                         rgba(palette.line2)
                     })
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(if active {
                         rgb(palette.ember)
                     } else {
@@ -3712,13 +3712,13 @@ impl AgentConfigPane {
         root = root.child(
             card_surface(palette)
                 .w_full()
-                .p(px(14.0))
+                .p(px(space::S3_5U))
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
-                        .text_size(px(13.5))
+                        .text_size(px(type_scale::legacy::T13_5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.fg))
                         .child("세션에 로드된 에이전트 구성 검사"),
@@ -3732,7 +3732,7 @@ impl AgentConfigPane {
                         .flex()
                         .flex_wrap()
                         .items_end()
-                        .gap(px(10.0))
+                        .gap(px(space::S2_5U))
                         .child(self.render_small_input(
                             SmallInputSpec {
                                 id: "loaded-session-id-input",
@@ -3747,11 +3747,11 @@ impl AgentConfigPane {
                         .child(
                             div()
                                 .id("loaded-session-fetch-btn")
-                                .px(px(13.0))
-                                .py(px(7.0))
+                                .px(px(space::legacy::PX13))
+                                .py(px(space::legacy::PX7))
                                 .rounded(px(radius::MD))
                                 .bg(action_bg)
-                                .text_size(px(12.0))
+                                .text_size(px(type_scale::legacy::T12))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(action_fg)
                                 .whitespace_nowrap()
@@ -3792,10 +3792,10 @@ impl AgentConfigPane {
             let mut card = card_surface(palette)
                 .w_full()
                 .min_w_0()
-                .p(px(14.0))
+                .p(px(space::S3_5U))
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     self.probe_children(
                         "loaded-summary-hdr",
@@ -3804,13 +3804,13 @@ impl AgentConfigPane {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(12.0))
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(truncate_utf8_preview(&session_heading, 46, "…")),
@@ -3833,8 +3833,8 @@ impl AgentConfigPane {
                 card = card.child(
                     well_surface(palette)
                         .w_full()
-                        .p(px(12.0))
-                        .text_size(px(12.0))
+                        .p(px(space::S3U))
+                        .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg3))
                         .child(
                             "이 세션에 연결된 MCP 서버, 구성 파일, 훅, 스킬 설정이 아직 없습니다.",
@@ -3843,13 +3843,13 @@ impl AgentConfigPane {
             } else {
                 let mut mcp_box = well_surface(palette)
                     .w_full()
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .child(format!("연결된 MCP 서버 ({})", mcp_entries.len())),
@@ -3857,7 +3857,7 @@ impl AgentConfigPane {
                 if mcp_entries.is_empty() {
                     mcp_box = mcp_box.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.fg3))
                             .child("연결된 MCP 서버가 없습니다."),
                     );
@@ -3867,14 +3867,14 @@ impl AgentConfigPane {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .p(px(8.0))
+                                .p(px(space::S2U))
                                 .rounded(px(radius::MD))
                                 .bg(rgb(palette.s1))
                                 .border_1()
                                 .border_color(rgba(palette.line))
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
+                                .gap(px(space::S1U))
                                 .child(
                                     self.probe_children(
                                         "loaded-mcp-hdr",
@@ -3883,12 +3883,12 @@ impl AgentConfigPane {
                                             .flex()
                                             .flex_wrap()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(px(space::S1_5U))
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
                                                     .whitespace_nowrap()
-                                                    .text_size(px(12.0))
+                                                    .text_size(px(type_scale::legacy::T12))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(palette.fg))
                                                     .child(truncate_utf8_preview(
@@ -3920,7 +3920,7 @@ impl AgentConfigPane {
                                         .w_full()
                                         .min_w_0()
                                         .font_family(MONO_FONT_FAMILY)
-                                        .text_size(px(11.0))
+                                        .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg2))
                                         .child(entry.target.clone()),
                                 ),
@@ -3960,8 +3960,8 @@ impl AgentConfigPane {
             root = root.child(
                 well_surface(palette)
                     .w_full()
-                    .p(px(16.0))
-                    .text_size(px(12.0))
+                    .p(px(space::S4U))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child("세션을 선택하고 '적용된 설정 보기'를 누르면 사용 중인 실행 도구와 MCP 서버 목록을 확인합니다."),
             );
@@ -3980,15 +3980,15 @@ impl AgentConfigPane {
         let mut section = well_surface(palette)
             .w_full()
             .min_w_0()
-            .p(px(10.0))
+            .p(px(space::S2_5U))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(
                 div()
                     .w_full()
                     .min_w_0()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
                     .child(format!("{title} ({})", items.len())),
@@ -3998,13 +3998,17 @@ impl AgentConfigPane {
                 div()
                     .w_full()
                     .min_w_0()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg3))
                     .child(empty_msg),
             );
         }
         for item in items {
-            let mut badge_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+            let mut badge_row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S1_5U));
             for badge in &item.badges {
                 badge_row = badge_row.child(wrapping_neutral_chip(palette, badge.clone()));
             }
@@ -4013,14 +4017,14 @@ impl AgentConfigPane {
             }
             let item_card = div()
                 .w_full()
-                .p(px(8.0))
+                .p(px(space::S2U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s1))
                 .border_1()
                 .border_color(rgba(palette.line))
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(space::S1U))
                 .child(
                     self.probe_children(
                         hdr_probe_tag,
@@ -4030,12 +4034,12 @@ impl AgentConfigPane {
                             .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(160.0))
-                                    .text_size(px(12.0))
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(truncate_utf8_preview(&item.title, 56, "…")),
@@ -4054,7 +4058,7 @@ impl AgentConfigPane {
                             .w_full()
                             .min_w_0()
                             .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg4))
                             .child(sub),
                     )
@@ -4070,10 +4074,10 @@ impl AgentConfigPane {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(12.0));
+            .gap(px(space::S3U));
         root = root.child(
             div()
-                .text_size(px(14.0))
+                .text_size(px(type_scale::BODY))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(palette.fg))
                 .child(format!("에이전트 라이프사이클 훅 ({})", self.hooks.len())),
@@ -4082,8 +4086,8 @@ impl AgentConfigPane {
             root = root.child(
                 well_surface(palette)
                     .w_full()
-                    .p(px(16.0))
-                    .text_size(px(12.0))
+                    .p(px(space::S4U))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child("등록된 훅이 없습니다. 설정 파일의 hooks 항목이 구성되면 이곳에 표시됩니다."),
             );
@@ -4096,10 +4100,10 @@ impl AgentConfigPane {
                         card_surface(palette)
                             .w_full()
                             .min_w_0()
-                            .p(px(14.0))
+                            .p(px(space::S3_5U))
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(space::S1U))
                             .child(
                                 div()
                                     .w_full()
@@ -4107,7 +4111,7 @@ impl AgentConfigPane {
                                     .flex_wrap()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(8.0))
+                                    .gap(px(space::S2U))
                                     .child(
                                         self.probe_children(
                                             "hooks-card-hdr",
@@ -4117,12 +4121,12 @@ impl AgentConfigPane {
                                                 .flex()
                                                 .flex_wrap()
                                                 .items_center()
-                                                .gap(px(6.0))
+                                                .gap(px(space::S1_5U))
                                                 .child(
                                                     div()
                                                         .flex_shrink_0()
                                                         .whitespace_nowrap()
-                                                        .text_size(px(12.5))
+                                                        .text_size(px(type_scale::UI))
                                                         .font_weight(FontWeight::BOLD)
                                                         .text_color(rgb(palette.fg))
                                                         .child(truncate_utf8_preview(
@@ -4157,7 +4161,7 @@ impl AgentConfigPane {
                                         .w_full()
                                         .min_w(px(120.0))
                                         .font_family(MONO_FONT_FAMILY)
-                                        .text_size(px(11.0))
+                                        .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg2))
                                         .child(cmd),
                                 )
@@ -4176,10 +4180,10 @@ impl AgentConfigPane {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(12.0));
+            .gap(px(space::S3U));
         root = root.child(
             div()
-                .text_size(px(14.0))
+                .text_size(px(type_scale::BODY))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(palette.fg))
                 .child(format!("에이전트 스킬 ({})", skills.len())),
@@ -4188,8 +4192,8 @@ impl AgentConfigPane {
             root = root.child(
                 well_surface(palette)
                     .w_full()
-                    .p(px(16.0))
-                    .text_size(px(12.0))
+                    .p(px(space::S4U))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child("등록된 스킬이 없습니다. '메모리 · 파일' 탭에서 skills/ 경로로 새 스킬을 추가할 수 있습니다."),
             );
@@ -4202,10 +4206,10 @@ impl AgentConfigPane {
                         card_surface(palette)
                             .w_full()
                             .min_w_0()
-                            .p(px(14.0))
+                            .p(px(space::S3_5U))
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(space::S1U))
                             .child(
                                 div()
                                     .w_full()
@@ -4213,7 +4217,7 @@ impl AgentConfigPane {
                                     .flex_wrap()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(8.0))
+                                    .gap(px(space::S2U))
                                     .child(
                                         self.probe_children(
                                             "skills-card-hdr",
@@ -4223,12 +4227,12 @@ impl AgentConfigPane {
                                                 .flex()
                                                 .flex_wrap()
                                                 .items_center()
-                                                .gap(px(6.0))
+                                                .gap(px(space::S1_5U))
                                                 .child(
                                                     div()
                                                         .flex_shrink_0()
                                                         .whitespace_nowrap()
-                                                        .text_size(px(12.5))
+                                                        .text_size(px(type_scale::UI))
                                                         .font_weight(FontWeight::BOLD)
                                                         .text_color(rgb(palette.fg))
                                                         .child(truncate_utf8_preview(
@@ -4263,7 +4267,7 @@ impl AgentConfigPane {
                                         .w_full()
                                         .min_w(px(120.0))
                                         .font_family(MONO_FONT_FAMILY)
-                                        .text_size(px(10.5))
+                                        .text_size(px(type_scale::legacy::T10_5))
                                         .text_color(rgb(palette.fg4))
                                         .child(p),
                                 )
@@ -4278,16 +4282,16 @@ impl AgentConfigPane {
                 "skills-legend",
                 well_surface(palette)
                     .w_full()
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .child("스킬 공개 단계:"),
@@ -4325,19 +4329,19 @@ impl AgentConfigPane {
                 .flex_wrap()
                 .items_start()
                 .justify_between()
-                .gap(px(12.0))
+                .gap(px(space::S3U))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(240.0))
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(space::S1U))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(space::S2U))
                                 .child(icon_svg(
                                     IconName::Settings,
                                     16.0,
@@ -4355,7 +4359,7 @@ impl AgentConfigPane {
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.fg3))
                                 .child("공통 지침(INSTRUCTIONS.md) · MCP 서버 · 적용된 설정 · 훅 · 스킬을 한곳에서 관리합니다."),
                         ),
@@ -4366,7 +4370,7 @@ impl AgentConfigPane {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .when_some(on_back, |row, cb| {
                             row.child(render_action_chip(
                                 "agent-cfg-back",
@@ -4437,7 +4441,7 @@ impl AgentConfigPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(space::S1U))
             .border_b_1()
             .border_color(rgba(palette.line));
         for (ix, tab) in AgentConfigTab::ALL.iter().enumerate() {
@@ -4447,15 +4451,15 @@ impl AgentConfigPane {
                 div()
                     .id(("agent-cfg-tab", ix))
                     .flex_shrink_0()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .border_b_2()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .border_b(px(border::THICK))
                     .border_color(if selected {
                         Hsla::from(rgb(palette.ember))
                     } else {
                         Hsla::transparent_black()
                     })
-                    .text_size(px(12.5))
+                    .text_size(px(type_scale::UI))
                     .font_weight(if selected {
                         FontWeight::BOLD
                     } else {
@@ -4480,11 +4484,11 @@ impl AgentConfigPane {
         let mut body_col = div()
             .w_full()
             .max_w(px(1120.0))
-            .px(px(24.0))
-            .py(px(22.0))
+            .px(px(space::S6U))
+            .py(px(space::legacy::PX22))
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(space::S4U))
             .child(header)
             .child(self.probe_children("tab-strip", tab_strip));
 
@@ -4496,8 +4500,8 @@ impl AgentConfigPane {
                     div()
                         .w_full()
                         .flex_shrink_0()
-                        .px(px(14.0))
-                        .py(px(10.0))
+                        .px(px(space::S3_5U))
+                        .py(px(space::S2_5U))
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.s2))
                         .border_1()
@@ -4506,7 +4510,7 @@ impl AgentConfigPane {
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(px(10.0))
+                        .gap(px(space::S2_5U))
                         .child(self.probe_children(
                             "cli-sync-confirm-copy",
                             div()
@@ -4514,16 +4518,16 @@ impl AgentConfigPane {
                                 .min_w(px(200.0))
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
+                                .gap(px(space::S1U))
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(px(type_scale::legacy::T12))
                                         .text_color(rgb(palette.fg))
                                         .child("전역 INSTRUCTIONS.md만 설치된 CLI(~/.claude, ~/.codex, ~/.gemini)로 복사합니다. 기존 파일이 있으면 .bak 백업 후 교체합니다."),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(type_scale::legacy::T11_5))
                                         .text_color(rgb(palette.fg2))
                                         .child(CLI_SYNC_DEFAULT_PROFILE_NOTICE),
                                 ),
@@ -4534,7 +4538,7 @@ impl AgentConfigPane {
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(space::S1_5U))
                                 .child(render_action_chip(
                                     "agent-cli-sync-cancel",
                                     "취소",
@@ -4548,11 +4552,11 @@ impl AgentConfigPane {
                                 .child(
                                     div()
                                         .id("agent-cli-sync-confirm")
-                                        .px(px(12.0))
-                                        .py(px(6.0))
+                                        .px(px(space::S3U))
+                                        .py(px(space::S1_5U))
                                         .rounded(px(radius::MD))
                                         .bg(action_bg)
-                                        .text_size(px(11.5))
+                                        .text_size(px(type_scale::legacy::T11_5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(action_fg)
                                         .whitespace_nowrap()
@@ -4579,13 +4583,13 @@ impl AgentConfigPane {
                     div()
                         .w_full()
                         .flex_shrink_0()
-                        .px(px(14.0))
-                        .py(px(10.0))
+                        .px(px(space::S3_5U))
+                        .py(px(space::S2_5U))
                         .rounded(px(radius::LG))
                         .bg(danger_bg)
                         .border_1()
                         .border_color(danger_border)
-                        .text_size(px(12.0))
+                        .text_size(px(type_scale::legacy::T12))
                         .text_color(danger_fg)
                         .child(div().w_full().child(err.to_string())),
                 ),
@@ -4599,13 +4603,13 @@ impl AgentConfigPane {
                     div()
                         .w_full()
                         .flex_shrink_0()
-                        .px(px(14.0))
-                        .py(px(9.0))
+                        .px(px(space::S3_5U))
+                        .py(px(space::legacy::PX9))
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.s2))
                         .border_1()
                         .border_color(palette.active_border())
-                        .text_size(px(12.0))
+                        .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg))
                         .child(div().w_full().child(msg.to_string())),
                 ),
@@ -4874,14 +4878,14 @@ fn render_action_chip(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .px(px(10.0))
-        .py(px(5.0))
+        .px(px(space::S2_5U))
+        .py(px(space::legacy::PX5))
         .rounded(px(radius::MD))
         .bg(rgb(palette.s2))
         .hover(|s| s.bg(rgb(palette.s3)))
         .border_1()
         .border_color(rgba(palette.line2))
-        .text_size(px(11.5))
+        .text_size(px(type_scale::legacy::T11_5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(palette.fg2))
         .whitespace_nowrap()

@@ -1,4 +1,4 @@
-use super::{Capability, Row, Verb, available, live_browser_available, not_built, route};
+use super::{Capability, Row, Verb, available, live_browser_available, route};
 
 pub(super) const ROWS: &[Row] = &[
     Row {
@@ -31,11 +31,11 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::StudiosBackupVerify,
         routes: &[route(Verb::Post, "/api/studios/backup/verify")],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::StudiosBotCommand,
         routes: &[route(Verb::Post, "/api/studios/bot/command")],
-        state: not_built,
+        state: available,
     },
 ];

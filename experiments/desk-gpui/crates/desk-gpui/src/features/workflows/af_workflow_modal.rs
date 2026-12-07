@@ -32,6 +32,7 @@ use super::af_workflow_codec::{
     normalize_workflow_default_key, parse_v2_composition_yaml, resolve_af_models_for_provider,
     resolve_effective_step_model_with_registry, serialize_v2_composition_yaml,
 };
+use super::review_slots_panel::{ReviewPanelCallbacks, ReviewSlotsState, render_review_panel};
 
 const YAML_GUTTER_WIDTH_PX: f32 = 40.0;
 const YAML_TEXT_PAD_X_PX: f32 = 10.0;
@@ -241,6 +242,7 @@ pub struct AfWorkflowModalState {
     pub conflict_remote_sha256: Option<String>,
     pub raw_diagnostic_detail: Option<String>,
     pub diagnostics_open: bool,
+    pub review: ReviewSlotsState,
 }
 
 impl AfWorkflowModalState {
@@ -1599,6 +1601,7 @@ pub struct AfWorkflowModal {
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
     pub review_approvals_probe: Option<ReviewApprovalsProbe>,
     callbacks: AfWorkflowModalCallbacks,
+    review_callbacks: Option<ReviewPanelCallbacks>,
 }
 
 impl AfWorkflowModal {
@@ -1619,7 +1622,12 @@ impl AfWorkflowModal {
             layout_probe: None,
             review_approvals_probe: None,
             callbacks,
+            review_callbacks: None,
         }
+    }
+
+    pub fn set_review_callbacks(&mut self, callbacks: ReviewPanelCallbacks) {
+        self.review_callbacks = Some(callbacks);
     }
 
     pub fn focus(&self, window: &mut Window) {
@@ -2679,7 +2687,7 @@ impl Render for AfWorkflowModal {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_sm()
+                            .text_size(px(type_scale::BODY))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .whitespace_nowrap()
@@ -2720,7 +2728,7 @@ impl Render for AfWorkflowModal {
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg2))
                             .whitespace_nowrap()
                             .cursor_pointer()
@@ -2751,7 +2759,7 @@ impl Render for AfWorkflowModal {
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg3))
                             .whitespace_nowrap()
                             .cursor_pointer()
@@ -2955,7 +2963,7 @@ impl Render for AfWorkflowModal {
                 div()
                     .id(("af-wf-builtin-item", idx))
                     .px(px(space::S2U))
-                    .py(px(3.5))
+                    .py(px(space::legacy::PX3_5))
                     .rounded(px(radius::PILL))
                     .bg(if active {
                         rgb(palette.s3)
@@ -3026,7 +3034,7 @@ impl Render for AfWorkflowModal {
                     div()
                         .id(("af-wf-custom-item", idx))
                         .px(px(space::S2U))
-                        .py(px(3.5))
+                        .py(px(space::legacy::PX3_5))
                         .rounded(px(radius::PILL))
                         .bg(if active {
                             rgb(palette.s3)
@@ -3276,7 +3284,7 @@ impl Render for AfWorkflowModal {
                                     div()
                                         .id(("af-wf-fix-collector", fidx))
                                         .px(px(space::S2U))
-                                        .py(px(2.5))
+                                        .py(px(space::legacy::PX2_5))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s3))
                                         .border_1()
@@ -3432,7 +3440,7 @@ impl Render for AfWorkflowModal {
                                     .max_w(px(220.0))
                                     .truncate()
                                     .px(px(space::S1_5U))
-                                    .py(px(1.5))
+                                    .py(px(space::legacy::PX1_5))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.sunk))
                                     .border_1()
@@ -3448,7 +3456,7 @@ impl Render for AfWorkflowModal {
                     div()
                         .flex_shrink_0()
                         .px(px(space::legacy::PX7))
-                        .py(px(1.5))
+                        .py(px(space::legacy::PX1_5))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.sunk))
                         .border_1()
@@ -3619,7 +3627,7 @@ impl Render for AfWorkflowModal {
                                 .bg(danger_bg)
                                 .border_1()
                                 .border_color(danger_border)
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(danger_fg)
                                 .whitespace_nowrap()
@@ -3648,7 +3656,7 @@ impl Render for AfWorkflowModal {
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg2))
                             .whitespace_nowrap()
                             .cursor_pointer()
@@ -3666,7 +3674,7 @@ impl Render for AfWorkflowModal {
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line2))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .whitespace_nowrap()
@@ -3688,7 +3696,7 @@ impl Render for AfWorkflowModal {
                             .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(if can_save { action_bg } else { rgb(palette.s2) })
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if can_save {
                                 action_fg
@@ -3722,7 +3730,7 @@ impl Render for AfWorkflowModal {
             .border_1()
             .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
-            .p(px(18.0))
+            .p(px(space::legacy::PX18))
             .flex()
             .flex_col()
             .gap(px(space::S3U))
@@ -3886,36 +3894,41 @@ impl AfWorkflowModal {
             );
 
         let step_for_reset = sel_id.clone();
-        let mut prov_row = div().w_full().flex().flex_wrap().gap(px(5.0)).child(
-            div()
-                .id("af-step-model-follow-wf")
-                .px(px(space::S2U))
-                .py(px(3.5))
-                .rounded(px(radius::SM))
-                .bg(if !has_override {
-                    rgb(palette.s3)
-                } else {
-                    rgb(palette.sunk)
-                })
-                .border_1()
-                .border_color(if !has_override {
-                    palette.active_border()
-                } else {
-                    rgba(palette.line)
-                })
-                .text_size(px(type_scale::legacy::T10_5))
-                .text_color(if !has_override {
-                    rgb(palette.fg)
-                } else {
-                    rgb(palette.fg2)
-                })
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.clear_step_override(&step_for_reset);
-                    cx.notify();
-                }))
-                .child("워크플로우 기본값 따름"),
-        );
+        let mut prov_row = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::legacy::PX5))
+            .child(
+                div()
+                    .id("af-step-model-follow-wf")
+                    .px(px(space::S2U))
+                    .py(px(space::legacy::PX3_5))
+                    .rounded(px(radius::SM))
+                    .bg(if !has_override {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.sunk)
+                    })
+                    .border_1()
+                    .border_color(if !has_override {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(type_scale::legacy::T10_5))
+                    .text_color(if !has_override {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg2)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.clear_step_override(&step_for_reset);
+                        cx.notify();
+                    }))
+                    .child("워크플로우 기본값 따름"),
+            );
 
         for (pidx, (pid, plabel)) in provider_chips.into_iter().enumerate() {
             let active = has_override
@@ -3930,7 +3943,7 @@ impl AfWorkflowModal {
                 div()
                     .id(("af-step-provider-chip", pidx))
                     .px(px(space::S2U))
-                    .py(px(3.5))
+                    .py(px(space::legacy::PX3_5))
                     .rounded(px(radius::SM))
                     .bg(if active {
                         rgb(palette.s3)
@@ -3989,7 +4002,7 @@ impl AfWorkflowModal {
                 div()
                     .id("af-step-model-default")
                     .px(px(space::S2U))
-                    .py(px(3.5))
+                    .py(px(space::legacy::PX3_5))
                     .rounded(px(radius::SM))
                     .bg(if selected_step_model.is_none() {
                         rgb(palette.s3)
@@ -4020,7 +4033,7 @@ impl AfWorkflowModal {
                     div()
                         .id("af-step-model-custom")
                         .px(px(space::S2U))
-                        .py(px(3.5))
+                        .py(px(space::legacy::PX3_5))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.s3))
                         .border_1()
@@ -4039,7 +4052,7 @@ impl AfWorkflowModal {
                     div()
                         .id(("af-step-model-chip", midx))
                         .px(px(space::S2U))
-                        .py(px(3.5))
+                        .py(px(space::legacy::PX3_5))
                         .rounded(px(radius::SM))
                         .bg(if active {
                             rgb(palette.s3)
@@ -4085,7 +4098,7 @@ impl AfWorkflowModal {
                     div()
                         .id(("af-step-effort-chip", eidx))
                         .px(px(space::S2U))
-                        .py(px(3.5))
+                        .py(px(space::legacy::PX3_5))
                         .rounded(px(radius::SM))
                         .bg(if active {
                             rgb(palette.s3)
@@ -4230,7 +4243,7 @@ impl AfWorkflowModal {
                                             .whitespace_nowrap()
                                             .max_w_full()
                                             .font_family(crate::theme::MONO_FONT_FAMILY)
-                                            .text_xs()
+                                            .text_size(px(type_scale::legacy::T12))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(palette.fg))
                                             .child(format!("{}. {}", idx + 1, node.id)),
@@ -4260,6 +4273,24 @@ impl AfWorkflowModal {
                                             format!("최소 승인 {min_app}명"),
                                             StatusTone::Done,
                                         ))
+                                    })
+                                    .when(node.kind == AfStageKind::Review, |d| {
+                                        if let Some(summary) = self.state.review.stage_summary_ko()
+                                        {
+                                            d.child(
+                                                div()
+                                                    .id("af-review-stage-summary")
+                                                    .flex_shrink_0()
+                                                    .child(status_pill(
+                                                        palette,
+                                                        "•",
+                                                        summary,
+                                                        StatusTone::Idle,
+                                                    )),
+                                            )
+                                        } else {
+                                            d
+                                        }
                                     })
                                     .child({
                                         let eff = self.state.effective_step_model(&node.id);
@@ -4545,10 +4576,10 @@ impl AfWorkflowModal {
                                             div()
                                                 .id("af-stage-rounds-dec")
                                                 .px(px(space::legacy::PX7))
-                                                .py(px(2.5))
+                                                .py(px(space::legacy::PX2_5))
                                                 .rounded(px(radius::SM))
                                                 .bg(rgb(palette.s3))
-                                                .text_xs()
+                                                .text_size(px(type_scale::legacy::T12))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.state.adjust_rounds_max(sel_idx, -1);
@@ -4560,10 +4591,10 @@ impl AfWorkflowModal {
                                             div()
                                                 .id("af-stage-rounds-inc")
                                                 .px(px(space::legacy::PX7))
-                                                .py(px(2.5))
+                                                .py(px(space::legacy::PX2_5))
                                                 .rounded(px(radius::SM))
                                                 .bg(rgb(palette.s3))
-                                                .text_xs()
+                                                .text_size(px(type_scale::legacy::T12))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.state.adjust_rounds_max(sel_idx, 1);
@@ -4575,7 +4606,7 @@ impl AfWorkflowModal {
                                             div()
                                                 .id("af-stage-rounds-policy")
                                                 .px(px(space::legacy::PX7))
-                                                .py(px(2.5))
+                                                .py(px(space::legacy::PX2_5))
                                                 .rounded(px(radius::SM))
                                                 .bg(rgb(palette.sunk))
                                                 .border_1()
@@ -4596,6 +4627,15 @@ impl AfWorkflowModal {
                                 d.child(self.render_review_min_approvals_display(
                                     palette,
                                     sel.min_approvals,
+                                ))
+                                .child(render_review_panel(
+                                    &self.state.review,
+                                    self.state.connection,
+                                    self.state.project_id.clone(),
+                                    self.review_callbacks.as_ref(),
+                                    palette,
+                                    cx,
+                                    |this| &mut this.state.review,
                                 ))
                             }),
                     );
@@ -4730,7 +4770,7 @@ impl AfWorkflowModal {
                             div()
                                 .id(("af-stage-add", aidx))
                                 .px(px(space::S2U))
-                                .py(px(3.5))
+                                .py(px(space::legacy::PX3_5))
                                 .rounded(px(radius::SM))
                                 .bg(rgb(palette.s2))
                                 .hover(|s| s.bg(rgb(palette.s3)))
@@ -4797,7 +4837,7 @@ impl AfWorkflowModal {
                 div()
                     .id("af-wf-default-provider-follow")
                     .px(px(space::S2_5U))
-                    .py(px(4.5))
+                    .py(px(space::legacy::PX4_5))
                     .rounded(px(radius::MD))
                     .bg(if follow_active {
                         rgb(palette.s3)
@@ -4840,7 +4880,7 @@ impl AfWorkflowModal {
                 div()
                     .id(("af-wf-default-provider", pidx))
                     .px(px(space::S2_5U))
-                    .py(px(4.5))
+                    .py(px(space::legacy::PX4_5))
                     .rounded(px(radius::MD))
                     .bg(if active {
                         rgb(palette.s3)
@@ -4873,7 +4913,7 @@ impl AfWorkflowModal {
             div()
                 .id("af-wf-default-refresh-models")
                 .px(px(space::legacy::PX9))
-                .py(px(4.5))
+                .py(px(space::legacy::PX4_5))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
                 .hover(|s| s.bg(rgb(palette.s3)))
@@ -4905,7 +4945,7 @@ impl AfWorkflowModal {
                 div()
                     .id("af-wf-default-model-default")
                     .px(px(space::S2_5U))
-                    .py(px(4.5))
+                    .py(px(space::legacy::PX4_5))
                     .rounded(px(radius::MD))
                     .bg(if self.state.model_default_model.is_none() {
                         rgb(palette.s3)
@@ -4936,7 +4976,7 @@ impl AfWorkflowModal {
                     div()
                         .id("af-wf-default-model-custom")
                         .px(px(space::S2_5U))
-                        .py(px(4.5))
+                        .py(px(space::legacy::PX4_5))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s3))
                         .border_1()
@@ -4955,7 +4995,7 @@ impl AfWorkflowModal {
                     div()
                         .id(("af-wf-default-model", midx))
                         .px(px(space::S2_5U))
-                        .py(px(4.5))
+                        .py(px(space::legacy::PX4_5))
                         .rounded(px(radius::MD))
                         .bg(if active {
                             rgb(palette.s3)
@@ -5217,36 +5257,41 @@ impl AfWorkflowModal {
             );
 
         if !available_efforts.is_empty() {
-            let mut effort_row = div().w_full().flex().flex_wrap().gap(px(6.0)).child(
-                div()
-                    .id("af-wf-default-effort-default")
-                    .px(px(space::S2_5U))
-                    .py(px(4.5))
-                    .rounded(px(radius::MD))
-                    .bg(if self.state.model_default_effort.is_none() {
-                        rgb(palette.s3)
-                    } else {
-                        rgb(palette.s2)
-                    })
-                    .border_1()
-                    .border_color(if self.state.model_default_effort.is_none() {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line)
-                    })
-                    .text_size(px(type_scale::XS2))
-                    .text_color(if self.state.model_default_effort.is_none() {
-                        rgb(palette.fg)
-                    } else {
-                        rgb(palette.fg2)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.select_default_effort(None);
-                        cx.notify();
-                    }))
-                    .child("기본값 따름"),
-            );
+            let mut effort_row = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .id("af-wf-default-effort-default")
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX4_5))
+                        .rounded(px(radius::MD))
+                        .bg(if self.state.model_default_effort.is_none() {
+                            rgb(palette.s3)
+                        } else {
+                            rgb(palette.s2)
+                        })
+                        .border_1()
+                        .border_color(if self.state.model_default_effort.is_none() {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .text_size(px(type_scale::XS2))
+                        .text_color(if self.state.model_default_effort.is_none() {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg2)
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.select_default_effort(None);
+                            cx.notify();
+                        }))
+                        .child("기본값 따름"),
+                );
             for (eidx, eff) in available_efforts.into_iter().enumerate() {
                 let active = self.state.model_default_effort.as_deref() == Some(eff.as_str());
                 let eff_val = eff.clone();
@@ -5254,7 +5299,7 @@ impl AfWorkflowModal {
                     div()
                         .id(("af-wf-default-effort", eidx))
                         .px(px(space::S2_5U))
-                        .py(px(4.5))
+                        .py(px(space::legacy::PX4_5))
                         .rounded(px(radius::MD))
                         .bg(if active {
                             rgb(palette.s3)
@@ -5317,7 +5362,7 @@ impl AfWorkflowModal {
                         .flex_shrink_0()
                         .max_w_full()
                         .px(px(space::S2U))
-                        .py(px(3.5))
+                        .py(px(space::legacy::PX3_5))
                         .rounded(px(radius::MD))
                         .bg(if is_selected {
                             rgb(palette.s3)

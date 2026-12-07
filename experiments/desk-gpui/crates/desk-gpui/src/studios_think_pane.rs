@@ -18,7 +18,7 @@ use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
-    primary_action_style, radius, status_pill, type_scale,
+    primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::{
     ChildLayoutProbe, probe_div_children, render_centered_block_scroll_viewport,
@@ -711,8 +711,8 @@ impl StudiosThinkPane {
             .w_full()
             .min_w_0()
             .h(px(height_px))
-            .px(px(10.0))
-            .py(px(6.0))
+            .px(px(space::S2_5U))
+            .py(px(space::S1_5U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
             .border_1()
@@ -746,8 +746,8 @@ impl StudiosThinkPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(4.0))
-            .p(px(2.0))
+            .gap(px(space::S1U))
+            .p(px(space::S0_5U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
             .border_1()
@@ -758,8 +758,8 @@ impl StudiosThinkPane {
             tabs = tabs.child(
                 div()
                     .id(("st-tab", ix))
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::SM))
                     .bg(if active {
                         rgb(palette.surface_card)
@@ -794,8 +794,8 @@ impl StudiosThinkPane {
             div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(16.0))
-                .py(px(10.0))
+                .px(px(space::S4U))
+                .py(px(space::S2_5U))
                 .bg(rgb(palette.surface_card))
                 .border_b_1()
                 .border_color(rgba(palette.border_subtle))
@@ -803,7 +803,7 @@ impl StudiosThinkPane {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(self.probe_children(
                     "st-top-left",
                     div()
@@ -813,7 +813,7 @@ impl StudiosThinkPane {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(10.0))
+                        .gap(px(space::S2_5U))
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -828,8 +828,8 @@ impl StudiosThinkPane {
                 .child(
                     div()
                         .id("st-refresh-btn")
-                        .px(px(9.0))
-                        .py(px(5.0))
+                        .px(px(space::legacy::PX9))
+                        .py(px(space::legacy::PX5))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
                         .hover(|s| s.bg(rgb(palette.s3)))
@@ -837,7 +837,7 @@ impl StudiosThinkPane {
                         .border_color(rgba(palette.line))
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(space::S1U))
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg2))
                         .whitespace_nowrap()
@@ -864,8 +864,8 @@ impl StudiosThinkPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(4.0))
-            .p(px(3.0))
+            .gap(px(space::S1U))
+            .p(px(space::legacy::PX3))
             .rounded(px(radius::PILL))
             .bg(rgb(palette.s2))
             .border_1()
@@ -876,8 +876,8 @@ impl StudiosThinkPane {
                 div()
                     .id(("st-think-mode", ix))
                     .flex_shrink_0()
-                    .px(px(12.0))
-                    .py(px(4.5))
+                    .px(px(space::S3U))
+                    .py(px(space::legacy::PX4_5))
                     .rounded(px(radius::PILL))
                     .bg(if active {
                         rgb(palette.surface_card)
@@ -901,7 +901,7 @@ impl StudiosThinkPane {
             );
         }
 
-        let mut lens_row = div().w_full().flex().flex_wrap().gap(px(6.0));
+        let mut lens_row = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
         for (ix, lens) in EverydayLensKind::ALL.into_iter().enumerate() {
             let active = self.lens == lens;
             lens_row = lens_row.child(
@@ -909,8 +909,8 @@ impl StudiosThinkPane {
                     .id(("st-think-lens", ix))
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(11.0))
-                    .py(px(5.0))
+                    .px(px(space::legacy::PX11))
+                    .py(px(space::legacy::PX5))
                     .rounded(px(radius::PILL))
                     .bg(if active {
                         rgb(palette.s2)
@@ -925,7 +925,7 @@ impl StudiosThinkPane {
                     })
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(space::legacy::PX5))
                     .text_size(px(type_scale::XS2))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
@@ -957,20 +957,20 @@ impl StudiosThinkPane {
             .mx_auto()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(self.probe_children("st-think-modes", mode_bar))
                     .child(
                         div()
                             .flex_shrink_0()
-                            .px(px(8.0))
-                            .py(px(3.0))
+                            .px(px(space::S2U))
+                            .py(px(space::legacy::PX3))
                             .rounded(px(radius::PILL))
                             .bg(rgb(palette.s2))
                             .border_1()
@@ -991,14 +991,14 @@ impl StudiosThinkPane {
             .child(
                 div()
                     .w_full()
-                    .p(px(14.0))
+                    .p(px(space::S3_5U))
                     .rounded(px(radius::XL))
                     .bg(rgb(palette.surface_card))
                     .border_1()
                     .border_color(rgba(palette.border_strong))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(self.render_input_box(
                         "st-think-prompt-box",
                         StField::ThinkPrompt,
@@ -1014,7 +1014,7 @@ impl StudiosThinkPane {
                             .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .text_size(px(type_scale::XS3))
@@ -1028,8 +1028,8 @@ impl StudiosThinkPane {
                             .child(
                                 div()
                                     .id("st-think-start-btn")
-                                    .px(px(14.0))
-                                    .py(px(6.0))
+                                    .px(px(space::S3_5U))
+                                    .py(px(space::S1_5U))
                                     .rounded(px(radius::MD))
                                     .bg(cta_bg)
                                     .text_color(cta_fg)
@@ -1055,18 +1055,18 @@ impl StudiosThinkPane {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 div()
                     .w_full()
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
@@ -1080,7 +1080,7 @@ impl StudiosThinkPane {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(div().min_w(px(180.0)).flex_1().child(self.render_input_box(
                                 "st-studio-name",
                                 StField::StudioName,
@@ -1100,8 +1100,8 @@ impl StudiosThinkPane {
                             .child(
                                 div()
                                     .id("st-create-studio-btn")
-                                    .px(px(12.0))
-                                    .py(px(7.0))
+                                    .px(px(space::S3U))
+                                    .py(px(space::legacy::PX7))
                                     .rounded(px(radius::MD))
                                     .bg(cta_bg)
                                     .text_color(cta_fg)
@@ -1120,7 +1120,7 @@ impl StudiosThinkPane {
             return col.child(
                 div()
                     .w_full()
-                    .p(px(24.0))
+                    .p(px(space::S6U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -1139,7 +1139,7 @@ impl StudiosThinkPane {
                 div()
                     .id(("st-studio-card", ix))
                     .w_full()
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .rounded(px(radius::LG))
                     .bg(if selected {
                         rgb(palette.s2)
@@ -1156,7 +1156,7 @@ impl StudiosThinkPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_studio_id = Some(sid.clone());
@@ -1174,7 +1174,7 @@ impl StudiosThinkPane {
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(space::S0_5U))
                             .child(
                                 div()
                                     .truncate()
@@ -1203,14 +1203,14 @@ impl StudiosThinkPane {
             col = col.child(
                 div()
                     .w_full()
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
                     .border_color(palette.active_border())
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
@@ -1224,7 +1224,7 @@ impl StudiosThinkPane {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(div().min_w(px(180.0)).flex_1().child(self.render_input_box(
                                 "st-deliv-title",
                                 StField::DeliverableTitle,
@@ -1244,8 +1244,8 @@ impl StudiosThinkPane {
                             .child(
                                 div()
                                     .id("st-add-deliv-btn")
-                                    .px(px(11.0))
-                                    .py(px(7.0))
+                                    .px(px(space::legacy::PX11))
+                                    .py(px(space::legacy::PX7))
                                     .rounded(px(radius::MD))
                                     .bg(cta_bg)
                                     .text_color(cta_fg)
@@ -1276,7 +1276,7 @@ impl StudiosThinkPane {
                     div()
                         .id(("st-deliv-row", ix))
                         .w_full()
-                        .p(px(11.0))
+                        .p(px(space::legacy::PX11))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.surface_card))
                         .border_1()
@@ -1285,7 +1285,7 @@ impl StudiosThinkPane {
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(
                             div()
                                 .min_w_0()
@@ -1293,7 +1293,7 @@ impl StudiosThinkPane {
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(space::S1_5U))
                                 .child(status_pill(palette, "•", badge_label, tone).flex_shrink_0())
                                 .child(
                                     div()
@@ -1307,8 +1307,8 @@ impl StudiosThinkPane {
                             d.child(
                                 div()
                                     .id(("st-signoff-btn", ix))
-                                    .px(px(10.0))
-                                    .py(px(4.5))
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::legacy::PX4_5))
                                     .rounded(px(radius::SM))
                                     .bg(palette.tint_bg(palette.done))
                                     .border_1()
@@ -1346,11 +1346,11 @@ impl StudiosThinkPane {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .w_full()
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -1358,7 +1358,7 @@ impl StudiosThinkPane {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(div().min_w(px(200.0)).flex_1().child(self.render_input_box(
                         "st-recipe-title",
                         StField::RecipeTitle,
@@ -1370,8 +1370,8 @@ impl StudiosThinkPane {
                     .child(
                         div()
                             .id("st-recipe-create-btn")
-                            .px(px(12.0))
-                            .py(px(7.0))
+                            .px(px(space::S3U))
+                            .py(px(space::legacy::PX7))
                             .rounded(px(radius::MD))
                             .bg(cta_bg)
                             .text_color(cta_fg)
@@ -1389,7 +1389,7 @@ impl StudiosThinkPane {
             return col.child(
                 div()
                     .w_full()
-                    .p(px(24.0))
+                    .p(px(space::S6U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -1407,7 +1407,7 @@ impl StudiosThinkPane {
                 div()
                     .id(("st-recipe-row", ix))
                     .w_full()
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -1416,14 +1416,14 @@ impl StudiosThinkPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(space::S0_5U))
                             .child(
                                 div()
                                     .truncate()
@@ -1448,8 +1448,8 @@ impl StudiosThinkPane {
                     .child(
                         div()
                             .id(("st-recipe-clone", ix))
-                            .px(px(10.0))
-                            .py(px(4.5))
+                            .px(px(space::S2_5U))
+                            .py(px(space::legacy::PX4_5))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.s2))
                             .border_1()
@@ -1469,7 +1469,7 @@ impl StudiosThinkPane {
     }
 
     fn render_vault_tab(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
-        let mut col = div().w_full().flex().flex_col().gap(px(10.0)).child(
+        let mut col = div().w_full().flex().flex_col().gap(px(space::S2_5U)).child(
             div()
                 .text_size(px(type_scale::UI))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -1481,7 +1481,7 @@ impl StudiosThinkPane {
             return col.child(
                 div()
                     .w_full()
-                    .p(px(24.0))
+                    .p(px(space::S6U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -1503,7 +1503,7 @@ impl StudiosThinkPane {
                 div()
                     .id(("st-vault-row", ix))
                     .w_full()
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -1512,7 +1512,7 @@ impl StudiosThinkPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .min_w_0()
@@ -1520,7 +1520,7 @@ impl StudiosThinkPane {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(status_pill(palette, "•", badge_label, tone).flex_shrink_0())
                             .child(
                                 div()
@@ -1542,8 +1542,8 @@ impl StudiosThinkPane {
                         d.child(
                             div()
                                 .id(("st-vault-signoff", ix))
-                                .px(px(10.0))
-                                .py(px(4.5))
+                                .px(px(space::S2_5U))
+                                .py(px(space::legacy::PX4_5))
                                 .rounded(px(radius::SM))
                                 .bg(palette.tint_bg(palette.done))
                                 .border_1()
@@ -1689,7 +1689,7 @@ impl Render for StudiosThinkPane {
             .max_w(px(960.0))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(body_content);
 
         let mut root = div()
@@ -1711,8 +1711,8 @@ impl Render for StudiosThinkPane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(16.0))
-                    .py(px(8.0))
+                    .px(px(space::S4U))
+                    .py(px(space::S2U))
                     .bg(danger_bg)
                     .border_b_1()
                     .border_color(danger_border)
@@ -1725,8 +1725,8 @@ impl Render for StudiosThinkPane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(16.0))
-                    .py(px(8.0))
+                    .px(px(space::S4U))
+                    .py(px(space::S2U))
                     .bg(palette.tint_bg(palette.done))
                     .border_b_1()
                     .border_color(palette.tint_border(palette.done))

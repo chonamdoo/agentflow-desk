@@ -22,8 +22,8 @@ use crate::features::qa::browser_backend::BrowserUpdate;
 use crate::features::qa::browser_panel::{BrowserRequestHandler, QaBrowserPanel};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
-    primary_action_style, radius, space, type_scale,
+    MONO_FONT_FAMILY, ThemeMode, ThemePalette, border, danger_pill_colors, diff_layout,
+    panel_border, primary_action_style, radius, space, type_scale,
 };
 use crate::thread_pane::{MessageBlock, parse_message_blocks, render_inline_markdown};
 use crate::workbench_git_pane::{WorkbenchGitCallbacks, WorkbenchGitPane};
@@ -1846,7 +1846,7 @@ impl Render for DiffPane {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .px_6()
+                    .px(px(space::S6U))
                     .text_size(px(type_scale::UI))
                     .text_color(rgb(palette.fg3))
                     .text_center()
@@ -1881,8 +1881,8 @@ impl Render for DiffPane {
                         .w_full()
                         .min_w_0()
                         .flex_shrink_0()
-                        .px_2p5()
-                        .py_1()
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1U))
                         .bg(rgb(palette.s1))
                         .child(self.render_primary_tabs(0, palette, cx)),
                 )
@@ -1932,9 +1932,9 @@ impl Render for DiffPane {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap_1()
-            .px_2p5()
-            .py_1()
+            .gap(px(space::S1U))
+            .px(px(space::S2_5U))
+            .py(px(space::S1U))
             .bg(rgb(palette.s1))
             .border_b_1()
             .border_color(rgba(palette.line))
@@ -1954,12 +1954,12 @@ impl Render for DiffPane {
             workspace_body = workspace_body.child(
                 div()
                     .flex_shrink_0()
-                    .px_2p5()
-                    .py_1()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
                     .bg(danger_bg)
                     .border_b_1()
                     .border_color(danger_border)
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
                     .child(err),
             );
@@ -2110,21 +2110,21 @@ impl DiffPane {
             .min_w_0()
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(space::S1U))
             .overflow_hidden()
             .child(
                 div()
                     .min_w(px(48.0))
                     .flex_shrink()
                     .h(px(22.0))
-                    .px_1p5()
+                    .px(px(space::S1_5U))
                     .rounded(px(radius::PILL))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.line))
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .overflow_hidden()
                     .child(
                         div()
@@ -2151,7 +2151,7 @@ impl DiffPane {
                     div()
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px_1p5()
+                        .px(px(space::S1_5U))
                         .py(px(space::legacy::PX1))
                         .rounded(px(radius::XS))
                         .bg(palette.tint_bg(tone))
@@ -2171,13 +2171,13 @@ impl DiffPane {
                         .whitespace_nowrap()
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .gap(px(space::S1U))
                         .font_family(MONO_FONT_FAMILY)
                         .text_size(px(type_scale::XS3))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(
                             div()
-                                .px_1()
+                                .px(px(space::S1U))
                                 .py(px(space::legacy::PX1))
                                 .rounded(px(radius::XS))
                                 .bg(rgba(palette.diff_add_bg))
@@ -2186,7 +2186,7 @@ impl DiffPane {
                         )
                         .child(
                             div()
-                                .px_1()
+                                .px(px(space::S1U))
                                 .py(px(space::legacy::PX1))
                                 .rounded(px(radius::XS))
                                 .bg(rgba(palette.diff_del_bg))
@@ -2200,12 +2200,12 @@ impl DiffPane {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(space::S1U))
             .child(
                 div()
                     .id("pr-header-action-btn")
                     .h(px(22.0))
-                    .px_1p5()
+                    .px(px(space::S1_5U))
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .rounded(px(radius::SM))
@@ -2267,7 +2267,7 @@ impl DiffPane {
             .min_w_0()
             .flex()
             .items_center()
-            .gap_1p5()
+            .gap(px(space::S1_5U))
             .overflow_hidden();
 
         if summary.has_branch {
@@ -2276,7 +2276,7 @@ impl DiffPane {
                 div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px_1()
+                    .px(px(space::S1U))
                     .rounded(px(radius::XS))
                     .bg(if has_drift {
                         palette.tint_bg(palette.needs)
@@ -2405,14 +2405,14 @@ impl DiffPane {
                 .flex_1()
                 .min_w_0()
                 .h(px(22.0))
-                .px_1()
+                .px(px(space::S1U))
                 .rounded(px(radius::SM))
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap_1()
+                .gap(px(space::S1U))
                 .cursor_pointer()
                 .text_size(px(type_scale::XS2))
                 .font_weight(if selected {
@@ -2437,8 +2437,8 @@ impl DiffPane {
                         button.child(
                             div()
                                 .flex_shrink_0()
-                                .px_1()
-                                .py(px(0.5))
+                                .px(px(space::S1U))
+                                .py(px(space::legacy::PX0_5))
                                 .rounded_full()
                                 .bg(palette.tint_bg(palette.needs))
                                 .border_1()
@@ -2455,7 +2455,7 @@ impl DiffPane {
         div()
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(space::S1U))
             .p(px(space::S0_5U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
@@ -2490,8 +2490,8 @@ impl DiffPane {
             .min_w(px(80.0))
             .flex()
             .items_center()
-            .gap_1p5()
-            .px_2()
+            .gap(px(space::S1_5U))
+            .px(px(space::S2U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
             .border_1()
@@ -2534,7 +2534,7 @@ impl DiffPane {
                     div()
                         .id("workspace-file-filter-clear")
                         .size(px(18.0))
-                        .rounded_sm()
+                        .rounded(px(radius::legacy::R4))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2564,9 +2564,9 @@ impl DiffPane {
             .min_w_0()
             .flex()
             .items_center()
-            .gap_1p5()
-            .px_2p5()
-            .py_1()
+            .gap(px(space::S1_5U))
+            .px(px(space::S2_5U))
+            .py(px(space::S1U))
             .border_b_1()
             .border_color(rgba(palette.line))
             .bg(rgb(palette.s1))
@@ -2576,7 +2576,7 @@ impl DiffPane {
                     .id("workspace-only-changed-pill")
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px_2()
+                    .px(px(space::S2U))
                     .py(px(space::legacy::PX3))
                     .rounded(px(radius::PILL))
                     .cursor_pointer()
@@ -2610,7 +2610,7 @@ impl DiffPane {
                     .id("workspace-follow-changes-pill")
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px_2()
+                    .px(px(space::S2U))
                     .py(px(space::legacy::PX3))
                     .rounded(px(radius::PILL))
                     .cursor_pointer()
@@ -2653,12 +2653,12 @@ impl DiffPane {
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
             container = container.child(
                 div()
-                    .px_3()
-                    .py_1p5()
+                    .px(px(space::S3U))
+                    .py(px(space::S1_5U))
                     .bg(danger_bg)
                     .border_b_1()
                     .border_color(danger_border)
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
@@ -2679,7 +2679,7 @@ impl DiffPane {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child("파일 목록 불러오는 중…"),
             );
@@ -2697,8 +2697,8 @@ impl DiffPane {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .px_6()
-                    .text_xs()
+                    .px(px(space::S6U))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child(empty_msg),
             );
@@ -2706,7 +2706,7 @@ impl DiffPane {
 
         let highlighted = self.highlighted_changed_paths.clone();
         container.child(
-            div().flex_1().min_h_0().w_full().py_1().child(
+            div().flex_1().min_h_0().w_full().py(px(space::S1U)).child(
                 uniform_list(
                     "workspace-file-tree",
                     tree_count,
@@ -2750,11 +2750,11 @@ impl DiffPane {
                     .id(("summary-changed-file", ix))
                     .w_full()
                     .h(px(22.0))
-                    .px_1p5()
+                    .px(px(space::S1_5U))
                     .rounded(px(radius::SM))
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap(px(space::S1_5U))
                     .cursor_pointer()
                     .bg(if is_highlighted {
                         palette.tint_bg(palette.needs)
@@ -2788,7 +2788,7 @@ impl DiffPane {
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap(px(space::S1U))
                             .overflow_hidden()
                             .child(
                                 div()
@@ -2818,25 +2818,25 @@ impl DiffPane {
 
         let mut card = div()
             .flex_shrink_0()
-            .mx_2p5()
-            .mt_1p5()
-            .mb_1()
-            .p_1p5()
+            .mx(px(space::S2_5U))
+            .mt(px(space::S1_5U))
+            .mb(px(space::S1U))
+            .p(px(space::S1_5U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.s1))
             .border_1()
             .border_color(rgba(palette.line))
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(space::S1U))
             .child(
                 div()
                     .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .px_1()
+                    .gap(px(space::S2U))
+                    .px(px(space::S1U))
                     .child(
                         div()
                             .flex_1()
@@ -2850,7 +2850,7 @@ impl DiffPane {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .px_1p5()
+                            .px(px(space::S1_5U))
                             .py(px(space::legacy::PX1))
                             .rounded_full()
                             .bg(palette.tint_bg(palette.needs))
@@ -2870,8 +2870,8 @@ impl DiffPane {
                 div()
                     .id("summary-see-all-changes")
                     .w_full()
-                    .px_2()
-                    .py_0p5()
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .border_1()
@@ -2905,9 +2905,9 @@ impl DiffPane {
             .flex()
             .items_center()
             .justify_between()
-            .gap_2()
-            .px_2p5()
-            .py_1p5()
+            .gap(px(space::S2U))
+            .px(px(space::S2_5U))
+            .py(px(space::S1_5U))
             .bg(rgb(palette.s1))
             .border_b_1()
             .border_color(rgba(palette.line))
@@ -2917,12 +2917,12 @@ impl DiffPane {
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
                             .id("file-viewer-back")
                             .flex_shrink_0()
-                            .px_2()
+                            .px(px(space::S2U))
                             .py(px(space::legacy::PX3))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.s2))
@@ -2965,7 +2965,7 @@ impl DiffPane {
                     .child(
                         div()
                             .id("md-toggle-preview")
-                            .px_2()
+                            .px(px(space::S2U))
                             .py(px(space::S0_5U))
                             .rounded(px(radius::XS))
                             .cursor_pointer()
@@ -2989,7 +2989,7 @@ impl DiffPane {
                     .child(
                         div()
                             .id("md-toggle-code")
-                            .px_2()
+                            .px(px(space::S2U))
                             .py(px(space::S0_5U))
                             .rounded(px(radius::XS))
                             .cursor_pointer()
@@ -3025,13 +3025,13 @@ impl DiffPane {
         if let Some(err) = &self.file_error {
             return root.child(
                 div()
-                    .m_3()
-                    .p_3()
+                    .m(px(space::S3U))
+                    .p(px(space::S3U))
                     .rounded(px(radius::MD))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
@@ -3044,7 +3044,7 @@ impl DiffPane {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child("파일 불러오는 중…"),
             );
@@ -3062,18 +3062,18 @@ impl DiffPane {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap_1p5()
-                    .px_6()
+                    .gap(px(space::S1_5U))
+                    .px(px(space::S6U))
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px(type_scale::BODY))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("바이너리 파일"),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg3))
                             .child(format!("{} ({} bytes)", file.path, file.size_bytes)),
                     ),
@@ -3087,8 +3087,8 @@ impl DiffPane {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .px_6()
-                    .text_xs()
+                    .px(px(space::S6U))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child("빈 파일입니다"),
             );
@@ -3097,8 +3097,8 @@ impl DiffPane {
         if file.truncated {
             root = root.child(
                 div()
-                    .px_3()
-                    .py_1()
+                    .px(px(space::S3U))
+                    .py(px(space::S1U))
                     .bg(palette.tint_bg(palette.needs))
                     .border_b_1()
                     .border_color(palette.tint_border(palette.needs))
@@ -3135,7 +3135,7 @@ impl DiffPane {
                     }),
                 )
                 .track_scroll(self.viewer_lines_scroll.clone())
-                .pb(px(36.0))
+                .pb(px(space::legacy::PX36))
                 .size_full(),
             ),
         )
@@ -3171,8 +3171,8 @@ impl DiffPane {
                 .id(id)
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .px_1p5()
-                .py(px(1.5))
+                .px(px(space::S1_5U))
+                .py(px(space::legacy::PX1_5))
                 .rounded(px(radius::XS))
                 .cursor_pointer()
                 .text_size(px(type_scale::XS3))
@@ -3204,7 +3204,7 @@ impl DiffPane {
                 .flex_1()
                 .min_w(px(72.0))
                 .h(px(22.0))
-                .px_1p5()
+                .px(px(space::S1_5U))
                 .rounded(px(radius::SM))
                 .bg(if self.file_picker_open {
                     rgb(palette.s3)
@@ -3220,7 +3220,7 @@ impl DiffPane {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_1()
+                .gap(px(space::S1U))
                 .overflow_hidden()
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(palette.s3)))
@@ -3239,7 +3239,7 @@ impl DiffPane {
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap(px(space::S1U))
                             .overflow_hidden()
                             .child(
                                 div()
@@ -3275,7 +3275,7 @@ impl DiffPane {
                             .whitespace_nowrap()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap(px(space::S1U))
                             .child(
                                 div()
                                     .font_family(MONO_FONT_FAMILY)
@@ -3422,13 +3422,13 @@ impl DiffPane {
                 .w_full()
                 .min_w_0()
                 .h(px(24.0))
-                .px_2p5()
+                .px(px(space::S2_5U))
                 .bg(rgb(palette.s1))
                 .border_b_1()
                 .border_color(rgba(palette.line))
                 .flex()
                 .items_center()
-                .gap_1()
+                .gap(px(space::S1U))
                 .overflow_hidden();
             for turn in &self.turns {
                 let tid = turn.id.clone();
@@ -3439,7 +3439,7 @@ impl DiffPane {
                         .id(("diff-turn", turn.index as usize))
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px_1p5()
+                        .px(px(space::S1_5U))
                         .py(px(space::legacy::PX1))
                         .rounded(px(radius::PILL))
                         .cursor_pointer()
@@ -3465,11 +3465,11 @@ impl DiffPane {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap_2()
-                    .px_6()
+                    .gap(px(space::S2U))
+                    .px(px(space::S6U))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg3))
                             .child("변경 내역 불러오는 중…"),
@@ -3495,8 +3495,8 @@ impl DiffPane {
                 .w_full()
                 .flex()
                 .items_center()
-                .gap_1p5()
-                .px_2()
+                .gap(px(space::S1_5U))
+                .px(px(space::S2U))
                 .rounded(px(radius::SM))
                 .bg(rgb(palette.sunk))
                 .border_1()
@@ -3539,7 +3539,7 @@ impl DiffPane {
                         div()
                             .id("diff-changes-filter-clear")
                             .size(px(16.0))
-                            .rounded_sm()
+                            .rounded(px(radius::legacy::R4))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -3570,8 +3570,8 @@ impl DiffPane {
                 .flex_col()
                 .child(
                     div()
-                        .px_2p5()
-                        .py_1()
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1U))
                         .border_b_1()
                         .border_color(rgba(palette.line))
                         .child(quick_filter_box),
@@ -3581,7 +3581,7 @@ impl DiffPane {
                 drawer = drawer.child(
                     div()
                         .h(px(30.0))
-                        .px_3()
+                        .px(px(space::S3U))
                         .flex()
                         .items_center()
                         .text_size(px(type_scale::XS2))
@@ -3642,7 +3642,7 @@ impl DiffPane {
                 }),
             )
             .track_scroll(self.lines_scroll.clone())
-            .pb(px(28.0))
+            .pb(px(space::legacy::PX28))
             .size_full(),
             DiffViewMode::Split => uniform_list(
                 "diff-split-lines-list",
@@ -3659,7 +3659,7 @@ impl DiffPane {
                 }),
             )
             .track_scroll(self.lines_scroll.clone())
-            .pb(px(28.0))
+            .pb(px(space::legacy::PX28))
             .size_full(),
         };
 
@@ -3690,11 +3690,11 @@ fn render_tree_row(
         .h_full()
         .w_full()
         .pl(px(indent_px))
-        .pr_2()
+        .pr(px(space::S2U))
         .rounded(px(radius::SM))
         .flex()
         .items_center()
-        .gap_1p5()
+        .gap(px(space::S1_5U))
         .cursor_pointer()
         .bg(if is_highlighted {
             palette.tint_bg(palette.needs)
@@ -3770,7 +3770,7 @@ fn render_tree_row(
                 d.child(
                     div()
                         .flex_shrink_0()
-                        .px_1()
+                        .px(px(space::S1U))
                         .rounded(px(radius::XS))
                         .bg(palette.tint_bg(tone_hex))
                         .border_1()
@@ -3784,7 +3784,11 @@ fn render_tree_row(
             });
     }
 
-    div().h(px(26.0)).w_full().px(px(4.0)).child(inner)
+    div()
+        .h(px(diff_layout::TOOLBAR_ROW_HEIGHT_PX))
+        .w_full()
+        .px(px(space::S1U))
+        .child(inner)
 }
 
 fn render_code_line_row(
@@ -3799,13 +3803,13 @@ fn render_code_line_row(
         .flex()
         .items_center()
         .font_family(MONO_FONT_FAMILY)
-        .text_xs()
+        .text_size(px(type_scale::legacy::T12))
         .child(
             div()
                 .w(px(44.0))
                 .flex_shrink_0()
                 .h_full()
-                .pr_2()
+                .pr(px(space::S2U))
                 .flex()
                 .items_center()
                 .justify_end()
@@ -3819,8 +3823,8 @@ fn render_code_line_row(
             div()
                 .flex_1()
                 .min_w_0()
-                .pl_2p5()
-                .pr_2()
+                .pl(px(space::S2_5U))
+                .pr(px(space::S2U))
                 .text_color(rgb(palette.fg2))
                 .whitespace_nowrap()
                 .child(line.to_string()),
@@ -3837,9 +3841,9 @@ fn render_markdown_preview(
         .w_full()
         .flex()
         .flex_col()
-        .gap_2p5()
-        .p_3()
-        .pb(px(36.0));
+        .gap(px(space::S2_5U))
+        .p(px(space::S3U))
+        .pb(px(space::legacy::PX36));
     let code_bg = palette.inline_code_bg();
 
     for (b_ix, block) in blocks.into_iter().enumerate() {
@@ -3855,7 +3859,7 @@ fn render_markdown_preview(
                             div()
                                 .id(("md-h3", b_ix * 1000 + l_ix))
                                 .text_size(px(type_scale::legacy::T13_5))
-                                .line_height(px(20.0))
+                                .line_height(px(type_scale::legacy::LH_20))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
                                 .child(render_inline_markdown(
@@ -3869,7 +3873,7 @@ fn render_markdown_preview(
                         body = body.child(
                             div()
                                 .id(("md-h2", b_ix * 1000 + l_ix))
-                                .pt_1()
+                                .pt(px(space::S1U))
                                 .text_size(px(15.0))
                                 .line_height(px(22.0))
                                 .font_weight(FontWeight::BOLD)
@@ -3885,12 +3889,12 @@ fn render_markdown_preview(
                         body = body.child(
                             div()
                                 .id(("md-h1", b_ix * 1000 + l_ix))
-                                .pt_1()
-                                .pb_1()
+                                .pt(px(space::S1U))
+                                .pb(px(space::S1U))
                                 .border_b_1()
                                 .border_color(rgba(palette.line))
                                 .text_size(px(16.5))
-                                .line_height(px(24.0))
+                                .line_height(px(type_scale::legacy::LH_24))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg))
                                 .child(render_inline_markdown(
@@ -3903,11 +3907,11 @@ fn render_markdown_preview(
                     } else if let Some(quote) = trimmed.strip_prefix("> ") {
                         body = body.child(
                             div()
-                                .pl_2p5()
-                                .border_l_2()
+                                .pl(px(space::S2_5U))
+                                .border_l(px(border::THICK))
                                 .border_color(rgba(palette.line2))
                                 .text_size(px(type_scale::legacy::T13))
-                                .line_height(px(20.0))
+                                .line_height(px(type_scale::legacy::LH_20))
                                 .text_color(rgb(palette.fg3))
                                 .child(render_inline_markdown(
                                     quote,
@@ -3924,10 +3928,10 @@ fn render_markdown_preview(
                             div()
                                 .flex()
                                 .items_start()
-                                .gap_1p5()
-                                .pl_1()
+                                .gap(px(space::S1_5U))
+                                .pl(px(space::S1U))
                                 .text_size(px(type_scale::legacy::T13))
-                                .line_height(px(20.0))
+                                .line_height(px(type_scale::legacy::LH_20))
                                 .text_color(rgb(palette.fg2))
                                 .child(div().text_color(rgb(palette.fg4)).child("•"))
                                 .child(div().flex_1().min_w_0().child(render_inline_markdown(
@@ -3943,7 +3947,7 @@ fn render_markdown_preview(
                                 .w_full()
                                 .min_w_0()
                                 .text_size(px(type_scale::legacy::T13))
-                                .line_height(px(20.0))
+                                .line_height(px(type_scale::legacy::LH_20))
                                 .text_color(rgb(palette.fg2))
                                 .child(render_inline_markdown(
                                     line,
@@ -4019,8 +4023,8 @@ fn render_markdown_preview(
                         .when_some(lang, |d, l| {
                             d.child(
                                 div()
-                                    .px_2p5()
-                                    .py_1()
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::S1U))
                                     .border_b_1()
                                     .border_color(rgba(palette.line))
                                     .font_family(MONO_FONT_FAMILY)
@@ -4031,9 +4035,9 @@ fn render_markdown_preview(
                         })
                         .child(
                             div()
-                                .p_2p5()
+                                .p(px(space::S2_5U))
                                 .font_family(MONO_FONT_FAMILY)
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .line_height(px(type_scale::LH_UI))
                                 .text_color(rgb(palette.fg2))
                                 .child(content),
@@ -4061,8 +4065,8 @@ fn render_empty_diff(palette: &'static ThemePalette) -> gpui::Div {
         .flex_col()
         .items_center()
         .justify_center()
-        .gap_2()
-        .px_6()
+        .gap(px(space::S2U))
+        .px(px(space::S6U))
         .child(
             div()
                 .size(px(36.0))
@@ -4074,20 +4078,20 @@ fn render_empty_diff(palette: &'static ThemePalette) -> gpui::Div {
                 .items_center()
                 .justify_center()
                 .font_family(MONO_FONT_FAMILY)
-                .text_sm()
+                .text_size(px(type_scale::BODY))
                 .text_color(rgb(palette.fg4))
                 .child("±"),
         )
         .child(
             div()
-                .text_sm()
+                .text_size(px(type_scale::BODY))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg2))
                 .child("변경된 파일이 없습니다"),
         )
         .child(
             div()
-                .text_xs()
+                .text_size(px(type_scale::legacy::T12))
                 .text_color(rgb(palette.fg3))
                 .child("에이전트가 파일을 수정하거나 체크포인트가 생성되면 여기에 표시됩니다."),
         )
@@ -4101,7 +4105,7 @@ fn build_pr_header_bar() -> gpui::Div {
         .flex()
         .items_center()
         .justify_between()
-        .gap_1p5()
+        .gap(px(space::S1_5U))
         .overflow_hidden()
 }
 
@@ -4111,13 +4115,13 @@ fn build_files_toolbar_bar(palette: &'static ThemePalette) -> gpui::Div {
         .w_full()
         .min_w_0()
         .h(px(30.0))
-        .px_2p5()
+        .px(px(space::S2_5U))
         .bg(rgb(palette.s1))
         .border_b_1()
         .border_color(rgba(palette.line))
         .flex()
         .items_center()
-        .gap_1p5()
+        .gap(px(space::S1_5U))
         .overflow_hidden()
 }
 
@@ -4127,14 +4131,14 @@ fn build_bottom_status_strip_bar(palette: &'static ThemePalette) -> gpui::Div {
         .w_full()
         .min_w_0()
         .h(px(24.0))
-        .px_2p5()
+        .px(px(space::S2_5U))
         .bg(rgb(palette.s1))
         .border_t_1()
         .border_color(rgba(palette.line))
         .flex()
         .items_center()
         .justify_between()
-        .gap_2()
+        .gap(px(space::S2U))
         .overflow_hidden()
 }
 
@@ -4165,9 +4169,9 @@ fn render_file_row(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_2()
-                .px_2()
-                .text_xs()
+                .gap(px(space::S2U))
+                .px(px(space::S2U))
+                .text_size(px(type_scale::legacy::T12))
                 .cursor_pointer()
                 .bg(if is_sel {
                     rgb(palette.s2)
@@ -4185,13 +4189,13 @@ fn render_file_row(
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap(px(space::S1_5U))
                         .overflow_hidden()
                         .child(
                             div()
                                 .size(px(16.0))
                                 .flex_shrink_0()
-                                .rounded_sm()
+                                .rounded(px(radius::legacy::R4))
                                 .bg(palette.tint_bg(tone_hex))
                                 .border_1()
                                 .border_color(palette.tint_border(tone_hex))
@@ -4210,7 +4214,7 @@ fn render_file_row(
                                 .min_w_0()
                                 .flex()
                                 .items_center()
-                                .gap_1()
+                                .gap(px(space::S1U))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .child(
@@ -4245,7 +4249,7 @@ fn render_file_row(
                         .whitespace_nowrap()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap(px(space::S1_5U))
                         .font_family(MONO_FONT_FAMILY)
                         .child(
                             div()
@@ -4287,13 +4291,13 @@ fn render_diff_file_header_row(
         .flex()
         .items_center()
         .justify_between()
-        .gap_2()
-        .px_2p5()
+        .gap(px(space::S2U))
+        .px(px(space::S2_5U))
         .bg(rgb(palette.s1))
         .border_t_1()
         .border_b_1()
         .border_color(rgba(palette.line2))
-        .text_xs()
+        .text_size(px(type_scale::legacy::T12))
         .font_weight(FontWeight::SEMIBOLD)
         .child(
             div()
@@ -4301,7 +4305,7 @@ fn render_diff_file_header_row(
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap_1p5()
+                .gap(px(space::S1_5U))
                 .overflow_hidden()
                 .child(
                     div()
@@ -4326,7 +4330,7 @@ fn render_diff_file_header_row(
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .flex()
-                .gap_1p5()
+                .gap(px(space::S1_5U))
                 .font_family(MONO_FONT_FAMILY)
                 .child(
                     div()
@@ -4353,9 +4357,9 @@ fn render_diff_binary_notice_row(
         .overflow_hidden()
         .flex()
         .items_center()
-        .px_3()
+        .px(px(space::S3U))
         .bg(rgb(palette.s1))
-        .text_xs()
+        .text_size(px(type_scale::legacy::T12))
         .text_color(rgb(palette.fg3))
         .child(format!("바이너리 파일: {path}"))
 }
@@ -4372,11 +4376,11 @@ fn render_diff_hunk_header_row(
         .overflow_hidden()
         .flex()
         .items_center()
-        .px_2p5()
+        .px(px(space::S2_5U))
         .bg(rgba(palette.diff_hunk_bg))
         .border_b_1()
         .border_color(rgba(palette.line))
-        .text_xs()
+        .text_size(px(type_scale::legacy::T12))
         .font_family(MONO_FONT_FAMILY)
         .text_color(rgb(palette.running))
         .whitespace_nowrap()
@@ -4455,15 +4459,15 @@ fn render_virtual_row(
                 .flex()
                 .items_center()
                 .bg(bg)
-                .text_xs()
+                .text_size(px(type_scale::legacy::T12))
                 .font_family(MONO_FONT_FAMILY)
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap(px(space::S1_5U))
                         .h_full()
-                        .px_2()
+                        .px(px(space::S2U))
                         .border_r_1()
                         .border_color(rgba(palette.line))
                         .text_color(rgb(palette.fg4))
@@ -4482,7 +4486,7 @@ fn render_virtual_row(
                 .child(
                     div()
                         .flex_1()
-                        .pr_2()
+                        .pr(px(space::S2U))
                         .text_color(fg)
                         .whitespace_nowrap()
                         .child(content.clone()),
@@ -4527,7 +4531,7 @@ fn render_split_cell(cell: &SplitSideCell, palette: &'static ThemePalette) -> gp
                 .w(px(30.0))
                 .flex_shrink_0()
                 .h_full()
-                .px_1()
+                .px(px(space::S1U))
                 .flex()
                 .items_center()
                 .justify_end()
@@ -4551,7 +4555,7 @@ fn render_split_cell(cell: &SplitSideCell, palette: &'static ThemePalette) -> gp
             div()
                 .flex_1()
                 .min_w_0()
-                .pr_1p5()
+                .pr(px(space::S1_5U))
                 .truncate()
                 .whitespace_nowrap()
                 .text_color(fg)
@@ -4598,7 +4602,7 @@ fn render_split_row(
             .flex()
             .items_center()
             .font_family(MONO_FONT_FAMILY)
-            .text_xs()
+            .text_size(px(type_scale::legacy::T12))
             .child(
                 render_split_cell(left, palette)
                     .border_r_1()
