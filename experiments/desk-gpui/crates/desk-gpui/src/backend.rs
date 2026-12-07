@@ -1711,6 +1711,22 @@ impl BackendController {
         });
     }
 
+    fn extract_factory_spec_target(item: &InboxItemView) -> Option<(String, String)> {
+        let pid = item
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let factory_prefix = format!("factory:{pid}:");
+        let item_id = item
+            .id
+            .strip_prefix(&factory_prefix)
+            .or_else(|| item.id.strip_prefix("inbox:factory-spec:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some((pid.to_string(), item_id.to_string()))
+    }
+
     pub fn decide_inbox(&self, item: InboxItemView, approve: bool) {
         let item_id = item.id.clone();
         if item.is_af_managed() {
@@ -1730,22 +1746,72 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
-            let res = if let (Some(sid), Some(req_id)) = (&item.session_id, &item.request_id) {
-                let decision = if approve {
-                    ApprovalDecision::AllowOnce
+            let kind_norm = item.kind.trim().to_ascii_lowercase();
+            let res = if kind_norm == "spec_approval" {
+                if let Some((pid, fi_id)) = Self::extract_factory_spec_target(&item) {
+                    let decision = if approve {
+                        "approve"
+                    } else {
+                        "changes_requested"
+                    };
+                    let feedback = if approve { None } else { Some("수정 요청") };
+                    match client
+                        .decide_factory_item_spec(&pid, &fi_id, decision, feedback)
+                        .await
+                    {
+                        Ok(_) => {
+                            let _ = client
+                                .resolve_inbox_item(
+                                    &item.id,
+                                    serde_json::json!({
+                                        "approved": approve,
+                                        "decision": decision,
+                                    }),
+                                )
+                                .await;
+                            Ok(())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
                 } else {
-                    ApprovalDecision::Deny
+                    client
+                        .resolve_inbox_item(
+                            &item.id,
+                            serde_json::json!({
+                                "approved": approve,
+                                "decision": if approve { "approve" } else { "changes_requested" },
+                            }),
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+            } else if let (Some(sid), Some(req_id)) = (&item.session_id, &item.request_id) {
+                let payload = if kind_norm == "question" {
+                    if approve {
+                        RuntimeResponse::Answer {
+                            answers: std::collections::BTreeMap::from([(
+                                "default".to_string(),
+                                vec!["approve".to_string()],
+                            )]),
+                        }
+                    } else {
+                        RuntimeResponse::Cancel
+                    }
+                } else {
+                    let decision = if approve {
+                        ApprovalDecision::AllowOnce
+                    } else {
+                        ApprovalDecision::Deny
+                    };
+                    RuntimeResponse::Approval {
+                        decision,
+                        message: None,
+                        decided_by: Some(ApprovalDecider::User),
+                    }
                 };
                 client
-                    .respond_session_request(
-                        sid,
-                        req_id,
-                        RuntimeResponse::Approval {
-                            decision,
-                            message: None,
-                            decided_by: Some(ApprovalDecider::User),
-                        },
-                    )
+                    .respond_session_request(sid, req_id, payload)
                     .await
                     .map_err(|e| e.to_string())
             } else {
@@ -4740,7 +4806,20 @@ impl BackendController {
         self.decide_bot_approval_card(card, true);
     }
 
+    pub fn answer_bot_approval_card(&self, card: BotApprovalCard, selected_option: String) {
+        self.decide_bot_approval_with_option(card, true, Some(selected_option));
+    }
+
     pub fn decide_bot_approval_card(&self, card: BotApprovalCard, approve: bool) {
+        self.decide_bot_approval_with_option(card, approve, None);
+    }
+
+    fn decide_bot_approval_with_option(
+        &self,
+        card: BotApprovalCard,
+        approve: bool,
+        selected_option: Option<String>,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
                 "Desk 서버에 연결되지 않았습니다.".to_string(),
@@ -4754,9 +4833,30 @@ impl BackendController {
         let conv = self.active_bot_conversation(&card.bot_id);
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
-            let is_needs_you =
-                card.source == "needs_you_run" || card.approval_id.starts_with("needs_you:");
-            let result = if is_needs_you {
+            let is_needs_you = card.source == "needs_you_run"
+                || card.approval_id.starts_with("needs_you:")
+                || card.descriptor.action_class == "resume_run";
+            let result = if let Some(chosen) = selected_option.as_deref() {
+                if is_needs_you {
+                    client
+                        .answer_needs_you_card(&card, chosen)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                } else {
+                    client
+                        .decide_bot_approval(
+                            &card.approval_id,
+                            &card.payload_sha256,
+                            card.policy_epoch,
+                            if approve { "approve" } else { "deny" },
+                            Some(chosen),
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+            } else if is_needs_you {
                 client
                     .answer_needs_you_card(&card, if approve { "continue" } else { "cancel" })
                     .await
@@ -4792,6 +4892,11 @@ impl BackendController {
                             .await
                             .map(|_| ())
                             .map_err(|e| e.to_string()),
+                        Err(err) if err.to_string().contains("is already approved") => client
+                            .execute_connector_send(&preview.connector_id, &req)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string()),
                         Err(err) => Err(err.to_string()),
                     }
                 } else {
@@ -4807,7 +4912,7 @@ impl BackendController {
                         .map_err(|e| e.to_string())
                 }
             } else {
-                client
+                match client
                     .decide_bot_approval(
                         &card.approval_id,
                         &card.payload_sha256,
@@ -4816,8 +4921,21 @@ impl BackendController {
                         Some("rejected_from_gpui"),
                     )
                     .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+                {
+                    Ok(_) => Ok(()),
+                    Err(err) if err.to_string().contains("is already approved") => client
+                        .deny_bot_approval(
+                            (!card.bot_id.trim().is_empty()).then_some(card.bot_id.as_str()),
+                            &card.approval_id,
+                            Some(&card.payload_sha256),
+                            Some(card.policy_epoch),
+                            Some("rejected_from_gpui"),
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string()),
+                    Err(err) => Err(err.to_string()),
+                }
             };
             refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
             let _ = fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
@@ -13246,5 +13364,277 @@ Idle: 2
             .expect("zero timeout")
             .expect("zero msg");
         assert!(matches!(zero_msg, BackendMsg::QaActionResult(Err(_))));
+    }
+
+    #[test]
+    fn inbox_spec_approval_question_and_bot_approval_send_preview_deny_hit_expected_endpoints() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        let requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_log = Arc::clone(&requests);
+
+        let base_url = runtime.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let req_log = Arc::clone(&req_log);
+                    tokio::spawn(async move {
+                        let mut raw_bytes = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut header_end: Option<usize> = None;
+                        let mut content_length: usize = 0;
+                        loop {
+                            let n = stream.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            raw_bytes.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) =
+                                    raw_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&raw_bytes[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((name, value)) = line.split_once(':')
+                                        && name.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_length = value.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end
+                                && raw_bytes.len() >= end + content_length
+                            {
+                                break;
+                            }
+                        }
+                        let raw = String::from_utf8_lossy(&raw_bytes).into_owned();
+                        let first_line = raw.lines().next().unwrap_or("").to_string();
+                        let body = header_end
+                            .map(|end| {
+                                let slice_end = (end + content_length).min(raw_bytes.len());
+                                String::from_utf8_lossy(&raw_bytes[end..slice_end]).into_owned()
+                            })
+                            .unwrap_or_default();
+                        req_log
+                            .lock()
+                            .expect("log")
+                            .push((first_line.clone(), body.clone()));
+                        let (status, payload) = if first_line
+                            .starts_with("POST /api/projects/proj-1/factory/items/item-7/spec ")
+                        {
+                            ("200 OK", r#"{"id":"item-7","stage":"queued"}"#)
+                        } else if first_line
+                            .starts_with("POST /api/inbox/factory:proj-1:item-7/resolve ")
+                        {
+                            (
+                                "200 OK",
+                                r#"{"id":"factory:proj-1:item-7","kind":"spec_approval","status":"resolved","title":"명세 승인"}"#,
+                            )
+                        } else if first_line.starts_with("POST /api/sessions/sess-9/respond ") {
+                            ("200 OK", r#"{"ok":true,"inboxId":"inb-q9","status":"resolved"}"#)
+                        } else if first_line.starts_with("POST /api/bots/tickets/issue ") {
+                            ("200 OK", r#"{"ticket":{"ticketId":"tk-apr-retry"}}"#)
+                        } else if first_line.starts_with("POST /api/bots/tickets/dispatch ")
+                            && body.contains("tk-apr-retry")
+                        {
+                            (
+                                "409 Conflict",
+                                r#"{"error":{"code":"approval_state","message":"approval apr-retry is already approved"}}"#,
+                            )
+                        } else if first_line
+                            .starts_with("POST /api/connectors/slack-1/send-execute ")
+                        {
+                            (
+                                "200 OK",
+                                r#"{"executed":true,"receipt":{"connectorId":"slack-1"}}"#,
+                            )
+                        } else if first_line.starts_with("POST /api/bots/bot-1/approvals/apr-deny/deny ") {
+                            (
+                                "200 OK",
+                                r#"{"approval":{"approvalId":"apr-deny","status":"denied"},"denied":true}"#,
+                            )
+                        } else if first_line.starts_with("POST /api/bots/tickets/dispatch ") {
+                            ("200 OK", r#"{"ok":true,"dispatched":true}"#)
+                        } else if first_line.starts_with("GET /api/bots/approvals") {
+                            ("200 OK", r#"{"approvals":[],"cards":[]}"#)
+                        } else if first_line.starts_with("GET /api/bots/bot-1") {
+                            ("200 OK", r#"{"bot":{"botId":"bot-1","slug":"b1","displayName":"봇"}}"#)
+                        } else if first_line.starts_with("GET /api/snapshot ") {
+                            (
+                                "200 OK",
+                                r#"{"seq":1,"serverVersion":"1","generatedAt":"2026-12-07T00:00:00Z","settings":{},"projects":[],"sessions":[],"inbox":[],"runner":{"state":"connected"}}"#,
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"ok":true}"#,
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            format!("http://127.0.0.1:{}", addr.port())
+        });
+
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), tx);
+        let client = DeskClient::new(DeskConfig::new(&base_url, "test-token").unwrap()).unwrap();
+        install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+
+        let spec_item = InboxItemView {
+            id: "factory:proj-1:item-7".to_string(),
+            kind: "spec_approval".to_string(),
+            status: "open".to_string(),
+            priority: "high".to_string(),
+            title: "명세 승인".to_string(),
+            body: String::new(),
+            project_id: Some("proj-1".to_string()),
+            session_id: None,
+            request_id: None,
+        };
+        backend.decide_inbox(spec_item.clone(), true);
+
+        let question_item = InboxItemView {
+            id: "inb-q9".to_string(),
+            kind: "question".to_string(),
+            status: "open".to_string(),
+            priority: "normal".to_string(),
+            title: "진행할까요?".to_string(),
+            body: String::new(),
+            project_id: Some("proj-1".to_string()),
+            session_id: Some("sess-9".to_string()),
+            request_id: Some("req-9".to_string()),
+        };
+        backend.decide_inbox(question_item.clone(), true);
+
+        let preview_card: BotApprovalCard = serde_json::from_value(serde_json::json!({
+            "cardId": "apr-retry",
+            "approvalId": "apr-retry",
+            "kind": "send_preview",
+            "botId": "bot-1",
+            "botName": "비서",
+            "runId": "run-1",
+            "descriptor": {
+                "tool": "connector_send",
+                "actionClass": "send",
+                "target": "#general"
+            },
+            "payloadSha256": "d".repeat(64),
+            "policyEpoch": 2,
+            "source": "bot_approval",
+            "sendPreview": {
+                "connectorId": "slack-1",
+                "kind": "slack",
+                "accountLabel": "team-bot",
+                "recipientsOrTarget": ["#general"],
+                "bodyPreview": "hello team",
+                "payloadSha256": "d".repeat(64)
+            }
+        }))
+        .expect("preview card");
+        backend.decide_bot_approval_card(preview_card, true);
+
+        let deny_card: BotApprovalCard = serde_json::from_value(serde_json::json!({
+            "cardId": "apr-deny",
+            "approvalId": "apr-deny",
+            "kind": "approval",
+            "botId": "bot-1",
+            "botName": "비서",
+            "runId": "run-2",
+            "payloadSha256": "e".repeat(64),
+            "policyEpoch": 2,
+            "source": "bot_approval"
+        }))
+        .expect("deny card");
+        backend.decide_bot_approval_card(deny_card, false);
+
+        let question_card: BotApprovalCard = serde_json::from_value(serde_json::json!({
+            "cardId": "needs_you:run-q",
+            "approvalId": "needs_you:run-q",
+            "kind": "question",
+            "botId": "bot-1",
+            "botName": "비서",
+            "runId": "run-q",
+            "questionOptions": ["오전 9시", "오후 2시"],
+            "payloadSha256": "f".repeat(64),
+            "policyEpoch": 2,
+            "source": "needs_you_run"
+        }))
+        .expect("question card");
+        backend.answer_bot_approval_card(question_card, "오후 2시".to_string());
+
+        let mut inbox_ok = 0usize;
+        let mut bot_ok = 0usize;
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline && (inbox_ok < 2 || bot_ok < 3) {
+                if let Ok(Ok(msg)) =
+                    tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                {
+                    match msg {
+                        BackendMsg::InboxActionResult { item_id, result }
+                            if item_id == spec_item.id || item_id == question_item.id =>
+                        {
+                            result.expect("inbox action succeeds");
+                            inbox_ok += 1;
+                        }
+                        BackendMsg::BotsActionResult(res) => {
+                            res.expect("bot action succeeds");
+                            bot_ok += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        assert_eq!(inbox_ok, 2);
+        assert_eq!(bot_ok, 3);
+
+        let recorded = requests.lock().expect("recorded").clone();
+        assert!(recorded.iter().any(|(req, body)| {
+            req.starts_with("POST /api/projects/proj-1/factory/items/item-7/spec ")
+                && body.contains("\"decision\":\"approve\"")
+        }));
+        assert!(
+            recorded
+                .iter()
+                .any(|(req, _)| req.starts_with("POST /api/inbox/factory:proj-1:item-7/resolve "))
+        );
+        assert!(recorded.iter().any(|(req, body)| {
+            req.starts_with("POST /api/sessions/sess-9/respond ")
+                && body.contains("\"kind\":\"answer\"")
+                && body.contains("\"requestId\":\"req-9\"")
+        }));
+        assert!(
+            recorded
+                .iter()
+                .any(|(req, _)| { req.starts_with("POST /api/bots/tickets/issue ") })
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|(req, _)| { req.starts_with("POST /api/connectors/slack-1/send-execute ") })
+        );
+        assert!(
+            recorded.iter().any(|(req, _)| {
+                req.starts_with("POST /api/bots/bot-1/approvals/apr-deny/deny ")
+            })
+        );
+        assert!(recorded.iter().any(|(req, body)| {
+            req.starts_with("POST /api/bots/tickets/dispatch ") && body.contains("오후 2시")
+        }));
     }
 }

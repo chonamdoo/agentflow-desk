@@ -1893,6 +1893,35 @@ async fn list_project_github(
     }
 }
 
+fn decode_github_path_id(
+    raw: &str,
+    label: &str,
+    allow_slash: bool,
+    ctx: &Batch2Context<'_>,
+) -> Result<String, Box<Response<Full<Bytes>>>> {
+    let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes()).map_err(|()| {
+        Box::new(gh_bad_req(
+            &format!("Invalid percent-encoding in {label}"),
+            ctx,
+        ))
+    })?;
+    let trimmed = if allow_slash {
+        decoded.trim().trim_matches('/')
+    } else {
+        decoded.trim()
+    };
+    if trimmed.is_empty()
+        || (!allow_slash && trimmed.contains('/'))
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed == "."
+        || trimmed.contains("..")
+    {
+        return Err(Box::new(gh_bad_req(&format!("{label} is invalid"), ctx)));
+    }
+    Ok(trimmed.to_string())
+}
+
 async fn handle_github(
     method: &Method,
     path: &str,
@@ -1908,11 +1937,13 @@ async fn handle_github(
 
     if let Some(rest) = path.strip_prefix("/sessions/")
         && let Some(sid) = rest.strip_suffix("/github")
-        && !sid.is_empty()
         && !sid.contains('/')
         && is_get
     {
-        let session_id = sid.to_string();
+        let session_id = match decode_github_path_id(sid, "Session id", false, ctx) {
+            Ok(v) => v,
+            Err(resp) => return Some(*resp),
+        };
         let (conn, res) = tokio::join!(
             gh.connection_status(),
             run_db(ctx.db, move |db| db.list_session_github(&session_id))
@@ -1961,10 +1992,10 @@ async fn handle_github(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let pr_ref = pr_id.trim().trim_matches('/').to_string();
-            if pr_ref.is_empty() {
-                return Some(gh_bad_req("Pull request identifier is required", ctx));
-            }
+            let pr_ref = match decode_github_path_id(pr_id, "Pull request identifier", true, ctx) {
+                Ok(v) => v,
+                Err(resp) => return Some(*resp),
+            };
             let (pr, project_opt) = match find_pr_and_project(ctx, pr_ref, project_id_opt).await {
                 Ok(pair) => pair,
                 Err(resp) => return Some(*resp),
@@ -2045,10 +2076,11 @@ async fn handle_github(
             );
         }
         if is_get {
-            let pr_ref = pr_rest.trim().trim_matches('/').to_string();
-            if pr_ref.is_empty() {
-                return Some(gh_bad_req("Pull request identifier is required", ctx));
-            }
+            let pr_ref = match decode_github_path_id(pr_rest, "Pull request identifier", true, ctx)
+            {
+                Ok(v) => v,
+                Err(resp) => return Some(*resp),
+            };
             let project_id = parse_query_map(ctx.raw_query)
                 .get("projectId")
                 .map(|s| s.trim().to_string())
@@ -2065,7 +2097,7 @@ async fn handle_github(
                 && let Ok(mut live) = gh.view_pr_details(&repo, number).await
                 && let (Some(live_obj), Some(cached_obj)) = (live.as_object_mut(), pr.as_object())
             {
-                for key in ["id", "projectId", "sessionId"] {
+                for key in ["id", "projectId", "sessionId", "linkedIssues"] {
                     if let Some(val) = cached_obj.get(key) {
                         live_obj.insert(key.into(), val.clone());
                     }
@@ -2079,6 +2111,7 @@ async fn handle_github(
                     ("deletions", json!(0)),
                     ("changedFiles", json!(0)),
                     ("files", json!([])),
+                    ("linkedIssues", json!([])),
                 ] {
                     obj.entry(k).or_insert(def);
                 }
@@ -2090,10 +2123,13 @@ async fn handle_github(
     if let Some(rest) = path.strip_prefix("/projects/")
         && let Some((pid, sub)) = rest.split_once("/github")
     {
-        if pid.is_empty() || pid.contains('/') {
+        if pid.contains('/') {
             return Some(gh_bad_req("Project id is invalid", ctx));
         }
-        let project_id = pid.to_string();
+        let project_id = match decode_github_path_id(pid, "Project id", false, ctx) {
+            Ok(v) => v,
+            Err(resp) => return Some(*resp),
+        };
         if sub == "/sync" && *method == Method::POST {
             let repo = match load_project_repo(ctx, &project_id).await {
                 Ok(r) => r,
