@@ -187,19 +187,19 @@ if [ "$provider" = "codex" ]; then
 fi
 
 case "$prompt" in
-    *"FOLLOWUP_CROSS_CHAIN"*)
-        if [ "$provider" = "codex" ]; then
-            printf '%s\n' "{\"thread_id\":\"t-follow-$count\",\"last_agent_message\":\"FOLLOWUP_FINDING_ONE\"}"
-        else
-            printf '%s\n' "{\"session_id\":\"s-follow-$count\",\"result\":\"FOLLOWUP_FINDING_TWO\"}"
-        fi
-        exit 0
-        ;;
     *"NEW_CHAIN_STARTER_RUN"*)
         if [ "$provider" = "codex" ]; then
             printf '%s\n' "{\"thread_id\":\"t-starter-$count\",\"last_agent_message\":\"FRESH_CHAIN_STARTED_OK\"}"
         else
             printf '%s\n' "{\"session_id\":\"s-starter-$count\",\"result\":\"FRESH_CHAIN_REVIEW_OK\"}"
+        fi
+        exit 0
+        ;;
+    *"FOLLOWUP_CROSS_CHAIN"*)
+        if [ "$provider" = "codex" ]; then
+            printf '%s\n' "{\"thread_id\":\"t-follow-$count\",\"last_agent_message\":\"FOLLOWUP_FINDING_ONE\"}"
+        else
+            printf '%s\n' "{\"session_id\":\"s-follow-$count\",\"result\":\"FOLLOWUP_FINDING_TWO\"}"
         fi
         exit 0
         ;;
