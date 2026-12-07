@@ -6,14 +6,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use desk_protocol::{FileAttachmentSource, ImageAttachmentSource, MessageAttachment};
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, Div, ElementId, FontWeight, Hsla, Image,
-    ImageFormat, MouseButton, Pixels, Point, Rgba, Stateful, Task, TextRun, UnderlineStyle,
-    Window, WrappedLine, div, prelude::*, px, rgb, rgba, size,
+    ImageFormat, MouseButton, Pixels, Point, Rgba, Stateful, Task, TextRun, UnderlineStyle, Window,
+    WrappedLine, div, prelude::*, px, rgb, rgba, size,
 };
 use unicode_width::UnicodeWidthChar;
 
 use crate::icons::{IconName, icon_svg};
 use crate::ime::{offset_from_utf16, utf16_len};
-use crate::theme::{ThemePalette, radius};
+use crate::theme::{ThemePalette, radius, space, type_scale};
 
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 pub const COMPOSER_MAX_HEIGHT_PX: f32 = 160.0;
@@ -70,21 +70,13 @@ impl CursorBlink {
         accessor(view).visible
     }
 
-    pub fn touch<V: 'static>(
-        view: &mut V,
-        accessor: fn(&mut V) -> &mut Self,
-        cx: &mut Context<V>,
-    ) {
+    pub fn touch<V: 'static>(view: &mut V, accessor: fn(&mut V) -> &mut Self, cx: &mut Context<V>) {
         if accessor(view).active {
             Self::arm(view, accessor, cx);
         }
     }
 
-    fn arm<V: 'static>(
-        view: &mut V,
-        accessor: fn(&mut V) -> &mut Self,
-        cx: &mut Context<V>,
-    ) {
+    fn arm<V: 'static>(view: &mut V, accessor: fn(&mut V) -> &mut Self, cx: &mut Context<V>) {
         let state = accessor(view);
         state.active = true;
         state.visible = true;
@@ -181,9 +173,7 @@ impl ComposerBuffer {
     }
 
     pub fn marked_text_range_utf16(&self) -> Option<Range<usize>> {
-        self.marked_range
-            .as_ref()
-            .map(|r| self.range_to_utf16(r))
+        self.marked_range.as_ref().map(|r| self.range_to_utf16(r))
     }
 
     pub fn unmark_text(&mut self) {
@@ -475,8 +465,12 @@ impl ComposerBuffer {
     }
 
     pub fn selected_text(&self) -> Option<String> {
-        let start = self.text.floor_char_boundary(self.selected_range.start.min(self.text.len()));
-        let end = self.text.floor_char_boundary(self.selected_range.end.min(self.text.len()));
+        let start = self
+            .text
+            .floor_char_boundary(self.selected_range.start.min(self.text.len()));
+        let end = self
+            .text
+            .floor_char_boundary(self.selected_range.end.min(self.text.len()));
         if start >= end {
             None
         } else {
@@ -530,7 +524,10 @@ impl ComposerBuffer {
     pub fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
         let total = utf16_len(&self.text);
         let start = offset_from_utf16(&self.text, range_utf16.start.min(total));
-        let end = offset_from_utf16(&self.text, range_utf16.end.min(total).max(range_utf16.start.min(total)));
+        let end = offset_from_utf16(
+            &self.text,
+            range_utf16.end.min(total).max(range_utf16.start.min(total)),
+        );
         start..end
     }
 
@@ -582,7 +579,12 @@ fn next_char_boundary(s: &str, offset: usize) -> usize {
     if clamped >= s.len() {
         return s.len();
     }
-    clamped + s[clamped..].chars().next().map(|c| c.len_utf8()).unwrap_or(0)
+    clamped
+        + s[clamped..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(0)
 }
 
 fn nth_char_byte_offset(text: &str, line_start: usize, line_end: usize, col_chars: usize) -> usize {
@@ -789,7 +791,10 @@ pub fn hit_test_wrapped_lines(
             let local = line
                 .closest_index_for_position(gpui::point(rel_x, rel_y), line_height)
                 .unwrap_or_else(|ix| ix);
-            return floor_char_boundary(text, (byte_offset + local.min(segment.len())).min(text.len()));
+            return floor_char_boundary(
+                text,
+                (byte_offset + local.min(segment.len())).min(text.len()),
+            );
         }
         y += height;
         byte_offset += segment.len() + 1;
@@ -995,7 +1000,8 @@ pub fn paint_wrapped_selection(
                     .position_for_index(local_end, line_height)
                     .unwrap_or_else(|| gpui::point(max_line_w, line_sz.height - line_height));
 
-                let row_start = (f32::from(p0.y) / f32::from(line_height).max(1.0)).round() as usize;
+                let row_start =
+                    (f32::from(p0.y) / f32::from(line_height).max(1.0)).round() as usize;
                 let row_end = (f32::from(p1.y) / f32::from(line_height).max(1.0)).round() as usize;
 
                 if row_start == row_end {
@@ -1264,7 +1270,9 @@ pub fn clipboard_item_images(item: &ClipboardItem) -> Vec<Image> {
         .collect()
 }
 
-fn clipboard_image_format_meta(format: ImageFormat) -> (&'static str, &'static str, ComposerAttachmentKind) {
+fn clipboard_image_format_meta(
+    format: ImageFormat,
+) -> (&'static str, &'static str, ComposerAttachmentKind) {
     match format {
         ImageFormat::Png => ("png", "image/png", ComposerAttachmentKind::Image),
         ImageFormat::Jpeg => ("jpg", "image/jpeg", ComposerAttachmentKind::Image),
@@ -1291,7 +1299,10 @@ fn is_clipboard_temp_file_in_dir(path: &Path, dir: &Path) -> bool {
     if path.starts_with(dir) {
         return true;
     }
-    match (std::fs::canonicalize(dir), path.parent().and_then(|p| std::fs::canonicalize(p).ok())) {
+    match (
+        std::fs::canonicalize(dir),
+        path.parent().and_then(|p| std::fs::canonicalize(p).ok()),
+    ) {
         (Ok(canon_dir), Some(canon_parent)) => canon_parent == canon_dir,
         _ => false,
     }
@@ -1356,7 +1367,9 @@ fn ensure_secure_clipboard_dir(dir: &Path) -> Result<(), String> {
                 .map_err(|e| format!("클립보드 이미지 저장 폴더를 만들지 못했습니다: {e}"))?;
         }
         Err(err) => {
-            return Err(format!("클립보드 이미지 저장 폴더를 확인하지 못했습니다: {err}"));
+            return Err(format!(
+                "클립보드 이미지 저장 폴더를 확인하지 못했습니다: {err}"
+            ));
         }
     }
     let meta = std::fs::symlink_metadata(dir)
@@ -1537,7 +1550,9 @@ pub fn add_composer_attachments(
                 if existing.iter().any(|item| item.path == att.path) {
                     continue;
                 }
-                if current_total.saturating_add(att.size_bytes) > MAX_COMPOSER_TOTAL_ATTACHMENT_BYTES {
+                if current_total.saturating_add(att.size_bytes)
+                    > MAX_COMPOSER_TOTAL_ATTACHMENT_BYTES
+                {
                     errors.push(format!(
                         "첨부 파일 합계는 12MB 이하만 가능합니다: {}",
                         att.name
@@ -1793,13 +1808,13 @@ pub fn render_attachment_chips(
     }
     let mut strip = div()
         .w_full()
-        .px(px(12.0))
-        .pt(px(10.0))
-        .pb(px(2.0))
+        .px(px(space::S3U))
+        .pt(px(space::S2_5U))
+        .pb(px(space::S0_5U))
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(px(6.0));
+        .gap(px(space::S1_5U));
 
     for (idx, att) in attachments.iter().enumerate() {
         let remove_path = att.path.clone();
@@ -1815,11 +1830,11 @@ pub fn render_attachment_chips(
             };
             div()
                 .flex_shrink_0()
-                .px(px(5.0))
-                .py(px(1.5))
+                .px(px(space::legacy::PX5))
+                .py(px(space::legacy::PX1_5))
                 .rounded(px(radius::XS))
                 .bg(palette.tint_bg(accent))
-                .text_size(px(9.5))
+                .text_size(px(type_scale::legacy::T9_5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(accent))
                 .child(badge_label)
@@ -1840,20 +1855,20 @@ pub fn render_attachment_chips(
             .id((id_prefix, idx))
             .max_w(px(260.0))
             .overflow_hidden()
-            .px(px(8.0))
-            .py(px(4.5))
+            .px(px(space::S2U))
+            .py(px(space::legacy::PX4_5))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
             .border_1()
             .border_color(rgba(palette.line2))
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(kind_badge)
             .child(
                 div()
                     .overflow_hidden()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg))
                     .whitespace_nowrap()
@@ -1863,7 +1878,7 @@ pub fn render_attachment_chips(
                 div()
                     .flex_shrink_0()
                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(10.0))
+                    .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.fg4))
                     .whitespace_nowrap()
                     .child(format_attachment_size(att.size_bytes)),
@@ -1910,16 +1925,16 @@ pub fn render_attach_button(
     let shortcut = crate::theme::SHORTCUT_ATTACH_HINT;
     let mut btn = div()
         .id(id)
-        .px(px(8.0))
-        .py(px(3.0))
+        .px(px(space::S2U))
+        .py(px(space::legacy::PX3))
         .rounded(px(radius::SM))
         .bg(rgb(palette.s2))
         .border_1()
         .border_color(rgba(palette.line2))
         .flex()
         .items_center()
-        .gap(px(5.0))
-        .text_size(px(11.0))
+        .gap(px(space::legacy::PX5))
+        .text_size(px(type_scale::XS2))
         .font_weight(FontWeight::MEDIUM)
         .text_color(if disabled {
             rgb(palette.fg4)
@@ -1930,17 +1945,13 @@ pub fn render_attach_button(
         .child(icon_svg(
             IconName::Plus,
             12.0,
-            Hsla::from(rgb(if disabled {
-                palette.fg4
-            } else {
-                palette.fg2
-            })),
+            Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg2 })),
         ))
         .child("파일 추가")
         .child(
             div()
                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(9.5))
+                .text_size(px(type_scale::legacy::T9_5))
                 .text_color(rgb(palette.fg4))
                 .child(shortcut),
         );
@@ -2052,7 +2063,8 @@ mod tests {
         assert!(row_end >= 2);
         assert!(col_end <= 24);
 
-        let long_ko = "안녕하세요입력창이오른쪽테두리를넘어가지않도록자동줄바꿈이정확하게동작해야합니다";
+        let long_ko =
+            "안녕하세요입력창이오른쪽테두리를넘어가지않도록자동줄바꿈이정확하게동작해야합니다";
         let ko_rows = measure_soft_wrapped_rows(long_ko, 20);
         assert!(ko_rows >= 4);
         let (ko_row, ko_col) = compute_soft_wrapped_caret_coords(long_ko, long_ko.len(), 20);
@@ -2092,7 +2104,12 @@ mod tests {
         let mut pending = Vec::new();
         let (added, errs) = add_composer_attachments(
             &mut pending,
-            &[png_path.clone(), txt_path.clone(), png_path.clone(), dir.clone()],
+            &[
+                png_path.clone(),
+                txt_path.clone(),
+                png_path.clone(),
+                dir.clone(),
+            ],
         );
         assert_eq!(added, 2);
         assert_eq!(pending.len(), 2);
@@ -2108,7 +2125,10 @@ mod tests {
         assert_eq!(wire_json[0]["type"], "image");
         assert_eq!(wire_json[0]["mediaType"], "image/png");
         assert_eq!(wire_json[0]["source"]["type"], "base64");
-        assert_eq!(wire_json[0]["source"]["data"], encode_base64(&[0x89, b'P', b'N', b'G']));
+        assert_eq!(
+            wire_json[0]["source"]["data"],
+            encode_base64(&[0x89, b'P', b'N', b'G'])
+        );
         assert_eq!(wire_json[1]["type"], "file");
         assert_eq!(wire_json[1]["path"], "notes.txt");
         assert_eq!(wire_json[1]["source"]["type"], "base64");
@@ -2270,7 +2290,9 @@ mod tests {
         }
 
         let mp4_path = dir.join("demo.mp4");
-        let mp4_bytes = [0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2'];
+        let mp4_bytes = [
+            0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2',
+        ];
         std::fs::write(&mp4_path, mp4_bytes).unwrap();
         let mut mp4_pending = Vec::new();
         let (added_mp4, errs_mp4) = add_composer_attachments(&mut mp4_pending, &[mp4_path]);
@@ -2297,7 +2319,11 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].kind, ComposerAttachmentKind::Image);
         assert_eq!(pending[0].media_type, "image/png");
-        assert!(pending[0].path.starts_with(std::fs::canonicalize(&dir).unwrap()));
+        assert!(
+            pending[0]
+                .path
+                .starts_with(std::fs::canonicalize(&dir).unwrap())
+        );
 
         let wire = build_protocol_attachments(&pending).unwrap();
         assert_eq!(wire.len(), 1);
@@ -2325,10 +2351,8 @@ mod tests {
         std::fs::write(&five_mb_c, &five_mb_payload).unwrap();
 
         let mut total_check = Vec::new();
-        let (added_total, errs_total) = add_composer_attachments(
-            &mut total_check,
-            &[five_mb_a, five_mb_b, five_mb_c],
-        );
+        let (added_total, errs_total) =
+            add_composer_attachments(&mut total_check, &[five_mb_a, five_mb_b, five_mb_c]);
         assert_eq!(added_total, 2);
         assert_eq!(errs_total.len(), 1);
         assert!(errs_total[0].contains("12MB"));
@@ -2396,7 +2420,10 @@ mod tests {
         assert!(errs_real_clip.is_empty());
         let clip_temp_path = real_clip_pending[0].path.clone();
         assert!(clip_temp_path.exists());
-        assert!(remove_composer_attachment(&mut real_clip_pending, &clip_temp_path));
+        assert!(remove_composer_attachment(
+            &mut real_clip_pending,
+            &clip_temp_path
+        ));
         assert!(!clip_temp_path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2490,7 +2517,10 @@ mod tests {
 
         let line2_pos = sample.find("AgentFlow").unwrap();
         drag.begin_click(&mut buf, line2_pos, 3, false);
-        assert_eq!(buf.selected_text().as_deref(), Some("Second line AgentFlow"));
+        assert_eq!(
+            buf.selected_text().as_deref(),
+            Some("Second line AgentFlow")
+        );
         drag.end_drag();
 
         buf.set_cursor_utf8(sample.find("복사").unwrap());
@@ -2535,6 +2565,9 @@ mod tests {
         assert_eq!(word_range_at_utf8(empty_first, 0), 0..0);
         let double_nl = "첫줄\n\n   셋째";
         let empty_mid_nl = double_nl.find("\n\n").unwrap() + 1;
-        assert_eq!(word_range_at_utf8(double_nl, empty_mid_nl), empty_mid_nl..empty_mid_nl);
+        assert_eq!(
+            word_range_at_utf8(double_nl, empty_mid_nl),
+            empty_mid_nl..empty_mid_nl
+        );
     }
 }
