@@ -460,6 +460,22 @@ exit 1
     assert_eq!(canonical_pr_view["projectId"], proj.id);
     assert_eq!(canonical_pr_view["id"], expected_pr_id);
 
+    let (st, encoded_pr_view) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/prs/{}%3A7", proj.id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{encoded_pr_view}");
+    assert_eq!(encoded_pr_view["projectId"], proj.id);
+    assert_eq!(encoded_pr_view["id"], expected_pr_id);
+
+    let (st, invalid_pct_pr) = http_req(port, token, Method::GET, "/api/prs/bad%ZZ", None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{invalid_pct_pr}");
+    assert_eq!(invalid_pct_pr["error"]["code"], "invalid_request");
+
     let (st, single_slash_pr) =
         http_req(port, token, Method::GET, "/api/prs/wrong-project/7", None).await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{single_slash_pr}");
@@ -517,18 +533,18 @@ exit 1
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_sha}");
 
-    for stale_body in [
-        json!({ "method": "squash", "sha": "stale00001111" }),
-        json!({ "method": "squash", "headSha": "stale00002222" }),
+    for (merge_path, stale_body) in [
+        (
+            format!("/api/prs/{}:7/merge", proj.id),
+            json!({ "method": "squash", "sha": "stale00001111" }),
+        ),
+        (
+            format!("/api/prs/{}%3A7/merge", proj.id),
+            json!({ "method": "squash", "headSha": "stale00002222" }),
+        ),
     ] {
-        let (st, stale_resp) = http_req(
-            port,
-            token,
-            Method::POST,
-            &format!("/api/prs/{}:7/merge", proj.id),
-            Some(stale_body),
-        )
-        .await;
+        let (st, stale_resp) =
+            http_req(port, token, Method::POST, &merge_path, Some(stale_body)).await;
         assert_eq!(st, StatusCode::CONFLICT, "{stale_resp}");
         assert_eq!(
             stale_resp["error"]["code"], "head_sha_mismatch",
@@ -760,7 +776,7 @@ exit 1
         port,
         token,
         Method::POST,
-        &format!("/api/prs/{}:5/merge", proj.id),
+        &format!("/api/prs/{}%3A5/merge", proj.id),
         Some(json!({ "method": "merge", "headSha": "expected-live-sha" })),
     )
     .await;
