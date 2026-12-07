@@ -897,7 +897,8 @@ async fn g05_g59_manual_overlap_conflict_and_cancel_stops_session_turn_regressio
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{run2}");
-    let run2_id = run2["id"].as_str().expect("run2_id").to_string();
+    assert_eq!(run2["status"], "started");
+    let run2_id = run2["run"]["id"].as_str().expect("run2_id").to_string();
     let sid2 = run2["sessionId"].as_str().expect("sid2").to_string();
     let (st, cancelled2) = send_req(
         port,
