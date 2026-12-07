@@ -31,6 +31,9 @@ pub fn collect_repo_calls(repo_root: &Path) -> Result<Vec<ClientHttpCall>, Strin
     rust_files.sort();
     for abs_path in rust_files {
         let rel = repo_relative(repo_root, &abs_path);
+        if is_skipped_rust_path(&rel) {
+            continue;
+        }
         let src =
             fs::read_to_string(&abs_path).map_err(|err| format!("failed to read {rel}: {err}"))?;
         let extracted = extract_rust_calls(&src, &rel)?;
@@ -55,6 +58,63 @@ pub fn collect_repo_calls(repo_root: &Path) -> Result<Vec<ClientHttpCall>, Strin
     }
 
     Ok(dedup_calls(calls))
+}
+
+pub fn collect_client_capability_guards(
+    repo_root: &Path,
+    client: &str,
+) -> Result<BTreeSet<String>, String> {
+    match client {
+        "gpui" => {
+            let mut rust_files = Vec::new();
+            collect_files_with_ext(
+                &repo_root.join("experiments/desk-gpui/crates/desk-gpui/src"),
+                &["rs"],
+                &mut rust_files,
+            )?;
+            rust_files.sort();
+            let mut guards = BTreeSet::new();
+            for abs_path in rust_files {
+                let rel = repo_relative(repo_root, &abs_path);
+                if is_skipped_rust_path(&rel) {
+                    continue;
+                }
+                let src = fs::read_to_string(&abs_path)
+                    .map_err(|err| format!("failed to read {rel}: {err}"))?;
+                extract_gpui_guards_from_src(&src, &rel, &mut guards)?;
+            }
+            Ok(guards)
+        }
+        "web" => {
+            let mut ts_files = Vec::new();
+            collect_files_with_ext(
+                &repo_root.join("app/apps/web/src"),
+                &["ts", "tsx"],
+                &mut ts_files,
+            )?;
+            ts_files.sort();
+            let mut guards = BTreeSet::new();
+            for abs_path in ts_files {
+                let rel = repo_relative(repo_root, &abs_path);
+                if is_skipped_web_path(&rel) {
+                    continue;
+                }
+                let src = fs::read_to_string(&abs_path)
+                    .map_err(|err| format!("failed to read {rel}: {err}"))?;
+                extract_web_guards_from_src(&src, &mut guards);
+            }
+            Ok(guards)
+        }
+        _ => Ok(BTreeSet::new()),
+    }
+}
+
+pub fn is_skipped_rust_path(rel: &str) -> bool {
+    rel.ends_with("_tests.rs")
+        || rel.ends_with("_test.rs")
+        || rel.ends_with("/selftest.rs")
+        || rel.contains("/tests/")
+        || rel.contains("/gallery/")
 }
 
 fn is_skipped_web_path(rel: &str) -> bool {
@@ -209,13 +269,15 @@ fn replace_braced_placeholders(input: &str) -> String {
     out
 }
 
-fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+fn has_test_or_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        if !attr.path().is_ident("cfg") {
-            return false;
+        if attr.path().is_ident("cfg") {
+            return quote_tokens(attr).contains("test");
         }
-        let tokens = quote_tokens(attr);
-        tokens.contains("test")
+        attr.path()
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "test")
     })
 }
 
@@ -229,16 +291,34 @@ fn quote_tokens(meta: &syn::Attribute) -> String {
 pub fn extract_rust_calls(src: &str, source_file: &str) -> Result<Vec<ClientHttpCall>, String> {
     let file = syn::parse_file(src)
         .map_err(|err| format!("failed to parse rust file {source_file}: {err}"))?;
+    let consts = collect_rust_consts(&file.items);
     let mut visitor = RustFileVisitor {
         source_file: source_file.to_string(),
+        consts,
         calls: Vec::new(),
     };
     visitor.visit_file(&file);
     Ok(visitor.calls)
 }
 
+fn collect_rust_consts(items: &[Item]) -> BTreeMap<String, Vec<String>> {
+    let mut map = BTreeMap::new();
+    for item in items {
+        if let Item::Const(ic) = item
+            && !has_test_or_cfg_test_attr(&ic.attrs)
+            && let Expr::Lit(ExprLit {
+                lit: Lit::Str(lit), ..
+            }) = ic.expr.as_ref()
+        {
+            map.insert(ic.ident.to_string(), vec![lit.value()]);
+        }
+    }
+    map
+}
+
 struct RustFileVisitor {
     source_file: String,
+    consts: BTreeMap<String, Vec<String>>,
     calls: Vec<ClientHttpCall>,
 }
 
@@ -246,28 +326,28 @@ impl<'ast> Visit<'ast> for RustFileVisitor {
     fn visit_item(&mut self, item: &'ast Item) {
         match item {
             Item::Mod(item_mod) => {
-                if has_cfg_test_attr(&item_mod.attrs) {
+                if has_test_or_cfg_test_attr(&item_mod.attrs) {
                     return;
                 }
                 visit::visit_item_mod(self, item_mod);
             }
             Item::Fn(item_fn) => {
-                if has_cfg_test_attr(&item_fn.attrs) {
+                if has_test_or_cfg_test_attr(&item_fn.attrs) {
                     return;
                 }
-                let mut fn_visitor = RustFnVisitor::new(&self.source_file);
+                let mut fn_visitor = RustFnVisitor::new(&self.source_file, &self.consts);
                 fn_visitor.visit_block(&item_fn.block);
                 self.calls.extend(fn_visitor.calls);
             }
             Item::Impl(item_impl) => {
-                if has_cfg_test_attr(&item_impl.attrs) {
+                if has_test_or_cfg_test_attr(&item_impl.attrs) {
                     return;
                 }
                 for impl_item in &item_impl.items {
                     if let syn::ImplItem::Fn(method) = impl_item
-                        && !has_cfg_test_attr(&method.attrs)
+                        && !has_test_or_cfg_test_attr(&method.attrs)
                     {
-                        let mut fn_visitor = RustFnVisitor::new(&self.source_file);
+                        let mut fn_visitor = RustFnVisitor::new(&self.source_file, &self.consts);
                         fn_visitor.visit_block(&method.block);
                         self.calls.extend(fn_visitor.calls);
                     }
@@ -282,15 +362,17 @@ struct RustFnVisitor {
     source_file: String,
     env: BTreeMap<String, Vec<String>>,
     methods_env: BTreeMap<String, Vec<String>>,
+    segs_aliases: BTreeMap<String, String>,
     calls: Vec<ClientHttpCall>,
 }
 
 impl RustFnVisitor {
-    fn new(source_file: &str) -> Self {
+    fn new(source_file: &str, consts: &BTreeMap<String, Vec<String>>) -> Self {
         Self {
             source_file: source_file.to_string(),
-            env: BTreeMap::new(),
+            env: consts.clone(),
             methods_env: BTreeMap::new(),
+            segs_aliases: BTreeMap::new(),
             calls: Vec::new(),
         }
     }
@@ -493,9 +575,110 @@ impl RustFnVisitor {
     fn resolve_method_call_paths(&self, mc: &ExprMethodCall) -> Vec<String> {
         let name = mc.method.to_string();
         match name.as_str() {
-            "http_url" | "genui_url" | "url_with_optional_project" => {
+            "http_url" | "genui_url" | "url_with_optional_project" | "join" => {
                 if let Some(arg) = mc.args.first() {
                     return self.resolve_paths(arg);
+                }
+                Vec::new()
+            }
+            "session_url" => {
+                let tail_vals = mc
+                    .args
+                    .iter()
+                    .nth(1)
+                    .map(|a| self.resolve_paths(a))
+                    .unwrap_or_default();
+                if tail_vals.is_empty() {
+                    vec!["api/sessions/{param}/{param}".to_string()]
+                } else {
+                    tail_vals
+                        .into_iter()
+                        .map(|t| format!("api/sessions/{{param}}/{}", t.trim_start_matches('/')))
+                        .collect()
+                }
+            }
+            "account_url" => {
+                let suffix = mc.args.iter().nth(1);
+                match suffix {
+                    Some(Expr::Path(p)) if p.path.is_ident("None") => {
+                        vec!["api/provider-accounts/{param}".to_string()]
+                    }
+                    Some(Expr::Call(ec)) if is_some_call(ec) => {
+                        let inner = ec
+                            .args
+                            .first()
+                            .map(|a| self.resolve_paths(a))
+                            .unwrap_or_default();
+                        if inner.is_empty() {
+                            vec!["api/provider-accounts/{param}/{param}".to_string()]
+                        } else {
+                            inner
+                                .into_iter()
+                                .map(|tail| {
+                                    format!(
+                                        "api/provider-accounts/{{param}}/{}",
+                                        tail.trim_start_matches('/')
+                                    )
+                                })
+                                .collect()
+                        }
+                    }
+                    _ => vec!["api/provider-accounts/{param}".to_string()],
+                }
+            }
+            "setup_login_url" => vec!["api/setup/login/{param}".to_string()],
+            "qa_request_url" => {
+                let mut base = "api/qa/requests/{param}".to_string();
+                if let Some(tail_arg) = mc.args.iter().nth(1)
+                    && let Some(tail_segs) = extract_str_slice_literal(tail_arg)
+                {
+                    for seg in tail_segs {
+                        base.push('/');
+                        base.push_str(&seg);
+                    }
+                }
+                vec![base]
+            }
+            "browser_url" => {
+                let mut base = "api/qa/browser/sessions/{param}".to_string();
+                if let Some(tail_arg) = mc.args.iter().nth(1)
+                    && let Some(tail_segs) = extract_str_slice_literal(tail_arg)
+                {
+                    for seg in tail_segs {
+                        base.push('/');
+                        base.push_str(&seg);
+                    }
+                }
+                vec![base]
+            }
+            "mobile_url" => {
+                let action_vals = mc
+                    .args
+                    .iter()
+                    .nth(2)
+                    .map(|a| self.resolve_paths(a))
+                    .unwrap_or_default();
+                if action_vals.is_empty() {
+                    vec!["api/qa/mobile/devices/{param}/{param}/{param}".to_string()]
+                } else {
+                    action_vals
+                        .into_iter()
+                        .map(|a| {
+                            format!(
+                                "api/qa/mobile/devices/{{param}}/{{param}}/{}",
+                                a.trim_start_matches('/')
+                            )
+                        })
+                        .collect()
+                }
+            }
+            "qa_browser_url" => {
+                if let Some(base_arg) = mc.args.first() {
+                    return self
+                        .resolve_paths(base_arg)
+                        .into_iter()
+                        .map(|b| format!("{}/{{param}}", b.trim_end_matches('/')))
+                        .collect();
                 }
                 Vec::new()
             }
@@ -570,6 +753,14 @@ impl RustFnVisitor {
                             }
                         }
                         cursor = &mc.receiver;
+                        if let Expr::Path(ep) = cursor
+                            && let Some(alias) = ep.path.get_ident()
+                            && let Some(url_var) =
+                                self.segs_aliases.get(&alias.to_string()).cloned()
+                        {
+                            self.append_segments_to_var(&url_var, &mut pushes);
+                            return;
+                        }
                     } else if m == "extend" {
                         if let Some(arg) = mc.args.first()
                             && let Expr::Reference(r) = arg
@@ -598,15 +789,8 @@ impl RustFnVisitor {
                             if let Expr::Path(ep) = cursor
                                 && let Some(ident) = ep.path.get_ident()
                             {
-                                pushes.reverse();
-                                let suffix = pushes.join("/");
-                                let entry = self.env.entry(ident.to_string()).or_default();
-                                for base in entry.iter_mut() {
-                                    if !suffix.is_empty() {
-                                        let clean_base = base.trim_end_matches('/');
-                                        *base = format!("{clean_base}/{suffix}");
-                                    }
-                                }
+                                let url_var = ident.to_string();
+                                self.append_segments_to_var(&url_var, &mut pushes);
                             }
                             return;
                         }
@@ -619,6 +803,18 @@ impl RustFnVisitor {
         }
     }
 
+    fn append_segments_to_var(&mut self, url_var: &str, pushes: &mut [String]) {
+        pushes.reverse();
+        let suffix = pushes.join("/");
+        let entry = self.env.entry(url_var.to_string()).or_default();
+        for base in entry.iter_mut() {
+            if !suffix.is_empty() {
+                let clean_base = base.trim_end_matches('/');
+                *base = format!("{clean_base}/{suffix}");
+            }
+        }
+    }
+
     fn handle_let(&mut self, local: &Local) {
         let Some(init) = &local.init else {
             return;
@@ -626,6 +822,10 @@ impl RustFnVisitor {
         let Some(ident) = extract_pat_ident(&local.pat) else {
             return;
         };
+        if let Some(url_var) = extract_path_segments_mut_target(&init.expr) {
+            self.segs_aliases.insert(ident, url_var);
+            return;
+        }
         if let Some((target_var, action_lits)) = extract_matches_macro_literals(&init.expr) {
             self.env.insert(target_var, action_lits);
         }
@@ -644,7 +844,9 @@ impl RustFnVisitor {
         let line = mc.span().start().line;
         match method_name.as_str() {
             "authorized_request"
+            | "authorized_stream_request"
             | "bots_send_json"
+            | "network_send_json"
             | "genui_send_json"
             | "send_agent_config_url" => {
                 if let (Some(m_arg), Some(u_arg)) = (mc.args.iter().next(), mc.args.iter().nth(1)) {
@@ -739,6 +941,47 @@ impl<'ast> Visit<'ast> for RustFnVisitor {
     fn visit_expr_method_call(&mut self, mc: &'ast ExprMethodCall) {
         self.inspect_send_call(mc);
         visit::visit_expr_method_call(self, mc);
+    }
+
+    fn visit_expr_call(&mut self, ec: &'ast ExprCall) {
+        if let Expr::Path(ep) = ec.func.as_ref()
+            && ep
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "get_unauthenticated_json")
+            && let Some(u_arg) = ec.args.iter().nth(1)
+        {
+            let paths = self.resolve_paths(u_arg);
+            if !paths.is_empty() {
+                self.record_call(ec.span().start().line, vec!["GET".to_string()], paths);
+            }
+        }
+        visit::visit_expr_call(self, ec);
+    }
+}
+
+fn extract_path_segments_mut_target(expr: &Expr) -> Option<String> {
+    let mut cursor = expr;
+    loop {
+        match cursor {
+            Expr::Try(t) => cursor = &t.expr,
+            Expr::Paren(p) => cursor = &p.expr,
+            Expr::MethodCall(mc) => {
+                let m = mc.method.to_string();
+                if m == "path_segments_mut" {
+                    if let Expr::Path(ep) = mc.receiver.as_ref() {
+                        return ep.path.get_ident().map(|i| i.to_string());
+                    }
+                    return None;
+                } else if matches!(m.as_str(), "map_err" | "expect" | "unwrap") {
+                    cursor = &mc.receiver;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -890,15 +1133,61 @@ pub fn extract_web_calls(src: &str, source_file: &str) -> Vec<ClientHttpCall> {
     let has_fetcher = uses_fetcher_api(src);
     let helper_prefixes = collect_ts_prefix_helpers(&tokens);
     let fetch_wrappers = collect_ts_fetch_wrappers(&tokens, &helper_prefixes);
+    let fetcher_pass_wrappers = if has_fetcher {
+        collect_ts_fetcher_pass_wrappers(&tokens)
+    } else {
+        BTreeSet::new()
+    };
     let mut calls = Vec::new();
     let mut i = 0usize;
     while i < tokens.len() {
         match &tokens[i] {
+            TsTok::Ident(kw, line)
+                if kw == "new"
+                    && i + 1 < tokens.len()
+                    && matches!(&tokens[i + 1], TsTok::Ident(cls, _) if cls == "EventSource") =>
+            {
+                if let Some((args, next_idx)) = read_call_args(&tokens, i + 2) {
+                    if let Some(url_toks) = args.first() {
+                        for path in eval_ts_path_expr(url_toks, &helper_prefixes, false) {
+                            if let Some(norm) = normalize_api_path(&path) {
+                                calls.push(ClientHttpCall {
+                                    client: "web".to_string(),
+                                    method: "GET".to_string(),
+                                    path: norm,
+                                    source_file: source_file.to_string(),
+                                    line: *line,
+                                });
+                            }
+                        }
+                    }
+                    i = next_idx;
+                    continue;
+                }
+            }
+            TsTok::Ident(name, line) if name == "afOp" || name == "executeAf" => {
+                if let Some((args, next_idx)) = read_call_args(&tokens, i + 1) {
+                    if let Some([TsTok::Str(op, _)]) = args.first().map(|v| v.as_slice())
+                        && let Some(norm) = normalize_api_path(&format!("/api/af/{op}"))
+                    {
+                        calls.push(ClientHttpCall {
+                            client: "web".to_string(),
+                            method: "POST".to_string(),
+                            path: norm,
+                            source_file: source_file.to_string(),
+                            line: *line,
+                        });
+                    }
+                    i = next_idx;
+                    continue;
+                }
+            }
             TsTok::Ident(name, line) if name == "fetch" => {
                 if let Some((args, next_idx)) = read_call_args(&tokens, i + 1) {
-                    if let Some(url_toks) = args.first()
-                        && !is_wrapper_forwarded_fetch(url_toks, &fetch_wrappers)
-                    {
+                    let inside_wrapper = fetch_wrappers
+                        .values()
+                        .any(|w| i >= w.body_start && i < w.body_end);
+                    if !inside_wrapper && let Some(url_toks) = args.first() {
                         let methods = args
                             .get(1)
                             .map(|init| extract_fetch_methods(init))
@@ -948,6 +1237,21 @@ pub fn extract_web_calls(src: &str, source_file: &str) -> Vec<ClientHttpCall> {
                             }
                         }
                     }
+                    i = next_idx;
+                    continue;
+                }
+            }
+            TsTok::Ident(name, line) if fetcher_pass_wrappers.contains(name) => {
+                let is_dot = i > 0 && matches!(tokens[i - 1], TsTok::Punct('.', _));
+                if !is_dot && let Some((args, next_idx)) = read_call_args(&tokens, i + 1) {
+                    extract_fetcher_call(
+                        "get",
+                        *line,
+                        &args,
+                        &helper_prefixes,
+                        source_file,
+                        &mut calls,
+                    );
                     i = next_idx;
                     continue;
                 }
@@ -1041,7 +1345,8 @@ struct TsPrefixHelper {
 #[derive(Debug, Clone)]
 struct TsFetchWrapper {
     prefix: String,
-    param_name: String,
+    body_start: usize,
+    body_end: usize,
 }
 
 fn collect_ts_prefix_helpers(tokens: &[TsTok]) -> BTreeMap<String, TsPrefixHelper> {
@@ -1051,22 +1356,157 @@ fn collect_ts_prefix_helpers(tokens: &[TsTok]) -> BTreeMap<String, TsPrefixHelpe
         if let (TsTok::Ident(kw, _), TsTok::Ident(var_name, _), TsTok::Punct('=', _)) =
             (&tokens[i], &tokens[i + 1], &tokens[i + 2])
             && kw == "const"
-            && let Some((rhs_start, param_count)) = find_arrow_body_or_direct(tokens, i + 3)
-            && let Some(helper) = extract_ts_prefix_rhs(&tokens[rhs_start], param_count)
+            && let Some((rhs_tokens, param_count)) = find_arrow_body_slice(tokens, i + 3)
+            && let Some(helper) = extract_ts_prefix_expr(rhs_tokens, param_count)
         {
             map.insert(var_name.clone(), helper);
+        } else if let (TsTok::Ident(kw, _), TsTok::Ident(fn_name, _)) = (&tokens[i], &tokens[i + 1])
+            && kw == "function"
+            && let Some(open_paren) = find_wrapper_params_start(tokens, i + 2)
+            && let Some((param_count, body_start)) =
+                read_fn_param_count_and_body(tokens, open_paren)
+            && let Some(body_end) = find_matching_brace(tokens, body_start)
+            && let Some(ret_slice) = find_single_return_slice(&tokens[body_start..body_end])
+            && let Some(helper) = extract_ts_prefix_expr(ret_slice, param_count)
+        {
+            map.insert(fn_name.clone(), helper);
         }
         i += 1;
     }
     map
 }
 
-fn find_arrow_body_or_direct(tokens: &[TsTok], idx: usize) -> Option<(usize, usize)> {
+fn collect_ts_fetcher_pass_wrappers(tokens: &[TsTok]) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    let mut i = 0usize;
+    while i + 3 < tokens.len() {
+        if let (TsTok::Ident(kw, _), TsTok::Ident(var_name, _), TsTok::Punct('=', _)) =
+            (&tokens[i], &tokens[i + 1], &tokens[i + 2])
+            && kw == "const"
+        {
+            let mut j = i + 3;
+            if matches!(&tokens[j], TsTok::Ident(a, _) if a == "async") {
+                j += 1;
+            }
+            if j < tokens.len()
+                && matches!(tokens[j], TsTok::Punct('(', _))
+                && let Some((first_param, body_start, body_end)) =
+                    read_arrow_first_param_and_body(tokens, j)
+            {
+                let body = &tokens[body_start..body_end];
+                let mut k = 0usize;
+                while k < body.len() {
+                    if let TsTok::Ident(fn_name, _) = &body[k]
+                        && is_fetcher_fn_name(fn_name)
+                        && let Some((args, _)) = read_call_args(body, k + 1)
+                        && let Some([TsTok::Ident(arg0, _)]) = args.first().map(|v| v.as_slice())
+                        && arg0 == &first_param
+                    {
+                        set.insert(var_name.clone());
+                        break;
+                    }
+                    k += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    set
+}
+
+fn read_arrow_first_param_and_body(
+    tokens: &[TsTok],
+    open_paren: usize,
+) -> Option<(String, usize, usize)> {
+    let mut param = None;
+    let mut depth = 1usize;
+    let mut i = open_paren + 1;
+    while i < tokens.len() && depth > 0 {
+        match &tokens[i] {
+            TsTok::Punct('(', _) => depth += 1,
+            TsTok::Punct(')', _) => {
+                depth -= 1;
+                if depth == 0 {
+                    i += 1;
+                    break;
+                }
+            }
+            TsTok::Ident(name, _) if param.is_none() && depth == 1 => {
+                param = Some(name.clone());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if i + 2 >= tokens.len()
+        || !matches!(tokens[i], TsTok::Punct('=', _))
+        || !matches!(tokens[i + 1], TsTok::Punct('>', _))
+    {
+        return None;
+    }
+    let body_start = i + 2;
+    if matches!(tokens[body_start], TsTok::Punct('{', _)) {
+        let body_end = find_matching_brace(tokens, body_start)?;
+        return param.map(|p| (p, body_start, body_end));
+    }
+    let mut body_end = body_start;
+    while body_end < tokens.len() && !matches!(tokens[body_end], TsTok::Punct(';', _)) {
+        body_end += 1;
+    }
+    param.map(|p| (p, body_start, body_end))
+}
+
+fn read_fn_param_count_and_body(tokens: &[TsTok], open_paren: usize) -> Option<(usize, usize)> {
+    let mut depth = 1usize;
+    let mut commas = 0usize;
+    let mut non_empty = false;
+    let mut i = open_paren + 1;
+    while i < tokens.len() && depth > 0 {
+        match &tokens[i] {
+            TsTok::Punct('(', _) => depth += 1,
+            TsTok::Punct(')', _) => {
+                depth -= 1;
+                if depth == 0 {
+                    i += 1;
+                    break;
+                }
+            }
+            TsTok::Punct(',', _) if depth == 1 => commas += 1,
+            _ => non_empty = true,
+        }
+        i += 1;
+    }
+    let param_count = if non_empty { commas + 1 } else { 0 };
+    while i < tokens.len() {
+        if matches!(tokens[i], TsTok::Punct('{', _)) {
+            return Some((param_count, i));
+        }
+        if matches!(tokens[i], TsTok::Punct(';', _)) {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_single_return_slice(body: &[TsTok]) -> Option<&[TsTok]> {
+    let ret_pos = body
+        .iter()
+        .position(|t| matches!(t, TsTok::Ident(k, _) if k == "return"))?;
+    let rest = &body[ret_pos + 1..];
+    let semi = rest
+        .iter()
+        .position(|t| matches!(t, TsTok::Punct(';', _)))
+        .unwrap_or(rest.len());
+    Some(&rest[..semi])
+}
+
+fn find_arrow_body_slice(tokens: &[TsTok], idx: usize) -> Option<(&[TsTok], usize)> {
     if idx >= tokens.len() {
         return None;
     }
     if matches!(tokens[idx], TsTok::Str(_, _) | TsTok::Template(_, _)) {
-        return Some((idx, 0));
+        return Some((&tokens[idx..idx + 1], 0));
     }
     if matches!(tokens[idx], TsTok::Punct('(', _)) {
         let mut depth = 1usize;
@@ -1087,10 +1527,93 @@ fn find_arrow_body_or_direct(tokens: &[TsTok], idx: usize) -> Option<(usize, usi
             && matches!(tokens[j], TsTok::Punct('=', _))
             && matches!(tokens[j + 1], TsTok::Punct('>', _))
         {
-            return Some((j + 2, param_count));
+            let body_start = j + 2;
+            if body_start < tokens.len() && matches!(tokens[body_start], TsTok::Punct('{', _)) {
+                return None;
+            }
+            let mut end = body_start;
+            let mut p = 0usize;
+            let mut br = 0usize;
+            while end < tokens.len() {
+                match tokens[end] {
+                    TsTok::Punct('(', _) => p += 1,
+                    TsTok::Punct(')', _) => {
+                        if p == 0 {
+                            break;
+                        }
+                        p -= 1;
+                    }
+                    TsTok::Punct('{', _) => br += 1,
+                    TsTok::Punct('}', _) => {
+                        if br == 0 {
+                            break;
+                        }
+                        br -= 1;
+                    }
+                    TsTok::Punct(';', _) if p == 0 && br == 0 => break,
+                    TsTok::Punct(',', _) if p == 0 && br == 0 => break,
+                    _ => {}
+                }
+                end += 1;
+            }
+            if end > body_start {
+                return Some((&tokens[body_start..end], param_count));
+            }
         }
     }
     None
+}
+
+fn extract_ts_prefix_expr(rhs: &[TsTok], param_count: usize) -> Option<TsPrefixHelper> {
+    if rhs.len() == 1 {
+        return extract_ts_prefix_rhs(&rhs[0], param_count);
+    }
+    let mut depth = 0usize;
+    let mut q_idx = None;
+    for (idx, tok) in rhs.iter().enumerate() {
+        match tok {
+            TsTok::Punct('(', _) | TsTok::Punct('[', _) | TsTok::Punct('{', _) => depth += 1,
+            TsTok::Punct(')', _) | TsTok::Punct(']', _) | TsTok::Punct('}', _) => {
+                depth = depth.saturating_sub(1);
+            }
+            TsTok::Punct('?', _) if depth == 0 => {
+                q_idx = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let q = q_idx?;
+    let mut colon_idx = None;
+    depth = 0;
+    for (idx, tok) in rhs[q + 1..].iter().enumerate() {
+        match tok {
+            TsTok::Punct('(', _) | TsTok::Punct('[', _) | TsTok::Punct('{', _) => depth += 1,
+            TsTok::Punct(')', _) | TsTok::Punct(']', _) | TsTok::Punct('}', _) => {
+                depth = depth.saturating_sub(1);
+            }
+            TsTok::Punct(':', _) if depth == 0 => {
+                colon_idx = Some(q + 1 + idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let c = colon_idx?;
+    let lhs_branch = &rhs[q + 1..c];
+    let rhs_branch = &rhs[c + 1..];
+    if lhs_branch.len() != 1 || rhs_branch.len() != 1 {
+        return None;
+    }
+    let lhs_helper = extract_ts_prefix_rhs(&lhs_branch[0], param_count)?;
+    let rhs_helper = extract_ts_prefix_rhs(&rhs_branch[0], param_count)?;
+    let mut combined = lhs_helper.base;
+    combined.extend(rhs_helper.base);
+    Some(TsPrefixHelper {
+        base: dedup_strings(combined),
+        with_extra_arg: None,
+        param_count,
+    })
 }
 
 fn extract_ts_prefix_rhs(tok: &TsTok, param_count: usize) -> Option<TsPrefixHelper> {
@@ -1156,7 +1679,8 @@ fn collect_ts_fetch_wrappers(
                         fn_name.clone(),
                         TsFetchWrapper {
                             prefix,
-                            param_name: first_param.clone(),
+                            body_start,
+                            body_end,
                         },
                     );
                     break;
@@ -1170,8 +1694,8 @@ fn collect_ts_fetch_wrappers(
 }
 
 fn find_wrapper_params_start(tokens: &[TsTok], mut idx: usize) -> Option<usize> {
-    if idx < tokens.len() && matches!(tokens[idx], TsTok::Ident(ref s, _) if s == "<") {
-        idx += 1;
+    if idx < tokens.len() && matches!(tokens[idx], TsTok::Punct('<', _)) {
+        idx = skip_ts_generics(tokens, idx)?;
     }
     while idx < tokens.len() {
         match tokens[idx] {
@@ -1239,21 +1763,15 @@ fn wrapper_template_prefix(
 ) -> Option<String> {
     let suffix = format!("${{{param_name}}}");
     let before = tpl.strip_suffix(&suffix)?;
+    if before.contains('?') {
+        return None;
+    }
     let expanded = expand_ts_template_multi(before, helpers);
     let prefix = expanded.into_iter().next()?;
+    if prefix == "ORIGIN" {
+        return Some(String::new());
+    }
     normalize_api_path(&prefix)
-}
-
-fn is_wrapper_forwarded_fetch(
-    url_toks: &[TsTok],
-    wrappers: &BTreeMap<String, TsFetchWrapper>,
-) -> bool {
-    let [TsTok::Template(tpl, _)] = url_toks else {
-        return false;
-    };
-    wrappers
-        .values()
-        .any(|w| tpl.ends_with(&format!("${{{}}}", w.param_name)))
 }
 
 fn eval_ts_path_expr(
@@ -1448,6 +1966,8 @@ fn expand_ts_template_multi(tpl: &str, helpers: &BTreeMap<String, TsPrefixHelper
                     &helper.base
                 };
                 results = cartesian_append(results, choices);
+            } else if let Some(helper) = helpers.get(trimmed) {
+                results = cartesian_append(results, &helper.base);
             } else if trimmed == "origin" || trimmed == "serverOrigin" || trimmed == "originBase" {
                 append_to_all(&mut results, "ORIGIN");
             } else if trimmed.starts_with("qs")
@@ -1522,7 +2042,33 @@ fn extract_method_literals(toks: &[TsTok]) -> Vec<String> {
     dedup_strings(out)
 }
 
-fn read_call_args(tokens: &[TsTok], open_idx: usize) -> Option<(Vec<Vec<TsTok>>, usize)> {
+fn skip_ts_generics(tokens: &[TsTok], lt_idx: usize) -> Option<usize> {
+    if lt_idx >= tokens.len() || !matches!(tokens[lt_idx], TsTok::Punct('<', _)) {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut i = lt_idx + 1;
+    while i < tokens.len() && depth > 0 {
+        match tokens[i] {
+            TsTok::Punct('<', _) => depth += 1,
+            TsTok::Punct('>', _) => {
+                let is_arrow = i > lt_idx + 1 && matches!(tokens[i - 1], TsTok::Punct('=', _));
+                if !is_arrow {
+                    depth -= 1;
+                }
+            }
+            TsTok::Punct(';', _) => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth == 0 { Some(i) } else { None }
+}
+
+fn read_call_args(tokens: &[TsTok], mut open_idx: usize) -> Option<(Vec<Vec<TsTok>>, usize)> {
+    if open_idx < tokens.len() && matches!(tokens[open_idx], TsTok::Punct('<', _)) {
+        open_idx = skip_ts_generics(tokens, open_idx)?;
+    }
     if open_idx >= tokens.len() || !matches!(tokens[open_idx], TsTok::Punct('(', _)) {
         return None;
     }
@@ -1636,7 +2182,19 @@ fn tokenize_ts(src: &str) -> Vec<TsTok> {
         }
         if matches!(
             b,
-            b'(' | b')' | b'{' | b'}' | b'[' | b']' | b',' | b'.' | b':' | b'=' | b'>' | b'?'
+            b'(' | b')'
+                | b'{'
+                | b'}'
+                | b'['
+                | b']'
+                | b','
+                | b'.'
+                | b':'
+                | b'='
+                | b'>'
+                | b'<'
+                | b'?'
+                | b';'
         ) {
             out.push(TsTok::Punct(b as char, line));
             i += 1;
@@ -1730,9 +2288,172 @@ fn read_template_literal(src: &str, idx: &mut usize, line: &mut usize) -> String
     out
 }
 
+pub fn extract_gpui_guards_from_src(
+    src: &str,
+    source_file: &str,
+    out: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let file = syn::parse_file(src)
+        .map_err(|err| format!("failed to parse rust file {source_file}: {err}"))?;
+    let mut visitor = GpuiGuardFileVisitor { guards: out };
+    visitor.visit_file(&file);
+    Ok(())
+}
+
+struct GpuiGuardFileVisitor<'a> {
+    guards: &'a mut BTreeSet<String>,
+}
+
+impl<'ast> Visit<'ast> for GpuiGuardFileVisitor<'_> {
+    fn visit_item(&mut self, item: &'ast Item) {
+        match item {
+            Item::Mod(item_mod) => {
+                if has_test_or_cfg_test_attr(&item_mod.attrs) {
+                    return;
+                }
+                visit::visit_item_mod(self, item_mod);
+            }
+            Item::Fn(item_fn) => {
+                if has_test_or_cfg_test_attr(&item_fn.attrs) {
+                    return;
+                }
+                let mut fn_v = GpuiGuardFnVisitor::default();
+                fn_v.visit_block(&item_fn.block);
+                if fn_v.has_capability_api {
+                    self.guards.extend(fn_v.ids);
+                }
+            }
+            Item::Impl(item_impl) => {
+                if has_test_or_cfg_test_attr(&item_impl.attrs) {
+                    return;
+                }
+                for impl_item in &item_impl.items {
+                    if let syn::ImplItem::Fn(method) = impl_item
+                        && !has_test_or_cfg_test_attr(&method.attrs)
+                    {
+                        let mut fn_v = GpuiGuardFnVisitor::default();
+                        fn_v.visit_block(&method.block);
+                        if fn_v.has_capability_api {
+                            self.guards.extend(fn_v.ids);
+                        }
+                    }
+                }
+            }
+            _ => visit::visit_item(self, item),
+        }
+    }
+}
+
+#[derive(Default)]
+struct GpuiGuardFnVisitor {
+    has_capability_api: bool,
+    ids: Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for GpuiGuardFnVisitor {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        match expr {
+            Expr::Field(ef) => {
+                if let syn::Member::Named(ident) = &ef.member
+                    && ident == "capabilities"
+                {
+                    self.has_capability_api = true;
+                }
+            }
+            Expr::MethodCall(mc) => {
+                let name = mc.method.to_string();
+                if name.contains("capability") || name == "capabilities" {
+                    self.has_capability_api = true;
+                }
+            }
+            Expr::Path(ep) => {
+                let segs: Vec<String> = ep
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
+                if segs.len() >= 2 && segs[segs.len() - 2] == "CapabilityId" {
+                    self.ids
+                        .push(format!("CapabilityId::{}", segs[segs.len() - 1]));
+                }
+                if segs.iter().any(|s| {
+                    s == "CapabilityState"
+                        || s == "capabilities"
+                        || s.starts_with("capability_")
+                        || s.ends_with("_capability")
+                }) {
+                    self.has_capability_api = true;
+                }
+            }
+            _ => {}
+        }
+        visit::visit_expr(self, expr);
+    }
+}
+
+pub fn extract_web_guards_from_src(src: &str, out: &mut BTreeSet<String>) {
+    let tokens = tokenize_ts(src);
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if let TsTok::Ident(name, _) = &tokens[i] {
+            if name == "capabilityState"
+                && let Some((args, next_idx)) = read_call_args(&tokens, i + 1)
+            {
+                if let Some([TsTok::Str(cap_id, _)]) = args.get(1).map(|v| v.as_slice()) {
+                    out.insert(cap_id.clone());
+                }
+                i = next_idx;
+                continue;
+            }
+            if name == "capabilities"
+                && let Some((cap_id, next_idx)) = match_capabilities_items_index(&tokens, i)
+            {
+                out.insert(cap_id);
+                i = next_idx;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn match_capabilities_items_index(tokens: &[TsTok], start: usize) -> Option<(String, usize)> {
+    let mut i = start + 1;
+    if i < tokens.len() && matches!(tokens[i], TsTok::Punct('?', _)) {
+        i += 1;
+    }
+    if i >= tokens.len() || !matches!(tokens[i], TsTok::Punct('.', _)) {
+        return None;
+    }
+    i += 1;
+    if i >= tokens.len() || !matches!(&tokens[i], TsTok::Ident(id, _) if id == "items") {
+        return None;
+    }
+    i += 1;
+    if i < tokens.len() && matches!(tokens[i], TsTok::Punct('?', _)) {
+        i += 1;
+    }
+    if i < tokens.len() && matches!(tokens[i], TsTok::Punct('.', _)) {
+        i += 1;
+    }
+    if i + 2 < tokens.len()
+        && matches!(tokens[i], TsTok::Punct('[', _))
+        && let TsTok::Str(cap_id, _) = &tokens[i + 1]
+        && matches!(tokens[i + 2], TsTok::Punct(']', _))
+    {
+        return Some((cap_id.clone(), i + 3));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{extract_rust_calls, extract_web_calls, normalize_api_path};
+    use super::{
+        extract_gpui_guards_from_src, extract_rust_calls, extract_web_calls,
+        extract_web_guards_from_src, is_skipped_rust_path, normalize_api_path,
+    };
+    use std::collections::BTreeSet;
 
     #[test]
     fn rust_extractor_tracks_format_vars_and_path_segments_mut() {
@@ -1920,5 +2641,162 @@ impl DeskClient {
             pairs.contains(&("POST", "/api/af/incidents/tracking")),
             "{pairs:?}"
         );
+    }
+
+    #[test]
+    fn extractor_recovers_r1_blocked_web_and_rust_routes_and_skips_tests() {
+        let web_src = r#"
+const enc = encodeURIComponent;
+const rolePath = (role: string, projectId: string | null) =>
+  role === "orchestrator"
+    ? "/orchestration/orchestrator"
+    : `/orchestration/projects/${enc(projectId ?? "")}/pm`;
+function artifactApiPath(reqId: string): string {
+  return `/qa/requests/${enc(reqId)}/artifacts/log`;
+}
+async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  return fetch(`${serverOrigin}/api/channels${path}`, init) as Promise<T>;
+}
+async function fetchJsonOptional<T>(path: string, signal?: AbortSignal): Promise<T | null> {
+  return fetch(`${serverOrigin}${path}`, { credentials: "include", signal }) as Promise<T | null>;
+}
+export async function fetchBotSkillHealthSummary(days = 7) {
+  return fetch(`${serverOrigin}/api/bots/health-summary?days=${days}`);
+}
+export function api(http: Fetcher, origin: string) {
+  const { get, post } = http;
+  const base = `${origin}/api/auth`;
+  const mentionsFrom = async (path: string) => get(path);
+  return {
+    send: (r, pid) => post(`${rolePath(r, pid)}/messages`, {}),
+    artifact: (id) => http.raw("GET", artifactApiPath(id)),
+    authStatus: () => fetch(`${base}/status`),
+    kill: (pid) => post<unknown>(`/projects/${pid}/kill-switch`, {}),
+    mentions: (pid) => mentionsFrom(`/projects/${pid}/files`),
+    connectors: () => requestJson<{ items: string[] }>("/connectors"),
+    packs: () => fetchJsonOptional<{ packs?: string[] }>("/api/bots/packs"),
+    stream: (bid) => new EventSource(`${origin}/api/bots/${bid}/computer/stream`),
+    gc: () => executeAf("gc", {}),
+  };
+}
+"#;
+        let web_calls = extract_web_calls(web_src, "web.ts");
+        let web_pairs: Vec<_> = web_calls
+            .iter()
+            .map(|c| (c.method.as_str(), c.path.as_str()))
+            .collect();
+        for expected in [
+            ("POST", "/api/orchestration/orchestrator/messages"),
+            ("POST", "/api/orchestration/projects/{param}/pm/messages"),
+            ("GET", "/api/qa/requests/{param}/artifacts/log"),
+            ("GET", "/api/auth/status"),
+            ("POST", "/api/projects/{param}/kill-switch"),
+            ("GET", "/api/projects/{param}/files"),
+            ("GET", "/api/channels/connectors"),
+            ("GET", "/api/bots/packs"),
+            ("GET", "/api/bots/health-summary"),
+            ("GET", "/api/bots/{param}/computer/stream"),
+            ("POST", "/api/af/gc"),
+        ] {
+            assert!(
+                web_pairs.contains(&expected),
+                "missing {expected:?} in {web_pairs:?}"
+            );
+        }
+
+        let rust_src = r#"
+const SESSIONS: &str = "api/qa/browser/sessions";
+impl DeskClient {
+    pub async fn list_qa(&self) -> Result<(), DeskError> {
+        let _ = self.get_json(SESSIONS).await;
+        let _ = self.network_send_json(Method::GET, self.config.http_url("api/network")?, None::<&()>).await;
+        let url = self.session_url("s1", "work-items")?;
+        let _ = self.get_url_json(url).await;
+        let url2 = self.account_url("a1", Some("refresh"))?;
+        let _ = self.bots_send_json(Method::POST, url2, None::<&()>).await;
+        let url3 = self.browser_url("b1", &["navigate"])?;
+        let _ = self.post_url_json(url3, &()).await;
+        let _ = self.authorized_stream_request(Method::GET, self.config.http_url("api/bots/b1/computer/stream")?);
+        let h_url = self.config.http_url("api/health")?;
+        let _ = get_unauthenticated_json(&self.http, h_url, "127.0.0.1").await;
+        let ex_url = base.join("api/auth/device/exchange")?;
+        let _ = self.http.post(ex_url).send().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fake_test_route() {
+        let _ = self.get_json("api/fake-test-route").await;
+    }
+}
+"#;
+        let rust_calls = extract_rust_calls(rust_src, "client.rs").expect("parse");
+        let rust_pairs: Vec<_> = rust_calls
+            .iter()
+            .map(|c| (c.method.as_str(), c.path.as_str()))
+            .collect();
+        for expected in [
+            ("GET", "/api/qa/browser/sessions"),
+            ("GET", "/api/network"),
+            ("GET", "/api/sessions/{param}/work-items"),
+            ("POST", "/api/provider-accounts/{param}/refresh"),
+            ("POST", "/api/qa/browser/sessions/{param}/navigate"),
+            ("GET", "/api/bots/b1/computer/stream"),
+            ("GET", "/api/health"),
+            ("POST", "/api/auth/device/exchange"),
+        ] {
+            assert!(
+                rust_pairs.contains(&expected),
+                "missing {expected:?} in {rust_pairs:?}"
+            );
+        }
+        assert!(
+            !rust_pairs
+                .iter()
+                .any(|(_, p)| p.contains("fake-test-route"))
+        );
+        assert!(is_skipped_rust_path(
+            "experiments/desk-gpui/crates/desk-gpui/src/chat_transport_tests.rs"
+        ));
+    }
+
+    #[test]
+    fn capability_guard_extractors_require_canonical_api_and_ignore_comments_and_tests() {
+        let gpui_src = r#"
+fn render_ok(snap: &Snapshot) {
+    if is_cap(&snap.capabilities, CapabilityId::BotsTemplates) {}
+}
+fn render_wrong_enum(snap: &Snapshot) {
+    let _ = (&snap.capabilities, Capability::BotsWorkflowDefinitions);
+}
+fn render_comment_only() {
+    // snap.capabilities CapabilityId::VoiceSpeech
+}
+#[cfg(test)]
+mod tests {
+    fn in_test(snap: &Snapshot) {
+        let _ = (&snap.capabilities, CapabilityId::GithubSync);
+    }
+}
+"#;
+        let mut gpui_guards = BTreeSet::new();
+        extract_gpui_guards_from_src(gpui_src, "pane.rs", &mut gpui_guards).expect("parse");
+        assert!(gpui_guards.contains("CapabilityId::BotsTemplates"));
+        assert!(!gpui_guards.contains("Capability::BotsWorkflowDefinitions"));
+        assert!(!gpui_guards.contains("CapabilityId::VoiceSpeech"));
+        assert!(!gpui_guards.contains("CapabilityId::GithubSync"));
+
+        let web_src = r#"
+// capabilityState(snapshot.capabilities, "voice.speech")
+const ok1 = capabilityState(snapshot.capabilities, "bots.templates");
+const ok2 = snapshot.capabilities?.items?.["github.sync"];
+const ignoredString = "bots.workflow_definitions";
+"#;
+        let mut web_guards = BTreeSet::new();
+        extract_web_guards_from_src(web_src, &mut web_guards);
+        assert!(web_guards.contains("bots.templates"));
+        assert!(web_guards.contains("github.sync"));
+        assert!(!web_guards.contains("voice.speech"));
+        assert!(!web_guards.contains("bots.workflow_definitions"));
     }
 }

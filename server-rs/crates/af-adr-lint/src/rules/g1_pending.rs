@@ -4,7 +4,7 @@ use crate::diff::{FileDiff, FileStatus};
 pub const G1_PENDING_RULE: &str = "g1-pending-shrink-only";
 pub const G1_PENDING_LIST: &str = "tools/g1-wiring-pending.txt";
 pub const G1_GATE_TEST: &str = "server-rs/crates/af-desk-server/tests/g1_wiring_gate.rs";
-pub const G1_PENDING_BOOTSTRAP_LINES: usize = 117;
+pub const G1_PENDING_BOOTSTRAP_LINES: usize = 148;
 
 fn touches_pending_list(file_diff: &FileDiff) -> bool {
     [&file_diff.old_path, &file_diff.new_path]
@@ -106,20 +106,40 @@ mod tests {
     }
 
     #[test]
-    fn rejects_delete_rename_binary_and_readd_without_gate() {
+    fn rejects_delete_rename_binary_replace_and_readd_without_gate() {
         let deleted = format!(
-            "diff --git a/{G1_PENDING_LIST} b/{G1_PENDING_LIST}\ndeleted file mode 100644\nindex 1111111..0000000\n--- a/{G1_PENDING_LIST}\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-gpui GET /api/example\n"
+            "diff --git a/{G1_PENDING_LIST} b/{G1_PENDING_LIST}\ndeleted file mode 100644\nindex 1111111..0000000\n--- a/{G1_PENDING_LIST}\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-gpui GET /api/example | unrouted_404\n"
         );
         assert_eq!(rule_hits(&deleted), vec![1]);
 
+        let renamed_away = format!(
+            "diff --git a/{G1_PENDING_LIST} b/tools/g1-wiring-pending.old\nrename from {G1_PENDING_LIST}\nrename to tools/g1-wiring-pending.old\n"
+        );
+        assert_eq!(rule_hits(&renamed_away), vec![1]);
+
+        let renamed_onto = format!(
+            "diff --git a/tools/other.txt b/{G1_PENDING_LIST}\nrename from tools/other.txt\nrename to {G1_PENDING_LIST}\n"
+        );
+        assert_eq!(rule_hits(&renamed_onto), vec![1]);
+
+        let binary = format!(
+            "diff --git a/{G1_PENDING_LIST} b/{G1_PENDING_LIST}\nGIT binary patch\nliteral 4\nLcmZQzU|<0R002M$\n\n"
+        );
+        assert_eq!(rule_hits(&binary), vec![1]);
+
+        let replaced = modified_diff(
+            "@@ -1,1 +1,1 @@\n-gpui GET /api/example | unguarded_capability:bots.templates\n+gpui GET /api/example | unrouted_404\n",
+        );
+        assert_eq!(rule_hits(&replaced), vec![1]);
+
         let readded = format!(
-            "diff --git a/{G1_PENDING_LIST} b/{G1_PENDING_LIST}\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/{G1_PENDING_LIST}\n@@ -0,0 +1,1 @@\n+gpui GET /api/example\n"
+            "diff --git a/{G1_PENDING_LIST} b/{G1_PENDING_LIST}\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/{G1_PENDING_LIST}\n@@ -0,0 +1,1 @@\n+gpui GET /api/example | unrouted_404\n"
         );
         assert_eq!(rule_hits(&readded), vec![1]);
 
         let bootstrap = format!(
             "diff --git a/{G1_GATE_TEST} b/{G1_GATE_TEST}\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/{G1_GATE_TEST}\n@@ -0,0 +1,1 @@\n+fn test() {{}}\n\
-             diff --git a/{G1_PENDING_LIST} b/{G1_PENDING_LIST}\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/{G1_PENDING_LIST}\n@@ -0,0 +1,1 @@\n+gpui GET /api/example\n"
+             diff --git a/{G1_PENDING_LIST} b/{G1_PENDING_LIST}\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/{G1_PENDING_LIST}\n@@ -0,0 +1,1 @@\n+gpui GET /api/example | unrouted_404\n"
         );
         assert!(rule_hits(&bootstrap).is_empty());
 

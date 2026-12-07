@@ -6,10 +6,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use af_adr_lint::wiring_inventory::{ClientHttpCall, collect_repo_calls};
-use af_desk_server::capability::match_route;
+use af_adr_lint::wiring_inventory::{
+    ClientHttpCall, collect_client_capability_guards, collect_repo_calls,
+};
+use af_desk_server::capability::{match_route, rows};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
+use af_protocol::capabilities::{
+    CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId, CapabilityState,
+    CapabilityUnavailableErrorBody,
+};
 use http_body_util::BodyExt;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -79,6 +85,9 @@ impl GateHarness {
                 .await
                 .expect("spawn server");
         server.computer_use().set_dry_run_os_commands(true);
+        server
+            .computer_use()
+            .set_test_helper(Some(root.join("missing-computer-use-helper")));
         Self {
             server,
             guard: TempRootGuard(root),
@@ -96,40 +105,28 @@ impl GateHarness {
 }
 
 struct ClientGuardIndex {
-    files: Vec<String>,
-    reads_capability_api: bool,
+    client: &'static str,
+    guarded_tokens: BTreeSet<String>,
 }
 
 impl ClientGuardIndex {
-    fn from_dir(dir: &Path) -> Self {
-        let mut files = Vec::new();
-        collect_client_sources(dir, &mut files);
-        let api_needles = [
-            "snapshot.capabilities",
-            "capabilityState(",
-            "capabilities?.items",
-            "capabilities.items",
-        ];
-        let reads_capability_api = files
-            .iter()
-            .any(|src| api_needles.iter().any(|needle| src.contains(needle)));
+    fn from_repo(repo_root: &Path, client: &'static str) -> Self {
+        let guarded_tokens =
+            collect_client_capability_guards(repo_root, client).expect("collect capability guards");
         Self {
-            files,
-            reads_capability_api,
+            client,
+            guarded_tokens,
         }
     }
 
     fn guards_capability(&self, cap_id: &str) -> bool {
-        if !self.reads_capability_api {
-            return false;
+        if self.client == "gpui" {
+            let variant = capability_enum_variant(cap_id);
+            self.guarded_tokens
+                .contains(&format!("CapabilityId::{variant}"))
+        } else {
+            self.guarded_tokens.contains(cap_id)
         }
-        let quoted = format!("\"{cap_id}\"");
-        let single_quoted = format!("'{cap_id}'");
-        let variant = capability_enum_variant(cap_id);
-        let enum_ref = format!("Capability::{variant}");
-        self.files.iter().any(|src| {
-            src.contains(&quoted) || src.contains(&single_quoted) || src.contains(&enum_ref)
-        })
     }
 }
 
@@ -151,28 +148,10 @@ fn capability_enum_variant(cap_id: &str) -> String {
         .collect()
 }
 
-fn collect_client_sources(dir: &Path, out: &mut Vec<String>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str == "mock" || name_str == "generated" {
-            continue;
-        }
-        if path.is_dir() {
-            collect_client_sources(&path, out);
-        } else if let Some(ext) = path.extension().and_then(|s| s.to_str())
-            && matches!(ext, "rs" | "ts" | "tsx")
-            && !name_str.contains(".test.")
-            && !name_str.contains(".spec.")
-            && let Ok(content) = fs::read_to_string(&path)
-        {
-            out.push(content);
-        }
-    }
+struct ProbeResponse {
+    status: StatusCode,
+    content_type: Option<String>,
+    body_json: Result<Value, String>,
 }
 
 fn repo_root() -> PathBuf {
@@ -188,7 +167,7 @@ fn instantiate_probe_path(pattern: &str) -> String {
     pattern.replace("{param}", "g1-probe-id")
 }
 
-async fn send_probe(port: u16, method: &str, path: &str) -> Result<(StatusCode, Value), String> {
+async fn send_probe(port: u16, method: &str, path: &str) -> Result<ProbeResponse, String> {
     let concrete = instantiate_probe_path(path);
     let stream = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(("127.0.0.1", port)))
         .await
@@ -226,81 +205,142 @@ async fn send_probe(port: u16, method: &str, path: &str) -> Result<(StatusCode, 
         .map_err(|_| format!("response header timeout for {method} {concrete}"))?
         .map_err(|e| format!("request failed for {method} {concrete}: {e}"))?;
     let status = resp.status();
-    let is_sse = resp
+    let content_type = resp
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase());
+    let is_sse = content_type
+        .as_deref()
         .is_some_and(|ct| ct.contains("text/event-stream"));
     if is_sse {
-        return Ok((status, Value::Null));
+        return Ok(ProbeResponse {
+            status,
+            content_type,
+            body_json: Ok(Value::Null),
+        });
     }
 
     let collected =
         tokio::time::timeout(Duration::from_millis(800), resp.into_body().collect()).await;
-    let body_val = match collected {
-        Ok(Ok(body)) => serde_json::from_slice(&body.to_bytes()).unwrap_or(Value::Null),
-        _ => Value::Null,
+    let body_json = match collected {
+        Ok(Ok(body)) => {
+            let raw = body.to_bytes();
+            if raw.is_empty() {
+                Ok(Value::Null)
+            } else {
+                serde_json::from_slice::<Value>(&raw).map_err(|e| e.to_string())
+            }
+        }
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("body read timeout".to_string()),
     };
-    Ok((status, body_val))
+    Ok(ProbeResponse {
+        status,
+        content_type,
+        body_json,
+    })
+}
+
+fn is_handler_level_capability(cap_id: &str) -> bool {
+    rows().any(|row| row.capability.id() == cap_id && row.routes.is_empty())
+}
+
+fn runtime_probed_route_capability(path: &str) -> Option<&'static str> {
+    if path.starts_with("/api/qa/browser/") {
+        Some("qa.headless_browser")
+    } else if path.starts_with("/api/qa/mobile/") {
+        Some("qa.mobile_tooling")
+    } else if path.starts_with("/api/oncall/") {
+        Some("oncall.repro")
+    } else {
+        None
+    }
 }
 
 fn classify_probe_result(
     call: &ClientHttpCall,
-    status: StatusCode,
-    body: &Value,
-    snapshot_items: &serde_json::Map<String, Value>,
+    resp: &ProbeResponse,
+    snapshot_caps: &Capabilities,
     guards_capability: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
-    let error_code = body
-        .get("error")
-        .and_then(|e| e.get("code"))
-        .and_then(Value::as_str);
-    let error_msg = body
-        .get("error")
-        .and_then(|e| e.get("message"))
-        .and_then(Value::as_str);
-    let cap_id = body
-        .get("error")
-        .and_then(|e| e.get("capability"))
-        .and_then(Value::as_str);
-
-    if status == StatusCode::NOT_FOUND
-        && error_code == Some("not_found")
-        && error_msg == Some("Not found")
-    {
-        return Some("unrouted_404".to_string());
+    if resp.status == StatusCode::NOT_FOUND {
+        let Ok(body) = &resp.body_json else {
+            return Some("non_json_404".to_string());
+        };
+        if *body == Value::Null {
+            return Some("non_json_404".to_string());
+        }
+        let error_code = body
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_str);
+        let error_msg = body
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str);
+        if error_code == Some("not_found") && error_msg == Some("Not found") {
+            return Some("unrouted_404".to_string());
+        }
     }
-    if status == StatusCode::METHOD_NOT_ALLOWED {
+
+    if resp.status == StatusCode::METHOD_NOT_ALLOWED {
         return Some("method_not_allowed_405".to_string());
     }
-    if status == StatusCode::INTERNAL_SERVER_ERROR {
-        return Some("server_error_500".to_string());
-    }
-    if status == StatusCode::NOT_IMPLEMENTED || status == StatusCode::SERVICE_UNAVAILABLE {
-        if error_code == Some("capability_unavailable")
-            && let Some(cid) = cap_id
+
+    if resp.status == StatusCode::NOT_IMPLEMENTED || resp.status == StatusCode::SERVICE_UNAVAILABLE
+    {
+        if let Ok(body) = &resp.body_json
+            && let Some(err_val) = body.get("error")
+            && let Ok(cap_err) =
+                serde_json::from_value::<CapabilityUnavailableErrorBody>(err_val.clone())
+            && cap_err.code == CAPABILITY_UNAVAILABLE_CODE
         {
             let concrete = instantiate_probe_path(&call.path);
             let hyper_method = Method::from_bytes(call.method.as_bytes()).ok();
-            let row_matches = hyper_method
+            let route_matches = hyper_method
                 .as_ref()
                 .and_then(|m| match_route(m, &concrete))
-                .is_some_and(|row| row.capability.id() == cid);
-            let snapshot_unavailable = snapshot_items
-                .get(cid)
-                .and_then(|entry| entry.get("state"))
-                .and_then(Value::as_str)
-                == Some("unavailable");
-            if !row_matches || !snapshot_unavailable {
-                return Some(format!("capability_contract_mismatch:{cid}"));
+                .is_some_and(|row| row.capability.id() == cap_err.capability);
+            let handler_cap = is_handler_level_capability(&cap_err.capability);
+            let snapshot_unavailable = matches!(
+                snapshot_caps.items.get(&cap_err.capability),
+                Some(CapabilityState::Unavailable { .. })
+            );
+            if (!route_matches && !handler_cap) || !snapshot_unavailable {
+                return Some(format!(
+                    "capability_contract_mismatch:{}",
+                    cap_err.capability
+                ));
             }
-            if !guards_capability(cid) {
-                return Some(format!("unguarded_capability:{cid}"));
+            if !guards_capability(&cap_err.capability) {
+                return Some(format!("unguarded_capability:{}", cap_err.capability));
             }
             return None;
         }
-        return Some(format!("untracked_status_{}", status.as_u16()));
+        return Some(format!("untracked_status_{}", resp.status.as_u16()));
     }
+
+    if resp.status.is_server_error() {
+        return Some(format!("server_error_{}", resp.status.as_u16()));
+    }
+
+    if resp.status.is_success()
+        && resp
+            .content_type
+            .as_deref()
+            .is_some_and(|ct| ct.contains("application/json"))
+        && resp.body_json.is_err()
+    {
+        return Some("invalid_json_2xx".to_string());
+    }
+
+    if let Some(runtime_cap) = runtime_probed_route_capability(&call.path)
+        && !guards_capability(runtime_cap)
+    {
+        return Some(format!("unguarded_capability:{runtime_cap}"));
+    }
+
     None
 }
 
@@ -359,86 +399,97 @@ async fn g1_client_server_wiring_and_capability_gate() {
         .filter(|c| c.client == "web")
         .map(|c| (c.method.as_str(), c.path.as_str()))
         .collect();
-    assert!(
-        gpui_calls.contains(&("GET", "/api/snapshot")),
-        "missing gpui GET /api/snapshot"
-    );
-    assert!(
-        gpui_calls.contains(&("POST", "/api/projects/{param}/self-improvement/refresh")),
-        "missing gpui self-improvement refresh route"
-    );
-    assert!(
-        web_calls.contains(&("GET", "/api/snapshot")),
-        "missing web GET /api/snapshot"
-    );
-    assert!(
-        web_calls.contains(&("POST", "/api/bots/templates/{param}/preview")),
-        "missing web bot template preview route"
-    );
-    assert!(
-        web_calls.contains(&("PUT", "/api/agent-config/file")),
-        "missing web PUT /api/agent-config/file"
-    );
-
-    let gpui_guards =
-        ClientGuardIndex::from_dir(&root.join("experiments/desk-gpui/crates/desk-gpui/src"));
-    let web_guards = ClientGuardIndex::from_dir(&root.join("app/apps/web/src"));
-
-    let harness = GateHarness::start().await;
-    let (snap_status, snap_body) = send_probe(harness.port(), "GET", "/api/snapshot")
-        .await
-        .expect("snapshot probe");
-    assert_eq!(snap_status, StatusCode::OK);
-    let snapshot_items = snap_body["capabilities"]["items"]
-        .as_object()
-        .cloned()
-        .expect("snapshot capabilities.items object");
-
-    let mut observed_failures: BTreeMap<(String, String, String), String> = BTreeMap::new();
-    let mut deferred_shutdown: Vec<ClientHttpCall> = Vec::new();
-    for call in &calls {
-        if call.path == "/api/shutdown" {
-            deferred_shutdown.push(call.clone());
-            continue;
-        }
-        let guard_index = if call.client == "gpui" {
-            &gpui_guards
-        } else {
-            &web_guards
-        };
-        let (status, body) = send_probe(harness.port(), &call.method, &call.path)
-            .await
-            .expect("probe request");
-        if let Some(reason) = classify_probe_result(call, status, &body, &snapshot_items, &|cid| {
-            guard_index.guards_capability(cid)
-        }) {
-            observed_failures.insert(
-                (call.client.clone(), call.method.clone(), call.path.clone()),
-                reason,
-            );
-        }
+    for required in [
+        ("GET", "/api/snapshot"),
+        ("GET", "/api/health"),
+        ("POST", "/api/auth/device/exchange"),
+        ("GET", "/api/network"),
+        ("GET", "/api/sessions/{param}/work-items"),
+        ("POST", "/api/projects/{param}/self-improvement/refresh"),
+        ("GET", "/api/qa/browser/sessions"),
+        ("GET", "/api/bots/{param}/computer/stream"),
+    ] {
+        assert!(gpui_calls.contains(&required), "missing gpui {required:?}");
+    }
+    for required in [
+        ("GET", "/api/snapshot"),
+        ("GET", "/api/bots/packs"),
+        ("GET", "/api/bots/health-summary"),
+        ("GET", "/api/auth/status"),
+        ("POST", "/api/channels/connectors/{param}/test"),
+        ("POST", "/api/orchestration/orchestrator/messages"),
+        ("POST", "/api/bots/templates/{param}/preview"),
+        ("PUT", "/api/agent-config/file"),
+        ("GET", "/api/bots/{param}/computer/stream"),
+        ("POST", "/api/af/gc"),
+    ] {
+        assert!(web_calls.contains(&required), "missing web {required:?}");
     }
 
-    for call in &deferred_shutdown {
-        let guard_index = if call.client == "gpui" {
-            &gpui_guards
-        } else {
-            &web_guards
-        };
-        let (status, body) = send_probe(harness.port(), &call.method, &call.path)
+    let gpui_guards = ClientGuardIndex::from_repo(&root, "gpui");
+    let web_guards = ClientGuardIndex::from_repo(&root, "web");
+
+    let harness = GateHarness::start().await;
+    let snap_resp = send_probe(harness.port(), "GET", "/api/snapshot")
+        .await
+        .expect("snapshot probe");
+    assert_eq!(snap_resp.status, StatusCode::OK);
+    let snap_body = snap_resp.body_json.expect("valid snapshot JSON");
+    let snapshot_caps: Capabilities = serde_json::from_value(snap_body["capabilities"].clone())
+        .expect("decode af_protocol::Capabilities from /api/snapshot");
+    assert_eq!(snapshot_caps.schema, CAPABILITIES_SCHEMA);
+    for cap_id in CapabilityId::ALL {
+        assert!(
+            snapshot_caps.items.contains_key(cap_id.id()),
+            "snapshot missing CapabilityId {}",
+            cap_id.id()
+        );
+    }
+
+    let unique_endpoints: BTreeSet<(String, String)> = calls
+        .iter()
+        .map(|c| (c.method.clone(), c.path.clone()))
+        .collect();
+    let mut responses: BTreeMap<(String, String), ProbeResponse> = BTreeMap::new();
+    let mut deferred_shutdown: Vec<(String, String)> = Vec::new();
+    for (method, path) in unique_endpoints {
+        if path == "/api/shutdown" {
+            deferred_shutdown.push((method, path));
+            continue;
+        }
+        let resp = send_probe(harness.port(), &method, &path)
+            .await
+            .expect("probe request");
+        responses.insert((method, path), resp);
+    }
+    for (method, path) in deferred_shutdown {
+        let resp = send_probe(harness.port(), &method, &path)
             .await
             .expect("shutdown probe request");
-        if let Some(reason) = classify_probe_result(call, status, &body, &snapshot_items, &|cid| {
-            guard_index.guards_capability(cid)
-        }) {
-            observed_failures.insert(
-                (call.client.clone(), call.method.clone(), call.path.clone()),
-                reason,
-            );
-        }
+        responses.insert((method, path), resp);
     }
 
     harness.shutdown().await;
+
+    let mut observed_failures: BTreeMap<(String, String, String), String> = BTreeMap::new();
+    for call in &calls {
+        let resp = responses
+            .get(&(call.method.clone(), call.path.clone()))
+            .expect("probe response present");
+        let guard_index = if call.client == "gpui" {
+            &gpui_guards
+        } else {
+            &web_guards
+        };
+        if let Some(reason) = classify_probe_result(call, resp, &snapshot_caps, &|cid| {
+            guard_index.guards_capability(cid)
+        }) {
+            observed_failures.insert(
+                (call.client.clone(), call.method.clone(), call.path.clone()),
+                reason,
+            );
+        }
+    }
 
     let pending = load_pending_list(&root);
     let unexpected: Vec<String> = observed_failures
@@ -471,17 +522,37 @@ fn classify_probe_result_detects_all_failure_modes_and_guarded_pass() {
         source_file: "test.ts".to_string(),
         line: 1,
     };
-    let mut snapshot = serde_json::Map::new();
-    snapshot.insert(
+    let mut items = BTreeMap::new();
+    items.insert(
         "bots.templates".to_string(),
-        serde_json::json!({ "state": "unavailable", "reason": "not_built" }),
+        CapabilityState::Unavailable {
+            reason: af_protocol::capabilities::CapabilityUnavailableReason::NotBuilt,
+        },
     );
+    items.insert(
+        "qa.ios_simulator_input".to_string(),
+        CapabilityState::Unavailable {
+            reason: af_protocol::capabilities::CapabilityUnavailableReason::NotBuilt,
+        },
+    );
+    let snapshot = Capabilities {
+        schema: CAPABILITIES_SCHEMA,
+        items,
+    };
+
+    let make_resp = |status: StatusCode, body: Result<Value, String>| ProbeResponse {
+        status,
+        content_type: Some("application/json".to_string()),
+        body_json: body,
+    };
 
     assert_eq!(
         classify_probe_result(
             &call,
-            StatusCode::NOT_FOUND,
-            &serde_json::json!({ "error": { "code": "not_found", "message": "Not found" } }),
+            &make_resp(
+                StatusCode::NOT_FOUND,
+                Ok(serde_json::json!({ "error": { "code": "not_found", "message": "Not found" } }))
+            ),
             &snapshot,
             &|_| true
         ),
@@ -490,18 +561,16 @@ fn classify_probe_result_detects_all_failure_modes_and_guarded_pass() {
     assert_eq!(
         classify_probe_result(
             &call,
-            StatusCode::NOT_FOUND,
-            &serde_json::json!({ "error": { "code": "template_not_found", "message": "Missing" } }),
+            &make_resp(StatusCode::NOT_FOUND, Err("invalid json".to_string())),
             &snapshot,
             &|_| true
         ),
-        None
+        Some("non_json_404".to_string())
     );
     assert_eq!(
         classify_probe_result(
             &call,
-            StatusCode::METHOD_NOT_ALLOWED,
-            &Value::Null,
+            &make_resp(StatusCode::METHOD_NOT_ALLOWED, Ok(Value::Null)),
             &snapshot,
             &|_| true
         ),
@@ -510,38 +579,35 @@ fn classify_probe_result_detects_all_failure_modes_and_guarded_pass() {
     assert_eq!(
         classify_probe_result(
             &call,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &Value::Null,
+            &make_resp(StatusCode::BAD_GATEWAY, Ok(Value::Null)),
             &snapshot,
             &|_| true
         ),
-        Some("server_error_500".to_string())
+        Some("server_error_502".to_string())
     );
     assert_eq!(
         classify_probe_result(
             &call,
-            StatusCode::NOT_IMPLEMENTED,
-            &serde_json::json!({ "error": { "code": "other" } }),
+            &make_resp(StatusCode::OK, Err("eof".to_string())),
             &snapshot,
             &|_| true
         ),
-        Some("untracked_status_501".to_string())
+        Some("invalid_json_2xx".to_string())
     );
     assert_eq!(
         classify_probe_result(
             &call,
-            StatusCode::NOT_IMPLEMENTED,
-            &serde_json::json!({ "error": { "code": "capability_unavailable", "capability": "bots.templates" } }),
-            &serde_json::Map::new(),
-            &|_| true
-        ),
-        Some("capability_contract_mismatch:bots.templates".to_string())
-    );
-    assert_eq!(
-        classify_probe_result(
-            &call,
-            StatusCode::NOT_IMPLEMENTED,
-            &serde_json::json!({ "error": { "code": "capability_unavailable", "capability": "bots.templates" } }),
+            &make_resp(
+                StatusCode::NOT_IMPLEMENTED,
+                Ok(serde_json::json!({
+                    "error": {
+                        "code": "capability_unavailable",
+                        "message": "Not built",
+                        "capability": "bots.templates",
+                        "reason": "not_built"
+                    }
+                }))
+            ),
             &snapshot,
             &|_| false
         ),
@@ -550,10 +616,46 @@ fn classify_probe_result_detects_all_failure_modes_and_guarded_pass() {
     assert_eq!(
         classify_probe_result(
             &call,
-            StatusCode::NOT_IMPLEMENTED,
-            &serde_json::json!({ "error": { "code": "capability_unavailable", "capability": "bots.templates" } }),
+            &make_resp(
+                StatusCode::NOT_IMPLEMENTED,
+                Ok(serde_json::json!({
+                    "error": {
+                        "code": "capability_unavailable",
+                        "message": "Not built",
+                        "capability": "bots.templates",
+                        "reason": "not_built"
+                    }
+                }))
+            ),
             &snapshot,
             &|cid| cid == "bots.templates"
+        ),
+        None
+    );
+
+    let qa_call = ClientHttpCall {
+        client: "gpui".to_string(),
+        method: "POST".to_string(),
+        path: "/api/qa/mobile/devices/{param}/{param}/input".to_string(),
+        source_file: "qa_browser.rs".to_string(),
+        line: 1,
+    };
+    assert_eq!(
+        classify_probe_result(
+            &qa_call,
+            &make_resp(
+                StatusCode::NOT_IMPLEMENTED,
+                Ok(serde_json::json!({
+                    "error": {
+                        "code": "capability_unavailable",
+                        "message": "Not built",
+                        "capability": "qa.ios_simulator_input",
+                        "reason": "not_built"
+                    }
+                }))
+            ),
+            &snapshot,
+            &|cid| cid == "qa.ios_simulator_input"
         ),
         None
     );
