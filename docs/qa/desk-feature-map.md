@@ -122,7 +122,7 @@
 | Web | `testid:af-review-panel`, `testid:af-review-subscription-summary`, `testid:af-review-refresh-status`, `testid:af-review-parallel-1`, `testid:af-review-parallel-2`, `testid:af-review-degraded-notice`, `testid:af-review-floor-toggle`, `testid:af-review-stage-summary`, `testid:af-review-preflight-banner`, `testid:af-run-reviewers`, `testid:af-run-review-independence` | `/af` 또는 작업 시작·흐름 편집 다이얼로그 열림 | `testid:af-review-panel`에서 사용 가능 구독(`testid:af-review-subscription-summary`)과 새로고침(`testid:af-review-refresh-status`) 확인, `usableCount < 2`일 때 `testid:af-review-parallel-2` 숨김·`testid:af-review-degraded-notice` 노출, 실행 카드에서 원장 스냅샷(`testid:af-run-reviewers`, `testid:af-run-review-independence`)만 렌더링 |
 | iOS | 데스크톱(`GPUI`/`Web`) 전용 리뷰 슬롯 제어(모바일은 실행 목록 상태 배지만 조회) | 페어링된 iOS 세션 | 실행 요약 카드에서 원장 기반 실행 상태를 표시하고 데스크톱 전용 리뷰 구성 경계 유지 |
 | Android | 전용 `testTag` 없음 (Compose 의미 라벨·텍스트 계층으로 확인) | 페어링된 Android 세션 | 실행 상태 조회 화면과 데스크톱 전용 리뷰 구성 경계 일치 확인 |
-| Server API | `api:/api/af/review/status`, `api:/api/af/review/config`, `api:/api/af/review/floor` | 인증된 세션, 프로젝트 ID 지정 | 구독·로그인 기반 `units`·`usableCount`·`drift` 반환, `PUT /api/af/review/config` 비사용 가능 공급자 `409 provider_unusable`·잘못된 강도 `422 invalid_effort` 거부, `POST /api/af/review/floor` `confirm: true` 필수 검증 |
+| Server API | `api:/api/af/review` | 인증된 세션, 프로젝트 ID 지정 | `/status`·`/config`·`/floor`: 구독·로그인 기반 `units`·`usableCount`·`drift` 반환, `PUT` 비사용 가능 공급자 `409 provider_unusable`·잘못된 강도 `422 invalid_effort` 거부, `POST` `confirm: true` 필수 검증 |
 
 ---
 

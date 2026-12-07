@@ -6,7 +6,7 @@ use desk_protocol::{
 };
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Stateful, Styled, div, prelude::*, px, rgb, rgba,
+    SharedString, Styled, div, prelude::*, px, rgb, rgba,
 };
 
 use crate::theme::{StatusTone, ThemePalette, radius, space, status_pill, type_scale};
@@ -222,12 +222,11 @@ fn clamp_parallel(requested: u64, slot_count: usize, usable_count: usize) -> u64
 }
 
 fn chip_button(
-    id: impl Into<gpui::ElementId>,
     active: bool,
     disabled: bool,
     palette: &'static ThemePalette,
     label: impl Into<SharedString>,
-) -> Stateful<Div> {
+) -> Div {
     let (fg, bg, border) = if active {
         palette.badge_colors(StatusTone::Running)
     } else if disabled {
@@ -244,7 +243,6 @@ fn chip_button(
         )
     };
     let el = div()
-        .id(id)
         .flex_shrink_0()
         .whitespace_nowrap()
         .px(px(space::S2U))
@@ -509,7 +507,6 @@ pub fn render_review_panel<T: 'static>(
             )
             .child(
                 chip_button(
-                    "af-review-refresh-status",
                     false,
                     state.loading || refresh_cb.is_none(),
                     palette,
@@ -519,6 +516,7 @@ pub fn render_review_panel<T: 'static>(
                         "새로고침"
                     },
                 )
+                .id("af-review-refresh-status")
                 .when_some(refresh_cb, |el, cb| {
                     el.on_click(cx.listener(move |this, _, _, cx| {
                         access_state(this).loading = true;
@@ -569,12 +567,12 @@ pub fn render_review_panel<T: 'static>(
             .gap(px(space::S1_5U))
             .child(
                 chip_button(
-                    "af-review-parallel-1",
                     state.max_parallel <= 1,
                     state.saving || save_cb_p1.is_none(),
                     palette,
                     "1개씩 차례대로",
                 )
+                .id("af-review-parallel-1")
                 .when_some(save_cb_p1, |el, cb| {
                     el.on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(req) = access_state(this).set_max_parallel(1) {
@@ -587,12 +585,12 @@ pub fn render_review_panel<T: 'static>(
             .when(st.usable_count >= 2 && state.slots.len() >= 2, |row| {
                 row.child(
                     chip_button(
-                        "af-review-parallel-2",
                         state.max_parallel >= 2,
                         state.saving || save_cb_p2.is_none(),
                         palette,
                         "2개 동시",
                     )
+                    .id("af-review-parallel-2")
                     .when_some(save_cb_p2, |el, cb| {
                         el.on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(req) = access_state(this).set_max_parallel(2) {
@@ -647,12 +645,15 @@ pub fn render_review_panel<T: 'static>(
                 .gap(px(space::S1_5U))
                 .child(
                     chip_button(
-                        SharedString::from(format!("af-review-slot-{}", unit.provider)),
                         is_selected,
                         !can_toggle || state.saving || cb_toggle.is_none(),
                         palette,
                         slot_label,
                     )
+                    .id(SharedString::from(format!(
+                        "af-review-slot-{}",
+                        unit.provider
+                    )))
                     .when(can_toggle, |el| {
                         el.when_some(cb_toggle, |el, cb| {
                             el.on_click(cx.listener(move |this, _, _, cx| {
@@ -667,12 +668,15 @@ pub fn render_review_panel<T: 'static>(
                 .when(is_selected && has_models, |row| {
                     row.child(
                         chip_button(
-                            SharedString::from(format!("af-review-slot-model-{}", unit.provider)),
                             false,
                             state.saving || cb_model.is_none(),
                             palette,
                             model_label,
                         )
+                        .id(SharedString::from(format!(
+                            "af-review-slot-model-{}",
+                            unit.provider
+                        )))
                         .when_some(cb_model, |el, cb| {
                             el.on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(req) = access_state(this).cycle_slot_model(&p_model) {
@@ -686,12 +690,15 @@ pub fn render_review_panel<T: 'static>(
                 .when(is_selected && unit.supports_effort, |row| {
                     row.child(
                         chip_button(
-                            SharedString::from(format!("af-review-slot-effort-{}", unit.provider)),
                             false,
                             state.saving || cb_effort.is_none(),
                             palette,
                             effort_label,
                         )
+                        .id(SharedString::from(format!(
+                            "af-review-slot-effort-{}",
+                            unit.provider
+                        )))
                         .when_some(cb_effort, |el, cb| {
                             el.on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(req) = access_state(this).cycle_slot_effort(&p_effort) {
@@ -720,12 +727,12 @@ pub fn render_review_panel<T: 'static>(
             .gap(px(space::S1_5U))
             .child(
                 chip_button(
-                    "af-review-floor-toggle",
                     st.floor == "single",
                     state.saving || floor_cb.is_none(),
                     palette,
                     floor_label,
                 )
+                .id("af-review-floor-toggle")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     access_state(this).request_floor_toggle();
                     cx.notify();
@@ -740,34 +747,24 @@ pub fn render_review_panel<T: 'static>(
                         .child("최소 기준을 바꿀까요?"),
                 )
                 .child(
-                    chip_button(
-                        "af-review-floor-confirm",
-                        true,
-                        state.saving || confirm_cb.is_none(),
-                        palette,
-                        "확인",
-                    )
-                    .when_some(confirm_cb, |el, cb| {
-                        el.on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(req) = access_state(this).confirm_floor_change() {
-                                cb(connection, req);
-                            }
-                            cx.notify();
-                        }))
-                    }),
+                    chip_button(true, state.saving || confirm_cb.is_none(), palette, "확인")
+                        .id("af-review-floor-confirm")
+                        .when_some(confirm_cb, |el, cb| {
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(req) = access_state(this).confirm_floor_change() {
+                                    cb(connection, req);
+                                }
+                                cx.notify();
+                            }))
+                        }),
                 )
                 .child(
-                    chip_button(
-                        "af-review-floor-cancel",
-                        false,
-                        state.saving,
-                        palette,
-                        "취소",
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        access_state(this).pending_floor_confirm = None;
-                        cx.notify();
-                    })),
+                    chip_button(false, state.saving, palette, "취소")
+                        .id("af-review-floor-cancel")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            access_state(this).pending_floor_confirm = None;
+                            cx.notify();
+                        })),
                 )
             }),
     );
