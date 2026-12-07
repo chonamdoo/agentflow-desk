@@ -66,6 +66,21 @@ join_by() {
   printf '%s' "$out"
 }
 
+join_stage10_pkgs() {
+  local out=""
+  local spec pkg extra_flags extra
+  for spec in "$@"; do
+    extra=""
+    IFS='|' read -r pkg extra_flags extra <<< "$spec"
+    if [ -z "$out" ]; then
+      out="$pkg"
+    else
+      out="${out}+${pkg}"
+    fi
+  done
+  printf '%s' "$out"
+}
+
 ROOT_MANIFEST_REL="Cargo.toml"
 SERVER_MANIFEST_REL="server-rs/Cargo.toml"
 GPUI_MANIFEST_REL="experiments/desk-gpui/Cargo.toml"
@@ -108,9 +123,9 @@ STAGE10_CARGO_TEST_SPECS=(
   "$JOURNEY_RUNNER_PKG|--lib --bins"
 )
 
-G1_SERVER_PKGS_SUMMARY="$(join_by '+' "${G1_SERVER_PKGS[@]}")"
-STAGE7_NODE_SCRIPTS_SUMMARY="$(join_by ',' "${STAGE7_NODE_SCRIPTS[@]}")"
-STAGE10_PKGS_SUMMARY="${DESK_TOOLS_PKG}+${JOURNEY_RUNNER_PKG}"
+G1_SERVER_PKGS_SUMMARY="$(join_by '+' ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"})"
+STAGE7_NODE_SCRIPTS_SUMMARY="$(join_by ',' ${STAGE7_NODE_SCRIPTS[@]+"${STAGE7_NODE_SCRIPTS[@]}"})"
+STAGE10_PKGS_SUMMARY="$(join_stage10_pkgs ${STAGE10_CARGO_TEST_SPECS[@]+"${STAGE10_CARGO_TEST_SPECS[@]}"})"
 
 CI_STAGE_INVENTORY=(
   "1|af_adr_lint|run_stage_1|af-adr-lint Rust self-test suite|${SERVER_MANIFEST_REL}:${ADR_LINT_PKG}"
@@ -364,8 +379,13 @@ run_stage_10() {
       exit 1
     fi
     if [ -n "$extra_flags" ]; then
+      flag_arr=()
       read -r -a flag_arr <<< "$extra_flags"
-      cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$pkg" "${flag_arr[@]}"
+      if [ "${#flag_arr[@]}" -gt 0 ]; then
+        cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$pkg" "${flag_arr[@]}"
+      else
+        cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$pkg"
+      fi
     else
       cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$pkg"
     fi
@@ -392,9 +412,42 @@ validate_ssot_inventory() {
     echo "check-adr-ci.sh: SSOT validation failed (CI_STAGE_INVENTORY is empty)" >&2
     exit 1
   fi
-  require_nonempty_unique_list "G1_SERVER_PKGS" "${G1_SERVER_PKGS[@]}"
-  require_nonempty_unique_list "STAGE7_NODE_SCRIPTS" "${STAGE7_NODE_SCRIPTS[@]}"
-  require_nonempty_unique_list "STAGE10_CARGO_TEST_SPECS" "${STAGE10_CARGO_TEST_SPECS[@]}"
+  require_nonempty_unique_list "G1_SERVER_PKGS" ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"}
+  require_nonempty_unique_list "STAGE7_NODE_SCRIPTS" ${STAGE7_NODE_SCRIPTS[@]+"${STAGE7_NODE_SCRIPTS[@]}"}
+  require_nonempty_unique_list "STAGE10_CARGO_TEST_SPECS" ${STAGE10_CARGO_TEST_SPECS[@]+"${STAGE10_CARGO_TEST_SPECS[@]}"}
+
+  local seen_stage10_pkgs=" "
+  local spec pkg extra_flags spec_extra
+  local -a parsed_flags
+  for spec in "${STAGE10_CARGO_TEST_SPECS[@]}"; do
+    spec_extra=""
+    IFS='|' read -r pkg extra_flags spec_extra <<< "$spec"
+    if [ -n "$spec_extra" ]; then
+      echo "check-adr-ci.sh: SSOT validation failed (malformed STAGE10_CARGO_TEST_SPECS entry: $spec)" >&2
+      exit 1
+    fi
+    case "$pkg" in
+      ""|*[[:space:]]*)
+        echo "check-adr-ci.sh: SSOT validation failed (invalid Stage 10 package in '$spec')" >&2
+        exit 1
+        ;;
+    esac
+    case "$seen_stage10_pkgs" in
+      *" $pkg "*)
+        echo "check-adr-ci.sh: SSOT validation failed (duplicate Stage 10 package: $pkg)" >&2
+        exit 1
+        ;;
+    esac
+    seen_stage10_pkgs="${seen_stage10_pkgs}${pkg} "
+    if [ -n "$extra_flags" ]; then
+      parsed_flags=()
+      read -r -a parsed_flags <<< "$extra_flags" || true
+      if [ "${#parsed_flags[@]}" -eq 0 ]; then
+        echo "check-adr-ci.sh: SSOT validation failed (whitespace-only flags in '$spec')" >&2
+        exit 1
+      fi
+    fi
+  done
 
   local expected_num=1
   local seen_ids=" "
@@ -411,6 +464,13 @@ validate_ssot_inventory() {
       echo "check-adr-ci.sh: SSOT validation failed (expected stage $expected_num, got $stage_num)" >&2
       exit 1
     fi
+    case "$runner_fn" in
+      run_stage_*) ;;
+      *)
+        echo "check-adr-ci.sh: SSOT validation failed (runner_fn must start with run_stage_: $runner_fn)" >&2
+        exit 1
+        ;;
+    esac
     case "$seen_ids" in
       *" $stage_id "*)
         echo "check-adr-ci.sh: SSOT validation failed (duplicate stage_id: $stage_id)" >&2
@@ -432,18 +492,28 @@ validate_ssot_inventory() {
     expected_num=$((expected_num + 1))
   done
 
-  local declared_fn
-  while IFS= read -r declared_fn; do
-    [ -n "$declared_fn" ] || continue
-    case "$seen_runners" in
-      *" $declared_fn "*) ;;
-      *)
-        echo "check-adr-ci.sh: SSOT validation failed (orphan stage function not in CI_STAGE_INVENTORY: $declared_fn)" >&2
-        exit 1
+  local declared_raw
+  declared_raw="$(declare -F)"
+  local decl_line _decl_kw _flag_kw declared_fn
+  while IFS= read -r decl_line; do
+    [ -n "$decl_line" ] || continue
+    _decl_kw=""
+    _flag_kw=""
+    declared_fn=""
+    read -r _decl_kw _flag_kw declared_fn <<< "$decl_line"
+    case "$declared_fn" in
+      run_stage_*)
+        case "$seen_runners" in
+          *" $declared_fn "*) ;;
+          *)
+            echo "check-adr-ci.sh: SSOT validation failed (orphan stage function not in CI_STAGE_INVENTORY: $declared_fn)" >&2
+            exit 1
+            ;;
+        esac
         ;;
     esac
   done <<EOF
-$(declare -F | awk '$3 ~ /^run_stage_/ { print $3 }')
+$declared_raw
 EOF
 }
 
@@ -484,7 +554,7 @@ main() {
       echo "check-adr-ci.sh: Stage 7 skipped under STRICT_MODE=1" >&2
       exit 1
     fi
-    echo "PASS (local): 9/${TOTAL_STAGES} stages ran; Stage 7 skipped (${STAGE7_SKIP_REASON}; CI=true fails closed)"
+    echo "PASS (local): $((TOTAL_STAGES - 1))/${TOTAL_STAGES} stages ran; Stage 7 skipped (${STAGE7_SKIP_REASON}; CI=true fails closed)"
   else
     echo "check-adr-ci.sh: all ${TOTAL_STAGES} stages passed"
   fi
