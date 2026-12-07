@@ -10,6 +10,7 @@ pub mod fixtures;
 pub mod glob;
 pub mod graph;
 pub mod meta_guard;
+pub mod routing_boundary;
 pub mod schema;
 pub mod toml_io;
 pub mod universal;
