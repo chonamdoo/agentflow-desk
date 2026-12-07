@@ -4530,3 +4530,223 @@ async fn safety_idle_and_paused_ticks_refresh_spend_today_and_update_daily_budge
 
     env.finish().await;
 }
+
+#[tokio::test]
+async fn retry_mode_semantics_and_structured_409_conflicts() {
+    let env = BuildEnv::new("retry-modes-409", json!({ "dailyBudgetUsd": 25.0 })).await;
+
+    let pr_ready = pr_ref(901, "sha-901");
+    env.seed(
+        901,
+        StageData::Ready {
+            run: "run-901".to_string(),
+            done_sha: "sha-901".to_string(),
+            pr: pr_ready.clone(),
+            head_sha: "sha-901".to_string(),
+        },
+        "req-901",
+    );
+    let ready_row = env.item(901);
+
+    let (st, bad_mode) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, ready_row.id
+        ),
+        Some(json!({ "mode": "bogus" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_mode["error"]["code"], "invalid_retry_mode");
+
+    let (st, rereviewed_ready) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, ready_row.id
+        ),
+        Some(json!({ "mode": "rereview" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rereviewed_ready}");
+    assert_eq!(rereviewed_ready["stage"], "verifying");
+    assert_eq!(rereviewed_ready["item"]["data"]["substage"], "gates");
+    assert_eq!(rereviewed_ready["item"]["data"]["pr"]["number"], 901);
+    assert_eq!(rereviewed_ready["item"]["retry_count"], 1);
+
+    let (st, rebuilt_verifying) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, ready_row.id
+        ),
+        Some(json!({ "mode": "rebuild" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rebuilt_verifying}");
+    assert_eq!(rebuilt_verifying["stage"], "queued");
+    assert_eq!(rebuilt_verifying["item"]["retry_count"], 2);
+    assert_ne!(rebuilt_verifying["item"]["last_request_id"], "req-901");
+
+    let (st, queued_conflict) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, ready_row.id
+        ),
+        Some(json!({ "mode": "rebuild" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(
+        queued_conflict["error"]["code"],
+        "invalid_factory_transition"
+    );
+
+    env.seed(
+        902,
+        StageData::Held {
+            reason: HeldReason::CiRed,
+            previous: Box::new(HeldPreviousStage::Verifying {
+                substage: VerifySubstage::Ci,
+                run: "run-902".to_string(),
+                done_sha: "sha-902".to_string(),
+                pr: Some(pr_ref(902, "sha-902")),
+                gates: None,
+                ci_wait_since: Some(1_764_892_800),
+            }),
+        },
+        "req-902",
+    );
+    let held_pr_row = env.item(902);
+    let (st, omitted_default_rereview) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, held_pr_row.id
+        ),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{omitted_default_rereview}");
+    assert_eq!(omitted_default_rereview["stage"], "verifying");
+    assert_eq!(
+        omitted_default_rereview["item"]["data"]["substage"],
+        "gates"
+    );
+
+    env.seed(
+        903,
+        StageData::Failed {
+            code: "review_limit".to_string(),
+            aborted_by_human: false,
+        },
+        "req-903",
+    );
+    let failed_row = env.item(903);
+    let (st, no_pr_err) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, failed_row.id
+        ),
+        Some(json!({ "mode": "rereview" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(no_pr_err["error"]["code"], "no_open_pr");
+
+    let (st, failed_default_rebuild) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, failed_row.id
+        ),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{failed_default_rebuild}");
+    assert_eq!(failed_default_rebuild["stage"], "queued");
+
+    env.seed_build(904, "req-904", Some("run-904"));
+    let building_row = env.item(904);
+    let (st, live_run_err) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, building_row.id
+        ),
+        Some(json!({ "mode": "rebuild" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(live_run_err["error"]["code"], "live_run_active");
+
+    env.seed(
+        905,
+        StageData::Held {
+            reason: HeldReason::IssueClosed,
+            previous: Box::new(HeldPreviousStage::Building {
+                request_id: "req-905".to_string(),
+                run: None,
+                run_confirmed_absent: false,
+            }),
+        },
+        "req-905",
+    );
+    let unconfirmed_row = env.item(905);
+    let (st, unconfirmed_err) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, unconfirmed_row.id
+        ),
+        Some(json!({ "mode": "rebuild" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(unconfirmed_err["error"]["code"], "unconfirmed_build_run");
+
+    env.seed(
+        906,
+        StageData::Merged {
+            merge_sha: "merge-906".to_string(),
+        },
+        "req-906",
+    );
+    let merged_row = env.item(906);
+    let (st, terminal_err) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/{}/retry",
+            env.pid, merged_row.id
+        ),
+        Some(json!({ "mode": "rebuild" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(terminal_err["error"]["code"], "terminal_factory_item");
+
+    env.finish().await;
+}
