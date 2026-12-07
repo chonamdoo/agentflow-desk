@@ -1364,11 +1364,12 @@ pub(crate) fn create_session_on_conn_with_data_dir(
         .get("planMode")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let forked_from = match input.get("forkedFrom") {
-        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
-        Some(v) if v.is_object() => Some(serde_json::to_string(v)?),
-        _ => None,
-    };
+    let forked_from = input.get("forkedFrom").and_then(|v| match v {
+        Value::Null => None,
+        Value::String(s) if s.trim().is_empty() => None,
+        Value::String(s) => Some(s.clone()),
+        other => json_text(Some(other)),
+    });
     let account_id = input
         .get("accountId")
         .or_else(|| input.get("account_id"))
