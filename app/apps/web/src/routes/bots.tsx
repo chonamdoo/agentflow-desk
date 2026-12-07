@@ -12,7 +12,6 @@ import type {
   ImportBundleFile,
   PackInstallPreview,
   ScenarioPackV1,
-  WorktreeCockpitSnapshot,
 } from "@codeden/contracts/bots";
 import { useRouter } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -38,6 +37,8 @@ import { resolveLocalizedPackCopy } from "@/components/bots/bot-pack-copy";
 import { BotPackGallery } from "@/components/bots/bot-pack-gallery";
 import {
   acceptFirstChatOnboarding,
+  type BotTemplatesResponse,
+  fetchBotTemplates,
   fetchWorkBoardSnapshot,
 } from "@/components/bots/bot-templates-api";
 import {
@@ -74,17 +75,13 @@ import {
   postStopBotRoom,
   postToggleEstop,
   previewPackInstall,
-  readApiErrorMessage,
-  SERVER_UNREACHABLE_MESSAGE,
   submitBotGenUiForm,
   subscribeBotComputerStream,
 } from "@/components/bots/bots-api";
 import { BotLibraryPanel } from "@/components/bots/p45-pages/BotLibraryPanel";
 import { BotPackInstallerModal } from "@/components/bots/p45-pages/BotPackInstallerModal";
 import { BotPagesViewer, PreviewBlobLru } from "@/components/bots/p45-pages/BotPagesViewer";
-import { WorktreeCockpitPanel } from "@/components/bots/p45-worktrees/WorktreeCockpitPanel";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
-import { serverOrigin } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { useConnectionStore } from "@/stores/connection";
@@ -136,10 +133,8 @@ export interface BotsPageProps {
   readonly initialPacks?: ScenarioPackV1[];
   readonly initialLibrary?: readonly BotLibraryEntry[];
   readonly initialPageBundle?: CompiledPageBundle | null;
-  readonly initialWorktree?: WorktreeCockpitSnapshot | null;
   readonly initialInstallPreview?: PackInstallPreview | null;
   readonly onTicketDispatched?: (ticket: CardTicketDispatch) => void;
-  readonly onHumanSteer?: (sessionId: string, message: string) => void;
 }
 
 export function BotsPage({
@@ -154,10 +149,8 @@ export function BotsPage({
   initialPacks = [],
   initialLibrary = [],
   initialPageBundle = null,
-  initialWorktree = null,
   initialInstallPreview = null,
   onTicketDispatched,
-  onHumanSteer,
 }: BotsPageProps = {}) {
   const { lang } = useI18n();
   const [bots, setBots] = useState<BotRosterItem[]>(initialBots);
@@ -183,9 +176,6 @@ export function BotsPage({
   const [pendingPackFiles, setPendingPackFiles] = useState<ImportBundleFile[] | null>(null);
   const [installingPackId, setInstallingPackId] = useState<string | null>(null);
   const [activeBundle, setActiveBundle] = useState<CompiledPageBundle | null>(initialPageBundle);
-  const [activeWorktree, setActiveWorktree] = useState<WorktreeCockpitSnapshot | null>(
-    initialWorktree,
-  );
   const [lastDispatchedTicket, setLastDispatchedTicket] = useState<string | null>(null);
   const [dispatchError, setDispatchError] = useState<string | null>(null);
   const [createModalOpen, setCreateModalOpen] = useState(initialOpenCreate);
@@ -196,6 +186,10 @@ export function BotsPage({
     readonly originTemplateId?: string;
   } | null>(null);
   const [createNonce, setCreateNonce] = useState(0);
+  const [templatesModalOpen, setTemplatesModalOpen] = useState(false);
+  const [galleryTemplatesData, setGalleryTemplatesData] = useState<BotTemplatesResponse | null>(
+    null,
+  );
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [estopBusy, setEstopBusy] = useState(false);
@@ -538,9 +532,6 @@ export function BotsPage({
       }
       if (scoped.library !== null && (scoped.library.length > 0 || initialLibrary.length === 0)) {
         setLibraryEntries(scoped.library);
-      }
-      if (scoped.worktreeSnapshot) {
-        setActiveWorktree(scoped.worktreeSnapshot);
       }
       if (runs !== null) {
         setBotRunsByBotId((prev) => ({ ...prev, [botId]: runs }));
@@ -1373,32 +1364,6 @@ export function BotsPage({
     });
   }, []);
 
-  const handleHumanSteer = (message: string) => {
-    const sessionId = activeWorktree?.activeCodingSessionId;
-    const trimmed = message.trim();
-    if (!sessionId || !trimmed) return;
-    setDispatchError(null);
-    void fetch(`${serverOrigin}/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
-      method: "POST",
-      credentials: "include",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        input: { text: trimmed },
-        whenBusy: "steer",
-      }),
-    })
-      .then(async (res) => {
-        if (res.ok) {
-          onHumanSteer?.(sessionId, trimmed);
-          return;
-        }
-        setDispatchError(await readApiErrorMessage(res, "Steer failed"));
-      })
-      .catch(() => {
-        setDispatchError(SERVER_UNREACHABLE_MESSAGE);
-      });
-  };
-
   return (
     <div
       ref={pageScrollRef}
@@ -1586,6 +1551,9 @@ export function BotsPage({
           botMessagesByBotId={botMessagesByBotId}
           installingPackId={installingPackId}
           estopActive={status?.estop === true}
+          templatesOpen={templatesModalOpen}
+          onTemplatesOpenChange={setTemplatesModalOpen}
+          externalTemplatesData={galleryTemplatesData}
           onPreviewPack={handlePreviewPack}
           onOpenCreateBot={() => {
             setCreateError(null);
@@ -1639,10 +1607,6 @@ export function BotsPage({
           </div>
         ) : null}
 
-        {activeWorktree ? (
-          <WorktreeCockpitPanel snapshot={activeWorktree} onHumanSteer={handleHumanSteer} />
-        ) : null}
-
         {installPreview
           ? (() => {
               const pendingPackCopy = pendingPreviewPack
@@ -1671,6 +1635,20 @@ export function BotsPage({
           busy={createBusy}
           error={createError}
           initialDraft={createInitialDraft}
+          onOpenTemplates={() => {
+            setCreateInitialDraft(null);
+            setCreateModalOpen(false);
+            void fetchBotTemplates(effectiveSelectedBotId || undefined)
+              .then((loaded) => {
+                setGalleryTemplatesData(loaded);
+                setTemplatesModalOpen(true);
+              })
+              .catch((err) => {
+                setDispatchError(
+                  err instanceof Error ? err.message : "템플릿 목록을 불러오지 못했습니다.",
+                );
+              });
+          }}
           onSubmit={handleCreateBot}
           onCancel={() => {
             setCreateInitialDraft(null);

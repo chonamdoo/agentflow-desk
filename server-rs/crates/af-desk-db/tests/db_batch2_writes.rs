@@ -104,9 +104,32 @@ fn writes_projects_settings_accounts_mcp_automations_github_and_qa_transactional
     assert_eq!(cancelled.status, "cancelled");
 
     let issue = db
-        .upsert_github_issue(&p.id, &json!({ "title": "Fix bug", "labels": ["bug"] }))
+        .upsert_github_issue(
+            &p.id,
+            &json!({
+                "number": 1,
+                "title": "Fix bug",
+                "url": "https://github.com/acme/demo/issues/1",
+                "labels": ["bug"]
+            }),
+        )
         .expect("upsert issue");
     assert_eq!(issue["number"], 1);
+    assert!(
+        db.upsert_github_issue(&p.id, &json!({ "title": "Missing number" }))
+            .is_err()
+    );
+    assert!(
+        db.upsert_github_issue(
+            &p.id,
+            &json!({
+                "number": 2,
+                "title": "Fake local url",
+                "url": "https://github.com/local/issues/2"
+            })
+        )
+        .is_err()
+    );
 
     let qa = db
         .create_qa_request(&json!({
