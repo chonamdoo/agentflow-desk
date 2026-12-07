@@ -1,6 +1,7 @@
 import { compileGenUiBlockToA2UiSurface } from "@codeden/contracts";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { type BotCardItem, type BotCardKind, BotCardView } from "@/components/bots/bot-cards";
 import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
 
 afterEach(cleanup);
@@ -258,5 +259,111 @@ describe("Web GenUiSurface A2UI v1.0 composition, JSON Pointer binding, and reje
     expect(screen.getByText("메모")).toBeTruthy();
     expect(screen.queryByText("비밀번호")).toBeNull();
     expect(input.placeholder).toBe("메모 입력");
+  });
+
+  it("blocks submit when a required field is empty even after @checks on another field pass", () => {
+    const onSubmitReview = vi.fn();
+    const onA2UiAction = vi.fn();
+    const block = normalizeServerGenUiBlock(
+      {
+        surfaceId: "surf_contact_req",
+        root: "root",
+        components: [
+          { id: "root", component: "Card", child: "col" },
+          { id: "col", component: "Column", children: ["t", "name", "email", "submit"] },
+          { id: "t", component: "Text", text: "Contact form" },
+          {
+            id: "name",
+            component: "TextField",
+            label: "Contact name",
+            required: true,
+            value: { "@path": "/contact/name" },
+          },
+          {
+            id: "email",
+            component: "TextField",
+            label: "Email",
+            value: { "@path": "/contact/email" },
+            "@checks": [
+              {
+                condition: {
+                  "@call": "email",
+                  args: { value: { "@path": "/contact/email" } },
+                },
+                message: "Enter a valid email",
+              },
+            ],
+          },
+          {
+            id: "submit",
+            component: "Button",
+            label: "Send contact",
+            action: { name: "contact.submit" },
+          },
+        ],
+        dataModel: { contact: { name: "", email: "not-an-email" } },
+      },
+      "surf_contact_req",
+    );
+
+    render(
+      <GenUiSurface
+        agentName="ContactBot"
+        locale="en"
+        block={block}
+        onSubmitReview={onSubmitReview}
+        onA2UiAction={onA2UiAction}
+      />,
+    );
+
+    const nameInput = screen.getByLabelText("Contact name") as HTMLInputElement;
+    const emailInput = screen.getByLabelText("Email") as HTMLInputElement;
+    const submitBtn = screen.getByRole("button", { name: "Send contact" });
+
+    fireEvent.change(emailInput, { target: { value: "sunny@example.com" } });
+    fireEvent.click(submitBtn);
+
+    expect(onSubmitReview).not.toHaveBeenCalled();
+    expect(onA2UiAction).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert").textContent).toBe("This field is required.");
+    expect(nameInput.getAttribute("aria-invalid")).toBe("true");
+
+    fireEvent.change(nameInput, { target: { value: "Sunny" } });
+    fireEvent.click(submitBtn);
+
+    expect(onSubmitReview).toHaveBeenCalledTimes(1);
+    expect(onSubmitReview).toHaveBeenCalledWith({
+      blockId: "surf_contact_req",
+      values: { name: "Sunny", email: "sunny@example.com" },
+    });
+    expect(onA2UiAction).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders BotCardView cleanly for server bot_approval cards created by GenUI submit", () => {
+    const serverCard: BotCardItem = {
+      cardId: "apr:apr-genui-1",
+      approvalId: "apr-genui-1",
+      kind: "bot_approval" as unknown as BotCardKind,
+      botId: "bot-contact",
+      botName: "ContactBot",
+      runId: "run-1",
+      descriptor: {
+        tool: "genui:contact_form",
+        actionClass: "write_external",
+        target: "",
+      },
+      payloadSha256: "abcdef0123456789abcdef0123456789",
+      policyEpoch: 1,
+      expiresAt: "2026-12-08T00:00:00Z",
+      actions: [],
+      source: "bot_approval",
+    };
+
+    render(<BotCardView card={serverCard} onDispatchTicket={vi.fn()} />);
+
+    expect(screen.getByTestId("bot-card-apr:apr-genui-1")).toBeTruthy();
+    expect(screen.getByTestId("bot-card-avatar-apr:apr-genui-1")).toBeTruthy();
+    expect(screen.getByText("확인 필요")).toBeTruthy();
+    expect(screen.getAllByText(/genui:contact_form/).length).toBeGreaterThanOrEqual(1);
   });
 });

@@ -18,17 +18,12 @@ export type A2UiExpressionErrorCode =
 export type A2UiExpressionResult =
   | { readonly ok: true; readonly value: unknown }
   | { readonly ok: false; readonly code: A2UiExpressionErrorCode; readonly message: string };
-export interface A2UiCallExpression {
+export type A2UiCallExpression = {
   readonly "@call": A2UiExpressionFunctionName;
   readonly args?: Readonly<Record<string, unknown>>;
-}
-export interface A2UiCheckRule {
-  readonly condition: unknown;
-  readonly message: unknown;
-}
-export interface A2UiCheckFailure {
-  readonly message: string;
-}
+};
+export type A2UiCheckRule = { readonly condition: unknown; readonly message: unknown };
+export type A2UiCheckFailure = { readonly message: string };
 export type A2UiChecksEvaluationResult =
   | { readonly ok: true; readonly valid: boolean; readonly failures: readonly A2UiCheckFailure[] }
   | { readonly ok: false; readonly code: A2UiExpressionErrorCode; readonly message: string };
@@ -62,11 +57,13 @@ const FN_KEYS: Record<string, string> = {
   if: "condition then else",
 };
 const CUR_PRE: Record<string, string> = { USD: "$", KRW: "₩", EUR: "€", GBP: "£", JPY: "¥" };
+const D_ISO = "yyyy-MM-dd";
+const D_DT = "yyyy-MM-dd HH:mm";
 const DATE_FMT: Record<string, string> = {
-  date: "yyyy-MM-dd",
-  short: "yyyy-MM-dd",
-  datetime: "yyyy-MM-dd HH:mm",
-  medium: "yyyy-MM-dd HH:mm",
+  date: D_ISO,
+  short: D_ISO,
+  datetime: D_DT,
+  medium: D_DT,
   iso: "yyyy-MM-ddTHH:mm:ssZ",
   time: "HH:mm",
 };
@@ -495,19 +492,15 @@ function runExpr<T>(
       : { ok: false, code: "invalid_expression", message: String(e) };
   }
 }
-export const validateA2UiExpressionAst = (v: unknown, d = 0, cd = 0): A2UiExpressionResult =>
+const runChecked = (v: unknown, dm?: Readonly<Record<string, unknown>>, d = 0, cd = 0) =>
   runExpr(() => {
     checkAst(v, d, cd);
-    return true;
+    return dm ? evalNode(v, dm, 0) : true;
   });
-export const evaluateA2UiExpression = (
-  bound: unknown,
-  dm: Readonly<Record<string, unknown>>,
-): A2UiExpressionResult =>
-  runExpr(() => {
-    checkAst(bound, 0, 0);
-    return evalNode(bound, dm, 0);
-  });
+export const validateA2UiExpressionAst = (v: unknown, d = 0, cd = 0) =>
+  runChecked(v, undefined, d, cd);
+export const evaluateA2UiExpression = (bound: unknown, dm: Readonly<Record<string, unknown>>) =>
+  runChecked(bound, dm);
 export function evaluateA2UiChecks(
   rawChecks: unknown,
   dm: Readonly<Record<string, unknown>>,

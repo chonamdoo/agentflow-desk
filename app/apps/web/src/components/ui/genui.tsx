@@ -267,17 +267,7 @@ function compiledA2UiToBlock(
         subtitle: compiled.subtitle,
         submitLabel: compiled.submitLabel,
         actionName: compiled.actionName,
-        fields: compiled.fields.map((f) => ({
-          id: f.id,
-          label: f.label,
-          value: f.value,
-          placeholder: f.placeholder,
-          required: f.required,
-          bindingPath: f.bindingPath,
-          checks: f.checks,
-          labelExpr: f.labelExpr,
-          placeholderExpr: f.placeholderExpr,
-        })),
+        fields: compiled.fields.map((f) => ({ ...f })),
         a2uiDataModel: dataModel,
       };
     case "choice_list":
@@ -751,11 +741,17 @@ function GenUiFormRenderer({
 
   const hasFieldChecks = block.fields.some((f) => f.checks && f.checks.length > 0);
   const fieldErrorsByKey = new Map<string, readonly string[]>();
+  const requiredMsg = locale === "en" ? "This field is required." : "필수 입력 항목입니다.";
   for (const [index, field] of block.fields.entries()) {
-    if (!field.checks?.length) continue;
-    const res = evaluateA2UiChecks(field.checks, dataModel, sanitizeLiveText);
-    const msgs = !res.ok ? [res.message] : res.valid ? [] : res.failures.map((f) => f.message);
-    if (msgs.length > 0) fieldErrorsByKey.set(resolveFieldKey(field, index), msgs);
+    const key = resolveFieldKey(field, index);
+    const msgs: string[] = [];
+    if (field.required && (values[key] ?? "").trim().length === 0) msgs.push(requiredMsg);
+    if (field.checks?.length) {
+      const res = evaluateA2UiChecks(field.checks, dataModel, sanitizeLiveText);
+      if (!res.ok) msgs.push(res.message);
+      else if (!res.valid) msgs.push(...res.failures.map((f) => f.message));
+    }
+    if (msgs.length > 0) fieldErrorsByKey.set(key, msgs);
   }
   const hasValidationErrors = fieldErrorsByKey.size > 0;
   const liveTitle = liveTitleOf(block.titleExpr, dataModel, block.title);
