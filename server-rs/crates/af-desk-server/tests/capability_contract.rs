@@ -740,8 +740,8 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
     for (method, path, capability, reason) in [
         (
             "POST",
-            "/api/sessions/s-1/restore",
-            "sessions.checkpoints",
+            "/api/sessions/s-1/handoff",
+            "sessions.handoff",
             "not_built",
         ),
         (
