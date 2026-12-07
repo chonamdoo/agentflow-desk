@@ -1054,6 +1054,17 @@ async fn handle_automations(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                if let Some(trig) = body.get("trigger")
+                    && let Err(msg) = crate::automation_engine::validate_trigger_spec(trig)
+                {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 let res = run_db(ctx.db, move |db| db.create_automation(&body)).await;
                 Some(match res {
                     Ok(auto) => {
@@ -1064,6 +1075,77 @@ async fn handle_automations(
             }
             _ => None,
         };
+    }
+
+    if path == "/automations/reload" && *method == Method::POST {
+        let res = run_db(
+            ctx.db,
+            crate::automation_engine::build_automation_list_response,
+        )
+        .await;
+        return Some(match res {
+            Ok((active_count, automations)) => json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "activeCount": active_count,
+                    "automations": automations,
+                    "errors": [],
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+    if path == "/automations/events" && *method == Method::POST {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let event_type = body
+            .get("event")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        if event_type.is_empty() {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Event name is required",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        let pid = body
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let payload = body.get("payload").cloned().unwrap_or_else(|| json!({}));
+        let dispatched = if let Some(ref server_state) = ctx.server_state {
+            let runtime = crate::automation_engine::AutomationRuntime {
+                db: Arc::clone(ctx.db),
+                state: Arc::clone(&server_state.batch3_state),
+                realtime: Arc::clone(&server_state.batch4_state),
+                data_dir: ctx.data_dir.to_path_buf(),
+            };
+            crate::automation_engine::dispatch_automation_event(&runtime, event_type, pid, &payload)
+                .await
+        } else {
+            Vec::new()
+        };
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "count": dispatched.len(),
+                "runs": dispatched,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
     }
 
     if path == "/automations/export" && *method == Method::GET {
@@ -1134,10 +1216,24 @@ async fn handle_automations(
         if let Some(rid) = rest.strip_suffix("/cancel")
             && *method == Method::POST
         {
-            let run_id = rid.to_string();
-            let res = run_db(ctx.db, move |db| db.cancel_automation_run(&run_id)).await;
+            let rt = ctx.server_state.as_ref().map(|server_state| {
+                crate::automation_engine::AutomationRuntime {
+                    db: Arc::clone(ctx.db),
+                    state: Arc::clone(&server_state.batch3_state),
+                    realtime: Arc::clone(&server_state.batch4_state),
+                    data_dir: ctx.data_dir.to_path_buf(),
+                }
+            });
+            let res =
+                crate::automation_engine::cancel_automation_run_with_turn(rt.as_ref(), ctx.db, rid)
+                    .await;
             return Some(match res {
-                Ok(run) => json_response_opts(StatusCode::OK, &run, ctx.csp_host, ctx.skip_csp),
+                Ok(run) => json_response_opts(
+                    StatusCode::OK,
+                    &crate::automation_engine::run_to_contract(&run),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -1145,7 +1241,12 @@ async fn handle_automations(
             let run_id = rest.to_string();
             let res = run_db(ctx.db, move |db| db.get_automation_run(&run_id)).await;
             return Some(match res {
-                Ok(run) => json_response_opts(StatusCode::OK, &run, ctx.csp_host, ctx.skip_csp),
+                Ok(run) => json_response_opts(
+                    StatusCode::OK,
+                    &crate::automation_engine::run_to_contract(&run),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -1202,6 +1303,17 @@ async fn handle_automations(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                if let Some(trig) = body.get("trigger")
+                    && let Err(msg) = crate::automation_engine::validate_trigger_spec(trig)
+                {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 let res = run_db(ctx.db, move |db| db.update_automation(&id, &body)).await;
                 return Some(match res {
                     Ok(a) => json_response_opts(StatusCode::OK, &a, ctx.csp_host, ctx.skip_csp),
@@ -1232,11 +1344,87 @@ async fn handle_automations(
                 });
             }
             (&Method::POST, Some("run")) => {
-                let body = parse_json_body_or_empty_obj(ctx.body, ctx).ok()?;
+                let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+                    Ok(v) => v,
+                    Err(r) => return Some(*r),
+                };
                 let pid = body
                     .get("projectId")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
+                let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let conflict = body.get("conflict").filter(|v| !v.is_null()).cloned();
+                let context = body.get("context").filter(|v| !v.is_null()).cloned();
+                if let Some(ref server_state) = ctx.server_state {
+                    let runtime = crate::automation_engine::AutomationRuntime {
+                        db: Arc::clone(ctx.db),
+                        state: Arc::clone(&server_state.batch3_state),
+                        realtime: Arc::clone(&server_state.batch4_state),
+                        data_dir: ctx.data_dir.to_path_buf(),
+                    };
+                    use crate::automation_engine::{AutomationExecuteError, ManualRunOutcome};
+                    return Some(
+                        match crate::automation_engine::execute_manual_automation_run(
+                            &runtime,
+                            &id,
+                            pid.as_deref(),
+                            conflict.as_ref(),
+                            force,
+                            context.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                let out_body = match outcome {
+                                    ManualRunOutcome::Started(run) => {
+                                        json!({ "status": "started", "run": crate::automation_engine::run_to_contract(&run), "sessionId": run.session_id })
+                                    }
+                                    ManualRunOutcome::Skipped(run) => {
+                                        json!({ "status": "skipped", "run": crate::automation_engine::run_to_contract(&run) })
+                                    }
+                                    ManualRunOutcome::Queued {
+                                        run,
+                                        session_id,
+                                        behind,
+                                    } => {
+                                        json!({ "status": "queued", "run": crate::automation_engine::run_to_contract(&run), "sessionId": session_id, "behind": behind })
+                                    }
+                                    ManualRunOutcome::Joined { session_id } => {
+                                        json!({ "status": "joined", "sessionId": session_id })
+                                    }
+                                };
+                                json_response_opts(
+                                    StatusCode::OK,
+                                    &out_body,
+                                    ctx.csp_host,
+                                    ctx.skip_csp,
+                                )
+                            }
+                            Err(AutomationExecuteError::Conflict(existing)) => json_response_opts(
+                                StatusCode::CONFLICT,
+                                &json!({
+                                    "error": {
+                                        "code": "automation_run_conflict",
+                                        "message": "Automation already has an active run",
+                                        "existing": existing,
+                                    },
+                                    "status": "conflict",
+                                    "existing": existing,
+                                }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ),
+                            Err(AutomationExecuteError::Paused) => json_error_opts(
+                                StatusCode::CONFLICT,
+                                "automation_paused",
+                                "Automation or project automations are paused",
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ),
+                            Err(AutomationExecuteError::Db(err)) => db_error_response(err, &b1),
+                        },
+                    );
+                }
                 let res = run_db(ctx.db, move |db| {
                     db.create_automation_run(&id, pid.as_deref())
                 })
