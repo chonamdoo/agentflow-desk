@@ -109,6 +109,16 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "mcp_marketplace.install_test",
     ),
     ("POST", "/api/sessions/s-1/side-chat", "sessions.side_chat"),
+    (
+        "POST",
+        "/api/bots/estop/release-challenge",
+        "mobile.biometric",
+    ),
+    (
+        "POST",
+        "/api/bots/tickets/biometric-challenge",
+        "mobile.biometric",
+    ),
     ("GET", "/api/bots/library", "bots.library_index"),
     ("POST", "/api/automations/import", "automations.import"),
     (
@@ -160,18 +170,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "POST",
         "/api/bots/backups/restore",
         "bots.backup_restore",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/bots/estop/release-challenge",
-        "mobile.biometric",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/bots/tickets/biometric-challenge",
-        "mobile.biometric",
         "not_built",
     ),
     ("POST", "/api/mobile/push-token", "mobile.push", "not_built"),

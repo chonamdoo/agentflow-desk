@@ -7023,6 +7023,7 @@ mod tests {
                     port: 0,
                     csp_host: None,
                     skip_csp: true,
+                    bearer_token: None,
                     raw_query: None,
                     body: &body,
                 };
@@ -7185,6 +7186,7 @@ mod tests {
             port: 0,
             csp_host: None,
             skip_csp: true,
+            bearer_token: None,
             raw_query: None,
             body: b"{}",
         };
@@ -7310,6 +7312,7 @@ mod tests {
             port: 0,
             csp_host: None,
             skip_csp: true,
+            bearer_token: None,
             raw_query: None,
             body: &[],
         };
@@ -7397,6 +7400,7 @@ mod tests {
             port: 0,
             csp_host: None,
             skip_csp: true,
+            bearer_token: None,
             raw_query: None,
             body: &[],
         };
