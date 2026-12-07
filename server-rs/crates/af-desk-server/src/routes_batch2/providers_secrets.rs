@@ -333,13 +333,16 @@ pub async fn handle(
                         .get("providerKind")
                         .and_then(Value::as_str)
                         .and_then(|raw| SupportedProvider::from_id(raw).ok());
-                    if let Some(provider) = resolved
-                        && matches!(
-                            provider.descriptor().quota_refresh,
-                            QuotaRefreshPolicy::ManualOnly | QuotaRefreshPolicy::AutomaticProbe
-                        )
-                    {
-                        continue;
+                    if let Some(provider) = resolved {
+                        match provider.descriptor().quota_refresh {
+                            QuotaRefreshPolicy::ManualOnly => continue,
+                            QuotaRefreshPolicy::AutomaticProbe
+                                if eligible_quota_subscription_for(acc, provider) =>
+                            {
+                                continue;
+                            }
+                            _ => {}
+                        }
                     }
                     let acc_id_owned = acc_id.to_owned();
                     let secrets_ref = &secrets;
@@ -1207,6 +1210,7 @@ async fn run_account_cli_command(
         apply_isolated_env_clear(&mut cmd);
     }
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    cmd.env_remove(crate::config::TOKEN_ENV_VAR);
     if !env.use_enriched_home_dirs && !extra_env.contains_key(profile_env_key) {
         cmd.env_remove(profile_env_key);
     }
@@ -1694,7 +1698,9 @@ fn build_account_quota_snapshot(
     let mut has_warning = false;
     let mut all_stale = true;
     for w in list {
-        let is_stale = w.stale || w.status.eq_ignore_ascii_case("stale");
+        let is_stale = w.stale
+            || w.status.eq_ignore_ascii_case("stale")
+            || w.status.eq_ignore_ascii_case("expired");
         if !is_stale {
             all_stale = false;
             if let Some(used) = w.used_percent
@@ -1703,16 +1709,16 @@ fn build_account_quota_snapshot(
                 let rem = (100.0 - used).clamp(0.0, 100.0);
                 worst_remaining = Some(worst_remaining.map_or(rem, |cur| cur.min(rem)));
             }
-        }
-        if w.status.eq_ignore_ascii_case("limited") {
-            has_limited = true;
-        } else if w.status.eq_ignore_ascii_case("restricted") {
-            has_restricted = true;
-        } else if w.status.eq_ignore_ascii_case("warning") {
-            has_warning = true;
-        }
-        if resets_at.is_none() {
-            resets_at = w.resets_at.clone();
+            if w.status.eq_ignore_ascii_case("limited") {
+                has_limited = true;
+            } else if w.status.eq_ignore_ascii_case("restricted") {
+                has_restricted = true;
+            } else if w.status.eq_ignore_ascii_case("warning") {
+                has_warning = true;
+            }
+            if resets_at.is_none() {
+                resets_at = w.resets_at.clone();
+            }
         }
     }
     let status = if all_stale {
@@ -3160,5 +3166,63 @@ exit 1
         assert_eq!(ok_compat.auth_state, "ready");
 
         task.abort();
+    }
+
+    #[test]
+    fn build_account_quota_snapshot_ignores_stale_and_expired_windows_when_fresh_present() {
+        let mk_window = |window_id: &str,
+                         status: &str,
+                         stale: bool,
+                         used: Option<f64>,
+                         resets_at: Option<&str>| {
+            af_desk_db::RateLimitWindowRecord {
+                account_id: "acct-1".to_string(),
+                account_label: None,
+                provider: "claude".to_string(),
+                window_id: window_id.to_string(),
+                label: window_id.to_string(),
+                status: status.to_string(),
+                used_percent: used,
+                used_percent_at: None,
+                resets_at: resets_at.map(ToString::to_string),
+                observed_at: "2026-12-07T00:00:00Z".to_string(),
+                stale,
+                session_id: None,
+            }
+        };
+
+        let mixed = vec![
+            mk_window(
+                "5h",
+                "limited",
+                true,
+                Some(100.0),
+                Some("2026-12-06T00:00:00Z"),
+            ),
+            mk_window(
+                "7d-old",
+                "expired",
+                false,
+                Some(100.0),
+                Some("2026-12-05T00:00:00Z"),
+            ),
+            mk_window("7d", "ok", false, Some(25.0), Some("2026-12-10T00:00:00Z")),
+        ];
+        let snap = super::build_account_quota_snapshot(Some(&mixed), None);
+        assert_eq!(snap["status"], "ok");
+        assert_eq!(snap["worstRemainingPercent"], 75.0);
+        assert_eq!(snap["resetsAt"], "2026-12-10T00:00:00Z");
+
+        let only_expired = vec![mk_window(
+            "5h",
+            "expired",
+            false,
+            Some(100.0),
+            Some("2026-12-06T00:00:00Z"),
+        )];
+        let stale_snap = super::build_account_quota_snapshot(Some(&only_expired), None);
+        assert_eq!(stale_snap["status"], "stale");
+        assert!(stale_snap["worstRemainingPercent"].is_null());
+        assert!(stale_snap["resetsAt"].is_null());
     }
 }
