@@ -3,7 +3,10 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use af_desk_db::settings::{ResponseStyleSettingsData, read_response_style_settings};
+use af_desk_db::settings::{
+    ResponseStyleSettingsData, TokenSaverLevel, read_response_style_settings,
+    read_token_saver_level,
+};
 use af_skill_bundle::auto_resolve::{
     AutoSkillResolution, AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS,
     MANDATORY_CODING_PRINCIPLES_SKILL_ID, MAX_AUTO_SKILLS_LIMIT, ResolvedAutoSkill,
@@ -30,6 +33,8 @@ pub const AGENTFLOW_INSTRUCTIONS_FILENAME: &str = "INSTRUCTIONS.md";
 pub const DEFAULT_AGENTFLOW_INSTRUCTIONS_MD: &str = "";
 
 pub const RESPONSE_STYLE_SECTION_HEADER: &str = "[Response Style]";
+
+pub const TOKEN_SAVER_SECTION_HEADER: &str = "[Token Saver]";
 
 pub const NO_COMMENT_POLICY_SECTION_HEADER: &str = "[Project Policy: No-Comments]";
 
@@ -1489,6 +1494,31 @@ pub fn load_global_instructions_for_cli_sync(
     }
 }
 
+pub fn resolve_token_saver_prompt(level: TokenSaverLevel) -> Option<&'static str> {
+    match level {
+        TokenSaverLevel::Off => None,
+        TokenSaverLevel::Lite => Some(
+            "Use terse answers, the least code needed, and narrow searches. Keep exact technical terms, 'not', 'never', 'no', 'only', and full sentences for security warnings, irreversible steps, and external text.",
+        ),
+        TokenSaverLevel::Full => Some(
+            "Use terse answers, drop filler words, allow sentence fragments, write the least code needed, and run narrow searches. Keep exact technical terms, 'not', 'never', 'no', 'only', and full sentences for security warnings, irreversible steps, and external text.",
+        ),
+        TokenSaverLevel::Ultra => Some(
+            "One point per line, favor code over prose, drop filler words, allow sentence fragments, write minimal code, and run narrow searches. Keep exact technical terms, 'not', 'never', 'no', 'only', and full sentences for security warnings, irreversible steps, and external text.",
+        ),
+    }
+}
+
+pub fn load_active_token_saver(
+    data_dir: &Path,
+    role: &str,
+    project_id: Option<&str>,
+) -> (TokenSaverLevel, Option<&'static str>) {
+    let settings = af_desk_db::read_settings_json(data_dir);
+    let level = read_token_saver_level(&settings, role, project_id);
+    (level, resolve_token_saver_prompt(level))
+}
+
 pub fn load_effective_instructions(data_dir: &Path, project_dir: Option<&Path>) -> Option<String> {
     load_effective_instructions_with_options(data_dir, project_dir, false)
 }
@@ -1498,7 +1528,7 @@ pub fn load_effective_instructions_with_options(
     project_dir: Option<&Path>,
     no_comment_policy: bool,
 ) -> Option<String> {
-    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, false)
+    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, false, None)
 }
 
 pub fn load_effective_instructions_outside_checkout(
@@ -1506,7 +1536,24 @@ pub fn load_effective_instructions_outside_checkout(
     project_dir: Option<&Path>,
     no_comment_policy: bool,
 ) -> Option<String> {
-    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, true)
+    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, true, None)
+}
+
+pub fn load_effective_instructions_for_session(
+    data_dir: &Path,
+    project_dir: Option<&Path>,
+    no_comment_policy: bool,
+    outside_checkout: bool,
+    role: &str,
+    project_id: Option<&str>,
+) -> Option<String> {
+    load_effective_instructions_inner(
+        data_dir,
+        project_dir,
+        no_comment_policy,
+        outside_checkout,
+        Some((role, project_id)),
+    )
 }
 
 fn load_effective_instructions_inner(
@@ -1514,6 +1561,7 @@ fn load_effective_instructions_inner(
     project_dir: Option<&Path>,
     no_comment_policy: bool,
     include_repo_instruction_files: bool,
+    token_saver_scope: Option<(&str, Option<&str>)>,
 ) -> Option<String> {
     let mut sections = Vec::new();
     let (_, style_prompt) = load_active_response_style(data_dir);
@@ -1567,6 +1615,11 @@ fn load_effective_instructions_inner(
     }
     if no_comment_policy && project_dir.is_some() {
         sections.push(NO_COMMENT_POLICY_INSTRUCTION_BLOCK.to_string());
+    }
+    if let Some((role, project_id)) = token_saver_scope
+        && let (_, Some(note)) = load_active_token_saver(data_dir, role, project_id)
+    {
+        sections.push(format!("{TOKEN_SAVER_SECTION_HEADER}\n{note}"));
     }
     if sections.is_empty() {
         None
