@@ -589,6 +589,15 @@ async fn wait_for_pty_exited(
     }
 }
 
+fn parse_tagged_pid(output: &str, prefix: &str, suffix: &str) -> u32 {
+    output
+        .rsplit(prefix)
+        .next()
+        .and_then(|rest| rest.split(suffix).next())
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .expect("tagged grandchild pid")
+}
+
 #[tokio::test]
 async fn g4_real_interactive_pty_ws_session() {
     let temp = unique_temp_dir("g4-real-pty");
@@ -619,6 +628,7 @@ async fn g4_real_interactive_pty_ws_session() {
         .env("HOME", &home_dir)
         .env("SHELL", "/bin/sh")
         .env("TMPDIR", &tmp_dir)
+        .env("AFDESK_TOKEN", "should-not-leak-master-token")
         .args([
             "--host",
             "127.0.0.1",
@@ -670,7 +680,7 @@ async fn g4_real_interactive_pty_ws_session() {
         .send(Message::Text(
             json!({
                 "type": "input",
-                "data": "printf 'OUT_SUM:%s\\n' \"$((19+23))\"; printf 'ERR_%s\\n' \"MARK\" >&2; pwd; printf 'IO_%s\\n' \"DONE\"\n"
+                "data": "printf 'OUT_SUM:%s\\n' \"$((19+23))\"; printf 'ERR_%s\\n' \"MARK\" >&2; printf 'TOK_%s:%s\\n' \"VAL\" \"${AFDESK_TOKEN:-UNSET}\"; pwd; printf 'IO_%s\\n' \"DONE\"\n"
             })
             .to_string()
             .into(),
@@ -680,6 +690,8 @@ async fn g4_real_interactive_pty_ws_session() {
     let io_out = collect_pty_output_until(&mut pty_ws, "IO_DONE", Duration::from_secs(5)).await;
     assert!(io_out.contains("OUT_SUM:42"));
     assert!(io_out.contains("ERR_MARK"));
+    assert!(io_out.contains("TOK_VAL:UNSET"));
+    assert!(!io_out.contains("should-not-leak-master-token"));
     assert!(io_out.contains("proj"));
 
     pty_ws
@@ -725,6 +737,38 @@ async fn g4_real_interactive_pty_ws_session() {
     let _ = pty_ws.close(None).await;
     assert!(wait_for_pid_exit(pid, Duration::from_secs(3)).await);
 
+    let mut duplex_ws = connect_ws(
+        &format!("ws://127.0.0.1:{port}/ws/pty?cols=80&rows=24&cwd={proj_param}&command=cat"),
+        Some(token),
+    )
+    .await
+    .expect("connect duplex cat pty");
+    let (_, duplex_pty_id, duplex_pid) = recv_pty_handshake(&mut duplex_ws).await;
+    assert!(is_pid_alive(duplex_pid));
+    let large_paste = format!(
+        "DUPLEX_HEAD_\n{}DUPLEX_TAIL\n",
+        format!("{}\n", "A".repeat(64)).repeat(256)
+    );
+    duplex_ws
+        .send(Message::Text(
+            json!({ "type": "input", "data": large_paste })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("send 16 KiB paste");
+    let duplex_out =
+        collect_pty_output_until(&mut duplex_ws, "DUPLEX_TAIL", Duration::from_secs(5)).await;
+    assert!(duplex_out.contains("DUPLEX_HEAD_"));
+    assert!(duplex_out.len() >= 16_384);
+    duplex_ws
+        .send(Message::Text(json!({ "type": "kill" }).to_string().into()))
+        .await
+        .expect("kill duplex cat");
+    let _ = wait_for_pty_exited(&mut duplex_ws, &duplex_pty_id, Duration::from_secs(5)).await;
+    let _ = duplex_ws.close(None).await;
+    assert!(wait_for_pid_exit(duplex_pid, Duration::from_secs(3)).await);
+
     let mut kill_ws = connect_ws(
         &format!("ws://127.0.0.1:{port}/ws/pty?cols=80&rows=24&cwd={proj_param}"),
         Some(token),
@@ -735,13 +779,18 @@ async fn g4_real_interactive_pty_ws_session() {
     assert!(is_pid_alive(kill_pid));
     kill_ws
         .send(Message::Text(
-            json!({ "type": "input", "data": "printf 'SLEEP_%s\\n' \"UP\"; sleep 60\n" })
-                .to_string()
-                .into(),
+            json!({
+                "type": "input",
+                "data": "set +H 2>/dev/null || true\nsleep 60 & printf 'GC%s=%s_%s\\n' \"PID\" \"$!\" \"DONE\"\n"
+            })
+            .to_string()
+            .into(),
         ))
         .await
         .expect("send sleep");
-    collect_pty_output_until(&mut kill_ws, "SLEEP_UP", Duration::from_secs(5)).await;
+    let kill_out = collect_pty_output_until(&mut kill_ws, "_DONE", Duration::from_secs(5)).await;
+    let kill_grandchild_pid = parse_tagged_pid(&kill_out, "GCPID=", "_DONE");
+    assert!(is_pid_alive(kill_grandchild_pid));
     kill_ws
         .send(Message::Text(json!({ "type": "kill" }).to_string().into()))
         .await
@@ -749,6 +798,7 @@ async fn g4_real_interactive_pty_ws_session() {
     let _ = wait_for_pty_exited(&mut kill_ws, &kill_pty_id, Duration::from_secs(5)).await;
     let _ = kill_ws.close(None).await;
     assert!(wait_for_pid_exit(kill_pid, Duration::from_secs(3)).await);
+    assert!(wait_for_pid_exit(kill_grandchild_pid, Duration::from_secs(3)).await);
 
     let mut drop_ws = connect_ws(
         &format!("ws://127.0.0.1:{port}/ws/pty?cols=80&rows=24&cwd={proj_param}"),
@@ -760,15 +810,21 @@ async fn g4_real_interactive_pty_ws_session() {
     assert!(is_pid_alive(drop_pid));
     drop_ws
         .send(Message::Text(
-            json!({ "type": "input", "data": "printf 'DROP_%s\\n' \"READY\"\n" })
-                .to_string()
-                .into(),
+            json!({
+                "type": "input",
+                "data": "set +H 2>/dev/null || true\ntrap '' HUP TERM\nsleep 60 & printf 'DR%s=%s_%s\\n' \"PID\" \"$!\" \"DONE\"\n"
+            })
+            .to_string()
+            .into(),
         ))
         .await
         .expect("send drop ready");
-    collect_pty_output_until(&mut drop_ws, "DROP_READY", Duration::from_secs(5)).await;
+    let drop_out = collect_pty_output_until(&mut drop_ws, "_DONE", Duration::from_secs(5)).await;
+    let drop_grandchild_pid = parse_tagged_pid(&drop_out, "DRPID=", "_DONE");
+    assert!(is_pid_alive(drop_grandchild_pid));
     drop(drop_ws);
     assert!(wait_for_pid_exit(drop_pid, Duration::from_secs(3)).await);
+    assert!(wait_for_pid_exit(drop_grandchild_pid, Duration::from_secs(3)).await);
 
     let (st, sess_resp, _) = http_req(
         port,
