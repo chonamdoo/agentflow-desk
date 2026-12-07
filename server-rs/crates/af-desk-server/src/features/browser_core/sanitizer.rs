@@ -1,0 +1,303 @@
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use url::Url;
+
+pub const MAX_SANITIZE_PASSES: usize = 16;
+pub const DEFAULT_MAX_UNTRUSTED_WEB_BYTES: usize = 64 * 1024;
+pub const NONCE_HEX_LEN: usize = 32;
+
+const MARKER_REPLACEMENTS: [(&str, &str); 4] = [
+    ("END_AF_UNTRUSTED_WEB", "[NEUTRALIZED_END_WEB_FENCE]"),
+    ("AF_UNTRUSTED_WEB", "[NEUTRALIZED_WEB_FENCE]"),
+    ("UNTRUSTED_PAGE_CONTENT", "[NEUTRALIZED_PAGE_FENCE]"),
+    ("COMPUTER_USE_UNTRUSTED_OUTPUT", "[NEUTRALIZED_CU_FENCE]"),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SanitizeError {
+    #[error("origin is required")]
+    EmptyOrigin,
+    #[error("origin contains forbidden characters")]
+    UnsafeOriginCharacters,
+    #[error("origin is not a valid http or https URL")]
+    InvalidOriginUrl,
+    #[error("origin must not contain userinfo")]
+    OriginUserinfoForbidden,
+    #[error("origin must use http or https scheme")]
+    UnsupportedOriginScheme,
+    #[error("sanitization did not converge within {MAX_SANITIZE_PASSES} passes")]
+    DidNotConverge,
+    #[error("csprng unavailable for untrusted web fence nonce")]
+    CsprngUnavailable,
+    #[error("sanitization_invariant_failed: {0}")]
+    InvariantFailed(&'static str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrappedUntrustedWeb {
+    pub wrapped: String,
+    pub body: String,
+    pub origin: String,
+    pub nonce: String,
+    pub taint: u8,
+    pub untrusted: bool,
+    pub passes_used: usize,
+    pub truncated: bool,
+}
+
+pub fn generate_nonce_hex_128() -> Result<String, SanitizeError> {
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).map_err(|_| SanitizeError::CsprngUnavailable)?;
+    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub(crate) fn parse_strict_http_url(raw: &str) -> Result<(Url, String), SanitizeError> {
+    if raw.is_empty() {
+        return Err(SanitizeError::EmptyOrigin);
+    }
+    if has_unsafe_origin_chars(raw) {
+        return Err(SanitizeError::UnsafeOriginCharacters);
+    }
+    let (_, rest) = raw
+        .split_once("://")
+        .ok_or(SanitizeError::InvalidOriginUrl)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(SanitizeError::OriginUserinfoForbidden);
+    }
+    let parsed = Url::parse(raw).map_err(|_| SanitizeError::InvalidOriginUrl)?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(SanitizeError::OriginUserinfoForbidden);
+    }
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(SanitizeError::UnsupportedOriginScheme);
+    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or(SanitizeError::InvalidOriginUrl)?
+        .to_string();
+    Ok((parsed, host))
+}
+
+pub fn canonicalize_http_origin(raw: &str) -> Result<String, SanitizeError> {
+    let (parsed, host) = parse_strict_http_url(raw)?;
+    let origin = match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    };
+    if has_unsafe_origin_chars(&origin) {
+        return Err(SanitizeError::UnsafeOriginCharacters);
+    }
+    Ok(origin)
+}
+
+pub(crate) fn has_unsafe_origin_chars(value: &str) -> bool {
+    value.contains("<<<")
+        || value.contains(">>>")
+        || value.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '<' | '>' | '\\')
+                || is_invisible_unicode_format(ch)
+        })
+}
+
+pub(crate) fn is_stripped_control_or_format(ch: char) -> bool {
+    (ch.is_control() && ch != '\n' && ch != '\t') || is_invisible_unicode_format(ch)
+}
+
+pub(crate) fn is_invisible_unicode_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> (&str, bool) {
+    if input.len() <= max_bytes {
+        return (input, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&input[..end], true)
+}
+
+pub fn canonicalize_untrusted_text(raw: &str, max_bytes: usize) -> (String, bool) {
+    let cleaned: String = raw
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|&ch| !is_stripped_control_or_format(ch))
+        .collect();
+    let (sliced, truncated) = truncate_utf8_bytes(&cleaned, max_bytes);
+    (sliced.to_string(), truncated)
+}
+
+pub fn sanitize_untrusted_web_body(
+    raw: &str,
+    max_bytes: usize,
+) -> Result<(String, usize, bool), SanitizeError> {
+    sanitize_untrusted_web_body_with_passes(raw, max_bytes, MAX_SANITIZE_PASSES)
+}
+
+pub fn sanitize_untrusted_web_body_with_passes(
+    raw: &str,
+    max_bytes: usize,
+    max_passes: usize,
+) -> Result<(String, usize, bool), SanitizeError> {
+    if max_passes == 0 {
+        return Err(SanitizeError::DidNotConverge);
+    }
+    let (mut current, truncated) = canonicalize_untrusted_text(raw, max_bytes);
+    for pass in 0..max_passes {
+        let (next, changed) = run_sanitize_pass(&current);
+        if !changed {
+            verify_body_invariants(&current)?;
+            return Ok((current, pass, truncated));
+        }
+        current = next;
+    }
+    Err(SanitizeError::DidNotConverge)
+}
+
+pub fn wrap_untrusted_web_content(
+    raw: &str,
+    origin: &str,
+) -> Result<WrappedUntrustedWeb, SanitizeError> {
+    wrap_untrusted_web_content_with_limit(raw, origin, DEFAULT_MAX_UNTRUSTED_WEB_BYTES)
+}
+
+pub fn wrap_untrusted_web_content_with_limit(
+    raw: &str,
+    origin: &str,
+    max_bytes: usize,
+) -> Result<WrappedUntrustedWeb, SanitizeError> {
+    let canonical_origin = canonicalize_http_origin(origin)?;
+    let (body, passes_used, truncated) = sanitize_untrusted_web_body(raw, max_bytes)?;
+    let nonce = generate_nonce_hex_128()?;
+    verify_body_invariants(&body)?;
+    if nonce.len() < 16 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(SanitizeError::InvariantFailed("invalid_nonce"));
+    }
+    let wrapped = format!(
+        "<<<AF_UNTRUSTED_WEB nonce={nonce} origin={canonical_origin} taint=1>>>\n{body}\n<<<END_AF_UNTRUSTED_WEB nonce={nonce}>>>"
+    );
+    verify_wrapped_roundtrip(&wrapped, &nonce, &canonical_origin, &body)?;
+    Ok(WrappedUntrustedWeb {
+        wrapped,
+        body,
+        origin: canonical_origin,
+        nonce,
+        taint: 1,
+        untrusted: true,
+        passes_used,
+        truncated,
+    })
+}
+
+fn run_sanitize_pass(input: &str) -> (String, bool) {
+    let mut out = input
+        .replace("<<<", "‹‹‹")
+        .replace(">>>", "›››")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let mut changed = out != input;
+    for (keyword, replacement) in MARKER_REPLACEMENTS {
+        let (mut next, mut pos) = (String::with_capacity(out.len()), 0usize);
+        while pos < out.len() {
+            if let Some(end_idx) = match_whitespace_collapsed_ci_at(&out, pos, keyword) {
+                next.push_str(replacement);
+                changed = true;
+                pos = end_idx;
+            } else {
+                let ch = out[pos..].chars().next().unwrap_or_default();
+                next.push(ch);
+                pos += ch.len_utf8();
+            }
+        }
+        out = next;
+    }
+    (out, changed)
+}
+
+fn match_whitespace_collapsed_ci_at(input: &str, start: usize, keyword: &str) -> Option<usize> {
+    let mut pos = start;
+    for (kw_idx, kw_ch) in keyword.chars().enumerate() {
+        if kw_idx > 0 {
+            pos += input[pos..]
+                .chars()
+                .take_while(|c| c.is_whitespace())
+                .map(char::len_utf8)
+                .sum::<usize>();
+        }
+        let ch = input[pos..].chars().next()?;
+        if !ch.is_ascii() || !ch.eq_ignore_ascii_case(&kw_ch) {
+            return None;
+        }
+        pos += ch.len_utf8();
+    }
+    Some(pos)
+}
+
+fn verify_body_invariants(body: &str) -> Result<(), SanitizeError> {
+    if body.contains('<') || body.contains('>') {
+        return Err(SanitizeError::InvariantFailed("literal_angle_bracket"));
+    }
+    if body.contains("<<<") || body.contains(">>>") {
+        return Err(SanitizeError::InvariantFailed("literal_triple_angle"));
+    }
+    for (keyword, _) in MARKER_REPLACEMENTS {
+        let mut idx = 0usize;
+        while idx < body.len() {
+            if match_whitespace_collapsed_ci_at(body, idx, keyword).is_some() {
+                return Err(SanitizeError::InvariantFailed("unneutralized_marker"));
+            }
+            idx += body[idx..].chars().next().unwrap_or_default().len_utf8();
+        }
+    }
+    Ok(())
+}
+
+fn verify_wrapped_roundtrip(
+    wrapped: &str,
+    expected_nonce: &str,
+    expected_origin: &str,
+    expected_body: &str,
+) -> Result<(), SanitizeError> {
+    let open =
+        format!("<<<AF_UNTRUSTED_WEB nonce={expected_nonce} origin={expected_origin} taint=1>>>\n");
+    let rest = wrapped
+        .strip_prefix(&open)
+        .ok_or(SanitizeError::InvariantFailed("missing_open_fence"))?;
+    let end_tag = format!("\n<<<END_AF_UNTRUSTED_WEB nonce={expected_nonce}>>>");
+    let end_idx = rest
+        .find(&end_tag)
+        .ok_or(SanitizeError::InvariantFailed("missing_close_fence"))?;
+    if &rest[..end_idx] != expected_body || !rest[end_idx + end_tag.len()..].trim().is_empty() {
+        return Err(SanitizeError::InvariantFailed("body_or_trailing_mismatch"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_body_invariants_rejects_raw_angles_and_markers() {
+        assert!(verify_body_invariants("<tag>").is_err());
+        assert!(verify_body_invariants("a\u{00A0}f _ u n t r u s t e d _ w e b").is_err());
+        assert!(verify_body_invariants("safe &lt;tag&gt; text").is_ok());
+    }
+}
