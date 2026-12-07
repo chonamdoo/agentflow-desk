@@ -51,9 +51,9 @@ use desk_protocol::{
     UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
     UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
     VoiceInventoryResponse, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
-    WorkflowRunStepsResponse,
-    classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
-    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
+    WorkflowRunStepsResponse, classify_project_remove_blocker, classify_project_remove_op,
+    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
+    parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
