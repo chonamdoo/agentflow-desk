@@ -3,7 +3,8 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::providers::{IsolationScope, ProviderError, TurnRequest};
+use crate::providers::drivers::isolated_bin_dir_from_env;
+use crate::providers::{AccountRuntimeEnv, IsolationScope, ProviderError, TurnRequest};
 
 pub const CLAUDE_ISOLATION_REJECTED_CODE: &str = "claude_isolation_path_rejected";
 pub const CLAUDE_ISOLATION_SETTINGS_ERROR_CODE: &str = "claude_isolation_settings_unavailable";
@@ -394,13 +395,10 @@ fn validate_attachment_path(
     Ok(canon)
 }
 
-fn resolve_env_dir(
-    request: &TurnRequest<'_>,
+fn normalize_env_dir_value(
+    raw_val: &str,
     var_name: &str,
 ) -> Result<Option<PathBuf>, ProviderError> {
-    let Some(raw_val) = request.account_env.env.get(var_name) else {
-        return Ok(None);
-    };
     let trimmed = raw_val.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -416,6 +414,51 @@ fn resolve_env_dir(
         return Ok(Some(canon));
     }
     Ok(Some(normalized))
+}
+
+fn resolve_env_dir(
+    request: &TurnRequest<'_>,
+    var_name: &str,
+) -> Result<Option<PathBuf>, ProviderError> {
+    let Some(raw_val) = request.account_env.env.get(var_name) else {
+        return Ok(None);
+    };
+    normalize_env_dir_value(raw_val, var_name)
+}
+
+pub fn resolve_effective_claude_config_dir_with(
+    account_env: &AccountRuntimeEnv,
+    inherited_value: Option<&str>,
+    isolated_env_active: bool,
+) -> Result<Option<PathBuf>, ProviderError> {
+    if let Some(override_val) = account_env.env.get("CLAUDE_CONFIG_DIR") {
+        return normalize_env_dir_value(override_val, "CLAUDE_CONFIG_DIR");
+    }
+    if account_env
+        .env_remove
+        .iter()
+        .any(|key| key == "CLAUDE_CONFIG_DIR")
+    {
+        return Ok(None);
+    }
+    if isolated_env_active {
+        return Ok(None);
+    }
+    match inherited_value {
+        Some(raw) => normalize_env_dir_value(raw, "CLAUDE_CONFIG_DIR"),
+        None => Ok(None),
+    }
+}
+
+fn resolve_effective_claude_config_dir(
+    request: &TurnRequest<'_>,
+) -> Result<Option<PathBuf>, ProviderError> {
+    let inherited = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    resolve_effective_claude_config_dir_with(
+        request.account_env,
+        inherited.as_deref(),
+        isolated_bin_dir_from_env().is_some(),
+    )
 }
 
 fn push_unique_string(out: &mut Vec<String>, candidate: String) {
@@ -505,6 +548,7 @@ pub fn build_claude_session_isolation_settings_json_for_env(
             "failIfUnavailable": true,
             "filesystem": {
                 "denyRead": deny_read,
+                "disabled": false,
             },
         },
     });
@@ -535,7 +579,7 @@ pub fn validate_and_build_claude_session_isolation(
     }
 
     let synthetic_home = resolve_env_dir(request, "HOME")?;
-    let claude_config_dir = resolve_env_dir(request, "CLAUDE_CONFIG_DIR")?;
+    let claude_config_dir = resolve_effective_claude_config_dir(request)?;
     let (norm_cwd, canon_cwd) = match request.cwd {
         Some(raw_cwd) => {
             let (norm, canon) = validate_directory_path(raw_cwd, "cwd", synthetic_home.as_deref())?;

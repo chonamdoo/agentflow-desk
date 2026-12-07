@@ -17,7 +17,8 @@ use af_desk_server::providers::claude::{
 };
 use af_desk_server::providers::claude_isolation::{
     CLAUDE_SANDBOX_DENY_READ_PATTERNS, build_claude_session_isolation_settings_json,
-    ensure_no_disallowed_symlinks, is_disallowed_cwd_root,
+    build_claude_session_isolation_settings_json_for_env, ensure_no_disallowed_symlinks,
+    is_disallowed_cwd_root, resolve_effective_claude_config_dir_with,
 };
 use af_desk_server::providers::{
     AccountRuntimeEnv, IsolationScope, ProviderError, ResolvedPermission, SupportedProvider,
@@ -75,6 +76,7 @@ async fn spawn_server_subprocess(
     root: &Path,
     fake_provider_bin: &Path,
     class_b_off: bool,
+    inherited_claude_config_dir: Option<&Path>,
 ) -> ChildServer {
     let lock_home = root.join("lock");
     let data_dir = root.join("data");
@@ -92,6 +94,14 @@ async fn spawn_server_subprocess(
     cmd.env("AFDESK_TEST_PROVIDER_BIN", fake_provider_bin)
         .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
         .env("HOME", &home_dir);
+    match inherited_claude_config_dir {
+        Some(cfg) => {
+            cmd.env("CLAUDE_CONFIG_DIR", cfg);
+        }
+        None => {
+            cmd.env_remove("CLAUDE_CONFIG_DIR");
+        }
+    }
     if class_b_off {
         cmd.env("AFDESK_B_OFF", "1");
     } else {
@@ -418,6 +428,7 @@ fn claude_session_settings_json_is_deterministic_and_enforces_sandbox_and_deny_r
         assert_eq!(parsed["sandbox"]["failIfUnavailable"], json!(true));
         assert_eq!(parsed["sandbox"]["autoAllowBashIfSandboxed"], json!(false));
         assert_eq!(parsed["sandbox"]["allowUnsandboxedCommands"], json!(false));
+        assert_eq!(parsed["sandbox"]["filesystem"]["disabled"], json!(false));
         assert_eq!(
             parsed["permissions"]["blockReadsOutsideWorkingDirectories"],
             json!(true)
@@ -892,7 +903,7 @@ print(json.dumps({"type": "result", "subtype": "success", "result": "sandbox ok"
     );
         write_executable(&fake_claude, &script);
 
-        let srv = spawn_server_subprocess(&root, &fake_claude, class_b_off).await;
+        let srv = spawn_server_subprocess(&root, &fake_claude, class_b_off, None).await;
 
         let (st, created) = http_req(
             srv.port,
@@ -932,6 +943,10 @@ print(json.dumps({"type": "result", "subtype": "success", "result": "sandbox ok"
         );
         assert_eq!(
             logged["settings"]["sandbox"]["allowUnsandboxedCommands"],
+            json!(false)
+        );
+        assert_eq!(
+            logged["settings"]["sandbox"]["filesystem"]["disabled"],
             json!(false)
         );
         assert_eq!(
@@ -1029,4 +1044,242 @@ print(json.dumps({"type": "result", "subtype": "success", "result": "sandbox ok"
         drop(srv);
         let _ = fs::remove_dir_all(&root);
     }
+}
+
+#[test]
+fn claude_config_dir_effective_env_precedence_matches_command_from_spec() {
+    let root = unique_temp_dir("cfg-precedence");
+    let inherited_cfg = root.join("inherited-cfg");
+    let override_cfg = root.join("override-cfg");
+    let fake_home = root.join("fake-home");
+    fs::create_dir_all(&inherited_cfg).expect("inherited cfg");
+    fs::create_dir_all(&override_cfg).expect("override cfg");
+    fs::create_dir_all(&fake_home).expect("fake home");
+    let canon_inherited = fs::canonicalize(&inherited_cfg).expect("canon inherited");
+    let canon_override = fs::canonicalize(&override_cfg).expect("canon override");
+    let inherited_str = inherited_cfg.to_string_lossy().to_string();
+    let override_str = override_cfg.to_string_lossy().to_string();
+
+    let empty_env = AccountRuntimeEnv::default();
+    let resolved_inherited =
+        resolve_effective_claude_config_dir_with(&empty_env, Some(&inherited_str), false)
+            .expect("inherited resolves");
+    assert_eq!(
+        resolved_inherited.as_deref(),
+        Some(canon_inherited.as_path())
+    );
+    let inherited_json = build_claude_session_isolation_settings_json_for_env(
+        Some(fake_home.as_path()),
+        resolved_inherited.as_deref(),
+    )
+    .expect("inherited json");
+    let inherited_val: Value = serde_json::from_str(&inherited_json).expect("parse inherited json");
+    assert_eq!(
+        inherited_val["sandbox"]["filesystem"]["disabled"],
+        json!(false)
+    );
+    let expected_inherited_cred = canon_inherited
+        .join(".credentials.json")
+        .display()
+        .to_string();
+    assert!(
+        inherited_val["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .expect("denyRead")
+            .iter()
+            .any(|v| v.as_str() == Some(expected_inherited_cred.as_str()))
+    );
+    assert!(
+        inherited_val["permissions"]["deny"]
+            .as_array()
+            .expect("perm deny")
+            .iter()
+            .any(|v| v.as_str() == Some(format!("Read(/{expected_inherited_cred})").as_str()))
+    );
+
+    let mut override_map = BTreeMap::new();
+    override_map.insert("CLAUDE_CONFIG_DIR".to_string(), override_str);
+    let override_and_remove = AccountRuntimeEnv {
+        env: override_map,
+        env_remove: vec!["CLAUDE_CONFIG_DIR".to_string()],
+    };
+    let resolved_override =
+        resolve_effective_claude_config_dir_with(&override_and_remove, Some(&inherited_str), false)
+            .expect("override resolves");
+    assert_eq!(resolved_override.as_deref(), Some(canon_override.as_path()));
+    let override_json = build_claude_session_isolation_settings_json_for_env(
+        Some(fake_home.as_path()),
+        resolved_override.as_deref(),
+    )
+    .expect("override json");
+    let override_val: Value = serde_json::from_str(&override_json).expect("parse override json");
+    let expected_override_cred = canon_override
+        .join(".credentials.json")
+        .display()
+        .to_string();
+    assert!(
+        override_val["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .expect("denyRead")
+            .iter()
+            .any(|v| v.as_str() == Some(expected_override_cred.as_str()))
+    );
+    assert!(
+        !override_val["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .expect("denyRead")
+            .iter()
+            .any(|v| v.as_str() == Some(expected_inherited_cred.as_str()))
+    );
+
+    let removed_only = AccountRuntimeEnv {
+        env: BTreeMap::new(),
+        env_remove: vec!["CLAUDE_CONFIG_DIR".to_string()],
+    };
+    assert_eq!(
+        resolve_effective_claude_config_dir_with(&removed_only, Some(&inherited_str), false)
+            .expect("removed resolves"),
+        None
+    );
+
+    let mut empty_override_map = BTreeMap::new();
+    empty_override_map.insert("CLAUDE_CONFIG_DIR".to_string(), "   ".to_string());
+    let empty_override = AccountRuntimeEnv {
+        env: empty_override_map,
+        env_remove: Vec::new(),
+    };
+    assert_eq!(
+        resolve_effective_claude_config_dir_with(&empty_override, Some(&inherited_str), false)
+            .expect("empty override resolves"),
+        None
+    );
+
+    assert_eq!(
+        resolve_effective_claude_config_dir_with(&empty_env, Some(&inherited_str), true)
+            .expect("isolated env clears inherited"),
+        None
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn isolated_server_enforces_filesystem_disabled_false_over_conflicting_user_settings_and_inherited_claude_config_dir()
+ {
+    let root = unique_temp_dir("inherited-cfg-e2e");
+    let ws = root.join("workspace");
+    let inherited_cfg = root.join("inherited-claude-cfg");
+    let home_claude_dir = root.join("home/.claude");
+    fs::create_dir_all(&ws).expect("ws");
+    fs::create_dir_all(&inherited_cfg).expect("inherited cfg");
+    fs::create_dir_all(&home_claude_dir).expect("home .claude");
+
+    let conflicting_user_settings = json!({
+        "sandbox": {
+            "filesystem": {
+                "disabled": true
+            }
+        }
+    });
+    fs::write(
+        home_claude_dir.join("settings.json"),
+        serde_json::to_string(&conflicting_user_settings).unwrap(),
+    )
+    .expect("write conflicting home settings");
+    fs::write(
+        inherited_cfg.join("settings.json"),
+        serde_json::to_string(&conflicting_user_settings).unwrap(),
+    )
+    .expect("write conflicting cfg settings");
+
+    let log_file = root.join("cli-argv.json");
+    let fake_claude = root.join("bin/claude");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+argv = sys.argv[1:]
+settings_val = None
+if "--settings" in argv:
+    idx = argv.index("--settings")
+    if idx + 1 < len(argv):
+        settings_val = json.loads(argv[idx + 1])
+
+with open(__LOG__, "w", encoding="utf-8") as f:
+    json.dump({"argv": argv, "settings": settings_val, "claude_config_dir": os.environ.get("CLAUDE_CONFIG_DIR")}, f)
+
+print(json.dumps({"type": "result", "subtype": "success", "result": "inherited cfg ok", "session_id": "cl-inh-1"}))
+"#
+    .replace(
+        "__LOG__",
+        &serde_json::to_string(&log_file.display().to_string()).unwrap(),
+    );
+    write_executable(&fake_claude, &script);
+
+    let srv = spawn_server_subprocess(&root, &fake_claude, false, Some(&inherited_cfg)).await;
+    let (st, created) = http_req(
+        srv.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "role": "worker",
+            "cwd": ws.to_str().unwrap(),
+            "title": "Inherited CLAUDE_CONFIG_DIR session"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    let (st_msg, msg_resp) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "verify inherited config dir and disabled false" })),
+    )
+    .await;
+    assert_eq!(st_msg, StatusCode::OK, "{msg_resp}");
+    let snap = wait_for_session_turn(srv.port, &sid).await;
+    assert_eq!(snap["turns"][0]["status"], json!("completed"), "{snap}");
+
+    let logged: Value =
+        serde_json::from_str(&fs::read_to_string(&log_file).expect("read log")).expect("parse log");
+    assert_eq!(
+        logged["settings"]["sandbox"]["filesystem"]["disabled"],
+        json!(false)
+    );
+    let canon_inherited = fs::canonicalize(&inherited_cfg).expect("canon inherited cfg");
+    let expected_cred = canon_inherited
+        .join(".credentials.json")
+        .display()
+        .to_string();
+    assert!(
+        logged["settings"]["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .expect("denyRead")
+            .iter()
+            .any(|v| v.as_str() == Some(expected_cred.as_str())),
+        "inherited CLAUDE_CONFIG_DIR .credentials.json must be in denyRead: {}",
+        logged["settings"]
+    );
+    assert!(
+        logged["settings"]["permissions"]["deny"]
+            .as_array()
+            .expect("permissions.deny")
+            .iter()
+            .any(|v| v.as_str() == Some(format!("Read(/{expected_cred})").as_str())),
+        "inherited CLAUDE_CONFIG_DIR .credentials.json Read rule must be in permissions.deny: {}",
+        logged["settings"]
+    );
+    assert!(
+        logged["settings"]["permissions"]["deny"]
+            .as_array()
+            .expect("permissions.deny")
+            .iter()
+            .any(|v| v.as_str() == Some(format!("Edit(/{expected_cred})").as_str())),
+        "inherited CLAUDE_CONFIG_DIR .credentials.json Edit rule must be in permissions.deny: {}",
+        logged["settings"]
+    );
+
+    drop(srv);
+    let _ = fs::remove_dir_all(&root);
 }
