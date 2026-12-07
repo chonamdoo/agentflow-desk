@@ -102,11 +102,14 @@ pub use session_tool_approvals::{
 pub use settings::{
     ACCOUNT_FAILOVER_MAX_BACKUPS, ACCOUNT_FAILOVER_PROVIDERS, AccountFailoverSettingsData,
     KNOWN_PROVIDER_IDS, ProviderAccountFailoverPolicy, SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY,
-    SelfImprovementSettingsData, SettingsData, is_known_provider_id, is_provider_disabled,
-    is_setup_completed, normalize_autonomy_level, normalize_provider_id,
-    read_account_failover_settings, read_account_failover_settings_from_dir,
-    read_disabled_providers, read_self_improvement_settings, read_settings_json,
-    resolve_enabled_provider, resolve_session_body_with_enabled_provider,
+    SelfImprovementSettingsData, SessionsSettingsData, SettingsData, TokenSaverLevel,
+    WorktreesSettingsData, check_endpoint_url_against_hosts, is_known_provider_id,
+    is_provider_disabled, is_setup_completed, is_valid_http_endpoint_host,
+    normalize_autonomy_level, normalize_provider_id, read_account_failover_settings,
+    read_account_failover_settings_from_dir, read_automations_enabled, read_disabled_providers,
+    read_http_endpoint_hosts, read_self_improvement_settings, read_sessions_settings,
+    read_settings_json, read_token_saver_level, read_worktrees_settings, resolve_enabled_provider,
+    resolve_session_body_with_enabled_provider,
 };
 pub use types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
 pub use validation::{

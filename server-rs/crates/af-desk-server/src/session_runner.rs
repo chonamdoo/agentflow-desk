@@ -10,7 +10,7 @@ use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionLatestUsage,
     SessionRecord, is_placeholder_session_cwd, is_resume_poisoning_failure_code,
-    normalize_autonomy_level, normalize_provider_id, read_settings_json,
+    normalize_autonomy_level, normalize_provider_id, read_sessions_settings, read_settings_json,
     resolve_session_cwd_from_project, worktree_path_covers_cwd,
 };
 use af_redact::redact_sensitive_text_untruncated;
@@ -22,10 +22,11 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::agent_instructions::{
-    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, format_resumed_turn_skill_reminder,
+    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, SkillDeliveryMode,
+    ensure_readonly_staged_skills_dir, format_resumed_turn_skill_reminder,
     is_class_b_auto_skills_disabled, persist_session_skill_receipts, project_instructions_path,
     read_persisted_session_skill_fingerprint, reset_session_skill_receipts,
-    resolve_workspace_auto_skills_injection_with_class_b_off, skill_receipt_set_fingerprint,
+    resolve_workspace_auto_skills_injection_with_mode, skill_receipt_set_fingerprint,
 };
 use crate::agy_account::resolve_agy_account_env;
 use crate::agy_acp::AcpTurnPlan;
@@ -787,11 +788,15 @@ pub fn format_session_turn_context_for_date(
 fn assemble_session_turn_prompt(
     user_prompt: &str,
     turn_context: Option<&str>,
+    token_saver_prefix: Option<&str>,
     skill_prefix: Option<&str>,
 ) -> String {
     let mut sections = Vec::new();
     if let Some(ctx) = turn_context.map(str::trim).filter(|s| !s.is_empty()) {
         sections.push(ctx);
+    }
+    if let Some(ts) = token_saver_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(ts);
     }
     if let Some(skills) = skill_prefix.map(str::trim).filter(|s| !s.is_empty()) {
         sections.push(skills);
@@ -2794,6 +2799,7 @@ async fn drain_next_queued_turn(
 
 /// Cancels and removes any active turn handle registered for `session_id`.
 pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
+    state.bump_session_limit_retry_epoch(session_id);
     if let Ok(mut guard) = state.active_turns.lock()
         && let Some(handle) = guard.remove(session_id)
     {
@@ -3071,7 +3077,19 @@ async fn resolve_session_account_isolation_with_agy_home(
     } else {
         select_active_account_for_provider(&accounts, &norm_provider, account_id)
     };
-    let env = if desc.account_env.profile_dir == ProfileDirEnv::AgyHome {
+    let matched_endpoint = matched
+        .as_ref()
+        .and_then(|acc| acc.get("endpointUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(ep) = matched_endpoint {
+        let allowed_hosts = af_desk_db::read_http_endpoint_hosts(&read_settings_json(data_dir));
+        if let Err(msg) = af_desk_db::check_endpoint_url_against_hosts(ep, &allowed_hosts) {
+            return Err(CliTurnError::new("endpoint_host_not_allowed", msg));
+        }
+    }
+    let mut env = if desc.account_env.profile_dir == ProfileDirEnv::AgyHome {
         let (home_dir, env_agy_home) =
             drivers::resolve_agy_home_and_env_with_isolated_home(isolated_home, data_dir);
         resolve_agy_account_env(
@@ -3089,7 +3107,7 @@ async fn resolve_session_account_isolation_with_agy_home(
     } else {
         BTreeMap::new()
     };
-    let env_remove = if subscription_only {
+    let mut env_remove = if subscription_only {
         let isolated = matched
             .as_ref()
             .is_some_and(|a| a["profileIsolation"] == "isolated_dir");
@@ -3102,6 +3120,29 @@ async fn resolve_session_account_isolation_with_agy_home(
     } else {
         Vec::new()
     };
+    if !subscription_only
+        && let Some(ref acc) = matched
+        && acc.get("authMode").and_then(Value::as_str) == Some("api_key")
+    {
+        let secret_keys = crate::bot_chat_runner::read_vault_secret_keys(data_dir);
+        let vault_ref = acc.get("vaultSecretRef").and_then(Value::as_str);
+        let Some(api_key) =
+            crate::bot_chat_runner::resolve_vault_secret_str(&secret_keys, vault_ref)
+        else {
+            let aid = acc.get("id").and_then(Value::as_str).unwrap_or("default");
+            return Err(CliTurnError::new(
+                "auth_required",
+                format!("선택한 계정({aid})의 API 키를 볼트에서 찾을 수 없습니다."),
+            ));
+        };
+        drivers::bind_api_key_env_for_spec(
+            &mut env,
+            &mut env_remove,
+            desc.account_env.api_key,
+            &api_key,
+            matched_endpoint,
+        );
+    }
     let resolved_id = matched.and_then(|mut a| match a.get_mut("id")?.take() {
         Value::String(id) => Some(id),
         _ => None,
@@ -3847,6 +3888,61 @@ mod turn_context_dedup {
     pub(super) struct TurnContextDeduplicator {
         next_seq: u64,
         entries: HashMap<String, Entry>,
+        token_saver_entries:
+            HashMap<String, (String, String, af_desk_db::settings::TokenSaverLevel)>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PendingTokenSaverDelivery {
+        session_id: String,
+        provider: String,
+        level: af_desk_db::settings::TokenSaverLevel,
+    }
+
+    impl PendingTokenSaverDelivery {
+        pub fn commit_delivered(self, delivered_resume_token: Option<&str>) {
+            let Some(normalized_resume) = normalize_resume_token(delivered_resume_token) else {
+                if let Ok(mut guard) = global_dedup().lock() {
+                    guard.token_saver_entries.remove(&self.session_id);
+                }
+                return;
+            };
+            if let Ok(mut guard) = global_dedup().lock() {
+                guard.token_saver_entries.insert(
+                    self.session_id,
+                    (
+                        normalize_provider(&self.provider),
+                        normalized_resume,
+                        self.level,
+                    ),
+                );
+            }
+        }
+    }
+
+    pub(super) fn pending_token_saver_delivery(
+        session_id: &str,
+        provider: &str,
+        level: af_desk_db::settings::TokenSaverLevel,
+    ) -> PendingTokenSaverDelivery {
+        PendingTokenSaverDelivery {
+            session_id: session_id.to_string(),
+            provider: normalize_provider(provider),
+            level,
+        }
+    }
+
+    pub(super) fn delivered_token_saver_level(
+        session_id: &str,
+        provider: &str,
+        resume_token: Option<&str>,
+    ) -> Option<af_desk_db::settings::TokenSaverLevel> {
+        let normalized_resume = normalize_resume_token(resume_token)?;
+        let normalized_provider = normalize_provider(provider);
+        let guard = global_dedup().lock().ok()?;
+        let (prev_provider, prev_resume, level) = guard.token_saver_entries.get(session_id)?;
+        (prev_provider == &normalized_provider && prev_resume == &normalized_resume)
+            .then_some(*level)
     }
 
     impl TurnContextDeduplicator {
@@ -3918,6 +4014,7 @@ mod turn_context_dedup {
 
         pub(super) fn invalidate(&mut self, session_id: &str) {
             self.entries.remove(session_id);
+            self.token_saver_entries.remove(session_id);
         }
     }
 
@@ -4012,7 +4109,8 @@ mod turn_context_dedup {
 }
 
 pub use turn_context_dedup::{
-    PendingTurnContextDelivery, UNCHANGED_TURN_CONTEXT_MARKER, invalidate_session_turn_context,
+    PendingTokenSaverDelivery, PendingTurnContextDelivery, UNCHANGED_TURN_CONTEXT_MARKER,
+    invalidate_session_turn_context,
 };
 
 fn is_compacted_turn(session: &SessionRecord, prompt: &str) -> bool {
@@ -4055,7 +4153,9 @@ pub struct PreparedSessionTurnContext {
     pub loaded_receipt: Vec<LoadedSkillReceiptEntry>,
     pub persist_loaded_receipt: bool,
     pub turn_context_delivery: Option<PendingTurnContextDelivery>,
+    pub token_saver_delivery: Option<PendingTokenSaverDelivery>,
     pub project_path: Option<PathBuf>,
+    pub staged_skills_dir: Option<PathBuf>,
     pub skill_mcp: Option<Arc<crate::skill_mcp::ActiveSkillMcpSession>>,
 }
 
@@ -4064,6 +4164,9 @@ impl PreparedSessionTurnContext {
     pub fn commit_turn_context_delivered(self, delivered_resume_token: Option<&str>) {
         if let Some(delivery) = self.turn_context_delivery {
             delivery.commit_delivered(delivered_resume_token);
+        }
+        if let Some(ts_delivery) = self.token_saver_delivery {
+            ts_delivery.commit_delivered(delivered_resume_token);
         }
     }
 }
@@ -4203,7 +4306,9 @@ async fn prepare_session_turn_context_with_options(
             loaded_receipt: Vec::new(),
             persist_loaded_receipt: false,
             turn_context_delivery: None,
+            token_saver_delivery: None,
             project_path: None,
+            staged_skills_dir: None,
             skill_mcp: None,
         };
     };
@@ -4246,24 +4351,45 @@ async fn prepare_session_turn_context_with_options(
         .await
     };
 
-    let auto_injection = if options.auto_skills_class_b_off {
-        None
+    let allows_staged_skills_index = !options.auto_skills_class_b_off
+        && options.skill_mcp_permission.is_none_or(|perm| {
+            perm.profile() != ToolProfile::NoTools
+                && perm.policy() != TurnPermissionPolicy::UnattendedReject
+        });
+    let (auto_injection, mut staged_skills_dir) = if options.auto_skills_class_b_off {
+        (None, None)
     } else if let Some(dir) = project_meta.skill_scan_dir.clone() {
         let data_dir_owned = data_dir.to_path_buf();
         let settings = read_settings_json(data_dir);
         let turn_policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
         tokio::task::spawn_blocking(move || {
-            resolve_workspace_auto_skills_injection_with_class_b_off(
+            let (delivery_mode, staged_dir) = if allows_staged_skills_index {
+                match ensure_readonly_staged_skills_dir(&data_dir_owned) {
+                    Ok(skills_root) => (
+                        SkillDeliveryMode::StagedIndex {
+                            skills_root: skills_root.clone(),
+                        },
+                        Some(skills_root),
+                    ),
+                    Err(_) => (SkillDeliveryMode::InlineBody, None),
+                }
+            } else {
+                (SkillDeliveryMode::InlineBody, None)
+            };
+            let injection = resolve_workspace_auto_skills_injection_with_mode(
                 &data_dir_owned,
                 &dir,
                 &turn_policy,
                 false,
-            )
+                &delivery_mode,
+            );
+            let active_staged_dir = injection.is_some().then_some(staged_dir).flatten();
+            (injection, active_staged_dir)
         })
         .await
-        .unwrap_or(None)
+        .unwrap_or((None, None))
     } else {
-        None
+        (None, None)
     };
 
     let orchestrator_projects: Vec<(String, String)> = if role_lower == "orchestrator" {
@@ -4342,33 +4468,75 @@ async fn prepare_session_turn_context_with_options(
         let running_outside_project = project_dir
             .as_deref()
             .is_some_and(|dir| !normalized_session_path_eq(cwd, &dir.to_string_lossy()));
-        let shared_instructions = if role_lower == "pm" && running_outside_project {
-            EffectiveInstructions::load_for_project_outside_checkout(
-                data_dir,
-                project_dir.as_deref(),
-                inject_no_comment_policy,
-            )
-        } else {
-            EffectiveInstructions::load_for_project(
-                data_dir,
-                project_dir.as_deref(),
-                inject_no_comment_policy,
-            )
-        };
+        let outside_checkout = role_lower == "pm" && running_outside_project;
+        let shared_instructions = EffectiveInstructions::load_for_session(
+            data_dir,
+            project_dir.as_deref(),
+            inject_no_comment_policy,
+            outside_checkout,
+            &role_lower,
+            session.project_id.as_deref(),
+        );
         TurnInstructions::compose(role_prompt, shared_instructions)
     } else {
         TurnInstructions::empty()
+    };
+
+    let (effective_ts_level, effective_ts_note) =
+        crate::agent_instructions::load_active_token_saver(
+            data_dir,
+            &role_lower,
+            session.project_id.as_deref(),
+        );
+    let token_saver_delivery = Some(turn_context_dedup::pending_token_saver_delivery(
+        &session.id,
+        &session.provider,
+        effective_ts_level,
+    ));
+    let resumed_token_saver_prefix = if inst_policy.channel.needs_role_prompt(has_resume) {
+        None
+    } else {
+        let prev_ts = turn_context_dedup::delivered_token_saver_level(
+            &session.id,
+            &session.provider,
+            session.resume_token.as_deref(),
+        );
+        let ts_changed = is_compacted_turn(session, prompt) || prev_ts != Some(effective_ts_level);
+        if ts_changed {
+            if let Some(note) = effective_ts_note {
+                Some(format!(
+                    "{}\n{note}",
+                    crate::agent_instructions::TOKEN_SAVER_SECTION_HEADER
+                ))
+            } else if prev_ts.is_some_and(|lvl| lvl != af_desk_db::settings::TokenSaverLevel::Off) {
+                Some(format!(
+                    "{}\nToken saver mode is off; respond with normal detail.",
+                    crate::agent_instructions::TOKEN_SAVER_SECTION_HEADER
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     };
 
     let project_path = project_meta.project_path;
     let Some(mut injection) = auto_injection else {
         return PreparedSessionTurnContext {
             instructions: base_instructions,
-            effective_prompt: assemble_session_turn_prompt(prompt, turn_context.as_deref(), None),
+            effective_prompt: assemble_session_turn_prompt(
+                prompt,
+                turn_context.as_deref(),
+                resumed_token_saver_prefix.as_deref(),
+                None,
+            ),
             loaded_receipt: Vec::new(),
             persist_loaded_receipt: false,
             turn_context_delivery,
+            token_saver_delivery,
             project_path,
+            staged_skills_dir: None,
             skill_mcp: None,
         };
     };
@@ -4405,10 +4573,11 @@ async fn prepare_session_turn_context_with_options(
                 crate::agent_instructions::format_auto_skills_mcp_compact_section(
                     &injection.resolution,
                     &injection.loaded_receipt,
-                    injection.resolution.byte_budget,
+                    MAX_AUTO_SKILLS_PROMPT_BYTES,
                 );
             if !compact_section.is_empty() {
                 injection.prompt_section = compact_section;
+                staged_skills_dir = None;
                 Some(Arc::new(active))
             } else {
                 None
@@ -4444,12 +4613,15 @@ async fn prepare_session_turn_context_with_options(
             effective_prompt: assemble_session_turn_prompt(
                 prompt,
                 turn_context.as_deref(),
+                resumed_token_saver_prefix.as_deref(),
                 skill_prefix,
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
+            token_saver_delivery,
             project_path,
+            staged_skills_dir,
             skill_mcp,
         };
     }
@@ -4457,11 +4629,18 @@ async fn prepare_session_turn_context_with_options(
     if inst_policy.channel.needs_role_prompt(has_resume) {
         PreparedSessionTurnContext {
             instructions: base_instructions.with_section(&injection.prompt_section),
-            effective_prompt: assemble_session_turn_prompt(prompt, turn_context.as_deref(), None),
+            effective_prompt: assemble_session_turn_prompt(
+                prompt,
+                turn_context.as_deref(),
+                None,
+                None,
+            ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
+            token_saver_delivery,
             project_path,
+            staged_skills_dir,
             skill_mcp,
         }
     } else {
@@ -4483,12 +4662,15 @@ async fn prepare_session_turn_context_with_options(
             effective_prompt: assemble_session_turn_prompt(
                 prompt,
                 turn_context.as_deref(),
+                resumed_token_saver_prefix.as_deref(),
                 skill_prefix,
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
+            token_saver_delivery,
             project_path,
+            staged_skills_dir,
             skill_mcp,
         }
     }
@@ -6218,6 +6400,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let instructions = prepared_turn.instructions;
         let mut prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
         let mut turn_context_delivery = prepared_turn.turn_context_delivery;
+        let mut token_saver_delivery = prepared_turn.token_saver_delivery;
         let (work_items_block, mut work_items_delivery) =
             crate::work_items::build_open_work_items_block(
                 &db,
@@ -6304,6 +6487,13 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             crate::chat_attachments::session_attachments_dir_if_exists(&data_dir, &session.id)
                 .into_iter()
                 .collect();
+        if let Some(staged_dir) = prepared_turn.staged_skills_dir.as_ref()
+            && !extra_readable_dirs
+                .iter()
+                .any(|existing| existing == staged_dir)
+        {
+            extra_readable_dirs.push(staged_dir.clone());
+        }
         if (permission.profile() == ToolProfile::ReadOnlyExplorer
             || is_pm_or_orchestrator_role(&session.role))
             && let Some(project_dir) = prepared_project_path.as_ref()
@@ -6753,6 +6943,98 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 None => {}
             }
         }
+        let auto_retry_delays = resolve_session_auto_retry_delays(&state);
+        if read_sessions_settings(&read_settings_json(&data_dir)).auto_retry {
+            for delay in auto_retry_delays {
+                let Some(Err(ref err)) = maybe_outcome else {
+                    break;
+                };
+                let retry_zero_side_effects = evidence_sink
+                    .lock()
+                    .ok()
+                    .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
+                if !retry_zero_side_effects || !is_transient_retryable_turn_error(err) {
+                    break;
+                }
+                let sleep_cancelled = tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => true,
+                    _ = tokio::time::sleep(delay) => false,
+                };
+                if sleep_cancelled {
+                    maybe_outcome = None;
+                    break;
+                }
+                let Ok(retry_base) = provider.try_launch(&TurnRequest {
+                    prompt: &effective_prompt,
+                    resume_token: session.resume_token.as_deref(),
+                    model: effective_session_model.as_deref(),
+                    effort: session.effort.as_deref(),
+                    instructions: &instructions,
+                    handoff_context: handoff_context.as_deref(),
+                    permission,
+                    isolation: IsolationScope::Session,
+                    account_env: &runtime_account_env,
+                    routing: None,
+                    readonly_mcp: None,
+                    session_work_items_mcp: session_work_items_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    skill_mcp: session_skill_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    attachments: &attachments,
+                    extra_readable_dirs: &extra_readable_dirs,
+                    cwd: Some(cli.cwd.as_path()),
+                }) else {
+                    break;
+                };
+                active_transport = retry_base.with_trace(&trace);
+                let (tr_cancel_tx, tr_cancel_rx) = oneshot::channel::<()>();
+                let mut tr_cancel_tx = Some(tr_cancel_tx);
+                let tr_handles = TurnHandles {
+                    provider_label: provider.id(),
+                    heartbeat_interval,
+                    usage_sink: Some(Arc::clone(&usage_sink)),
+                    file_sink: Some(Arc::clone(&file_sink)),
+                    activity_sink: Some(Arc::clone(&activity_sink)),
+                    cancel_rx: Some(tr_cancel_rx),
+                };
+                let activity_for_tr = Arc::clone(&activity_sink);
+                let mut tr_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
+                    &cli,
+                    &active_transport,
+                    tr_handles,
+                    Some(Arc::clone(&evidence_sink)),
+                    tool_approval_ctx.clone(),
+                    |signal| {
+                        let active_label = activity_for_tr.lock().ok().and_then(|g| g.clone());
+                        emit_turn_progress(
+                            &realtime,
+                            &session.id,
+                            &turn_id,
+                            active_label
+                                .as_deref()
+                                .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
+                            Some("running"),
+                            signal,
+                            Some(&trace),
+                        );
+                    }
+                ));
+                maybe_outcome = tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => {
+                        if let Some(tx) = tr_cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        let _ = tokio::time::timeout(cancel_timeout, &mut tr_fut).await;
+                        None
+                    }
+                    result = &mut tr_fut => Some(result),
+                };
+            }
+        }
         drop(_write_lease);
         if let Some(active_mcp) = session_work_items_mcp {
             active_mcp.close().await;
@@ -6895,6 +7177,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 prefix_sha256 =
                     compute_static_prefix_sha256(switched.prepared.instructions.as_deref());
                 turn_context_delivery = switched.prepared.turn_context_delivery;
+                token_saver_delivery = switched.prepared.token_saver_delivery;
                 loaded_receipt = switched.prepared.loaded_receipt;
                 persist_loaded_receipt = switched.prepared.persist_loaded_receipt;
                 work_items_delivery = switched.work_items_delivery;
@@ -7050,6 +7333,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     .or(session.resume_token.as_deref());
                 if let Some(delivery) = turn_context_delivery {
                     delivery.commit_delivered(delivered_resume_token);
+                }
+                if let Some(ts_delivery) = token_saver_delivery {
+                    ts_delivery.commit_delivered(delivered_resume_token);
                 }
                 if let Some(delivery) = work_items_delivery {
                     delivery.commit_delivered(delivered_resume_token);
@@ -7357,6 +7643,10 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     fallback.as_ref(),
                 )
                 .await;
+                let reset_for_retry = limit_failover_terminal
+                    .as_ref()
+                    .and_then(|(_, _, r)| r.clone())
+                    .or_else(|| error.resets_at.clone());
                 if let Some((mut meta, msg_override, reset_override)) = limit_failover_terminal {
                     meta.model_requested = model_requested.clone();
                     meta.model_observed = observed_for_telemetry.clone();
@@ -7406,10 +7696,235 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 })
                 .await;
                 sync_db_events_and_notify(&db, &realtime).await;
+                if error.code == "usage_limit_reached" && !is_compacted_turn(&session, &prompt) {
+                    maybe_schedule_usage_limit_auto_retry(
+                        &db,
+                        &state,
+                        &realtime,
+                        &data_dir,
+                        &session.id,
+                        &turn_id,
+                        reset_for_retry.as_deref(),
+                    )
+                    .await;
+                }
             }
         }
         drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
     });
+}
+
+fn resolve_session_auto_retry_delays_override(state: &Batch3State) -> Option<Vec<Duration>> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(delays) = state
+        .session_auto_retry_delays
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    {
+        return Some(delays);
+    }
+    let _ = state;
+    None
+}
+
+fn resolve_session_auto_retry_delays(state: &Batch3State) -> Vec<Duration> {
+    resolve_session_auto_retry_delays_override(state).unwrap_or_else(|| {
+        vec![
+            Duration::from_secs(20),
+            Duration::from_secs(90),
+            Duration::from_secs(300),
+        ]
+    })
+}
+
+fn is_eligible_for_usage_limit_retry(
+    d: &DeskDb,
+    sid: &str,
+    failed_tid: &str,
+) -> Result<bool, DbError> {
+    let session = d.get_session(sid)?;
+    if session.archived_at.is_some() || session.status != "idle" {
+        return Ok(false);
+    }
+    let turns = d.list_turns(sid)?;
+    if turns
+        .last()
+        .is_none_or(|t| t.id != failed_tid || t.status != "failed")
+    {
+        return Ok(false);
+    }
+    let consecutive = turns
+        .iter()
+        .rev()
+        .take_while(|t| {
+            t.status == "failed"
+                && t.error
+                    .as_ref()
+                    .and_then(|v| v.get("code"))
+                    .and_then(Value::as_str)
+                    == Some("usage_limit_reached")
+        })
+        .count();
+    Ok(consecutive <= 3)
+}
+
+async fn maybe_schedule_usage_limit_auto_retry(
+    db: &Arc<DeskDb>,
+    state: &Arc<Batch3State>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    session_id: &str,
+    failed_turn_id: &str,
+    resets_at: Option<&str>,
+) {
+    if !read_sessions_settings(&read_settings_json(data_dir)).auto_retry {
+        return;
+    }
+    let Some(raw_reset) = resets_at.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Ok(parsed_reset) = chrono::DateTime::parse_from_rfc3339(raw_reset) else {
+        return;
+    };
+    let (reset_utc, now) = (parsed_reset.with_timezone(&chrono::Utc), chrono::Utc::now());
+    let delta = reset_utc.signed_duration_since(now);
+    if delta < chrono::TimeDelta::seconds(-5) || delta > chrono::TimeDelta::days(8) {
+        return;
+    }
+    let delay = match resolve_session_auto_retry_delays_override(state) {
+        Some(delays) => match delays.first().copied() {
+            Some(first) => first,
+            None => return,
+        },
+        None => (reset_utc + chrono::TimeDelta::minutes(1))
+            .signed_duration_since(now)
+            .to_std()
+            .unwrap_or(Duration::ZERO),
+    };
+    let (sid_check, tid_check) = (session_id.to_string(), failed_turn_id.to_string());
+    if !run_db(db, move |d| {
+        is_eligible_for_usage_limit_retry(d, &sid_check, &tid_check)
+    })
+    .await
+    .unwrap_or(false)
+    {
+        return;
+    }
+    let epoch = state.current_session_limit_retry_epoch(session_id);
+    let (db_c, state_c, realtime_c, data_dir_c) = (
+        Arc::clone(db),
+        Arc::clone(state),
+        Arc::clone(realtime),
+        data_dir.to_path_buf(),
+    );
+    let (sid_c, failed_tid_c) = (session_id.to_string(), failed_turn_id.to_string());
+    let mut shutdown_rx = state
+        .shutdown_rx
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    tokio::spawn(async move {
+        let sleeper = tokio::time::sleep(delay);
+        tokio::pin!(sleeper);
+        let cancelled = loop {
+            match shutdown_rx.as_mut() {
+                Some(rx) => tokio::select! {
+                    biased;
+                    res = rx.changed() => if res.is_err() || *rx.borrow() { break true; },
+                    _ = &mut sleeper => break false,
+                },
+                None => {
+                    sleeper.await;
+                    break false;
+                }
+            }
+        };
+        if cancelled
+            || state_c.current_session_limit_retry_epoch(&sid_c) != epoch
+            || !read_sessions_settings(&read_settings_json(&data_dir_c)).auto_retry
+        {
+            return;
+        }
+        let session_lock = state_c.session_lock(&sid_c);
+        let _guard = session_lock.lock().await;
+        if state_c.current_session_limit_retry_epoch(&sid_c) != epoch
+            || state_c
+                .active_turns
+                .lock()
+                .is_ok_and(|g| g.contains_key(&sid_c))
+        {
+            return;
+        }
+        let retry_prompt =
+            "Previous turn stopped (usage limit reached); continue where you left off.".to_string();
+        let (prompt_c, sid_db, tid_db) = (retry_prompt.clone(), sid_c.clone(), failed_tid_c);
+        let Ok(Some((refreshed, thread_id, turn_id))) = run_db(&db_c, move |d| {
+            if !is_eligible_for_usage_limit_retry(d, &sid_db, &tid_db)? {
+                return Ok(None);
+            }
+            let val =
+                d.append_session_turn_message(&sid_db, "messages", &json!({ "text": prompt_c }))?;
+            if val.get("duplicate").and_then(Value::as_bool) == Some(true) {
+                return Ok(None);
+            }
+            let refreshed = d.get_session(&sid_db)?;
+            let thread_id = val["threadId"].as_str().unwrap_or(&sid_db).to_string();
+            let turn_id = val["turnId"].as_str().unwrap_or_default().to_string();
+            Ok(Some((refreshed, thread_id, turn_id)))
+        })
+        .await
+        else {
+            return;
+        };
+        sync_db_events_and_notify(&db_c, &realtime_c).await;
+        spawn_session_turn(SpawnTurnParams {
+            db: db_c,
+            state: state_c,
+            realtime: realtime_c,
+            data_dir: data_dir_c,
+            session: refreshed,
+            thread_id,
+            turn_id,
+            prompt: retry_prompt,
+            attachments: Vec::new(),
+            is_queued_recovery: false,
+        });
+    });
+}
+
+fn is_transient_retryable_turn_error(err: &CliTurnError) -> bool {
+    if matches!(
+        err.code,
+        "overloaded" | "transient_error" | "service_unavailable" | "network_error"
+    ) {
+        return true;
+    }
+    if err.code == "usage_limit_reached"
+        || err.code == "auth_required"
+        || err.code == "aborted"
+        || err.code == "endpoint_host_not_allowed"
+    {
+        return false;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    [
+        "overloaded",
+        "temporarily unavailable",
+        "service unavailable",
+        "connection reset",
+        "connection dropped",
+        "connection refused",
+        "socket hang up",
+        "econnreset",
+        "etimedout",
+        "502 bad gateway",
+        "503 ",
+        "504 gateway",
+        "529",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 #[derive(Clone, Copy)]
@@ -7589,6 +8104,14 @@ async fn execute_session_failover_attempt(
     )
     .await;
     let backup_skill_mcp = prepared.skill_mcp.clone();
+    let mut backup_extra_readable_dirs: Vec<PathBuf> = ctx.extra_readable_dirs.to_vec();
+    if let Some(staged_dir) = prepared.staged_skills_dir.as_ref()
+        && !backup_extra_readable_dirs
+            .iter()
+            .any(|existing| existing == staged_dir)
+    {
+        backup_extra_readable_dirs.push(staged_dir.clone());
+    }
     let backup_prefix_sha256 = compute_static_prefix_sha256(prepared.instructions.as_deref());
     let (work_items_block, backup_work_items_delivery) =
         crate::work_items::build_open_work_items_block(
@@ -7640,7 +8163,7 @@ async fn execute_session_failover_attempt(
             .as_ref()
             .map(|active| active.attachment.clone()),
         attachments: ctx.attachments,
-        extra_readable_dirs: ctx.extra_readable_dirs,
+        extra_readable_dirs: &backup_extra_readable_dirs,
         cwd: Some(ctx.cli.cwd.as_path()),
     }) {
         Ok(t) => t.with_trace(ctx.trace),
