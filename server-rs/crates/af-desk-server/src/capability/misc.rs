@@ -52,7 +52,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/automations/import/link"),
             route(Verb::Post, "/api/automations/reload"),
         ],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::AutomationsStarter,

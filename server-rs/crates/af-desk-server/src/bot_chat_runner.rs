@@ -1236,19 +1236,21 @@ pub(crate) fn bot_db_error(err: DbError) -> CliTurnError {
     }
 }
 
-async fn publish_phase_with_tool_events(
+async fn publish_phase_with_reason_and_tool_events(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     phase: BotMessagePhase,
     content: String,
+    reason_code: Option<String>,
     tool_events: Vec<Value>,
 ) -> Result<(), CliTurnError> {
     let message_id = turn.message_id.clone();
     run_db(&runtime.db, move |db| {
-        db.update_bot_chat_message_content_with_phase_and_tool_events(
+        db.update_bot_chat_message_with_phase_reason_and_tool_events(
             &message_id,
             &content,
             phase,
+            reason_code.as_deref(),
             &tool_events,
         )
     })
@@ -1256,6 +1258,17 @@ async fn publish_phase_with_tool_events(
     .map_err(bot_db_error)?;
     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
     Ok(())
+}
+
+async fn publish_phase_with_tool_events(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    phase: BotMessagePhase,
+    content: String,
+    tool_events: Vec<Value>,
+) -> Result<(), CliTurnError> {
+    publish_phase_with_reason_and_tool_events(runtime, turn, phase, content, None, tool_events)
+        .await
 }
 
 async fn publish_phase(
@@ -2090,7 +2103,7 @@ fn provider_isolated_subscription_env_removals(norm_provider: &str) -> Vec<Strin
     provider_subscription_env_removals(norm_provider, true)
 }
 
-fn resolve_vault_secret_str(
+pub(crate) fn resolve_vault_secret_str(
     secret_keys: &BTreeMap<String, Value>,
     vault_ref: Option<&str>,
 ) -> Option<String> {
@@ -2232,6 +2245,13 @@ pub(crate) async fn resolve_account_runtime_env(
             ));
         };
         let endpoint = acc.get("endpointUrl").and_then(Value::as_str);
+        if let Some(ep) = endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+            let allowed_hosts =
+                af_desk_db::read_http_endpoint_hosts(&af_desk_db::read_settings_json(data_dir));
+            if let Err(msg) = af_desk_db::check_endpoint_url_against_hosts(ep, &allowed_hosts) {
+                return Err(CliTurnError::new("endpoint_host_not_allowed", msg));
+            }
+        }
         bind_api_key_env(
             &mut env,
             &mut env_remove,
@@ -3808,7 +3828,7 @@ fn is_bot_cli_provider(provider: &str) -> bool {
         || LegacySubagentHarness::from_id(provider).is_some()
 }
 
-fn read_vault_secret_keys(data_dir: &Path) -> BTreeMap<String, Value> {
+pub(crate) fn read_vault_secret_keys(data_dir: &Path) -> BTreeMap<String, Value> {
     let file = data_dir.join("secrets.json");
     let Ok(raw) = std::fs::read_to_string(file) else {
         return BTreeMap::new();
@@ -4284,6 +4304,7 @@ fn is_rate_limit_turn_error(err: &CliTurnError) -> bool {
     if matches!(
         err.code,
         "auth_required"
+            | "endpoint_host_not_allowed"
             | "invalid_api_key"
             | "login_required"
             | "unauthorized"
@@ -6612,6 +6633,7 @@ async fn persist_terminal_failure_with_retries(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     initial_content: String,
+    reason_code: Option<&str>,
     tool_events: Vec<Value>,
 ) -> bool {
     let mut content = initial_content;
@@ -6619,11 +6641,12 @@ async fn persist_terminal_failure_with_retries(
     let mut used_safe_fallback = false;
     let mut attempt = 0usize;
     loop {
-        match publish_phase_with_tool_events(
+        match publish_phase_with_reason_and_tool_events(
             runtime,
             turn,
             BotMessagePhase::Failed,
             content.clone(),
+            reason_code.map(ToString::to_string),
             active_tool_events.clone(),
         )
         .await
@@ -6742,7 +6765,14 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
             || format!("실행 실패 · {message}"),
             |analysis| combine_passes(analysis, &format!("실행 실패 · {message}")),
         );
-        if persist_terminal_failure_with_retries(runtime, turn, content, tool_events).await
+        if persist_terminal_failure_with_retries(
+            runtime,
+            turn,
+            content,
+            Some(error.code),
+            tool_events,
+        )
+        .await
             && let Some(ticket) = turn.ticket.as_ref()
         {
             ticket.mark_terminal_committed();
@@ -8874,6 +8904,74 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         fs::remove_dir_all(dir).expect("cleanup");
     }
 
+    #[tokio::test]
+    async fn g49_providers_http_endpoint_hosts_enforces_remote_allowlist() {
+        let dir = std::env::temp_dir().join(format!("af-g49-http-hosts-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let db = Arc::new(
+            DeskDb::open(
+                &dir.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("db"),
+        );
+
+        fs::write(
+            dir.join("secrets.json"),
+            r#"{"codex_ep_secret":"sk-test-123"}"#,
+        )
+        .expect("write secrets");
+        db.create_provider_account(&json!({
+            "id": "acc-remote-ep",
+            "providerKind": SupportedProvider::Codex.id(),
+            "label": "Remote Proxy",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:codex_ep_secret",
+            "endpointUrl": "https://remote-llm.example.test/v1"
+        }))
+        .expect("create account");
+
+        db.patch_settings_json(
+            &dir,
+            &json!({ "providers": { "httpEndpointHosts": ["allowed.example.test"] } }),
+        )
+        .expect("allow only other host");
+        let err = resolve_account_runtime_env(
+            &db,
+            &dir,
+            SupportedProvider::Codex.id(),
+            Some("acc-remote-ep"),
+            None,
+            false,
+        )
+        .await
+        .expect_err("unlisted remote host must fail");
+        assert_eq!(err.code, "endpoint_host_not_allowed");
+
+        db.patch_settings_json(
+            &dir,
+            &json!({ "providers": { "httpEndpointHosts": ["remote-llm.example.test"] } }),
+        )
+        .expect("allow matching host");
+        let ok = resolve_account_runtime_env(
+            &db,
+            &dir,
+            SupportedProvider::Codex.id(),
+            Some("acc-remote-ep"),
+            None,
+            false,
+        )
+        .await
+        .expect("listed remote host must pass");
+        assert_eq!(
+            ok.env.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("https://remote-llm.example.test/v1")
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn subagent_bot_pass_invocation_preserves_handback_and_readonly_for_supported_harnesses() {
         for harness in ["cursor", "codex", "claude"] {
@@ -9580,6 +9678,7 @@ done
             &runtime,
             &turn,
             "실행 실패 · 일반 오류".to_string(),
+            Some("cli_error"),
             leaked_tool_events,
         )
         .await;

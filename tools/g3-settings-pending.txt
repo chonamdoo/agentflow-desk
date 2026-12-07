@@ -1,11 +1,4 @@
 G3-001	version	no_runtime_consumer_or_behavior_test
 G3-002	theme	no_persisted_behavior_change_test
 G3-003	locale	no_persisted_behavior_change_test
-G3-004	usage.prices	no_runtime_consumer_stored_in_usage_settings_json
 G3-005	projects	no_runtime_consumer_or_behavior_test
-G3-006	usage.budgets	no_runtime_consumer_stored_in_usage_settings_json
-G3-007	providers.default	missing_value_mutation_behavior_test
-G3-008	providers.roles	missing_value_mutation_behavior_test
-G3-009	af.attach.fastExitThresholdMs	missing_value_mutation_behavior_test
-G3-010	af.attach.maxFastExits	missing_value_mutation_behavior_test
-G3-011	setup.completedAt	normalization_only_no_runtime_effect_test

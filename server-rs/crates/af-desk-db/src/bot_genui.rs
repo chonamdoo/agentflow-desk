@@ -391,21 +391,21 @@ impl DeskDb {
                                 |r| r.get(0),
                             )
                             .optional()?;
-                        if let Some(owner_bot) = owner {
-                            if owner_bot != canonical_bot_id {
+                        match owner {
+                            Some(ob) if ob != canonical_bot_id => {
                                 return Err(conflict(
                                     "run_bot_mismatch",
                                     "Run does not belong to requested bot",
                                 ));
                             }
-                            rid
-                        } else {
-                            insert_genui_run_on_conn(tx, &rid, &canonical_bot_id, policy_epoch, now)?
+                            Some(_) => rid,
+                            None => {
+                                insert_genui_run_on_conn(tx, &rid, &canonical_bot_id, policy_epoch, now)?
+                            }
                         }
                     }
                     None => {
-                        let new_rid = new_uuid();
-                        insert_genui_run_on_conn(tx, &new_rid, &canonical_bot_id, policy_epoch, now)?
+                        insert_genui_run_on_conn(tx, &new_uuid(), &canonical_bot_id, policy_epoch, now)?
                     }
                 };
 
@@ -591,12 +591,20 @@ impl DeskDb {
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let resolved_bot_id = resolve_bot_id_or_fallback(tx, bot_id)?;
-                let changed = tx.execute(
-                    "UPDATE bot_genui_blocks SET status = 'cancelled', updated_at = ?1 \
-                     WHERE bot_id = ?2 AND approval_id = ?3 AND status = 'submitted' AND delivered_at IS NULL",
-                    params![now, resolved_bot_id, approval_id],
-                )?;
+                let changed = if bot_id.trim().is_empty() {
+                    tx.execute(
+                        "UPDATE bot_genui_blocks SET status = 'cancelled', updated_at = ?1 \
+                         WHERE approval_id = ?2 AND status = 'submitted' AND delivered_at IS NULL",
+                        params![now, approval_id],
+                    )?
+                } else {
+                    let resolved_bot_id = resolve_bot_id_or_fallback(tx, bot_id)?;
+                    tx.execute(
+                        "UPDATE bot_genui_blocks SET status = 'cancelled', updated_at = ?1 \
+                         WHERE bot_id = ?2 AND approval_id = ?3 AND status = 'submitted' AND delivered_at IS NULL",
+                        params![now, resolved_bot_id, approval_id],
+                    )?
+                };
                 Ok(changed > 0)
             })
         })

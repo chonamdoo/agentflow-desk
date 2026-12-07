@@ -369,4 +369,81 @@ printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_messag
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{mimic}");
     assert_eq!(mimic["error"]["code"], "invalid_genui_submit");
+
+    for (blk_id, via_ticket) in [("blk-deny-ticket", true), ("blk-deny-route", false)] {
+        let (st, blk) = fx
+            .api(
+                Method::POST,
+                "/api/bots/bot-g66/genui",
+                Some(json!({
+                    "blockId": blk_id,
+                    "kind": "form",
+                    "title": "거절 테스트 폼",
+                    "fields": [{ "id": "note", "label": "Note", "required": true }]
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{blk}");
+
+        let (st, sub) = fx
+            .api(
+                Method::POST,
+                &format!("/api/bots/bot-g66/genui/{blk_id}/submit"),
+                Some(json!({ "values": { "note": "abort" } })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{sub}");
+        let aid = sub["approvalId"].as_str().expect("approvalId");
+
+        if via_ticket {
+            let (st, issued) = fx
+                .api(
+                    Method::POST,
+                    "/api/bots/tickets/issue",
+                    Some(json!({
+                        "approvalId": aid,
+                        "action": "deny",
+                        "payloadSha256": sub["payloadSha256"],
+                        "policyEpoch": sub["policyEpoch"],
+                    })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::CREATED, "{issued}");
+            let ticket = &issued["ticket"];
+            let (st, dispatched) = fx
+                .api(
+                    Method::POST,
+                    "/api/bots/tickets/dispatch",
+                    Some(json!({
+                        "kind": "ticket",
+                        "ticket": {
+                            "ticketId": ticket["ticketId"],
+                            "mac": ticket["mac"],
+                        }
+                    })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{dispatched}");
+            assert_eq!(dispatched["status"], "denied", "{dispatched}");
+        } else {
+            let (st, denied) = fx
+                .api(
+                    Method::POST,
+                    &format!("/api/bots/approvals/{aid}/deny"),
+                    Some(json!({ "reason": "owner_cancelled" })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{denied}");
+        }
+
+        let (st, after_deny) = fx
+            .api(
+                Method::GET,
+                &format!("/api/bots/bot-g66/genui/{blk_id}"),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{after_deny}");
+        assert_eq!(after_deny["status"], "cancelled", "{after_deny}");
+    }
 }
