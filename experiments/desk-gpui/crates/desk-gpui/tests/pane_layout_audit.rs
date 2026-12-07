@@ -163,8 +163,8 @@ use desk_protocol::types::{
 };
 use desk_protocol::{
     AbortTarget, AccountAuthState, AccountQuotaSnapshot, ActiveComputerSessionDto,
-    AutoFailoverScopes, ComputerHelperSigning, ComputerStatusDto, DiffChange, DiffFile, DiffResult,
-    DiffScope, DiffTurn, FailoverModelRef, HostCompatibility, HostDeploymentKind, McpCatalogEntry,
+    ComputerHelperSigning, ComputerStatusDto, DiffChange, DiffFile, DiffResult, DiffScope,
+    DiffTurn, HostCompatibility, HostDeploymentKind, McpCatalogEntry,
     McpMarketplaceCatalogResponse, McpMarketplaceCategory, McpMarketplaceHostCompat,
     McpMarketplaceHostKind, McpMarketplaceInstallView, McpMarketplaceRiskTier,
     McpMarketplaceTransport, McpMarketplaceTrustTier, McpServerSpec, ProfileIsolation,
@@ -4441,20 +4441,12 @@ fn measure_qa_marketplace_media_accounts_banners(
         host_kind: HostDeploymentKind::LocalMac,
         is_b_off: false,
         windows: vec![],
-        auto_switch_on_limit: true,
-        return_on_reset: true,
-        scopes: AutoFailoverScopes::default(),
-        failover_chain: vec![FailoverModelRef {
-            provider: "anthropic".to_string(),
-            model: "claude-sonnet-4-5".to_string(),
-            effort: None,
-            account_id: Some("acct-custom-1".to_string()),
-        }],
         busy: false,
         error_message: None,
         probing_account_id: None,
         login_command: None,
         login_command_notice: None,
+        ..Default::default()
     };
     let acct_el = render_provider_accounts_settings_observed(
         &acct_state,

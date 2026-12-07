@@ -2,19 +2,20 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use desk_protocol::{
-    AccountAuthState, AccountLoginCommandResponse, AutoFailoverScopes, FailoverModelRef,
-    HostDeploymentKind, ProviderAccountAuthMode, ProviderAccountWithStatus, ProviderInfo,
-    ProviderRegistry, RateLimitWindow, Snapshot,
+    AccountAuthState, AccountLoginCommandResponse, HostDeploymentKind, ProviderAccountAuthMode,
+    ProviderAccountWithStatus, ProviderInfo, ProviderRegistry, RateLimitWindow, Snapshot,
 };
 use gpui::{
-    Div, FontWeight, Hsla, InteractiveElement, ParentElement, Stateful, Styled, div, prelude::*,
-    px, rgb, rgba,
+    Div, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString, Stateful, Styled, div,
+    prelude::*, px, rgb, rgba,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    StatusTone, ThemePalette, danger_pill_colors, primary_action_style, radius, status_pill,
+    StatusTone, ThemePalette, danger_pill_colors, genui, primary_action_style, radius, space,
+    status_pill, type_scale,
 };
 use crate::ui_components::{quota_period_name, quota_reading, quota_reset_label, quota_reset_passed};
 
@@ -135,6 +136,129 @@ pub enum ProviderSettingsAction {
     PatchFailoverSettings(Value),
 }
 
+pub const ACCOUNT_FAILOVER_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
+pub const ACCOUNT_FAILOVER_MAX_BACKUPS: usize = 16;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccountFailoverPolicy {
+    #[serde(default)]
+    pub auto_switch_on_limit: bool,
+    #[serde(default)]
+    pub backup_account_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountFailoverSettings {
+    #[serde(default)]
+    pub claude: ProviderAccountFailoverPolicy,
+    #[serde(default)]
+    pub codex: ProviderAccountFailoverPolicy,
+    #[serde(default)]
+    pub agy: ProviderAccountFailoverPolicy,
+}
+
+fn normalize_failover_provider_id(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude-code" => "claude".to_string(),
+        "antigravity" => "agy".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn normalize_failover_provider(registry: &ProviderRegistry, raw: &str) -> String {
+    normalize_failover_provider_id(&registry.normalize_or_raw(raw))
+}
+
+fn dedup_trimmed_backup_ids(values: &[Value]) -> Vec<String> {
+    let mut out = Vec::with_capacity(values.len().min(ACCOUNT_FAILOVER_MAX_BACKUPS));
+    for id in values
+        .iter()
+        .filter_map(|v| v.as_str().map(str::trim))
+        .filter(|s| !s.is_empty())
+    {
+        if !out.iter().any(|existing| existing == id) {
+            out.push(id.to_string());
+            if out.len() >= ACCOUNT_FAILOVER_MAX_BACKUPS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn read_provider_failover_policy(
+    section: Option<&serde_json::Map<String, Value>>,
+    provider: &str,
+) -> ProviderAccountFailoverPolicy {
+    let entry = section
+        .and_then(|map| map.get(provider))
+        .and_then(Value::as_object);
+    ProviderAccountFailoverPolicy {
+        auto_switch_on_limit: entry
+            .and_then(|obj| obj.get("autoSwitchOnLimit"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        backup_account_ids: entry
+            .and_then(|obj| obj.get("backupAccountIds"))
+            .and_then(Value::as_array)
+            .map(|arr| dedup_trimmed_backup_ids(arr))
+            .unwrap_or_default(),
+    }
+}
+
+impl AccountFailoverSettings {
+    pub fn from_settings_value(settings: &Value) -> Self {
+        let section = settings
+            .get("providers")
+            .and_then(Value::as_object)
+            .and_then(|providers| providers.get("accountFailover"))
+            .and_then(Value::as_object);
+        Self {
+            claude: read_provider_failover_policy(section, "claude"),
+            codex: read_provider_failover_policy(section, "codex"),
+            agy: read_provider_failover_policy(section, "agy"),
+        }
+    }
+
+    pub fn policy_for(&self, provider: &str) -> Option<&ProviderAccountFailoverPolicy> {
+        match normalize_failover_provider_id(provider).as_str() {
+            "claude" => Some(&self.claude),
+            "codex" => Some(&self.codex),
+            "agy" => Some(&self.agy),
+            _ => None,
+        }
+    }
+
+    pub fn is_auto_switch_enabled(&self, provider: &str) -> bool {
+        self.policy_for(provider)
+            .is_some_and(|policy| policy.auto_switch_on_limit)
+    }
+
+    pub fn patch_for_provider(
+        provider: &str,
+        auto_switch_on_limit: Option<bool>,
+        backup_account_ids: Option<&[String]>,
+    ) -> Value {
+        let canonical = normalize_failover_provider_id(provider);
+        let mut entry = serde_json::Map::new();
+        if let Some(enabled) = auto_switch_on_limit {
+            entry.insert("autoSwitchOnLimit".to_string(), Value::Bool(enabled));
+        }
+        if let Some(ids) = backup_account_ids {
+            entry.insert("backupAccountIds".to_string(), json!(ids));
+        }
+        json!({
+            "providers": {
+                "accountFailover": {
+                    canonical: Value::Object(entry)
+                }
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderAccountsViewState {
     pub registry: ProviderRegistry,
@@ -144,10 +268,7 @@ pub struct ProviderAccountsViewState {
     pub host_kind: HostDeploymentKind,
     pub is_b_off: bool,
     pub windows: Vec<RateLimitWindow>,
-    pub auto_switch_on_limit: bool,
-    pub return_on_reset: bool,
-    pub scopes: AutoFailoverScopes,
-    pub failover_chain: Vec<FailoverModelRef>,
+    pub account_failover: AccountFailoverSettings,
     pub busy: bool,
     pub error_message: Option<String>,
     pub probing_account_id: Option<String>,
@@ -166,10 +287,7 @@ impl Default for ProviderAccountsViewState {
             host_kind: HostDeploymentKind::LocalOther,
             is_b_off: false,
             windows: Vec::new(),
-            auto_switch_on_limit: true,
-            return_on_reset: true,
-            scopes: AutoFailoverScopes::default(),
-            failover_chain: Vec::new(),
+            account_failover: AccountFailoverSettings::default(),
             busy: false,
             error_message: None,
             probing_account_id: None,
@@ -236,25 +354,7 @@ impl ProviderAccountsViewState {
 
     pub fn sync_from_settings(&mut self, settings: &Value) {
         self.disabled_providers = extract_disabled_providers_from_settings(settings);
-        let Some(providers) = settings.get("providers") else {
-            return;
-        };
-        if let Some(b) = providers.get("autoSwitchOnLimit").and_then(Value::as_bool) {
-            self.auto_switch_on_limit = b;
-        }
-        if let Some(b) = providers.get("returnOnReset").and_then(Value::as_bool) {
-            self.return_on_reset = b;
-        }
-        if let Some(scopes_val) = providers.get("autoFailoverScopes")
-            && let Ok(parsed) = serde_json::from_value::<AutoFailoverScopes>(scopes_val.clone())
-        {
-            self.scopes = parsed;
-        }
-        if let Some(chain_val) = providers.get("failoverChain")
-            && let Ok(parsed) = serde_json::from_value::<Vec<FailoverModelRef>>(chain_val.clone())
-        {
-            self.failover_chain = parsed;
-        }
+        self.account_failover = AccountFailoverSettings::from_settings_value(settings);
     }
 
     pub fn is_provider_disabled(&self, provider_id: &str) -> bool {
@@ -367,39 +467,180 @@ impl ProviderAccountsViewState {
         rows
     }
 
-    pub fn eligible_chain_candidates(&self) -> Vec<&ProviderAccountWithStatus> {
-        self.accounts
+    pub fn eligible_failover_accounts(&self, provider: &str) -> Vec<&ProviderAccountWithStatus> {
+        let target = normalize_failover_provider(&self.registry, provider);
+        if !ACCOUNT_FAILOVER_PROVIDERS.contains(&target.as_str())
+            || self.is_provider_disabled(&target)
+        {
+            return Vec::new();
+        }
+        let mut items: Vec<&ProviderAccountWithStatus> = self
+            .accounts
             .iter()
             .filter(|item| {
-                if !item.account.enabled
-                    || item.account.archived_at.is_some()
-                    || self.is_provider_disabled(&item.account.provider_kind)
-                {
-                    return false;
-                }
-                if matches!(
-                    item.status.auth_state,
-                    AccountAuthState::NotConnected
-                        | AccountAuthState::NeedsLogin
-                        | AccountAuthState::MissingKey
-                        | AccountAuthState::Error
-                ) {
-                    return false;
-                }
-                if item.status.auth_state == AccountAuthState::Ready
-                    || item.account.auth_mode == ProviderAccountAuthMode::LocalNone
-                {
-                    return true;
-                }
-                if item.account.auth_mode == ProviderAccountAuthMode::ApiKey
-                    && item.account.vault_secret_ref.is_some()
-                {
-                    return true;
-                }
-                item.status.auth_state == AccountAuthState::Unknown
-                    && item.account.id.starts_with("default:")
+                item.account.enabled
+                    && item.account.archived_at.is_none()
+                    && item.account.auth_mode == ProviderAccountAuthMode::SubscriptionCli
+                    && normalize_failover_provider(&self.registry, &item.account.provider_kind)
+                        == target
+                    && !matches!(
+                        item.status.auth_state,
+                        AccountAuthState::NotConnected
+                            | AccountAuthState::NeedsLogin
+                            | AccountAuthState::MissingKey
+                            | AccountAuthState::Error
+                    )
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            a.account
+                .priority
+                .cmp(&b.account.priority)
+                .then_with(|| a.account.id.cmp(&b.account.id))
+        });
+        items
+    }
+
+    pub fn backup_accounts_for_provider(
+        &self,
+        provider: &str,
+    ) -> Vec<(String, Option<&ProviderAccountWithStatus>)> {
+        let target = normalize_failover_provider(&self.registry, provider);
+        let Some(policy) = self.account_failover.policy_for(&target) else {
+            return Vec::new();
+        };
+        policy
+            .backup_account_ids
+            .iter()
+            .map(|id| {
+                let found = self.accounts.iter().find(|item| {
+                    item.account.id == *id
+                        && item.account.archived_at.is_none()
+                        && normalize_failover_provider(&self.registry, &item.account.provider_kind)
+                            == target
+                });
+                (id.clone(), found)
             })
             .collect()
+    }
+
+    fn account_quota_summary(
+        &self,
+        item: &ProviderAccountWithStatus,
+        quota_windows: &AccountWindows<'_>,
+        now: i64,
+    ) -> (Option<u8>, bool) {
+        let target_provider =
+            normalize_failover_provider(&self.registry, &item.account.provider_kind);
+        let mut matched: Vec<&RateLimitWindow> = Vec::new();
+        for ((prov, acct_id), list) in quota_windows {
+            if acct_id.as_ref() == item.account.id
+                && normalize_failover_provider(&self.registry, prov) == target_provider
+            {
+                matched.extend(list.iter().copied());
+            }
+        }
+        let has_matched_windows = !matched.is_empty();
+        let mut min_rem: Option<u8> = None;
+        let mut is_limited = false;
+        for w in matched {
+            if window_expired(w, now) {
+                continue;
+            }
+            let (rem, _, tone) = quota_reading(
+                if w.stale { "stale" } else { &w.status },
+                w.used_percent,
+                false,
+                80.0,
+            );
+            if tone == StatusTone::Failed {
+                is_limited = true;
+            }
+            if let Some(r) = rem {
+                min_rem = Some(min_rem.map_or(r, |cur| cur.min(r)));
+            }
+        }
+        let snap_status = item.status.quota_snapshot.status.trim();
+        let snap_stale_or_expired = snap_status.eq_ignore_ascii_case("stale")
+            || snap_status.eq_ignore_ascii_case("expired")
+            || quota_reset_passed(item.status.quota_snapshot.resets_at.as_deref(), now);
+        if !has_matched_windows && !snap_stale_or_expired {
+            if let Some(worst) = item.status.quota_snapshot.worst_remaining_percent
+                && worst.is_finite()
+            {
+                min_rem = Some(worst.round().clamp(0.0, 100.0) as u8);
+            }
+            if snap_status.eq_ignore_ascii_case("limited") {
+                is_limited = true;
+            }
+        }
+        (min_rem, is_limited)
+    }
+
+    fn account_quota_badge(
+        &self,
+        item: Option<&ProviderAccountWithStatus>,
+        quota_windows: &AccountWindows<'_>,
+        now: i64,
+    ) -> Option<(String, StatusTone)> {
+        if self.is_b_off {
+            return None;
+        }
+        let Some(acct) = item else {
+            return Some(("잔여량 미확인".to_string(), StatusTone::Idle));
+        };
+        let (rem, is_limited) = self.account_quota_summary(acct, quota_windows, now);
+        if is_limited {
+            Some(("한도 도달".to_string(), StatusTone::Failed))
+        } else if let Some(pct) = rem {
+            let tone = if pct <= 20 {
+                StatusTone::Needs
+            } else {
+                StatusTone::Idle
+            };
+            Some((format!("잔여 {pct}%"), tone))
+        } else {
+            Some(("잔여량 미확인".to_string(), StatusTone::Idle))
+        }
+    }
+
+    pub fn available_backup_candidates(&self, provider: &str) -> Vec<&ProviderAccountWithStatus> {
+        self.available_backup_candidates_at(provider, chrono::Utc::now().timestamp())
+    }
+
+    fn available_backup_candidates_at(
+        &self,
+        provider: &str,
+        now: i64,
+    ) -> Vec<&ProviderAccountWithStatus> {
+        let target = normalize_failover_provider(&self.registry, provider);
+        let existing: HashSet<&str> = self
+            .account_failover
+            .policy_for(&target)
+            .map(|p| p.backup_account_ids.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let mut candidates: Vec<&ProviderAccountWithStatus> = self
+            .eligible_failover_accounts(&target)
+            .into_iter()
+            .filter(|item| !existing.contains(item.account.id.as_str()))
+            .collect();
+        if !self.is_b_off {
+            let quota_windows = self.account_windows(now);
+            candidates.sort_by(|a, b| {
+                let (a_rem, a_lim) = self.account_quota_summary(a, &quota_windows, now);
+                let (b_rem, b_lim) = self.account_quota_summary(b, &quota_windows, now);
+                a_lim
+                    .cmp(&b_lim)
+                    .then_with(|| {
+                        let a_score = a_rem.map(i16::from).unwrap_or(-1);
+                        let b_score = b_rem.map(i16::from).unwrap_or(-1);
+                        b_score.cmp(&a_score)
+                    })
+                    .then_with(|| a.account.priority.cmp(&b.account.priority))
+                    .then_with(|| a.account.id.cmp(&b.account.id))
+            });
+        }
+        candidates
     }
 
     pub fn active_account_ids_by_provider(&self) -> HashMap<String, String> {
@@ -591,44 +832,52 @@ impl ProviderAccountsViewState {
         Some(ids)
     }
 
-    pub fn append_chain_candidate(&self, account_id: &str) -> Option<Vec<FailoverModelRef>> {
-        if self.failover_chain.len() >= 8 {
+    pub fn append_backup_account(&self, provider: &str, account_id: &str) -> Option<Vec<String>> {
+        let target = normalize_failover_provider(&self.registry, provider);
+        let policy = self.account_failover.policy_for(&target)?;
+        if policy.backup_account_ids.len() >= ACCOUNT_FAILOVER_MAX_BACKUPS
+            || policy.backup_account_ids.iter().any(|id| id == account_id)
+        {
             return None;
         }
-        let candidate = self
-            .eligible_chain_candidates()
+        let _ = self
+            .eligible_failover_accounts(&target)
             .into_iter()
             .find(|c| c.account.id == account_id)?;
-        let mut next = self.failover_chain.clone();
-        next.push(FailoverModelRef {
-            provider: candidate.account.provider_kind.clone(),
-            model: candidate
-                .account
-                .default_model
-                .clone()
-                .unwrap_or_else(|| "default".to_string()),
-            effort: candidate.account.default_effort.clone(),
-            account_id: Some(candidate.account.id.clone()),
-        });
+        let mut next = policy.backup_account_ids.clone();
+        next.push(account_id.to_string());
         Some(next)
     }
 
-    pub fn reorder_chain(&self, index: usize, delta: isize) -> Option<Vec<FailoverModelRef>> {
-        let target = index as isize + delta;
-        if target < 0 || (target as usize) >= self.failover_chain.len() {
+    pub fn move_backup_account(
+        &self,
+        provider: &str,
+        index: usize,
+        delta: isize,
+    ) -> Option<Vec<String>> {
+        let target = normalize_failover_provider(&self.registry, provider);
+        let policy = self.account_failover.policy_for(&target)?;
+        let dest = index as isize + delta;
+        if index >= policy.backup_account_ids.len()
+            || dest < 0
+            || (dest as usize) >= policy.backup_account_ids.len()
+        {
             return None;
         }
-        let mut next = self.failover_chain.clone();
-        next.swap(index, target as usize);
+        let mut next = policy.backup_account_ids.clone();
+        next.swap(index, dest as usize);
         Some(next)
     }
 
-    pub fn remove_chain(&self, index: usize) -> Vec<FailoverModelRef> {
-        let mut next = self.failover_chain.clone();
-        if index < next.len() {
-            next.remove(index);
+    pub fn remove_backup_account(&self, provider: &str, index: usize) -> Option<Vec<String>> {
+        let target = normalize_failover_provider(&self.registry, provider);
+        let policy = self.account_failover.policy_for(&target)?;
+        if index >= policy.backup_account_ids.len() {
+            return None;
         }
-        next
+        let mut next = policy.backup_account_ids.clone();
+        next.remove(index);
+        Some(next)
     }
 }
 
@@ -1580,12 +1829,14 @@ fn render_provider_accounts_settings_observed_internal(
         })
     });
 
+    let now_ts = chrono::Utc::now().timestamp();
+    let failover_windows = state.account_windows(now_ts);
     let mut failover_card = div()
         .relative()
         .w_full()
         .max_w(px(760.0))
         .flex_shrink_0()
-        .p(px(16.0))
+        .p(px(space::S4U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
         .border_1()
@@ -1593,249 +1844,291 @@ fn render_provider_accounts_settings_observed_internal(
         .shadow(palette.lift_1())
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(space::S3U))
         .child(
             div()
                 .w_full()
                 .min_w_0()
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
+                .flex_col()
+                .gap(px(space::S1U))
                 .child(
                     div()
-                        .min_w(px(160.0))
-                        .max_w_full()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.text_primary))
-                                .child("사용량 한도 자동 전환"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(rgb(palette.text_tertiary))
-                                .child(if state.is_b_off {
-                                    "안전 차단 모드에서 자동 전환이 비활성화되었습니다."
-                                } else {
-                                    "한도에 도달하면 인증된 다음 계정으로 자동 전환합니다."
-                                }),
-                        ),
+                        .text_size(px(type_scale::legacy::T13_5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.text_primary))
+                        .child("프로바이더 계정 자동 전환"),
                 )
                 .child(
                     div()
-                        .flex_shrink_0()
-                        .max_w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child({
-                            let cb = on_action.clone();
-                            let next = !state.auto_switch_on_limit;
-                            toggle_chip(
-                                palette,
-                                "failover-master-toggle",
-                                "자동 전환",
-                                state.auto_switch_on_limit,
-                                move || {
-                                    cb(ProviderSettingsAction::PatchFailoverSettings(json!({
-                                        "providers": { "autoSwitchOnLimit": next }
-                                    })))
-                                },
-                            )
-                        })
-                        .child({
-                            let cb = on_action.clone();
-                            let next = !state.return_on_reset;
-                            toggle_chip(
-                                palette,
-                                "failover-return-toggle",
-                                "초기화 시 복귀",
-                                state.return_on_reset,
-                                move || {
-                                    cb(ProviderSettingsAction::PatchFailoverSettings(json!({
-                                        "providers": { "returnOnReset": next }
-                                    })))
-                                },
-                            )
+                        .text_size(px(type_scale::legacy::T11_5))
+                        .text_color(rgb(palette.text_tertiary))
+                        .child(if state.is_b_off {
+                            "안전 차단 모드에서 자동 백업 전환과 잔여량 정렬·배지가 비활성화되었습니다. 한도 도달 시 수동으로 전환해 주세요."
+                        } else {
+                            "기본값 꺼짐 · 한도 오류 시에만 등록된 백업 계정 순서로 전환합니다. 자동 전환은 각 프로바이더의 이용 정책과 충돌할 수 있으며, 계정 제한 위험은 사용자 본인 계정에 귀속됩니다."
                         }),
                 ),
-        )
-        .child(
-            div()
+        );
+
+    for (p_idx, provider_id) in ACCOUNT_FAILOVER_PROVIDERS.iter().enumerate() {
+        let policy = state
+            .account_failover
+            .policy_for(provider_id)
+            .cloned()
+            .unwrap_or_default();
+        let provider_name = if state.registry.resolve(provider_id).is_some() {
+            display_provider_name(&state.registry, provider_id)
+        } else {
+            match *provider_id {
+                "claude" => "Claude".to_string(),
+                "codex" => "Codex".to_string(),
+                "agy" => "Antigravity".to_string(),
+                other => other.to_string(),
+            }
+        };
+        let provider_disabled = state.is_provider_disabled(provider_id);
+        let summary = if provider_disabled {
+            "비활성화된 프로바이더".to_string()
+        } else if state.is_b_off {
+            format!("백업 {}개", policy.backup_account_ids.len())
+        } else if policy.auto_switch_on_limit {
+            format!(
+                "자동 전환 켜짐 · 백업 {}개",
+                policy.backup_account_ids.len()
+            )
+        } else {
+            "자동 전환 꺼짐 (기본값) · 한도 도달 시 확인".to_string()
+        };
+
+        let mut provider_box = div()
+            .id(("failover-provider-card", p_idx))
+            .w_full()
+            .max_w_full()
+            .p(px(space::S3U))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .w_full()
+                    .max_w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .min_w(px(genui::PROPOSAL_TITLE_MIN_WIDTH_PX))
+                            .max_w_full()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S0_5U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::UI))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.text_primary))
+                                    .child(provider_name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.text_tertiary))
+                                    .child(summary),
+                            ),
+                    )
+                    .when(!state.is_b_off, |hdr| {
+                        let cb = on_action.clone();
+                        let next = !policy.auto_switch_on_limit;
+                        let toggle_id: SharedString =
+                            format!("failover-toggle-{provider_id}").into();
+                        let toggle_label = if policy.auto_switch_on_limit {
+                            "자동 전환 켜짐"
+                        } else {
+                            "자동 전환 꺼짐"
+                        };
+                        hdr.child(toggle_chip(
+                            palette,
+                            toggle_id,
+                            toggle_label,
+                            policy.auto_switch_on_limit,
+                            move || {
+                                cb(ProviderSettingsAction::PatchFailoverSettings(
+                                    AccountFailoverSettings::patch_for_provider(
+                                        provider_id,
+                                        Some(next),
+                                        None,
+                                    ),
+                                ))
+                            },
+                        ))
+                    }),
+            );
+
+        let backups = state.backup_accounts_for_provider(provider_id);
+        if backups.is_empty() {
+            provider_box = provider_box.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child("설정된 백업 계정이 없습니다."),
+            );
+        } else {
+            for (idx, (acct_id, maybe_acct)) in backups.into_iter().enumerate() {
+                let label = maybe_acct
+                    .map(|a| a.account.label.clone())
+                    .unwrap_or(acct_id);
+                let quota_badge = state.account_quota_badge(maybe_acct, &failover_windows, now_ts);
+                let mut left = div()
+                    .flex_1()
+                    .min_w(px(genui::PROPOSAL_TITLE_MIN_WIDTH_PX))
+                    .max_w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(space::S9U))
+                            .max_w_full()
+                            .truncate()
+                            .text_size(px(type_scale::legacy::T11_5))
+                            .text_color(rgb(palette.text_primary))
+                            .child(format!("#{}  {}", idx + 1, label)),
+                    );
+                if let Some((badge_text, badge_tone)) = quota_badge {
+                    left = left.child(status_pill(palette, "●", badge_text, badge_tone));
+                }
+
+                let mut row = div()
+                    .id(("failover-backup-row", p_idx * 32 + idx))
+                    .w_full()
+                    .max_w_full()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s1))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(left);
+
+                let mut btns = div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1U));
+                if let Some(next_ids) = state.move_backup_account(provider_id, idx, -1) {
+                    let cb = on_action.clone();
+                    btns = btns.child(small_btn(
+                        palette,
+                        ("failover-up", p_idx * 32 + idx),
+                        "↑",
+                        move || {
+                            cb(ProviderSettingsAction::PatchFailoverSettings(
+                                AccountFailoverSettings::patch_for_provider(
+                                    provider_id,
+                                    None,
+                                    Some(&next_ids),
+                                ),
+                            ))
+                        },
+                    ));
+                }
+                if let Some(next_ids) = state.move_backup_account(provider_id, idx, 1) {
+                    let cb = on_action.clone();
+                    btns = btns.child(small_btn(
+                        palette,
+                        ("failover-down", p_idx * 32 + idx),
+                        "↓",
+                        move || {
+                            cb(ProviderSettingsAction::PatchFailoverSettings(
+                                AccountFailoverSettings::patch_for_provider(
+                                    provider_id,
+                                    None,
+                                    Some(&next_ids),
+                                ),
+                            ))
+                        },
+                    ));
+                }
+                if let Some(next_ids) = state.remove_backup_account(provider_id, idx) {
+                    let cb = on_action.clone();
+                    btns = btns.child(small_btn(
+                        palette,
+                        ("failover-del", p_idx * 32 + idx),
+                        "제거",
+                        move || {
+                            cb(ProviderSettingsAction::PatchFailoverSettings(
+                                AccountFailoverSettings::patch_for_provider(
+                                    provider_id,
+                                    None,
+                                    Some(&next_ids),
+                                ),
+                            ))
+                        },
+                    ));
+                }
+                row = row.child(btns);
+                provider_box = provider_box.child(row);
+            }
+        }
+
+        let available = state.available_backup_candidates_at(provider_id, now_ts);
+        if !provider_disabled
+            && !available.is_empty()
+            && policy.backup_account_ids.len() < ACCOUNT_FAILOVER_MAX_BACKUPS
+        {
+            let mut add_row = div()
                 .w_full()
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .flex_wrap()
-                .gap(px(6.0))
-                .child({
-                    let cb = on_action.clone();
-                    let next = !state.scopes.roles;
-                    toggle_chip(palette, "scope-roles", "역할 세션", state.scopes.roles, move || {
-                        cb(ProviderSettingsAction::PatchFailoverSettings(json!({
-                            "providers": { "autoFailoverScopes": { "roles": next } }
-                        })))
-                    })
-                })
-                .child({
-                    let cb = on_action.clone();
-                    let next = !state.scopes.bots;
-                    toggle_chip(palette, "scope-bots", "봇", state.scopes.bots, move || {
-                        cb(ProviderSettingsAction::PatchFailoverSettings(json!({
-                            "providers": { "autoFailoverScopes": { "bots": next } }
-                        })))
-                    })
-                })
-                .child({
-                    let cb = on_action.clone();
-                    let next = !state.scopes.sessions;
-                    toggle_chip(
-                        palette,
-                        "scope-sessions",
-                        "일반 작업",
-                        state.scopes.sessions,
-                        move || {
-                            cb(ProviderSettingsAction::PatchFailoverSettings(json!({
-                                "providers": { "autoFailoverScopes": { "sessions": next } }
-                            })))
-                        },
-                    )
-                })
-                .child({
-                    let cb = on_action.clone();
-                    let next = !state.scopes.af_pre_start;
-                    toggle_chip(
-                        palette,
-                        "scope-prestart",
-                        "시작 전 대체",
-                        state.scopes.af_pre_start,
-                        move || {
-                            cb(ProviderSettingsAction::PatchFailoverSettings(json!({
-                                "providers": { "autoFailoverScopes": { "afPreStart": next } }
-                            })))
-                        },
-                    )
-                }),
-        );
-
-    if state.failover_chain.is_empty() {
-        failover_card = failover_card.child(
-            div()
-                .text_size(px(11.5))
-                .text_color(rgb(palette.text_tertiary))
-                .child("전환 체인이 비어 있어 계정 우선순위를 그대로 따릅니다."),
-        );
-    } else {
-        for (idx, entry) in state.failover_chain.iter().enumerate() {
-            let label = entry
-                .account_id
-                .as_deref()
-                .and_then(|aid| {
-                    state
-                        .accounts
-                        .iter()
-                        .find(|a| a.account.id == aid)
-                        .map(|a| format!("{} ({})", a.account.label, entry.model))
-                })
-                .unwrap_or_else(|| format!("{} · {}", entry.provider, entry.model));
-
-            let mut row = div()
-                .id(("failover-chain-row", idx))
-                .w_full()
-                .min_w_0()
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(radius::MD))
-                .bg(rgb(palette.s2))
-                .border_1()
-                .border_color(rgba(palette.line))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
+                .gap(px(space::S1_5U))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(140.0))
-                        .max_w_full()
-                        .truncate()
-                        .text_size(px(11.5))
-                        .text_color(rgb(palette.text_primary))
-                        .child(format!("#{}  {}", idx + 1, label)),
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.text_tertiary))
+                        .child("백업 추가:"),
                 );
-
-            let mut btns = div().flex_shrink_0().flex().items_center().gap(px(4.0));
-            if let Some(next_chain) = state.reorder_chain(idx, -1) {
-                let cb = on_action.clone();
-                btns = btns.child(small_btn(palette, ("chain-up", idx), "↑", move || {
-                    cb(ProviderSettingsAction::PatchFailoverSettings(json!({
-                        "providers": { "failoverChain": next_chain }
-                    })))
-                }));
+            for cand in available {
+                if let Some(next_ids) = state.append_backup_account(provider_id, &cand.account.id) {
+                    let cb = on_action.clone();
+                    let add_id: SharedString =
+                        format!("failover-add-{provider_id}-{}", cand.account.id).into();
+                    let btn_label =
+                        match state.account_quota_badge(Some(cand), &failover_windows, now_ts) {
+                            Some((badge, _)) => format!("+ {} ({badge})", cand.account.label),
+                            None => format!("+ {}", cand.account.label),
+                        };
+                    add_row = add_row.child(small_btn(palette, add_id, &btn_label, move || {
+                        cb(ProviderSettingsAction::PatchFailoverSettings(
+                            AccountFailoverSettings::patch_for_provider(
+                                provider_id,
+                                None,
+                                Some(&next_ids),
+                            ),
+                        ))
+                    }));
+                }
             }
-            if let Some(next_chain) = state.reorder_chain(idx, 1) {
-                let cb = on_action.clone();
-                btns = btns.child(small_btn(palette, ("chain-down", idx), "↓", move || {
-                    cb(ProviderSettingsAction::PatchFailoverSettings(json!({
-                        "providers": { "failoverChain": next_chain }
-                    })))
-                }));
-            }
-            {
-                let next_chain = state.remove_chain(idx);
-                let cb = on_action.clone();
-                btns = btns.child(small_btn(palette, ("chain-del", idx), "제거", move || {
-                    cb(ProviderSettingsAction::PatchFailoverSettings(json!({
-                        "providers": { "failoverChain": next_chain }
-                    })))
-                }));
-            }
-            row = row.child(btns);
-            failover_card = failover_card.child(row);
+            provider_box = provider_box.child(add_row);
         }
-    }
 
-    let eligible = state.eligible_chain_candidates();
-    if !eligible.is_empty() && state.failover_chain.len() < 8 {
-        let mut add_row = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(palette.text_tertiary))
-                    .child("체인에 추가:"),
-            );
-        for (idx, candidate) in eligible.into_iter().enumerate() {
-            if let Some(next_chain) = state.append_chain_candidate(&candidate.account.id) {
-                let cb = on_action.clone();
-                add_row = add_row.child(small_btn(
-                    palette,
-                    ("chain-add-cand", idx),
-                    &format!("+ {}", candidate.account.label),
-                    move || {
-                        cb(ProviderSettingsAction::PatchFailoverSettings(json!({
-                            "providers": { "failoverChain": next_chain }
-                        })))
-                    },
-                ));
-            }
-        }
-        failover_card = failover_card.child(add_row);
+        failover_card = failover_card.child(provider_box);
     }
 
     let mut providers_card = div()
@@ -2190,20 +2483,25 @@ mod tests {
         assert!(!meters[2].is_warning);
         assert!(!meters[2].is_limited);
 
-        let eligible: Vec<&str> = state
-            .eligible_chain_candidates()
+        let claude_eligible: Vec<&str> = state
+            .eligible_failover_accounts("claude")
             .into_iter()
             .map(|c| c.account.id.as_str())
             .collect();
-        assert_eq!(eligible, vec!["a1", "a3"]);
+        assert_eq!(claude_eligible, vec!["a1"]);
+        let codex_eligible: Vec<&str> = state
+            .eligible_failover_accounts("codex")
+            .into_iter()
+            .map(|c| c.account.id.as_str())
+            .collect();
+        assert_eq!(codex_eligible, vec!["a3"]);
+        assert!(state.eligible_failover_accounts("agy").is_empty());
 
-        let next = state.append_chain_candidate("a1").unwrap();
-        state.failover_chain = next;
-        let next2 = state.append_chain_candidate("a3").unwrap();
-        state.failover_chain = next2;
-        let swapped = state.reorder_chain(0, 1).unwrap();
-        assert_eq!(swapped[0].account_id.as_deref(), Some("a3"));
-        assert_eq!(swapped[1].account_id.as_deref(), Some("a1"));
+        let next = state.append_backup_account("claude", "a1").unwrap();
+        state.account_failover.claude.backup_account_ids = next;
+        assert!(state.append_backup_account("claude", "a1").is_none());
+        let removed = state.remove_backup_account("claude", 0).unwrap();
+        assert!(removed.is_empty());
     }
 
     #[test]
@@ -2392,15 +2690,20 @@ mod tests {
         assert_eq!(single_meters.len(), 1);
         assert_eq!(single_meters[0].label, "Claude (기본)");
 
-        let eligible: Vec<&str> = state
-            .eligible_chain_candidates()
+        let claude_eligible: Vec<&str> = state
+            .eligible_failover_accounts("claude")
             .into_iter()
             .map(|c| c.account.id.as_str())
             .collect();
-        assert_eq!(
-            eligible,
-            vec!["default:claude", "default:codex", "default:grok"]
-        );
+        assert_eq!(claude_eligible, vec!["default:claude"]);
+        let codex_eligible: Vec<&str> = state
+            .eligible_failover_accounts("codex")
+            .into_iter()
+            .map(|c| c.account.id.as_str())
+            .collect();
+        assert_eq!(codex_eligible, vec!["default:codex"]);
+        assert!(state.eligible_failover_accounts("agy").is_empty());
+        assert!(state.eligible_failover_accounts("grok").is_empty());
 
         assert_eq!(
             auth_state_badge(AccountAuthState::NotConnected),
@@ -2497,12 +2800,221 @@ mod tests {
         assert!(rows[3].is_disabled);
         assert!(!rows[3].can_toggle);
 
-        let eligible: Vec<&str> = state
-            .eligible_chain_candidates()
+        let codex_eligible: Vec<&str> = state
+            .eligible_failover_accounts("codex")
             .into_iter()
             .map(|c| c.account.id.as_str())
             .collect();
-        assert_eq!(eligible, vec!["a-codex"]);
+        assert_eq!(codex_eligible, vec!["a-codex"]);
+        assert!(state.eligible_failover_accounts("claude").is_empty());
+    }
+
+    #[test]
+    fn account_failover_syncs_live_contract_isolates_legacy_and_respects_b_off() {
+        let mut state = ProviderAccountsViewState {
+            registry: test_registry(),
+            accounts: vec![
+                mk_acct("c1", "claude", "Claude #1", AccountAuthState::Ready, true),
+                mk_acct("c2", "claude", "Claude #2", AccountAuthState::Ready, true),
+                mk_acct("c3", "claude", "Claude #3", AccountAuthState::Ready, true),
+                mk_acct("x1", "codex", "Codex #1", AccountAuthState::Ready, true),
+            ],
+            windows: vec![
+                RateLimitWindow {
+                    provider: "claude".to_string(),
+                    account_id: Some("c1".to_string()),
+                    account_label: Some("Claude #1".to_string()),
+                    window_id: "5h".to_string(),
+                    status: "limited".to_string(),
+                    used_percent: Some(100.0),
+                    resets_at: None,
+                    observed_at: "2026-12-07T00:00:00Z".to_string(),
+                    label: "5h".to_string(),
+                    stale: false,
+                },
+                RateLimitWindow {
+                    provider: "claude".to_string(),
+                    account_id: Some("c2".to_string()),
+                    account_label: Some("Claude #2".to_string()),
+                    window_id: "5h".to_string(),
+                    status: "ok".to_string(),
+                    used_percent: Some(70.0),
+                    resets_at: None,
+                    observed_at: "2026-12-07T00:00:00Z".to_string(),
+                    label: "5h".to_string(),
+                    stale: false,
+                },
+                RateLimitWindow {
+                    provider: "claude".to_string(),
+                    account_id: Some("c3".to_string()),
+                    account_label: Some("Claude #3".to_string()),
+                    window_id: "5h".to_string(),
+                    status: "ok".to_string(),
+                    used_percent: Some(15.0),
+                    resets_at: None,
+                    observed_at: "2026-12-07T00:00:00Z".to_string(),
+                    label: "5h".to_string(),
+                    stale: false,
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert!(!state.account_failover.is_auto_switch_enabled("claude"));
+        assert!(!state.account_failover.is_auto_switch_enabled("codex"));
+        assert!(!state.account_failover.is_auto_switch_enabled("agy"));
+
+        state.sync_from_settings(&json!({
+            "providers": {
+                "autoSwitchOnLimit": true,
+                "returnOnReset": true,
+                "autoFailoverScopes": { "roles": true, "bots": true, "sessions": true, "afPreStart": true },
+                "failoverChain": [{ "provider": "claude", "model": "sonnet", "accountId": "c1" }]
+            }
+        }));
+        assert!(!state.account_failover.is_auto_switch_enabled("claude"));
+        assert!(state.account_failover.claude.backup_account_ids.is_empty());
+
+        state.sync_from_settings(&json!({
+            "providers": {
+                "accountFailover": {
+                    "claude": {
+                        "autoSwitchOnLimit": true,
+                        "backupAccountIds": [" c2 ", "c3", "c2", ""]
+                    },
+                    "codex": {
+                        "autoSwitchOnLimit": false,
+                        "backupAccountIds": ["x1"]
+                    }
+                }
+            }
+        }));
+        assert!(state.account_failover.is_auto_switch_enabled("claude"));
+        assert!(!state.account_failover.is_auto_switch_enabled("codex"));
+        assert!(!state.account_failover.is_auto_switch_enabled("agy"));
+        assert_eq!(
+            state.account_failover.claude.backup_account_ids,
+            vec!["c2", "c3"]
+        );
+
+        let swapped = state.move_backup_account("claude", 0, 1).unwrap();
+        assert_eq!(swapped, vec!["c3", "c2"]);
+        let patch =
+            AccountFailoverSettings::patch_for_provider("claude-code", Some(false), Some(&swapped));
+        assert_eq!(
+            patch,
+            json!({
+                "providers": {
+                    "accountFailover": {
+                        "claude": {
+                            "autoSwitchOnLimit": false,
+                            "backupAccountIds": ["c3", "c2"]
+                        }
+                    }
+                }
+            })
+        );
+        assert_eq!(
+            AccountFailoverSettings::patch_for_provider("antigravity", Some(true), None),
+            json!({
+                "providers": {
+                    "accountFailover": {
+                        "agy": {
+                            "autoSwitchOnLimit": true
+                        }
+                    }
+                }
+            })
+        );
+
+        state.account_failover.claude.backup_account_ids.clear();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-07T00:01:00Z")
+            .unwrap()
+            .timestamp();
+        let sorted_ids: Vec<&str> = state
+            .available_backup_candidates_at("claude", now)
+            .into_iter()
+            .map(|c| c.account.id.as_str())
+            .collect();
+        assert_eq!(sorted_ids, vec!["c3", "c2", "c1"]);
+
+        {
+            let windows = state.account_windows(now);
+            assert_eq!(
+                state
+                    .account_quota_badge(Some(&state.accounts[2]), &windows, now)
+                    .map(|(t, _)| t),
+                Some("잔여 85%".to_string())
+            );
+            assert_eq!(
+                state
+                    .account_quota_badge(Some(&state.accounts[0]), &windows, now)
+                    .map(|(t, _)| t),
+                Some("한도 도달".to_string())
+            );
+        }
+
+        state.accounts[1].status.quota_snapshot.status = "limited".to_string();
+        state.accounts[1].status.quota_snapshot.worst_remaining_percent = Some(0.0);
+        state.windows.retain(|w| w.account_id.as_deref() != Some("c2"));
+        state.windows.push(RateLimitWindow {
+            provider: "claude".to_string(),
+            account_id: Some("c2".to_string()),
+            account_label: Some("Claude #2".to_string()),
+            window_id: "5h".to_string(),
+            status: "ok".to_string(),
+            used_percent: Some(50.0),
+            resets_at: Some("2026-12-07T00:00:30Z".to_string()),
+            observed_at: "2026-12-07T00:00:00Z".to_string(),
+            label: "5h".to_string(),
+            stale: false,
+        });
+        {
+            let windows = state.account_windows(now);
+            assert_eq!(
+                state
+                    .account_quota_badge(Some(&state.accounts[1]), &windows, now)
+                    .map(|(t, _)| t),
+                Some("잔여량 미확인".to_string())
+            );
+        }
+
+        state.accounts[3].status.quota_snapshot.status = "limited".to_string();
+        state.accounts[3].status.quota_snapshot.worst_remaining_percent = Some(5.0);
+        state.accounts[3].status.quota_snapshot.resets_at = Some("2026-12-07T00:00:30Z".to_string());
+        {
+            let windows = state.account_windows(now);
+            assert_eq!(
+                state
+                    .account_quota_badge(Some(&state.accounts[3]), &windows, now)
+                    .map(|(t, _)| t),
+                Some("잔여량 미확인".to_string())
+            );
+        }
+
+        state.is_b_off = true;
+        let b_off_ids: Vec<&str> = state
+            .available_backup_candidates_at("claude", now)
+            .into_iter()
+            .map(|c| c.account.id.as_str())
+            .collect();
+        assert_eq!(b_off_ids, vec!["c1", "c2", "c3"]);
+        {
+            let windows = state.account_windows(now);
+            assert!(
+                state
+                    .account_quota_badge(Some(&state.accounts[2]), &windows, now)
+                    .is_none()
+            );
+        }
+
+        for mode in [
+            crate::theme::ThemeMode::Dark,
+            crate::theme::ThemeMode::Light,
+        ] {
+            let palette = ThemePalette::for_mode(mode);
+            let _ = render_provider_accounts_settings(&state, palette, |_| {});
+        }
     }
 
     #[test]

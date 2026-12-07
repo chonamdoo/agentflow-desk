@@ -137,10 +137,10 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
-    AccountAuthState, AccountQuotaSnapshot, AutoFailoverScopes, BotApprovalCard, HostCompatibility,
-    HostDeploymentKind, NetworkAddress, NetworkAddressKind, NetworkListeningMode, NetworkStatus,
-    ProfileIsolation, ProviderAccount, ProviderAccountAuthMode, ProviderAccountStatus,
-    ProviderAccountWithStatus, RemoteDevice,
+    AccountAuthState, AccountQuotaSnapshot, BotApprovalCard, HostCompatibility, HostDeploymentKind,
+    NetworkAddress, NetworkAddressKind, NetworkListeningMode, NetworkStatus, ProfileIsolation,
+    ProviderAccount, ProviderAccountAuthMode, ProviderAccountStatus, ProviderAccountWithStatus,
+    RemoteDevice,
 };
 use gpui::{
     AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, FontWeight,
@@ -1165,10 +1165,6 @@ fn measure_manual_refresh_account_card(
         host_kind: HostDeploymentKind::LocalMac,
         is_b_off: false,
         windows: Vec::new(),
-        auto_switch_on_limit: true,
-        return_on_reset: true,
-        scopes: AutoFailoverScopes::default(),
-        failover_chain: Vec::new(),
         busy: false,
         error_message: None,
         probing_account_id: None,
