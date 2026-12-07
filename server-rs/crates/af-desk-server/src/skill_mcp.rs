@@ -1,0 +1,654 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use af_desk_db::DeskDb;
+use af_skill_bundle::auto_resolve::{
+    AutoSkillResolution, AutoSkillTaskKind, is_mandatory_skill_for_task,
+};
+use af_skill_bundle::registry::find_reviewed_release;
+use af_skill_bundle::tree::sha256_lower_hex;
+use serde::Serialize;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::features::af_cli::cli::resolve_af_executable;
+use crate::providers::{SkillMcpAttachment, SupportedProvider};
+use crate::routes_batch1::run_db;
+
+pub const SKILL_MCP_SERVER_NAME: &str = "af_skills";
+
+pub const SKILL_MCP_TOOLS: [&str; 3] = ["skills_list", "skills_get", "skill_resources_read"];
+
+pub const SKILL_MCP_INDEX_RULE: &str = "Attached skills (pinned on-demand MCP catalog for `<<<skill-mcp …>>>` entries; mandatory skills remain inline below). Call `skills_get` (or SEP-2640 `skills/get` + `resources/read`) only when the task matches a `<<<skill-mcp …>>>` skill's description.\n";
+
+pub const SKILL_MCP_DESCRIPTION_MAX_BYTES: usize = 512;
+
+pub const SKILL_MCP_PIN_MANIFEST_SCHEMA: u64 = 1;
+
+pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
+
+pub const AF_CLASS_B_OFF_ENV: &str = "AF_B_OFF";
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_CACHE_MAX_ENTRIES: usize = 32;
+const REDACTED_DESCRIPTION: &str = "[withheld: secret-shaped content]";
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ProbeCacheKey {
+    path: PathBuf,
+    len: u64,
+    mtime_nanos: u128,
+}
+
+static PROBE_CACHE: OnceLock<Mutex<BTreeMap<ProbeCacheKey, bool>>> = OnceLock::new();
+
+#[derive(Debug, Clone, Serialize)]
+struct PinManifest {
+    schema: u64,
+    skills: Vec<PinManifestSkill>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PinManifestSkill {
+    name: String,
+    description: String,
+    sha256: String,
+    path: String,
+    mandatory: bool,
+    bytes: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    files: Vec<PinManifestFile>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PinManifestFile {
+    rel: String,
+    path: String,
+    sha256: String,
+    bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct MaterializedSkillInput {
+    name: String,
+    description: String,
+    mandatory: bool,
+    skill_md_bytes: Vec<u8>,
+    companion_files: Vec<(String, Vec<u8>)>,
+}
+
+/// Active per-turn `af skill mcp --pin-manifest` attachment with RAII cleanup of materialized files.
+#[derive(Debug)]
+pub struct ActiveSkillMcpSession {
+    pub attachment: SkillMcpAttachment,
+    pub manifest_path: PathBuf,
+    pub compact_index_section: String,
+    pub skill_count: usize,
+    pub mandatory_count: usize,
+    temp_dir: PathBuf,
+}
+
+impl Drop for ActiveSkillMcpSession {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+pub fn is_skill_mcp_class_b_off_values(afdesk: Option<&str>, af: Option<&str>) -> bool {
+    afdesk.is_some_and(|v| v.trim() == "1") || af.is_some_and(|v| v.trim() == "1")
+}
+
+pub fn is_skill_mcp_class_b_off() -> bool {
+    is_skill_mcp_class_b_off_values(
+        std::env::var(CLASS_B_OFF_ENV).ok().as_deref(),
+        std::env::var(AF_CLASS_B_OFF_ENV).ok().as_deref(),
+    )
+}
+
+pub fn is_valid_skill_mcp_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub fn is_safe_skill_rel_path(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains('\\')
+        || rel.contains('\0')
+        || rel.chars().any(is_disallowed_mcp_char)
+    {
+        return false;
+    }
+    rel.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn is_disallowed_mcp_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '<' | '>' | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+pub fn sanitize_mcp_description(raw: &str) -> String {
+    let redacted = af_redact::redact_sensitive_text_untruncated(raw);
+    if redacted != raw {
+        return REDACTED_DESCRIPTION.to_string();
+    }
+    let one_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if af_redact::redact_sensitive_text_untruncated(&one_line) != one_line {
+        return REDACTED_DESCRIPTION.to_string();
+    }
+    let cleaned: String = one_line
+        .chars()
+        .map(|c| if is_disallowed_mcp_char(c) { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.len() <= SKILL_MCP_DESCRIPTION_MAX_BYTES {
+        return cleaned;
+    }
+    let ellipsis = '…';
+    let budget = SKILL_MCP_DESCRIPTION_MAX_BYTES.saturating_sub(ellipsis.len_utf8());
+    let mut out = String::new();
+    for ch in cleaned.chars() {
+        if out.len() + ch.len_utf8() > budget {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push(ellipsis);
+    out
+}
+
+pub fn has_non_mandatory_auto_skill(resolution: &AutoSkillResolution) -> bool {
+    resolution
+        .skills
+        .iter()
+        .any(|skill| !is_mandatory_skill_for_task(&skill.id, resolution.task_kind))
+}
+
+pub fn format_skill_mcp_index_entry(
+    name: &str,
+    sha256: &str,
+    bytes: usize,
+    description: &str,
+    companion_files: &[(&str, usize)],
+) -> String {
+    let short_sha = sha256.strip_prefix("sha256:").unwrap_or(sha256);
+    let prefix12 = short_sha.get(..12).unwrap_or(short_sha);
+    let desc = sanitize_mcp_description(description);
+    let mut out = format!("<<<skill-mcp {name} {prefix12} {bytes}>>>\n");
+    if !desc.is_empty() {
+        out.push_str(&format!("description: {desc}\n"));
+    }
+    for (rel, fbytes) in companion_files {
+        if is_safe_skill_rel_path(rel) {
+            out.push_str(&format!("file {rel} {fbytes}\n"));
+        }
+    }
+    out
+}
+
+pub fn probe_af_supports_skill_mcp(af_bin: &Path) -> bool {
+    let Ok(canonical) = fs::canonicalize(af_bin) else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(&canonical) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let key = ProbeCacheKey {
+        path: canonical.clone(),
+        len: meta.len(),
+        mtime_nanos,
+    };
+    let cache = PROBE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&cached) = guard.get(&key)
+    {
+        return cached;
+    }
+    let supported = run_af_skill_mcp_probe(&canonical);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= PROBE_CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, supported);
+    }
+    supported
+}
+
+fn run_af_skill_mcp_probe(af_bin: &Path) -> bool {
+    let mut cmd = Command::new(af_bin);
+    cmd.args(["skill", "mcp", "--help"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for sensitive in [
+        "AFDESK_TOKEN",
+        "AFDESK_VAULT_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ] {
+        cmd.env_remove(sensitive);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let Ok(output) = child.wait_with_output() else {
+                    return false;
+                };
+                if !output.status.success() {
+                    return false;
+                }
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return stdout.contains("--pin-manifest") || stderr.contains("--pin-manifest");
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        create_private_dir(parent)?;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn write_claude_stdio_mcp_config(
+    dir: &Path,
+    server_name: &str,
+    command: &Path,
+    args: &[String],
+) -> std::io::Result<PathBuf> {
+    let path = dir.join("claude-skill-mcp.json");
+    let payload = json!({
+        "mcpServers": {
+            server_name: {
+                "type": "stdio",
+                "command": command.display().to_string(),
+                "args": args,
+            }
+        }
+    });
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    write_private_file(&path, &bytes)?;
+    fs::canonicalize(&path)
+}
+
+fn materialize_manifest_session(
+    data_dir: &Path,
+    af_bin: &Path,
+    provider: SupportedProvider,
+    skills: &[MaterializedSkillInput],
+    compact_index_section: String,
+) -> Option<ActiveSkillMcpSession> {
+    if skills.is_empty() {
+        return None;
+    }
+    let canonical_af = fs::canonicalize(af_bin).ok()?;
+    let tmp_root = data_dir.join("tmp");
+    create_private_dir(&tmp_root).ok()?;
+    let raw_dir = tmp_root.join(format!("af-skill-mcp-{}", Uuid::new_v4()));
+    create_private_dir(&raw_dir).ok()?;
+    let session_dir = match fs::canonicalize(&raw_dir) {
+        Ok(dir) => dir,
+        Err(_) => {
+            let _ = fs::remove_dir_all(&raw_dir);
+            return None;
+        }
+    };
+
+    let build_result: Result<ActiveSkillMcpSession, String> = (|| {
+        let mut manifest_skills = Vec::with_capacity(skills.len());
+        let mut mandatory_count = 0usize;
+        for skill in skills {
+            if !is_valid_skill_mcp_name(&skill.name) {
+                return Err(format!("invalid skill name {:?}", skill.name));
+            }
+            if skill.mandatory {
+                mandatory_count += 1;
+            }
+            let skill_dir = session_dir.join("skills").join(&skill.name);
+            let skill_md_path = skill_dir.join("SKILL.md");
+            write_private_file(&skill_md_path, &skill.skill_md_bytes)
+                .map_err(|e| format!("write SKILL.md: {e}"))?;
+            let canonical_skill_md = fs::canonicalize(&skill_md_path)
+                .map_err(|e| format!("canonicalize SKILL.md: {e}"))?;
+            let skill_md_sha = sha256_lower_hex(&skill.skill_md_bytes);
+
+            let mut manifest_files = Vec::new();
+            for (rel, bytes) in &skill.companion_files {
+                if rel == "SKILL.md" || !is_safe_skill_rel_path(rel) {
+                    continue;
+                }
+                let target = skill_dir.join(rel);
+                write_private_file(&target, bytes)
+                    .map_err(|e| format!("write companion {rel}: {e}"))?;
+                let canonical_target = fs::canonicalize(&target)
+                    .map_err(|e| format!("canonicalize companion {rel}: {e}"))?;
+                manifest_files.push(PinManifestFile {
+                    rel: rel.clone(),
+                    path: canonical_target.display().to_string(),
+                    sha256: sha256_lower_hex(bytes),
+                    bytes: bytes.len() as u64,
+                });
+            }
+
+            manifest_skills.push(PinManifestSkill {
+                name: skill.name.clone(),
+                description: sanitize_mcp_description(&skill.description),
+                sha256: skill_md_sha,
+                path: canonical_skill_md.display().to_string(),
+                mandatory: skill.mandatory,
+                bytes: skill.skill_md_bytes.len() as u64,
+                files: manifest_files,
+            });
+        }
+
+        let manifest = PinManifest {
+            schema: SKILL_MCP_PIN_MANIFEST_SCHEMA,
+            skills: manifest_skills,
+        };
+        let manifest_bytes =
+            serde_json::to_vec(&manifest).map_err(|e| format!("serialize manifest: {e}"))?;
+        let manifest_path_raw = session_dir.join("pin-manifest.json");
+        write_private_file(&manifest_path_raw, &manifest_bytes)
+            .map_err(|e| format!("write pin-manifest.json: {e}"))?;
+        let manifest_path = fs::canonicalize(&manifest_path_raw)
+            .map_err(|e| format!("canonicalize pin-manifest.json: {e}"))?;
+
+        let args = vec![
+            "skill".to_string(),
+            "mcp".to_string(),
+            "--pin-manifest".to_string(),
+            manifest_path.display().to_string(),
+        ];
+        let mcp_config_path = match provider {
+            SupportedProvider::Claude => Some(
+                write_claude_stdio_mcp_config(
+                    &session_dir,
+                    SKILL_MCP_SERVER_NAME,
+                    &canonical_af,
+                    &args,
+                )
+                .map_err(|e| format!("write claude mcp config: {e}"))?,
+            ),
+            SupportedProvider::Codex | SupportedProvider::Agy => None,
+        };
+
+        let attachment = SkillMcpAttachment {
+            server_name: SKILL_MCP_SERVER_NAME.to_string(),
+            command: canonical_af,
+            args,
+            allowed_tool_names: SKILL_MCP_TOOLS.iter().map(|s| (*s).to_string()).collect(),
+            mcp_config_path,
+        };
+        Ok(ActiveSkillMcpSession {
+            attachment,
+            manifest_path,
+            compact_index_section,
+            skill_count: skills.len(),
+            mandatory_count,
+            temp_dir: session_dir.clone(),
+        })
+    })();
+
+    match build_result {
+        Ok(session) => Some(session),
+        Err(_) => {
+            let _ = fs::remove_dir_all(&session_dir);
+            None
+        }
+    }
+}
+
+pub fn companion_files_for_embedded_release(id: &str, version: &str) -> Vec<(String, Vec<u8>)> {
+    let Ok(Some(release)) = find_reviewed_release(id, version) else {
+        return Vec::new();
+    };
+    release
+        .files
+        .iter()
+        .filter(|(rel, _)| *rel != "SKILL.md" && is_safe_skill_rel_path(rel))
+        .map(|(rel, bytes)| ((*rel).to_string(), bytes.to_vec()))
+        .collect()
+}
+
+pub fn maybe_prepare_session_skill_mcp_with_af_bin(
+    data_dir: &Path,
+    af_bin: &Path,
+    provider: SupportedProvider,
+    resolution: &AutoSkillResolution,
+    class_b_off: bool,
+) -> Option<ActiveSkillMcpSession> {
+    if class_b_off || !has_non_mandatory_auto_skill(resolution) {
+        return None;
+    }
+    if !probe_af_supports_skill_mcp(af_bin) {
+        return None;
+    }
+    let mut inputs = Vec::with_capacity(resolution.skills.len());
+    for skill in &resolution.skills {
+        let Ok(Some(release)) = find_reviewed_release(&skill.id, &skill.version) else {
+            return None;
+        };
+        let mandatory = is_mandatory_skill_for_task(&skill.id, resolution.task_kind);
+        let companion_files = release
+            .files
+            .iter()
+            .filter(|(rel, _)| *rel != "SKILL.md" && is_safe_skill_rel_path(rel))
+            .map(|(rel, bytes)| ((*rel).to_string(), bytes.to_vec()))
+            .collect();
+        inputs.push(MaterializedSkillInput {
+            name: skill.id.clone(),
+            description: skill.description.clone(),
+            mandatory,
+            skill_md_bytes: release.raw_skill_md.to_vec(),
+            companion_files,
+        });
+    }
+    materialize_manifest_session(data_dir, af_bin, provider, &inputs, String::new())
+}
+
+pub fn maybe_prepare_session_skill_mcp(
+    data_dir: &Path,
+    provider: SupportedProvider,
+    resolution: &AutoSkillResolution,
+) -> Option<ActiveSkillMcpSession> {
+    if is_skill_mcp_class_b_off() || !has_non_mandatory_auto_skill(resolution) {
+        return None;
+    }
+    let af_bin = resolve_af_executable(data_dir, None).ok()?;
+    maybe_prepare_session_skill_mcp_with_af_bin(data_dir, &af_bin, provider, resolution, false)
+}
+
+fn format_bot_pinned_skills_index(skills: &[MaterializedSkillInput]) -> String {
+    if skills.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("## Pinned Bot Skills (On-Demand MCP Catalog)\n");
+    out.push_str(SKILL_MCP_INDEX_RULE);
+    for skill in skills {
+        let sha = sha256_lower_hex(&skill.skill_md_bytes);
+        let companions: Vec<(&str, usize)> = skill
+            .companion_files
+            .iter()
+            .map(|(rel, bytes)| (rel.as_str(), bytes.len()))
+            .collect();
+        out.push_str(&format_skill_mcp_index_entry(
+            &skill.name,
+            &sha,
+            skill.skill_md_bytes.len(),
+            &skill.description,
+            &companions,
+        ));
+    }
+    out
+}
+
+pub async fn maybe_prepare_bot_skill_mcp_with_af_bin(
+    db: Arc<DeskDb>,
+    data_dir: PathBuf,
+    bot_id: &str,
+    af_bin: PathBuf,
+    provider: SupportedProvider,
+    class_b_off: bool,
+) -> Option<ActiveSkillMcpSession> {
+    if class_b_off {
+        return None;
+    }
+    let bid = bot_id.trim().to_string();
+    if bid.is_empty() {
+        return None;
+    }
+    let bots_root = data_dir.join("bots");
+    let resolved_inputs = run_db(&db, move |conn_db| {
+        let listed = conn_db.list_bot_skills(&bid)?;
+        let mut out = Vec::new();
+        for item in listed {
+            let Some(name) = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .or_else(|| item.get("skillId").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !is_valid_skill_mcp_name(name) {
+                continue;
+            }
+            let Ok(resolved) = conn_db.resolve_pinned_bot_skill_for_turn(&bid, &bots_root, name)
+            else {
+                return Ok(Vec::new());
+            };
+            let (skill_md_bytes, description, companion_files) = if let Some(binding) =
+                resolved.release_binding.as_ref()
+                && let Ok(Some(rel)) = find_reviewed_release(&binding.skill_id, &binding.version)
+            {
+                let companions = rel
+                    .files
+                    .iter()
+                    .filter(|(p, _)| *p != "SKILL.md" && is_safe_skill_rel_path(p))
+                    .map(|(p, b)| ((*p).to_string(), b.to_vec()))
+                    .collect();
+                (
+                    rel.raw_skill_md.to_vec(),
+                    rel.parsed.description.clone(),
+                    companions,
+                )
+            } else {
+                let raw = format!(
+                    "---\nname: {}\ndescription: \"Pinned bot skill {}\"\n---\n\n{}\n",
+                    resolved.name, resolved.name, resolved.instructions_md
+                );
+                (
+                    raw.into_bytes(),
+                    format!("Pinned bot skill {}", resolved.name),
+                    Vec::new(),
+                )
+            };
+            out.push(MaterializedSkillInput {
+                name: resolved.name,
+                description,
+                mandatory: false,
+                skill_md_bytes,
+                companion_files,
+            });
+        }
+        Ok(out)
+    })
+    .await
+    .ok()?;
+
+    if resolved_inputs.is_empty() {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || {
+        if !probe_af_supports_skill_mcp(&af_bin) {
+            return None;
+        }
+        let compact = format_bot_pinned_skills_index(&resolved_inputs);
+        materialize_manifest_session(&data_dir, &af_bin, provider, &resolved_inputs, compact)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+pub async fn maybe_prepare_bot_skill_mcp(
+    db: Arc<DeskDb>,
+    data_dir: PathBuf,
+    bot_id: &str,
+    provider: SupportedProvider,
+) -> Option<ActiveSkillMcpSession> {
+    if is_skill_mcp_class_b_off() {
+        return None;
+    }
+    let af_bin = resolve_af_executable(&data_dir, None).ok()?;
+    maybe_prepare_bot_skill_mcp_with_af_bin(db, data_dir, bot_id, af_bin, provider, false).await
+}
+
+pub fn auto_skill_task_kind_mandatory_flag(id: &str, task_kind: AutoSkillTaskKind) -> bool {
+    is_mandatory_skill_for_task(id, task_kind)
+}

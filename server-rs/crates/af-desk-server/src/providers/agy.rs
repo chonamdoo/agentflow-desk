@@ -221,6 +221,12 @@ impl TurnLauncher for AgyAdapter {
                 && request.permission.allows_session_work_items_mcp())
             .then(|| request.session_work_items_mcp.clone().map(Box::new))
             .flatten(),
+            skill_mcp: (matches!(
+                request.isolation,
+                IsolationScope::Session | IsolationScope::Bot
+            ) && request.permission.allows_skill_mcp(request.isolation))
+            .then(|| request.skill_mcp.clone().map(Box::new))
+            .flatten(),
             attachments: request.attachments.to_vec(),
             extra_readable_dirs: request.extra_readable_dirs.to_vec(),
         };

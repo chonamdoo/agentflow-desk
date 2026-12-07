@@ -364,6 +364,7 @@ pub fn build_headless_worker_argv_with_policy(
         routing: None,
         readonly_mcp: None,
         session_work_items_mcp: None,
+        skill_mcp: None,
         attachments: &[],
         extra_readable_dirs: &[],
         cwd: Some(worktree),

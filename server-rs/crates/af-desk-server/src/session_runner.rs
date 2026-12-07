@@ -1478,6 +1478,7 @@ pub fn try_build_cli_turn_invocation(
         routing: None,
         readonly_mcp: None,
         session_work_items_mcp: None,
+        skill_mcp: None,
         attachments: &[],
         extra_readable_dirs: &[],
         cwd: None,
@@ -4055,6 +4056,7 @@ pub struct PreparedSessionTurnContext {
     pub persist_loaded_receipt: bool,
     pub turn_context_delivery: Option<PendingTurnContextDelivery>,
     pub project_path: Option<PathBuf>,
+    pub skill_mcp: Option<Arc<crate::skill_mcp::ActiveSkillMcpSession>>,
 }
 
 impl PreparedSessionTurnContext {
@@ -4086,10 +4088,75 @@ pub async fn prepare_session_turn_context(
     .await
 }
 
-#[derive(Clone, Copy)]
+/// Prepares per-turn instructions, prompt reinforcement, and optional read-only `af skill mcp` attachment gated by `permission`.
+pub async fn prepare_session_turn_context_for_permission(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+    cwd: &str,
+    prompt: &str,
+    permission: ResolvedPermission,
+) -> PreparedSessionTurnContext {
+    prepare_session_turn_context_with_options(
+        db,
+        data_dir,
+        session,
+        cwd,
+        prompt,
+        chrono::Utc::now().date_naive(),
+        TurnContextResolveOptions {
+            dedup_turn_context: true,
+            auto_skills_class_b_off: is_class_b_auto_skills_disabled(),
+            skill_mcp_permission: Some(permission),
+            skill_mcp_af_bin_override: None,
+            skill_mcp_class_b_off: crate::skill_mcp::is_skill_mcp_class_b_off(),
+        },
+    )
+    .await
+}
+
+/// Configuration for deterministic `af skill mcp` attachment during session turn preparation.
+#[derive(Debug, Clone)]
+pub struct SkillMcpSessionOptions {
+    pub permission: ResolvedPermission,
+    pub af_bin_override: Option<PathBuf>,
+    pub class_b_off: bool,
+}
+
+/// Deterministic test seam for session turn preparation with explicit `af` binary path and Class B kill-switch state.
+pub async fn prepare_session_turn_context_with_skill_mcp_options(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+    cwd: &str,
+    prompt: &str,
+    skill_mcp: SkillMcpSessionOptions,
+) -> PreparedSessionTurnContext {
+    prepare_session_turn_context_with_options(
+        db,
+        data_dir,
+        session,
+        cwd,
+        prompt,
+        chrono::Utc::now().date_naive(),
+        TurnContextResolveOptions {
+            dedup_turn_context: false,
+            auto_skills_class_b_off: false,
+            skill_mcp_permission: Some(skill_mcp.permission),
+            skill_mcp_af_bin_override: skill_mcp.af_bin_override,
+            skill_mcp_class_b_off: skill_mcp.class_b_off,
+        },
+    )
+    .await
+}
+
+#[derive(Clone)]
 struct TurnContextResolveOptions {
     dedup_turn_context: bool,
     auto_skills_class_b_off: bool,
+    skill_mcp_permission: Option<ResolvedPermission>,
+    skill_mcp_af_bin_override: Option<PathBuf>,
+    skill_mcp_class_b_off: bool,
 }
 
 async fn prepare_session_turn_context_inner(
@@ -4111,6 +4178,9 @@ async fn prepare_session_turn_context_inner(
         TurnContextResolveOptions {
             dedup_turn_context,
             auto_skills_class_b_off: is_class_b_auto_skills_disabled(),
+            skill_mcp_permission: None,
+            skill_mcp_af_bin_override: None,
+            skill_mcp_class_b_off: crate::skill_mcp::is_skill_mcp_class_b_off(),
         },
     )
     .await
@@ -4133,6 +4203,7 @@ async fn prepare_session_turn_context_with_options(
             persist_loaded_receipt: false,
             turn_context_delivery: None,
             project_path: None,
+            skill_mcp: None,
         };
     };
     let inst_policy = official.descriptor().instructions;
@@ -4289,7 +4360,7 @@ async fn prepare_session_turn_context_with_options(
     };
 
     let project_path = project_meta.project_path;
-    let Some(injection) = auto_injection else {
+    let Some(mut injection) = auto_injection else {
         return PreparedSessionTurnContext {
             instructions: base_instructions,
             effective_prompt: assemble_session_turn_prompt(prompt, turn_context.as_deref(), None),
@@ -4297,7 +4368,55 @@ async fn prepare_session_turn_context_with_options(
             persist_loaded_receipt: false,
             turn_context_delivery,
             project_path,
+            skill_mcp: None,
         };
+    };
+
+    let skill_mcp = if options
+        .skill_mcp_permission
+        .is_some_and(|perm| perm.allows_skill_mcp(IsolationScope::Session))
+        && !options.auto_skills_class_b_off
+        && !options.skill_mcp_class_b_off
+        && crate::skill_mcp::has_non_mandatory_auto_skill(&injection.resolution)
+    {
+        let data_dir_for_mcp = data_dir.to_path_buf();
+        let resolution_for_mcp = injection.resolution.clone();
+        let af_override = options.skill_mcp_af_bin_override.clone();
+        let prepared_mcp = tokio::task::spawn_blocking(move || match af_override {
+            Some(af_bin) => crate::skill_mcp::maybe_prepare_session_skill_mcp_with_af_bin(
+                &data_dir_for_mcp,
+                &af_bin,
+                official,
+                &resolution_for_mcp,
+                false,
+            ),
+            None => crate::skill_mcp::maybe_prepare_session_skill_mcp(
+                &data_dir_for_mcp,
+                official,
+                &resolution_for_mcp,
+            ),
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(active) = prepared_mcp {
+            let (compact_section, _, _) =
+                crate::agent_instructions::format_auto_skills_mcp_compact_section(
+                    &injection.resolution,
+                    &injection.loaded_receipt,
+                    injection.resolution.byte_budget,
+                );
+            if !compact_section.is_empty() {
+                injection.prompt_section = compact_section;
+                Some(Arc::new(active))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     };
 
     let current_fp = skill_receipt_set_fingerprint(&injection.loaded_receipt);
@@ -4330,6 +4449,7 @@ async fn prepare_session_turn_context_with_options(
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
             project_path,
+            skill_mcp,
         };
     }
 
@@ -4341,6 +4461,7 @@ async fn prepare_session_turn_context_with_options(
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
             project_path,
+            skill_mcp,
         }
     } else {
         let needs_full_reinjection = turn_requires_full_resumed_skill_reinjection(
@@ -4367,6 +4488,7 @@ async fn prepare_session_turn_context_with_options(
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
             project_path,
+            skill_mcp,
         }
     }
 }
@@ -6002,9 +6124,17 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             emit_native_provider_limit: true,
         };
 
-        let prepared_turn =
-            prepare_session_turn_context(&db, &data_dir, &session, &preferred_cwd, &prompt).await;
+        let prepared_turn = prepare_session_turn_context_for_permission(
+            &db,
+            &data_dir,
+            &session,
+            &preferred_cwd,
+            &prompt,
+            permission,
+        )
+        .await;
         let prepared_project_path = prepared_turn.project_path.clone();
+        let session_skill_mcp = prepared_turn.skill_mcp.clone();
         let mut persist_loaded_receipt = prepared_turn.persist_loaded_receipt;
         let mut loaded_receipt = prepared_turn.loaded_receipt;
         let instructions = prepared_turn.instructions;
@@ -6116,6 +6246,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: session_work_items_mcp
+                .as_ref()
+                .map(|active| active.attachment.clone()),
+            skill_mcp: session_skill_mcp
                 .as_ref()
                 .map(|active| active.attachment.clone()),
             attachments: &attachments,
@@ -6306,6 +6439,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 session_work_items_mcp: session_work_items_mcp
                     .as_ref()
                     .map(|active| active.attachment.clone()),
+                skill_mcp: session_skill_mcp
+                    .as_ref()
+                    .map(|active| active.attachment.clone()),
                 attachments: &attachments,
                 extra_readable_dirs: &extra_readable_dirs,
                 cwd: Some(cli.cwd.as_path()),
@@ -6398,6 +6534,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: session_work_items_mcp
+                    .as_ref()
+                    .map(|active| active.attachment.clone()),
+                skill_mcp: session_skill_mcp
                     .as_ref()
                     .map(|active| active.attachment.clone()),
                 attachments: &attachments,
@@ -7199,14 +7338,16 @@ async fn run_session_account_failover(
             };
         *resolved_account_id = next_resolved_id;
 
-        let prepared = prepare_session_turn_context(
+        let prepared = prepare_session_turn_context_for_permission(
             ctx.db,
             ctx.data_dir,
             session,
             ctx.preferred_cwd,
             ctx.prompt,
+            ctx.permission,
         )
         .await;
+        let backup_skill_mcp = prepared.skill_mcp.clone();
         let backup_prefix_sha256 = compute_static_prefix_sha256(prepared.instructions.as_deref());
         let (work_items_block, backup_work_items_delivery) =
             crate::work_items::build_open_work_items_block(
@@ -7254,6 +7395,9 @@ async fn run_session_account_failover(
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: mcp.as_ref().map(|active| active.attachment.clone()),
+            skill_mcp: backup_skill_mcp
+                .as_ref()
+                .map(|active| active.attachment.clone()),
             attachments: ctx.attachments,
             extra_readable_dirs: ctx.extra_readable_dirs,
             cwd: Some(ctx.cli.cwd.as_path()),
@@ -8355,6 +8499,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                skill_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
@@ -8442,6 +8587,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                skill_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
@@ -8580,6 +8726,7 @@ done
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                skill_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
@@ -8701,6 +8848,7 @@ done
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                skill_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
@@ -8754,6 +8902,7 @@ done
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                skill_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
@@ -9615,6 +9764,7 @@ exit 0\n",
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                skill_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
@@ -10514,6 +10664,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                skill_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
@@ -10542,6 +10693,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                skill_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
@@ -12926,6 +13078,9 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 super::TurnContextResolveOptions {
                     dedup_turn_context: true,
                     auto_skills_class_b_off: false,
+                    skill_mcp_permission: None,
+                    skill_mcp_af_bin_override: None,
+                    skill_mcp_class_b_off: false,
                 },
             )
             .await;
@@ -12954,6 +13109,9 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 super::TurnContextResolveOptions {
                     dedup_turn_context: true,
                     auto_skills_class_b_off: true,
+                    skill_mcp_permission: None,
+                    skill_mcp_af_bin_override: None,
+                    skill_mcp_class_b_off: true,
                 },
             )
             .await;
