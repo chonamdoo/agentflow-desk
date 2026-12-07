@@ -127,10 +127,14 @@ pub(crate) fn extract_rust_block_calls(
     source_file: &str,
     consts: &BTreeMap<String, Vec<String>>,
     block: &syn::Block,
-) -> Vec<ClientHttpCall> {
+) -> Vec<(ClientHttpCall, usize)> {
     let mut fn_visitor = RustFnVisitor::new(source_file, consts);
     fn_visitor.visit_block(block);
-    fn_visitor.calls
+    fn_visitor
+        .calls
+        .into_iter()
+        .zip(fn_visitor.call_cols)
+        .collect()
 }
 
 pub(crate) fn collect_rust_consts(items: &[Item]) -> BTreeMap<String, Vec<String>> {
@@ -204,6 +208,8 @@ struct RustFnVisitor {
     segs_aliases: BTreeMap<String, String>,
     scope_stack: Vec<ScopeFrame>,
     calls: Vec<ClientHttpCall>,
+    call_cols: Vec<usize>,
+    cur_col: usize,
 }
 
 impl RustFnVisitor {
@@ -215,6 +221,8 @@ impl RustFnVisitor {
             segs_aliases: BTreeMap::new(),
             scope_stack: Vec::new(),
             calls: Vec::new(),
+            call_cols: Vec::new(),
+            cur_col: 0,
         }
     }
 
@@ -309,6 +317,7 @@ impl RustFnVisitor {
                         source_file: self.source_file.clone(),
                         line,
                     });
+                    self.call_cols.push(self.cur_col);
                 }
             }
         }
@@ -950,11 +959,13 @@ impl<'ast> Visit<'ast> for RustFnVisitor {
     }
 
     fn visit_expr_method_call(&mut self, mc: &'ast ExprMethodCall) {
+        self.cur_col = mc.span().start().column;
         self.inspect_send_call(mc);
         visit::visit_expr_method_call(self, mc);
     }
 
     fn visit_expr_call(&mut self, ec: &'ast ExprCall) {
+        self.cur_col = ec.span().start().column;
         if let Expr::Path(ep) = ec.func.as_ref()
             && ep
                 .path

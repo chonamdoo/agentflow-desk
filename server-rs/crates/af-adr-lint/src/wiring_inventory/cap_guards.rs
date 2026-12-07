@@ -5,18 +5,15 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::token::Comma;
 use syn::visit::{self, Visit};
-use syn::{Expr, ExprCall, ExprIf, ExprMatch, ExprMethodCall, Item, Lit, Pat, Stmt};
+use syn::{
+    Expr, ExprAssign, ExprCall, ExprClosure, ExprIf, ExprMatch, ExprMethodCall, Item, Lit, Pat,
+    Stmt,
+};
 
 use super::rust_extract::{
     collect_rust_consts, extract_pat_ident, extract_rust_block_calls, has_test_or_cfg_test_attr,
 };
-use super::web_extract::{
-    Delims, WebTok, WebTokKind, call_open_after_callee, extract_web_calls, find_fn_body_brace,
-    find_top_level_stop, find_top_level_ternary, is_member_dot, is_prop_access, matching_delim,
-    parse_arrow_fn, skip_type_ann, split_top_level, strip_outer_parens_and_ts, tok_ident,
-    tok_punct, tokenize_web_source,
-};
-use super::{ClientHttpCall, collect_repo_sources, is_skipped_rust_path, is_skipped_web_path};
+use super::{ClientHttpCall, collect_repo_sources, is_skipped_rust_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum UnavailableUiBehavior {
@@ -80,23 +77,22 @@ impl CapabilityGuardAudit {
     }
 
     pub fn guard_bindings(&self) -> Vec<CapabilityGuardBinding> {
-        let mut out = Vec::new();
+        let mut out = vec![];
         for r in &self.entry_reports {
-            if r.guarded
-                && let Some(ui_behavior) = r.ui_behavior
-            {
-                let e = &r.entry;
-                out.push(CapabilityGuardBinding {
-                    client: e.client.clone(),
-                    source_file: e.source_file.clone(),
-                    entry_symbol: e.entry_symbol.clone(),
-                    method: e.method.clone(),
-                    path: e.path.clone(),
-                    cap_id: r.cap_id.clone(),
-                    ui_behavior,
-                    line: e.line,
-                });
-            }
+            let Some(ui_behavior) = r.guarded.then_some(r.ui_behavior).flatten() else {
+                continue;
+            };
+            let e = &r.entry;
+            out.push(CapabilityGuardBinding {
+                client: e.client.clone(),
+                source_file: e.source_file.clone(),
+                entry_symbol: e.entry_symbol.clone(),
+                method: e.method.clone(),
+                path: e.path.clone(),
+                cap_id: r.cap_id.clone(),
+                ui_behavior,
+                line: e.line,
+            });
         }
         out
     }
@@ -104,7 +100,7 @@ impl CapabilityGuardAudit {
 
 pub fn capability_enum_variant(cap_id: &str) -> String {
     let mut out = String::new();
-    for p in cap_id.split(['.', '_']).filter(|p| !p.is_empty()) {
+    for p in cap_id.split(['.', '_']) {
         let mut c = p.chars();
         if let Some(f) = c.next() {
             out.push(f.to_ascii_uppercase());
@@ -113,6 +109,9 @@ pub fn capability_enum_variant(cap_id: &str) -> String {
     }
     out
 }
+
+use GuardViolationReason::{MissingGuard, MissingUnavailableUiBehavior, NoEntryPointsFound};
+use UnavailableUiBehavior::{Disabled, Hidden};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum CapRef {
@@ -129,75 +128,91 @@ impl CapRef {
     }
 }
 
+type Beh = Option<UnavailableUiBehavior>;
+type Claim = (CapRef, Beh);
+type Site = (usize, CallTarget, Vec<Claim>);
+type FnKey = (String, String);
+type Edge<'a> = (&'a str, &'a str, &'a Site);
+type EpPaths = BTreeMap<(String, String, usize), (EntryPointCall, Vec<Vec<Claim>>)>;
+
 #[derive(Debug, Clone)]
 enum CapVal {
-    Bool(CapRef, bool),
+    Bool(Vec<CapRef>, Vec<CapRef>),
     State(CapRef),
 }
 
+fn push_uniq(dst: &mut Vec<CapRef>, src: Vec<CapRef>) {
+    for x in src {
+        if !dst.contains(&x) {
+            dst.push(x);
+        }
+    }
+}
+
+fn with_beh(caps: Vec<CapRef>, beh: Beh) -> Vec<Claim> {
+    caps.into_iter().map(|c| (c, beh)).collect()
+}
+
 impl CapVal {
-    fn comb(or: bool, l: Option<Self>, r: Option<Self>) -> Option<Self> {
-        match (l, r) {
-            (Some(Self::Bool(c, b)), _) | (_, Some(Self::Bool(c, b))) if b != or => {
-                Some(Self::Bool(c, b))
-            }
-            (Some(Self::Bool(a, ba)), Some(Self::Bool(b, bb))) if a == b && ba == bb => {
-                Some(Self::Bool(a, ba))
-            }
-            _ => None,
+    fn single(c: CapRef, avail: bool) -> Self {
+        if avail {
+            Self::Bool(vec![c], vec![])
+        } else {
+            Self::Bool(vec![], vec![c])
         }
     }
-
-    fn claims(
-        val: Option<Self>,
-        behavior: Option<UnavailableUiBehavior>,
-    ) -> (Option<GuardClaim>, Option<GuardClaim>) {
-        match val {
-            Some(Self::Bool(cap, true)) => (Some(GuardClaim { cap, behavior }), None),
-            Some(Self::Bool(cap, false)) => (None, Some(GuardClaim { cap, behavior })),
-            _ => (None, None),
+    fn not(v: Option<Self>) -> Option<Self> {
+        match v? {
+            Self::Bool(p, n) => Some(Self::Bool(n, p)),
+            Self::State(_) => None,
         }
+    }
+    fn pair(v: Option<Self>) -> (Vec<CapRef>, Vec<CapRef>) {
+        match v {
+            Some(Self::Bool(p, n)) => (p, n),
+            _ => (vec![], vec![]),
+        }
+    }
+    fn comb(is_or: bool, l: Option<Self>, r: Option<Self>) -> Option<Self> {
+        if l.is_none() && r.is_none() {
+            return None;
+        }
+        let ((mut lp, mut ln), (rp, rn)) = (Self::pair(l), Self::pair(r));
+        if is_or {
+            lp.retain(|x| rp.contains(x));
+            push_uniq(&mut ln, rn);
+        } else {
+            push_uniq(&mut lp, rp);
+            ln.retain(|x| rn.contains(x));
+        }
+        (!lp.is_empty() || !ln.is_empty()).then_some(Self::Bool(lp, ln))
+    }
+    fn claims(v: Option<Self>, b: Beh) -> (Vec<Claim>, Vec<Claim>) {
+        let (p, n) = Self::pair(v);
+        (with_beh(p, b), with_beh(n, b))
     }
 }
 
-fn disabled_claim(name: &str, val: Option<CapVal>) -> Option<GuardClaim> {
-    let cap = match (name, val) {
-        ("disabled" | "aria-disabled", Some(CapVal::Bool(c, false)))
-        | ("enabled", Some(CapVal::Bool(c, true))) => c,
-        _ => return None,
+fn disabled_claims(name: &str, val: Option<CapVal>) -> Vec<Claim> {
+    let (p, n) = CapVal::pair(val);
+    let caps = match name {
+        "disabled" | "aria-disabled" => n,
+        "enabled" => p,
+        _ => vec![],
     };
-    Some(GuardClaim {
-        cap,
-        behavior: Some(UnavailableUiBehavior::Disabled),
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct GuardClaim {
-    cap: CapRef,
-    behavior: Option<UnavailableUiBehavior>,
-}
-
-#[derive(Debug, Clone)]
-struct CallSite {
-    line: usize,
-    target: CallTarget,
-    guards: Vec<GuardClaim>,
+    with_beh(caps, Some(Disabled))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CallTarget {
-    Http { method: String, path: String },
-    Fn { file: String, sym: String },
+    Http(String, String),
+    Fn(String, String, bool),
 }
-
-type FnKey = (String, String);
-type Edge<'a> = (&'a str, &'a str, &'a CallSite);
 
 #[derive(Debug, Clone, Default)]
 pub struct ClientGuardInventory {
-    rust_fns: BTreeMap<FnKey, Vec<CallSite>>,
-    web_fns: BTreeMap<FnKey, Vec<CallSite>>,
+    rust_fns: BTreeMap<FnKey, Vec<Site>>,
+    rust_terminals: BTreeSet<FnKey>,
 }
 
 pub fn collect_repo_guard_inventory(repo_root: &Path) -> Result<ClientGuardInventory, String> {
@@ -205,13 +220,7 @@ pub fn collect_repo_guard_inventory(repo_root: &Path) -> Result<ClientGuardInven
         "experiments/desk-gpui/crates/desk-protocol/src",
         "experiments/desk-gpui/crates/desk-gpui/src",
     ];
-    let mut files = collect_repo_sources(repo_root, &rs, &["rs"], is_skipped_rust_path)?;
-    files.extend(collect_repo_sources(
-        repo_root,
-        &["app/apps/web/src"],
-        &["ts", "tsx"],
-        is_skipped_web_path,
-    )?);
+    let files = collect_repo_sources(repo_root, &rs, &["rs"], is_skipped_rust_path)?;
     ClientGuardInventory::from_sources(&files)
 }
 
@@ -231,66 +240,66 @@ pub fn verify_unavailable_ui_guards(
     ClientGuardInventory::from_sources(files)?.verify_guarded(client, method, path, cap_id)
 }
 
-fn walk<'a>(
-    callers: &BTreeMap<(&'a str, &'a str), Vec<Edge<'a>>>,
-    req: (&str, &str, &str),
-    node: (&'a str, &'a str, usize),
-    acc: Vec<GuardClaim>,
-    visited: &mut BTreeSet<(&'a str, &'a str)>,
-    out: &mut Vec<(EntryPointCall, Vec<GuardClaim>)>,
-) {
-    let (file, sym, line) = node;
-    if visited.len() > 16 || !visited.insert((file, sym)) {
-        return;
-    }
-    let key = if req.0 == "gpui" {
-        ("", sym)
-    } else {
-        (file, sym)
-    };
-    let mut edges = callers.get(&key).cloned().unwrap_or_default();
-    if req.0 == "gpui"
-        && let Some((_, s)) = sym.rsplit_once("::")
-        && let Some(ex) = callers.get(&("", s))
-    {
-        edges.extend(ex.iter().copied());
-    }
-    let mut stepped = false;
-    for (cf, cs, site) in edges {
-        if !visited.contains(&(cf, cs)) {
-            stepped = true;
-            let mut next = acc.clone();
-            next.extend(site.guards.iter().cloned());
-            walk(callers, req, (cf, cs, site.line), next, visited, out);
+struct Walk<'a> {
+    callers: &'a BTreeMap<(&'a str, &'a str), Vec<Edge<'a>>>,
+    terminals: &'a BTreeSet<FnKey>,
+    req: (&'a str, &'a str, &'a str),
+    visited: BTreeSet<(&'a str, &'a str)>,
+    out: Vec<(EntryPointCall, Vec<Claim>)>,
+}
+
+impl<'a> Walk<'a> {
+    fn step(&mut self, file: &'a str, sym: &'a str, line: usize, acc: Vec<Claim>) {
+        if !self.visited.insert((file, sym)) {
+            return;
         }
+        let gpui = self.req.0 == "gpui";
+        let (mut seen, mut stepped) = (BTreeSet::new(), false);
+        if self.visited.len() <= 16
+            && !(gpui && self.terminals.contains(&(file.into(), sym.into())))
+        {
+            let k1 = if gpui { ("", sym) } else { (file, sym) };
+            let k2 = gpui
+                .then(|| sym.rsplit_once("::").map(|(_, s)| s))
+                .flatten()
+                .filter(|s| !is_bare_trait(s))
+                .map(|s| ("", s));
+            for k in [Some(k1), k2].into_iter().flatten() {
+                for &(cf, cs, site) in self.callers.get(&k).into_iter().flatten() {
+                    if seen.insert((cf, cs, site.0)) && !self.visited.contains(&(cf, cs)) {
+                        stepped = true;
+                        let mut next = acc.clone();
+                        next.extend(site.2.iter().cloned());
+                        self.step(cf, cs, site.0, next);
+                    }
+                }
+            }
+        }
+        if !stepped {
+            let ep = EntryPointCall {
+                client: self.req.0.into(),
+                source_file: file.into(),
+                entry_symbol: sym.into(),
+                method: self.req.1.into(),
+                path: self.req.2.into(),
+                line,
+            };
+            self.out.push((ep, acc));
+        }
+        self.visited.remove(&(file, sym));
     }
-    if !stepped {
-        let ep = EntryPointCall {
-            client: req.0.into(),
-            source_file: file.into(),
-            entry_symbol: sym.into(),
-            method: req.1.into(),
-            path: req.2.into(),
-            line,
-        };
-        out.push((ep, acc));
-    }
-    visited.remove(&(file, sym));
+}
+
+fn is_bare_trait(s: &str) -> bool {
+    matches!(s, "render" | "fmt" | "default" | "drop")
 }
 
 impl ClientGuardInventory {
     pub fn from_sources(files: &BTreeMap<String, String>) -> Result<Self, String> {
         let mut inv = Self::default();
-        let all: BTreeSet<String> = files.keys().cloned().collect();
         for (rel, src) in files {
             if rel.ends_with(".rs") && !is_skipped_rust_path(rel) {
                 analyze_rust_file(src, rel, &mut inv)?;
-            } else if [".ts", ".tsx", ".js", ".jsx"]
-                .iter()
-                .any(|e| rel.ends_with(e))
-                && !is_skipped_web_path(rel)
-            {
-                analyze_web_file(src, rel, &all, &mut inv)?;
             }
         }
         Ok(inv)
@@ -300,6 +309,8 @@ impl ClientGuardInventory {
         self.resolve_paths(client, method, path)
             .into_iter()
             .map(|(e, _)| e)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect()
     }
 
@@ -321,32 +332,43 @@ impl ClientGuardInventory {
         path: &str,
         cap_id: &str,
     ) -> CapabilityGuardAudit {
-        let mut by_ep: BTreeMap<(String, String, usize), (EntryPointCall, Vec<GuardClaim>)> =
-            BTreeMap::new();
+        let mut by_ep: EpPaths = BTreeMap::new();
         for (e, claims) in self.resolve_paths(client, method, path) {
-            let k = (e.source_file.clone(), e.entry_symbol.clone(), e.line);
-            by_ep.entry(k).or_insert((e, Vec::new())).1.extend(claims);
+            by_ep
+                .entry((e.source_file.clone(), e.entry_symbol.clone(), e.line))
+                .or_insert((e, vec![]))
+                .1
+                .push(claims);
         }
-        let missing_reason = by_ep
-            .is_empty()
-            .then_some(GuardViolationReason::NoEntryPointsFound);
-        let mut entry_reports = Vec::new();
-        for (entry, claims) in by_ep.into_values() {
-            let (mut matched, mut ui_behavior) = (false, None);
-            for c in claims.iter().filter(|c| c.cap.matches(cap_id)) {
-                matched = true;
-                ui_behavior = ui_behavior.or(c.behavior);
+        let missing_reason = by_ep.is_empty().then_some(NoEntryPointsFound);
+        let mut entry_reports = vec![];
+        for (entry, paths) in by_ep.into_values() {
+            let (mut miss_cap, mut miss_ui, mut beh) = (false, false, None);
+            for claims in &paths {
+                let (mut found, mut path_beh) = (false, None);
+                for c in claims {
+                    if c.0.matches(cap_id) {
+                        found = true;
+                        path_beh = path_beh.or(c.1);
+                    }
+                }
+                if !found {
+                    miss_cap = true;
+                } else if let Some(b) = path_beh {
+                    beh = beh.or(Some(b));
+                } else {
+                    miss_ui = true;
+                }
             }
-            let violation = match (ui_behavior.is_some(), matched) {
-                (true, _) => None,
-                (false, false) => Some(GuardViolationReason::MissingGuard),
-                (false, true) => Some(GuardViolationReason::MissingUnavailableUiBehavior),
-            };
+            let violation = miss_cap
+                .then_some(MissingGuard)
+                .or_else(|| miss_ui.then_some(MissingUnavailableUiBehavior));
+            let guarded = violation.is_none() && beh.is_some();
             entry_reports.push(EntryPointGuardReport {
                 entry,
                 cap_id: cap_id.into(),
-                guarded: ui_behavior.is_some(),
-                ui_behavior,
+                guarded,
+                ui_behavior: guarded.then_some(beh).flatten(),
                 violation,
             });
         }
@@ -371,27 +393,28 @@ impl ClientGuardInventory {
         if audit.is_guarded() {
             return Ok(audit);
         }
-        if let Some(r) = audit.missing_reason {
-            return Err(format!(
-                "unguarded capability {cap_id} for {client} {method} {path}: {r:?}"
-            ));
+        let mut parts = vec![];
+        for r in &audit.entry_reports {
+            if !r.guarded {
+                parts.push(format!(
+                    "{}:{}#{} ({:?})",
+                    r.entry.source_file,
+                    r.entry.line,
+                    r.entry.entry_symbol,
+                    r.violation.unwrap_or(MissingGuard)
+                ));
+            }
         }
-        let mut parts = Vec::new();
-        for r in audit.entry_reports.iter().filter(|r| !r.guarded) {
-            let v = r.violation.unwrap_or(GuardViolationReason::MissingGuard);
-            parts.push(format!(
-                "{}:{}#{} ({v:?})",
-                r.entry.source_file, r.entry.line, r.entry.entry_symbol
-            ));
-        }
+        let details = audit
+            .missing_reason
+            .map_or_else(|| parts.join(", "), |r| format!("{r:?}"));
         Err(format!(
-            "unguarded capability {cap_id} for {client} {method} {path}: {}",
-            parts.join(", ")
+            "unguarded capability {cap_id} for {client} {method} {path}: {details}"
         ))
     }
 
-    pub fn check_all(&self, requirements: &[(&str, &str, &str, &str)]) -> Result<(), String> {
-        let errs: Vec<_> = requirements
+    pub fn check_all(&self, reqs: &[(&str, &str, &str, &str)]) -> Result<(), String> {
+        let errs: Vec<_> = reqs
             .iter()
             .filter_map(|&(c, m, p, cap)| self.verify_guarded(c, m, p, cap).err())
             .collect();
@@ -407,61 +430,76 @@ impl ClientGuardInventory {
         client: &str,
         method: &str,
         path: &str,
-    ) -> Vec<(EntryPointCall, Vec<GuardClaim>)> {
-        let Some(src_fns) = (match client {
-            "gpui" => Some(&self.rust_fns),
-            "web" => Some(&self.web_fns),
-            _ => None,
-        }) else {
-            return Vec::new();
+    ) -> Vec<(EntryPointCall, Vec<Claim>)> {
+        let src_fns = match client {
+            "gpui" => &self.rust_fns,
+            _ => return vec![],
         };
-        let (mut callers, mut roots) = (BTreeMap::<(&str, &str), Vec<Edge>>::new(), Vec::new());
+        let mut callers: BTreeMap<(&str, &str), Vec<Edge<'_>>> = BTreeMap::new();
+        let mut roots = vec![];
         for ((f, sym), sites) in src_fns {
             for site in sites {
-                match &site.target {
-                    CallTarget::Http { method: m, path: p } if m == method && p == path => {
+                match &site.1 {
+                    CallTarget::Http(m, p) if m == method && p == path => {
                         roots.push((f.as_str(), sym.as_str(), site))
                     }
-                    CallTarget::Fn { file, sym: cs } => {
+                    CallTarget::Fn(file, cs, bare) => {
                         callers.entry((file, cs)).or_default().push((f, sym, site));
-                        if file.is_empty()
+                        if *bare
+                            && file.is_empty()
                             && let Some((_, s)) = cs.rsplit_once("::")
+                            && !is_bare_trait(s)
                         {
                             callers.entry(("", s)).or_default().push((f, sym, site));
                         }
                     }
-                    CallTarget::Http { .. } => {}
+                    CallTarget::Http(..) => {}
                 }
             }
         }
-        let (mut visited, mut out) = (BTreeSet::new(), Vec::new());
+        let mut w = Walk {
+            callers: &callers,
+            terminals: &self.rust_terminals,
+            req: (client, method, path),
+            visited: BTreeSet::new(),
+            out: vec![],
+        };
         for (f, sym, site) in roots {
-            walk(
-                &callers,
-                (client, method, path),
-                (f, sym, site.line),
-                site.guards.clone(),
-                &mut visited,
-                &mut out,
-            );
+            w.step(f, sym, site.0, site.2.clone());
         }
-        out
+        w.out
+    }
+}
+
+fn add_sites(map: &mut BTreeMap<FnKey, Vec<Site>>, file: &str, sym: String, sites: Vec<Site>) {
+    map.entry((file.into(), sym)).or_default().extend(sites);
+}
+
+fn scope_assign(
+    scopes: &mut [BTreeMap<String, Option<CapVal>>],
+    name: String,
+    val: Option<CapVal>,
+) {
+    if let Some(slot) = scopes.iter_mut().rev().find_map(|s| s.get_mut(&name)) {
+        *slot = val;
+    } else if let Some(top) = scopes.last_mut() {
+        top.insert(name, val);
     }
 }
 
 #[derive(Default)]
 struct Tracker {
-    http: BTreeMap<usize, Vec<ClientHttpCall>>,
-    active: Vec<GuardClaim>,
+    http: BTreeMap<(usize, usize), Vec<ClientHttpCall>>,
+    active: Vec<Claim>,
     in_handler: bool,
-    sites: Vec<CallSite>,
+    sites: Vec<Site>,
 }
 
 impl Tracker {
-    fn new(calls: Vec<ClientHttpCall>, in_handler: bool) -> Self {
-        let mut http: BTreeMap<usize, Vec<ClientHttpCall>> = BTreeMap::new();
-        for c in calls {
-            http.entry(c.line).or_default().push(c);
+    fn new(calls: Vec<(ClientHttpCall, (usize, usize))>, in_handler: bool) -> Self {
+        let mut http: BTreeMap<(usize, usize), Vec<ClientHttpCall>> = BTreeMap::new();
+        for (c, k) in calls {
+            http.entry(k).or_default().push(c);
         }
         Self {
             http,
@@ -469,121 +507,193 @@ impl Tracker {
             ..Default::default()
         }
     }
-
-    fn hide(&self) -> Option<UnavailableUiBehavior> {
-        (!self.in_handler).then_some(UnavailableUiBehavior::Hidden)
+    fn hide(&self) -> Beh {
+        (!self.in_handler).then_some(Hidden)
     }
-
-    fn push(&mut self, claim: Option<GuardClaim>) -> usize {
+    fn push(&mut self, claims: Vec<Claim>) -> usize {
         let s = self.active.len();
-        self.active.extend(claim);
+        self.active.extend(claims);
         s
     }
-
-    fn emit(&mut self, line: usize, target: CallTarget) {
-        self.sites.push(CallSite {
-            line,
-            target,
-            guards: self.active.clone(),
-        });
+    fn emit(&mut self, line: usize, t: CallTarget) {
+        self.sites.push((line, t, self.active.clone()));
     }
-
-    fn emit_http(&mut self, c: ClientHttpCall) {
-        self.emit(
-            c.line,
-            CallTarget::Http {
-                method: c.method,
-                path: c.path,
-            },
-        );
-    }
-
-    fn take_http(&mut self, line: usize) {
-        for c in self.http.remove(&line).unwrap_or_default() {
-            self.emit_http(c);
+    fn take_http(&mut self, key: (usize, usize)) {
+        for c in self.http.remove(&key).unwrap_or_default() {
+            self.emit(c.line, CallTarget::Http(c.method, c.path));
         }
     }
-
-    fn finish(&mut self) -> Vec<CallSite> {
+    fn start_sub(&mut self) -> (Vec<Site>, bool) {
+        (
+            std::mem::take(&mut self.sites),
+            std::mem::replace(&mut self.in_handler, true),
+        )
+    }
+    fn end_sub(&mut self, prev: (Vec<Site>, bool)) -> Vec<Site> {
+        self.in_handler = prev.1;
+        std::mem::replace(&mut self.sites, prev.0)
+    }
+    fn finish(&mut self) -> Vec<Site> {
         self.active.clear();
         for c in std::mem::take(&mut self.http).into_values().flatten() {
-            self.emit_http(c);
+            self.emit(c.line, CallTarget::Http(c.method, c.path));
         }
         std::mem::take(&mut self.sites)
     }
 }
 
-fn analyze_rust_file(
-    src: &str,
-    source_file: &str,
-    inv: &mut ClientGuardInventory,
-) -> Result<(), String> {
-    let file = syn::parse_file(src).map_err(|e| format!("parse {source_file}: {e}"))?;
+fn analyze_rust_file(src: &str, sf: &str, inv: &mut ClientGuardInventory) -> Result<(), String> {
+    let file = syn::parse_file(src).map_err(|e| format!("parse {sf}: {e}"))?;
     let consts = collect_rust_consts(&file.items);
     RsFileV {
-        file: source_file.into(),
+        file: sf.into(),
         consts,
-        prefix: Vec::new(),
+        fields: BTreeMap::new(),
+        prefix: vec![],
         inv,
     }
     .visit_file(&file);
     Ok(())
 }
 
+fn field_type_ident(ty: &syn::Type) -> Option<String> {
+    match ty {
+        syn::Type::Path(tp) => {
+            let seg = tp.path.segments.last()?;
+            let id = seg.ident.to_string();
+            if matches!(
+                id.as_str(),
+                "Option" | "Arc" | "Rc" | "Box" | "Mutex" | "Entity"
+            ) && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+                && let Some(syn::GenericArgument::Type(inner)) = ab.args.first()
+            {
+                return field_type_ident(inner);
+            }
+            Some(id)
+        }
+        syn::Type::Reference(tr) => field_type_ident(&tr.elem),
+        _ => None,
+    }
+}
+
+fn sig_is_ui(sig: &syn::Signature, is_render: bool) -> bool {
+    if is_render {
+        return true;
+    }
+    let syn::ReturnType::Type(_, ty) = &sig.output else {
+        return false;
+    };
+    let out = match ty.as_ref() {
+        syn::Type::Path(tp) => last_ident(&tp.path).unwrap_or_default(),
+        syn::Type::ImplTrait(it) => it
+            .bounds
+            .iter()
+            .filter_map(|b| match b {
+                syn::TypeParamBound::Trait(t) => last_ident(&t.path),
+                _ => None,
+            })
+            .collect(),
+        _ => String::new(),
+    };
+    ["IntoElement", "AnyElement", "Div", "Stateful"]
+        .iter()
+        .any(|k| out.contains(k))
+}
+
 struct RsFileV<'a> {
     file: String,
     consts: BTreeMap<String, Vec<String>>,
+    fields: BTreeMap<(String, String), String>,
     prefix: Vec<String>,
     inv: &'a mut ClientGuardInventory,
 }
 
 impl RsFileV<'_> {
-    fn scan_fn(&mut self, name: &str, block: &syn::Block) {
-        let sym = if self.prefix.is_empty() {
-            name.into()
+    fn scan_fn(
+        &mut self,
+        ty: Option<&str>,
+        name: &str,
+        sig: &syn::Signature,
+        block: &syn::Block,
+        is_render: bool,
+    ) {
+        let pfx = if self.prefix.is_empty() {
+            String::new()
         } else {
-            format!("{}::{name}", self.prefix.join("::"))
+            format!("{}::", self.prefix.join("::"))
         };
-        let tail = sym.rsplit("::").next().unwrap_or(&sym);
-        let calls = extract_rust_block_calls(&self.file, &self.consts, block);
+        let sym = ty.map_or_else(|| format!("{pfx}{name}"), |t| format!("{pfx}{t}::{name}"));
+        if is_render && name == "render" {
+            self.inv
+                .rust_terminals
+                .insert((self.file.clone(), sym.clone()));
+        }
+        let calls = extract_rust_block_calls(&self.file, &self.consts, block)
+            .into_iter()
+            .map(|(c, col)| {
+                let l = c.line;
+                (c, (l, col))
+            })
+            .collect();
         let mut v = RsFnV {
-            tr: Tracker::new(
-                calls,
-                tail.starts_with("on_") || tail.starts_with("handle_"),
-            ),
+            tr: Tracker::new(calls, !sig_is_ui(sig, is_render)),
+            cur_sym: sym.clone(),
+            impl_ty: ty.map(Into::into),
+            prefix: pfx,
+            fields: &self.fields,
             scopes: vec![BTreeMap::new()],
+            local_handlers: BTreeSet::new(),
+            extra_fns: vec![],
         };
         v.visit_block(block);
         let sites = v.tr.finish();
-        self.inv
-            .rust_fns
-            .entry((self.file.clone(), sym))
-            .or_default()
-            .extend(sites);
+        add_sites(&mut self.inv.rust_fns, &self.file, sym, sites);
+        for (ss, st) in v.extra_fns {
+            add_sites(&mut self.inv.rust_fns, &self.file, ss, st);
+        }
     }
 }
 
 impl<'ast> Visit<'ast> for RsFileV<'_> {
     fn visit_item(&mut self, item: &'ast Item) {
         match item {
+            Item::Struct(st) => {
+                let sname = st.ident.to_string();
+                for f in &st.fields {
+                    if let Some(id) = &f.ident
+                        && let Some(ty) = field_type_ident(&f.ty)
+                    {
+                        self.fields.insert((sname.clone(), id.to_string()), ty);
+                    }
+                }
+            }
             Item::Mod(m) if !has_test_or_cfg_test_attr(&m.attrs) => {
                 self.prefix.push(m.ident.to_string());
                 visit::visit_item_mod(self, m);
                 self.prefix.pop();
             }
             Item::Fn(f) if !has_test_or_cfg_test_attr(&f.attrs) => {
-                self.scan_fn(&f.sig.ident.to_string(), &f.block)
+                self.scan_fn(None, &f.sig.ident.to_string(), &f.sig, &f.block, false)
             }
             Item::Impl(imp) if !has_test_or_cfg_test_attr(&imp.attrs) => {
                 let ty = match imp.self_ty.as_ref() {
                     syn::Type::Path(tp) => last_ident(&tp.path).unwrap_or_else(|| "Impl".into()),
                     _ => "Impl".into(),
                 };
+                let is_render = imp.trait_.as_ref().is_some_and(|(_, p, _)| {
+                    last_ident(p).is_some_and(|s| s == "Render" || s == "RenderOnce")
+                });
                 for item in &imp.items {
                     if let syn::ImplItem::Fn(m) = item
                         && !has_test_or_cfg_test_attr(&m.attrs)
                     {
-                        self.scan_fn(&format!("{ty}::{}", m.sig.ident), &m.block);
+                        self.scan_fn(
+                            Some(&ty),
+                            &m.sig.ident.to_string(),
+                            &m.sig,
+                            &m.block,
+                            is_render,
+                        );
                     }
                 }
             }
@@ -593,46 +703,65 @@ impl<'ast> Visit<'ast> for RsFileV<'_> {
     }
 }
 
-struct RsFnV {
+struct RsFnV<'a> {
     tr: Tracker,
-    scopes: Vec<BTreeMap<String, CapVal>>,
+    cur_sym: String,
+    impl_ty: Option<String>,
+    prefix: String,
+    fields: &'a BTreeMap<(String, String), String>,
+    scopes: Vec<BTreeMap<String, Option<CapVal>>>,
+    local_handlers: BTreeSet<String>,
+    extra_fns: Vec<(String, Vec<Site>)>,
 }
 
-impl RsFnV {
+impl RsFnV<'_> {
     fn eval_cap(&self, expr: &Expr) -> Option<CapVal> {
         match unwrap_expr(expr) {
             Expr::Path(ep) => {
                 let id = ep.path.get_ident()?.to_string();
-                self.scopes.iter().rev().find_map(|s| s.get(&id).cloned())
+                self.scopes
+                    .iter()
+                    .rev()
+                    .find_map(|s| s.get(&id).cloned())
+                    .flatten()
             }
             Expr::Unary(eu) if matches!(eu.op, syn::UnOp::Not(_)) => {
-                match self.eval_cap(&eu.expr)? {
-                    CapVal::Bool(c, b) => Some(CapVal::Bool(c, !b)),
-                    CapVal::State(_) => None,
-                }
+                CapVal::not(self.eval_cap(&eu.expr))
             }
             Expr::Binary(eb) => match eb.op {
-                syn::BinOp::And(_) => {
-                    CapVal::comb(false, self.eval_cap(&eb.left), self.eval_cap(&eb.right))
-                }
-                syn::BinOp::Or(_) => {
-                    CapVal::comb(true, self.eval_cap(&eb.left), self.eval_cap(&eb.right))
-                }
+                syn::BinOp::And(_) | syn::BinOp::Or(_) => CapVal::comb(
+                    matches!(eb.op, syn::BinOp::Or(_)),
+                    self.eval_cap(&eb.left),
+                    self.eval_cap(&eb.right),
+                ),
                 syn::BinOp::Eq(_) | syn::BinOp::Ne(_) => {
                     let eq = matches!(eb.op, syn::BinOp::Eq(_));
-                    for (a, b) in [(&*eb.left, &*eb.right), (&*eb.right, &*eb.left)] {
-                        if let (Some(CapVal::State(c)), Expr::Path(ep)) =
-                            (self.eval_cap(a), unwrap_expr(b))
-                            && let Some(s) = last_ident(&ep.path)
-                            && matches!(s.as_str(), "Available" | "Unavailable")
-                        {
-                            return Some(CapVal::Bool(c, (s == "Available") == eq));
-                        }
-                    }
-                    None
+                    [(&*eb.left, &*eb.right), (&*eb.right, &*eb.left)]
+                        .into_iter()
+                        .find_map(|(a, b)| {
+                            let (CapVal::State(c), Some(avail)) =
+                                (self.eval_cap(a)?, state_lit_avail(b))
+                            else {
+                                return None;
+                            };
+                            Some(CapVal::single(c, avail == eq))
+                        })
                 }
                 _ => None,
             },
+            Expr::Macro(em) if em.mac.path.is_ident("matches") => {
+                let s = em.mac.tokens.to_string();
+                let (lhs, rhs) = s.split_once(',')?;
+                let CapVal::State(c) = self.eval_cap(&syn::parse_str(lhs).ok()?)? else {
+                    return None;
+                };
+                if rhs.contains("Available") {
+                    Some(CapVal::single(c, true))
+                } else {
+                    rhs.contains("Unavailable")
+                        .then(|| CapVal::single(c, false))
+                }
+            }
             Expr::MethodCall(mc) => {
                 let m = mc.method.to_string();
                 if let Some(v) = cap_fn(&m, &mc.args) {
@@ -640,16 +769,13 @@ impl RsFnV {
                 }
                 if m == "get"
                     && let Some(c) = mc.args.first().and_then(extract_cap_ref)
+                    && (recv_has_cap_name(&mc.receiver) || matches!(c, CapRef::Variant(_)))
                 {
-                    let has_caps = matches!(unwrap_expr(&mc.receiver), Expr::Field(ef) if matches!(&ef.member, syn::Member::Named(i) if i == "capabilities"))
-                        || matches!(unwrap_expr(&mc.receiver), Expr::Path(ep) if ep.path.segments.iter().any(|s| s.ident == "capabilities"));
-                    if has_caps || matches!(c, CapRef::Variant(_)) {
-                        return Some(CapVal::State(c));
-                    }
+                    return Some(CapVal::State(c));
                 }
                 (m == "is_available")
                     .then(|| match self.eval_cap(&mc.receiver) {
-                        Some(CapVal::State(c)) => Some(CapVal::Bool(c, true)),
+                        Some(CapVal::State(c)) => Some(CapVal::single(c, true)),
                         _ => None,
                     })
                     .flatten()
@@ -662,36 +788,80 @@ impl RsFnV {
         }
     }
 
-    fn disabled_guards(&self, mut expr: &Expr) -> Vec<GuardClaim> {
-        let mut guards = Vec::new();
+    fn disabled_guards(&self, mut expr: &Expr) -> Vec<Claim> {
+        let mut guards = vec![];
         while let Expr::MethodCall(mc) = expr {
-            if let Some(a) = mc.args.first()
-                && let Some(c) = disabled_claim(&mc.method.to_string(), self.eval_cap(a))
-            {
-                guards.push(c);
+            if let Some(a) = mc.args.first() {
+                guards.extend(disabled_claims(&mc.method.to_string(), self.eval_cap(a)));
             }
             expr = &mc.receiver;
         }
         guards
     }
 
-    fn emit_rust(&mut self, line: usize, sym: String) {
+    fn qualify(&self, sym: &str) -> String {
+        if let (Some(rest), Some(ty)) = (sym.strip_prefix("Self::"), &self.impl_ty) {
+            format!("{}{ty}::{rest}", self.prefix)
+        } else {
+            sym.into()
+        }
+    }
+
+    fn receiver_sym(&self, recv: &Expr, m: &str) -> (String, bool) {
+        let ty = match unwrap_expr(recv) {
+            Expr::Path(ep) if ep.path.is_ident("self") => self.impl_ty.as_ref(),
+            Expr::Field(ef) if matches!(unwrap_expr(&ef.base), Expr::Path(ep) if ep.path.is_ident("self")) => {
+                if let (Some(t), syn::Member::Named(fid)) = (&self.impl_ty, &ef.member) {
+                    self.fields.get(&(t.clone(), fid.to_string()))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(t) = ty {
+            (format!("{}{t}::{m}", self.prefix), false)
+        } else {
+            (m.into(), !is_bare_trait(m))
+        }
+    }
+
+    fn if_claims(&self, e_if: &ExprIf) -> (Vec<Claim>, Vec<Claim>) {
+        let hide = self.tr.hide();
+        match unwrap_expr(&e_if.cond) {
+            Expr::Let(el) if pat_avail(&el.pat) => match self.eval_cap(&el.expr) {
+                Some(CapVal::State(c)) => (with_beh(vec![c], hide), vec![]),
+                _ => (vec![], vec![]),
+            },
+            _ => CapVal::claims(self.eval_cap(&e_if.cond), hide),
+        }
+    }
+
+    fn emit_rust(&mut self, line: usize, sym: String, bare: bool) {
         if !is_ignored_rust(sym.rsplit("::").next().unwrap_or(&sym)) {
-            self.tr.emit(
-                line,
-                CallTarget::Fn {
-                    file: String::new(),
-                    sym,
-                },
-            );
+            self.tr.emit(line, CallTarget::Fn(String::new(), sym, bare));
         }
     }
 }
 
-impl<'ast> Visit<'ast> for RsFnV {
+impl<'ast> Visit<'ast> for RsFnV<'_> {
     fn visit_item(&mut self, item: &'ast Item) {
         if !matches!(item, Item::Fn(f) if has_test_or_cfg_test_attr(&f.attrs)) {
             visit::visit_item(self, item);
+        }
+    }
+    fn visit_expr_closure(&mut self, ec: &'ast ExprClosure) {
+        let p = std::mem::replace(&mut self.tr.in_handler, true);
+        visit::visit_expr_closure(self, ec);
+        self.tr.in_handler = p;
+    }
+    fn visit_expr_assign(&mut self, ea: &'ast ExprAssign) {
+        visit::visit_expr_assign(self, ea);
+        if let Expr::Path(ep) = unwrap_expr(&ea.left)
+            && let Some(id) = ep.path.get_ident()
+        {
+            let val = self.eval_cap(&ea.right);
+            scope_assign(&mut self.scopes, id.to_string(), val);
         }
     }
 
@@ -707,21 +877,29 @@ impl<'ast> Visit<'ast> for RsFnV {
                         Stmt::Expr(Expr::Return(_) | Expr::Break(_) | Expr::Continue(_), _)
                     )
                 })
-                && let Some(CapVal::Bool(cap, false)) = self.eval_cap(&e_if.cond)
             {
-                self.tr.active.push(GuardClaim {
-                    cap,
-                    behavior: self.tr.hide(),
-                });
-                self.visit_expr(&e_if.cond);
+                self.visit_expr_if(e_if);
+                self.tr.active.extend(self.if_claims(e_if).1);
                 continue;
             }
             if let Stmt::Local(loc) = stmt
                 && let (Some(init), Some(id)) = (&loc.init, extract_pat_ident(&loc.pat))
-                && let Some(v) = self.eval_cap(&init.expr)
-                && let Some(top) = self.scopes.last_mut()
             {
-                top.insert(id, v);
+                if matches!(unwrap_expr(&init.expr), Expr::Closure(_))
+                    || matches!(unwrap_expr(&init.expr), Expr::MethodCall(mc) if mc.method == "listener")
+                {
+                    let sub_sym = format!("{}#{id}", self.cur_sym);
+                    self.local_handlers.insert(id);
+                    let prev = self.tr.start_sub();
+                    self.visit_expr(&init.expr);
+                    let st = self.tr.end_sub(prev);
+                    self.extra_fns.push((sub_sym, st));
+                    continue;
+                }
+                let val = self.eval_cap(&init.expr);
+                if let Some(top) = self.scopes.last_mut() {
+                    top.insert(id, val);
+                }
             }
             self.visit_stmt(stmt);
         }
@@ -731,7 +909,7 @@ impl<'ast> Visit<'ast> for RsFnV {
 
     fn visit_expr_if(&mut self, e_if: &'ast ExprIf) {
         self.visit_expr(&e_if.cond);
-        let (tc, ec) = CapVal::claims(self.eval_cap(&e_if.cond), self.tr.hide());
+        let (tc, ec) = self.if_claims(e_if);
         let s = self.tr.push(tc);
         self.visit_block(&e_if.then_branch);
         self.tr.active.truncate(s);
@@ -746,58 +924,65 @@ impl<'ast> Visit<'ast> for RsFnV {
         self.visit_expr(&e_match.expr);
         let (hide, scr) = (self.tr.hide(), self.eval_cap(&e_match.expr));
         for arm in &e_match.arms {
-            let cap = match &scr {
-                Some(CapVal::State(c))
-                    if matches!(&arm.pat, Pat::Path(p) if last_ident(&p.path).as_deref() == Some("Available"))
-                        || matches!(&arm.pat, Pat::Ident(pi) if pi.ident == "Available") =>
-                {
-                    Some(c.clone())
+            let claims = match &scr {
+                Some(CapVal::State(c)) if pat_avail(&arm.pat) => with_beh(vec![c.clone()], hide),
+                Some(CapVal::Bool(p, _)) if matches!(&arm.pat, Pat::Lit(pl) if matches!(&pl.lit, Lit::Bool(b) if b.value)) => {
+                    with_beh(p.clone(), hide)
                 }
-                Some(CapVal::Bool(c, true)) if matches!(&arm.pat, Pat::Lit(pl) if matches!(&pl.lit, Lit::Bool(b) if b.value)) => {
-                    Some(c.clone())
-                }
-                _ => None,
+                _ => vec![],
             };
-            let s = self.tr.push(cap.map(|cap| GuardClaim {
-                cap,
-                behavior: hide,
-            }));
+            let s = self.tr.push(claims);
             self.visit_expr(&arm.body);
             self.tr.active.truncate(s);
         }
     }
 
     fn visit_expr_method_call(&mut self, mc: &'ast ExprMethodCall) {
-        let line = mc.span().start().line;
-        self.tr.take_http(line);
+        let sp = mc.span().start();
+        self.tr.take_http((sp.line, sp.column));
         let m = mc.method.to_string();
-        if m == "when" && mc.args.len() >= 2 {
+        if (m == "when" || m == "when_some") && mc.args.len() >= 2 {
             self.visit_expr(&mc.receiver);
             self.visit_expr(&mc.args[0]);
-            let (tc, _) = CapVal::claims(self.eval_cap(&mc.args[0]), self.tr.hide());
+            let tc = if m == "when" {
+                CapVal::claims(self.eval_cap(&mc.args[0]), self.tr.hide()).0
+            } else {
+                vec![]
+            };
             let s = self.tr.push(tc);
-            self.visit_expr(&mc.args[1]);
+            match unwrap_expr(&mc.args[1]) {
+                Expr::Closure(ec) => self.visit_expr(&ec.body),
+                _ => self.visit_expr(&mc.args[1]),
+            }
             self.tr.active.truncate(s);
             return;
         }
         if m == "listener"
             && let Some(Expr::Path(ep)) = mc.args.first()
-            && let Some(id) = last_ident(&ep.path)
         {
-            self.emit_rust(line, id);
+            let q = self.qualify(&path_str(&ep.path));
+            self.emit_rust(sp.line, q, true);
         }
         let is_hook = matches!(m.as_str(), "on_click" | "on_mouse_down" | "on_action");
         let chain_d = if is_hook {
             self.disabled_guards(&mc.receiver)
         } else {
-            Vec::new()
+            vec![]
         };
-        self.emit_rust(line, m);
+        let (tsym, bare) = self.receiver_sym(&mc.receiver, &m);
+        self.emit_rust(sp.line, tsym, bare);
         self.visit_expr(&mc.receiver);
         let (prev, saved) = (self.tr.in_handler, self.tr.active.len());
         if is_hook {
             self.tr.in_handler = true;
             self.tr.active.extend(chain_d);
+            if let Some(arg) = mc.args.first()
+                && let Expr::Path(ep) = unwrap_expr(arg)
+                && let Some(id) = ep.path.get_ident()
+                && self.local_handlers.contains(&id.to_string())
+            {
+                self.emit_rust(sp.line, format!("{}#{id}", self.cur_sym), false);
+            }
         }
         for arg in &mc.args {
             self.visit_expr(arg);
@@ -807,25 +992,32 @@ impl<'ast> Visit<'ast> for RsFnV {
     }
 
     fn visit_expr_call(&mut self, ec: &'ast ExprCall) {
-        let line = ec.span().start().line;
-        self.tr.take_http(line);
+        let sp = ec.span().start();
+        self.tr.take_http((sp.line, sp.column));
         if let Expr::Path(ep) = ec.func.as_ref() {
-            let segs: Vec<_> = ep
-                .path
-                .segments
-                .iter()
-                .map(|s| s.ident.to_string())
-                .collect();
-            self.emit_rust(line, segs.join("::"));
+            if let Some(id) = ep.path.get_ident()
+                && self.local_handlers.contains(&id.to_string())
+            {
+                self.emit_rust(sp.line, format!("{}#{id}", self.cur_sym), false);
+            } else {
+                let q = self.qualify(&path_str(&ep.path));
+                self.emit_rust(sp.line, q, true);
+            }
         }
         visit::visit_expr_call(self, ec);
     }
 }
 
+fn path_str(p: &syn::Path) -> String {
+    p.segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::")
+}
 fn last_ident(p: &syn::Path) -> Option<String> {
     p.segments.last().map(|s| s.ident.to_string())
 }
-
 fn unwrap_expr(mut e: &Expr) -> &Expr {
     loop {
         match e {
@@ -837,11 +1029,49 @@ fn unwrap_expr(mut e: &Expr) -> &Expr {
     }
 }
 
+fn state_lit_avail(expr: &Expr) -> Option<bool> {
+    let e = match unwrap_expr(expr) {
+        Expr::Call(ec) if matches!(ec.func.as_ref(), Expr::Path(p) if last_ident(&p.path).as_deref() == Some("Some")) => {
+            unwrap_expr(ec.args.first()?)
+        }
+        other => other,
+    };
+    let Expr::Path(ep) = e else { return None };
+    match last_ident(&ep.path)?.as_str() {
+        "Available" => Some(true),
+        "Unavailable" => Some(false),
+        _ => None,
+    }
+}
+
+fn is_cap_name(s: &str) -> bool {
+    matches!(s, "capabilities" | "caps" | "items")
+}
+
+fn recv_has_cap_name(expr: &Expr) -> bool {
+    match unwrap_expr(expr) {
+        Expr::Field(ef) => {
+            matches!(&ef.member, syn::Member::Named(i) if is_cap_name(&i.to_string()))
+                || recv_has_cap_name(&ef.base)
+        }
+        Expr::MethodCall(mc) => {
+            matches!(mc.method.to_string().as_str(), "capabilities" | "items")
+                || recv_has_cap_name(&mc.receiver)
+        }
+        Expr::Path(ep) => ep
+            .path
+            .segments
+            .iter()
+            .any(|s| is_cap_name(&s.ident.to_string())),
+        _ => false,
+    }
+}
+
 fn cap_fn(name: &str, args: &Punctuated<Expr, Comma>) -> Option<CapVal> {
     let cap = args.iter().find_map(extract_cap_ref)?;
     match name {
         "is_capability_available" | "has_capability" | "capability_available" => {
-            Some(CapVal::Bool(cap, true))
+            Some(CapVal::single(cap, true))
         }
         "capability_state" | "get_capability" => Some(CapVal::State(cap)),
         _ => None,
@@ -856,6 +1086,9 @@ fn extract_cap_ref(expr: &Expr) -> Option<CapRef> {
         {
             last_ident(&ep.path).map(CapRef::Variant)
         }
+        Expr::MethodCall(mc) if mc.method == "id" && mc.args.is_empty() => {
+            extract_cap_ref(&mc.receiver)
+        }
         Expr::Lit(el) => match &el.lit {
             Lit::Str(ls) => Some(CapRef::Wire(ls.value())),
             _ => None,
@@ -864,490 +1097,20 @@ fn extract_cap_ref(expr: &Expr) -> Option<CapRef> {
     }
 }
 
+fn pat_avail(pat: &Pat) -> bool {
+    match pat {
+        Pat::Paren(p) => pat_avail(&p.pat),
+        Pat::Reference(r) => pat_avail(&r.pat),
+        Pat::Path(p) => last_ident(&p.path).is_some_and(|s| s == "Available"),
+        Pat::Ident(pi) => pi.ident == "Available",
+        Pat::TupleStruct(pts) if last_ident(&pts.path).as_deref() == Some("Some") => {
+            pts.elems.first().is_some_and(pat_avail)
+        }
+        Pat::Or(po) => po.cases.iter().any(pat_avail),
+        _ => false,
+    }
+}
+
 fn is_ignored_rust(name: &str) -> bool {
-    "new|clone|copied|into|from|ok|err|unwrap_or|map|and_then|filter|collect|len|is_empty|iter|push|extend|child|children|when|when_some|on_click|on_mouse_down|on_action|disabled|enabled|listener|arc|Arc|Some|None|Ok|Err"
-        .split('|')
-        .any(|s| s == name)
-}
-
-fn analyze_web_file(
-    src: &str,
-    rel_path: &str,
-    all_paths: &BTreeSet<String>,
-    inv: &mut ClientGuardInventory,
-) -> Result<(), String> {
-    let (lex, toks) = tokenize_web_source(src, rel_path);
-    let imports = parse_ts_imports(&toks, rel_path, all_paths);
-    let mut tr = Tracker::new(extract_web_calls(src, rel_path)?, false);
-    let mut i = 0usize;
-    while i < toks.len() {
-        let Some((fn_name, b_start, b_close, next_i)) = parse_top_web_fn(&toks, i) else {
-            i += 1;
-            continue;
-        };
-        let body = &toks[b_start..b_close];
-        let is_component = body
-            .windows(2)
-            .any(|w| w[0].is_punct(b'<') && w[1].ident().is_some_and(is_jsx_tag));
-        tr.sites.clear();
-        tr.active.clear();
-        tr.in_handler = false;
-        let mut ctx = WebCtx {
-            tr: &mut tr,
-            fns: &mut inv.web_fns,
-            file: rel_path.into(),
-            owner: fn_name,
-            lex: &lex,
-            imports: &imports,
-            scopes: vec![BTreeMap::new()],
-            local_handlers: BTreeSet::new(),
-            is_component,
-        };
-        ctx.scan_block(body, true);
-        let sites = std::mem::take(&mut ctx.tr.sites);
-        ctx.fns
-            .entry((ctx.file, ctx.owner))
-            .or_default()
-            .extend(sites);
-        i = next_i;
-    }
-    let mod_sites = tr.finish();
-    if !mod_sites.is_empty() {
-        inv.web_fns
-            .entry((rel_path.into(), "<module>".into()))
-            .or_default()
-            .extend(mod_sites);
-    }
-    Ok(())
-}
-
-fn is_jsx_tag(tag: &str) -> bool {
-    tag.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-        || matches!(tag, "button" | "form" | "a" | "input" | "div" | "span")
-}
-
-fn parse_ts_imports(
-    toks: &[WebTok],
-    rel_path: &str,
-    all_paths: &BTreeSet<String>,
-) -> BTreeMap<String, FnKey> {
-    let (mut map, mut i) = (BTreeMap::new(), 0usize);
-    while i < toks.len() {
-        if tok_ident(toks, i) != Some("import") {
-            i += 1;
-            continue;
-        }
-        let end = find_top_level_stop(toks, i + 1, b";", false);
-        let s = &toks[i..end];
-        i = end + 1;
-        if let Some(fp) = s.iter().position(|t| t.is_ident("from"))
-            && let Some(WebTokKind::Str(spec)) = s.get(fp + 1).map(|t| &t.kind)
-            && let Some(res) = resolve_ts_import(rel_path, spec, all_paths)
-            && let Some(ob) = s.iter().position(|t| t.is_punct(b'{'))
-            && let Some(cb) = matching_delim(s, ob, b'{', b'}')
-        {
-            for item in split_top_level(&s[ob + 1..cb], b',', false) {
-                let item = if tok_ident(item, 0) == Some("type") {
-                    &item[1..]
-                } else {
-                    item
-                };
-                if let Some(orig) = tok_ident(item, 0) {
-                    let loc = if tok_ident(item, 1) == Some("as") {
-                        tok_ident(item, 2).unwrap_or(orig)
-                    } else {
-                        orig
-                    };
-                    map.insert(loc.into(), (res.clone(), orig.into()));
-                }
-            }
-        }
-    }
-    map
-}
-
-fn resolve_ts_import(from_file: &str, spec: &str, all_paths: &BTreeSet<String>) -> Option<String> {
-    if !spec.starts_with('.') {
-        return None;
-    }
-    let mut parts: Vec<&str> = from_file
-        .rsplit_once('/')
-        .map_or(vec![], |(d, _)| d.split('/').collect());
-    for seg in spec.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            s => parts.push(s),
-        }
-    }
-    let b = parts.join("/");
-    ["", ".ts", ".tsx", "/index.ts", "/index.tsx"]
-        .into_iter()
-        .map(|ext| format!("{b}{ext}"))
-        .find(|c| all_paths.contains(c))
-}
-
-fn parse_top_web_fn(toks: &[WebTok], mut k: usize) -> Option<(String, usize, usize, usize)> {
-    if tok_ident(toks, k) == Some("export") {
-        k += 1 + usize::from(tok_ident(toks, k + 1) == Some("default"));
-    }
-    k += usize::from(tok_ident(toks, k) == Some("async"));
-    if tok_ident(toks, k) == Some("function") {
-        let name = tok_ident(toks, k + 1)?;
-        let ob = find_fn_body_brace(toks, k + 2)?;
-        let cb = matching_delim(toks, ob, b'{', b'}')?;
-        return Some((name.into(), ob + 1, cb, cb + 1));
-    }
-    if matches!(tok_ident(toks, k), Some("const" | "let")) {
-        let name = tok_ident(toks, k + 1)?;
-        let eq = skip_type_ann(toks, k + 2);
-        if tok_punct(toks, eq, b'=') {
-            let semi = find_top_level_stop(toks, eq + 1, b";", false);
-            if let Some((_, body, true)) = parse_arrow_fn(&toks[eq + 1..semi]) {
-                let off = eq
-                    + 1
-                    + (body.as_ptr() as usize - toks[eq + 1..].as_ptr() as usize)
-                        / std::mem::size_of::<WebTok>();
-                return Some((name.into(), off, off + body.len(), semi + 1));
-            }
-        }
-    }
-    None
-}
-
-struct WebCtx<'a> {
-    tr: &'a mut Tracker,
-    fns: &'a mut BTreeMap<FnKey, Vec<CallSite>>,
-    file: String,
-    owner: String,
-    lex: &'a crate::lexer::LexedFile,
-    imports: &'a BTreeMap<String, FnKey>,
-    scopes: Vec<BTreeMap<String, CapVal>>,
-    local_handlers: BTreeSet<String>,
-    is_component: bool,
-}
-
-impl WebCtx<'_> {
-    fn hide(&self) -> Option<UnavailableUiBehavior> {
-        (!self.tr.in_handler && self.is_component).then_some(UnavailableUiBehavior::Hidden)
-    }
-
-    fn emit_web(&mut self, line: usize, name: &str) {
-        let (file, sym) = if self.local_handlers.contains(name) {
-            (self.file.clone(), format!("{}#{name}", self.owner))
-        } else if !is_ignored_web(name) {
-            self.imports
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| (self.file.clone(), name.into()))
-        } else {
-            return;
-        };
-        self.tr.emit(line, CallTarget::Fn { file, sym });
-    }
-
-    fn scan_claimed(&mut self, claim: Option<GuardClaim>, toks: &[WebTok]) {
-        let s = self.tr.push(claim);
-        self.scan_block(toks, false);
-        self.tr.active.truncate(s);
-    }
-
-    fn eval_cap(&self, expr: &[WebTok]) -> Option<CapVal> {
-        let toks = strip_outer_parens_and_ts(expr);
-        if toks.is_empty() {
-            return None;
-        }
-        if toks.len() == 1
-            && let Some(id) = tok_ident(toks, 0)
-        {
-            return self.scopes.iter().rev().find_map(|s| s.get(id).cloned());
-        }
-        if tok_punct(toks, 0, b'!') {
-            return match self.eval_cap(&toks[1..])? {
-                CapVal::Bool(c, b) => Some(CapVal::Bool(c, !b)),
-                CapVal::State(_) => None,
-            };
-        }
-        if let Some(cap) = match_ts_cap_lookup(toks) {
-            return Some(CapVal::State(cap));
-        }
-        for (is_or, ch) in [(true, b'|'), (false, b'&')] {
-            if let Some((lhs, rhs, _)) = split_binop(toks, ch, ch, false) {
-                return CapVal::comb(is_or, self.eval_cap(lhs), self.eval_cap(rhs));
-            }
-        }
-        if let Some((lhs, rhs, eq)) = split_binop(toks, b'=', b'!', true) {
-            let (e, l) = if str_lit(lhs).is_some() {
-                (rhs, lhs)
-            } else {
-                (lhs, rhs)
-            };
-            let es = strip_outer_parens_and_ts(e);
-            if es.len() >= 2
-                && tok_ident(es, es.len() - 1) == Some("state")
-                && is_member_dot(es, es.len() - 2)
-                && let Some(CapVal::State(cap)) = self.eval_cap(&es[..es.len() - 2])
-                && let Some(lit) = str_lit(l)
-                && matches!(lit.as_str(), "available" | "unavailable")
-            {
-                return Some(CapVal::Bool(cap, (lit == "available") == eq));
-            }
-        }
-        None
-    }
-
-    fn scan_block(&mut self, toks: &[WebTok], is_root: bool) {
-        if !is_root {
-            self.scopes.push(BTreeMap::new());
-        }
-        let saved = self.tr.active.len();
-        let mut i = 0usize;
-        while i < toks.len() {
-            if matches!(tok_ident(toks, i), Some("const" | "let" | "var"))
-                && let Some(n) = self.try_var_decl(toks, i)
-            {
-                i = n;
-            } else if tok_ident(toks, i) == Some("function")
-                && !self.tr.in_handler
-                && let Some(name) = tok_ident(toks, i + 1)
-                && let Some(ob) = find_fn_body_brace(toks, i + 2)
-                && let Some(cb) = matching_delim(toks, ob, b'{', b'}')
-            {
-                self.scan_local(name, &toks[ob + 1..cb]);
-                i = cb + 1;
-            } else if tok_ident(toks, i) == Some("if")
-                && tok_punct(toks, i + 1, b'(')
-                && let Some(cc) = matching_delim(toks, i + 1, b'(', b')')
-            {
-                i = self.scan_if(toks, i + 2, cc);
-            } else if tok_punct(toks, i, b'<')
-                && let Some(n) = self.try_jsx(toks, i)
-            {
-                i = n;
-            } else if tok_punct(toks, i, b'{')
-                && let Some(close) = matching_delim(toks, i, b'{', b'}')
-            {
-                if !self.try_cond_expr(&toks[i + 1..close]) {
-                    self.scan_block(&toks[i + 1..close], false);
-                }
-                i = close + 1;
-            } else if let Some(name) = tok_ident(toks, i)
-                && !is_prop_access(toks, i)
-                && let Some(open) = call_open_after_callee(toks, i)
-                && let Some(close) = matching_delim(toks, open, b'(', b')')
-            {
-                let line = self.lex.line_of_offset(toks[i].offset);
-                self.tr.take_http(line);
-                self.emit_web(line, name);
-                self.scan_block(&toks[open + 1..close], true);
-                i = close + 1;
-            } else {
-                i += 1;
-            }
-        }
-        self.tr.active.truncate(saved);
-        if !is_root && self.scopes.len() > 1 {
-            self.scopes.pop();
-        }
-    }
-
-    fn scan_local(&mut self, name: &str, body: &[WebTok]) {
-        self.local_handlers.insert(name.into());
-        let prev_sites = std::mem::take(&mut self.tr.sites);
-        let prev_h = std::mem::replace(&mut self.tr.in_handler, true);
-        self.scan_block(body, false);
-        let sub_sites = std::mem::replace(&mut self.tr.sites, prev_sites);
-        self.tr.in_handler = prev_h;
-        self.fns
-            .entry((self.file.clone(), format!("{}#{name}", self.owner)))
-            .or_default()
-            .extend(sub_sites);
-    }
-
-    fn scan_if(&mut self, toks: &[WebTok], cond_start: usize, cond_close: usize) -> usize {
-        let (then_s, after_then) = stmt_slice(toks, cond_close + 1);
-        let has_else = tok_ident(toks, after_then) == Some("else");
-        let val = self.eval_cap(&toks[cond_start..cond_close]);
-        if !has_else
-            && then_s.iter().any(|t| t.is_ident("return"))
-            && let Some(CapVal::Bool(cap, false)) = val
-        {
-            self.tr.active.push(GuardClaim {
-                cap,
-                behavior: self.hide(),
-            });
-            return after_then;
-        }
-        let (tc, ec) = CapVal::claims(val, self.hide());
-        self.scan_claimed(tc, then_s);
-        if !has_else {
-            return after_then;
-        }
-        let (else_s, after_else) = stmt_slice(toks, after_then + 1);
-        self.scan_claimed(ec, else_s);
-        after_else
-    }
-
-    fn try_var_decl(&mut self, toks: &[WebTok], i: usize) -> Option<usize> {
-        let name = tok_ident(toks, i + 1)?;
-        let eq = skip_type_ann(toks, i + 2);
-        if !tok_punct(toks, eq, b'=') {
-            return None;
-        }
-        let stmt_end = find_top_level_stop(toks, eq + 1, b";", false);
-        let rhs = &toks[eq + 1..stmt_end];
-        if let Some((_, body, is_block)) = parse_arrow_fn(rhs)
-            && !self.tr.in_handler
-        {
-            self.scan_local(name, if is_block { body } else { rhs });
-            return Some(stmt_end + 1);
-        }
-        let val = self.eval_cap(rhs)?;
-        self.scopes.last_mut()?.insert(name.into(), val);
-        Some(stmt_end + 1)
-    }
-
-    fn try_cond_expr(&mut self, inner: &[WebTok]) -> bool {
-        let (inner, hide) = (strip_outer_parens_and_ts(inner), self.hide());
-        if let Some((q, c)) = find_top_level_ternary(inner)
-            && let Some(val) = self.eval_cap(&inner[..q])
-        {
-            let (tc, fc) = CapVal::claims(Some(val), hide);
-            self.scan_claimed(tc, &inner[q + 1..c]);
-            self.scan_claimed(fc, &inner[c + 1..]);
-            return true;
-        }
-        if let Some((lhs, rhs, _)) = split_binop(inner, b'&', b'&', false)
-            && let (Some(tc), _) = CapVal::claims(self.eval_cap(lhs), hide)
-        {
-            self.scan_claimed(Some(tc), rhs);
-            return true;
-        }
-        false
-    }
-
-    fn try_jsx(&mut self, toks: &[WebTok], lt_idx: usize) -> Option<usize> {
-        if !tok_ident(toks, lt_idx + 1).is_some_and(is_jsx_tag) {
-            return None;
-        }
-        let (mut idx, mut dis, mut handlers) = (lt_idx + 2, Vec::new(), Vec::new());
-        while idx < toks.len() && !tok_punct(toks, idx, b'>') {
-            if tok_punct(toks, idx, b'/') && tok_punct(toks, idx + 1, b'>') {
-                idx += 1;
-                break;
-            }
-            if let Some(attr) = tok_ident(toks, idx)
-                && tok_punct(toks, idx + 1, b'=')
-                && tok_punct(toks, idx + 2, b'{')
-            {
-                let close = matching_delim(toks, idx + 2, b'{', b'}')?;
-                let val = &toks[idx + 3..close];
-                if let Some(c) = disabled_claim(attr, self.eval_cap(val)) {
-                    dis.push(c);
-                } else if attr.starts_with("on") && attr.len() > 2 {
-                    handlers.push(val);
-                }
-                idx = close + 1;
-                continue;
-            }
-            idx += 1;
-        }
-        idx = (idx + 1).min(toks.len());
-        let (prev_h, saved) = (
-            std::mem::replace(&mut self.tr.in_handler, true),
-            self.tr.active.len(),
-        );
-        self.tr.active.extend(dis);
-        for val in handlers {
-            let trimmed = strip_outer_parens_and_ts(val);
-            if trimmed.len() == 1
-                && let Some(h) = tok_ident(trimmed, 0)
-            {
-                self.emit_web(self.lex.line_of_offset(trimmed[0].offset), h);
-            } else {
-                self.scan_block(val, true);
-            }
-        }
-        self.tr.active.truncate(saved);
-        self.tr.in_handler = prev_h;
-        Some(idx)
-    }
-}
-
-fn match_ts_cap_lookup(toks: &[WebTok]) -> Option<CapRef> {
-    if tok_ident(toks, 0) == Some("capabilityState")
-        && let Some(open) = call_open_after_callee(toks, 0)
-        && matching_delim(toks, open, b'(', b')') == Some(toks.len() - 1)
-    {
-        let args = split_top_level(&toks[open + 1..toks.len() - 1], b',', false);
-        if let Some(cap_id) = args.get(1).and_then(|t| str_lit(t)) {
-            return Some(CapRef::Wire(cap_id));
-        }
-    }
-    let ip = toks.iter().position(|t| t.is_ident("items"))?;
-    if ip >= 2
-        && toks[..ip]
-            .iter()
-            .any(|t| matches!(t.ident(), Some("capabilities" | "caps")))
-    {
-        let mut k = ip + 1 + usize::from(tok_punct(toks, ip + 1, b'?'));
-        k += usize::from(tok_punct(toks, k, b'.'));
-        if tok_punct(toks, k, b'[')
-            && let Some(close) = matching_delim(toks, k, b'[', b']')
-            && close + 1 == toks.len()
-        {
-            return str_lit(&toks[k + 1..close]).map(CapRef::Wire);
-        }
-    }
-    None
-}
-
-fn split_binop(
-    toks: &[WebTok],
-    c1: u8,
-    c2: u8,
-    is_eq: bool,
-) -> Option<(&[WebTok], &[WebTok], bool)> {
-    let mut d = Delims::default();
-    for (i, t) in toks.iter().enumerate() {
-        if d.is_top(false) && tok_punct(toks, i + 1, if is_eq { b'=' } else { c2 }) {
-            if !is_eq && t.is_punct(c1) {
-                return Some((&toks[..i], &toks[i + 2..], false));
-            }
-            if is_eq && (t.is_punct(c1) || t.is_punct(c2)) {
-                let rhs = &toks[i + 2 + usize::from(tok_punct(toks, i + 2, b'='))..];
-                return Some((&toks[..i], rhs, t.is_punct(c1)));
-            }
-        }
-        d.step(t, false);
-    }
-    None
-}
-
-fn str_lit(toks: &[WebTok]) -> Option<String> {
-    match &strip_outer_parens_and_ts(toks) {
-        [t] => match &t.kind {
-            WebTokKind::Str(s) => Some(s.clone()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn stmt_slice(toks: &[WebTok], start: usize) -> (&[WebTok], usize) {
-    if tok_punct(toks, start, b'{')
-        && let Some(close) = matching_delim(toks, start, b'{', b'}')
-    {
-        return (&toks[start + 1..close], close + 1);
-    }
-    let end = find_top_level_stop(toks, start, b";", false);
-    (&toks[start..end], (end + 1).min(toks.len()))
-}
-
-fn is_ignored_web(name: &str) -> bool {
-    "fetch|createFetcher|capabilityState|useState|useEffect|useMemo|useCallback|useRef|encodeURIComponent|Boolean|String|Number|Array|Map|Set|void|console"
-        .split('|')
-        .any(|s| s == name)
+    "new|clone|copied|into|from|ok|err|unwrap_or|map|and_then|filter|collect|len|is_empty|iter|push|extend|child|children|when|when_some|on_click|on_mouse_down|on_action|disabled|enabled|listener|arc|Arc|Some|None|Ok|Err".split('|').any(|s| s == name)
 }

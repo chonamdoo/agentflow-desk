@@ -5,7 +5,7 @@ use crate::lexer::{Language, LexedFile, lex_source};
 use crate::repo_guards::ts_tok::decode_quoted_escapes;
 
 #[derive(Debug, Clone)]
-pub(crate) enum WebTokKind {
+enum WebTokKind {
     Ident(String),
     Str(String),
     Template(Vec<TemplatePart>),
@@ -18,36 +18,36 @@ pub(crate) enum WebTokKind {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum TemplatePart {
+enum TemplatePart {
     Text(String),
     Expr(Vec<WebTok>),
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct WebTok {
-    pub(crate) offset: usize,
-    pub(crate) kind: WebTokKind,
+struct WebTok {
+    offset: usize,
+    kind: WebTokKind,
 }
 
 impl WebTok {
-    pub(crate) fn ident(&self) -> Option<&str> {
+    fn ident(&self) -> Option<&str> {
         match &self.kind {
             WebTokKind::Ident(s) => Some(s.as_str()),
             _ => None,
         }
     }
-    pub(crate) fn is_ident(&self, s: &str) -> bool {
+    fn is_ident(&self, s: &str) -> bool {
         self.ident() == Some(s)
     }
-    pub(crate) fn is_punct(&self, ch: u8) -> bool {
+    fn is_punct(&self, ch: u8) -> bool {
         matches!(self.kind, WebTokKind::Punct(c) if c == ch)
     }
 }
 
-pub(crate) fn tok_ident(toks: &[WebTok], idx: usize) -> Option<&str> {
+fn tok_ident(toks: &[WebTok], idx: usize) -> Option<&str> {
     toks.get(idx).and_then(WebTok::ident)
 }
-pub(crate) fn tok_punct(toks: &[WebTok], idx: usize, ch: u8) -> bool {
+fn tok_punct(toks: &[WebTok], idx: usize, ch: u8) -> bool {
     toks.get(idx).is_some_and(|t| t.is_punct(ch))
 }
 
@@ -107,19 +107,19 @@ enum Binding {
 }
 
 #[derive(Default)]
-pub(crate) struct Delims {
-    pub(crate) paren: usize,
-    pub(crate) bracket: usize,
-    pub(crate) brace: usize,
-    pub(crate) angle: usize,
+struct Delims {
+    paren: usize,
+    bracket: usize,
+    brace: usize,
+    angle: usize,
 }
 
 impl Delims {
-    pub(crate) fn is_top(&self, track_angle: bool) -> bool {
+    fn is_top(&self, track_angle: bool) -> bool {
         self.paren == 0 && self.bracket == 0 && self.brace == 0 && (!track_angle || self.angle == 0)
     }
 
-    pub(crate) fn step(&mut self, t: &WebTok, track_angle: bool) -> bool {
+    fn step(&mut self, t: &WebTok, track_angle: bool) -> bool {
         match t.kind {
             WebTokKind::Punct(b'(') => self.paren += 1,
             WebTokKind::Punct(b')') if self.paren == 0 => return false,
@@ -193,7 +193,7 @@ impl ScanOut<'_> {
     }
 }
 
-pub(crate) fn tokenize_web_source(src: &str, rel_path: &str) -> (LexedFile, Vec<WebTok>) {
+pub fn extract_web_calls(src: &str, rel_path: &str) -> Result<Vec<ClientHttpCall>, String> {
     let lex = lex_source(
         Language::TsJs {
             is_jsx: rel_path.ends_with(".tsx") || rel_path.ends_with(".jsx"),
@@ -210,11 +210,6 @@ pub(crate) fn tokenize_web_source(src: &str, rel_path: &str) -> (LexedFile, Vec<
         }
     }
     let toks = tokenize_bytes(&masked, 0, 0);
-    (lex, toks)
-}
-
-pub fn extract_web_calls(src: &str, rel_path: &str) -> Result<Vec<ClientHttpCall>, String> {
-    let (lex, toks) = tokenize_web_source(src, rel_path);
     let mut ctx = Context {
         scopes: vec![(BTreeMap::new(), false)],
         pending_fetcher_params: Vec::new(),
@@ -610,7 +605,7 @@ fn register_block_fn(
     false
 }
 
-pub(crate) fn skip_type_ann(toks: &[WebTok], pos: usize) -> usize {
+fn skip_type_ann(toks: &[WebTok], pos: usize) -> usize {
     if tok_punct(toks, pos, b':') {
         find_top_level_stop(toks, pos + 1, b"=;", true)
     } else {
@@ -711,7 +706,7 @@ fn try_process_fn_decl(toks: &[WebTok], mut k: usize, ctx: &mut Context) -> Opti
     Some(b)
 }
 
-pub(crate) fn find_fn_body_brace(toks: &[WebTok], mut b: usize) -> Option<usize> {
+fn find_fn_body_brace(toks: &[WebTok], mut b: usize) -> Option<usize> {
     let (mut d, mut saw_colon) = (Delims::default(), false);
     while b < toks.len() {
         let t = &toks[b];
@@ -756,7 +751,7 @@ fn bind_fetcher_params_into_pending(param_toks: &[WebTok], ctx: &mut Context) {
     }
 }
 
-pub(crate) fn find_arrow_after_params(toks: &[WebTok], mut a: usize) -> Option<usize> {
+fn find_arrow_after_params(toks: &[WebTok], mut a: usize) -> Option<usize> {
     while a < toks.len() && !matches!(toks[a].kind, WebTokKind::Arrow) {
         if toks[a].is_punct(b';') || toks[a].is_punct(b'=') {
             return None;
@@ -776,7 +771,7 @@ fn as_fetcher_method(name: &str) -> Option<FetcherMethod> {
     })
 }
 
-pub(crate) fn parse_arrow_fn(toks: &[WebTok]) -> Option<(Vec<WebTok>, &[WebTok], bool)> {
+fn parse_arrow_fn(toks: &[WebTok]) -> Option<(Vec<WebTok>, &[WebTok], bool)> {
     let k = usize::from(tok_ident(toks, 0) == Some("async"));
     let (params, arrow_idx) = if tok_punct(toks, k, b'(') {
         let close = matching_delim(toks, k, b'(', b')')?;
@@ -894,7 +889,7 @@ fn try_detect_fetch_wrapper(
     out
 }
 
-pub(crate) fn call_args(toks: &[WebTok], callee_idx: usize) -> Option<Vec<&[WebTok]>> {
+fn call_args(toks: &[WebTok], callee_idx: usize) -> Option<Vec<&[WebTok]>> {
     let open = call_open_after_callee(toks, callee_idx)?;
     let close = matching_delim(toks, open, b'(', b')')?;
     Some(split_top_level(&toks[open + 1..close], b',', false))
@@ -1323,7 +1318,7 @@ fn collapse_query_if_only(vals: Vec<Val>) -> Vec<Val> {
     out
 }
 
-pub(crate) fn strip_outer_parens_and_ts(mut toks: &[WebTok]) -> &[WebTok] {
+fn strip_outer_parens_and_ts(mut toks: &[WebTok]) -> &[WebTok] {
     loop {
         if toks.len() >= 2 && matching_delim(toks, 0, b'(', b')') == Some(toks.len() - 1) {
             toks = &toks[1..toks.len() - 1];
@@ -1347,7 +1342,7 @@ pub(crate) fn strip_outer_parens_and_ts(mut toks: &[WebTok]) -> &[WebTok] {
     toks
 }
 
-pub(crate) fn find_top_level_ternary(toks: &[WebTok]) -> Option<(usize, usize)> {
+fn find_top_level_ternary(toks: &[WebTok]) -> Option<(usize, usize)> {
     let (mut d, mut q_idx, mut nested_q) = (Delims::default(), None, 0usize);
     for (idx, t) in toks.iter().enumerate() {
         if d.is_top(false) {
@@ -1369,7 +1364,7 @@ pub(crate) fn find_top_level_ternary(toks: &[WebTok]) -> Option<(usize, usize)> 
     None
 }
 
-pub(crate) fn call_open_after_callee(toks: &[WebTok], idx: usize) -> Option<usize> {
+fn call_open_after_callee(toks: &[WebTok], idx: usize) -> Option<usize> {
     match toks.get(idx + 1).map(|t| &t.kind) {
         Some(WebTokKind::Punct(b'(')) => Some(idx + 1),
         Some(WebTokKind::OptChain) if tok_punct(toks, idx + 2, b'(') => Some(idx + 2),
@@ -1380,7 +1375,7 @@ pub(crate) fn call_open_after_callee(toks: &[WebTok], idx: usize) -> Option<usiz
     }
 }
 
-pub(crate) fn matching_angle_close(toks: &[WebTok], open_idx: usize) -> Option<usize> {
+fn matching_angle_close(toks: &[WebTok], open_idx: usize) -> Option<usize> {
     let mut d = Delims {
         angle: 1,
         ..Delims::default()
@@ -1399,12 +1394,7 @@ pub(crate) fn matching_angle_close(toks: &[WebTok], open_idx: usize) -> Option<u
     None
 }
 
-pub(crate) fn matching_delim(
-    toks: &[WebTok],
-    open_idx: usize,
-    open_ch: u8,
-    close_ch: u8,
-) -> Option<usize> {
+fn matching_delim(toks: &[WebTok], open_idx: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
     if !tok_punct(toks, open_idx, open_ch) {
         return None;
     }
@@ -1422,7 +1412,7 @@ pub(crate) fn matching_delim(
     None
 }
 
-pub(crate) fn split_top_level(toks: &[WebTok], sep: u8, track_angle: bool) -> Vec<&[WebTok]> {
+fn split_top_level(toks: &[WebTok], sep: u8, track_angle: bool) -> Vec<&[WebTok]> {
     let (mut out, mut d, mut start) = (Vec::new(), Delims::default(), 0usize);
     for (idx, t) in toks.iter().enumerate() {
         if d.is_top(track_angle) && t.is_punct(sep) {
@@ -1437,12 +1427,7 @@ pub(crate) fn split_top_level(toks: &[WebTok], sep: u8, track_angle: bool) -> Ve
     out
 }
 
-pub(crate) fn find_top_level_stop(
-    toks: &[WebTok],
-    start: usize,
-    targets: &[u8],
-    track_angle: bool,
-) -> usize {
+fn find_top_level_stop(toks: &[WebTok], start: usize, targets: &[u8], track_angle: bool) -> usize {
     let mut d = Delims::default();
     for (idx, t) in toks.iter().enumerate().skip(start) {
         if d.is_top(track_angle) && targets.iter().any(|&c| t.is_punct(c)) {
@@ -1455,11 +1440,11 @@ pub(crate) fn find_top_level_stop(
     toks.len()
 }
 
-pub(crate) fn is_member_dot(toks: &[WebTok], idx: usize) -> bool {
+fn is_member_dot(toks: &[WebTok], idx: usize) -> bool {
     toks.get(idx)
         .is_some_and(|t| matches!(t.kind, WebTokKind::Punct(b'.') | WebTokKind::OptChain))
 }
 
-pub(crate) fn is_prop_access(toks: &[WebTok], idx: usize) -> bool {
+fn is_prop_access(toks: &[WebTok], idx: usize) -> bool {
     idx > 0 && is_member_dot(toks, idx - 1)
 }
