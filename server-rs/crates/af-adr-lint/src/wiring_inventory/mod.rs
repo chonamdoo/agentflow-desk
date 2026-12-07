@@ -2,6 +2,7 @@ pub mod cap_guards;
 pub mod rust_extract;
 #[cfg(test)]
 mod tests;
+mod web_cap_guards;
 pub mod web_extract;
 
 use std::collections::BTreeMap;

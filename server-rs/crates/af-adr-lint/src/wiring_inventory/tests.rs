@@ -979,16 +979,33 @@ fn cap_guard_live_repo_smoke_resolves_real_entry_points() {
         "connectors.runtime",
     );
     assert!(!audit.is_guarded(), "audit={audit:?}");
+    let web_eps = inv.entry_points_for("web", "POST", "/api/connectors/{param}/test");
+    assert!(
+        !web_eps.is_empty(),
+        "expected web entry points for POST /api/connectors/{{param}}/test"
+    );
+    assert!(
+        web_eps
+            .iter()
+            .any(|e| e.source_file == "app/apps/web/src/routes/channels.tsx"
+                && e.entry_symbol == "ChannelsPage"),
+        "expected ChannelsPage in web_eps={web_eps:?}"
+    );
+    let mut web_sorted = web_eps.clone();
+    web_sorted.sort();
+    web_sorted.dedup();
+    assert_eq!(
+        web_eps, web_sorted,
+        "web entry_points_for must be sorted and unique"
+    );
     let web_audit = inv.audit_endpoint(
         "web",
         "POST",
         "/api/connectors/{param}/test",
         "connectors.runtime",
     );
-    assert_eq!(
-        web_audit.missing_reason,
-        Some(GuardViolationReason::NoEntryPointsFound)
-    );
+    assert_eq!(web_audit.missing_reason, None, "web_audit={web_audit:?}");
+    assert!(!web_audit.is_guarded(), "web_audit={web_audit:?}");
 }
 
 #[test]
@@ -1454,4 +1471,342 @@ impl Render for GoodMatchesSomeAvail {
             "{good} must pass as guarded: {audit:?}"
         );
     }
+}
+
+#[test]
+fn cap_guard_web_multihop_jsx_hidden_and_disabled() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/apps/web/src/lib/api/terminal-api.ts".into(),
+        r#"
+export async function runTerminal() {
+    return fetch("/api/terminal/run", { method: "POST" });
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/lib/api/index.ts".into(),
+        r#"
+export { runTerminal } from "./terminal-api";
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/RunLeaf.tsx".into(),
+        r#"
+import { runTerminal } from "@/lib/api";
+
+export default function RunLeaf() {
+    return <button onClick={() => runTerminal()} />;
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/Toolbar.tsx".into(),
+        r#"
+import * as api from "@/lib/api/terminal-api";
+import { runTerminal } from "@/lib/api";
+import RunLeaf from "./RunLeaf";
+
+export function HiddenAnd({ caps }: Props) {
+    const ok = capabilityState(caps, "terminal.pty").state === "available";
+    return <div>{ok && <button onClick={() => runTerminal()} />}</div>;
+}
+
+export function HiddenTernary({ caps }: Props) {
+    return capabilityState(caps, "terminal.pty").state === "available"
+        ? <button onClick={() => api.runTerminal()} />
+        : null;
+}
+
+export function HiddenEarlyReturn({ caps }: Props) {
+    if (capabilityState(caps, "terminal.pty").state !== "available") {
+        return null;
+    }
+    return <RunLeaf />;
+}
+
+export function DisabledCallback({ caps }: Props) {
+    const avail = caps.items["terminal.pty"]?.state === "available";
+    const onLaunch = useCallback(() => {
+        runTerminal();
+    }, []);
+    return <button disabled={!avail} onClick={onLaunch} />;
+}
+
+export function AriaDisabledBtn({ caps }: Props) {
+    const avail = isCapabilityAvailable(caps, "terminal.pty");
+    return <button aria-disabled={!avail} onClick={() => runTerminal()} />;
+}
+
+export const ExpressArrow = ({ caps }: Props) =>
+    capabilityState(caps, "terminal.pty").state === "available" && (
+        <button onClick={() => runTerminal()} />
+    );
+
+export const MemoPanel = React.memo(({ caps }: Props) => {
+    const ok = capabilityState(caps, "terminal.pty").state === "available";
+    return ok ? <button onClick={() => runTerminal()} /> : null;
+});
+"#
+        .into(),
+    );
+
+    let audit =
+        verify_unavailable_ui_guards(&files, "web", "POST", "/api/terminal/run", "terminal.pty")
+            .expect("all seven Web entry points should be guarded");
+    assert!(audit.is_guarded(), "audit={audit:?}");
+    let bindings = audit.guard_bindings();
+    assert_eq!(bindings.len(), 7, "bindings={bindings:?}");
+    for (sym, beh) in [
+        ("HiddenAnd", UnavailableUiBehavior::Hidden),
+        ("HiddenTernary", UnavailableUiBehavior::Hidden),
+        ("HiddenEarlyReturn", UnavailableUiBehavior::Hidden),
+        ("DisabledCallback", UnavailableUiBehavior::Disabled),
+        ("AriaDisabledBtn", UnavailableUiBehavior::Disabled),
+        ("ExpressArrow", UnavailableUiBehavior::Hidden),
+        ("MemoPanel", UnavailableUiBehavior::Hidden),
+    ] {
+        assert!(
+            bindings
+                .iter()
+                .any(|b| b.entry_symbol == sym && b.ui_behavior == beh),
+            "expected {sym} with {beh:?} in bindings={bindings:?}"
+        );
+    }
+}
+
+#[test]
+fn cap_guard_web_negatives_click_only_comment_wrong_cap_non_ui_and_m5() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/apps/web/src/api/terminal-api.ts".into(),
+        r#"
+export function runTerminal() {
+    return fetch("/api/terminal/run", { method: "POST" });
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/BadPanels.tsx".into(),
+        r#"
+import { runTerminal } from "../api/terminal-api";
+
+export function BadClickOnly({ caps }: Props) {
+    const avail = capabilityState(caps, "terminal.pty").state === "available";
+    const onLaunch = () => {
+        if (!avail) return;
+        runTerminal();
+    };
+    return <button onClick={onLaunch} />;
+}
+
+export function BadCommentOnly({ caps }: Props) {
+    const _unused = caps.items["terminal.pty"].state === "available";
+    /* avail && <button onClick={runTerminal} /> */
+    return <button onClick={() => runTerminal()} />;
+}
+
+export function BadWrongCap({ caps }: Props) {
+    const other = capabilityState(caps, "search.fts").state === "available";
+    return <div>{other && <button onClick={() => runTerminal()} />}</div>;
+}
+
+export function useNonUiHookWithGeneric(caps: Capabilities) {
+    const [val] = useState<MyState>(null);
+    if (capabilityState(caps, "terminal.pty").state === "available") {
+        runTerminal();
+    }
+    return val;
+}
+
+export function GoodSibling({ caps }: Props) {
+    const avail = capabilityState(caps, "terminal.pty").state === "available";
+    return <div>{avail && <button onClick={() => runTerminal()} />}</div>;
+}
+
+export function UnguardedSibling() {
+    return <button onClick={() => runTerminal()} />;
+}
+"#
+        .into(),
+    );
+
+    let inv = analyze_sources_guard_inventory(&files).expect("analyze web negatives");
+    let audit = inv.audit_endpoint("web", "POST", "/api/terminal/run", "terminal.pty");
+    assert!(!audit.is_guarded(), "audit={audit:?}");
+    let find = |sym: &str| {
+        audit
+            .entry_reports
+            .iter()
+            .find(|r| r.entry.entry_symbol == sym)
+            .unwrap_or_else(|| panic!("missing {sym} in {audit:?}"))
+    };
+    assert_eq!(
+        find("BadClickOnly").violation,
+        Some(GuardViolationReason::MissingUnavailableUiBehavior)
+    );
+    assert_eq!(
+        find("BadCommentOnly").violation,
+        Some(GuardViolationReason::MissingGuard)
+    );
+    assert_eq!(
+        find("BadWrongCap").violation,
+        Some(GuardViolationReason::MissingGuard)
+    );
+    assert_eq!(
+        find("useNonUiHookWithGeneric").violation,
+        Some(GuardViolationReason::MissingUnavailableUiBehavior)
+    );
+    assert!(find("GoodSibling").guarded);
+    assert_eq!(
+        find("UnguardedSibling").violation,
+        Some(GuardViolationReason::MissingGuard)
+    );
+    let err = inv
+        .verify_guarded("web", "POST", "/api/terminal/run", "terminal.pty")
+        .expect_err("must fail with unguarded sibling");
+    assert!(err.contains("UnguardedSibling"), "err={err}");
+}
+
+#[test]
+fn cap_guard_web_soundness_precedence_demorgan_shadowing_early_return_and_same_line() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/apps/web/src/api/terminal-api.ts".into(),
+        r#"
+export function runTerminal() {
+    return fetch("/api/terminal/run", { method: "POST" });
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/Soundness.tsx".into(),
+        r#"
+import { runTerminal } from "../api/terminal-api";
+
+export function BadNotPrecedence({ caps, other }: Props) {
+    const a = capabilityState(caps, "terminal.pty").state === "available";
+    return <div>{(!a || other) && <button onClick={() => runTerminal()} />}</div>;
+}
+
+export function BadDeMorganDisabledAnd({ caps }: Props) {
+    const a = capabilityState(caps, "terminal.pty").state === "available";
+    const b = capabilityState(caps, "search.fts").state === "available";
+    return <button disabled={!a && !b} onClick={() => runTerminal()} />;
+}
+
+export function BadDeMorganNotOr({ caps }: Props) {
+    const a = capabilityState(caps, "terminal.pty").state === "available";
+    const b = capabilityState(caps, "search.fts").state === "available";
+    return <button disabled={!(a || b)} onClick={() => runTerminal()} />;
+}
+
+export function BadInvertedDisabled({ caps }: Props) {
+    const a = capabilityState(caps, "terminal.pty").state === "available";
+    return <button disabled={a} onClick={() => runTerminal()} />;
+}
+
+export function GoodDeMorganDisabledOr({ caps }: Props) {
+    const a = capabilityState(caps, "terminal.pty").state === "available";
+    const b = capabilityState(caps, "search.fts").state === "available";
+    return <button disabled={!a || !b} onClick={() => runTerminal()} />;
+}
+
+export function GoodDeMorganNotAnd({ caps }: Props) {
+    const a = capabilityState(caps, "terminal.pty").state === "available";
+    const b = capabilityState(caps, "search.fts").state === "available";
+    return <button disabled={!(a && b)} onClick={() => runTerminal()} />;
+}
+
+export function BadShadowAndReassign({ caps }: Props) {
+    let ok = capabilityState(caps, "terminal.pty").state === "available";
+    ok = false;
+    if (ok) {
+        return <button onClick={() => runTerminal()} />;
+    }
+    return null;
+}
+
+export function BadEarlyReturnThenCall({ caps }: Props) {
+    if (capabilityState(caps, "terminal.pty").state !== "available") {
+        runTerminal();
+        return null;
+    }
+    return <div />;
+}
+
+export function BadConditionalEarlyReturn({ caps, flag }: Props) {
+    if (capabilityState(caps, "terminal.pty").state !== "available") {
+        if (flag) return null;
+    }
+    return <button onClick={() => runTerminal()} />;
+}
+
+export function BadNestedFnReturn({ caps }: Props) {
+    if (capabilityState(caps, "terminal.pty").state !== "available") {
+        const helper = () => { return 1; };
+        void helper;
+    }
+    return <button onClick={() => runTerminal()} />;
+}
+
+export function BadObjectTruthiness({ caps }: Props) {
+    const st = capabilityState(caps, "terminal.pty");
+    return <div>{st && <button onClick={() => runTerminal()} />}</div>;
+}
+
+export function SameLineSplit({ caps }: Props) {
+    const ok = capabilityState(caps, "terminal.pty").state === "available";
+    if (ok) { fetch("/api/same/line", { method: "POST" }); } fetch("/api/same/line", { method: "GET" });
+    return <div />;
+}
+"#
+        .into(),
+    );
+
+    let inv = analyze_sources_guard_inventory(&files).expect("analyze web soundness");
+    let audit = inv.audit_endpoint("web", "POST", "/api/terminal/run", "terminal.pty");
+    for bad in [
+        "BadNotPrecedence",
+        "BadDeMorganDisabledAnd",
+        "BadDeMorganNotOr",
+        "BadInvertedDisabled",
+        "BadShadowAndReassign",
+        "BadEarlyReturnThenCall",
+        "BadConditionalEarlyReturn",
+        "BadNestedFnReturn",
+        "BadObjectTruthiness",
+    ] {
+        assert!(
+            audit
+                .entry_reports
+                .iter()
+                .any(|r| r.entry.entry_symbol == bad && !r.guarded),
+            "{bad} must fail closed: {audit:?}"
+        );
+    }
+    for good in ["GoodDeMorganDisabledOr", "GoodDeMorganNotAnd"] {
+        assert!(
+            audit
+                .entry_reports
+                .iter()
+                .any(|r| r.entry.entry_symbol == good && r.guarded),
+            "{good} must pass: {audit:?}"
+        );
+    }
+    assert!(
+        inv.audit_endpoint("web", "POST", "/api/same/line", "terminal.pty")
+            .is_guarded(),
+        "same-line guarded POST must pass via (line, offset)"
+    );
+    assert!(
+        !inv.audit_endpoint("web", "GET", "/api/same/line", "terminal.pty")
+            .is_guarded(),
+        "same-line unguarded GET must fail via (line, offset)"
+    );
 }
