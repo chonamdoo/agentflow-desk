@@ -1,0 +1,1698 @@
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::process::Stdio;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use af_desk_db::write::{new_uuid, sha256_lower_hex};
+use af_redact::redact_sensitive_text;
+use http::header::{ACCEPT, CONTENT_TYPE, HOST};
+use http::{Method, Request};
+use http_body_util::{BodyExt, Full};
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::process::Command;
+use tokio::time::timeout;
+use url::{Host, Url};
+
+use crate::vault::{PersistenceMode, ServerVault, VaultWarning};
+
+const INTENT_TTL_SECS: u64 = 15 * 60;
+const MAX_PENDING_INTENTS: usize = 128;
+const MCP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const MCP_STDIO_MAX_LINE_BYTES: usize = 1024 * 1024;
+const MCP_STDIO_MAX_SKIP_LINES: usize = 64;
+const MCP_STDERR_TAIL_BYTES: usize = 4096;
+const MCP_MAX_TOOL_PAGES: usize = 5;
+const MCP_MAX_TOOLS: usize = 256;
+const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+type RouteErr = (u16, &'static str, String);
+
+/// Pending previewed install intent bound by SHA-256 hash and expiry.
+#[derive(Debug, Clone)]
+pub struct PendingMcpInstallIntent {
+    pub intent_id: String,
+    pub intent_hash: String,
+    pub expires_at_ms: u64,
+    pub catalog_entry: Value,
+    pub catalog_id: String,
+    pub install_id: String,
+    pub pinned_version: String,
+    pub transport: String,
+    pub resolved_spec_without_secrets: Value,
+    pub required_secrets: Vec<Value>,
+    pub target_providers: Vec<String>,
+    pub target_bot_ids: Vec<String>,
+}
+
+/// Thread-safe bounded store for pending MCP marketplace install intents.
+#[derive(Default)]
+pub struct McpInstallIntentStore {
+    intents: Mutex<HashMap<String, PendingMcpInstallIntent>>,
+}
+
+impl McpInstallIntentStore {
+    /// Records a previewed install intent and prunes expired or excess entries.
+    pub fn insert(&self, intent: PendingMcpInstallIntent) {
+        let now = now_ms();
+        let mut guard = self.intents.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, item| item.expires_at_ms > now);
+        while guard.len() >= MAX_PENDING_INTENTS {
+            let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, item)| item.expires_at_ms)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            guard.remove(&oldest);
+        }
+        guard.insert(intent.intent_id.clone(), intent);
+    }
+
+    /// Consumes a valid, unexpired install intent whose hash matches `expected_hash`.
+    pub fn take_verified(
+        &self,
+        intent_id: &str,
+        expected_hash: &str,
+    ) -> Result<PendingMcpInstallIntent, &'static str> {
+        let now = now_ms();
+        let mut guard = self.intents.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, item| item.expires_at_ms > now);
+        let Some(existing) = guard.get(intent_id) else {
+            return Err("Install intent not found or expired; re-run preview before installing");
+        };
+        if existing.intent_hash != expected_hash {
+            return Err("Install intent hash mismatch; re-run preview before installing");
+        }
+        guard
+            .remove(intent_id)
+            .ok_or("Install intent not found or expired; re-run preview before installing")
+    }
+}
+
+/// Validates an MCP marketplace catalog or install identifier (`^[a-z0-9][a-z0-9-]{1,62}$`).
+pub fn is_valid_mcp_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 63 {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Returns `true` when `value` contains shell metacharacters or control bytes.
+pub fn contains_shell_metacharacters(value: &str) -> bool {
+    if value.bytes().any(|b| {
+        matches!(
+            b,
+            b';' | b'|' | b'&' | b'`' | b'<' | b'>' | b'\r' | b'\n' | b'\0'
+        )
+    }) {
+        return true;
+    }
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if bytes.get(i + 1) == Some(&b'(') {
+                return true;
+            }
+            if bytes.get(i + 1) == Some(&b'{') {
+                let mut j = i + 2;
+                if let Some(&first) = bytes.get(j)
+                    && (first.is_ascii_alphabetic() || first == b'_')
+                {
+                    j += 1;
+                    while let Some(&c) = bytes.get(j) {
+                        if c.is_ascii_alphanumeric() || c == b'_' {
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if bytes.get(j) == Some(&b'}') {
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                return true;
+            } else {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Validates that a package version is strictly pinned (no `latest`, ranges, or wildcards).
+pub fn is_pinned_exact_version(version: &str) -> bool {
+    let trimmed = version.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 80
+        || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+        || contains_shell_metacharacters(trimmed)
+        || trimmed.contains('*')
+        || trimmed.contains("||")
+    {
+        return false;
+    }
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "latest" | "next" | "canary" | "beta" | "alpha" | "rc" | "x"
+    ) {
+        return false;
+    }
+    if trimmed.starts_with(['^', '~', '>', '<', '=']) {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validates a secret environment or header key name (`^[A-Za-z_][A-Za-z0-9_-]*$`).
+pub fn is_valid_mcp_secret_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 100 {
+        return false;
+    }
+    (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Builds the canonical vault key (`mcp.<install_id>.<secret_key>`) for an MCP install secret.
+pub fn mcp_vault_secret_key(install_id: &str, env_or_header: &str) -> String {
+    let safe_field: String = env_or_header
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("mcp.{install_id}.{safe_field}")
+}
+
+/// Builds a previewed MCP marketplace install intent and response payload.
+pub fn build_preview(
+    catalog: &[Value],
+    body: &Value,
+    current_host_kind: &str,
+    store: &McpInstallIntentStore,
+) -> Result<Value, (u16, &'static str, String)> {
+    let catalog_id = body
+        .get("catalogId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| (400, "invalid_request", "catalogId is required".to_string()))?;
+
+    let entry = catalog
+        .iter()
+        .find(|e| e.get("id").and_then(Value::as_str) == Some(catalog_id))
+        .ok_or_else(|| {
+            (
+                404,
+                "catalog_not_found",
+                format!("No MCP catalog entry '{catalog_id}'"),
+            )
+        })?;
+
+    let install_id = match body
+        .get("installId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => custom.to_string(),
+        None => catalog_id.to_string(),
+    };
+    if !is_valid_mcp_id(&install_id) {
+        return Err((
+            400,
+            "invalid_install_id",
+            "installId must match ^[a-z0-9][a-z0-9-]{1,62}$".to_string(),
+        ));
+    }
+
+    let config_values = parse_string_map(body.get("configValues"), "configValues")?;
+    let target_providers = parse_target_providers(body.get("targetProviders"))?;
+    let target_bot_ids = parse_string_array(body.get("targetBotIds"), "targetBotIds")?;
+
+    let (resolved_spec, pinned_version) = resolve_catalog_spec(entry, &config_values)?;
+    let transport = entry
+        .get("transport")
+        .and_then(Value::as_str)
+        .unwrap_or("stdio")
+        .to_string();
+    let host_compat = entry
+        .get("hostCompat")
+        .and_then(Value::as_str)
+        .unwrap_or("both")
+        .to_string();
+    let host_compatible = host_compat == "both" || host_compat == current_host_kind;
+    let risk_tier = entry
+        .get("riskTier")
+        .and_then(Value::as_str)
+        .unwrap_or("mutating_requires_approval")
+        .to_string();
+    let default_action_classes = entry
+        .get("defaultActionClasses")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let required_secrets = entry
+        .get("requiredSecrets")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let canonical_intent = json!({
+        "catalogId": catalog_id,
+        "installId": install_id,
+        "pinnedVersion": pinned_version,
+        "resolvedSpecWithoutSecrets": resolved_spec,
+        "targetProviders": target_providers,
+        "targetBotIds": target_bot_ids,
+    });
+    let intent_hash = sha256_lower_hex(canonical_intent.to_string().as_bytes());
+    let intent_id = format!("mcpi_{}", new_uuid().replace('-', ""));
+    let expires_at_ms = now_ms().saturating_add(INTENT_TTL_SECS * 1000);
+
+    store.insert(PendingMcpInstallIntent {
+        intent_id: intent_id.clone(),
+        intent_hash: intent_hash.clone(),
+        expires_at_ms,
+        catalog_entry: entry.clone(),
+        catalog_id: catalog_id.to_string(),
+        install_id: install_id.clone(),
+        pinned_version: pinned_version.clone(),
+        transport: transport.clone(),
+        resolved_spec_without_secrets: resolved_spec.clone(),
+        required_secrets: required_secrets.clone(),
+        target_providers: target_providers.clone(),
+        target_bot_ids: target_bot_ids.clone(),
+    });
+
+    Ok(json!({
+        "intentId": intent_id,
+        "intentHash": intent_hash,
+        "expiresAt": expires_at_ms,
+        "catalogId": catalog_id,
+        "installId": install_id,
+        "pinnedVersion": pinned_version,
+        "transport": transport,
+        "hostCompat": host_compat,
+        "currentHostKind": current_host_kind,
+        "hostCompatible": host_compatible,
+        "riskTier": risk_tier,
+        "defaultActionClasses": default_action_classes,
+        "resolvedSpecWithoutSecrets": resolved_spec,
+        "requiredSecrets": required_secrets,
+        "targetProviders": target_providers,
+        "targetBotIds": target_bot_ids,
+        "policyEpoch": 1,
+    }))
+}
+
+/// Validates and stores MCP install secrets in `ServerVault`, returning DB upsert payload + warnings.
+pub fn prepare_install_payload(
+    body: &Value,
+    store: &McpInstallIntentStore,
+    vault: Option<&ServerVault>,
+) -> Result<(Value, Vec<VaultWarning>), (u16, &'static str, String)> {
+    let persistence_mode = match body.get("rememberSecrets").and_then(Value::as_bool) {
+        Some(true) => PersistenceMode::Remember,
+        _ => PersistenceMode::MemoryOnly,
+    };
+    let provided_secrets = parse_string_map(body.get("secrets"), "secrets")?;
+
+    if let Some(intent_id) = body
+        .get("intentId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if body.get("confirmedByOwner").and_then(Value::as_bool) != Some(true) {
+            return Err((
+                403,
+                "owner_confirmation_required",
+                "MCP marketplace install requires confirmedByOwner: true".to_string(),
+            ));
+        }
+        let expected_hash = body
+            .get("expectedIntentHash")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                (
+                    400,
+                    "invalid_request",
+                    "expectedIntentHash is required with intentId".to_string(),
+                )
+            })?;
+
+        let intent = store
+            .take_verified(intent_id, expected_hash)
+            .map_err(|msg| (409, "intent_mismatch_or_expired", msg.to_string()))?;
+
+        let target_providers = if body.get("targetProviders").is_some() {
+            parse_target_providers(body.get("targetProviders"))?
+        } else {
+            intent.target_providers.clone()
+        };
+        let target_bot_ids = if body.get("targetBotIds").is_some() {
+            parse_string_array(body.get("targetBotIds"), "targetBotIds")?
+        } else {
+            intent.target_bot_ids.clone()
+        };
+
+        let (vault_refs, warnings) = store_mcp_secrets_in_vault(
+            &intent.install_id,
+            &provided_secrets,
+            persistence_mode,
+            vault,
+        )?;
+
+        let entry = &intent.catalog_entry;
+        let payload = json!({
+            "installId": intent.install_id,
+            "catalogId": intent.catalog_id,
+            "name": entry.get("name").and_then(Value::as_str).unwrap_or(&intent.catalog_id),
+            "titleKo": entry.get("titleKo").and_then(Value::as_str).unwrap_or(&intent.catalog_id),
+            "publisher": entry.get("publisher").and_then(Value::as_str).unwrap_or("community"),
+            "trustTier": entry.get("trustTier").and_then(Value::as_str).unwrap_or("community_pinned"),
+            "category": entry.get("category").and_then(Value::as_str).unwrap_or("dev_code"),
+            "transport": intent.transport,
+            "riskTier": entry.get("riskTier").and_then(Value::as_str).unwrap_or("mutating_requires_approval"),
+            "pinnedVersion": intent.pinned_version,
+            "enabled": true,
+            "specWithoutSecrets": intent.resolved_spec_without_secrets,
+            "vaultRefs": vault_refs,
+            "requiredSecrets": intent.required_secrets,
+            "targetProviders": target_providers,
+            "targetBotIds": target_bot_ids,
+        });
+        return Ok((payload, warnings));
+    }
+
+    let mut normalized = body.clone();
+    if let Some(install_id) = normalized
+        .get("installId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    {
+        if !is_valid_mcp_id(&install_id) {
+            return Err((
+                400,
+                "invalid_install_id",
+                "installId must match ^[a-z0-9][a-z0-9-]{1,62}$".to_string(),
+            ));
+        }
+        if let Some(spec) = normalized
+            .get("specWithoutSecrets")
+            .or_else(|| normalized.get("spec"))
+        {
+            validate_spec_safety(spec)?;
+        }
+        let (vault_refs, warnings) =
+            store_mcp_secrets_in_vault(&install_id, &provided_secrets, persistence_mode, vault)?;
+        if let Some(obj) = normalized.as_object_mut() {
+            obj.remove("secrets");
+            obj.remove("rememberSecrets");
+            if !vault_refs.is_empty() {
+                obj.insert("vaultRefs".to_string(), Value::Object(vault_refs));
+            }
+        }
+        return Ok((normalized, warnings));
+    }
+
+    if let Some(spec) = normalized
+        .get("specWithoutSecrets")
+        .or_else(|| normalized.get("spec"))
+    {
+        validate_spec_safety(spec)?;
+    }
+    Ok((normalized, Vec::new()))
+}
+
+/// Removes all vault secrets referenced by an MCP install's `vaultRefs` map.
+pub fn cleanup_install_vault_secrets(install: &Value, vault: Option<&ServerVault>) {
+    let Some(vault) = vault else {
+        return;
+    };
+    let Some(refs) = install.get("vaultRefs").and_then(Value::as_object) else {
+        return;
+    };
+    for val in refs.values() {
+        if let Some(vref) = val.as_str()
+            && let Some(key) = vref.strip_prefix("vault:")
+        {
+            let _ = vault.delete_secret(key);
+        }
+    }
+}
+
+/// Resolves spec and ephemeral secrets for `POST /api/mcp-marketplace/preview-test`, then probes.
+pub async fn run_preview_test(
+    catalog: &[Value],
+    body: &Value,
+) -> Result<Value, (u16, &'static str, String)> {
+    if body.get("confirmedByOwner").and_then(Value::as_bool) != Some(true) {
+        return Err((
+            403,
+            "owner_confirmation_required",
+            "MCP preview test requires confirmedByOwner: true".to_string(),
+        ));
+    }
+    let secrets = parse_string_map(body.get("secrets"), "secrets")?;
+    let spec = if let Some(explicit_spec) = body.get("spec") {
+        validate_spec_safety(explicit_spec)?;
+        explicit_spec.clone()
+    } else {
+        let catalog_id = body
+            .get("catalogId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| (400, "invalid_request", "catalogId is required".to_string()))?;
+        let entry = catalog
+            .iter()
+            .find(|e| e.get("id").and_then(Value::as_str) == Some(catalog_id))
+            .ok_or_else(|| {
+                (
+                    404,
+                    "catalog_not_found",
+                    format!("No MCP catalog entry '{catalog_id}'"),
+                )
+            })?;
+        let config_values = parse_string_map(body.get("configValues"), "configValues")?;
+        let (resolved, _) = resolve_catalog_spec(entry, &config_values)?;
+        resolved
+    };
+
+    let outcome = probe_mcp_spec(&spec, &secrets).await;
+    Ok(outcome.result_json)
+}
+
+/// Outcome returned by probing an MCP server via JSON-RPC 2.0 `initialize` + `tools/list`.
+pub struct McpProbeOutcome {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub tool_manifest_sha256: Option<String>,
+    pub discovered_tools: Vec<Value>,
+    pub result_json: Value,
+}
+
+/// Probes an installed MCP server using secrets resolved from `ServerVault`.
+pub async fn run_installed_test(install: &Value, vault: Option<&ServerVault>) -> McpProbeOutcome {
+    let spec = install
+        .get("specWithoutSecrets")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let mut resolved_secrets = BTreeMap::new();
+    if let Some(refs) = install.get("vaultRefs").and_then(Value::as_object) {
+        for (env_or_header, vref_val) in refs {
+            let Some(vref) = vref_val.as_str() else {
+                continue;
+            };
+            let Some(secret_key) = vref.strip_prefix("vault:") else {
+                continue;
+            };
+            let secret = vault.and_then(|v| v.get_secret(secret_key));
+            let Some(secret_val) = secret else {
+                let err = format!(
+                    "Missing secret in vault for '{env_or_header}' (re-enter secret or enable persistence)"
+                );
+                return McpProbeOutcome {
+                    ok: false,
+                    error: Some(err.clone()),
+                    tool_manifest_sha256: None,
+                    discovered_tools: Vec::new(),
+                    result_json: err_result_json(0, "secrets", &err, false, None),
+                };
+            };
+            resolved_secrets.insert(env_or_header.clone(), secret_val.as_str().to_string());
+        }
+    }
+
+    if let Err((_, _, msg)) = validate_spec_safety(&spec) {
+        return McpProbeOutcome {
+            ok: false,
+            error: Some(msg.clone()),
+            tool_manifest_sha256: None,
+            discovered_tools: Vec::new(),
+            result_json: err_result_json(0, "config_validation", &msg, false, None),
+        };
+    }
+
+    probe_mcp_spec(&spec, &resolved_secrets).await
+}
+
+/// Executes a real MCP JSON-RPC 2.0 `initialize` and `tools/list` probe over stdio or HTTP.
+pub async fn probe_mcp_spec(spec: &Value, secrets: &BTreeMap<String, String>) -> McpProbeOutcome {
+    let started = Instant::now();
+    let transport = spec.get("type").and_then(Value::as_str).unwrap_or("stdio");
+    match transport {
+        "stdio" => probe_stdio_mcp(spec, secrets, started).await,
+        "http" | "streamable-http" | "sse" => probe_http_mcp(spec, secrets, started).await,
+        other => {
+            let msg = format!("Unsupported MCP transport '{other}'");
+            McpProbeOutcome {
+                ok: false,
+                error: Some(msg.clone()),
+                tool_manifest_sha256: None,
+                discovered_tools: Vec::new(),
+                result_json: err_result_json(0, "config_validation", &msg, false, None),
+            }
+        }
+    }
+}
+
+async fn probe_stdio_mcp(
+    spec: &Value,
+    secrets: &BTreeMap<String, String>,
+    started: Instant,
+) -> McpProbeOutcome {
+    let Some(command) = spec
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        let msg = "stdio MCP spec requires a non-empty command".to_string();
+        return McpProbeOutcome {
+            ok: false,
+            error: Some(msg.clone()),
+            tool_manifest_sha256: None,
+            discovered_tools: Vec::new(),
+            result_json: err_result_json(
+                elapsed_ms(started),
+                "config_validation",
+                &msg,
+                false,
+                None,
+            ),
+        };
+    };
+
+    let args: Vec<String> = spec
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut cmd = Command::new(command);
+    cmd.args(&args)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    for safe_key in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"] {
+        if let Some(val) = std::env::var_os(safe_key) {
+            cmd.env(safe_key, val);
+        }
+    }
+    if let Some(env_map) = spec.get("env").and_then(Value::as_object) {
+        for (k, v) in env_map {
+            if af_vault::is_scrubbed_vault_env_key(k) {
+                continue;
+            }
+            if let Some(s) = v.as_str() {
+                cmd.env(k, s);
+            }
+        }
+    }
+    for (k, v) in secrets {
+        if af_vault::is_scrubbed_vault_env_key(k) {
+            continue;
+        }
+        cmd.env(k, v);
+    }
+    crate::vault::scrub_child_command_env(&mut cmd);
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+
+    if let Some(cwd) = spec
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cmd.current_dir(cwd);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            let msg = redact_sensitive_text(&format!("Failed to spawn MCP server: {err}"));
+            return McpProbeOutcome {
+                ok: false,
+                error: Some(msg.clone()),
+                tool_manifest_sha256: None,
+                discovered_tools: Vec::new(),
+                result_json: err_result_json(elapsed_ms(started), "spawn", &msg, false, None),
+            };
+        }
+    };
+
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill().await;
+        let msg = "MCP server stdin pipe unavailable".to_string();
+        return McpProbeOutcome {
+            ok: false,
+            error: Some(msg.clone()),
+            tool_manifest_sha256: None,
+            discovered_tools: Vec::new(),
+            result_json: err_result_json(elapsed_ms(started), "spawn", &msg, false, None),
+        };
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill().await;
+        let msg = "MCP server stdout pipe unavailable".to_string();
+        return McpProbeOutcome {
+            ok: false,
+            error: Some(msg.clone()),
+            tool_manifest_sha256: None,
+            discovered_tools: Vec::new(),
+            result_json: err_result_json(elapsed_ms(started), "spawn", &msg, false, None),
+        };
+    };
+    let stderr_task = child.stderr.take().map(|mut err_pipe| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while buf.len() < MCP_STDERR_TAIL_BYTES {
+                match err_pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let keep = n.min(MCP_STDERR_TAIL_BYTES - buf.len());
+                        buf.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+
+    let mut reader = BufReader::new(stdout);
+    let probe_fut = async {
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": { "name": "agentflow-desk", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        write_jsonrpc_line(&mut stdin, &init_req)
+            .await
+            .map_err(|e| ("initialize", e))?;
+
+        let init_reply = read_jsonrpc_reply(&mut reader, 1)
+            .await
+            .map_err(|e| ("initialize", e))?;
+        let init_result = unwrap_jsonrpc_result(&init_reply).map_err(|e| ("initialize", e))?;
+
+        let protocol_version = init_result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let server_info = init_result
+            .get("serverInfo")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let server_name = server_info
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("mcp-server")
+            .to_string();
+        let server_version = server_info
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("0.0.0")
+            .to_string();
+        let server_title = server_info
+            .get("title")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {}
+        });
+        let _ = write_jsonrpc_line(&mut stdin, &notif).await;
+
+        let mut tools: Vec<Value> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut more_pages = false;
+        let mut next_id = 2u64;
+
+        for page in 0..MCP_MAX_TOOL_PAGES {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let list_req = json!({
+                "jsonrpc": "2.0",
+                "id": next_id,
+                "method": "tools/list",
+                "params": params,
+            });
+            write_jsonrpc_line(&mut stdin, &list_req)
+                .await
+                .map_err(|e| ("tools_list", e))?;
+            let list_reply = read_jsonrpc_reply(&mut reader, next_id)
+                .await
+                .map_err(|e| ("tools_list", e))?;
+            next_id += 1;
+            let list_result = unwrap_jsonrpc_result(&list_reply).map_err(|e| ("tools_list", e))?;
+            if let Some(arr) = list_result.get("tools").and_then(Value::as_array) {
+                for item in arr {
+                    if tools.len() >= MCP_MAX_TOOLS {
+                        more_pages = true;
+                        break;
+                    }
+                    tools.push(normalize_discovered_tool(item));
+                }
+            }
+            cursor = list_result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if cursor.is_none() || tools.len() >= MCP_MAX_TOOLS {
+                break;
+            }
+            if page + 1 == MCP_MAX_TOOL_PAGES {
+                more_pages = true;
+            }
+        }
+
+        Ok::<_, (&'static str, String)>((
+            server_name,
+            server_version,
+            server_title,
+            protocol_version,
+            tools,
+            more_pages,
+        ))
+    };
+
+    let outcome = timeout(MCP_PROBE_TIMEOUT, probe_fut).await;
+    drop(stdin);
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+
+    let stderr_tail = match stderr_task {
+        Some(handle) => handle
+            .await
+            .ok()
+            .map(|s| redact_sensitive_text(s.trim()))
+            .filter(|s| !s.is_empty()),
+        None => None,
+    };
+    let duration_ms = elapsed_ms(started);
+
+    match outcome {
+        Ok(Ok((
+            server_name,
+            server_version,
+            server_title,
+            protocol_version,
+            tools,
+            more_pages,
+        ))) => {
+            let manifest_sha = compute_tool_manifest_sha256(&tools);
+            let result_json = json!({
+                "ok": true,
+                "durationMs": duration_ms,
+                "server": {
+                    "name": server_name,
+                    "version": server_version,
+                    "title": server_title,
+                },
+                "protocolVersion": protocol_version,
+                "toolCount": tools.len(),
+                "morePages": more_pages,
+                "tools": tools,
+            });
+            McpProbeOutcome {
+                ok: true,
+                error: None,
+                tool_manifest_sha256: Some(manifest_sha),
+                discovered_tools: tools,
+                result_json,
+            }
+        }
+        Ok(Err((stage, err))) => {
+            let safe_err = redact_sensitive_text(&err);
+            McpProbeOutcome {
+                ok: false,
+                error: Some(safe_err.clone()),
+                tool_manifest_sha256: None,
+                discovered_tools: Vec::new(),
+                result_json: err_result_json(
+                    duration_ms,
+                    stage,
+                    &safe_err,
+                    false,
+                    stderr_tail.as_deref(),
+                ),
+            }
+        }
+        Err(_) => {
+            let msg = format!("MCP probe timed out after {}s", MCP_PROBE_TIMEOUT.as_secs());
+            McpProbeOutcome {
+                ok: false,
+                error: Some(msg.clone()),
+                tool_manifest_sha256: None,
+                discovered_tools: Vec::new(),
+                result_json: err_result_json(
+                    duration_ms,
+                    "timeout",
+                    &msg,
+                    true,
+                    stderr_tail.as_deref(),
+                ),
+            }
+        }
+    }
+}
+
+async fn probe_http_mcp(
+    spec: &Value,
+    secrets: &BTreeMap<String, String>,
+    started: Instant,
+) -> McpProbeOutcome {
+    let Some(raw_url) = spec
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        let msg = "HTTP MCP spec requires a non-empty url".to_string();
+        return McpProbeOutcome {
+            ok: false,
+            error: Some(msg.clone()),
+            tool_manifest_sha256: None,
+            discovered_tools: Vec::new(),
+            result_json: err_result_json(
+                elapsed_ms(started),
+                "config_validation",
+                &msg,
+                false,
+                None,
+            ),
+        };
+    };
+
+    let parsed = match validate_mcp_http_url(raw_url) {
+        Ok(u) => u,
+        Err(msg) => {
+            return McpProbeOutcome {
+                ok: false,
+                error: Some(msg.clone()),
+                tool_manifest_sha256: None,
+                discovered_tools: Vec::new(),
+                result_json: err_result_json(
+                    elapsed_ms(started),
+                    "config_validation",
+                    &msg,
+                    false,
+                    None,
+                ),
+            };
+        }
+    };
+
+    if parsed.scheme() != "http" {
+        let msg = "Direct HTTPS MCP probe is not available without TLS transport; verify via loopback HTTP test or stdio".to_string();
+        return McpProbeOutcome {
+            ok: false,
+            error: Some(msg.clone()),
+            tool_manifest_sha256: None,
+            discovered_tools: Vec::new(),
+            result_json: err_result_json(elapsed_ms(started), "transport", &msg, false, None),
+        };
+    }
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let Some(hmap) = spec.get("headers").and_then(Value::as_object) {
+        for (k, v) in hmap {
+            if let Some(s) = v.as_str() {
+                headers.push((k.clone(), s.to_string()));
+            }
+        }
+    }
+    for (k, v) in secrets {
+        if k.eq_ignore_ascii_case("authorization") {
+            let formatted = if v.contains(' ') {
+                v.clone()
+            } else {
+                format!("Bearer {v}")
+            };
+            headers.push(("Authorization".to_string(), formatted));
+        } else {
+            headers.push((k.clone(), v.clone()));
+        }
+    }
+
+    let probe_fut = async {
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": { "name": "agentflow-desk", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        let init_reply = post_http_jsonrpc(&parsed, &headers, &init_req)
+            .await
+            .map_err(|e| ("initialize", e))?;
+        let init_result = unwrap_jsonrpc_result(&init_reply).map_err(|e| ("initialize", e))?;
+        let protocol_version = init_result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let server_info = init_result
+            .get("serverInfo")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let server_name = server_info
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("mcp-server")
+            .to_string();
+        let server_version = server_info
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("0.0.0")
+            .to_string();
+        let server_title = server_info
+            .get("title")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+
+        let list_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        });
+        let list_reply = post_http_jsonrpc(&parsed, &headers, &list_req)
+            .await
+            .map_err(|e| ("tools_list", e))?;
+        let list_result = unwrap_jsonrpc_result(&list_reply).map_err(|e| ("tools_list", e))?;
+        let mut tools = Vec::new();
+        if let Some(arr) = list_result.get("tools").and_then(Value::as_array) {
+            for item in arr.iter().take(MCP_MAX_TOOLS) {
+                tools.push(normalize_discovered_tool(item));
+            }
+        }
+        Ok::<_, (&'static str, String)>((
+            server_name,
+            server_version,
+            server_title,
+            protocol_version,
+            tools,
+        ))
+    };
+
+    let duration_ms = elapsed_ms(started);
+    match timeout(MCP_PROBE_TIMEOUT, probe_fut).await {
+        Ok(Ok((server_name, server_version, server_title, protocol_version, tools))) => {
+            let manifest_sha = compute_tool_manifest_sha256(&tools);
+            let result_json = json!({
+                "ok": true,
+                "durationMs": elapsed_ms(started),
+                "server": {
+                    "name": server_name,
+                    "version": server_version,
+                    "title": server_title,
+                },
+                "protocolVersion": protocol_version,
+                "toolCount": tools.len(),
+                "morePages": false,
+                "tools": tools,
+            });
+            McpProbeOutcome {
+                ok: true,
+                error: None,
+                tool_manifest_sha256: Some(manifest_sha),
+                discovered_tools: tools,
+                result_json,
+            }
+        }
+        Ok(Err((stage, err))) => {
+            let safe_err = redact_sensitive_text(&err);
+            McpProbeOutcome {
+                ok: false,
+                error: Some(safe_err.clone()),
+                tool_manifest_sha256: None,
+                discovered_tools: Vec::new(),
+                result_json: err_result_json(duration_ms, stage, &safe_err, false, None),
+            }
+        }
+        Err(_) => {
+            let msg = format!(
+                "MCP HTTP probe timed out after {}s",
+                MCP_PROBE_TIMEOUT.as_secs()
+            );
+            McpProbeOutcome {
+                ok: false,
+                error: Some(msg.clone()),
+                tool_manifest_sha256: None,
+                discovered_tools: Vec::new(),
+                result_json: err_result_json(elapsed_ms(started), "timeout", &msg, true, None),
+            }
+        }
+    }
+}
+
+async fn post_http_jsonrpc(
+    url: &Url,
+    headers: &[(String, String)],
+    body: &Value,
+) -> Result<Value, String> {
+    let host = url.host_str().ok_or("URL missing host")?;
+    let port = url.port_or_known_default().ok_or("URL missing port")?;
+    let addr = format!("{host}:{port}");
+    let stream = TcpStream::connect(&addr)
+        .await
+        .map_err(|e| format!("HTTP connect failed: {e}"))?;
+    let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| format!("HTTP handshake failed: {e}"))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let path_and_query = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_string(),
+    };
+    let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+    let mut req_builder = Request::builder()
+        .method(Method::POST)
+        .uri(path_and_query)
+        .header(HOST, format!("{host}:{port}"))
+        .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "application/json, text/event-stream");
+    for (k, v) in headers {
+        req_builder = req_builder.header(k.as_str(), v.as_str());
+    }
+    let req = req_builder
+        .body(Full::new(bytes::Bytes::from(payload)))
+        .map_err(|e| format!("Invalid HTTP request: {e}"))?;
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|e| format!("HTTP send failed: {e}"))?;
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| format!("HTTP read failed: {e}"))?
+        .to_bytes();
+    if !status.is_success() {
+        return Err(format!("HTTP status {status}"));
+    }
+    if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
+        return Ok(parsed);
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("data:")
+            && let Ok(parsed) = serde_json::from_str::<Value>(rest.trim())
+        {
+            return Ok(parsed);
+        }
+    }
+    Err("HTTP MCP server returned non-JSON body".to_string())
+}
+
+fn validate_mcp_http_url(raw: &str) -> Result<Url, String> {
+    let url = Url::parse(raw).map_err(|_| "Invalid MCP endpoint URL".to_string())?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("MCP URL must not embed credentials".to_string());
+    }
+    let allow_loopback = cfg!(any(test, feature = "test-support"))
+        || std::env::var("AFDESK_TEST").as_deref() == Ok("1");
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_loopback => {}
+        _ => return Err("Remote MCP endpoint must use https://".to_string()),
+    }
+    let host = url
+        .host()
+        .ok_or_else(|| "MCP URL missing host".to_string())?;
+    match host {
+        Host::Ipv4(ip) => {
+            if ip.is_loopback() {
+                if !allow_loopback {
+                    return Err("Loopback MCP endpoint blocked by SSRF policy".to_string());
+                }
+            } else if is_non_public_ipv4(ip) {
+                return Err("Private or link-local MCP IP blocked by SSRF policy".to_string());
+            }
+        }
+        Host::Ipv6(ip) => {
+            if ip.is_loopback() {
+                if !allow_loopback {
+                    return Err("Loopback MCP endpoint blocked by SSRF policy".to_string());
+                }
+            } else if is_non_public_ipv6(ip) {
+                return Err("Private or link-local MCP IPv6 blocked by SSRF policy".to_string());
+            }
+        }
+        Host::Domain(dom) => {
+            let lower = dom.to_ascii_lowercase();
+            if lower == "localhost" {
+                if !allow_loopback {
+                    return Err("Loopback MCP host blocked by SSRF policy".to_string());
+                }
+            } else if lower.ends_with(".local")
+                || lower.ends_with(".internal")
+                || lower.ends_with(".ts.net")
+                || lower.parse::<IpAddr>().is_ok()
+            {
+                return Err("Local/internal MCP host blocked by SSRF policy".to_string());
+            }
+        }
+    }
+    Ok(url)
+}
+
+fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64)
+}
+
+fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (ip.segments()[0] & 0xfe00) == 0xfc00
+        || (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+async fn write_jsonrpc_line(
+    stdin: &mut tokio::process::ChildStdin,
+    payload: &Value,
+) -> Result<(), String> {
+    let mut line = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    stdin
+        .write_all(&line)
+        .await
+        .map_err(|e| format!("Failed to write JSON-RPC request: {e}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("Failed to flush JSON-RPC request: {e}"))
+}
+
+async fn read_jsonrpc_reply(
+    reader: &mut BufReader<tokio::process::ChildStdout>,
+    expected_id: u64,
+) -> Result<Value, String> {
+    for _ in 0..MCP_STDIO_MAX_SKIP_LINES {
+        let mut line = Vec::new();
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|e| format!("Failed to read MCP stdout: {e}"))?;
+        if n == 0 {
+            return Err("MCP server closed stdout before replying".to_string());
+        }
+        if line.len() > MCP_STDIO_MAX_LINE_BYTES {
+            return Err("MCP server response line exceeded safety cap".to_string());
+        }
+        let text = String::from_utf8_lossy(&line);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
+            return Ok(val);
+        }
+    }
+    Err("MCP server produced too many non-matching stdout lines".to_string())
+}
+
+fn unwrap_jsonrpc_result(reply: &Value) -> Result<Value, String> {
+    if let Some(err) = reply.get("error") {
+        let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("JSON-RPC error");
+        return Err(format!("JSON-RPC error ({code}): {msg}"));
+    }
+    reply
+        .get("result")
+        .cloned()
+        .ok_or_else(|| "JSON-RPC reply missing result".to_string())
+}
+
+fn normalize_discovered_tool(item: &Value) -> Value {
+    let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("unnamed_tool");
+    let description = item
+        .get("description")
+        .and_then(Value::as_str)
+        .map(redact_sensitive_text);
+    json!({
+        "name": name,
+        "description": description,
+    })
+}
+
+fn compute_tool_manifest_sha256(tools: &[Value]) -> String {
+    let mut names_and_descs: Vec<(&str, &str)> = tools
+        .iter()
+        .map(|t| {
+            (
+                t.get("name").and_then(Value::as_str).unwrap_or(""),
+                t.get("description").and_then(Value::as_str).unwrap_or(""),
+            )
+        })
+        .collect();
+    names_and_descs.sort_unstable();
+    let canonical = serde_json::to_string(&names_and_descs).unwrap_or_default();
+    sha256_lower_hex(canonical.as_bytes())
+}
+
+fn resolve_catalog_spec(
+    entry: &Value,
+    config_values: &BTreeMap<String, String>,
+) -> Result<(Value, String), (u16, &'static str, String)> {
+    let transport = entry
+        .get("transport")
+        .and_then(Value::as_str)
+        .unwrap_or("stdio");
+
+    let mut effective_config = BTreeMap::new();
+    if let Some(fields) = entry.get("configFields").and_then(Value::as_array) {
+        for field in fields {
+            let Some(key) = field.get("key").and_then(Value::as_str) else {
+                continue;
+            };
+            let required = field
+                .get("required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let default_val = field
+                .get("defaultValue")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let provided = config_values
+                .get(key)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            match provided.or(default_val) {
+                Some(val) => {
+                    if contains_shell_metacharacters(val) {
+                        return Err((
+                            400,
+                            "invalid_config_value",
+                            format!("Config field '{key}' contains forbidden shell metacharacters"),
+                        ));
+                    }
+                    effective_config.insert(key.to_string(), val.to_string());
+                }
+                None if required => {
+                    return Err((
+                        400,
+                        "missing_required_config",
+                        format!("Required config field '{key}' is missing"),
+                    ));
+                }
+                None => {}
+            }
+        }
+    }
+
+    let pinned_version = entry
+        .get("pinnedPackage")
+        .and_then(|p| p.get("exactVersion"))
+        .and_then(Value::as_str)
+        .unwrap_or("1.0.0")
+        .to_string();
+    if !is_pinned_exact_version(&pinned_version) {
+        return Err((
+            400,
+            "unpinned_version",
+            "Catalog entry version must be strictly pinned".to_string(),
+        ));
+    }
+
+    if transport == "stdio" {
+        let tmpl = entry.get("commandTemplate").ok_or_else(|| {
+            (
+                400,
+                "invalid_catalog_entry",
+                "stdio catalog entry missing commandTemplate".to_string(),
+            )
+        })?;
+        let command = tmpl
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                (
+                    400,
+                    "invalid_catalog_entry",
+                    "commandTemplate.command must be non-empty".to_string(),
+                )
+            })?;
+        if contains_shell_metacharacters(command)
+            || command.bytes().any(|b| b.is_ascii_whitespace())
+        {
+            return Err((
+                400,
+                "invalid_command",
+                "Command must not contain whitespace or shell metacharacters".to_string(),
+            ));
+        }
+        let mut resolved_args = Vec::new();
+        if let Some(args) = tmpl.get("args").and_then(Value::as_array) {
+            for arg in args {
+                let raw = arg.as_str().unwrap_or("");
+                let sub = substitute_template(raw, &effective_config)?;
+                if contains_shell_metacharacters(&sub) {
+                    return Err((
+                        400,
+                        "invalid_arg",
+                        "Resolved argument contains forbidden shell metacharacters".to_string(),
+                    ));
+                }
+                resolved_args.push(sub);
+            }
+        }
+        let mut spec = json!({
+            "type": "stdio",
+            "command": command,
+            "args": resolved_args,
+        });
+        if let Some(env_obj) = tmpl.get("env").and_then(Value::as_object) {
+            let mut clean_env = Map::new();
+            for (k, v) in env_obj {
+                if let Some(s) = v.as_str() {
+                    clean_env.insert(
+                        k.clone(),
+                        Value::String(substitute_template(s, &effective_config)?),
+                    );
+                }
+            }
+            if !clean_env.is_empty() {
+                spec["env"] = Value::Object(clean_env);
+            }
+        }
+        Ok((spec, pinned_version))
+    } else {
+        let raw_url = entry
+            .get("urlTemplate")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                (
+                    400,
+                    "invalid_catalog_entry",
+                    "HTTP/SSE catalog entry missing urlTemplate".to_string(),
+                )
+            })?;
+        let url = substitute_template(raw_url, &effective_config)?;
+        validate_mcp_http_url(&url).map_err(|msg| (400, "invalid_url", msg))?;
+        let spec_type = if transport == "sse" { "sse" } else { "http" };
+        Ok((
+            json!({
+                "type": spec_type,
+                "url": url,
+            }),
+            pinned_version,
+        ))
+    }
+}
+
+fn substitute_template(
+    raw: &str,
+    config: &BTreeMap<String, String>,
+) -> Result<String, (u16, &'static str, String)> {
+    let mut out = raw.to_string();
+    for (k, v) in config {
+        let needle = format!("{{{{{k}}}}}");
+        out = out.replace(&needle, v);
+    }
+    if out.contains("{{") && out.contains("}}") {
+        return Err((
+            400,
+            "missing_required_config",
+            "Unresolved template placeholder in MCP configuration".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+fn validate_spec_safety(spec: &Value) -> Result<(), (u16, &'static str, String)> {
+    let Some(obj) = spec.as_object() else {
+        return Err((
+            400,
+            "invalid_spec",
+            "MCP spec must be an object".to_string(),
+        ));
+    };
+    let kind = obj.get("type").and_then(Value::as_str).unwrap_or("stdio");
+    if kind == "stdio" {
+        if let Some(cmd) = obj.get("command").and_then(Value::as_str)
+            && (cmd.trim().is_empty()
+                || cmd.bytes().any(|b| b.is_ascii_whitespace())
+                || contains_shell_metacharacters(cmd))
+        {
+            return Err((
+                400,
+                "invalid_command",
+                "MCP stdio command must be a single executable without shell metacharacters"
+                    .to_string(),
+            ));
+        }
+        if let Some(args) = obj.get("args").and_then(Value::as_array) {
+            for arg in args {
+                let Some(s) = arg.as_str() else {
+                    return Err((
+                        400,
+                        "invalid_arg",
+                        "MCP stdio args must be strings".to_string(),
+                    ));
+                };
+                if contains_shell_metacharacters(s) {
+                    return Err((
+                        400,
+                        "invalid_arg",
+                        "MCP stdio argument contains forbidden shell metacharacters".to_string(),
+                    ));
+                }
+            }
+        }
+    } else if let Some(url) = obj.get("url").and_then(Value::as_str) {
+        validate_mcp_http_url(url).map_err(|msg| (400, "invalid_url", msg))?;
+    }
+    Ok(())
+}
+
+fn store_mcp_secrets_in_vault(
+    install_id: &str,
+    secrets: &BTreeMap<String, String>,
+    mode: PersistenceMode,
+    vault: Option<&ServerVault>,
+) -> Result<(Map<String, Value>, Vec<VaultWarning>), RouteErr> {
+    let mut refs = Map::new();
+    let mut warnings = Vec::new();
+    if secrets.is_empty() {
+        return Ok((refs, warnings));
+    }
+    let Some(vault) = vault else {
+        return Err((
+            500,
+            "vault_unavailable",
+            "Server secret vault is not initialized".to_string(),
+        ));
+    };
+    for (name, val) in secrets {
+        if !is_valid_mcp_secret_name(name) {
+            return Err((
+                400,
+                "invalid_secret_name",
+                format!("Invalid MCP secret key '{name}'"),
+            ));
+        }
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let vault_key = mcp_vault_secret_key(install_id, name);
+        let outcome = vault
+            .set_secret(&vault_key, trimmed, mode)
+            .map_err(|e| (500, "vault_write_failed", e.to_string()))?;
+        if let Some(w) = outcome.warning {
+            warnings.push(w);
+        }
+        refs.insert(name.clone(), Value::String(format!("vault:{vault_key}")));
+    }
+    Ok((refs, warnings))
+}
+
+fn parse_string_map(
+    raw: Option<&Value>,
+    field: &str,
+) -> Result<BTreeMap<String, String>, (u16, &'static str, String)> {
+    let mut out = BTreeMap::new();
+    let Some(val) = raw else {
+        return Ok(out);
+    };
+    if val.is_null() {
+        return Ok(out);
+    }
+    let Some(obj) = val.as_object() else {
+        return Err((
+            400,
+            "invalid_request",
+            format!("Field '{field}' must be an object of strings"),
+        ));
+    };
+    for (k, v) in obj {
+        let Some(s) = v.as_str() else {
+            return Err((
+                400,
+                "invalid_request",
+                format!("Field '{field}.{k}' must be a string"),
+            ));
+        };
+        out.insert(k.clone(), s.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_string_array(
+    raw: Option<&Value>,
+    field: &str,
+) -> Result<Vec<String>, (u16, &'static str, String)> {
+    let Some(val) = raw else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = val.as_array() else {
+        return Err((
+            400,
+            "invalid_request",
+            format!("Field '{field}' must be an array of strings"),
+        ));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err((
+                400,
+                "invalid_request",
+                format!("Field '{field}' entries must be non-empty strings"),
+            ));
+        };
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_target_providers(raw: Option<&Value>) -> Result<Vec<String>, (u16, &'static str, String)> {
+    let Some(val) = raw else {
+        return Ok(crate::providers::SupportedProvider::ALL
+            .into_iter()
+            .map(|p| p.id().to_string())
+            .collect());
+    };
+    let list = parse_string_array(Some(val), "targetProviders")?;
+    let mut normalized = Vec::with_capacity(list.len());
+    for p in &list {
+        let provider = crate::providers::SupportedProvider::from_id(p).map_err(|_| {
+            (
+                400,
+                "invalid_provider",
+                format!("Unsupported targetProvider '{p}'"),
+            )
+        })?;
+        normalized.push(provider.id().to_string());
+    }
+    Ok(normalized)
+}
+
+fn err_result_json(
+    duration_ms: u64,
+    stage: &str,
+    error: &str,
+    timed_out: bool,
+    stderr_tail: Option<&str>,
+) -> Value {
+    json!({
+        "ok": false,
+        "durationMs": duration_ms,
+        "stage": stage,
+        "error": error,
+        "timedOut": timed_out,
+        "stderrTail": stderr_tail,
+        "note": Value::Null,
+    })
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

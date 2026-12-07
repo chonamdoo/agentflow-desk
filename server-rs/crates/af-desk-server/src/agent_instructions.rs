@@ -1405,6 +1405,70 @@ pub fn sync_managed_instructions_to_installed_clis(
     sync_instructions_to_installed_clis(&wrapped, home, targets)
 }
 
+/// Computes read-only unified diffs comparing managed global instructions against installed CLI files.
+pub fn preview_managed_instructions_diff_for_installed_clis(
+    content: &str,
+    home: &Path,
+    targets: Option<&[String]>,
+) -> Vec<Value> {
+    let desired = if content.trim().is_empty() {
+        String::new()
+    } else {
+        wrap_cli_sync_managed_section(content)
+    };
+    let mut items = Vec::new();
+    for target in resolve_sync_targets(targets) {
+        let Some((root, parent_dir, rel_path)) = cli_sync_spec(home, &target) else {
+            continue;
+        };
+        let parent_meta = match fs::symlink_metadata(&parent_dir) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => meta,
+            _ => continue,
+        };
+        let _ = parent_meta;
+        let target_file = parent_dir.join(rel_path);
+        let (exists, existing_text) = match fs::symlink_metadata(&target_file) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => continue,
+            Ok(meta) if meta.len() > MAX_INSTRUCTIONS_BYTES => continue,
+            Ok(_) => match fs::read_to_string(&target_file) {
+                Ok(text) => (true, text),
+                Err(_) => continue,
+            },
+            Err(err) if err.kind() == ErrorKind::NotFound => (false, String::new()),
+            Err(_) => continue,
+        };
+        let next_text = if desired.is_empty() {
+            strip_cli_sync_managed_section(&existing_text).unwrap_or_else(|| existing_text.clone())
+        } else {
+            desired.clone()
+        };
+        let label = format!("{root}/{rel_path}");
+        let diff = compute_unified_diff(&existing_text, &next_text, &label);
+        let mut additions = 0u64;
+        let mut deletions = 0u64;
+        for line in diff.lines() {
+            if line.starts_with('+') && !line.starts_with("+++ ") {
+                additions += 1;
+            } else if line.starts_with('-') && !line.starts_with("--- ") {
+                deletions += 1;
+            }
+        }
+        let changed = !diff.is_empty();
+        items.push(json!({
+            "root": root,
+            "path": rel_path,
+            "absolutePath": target_file.display().to_string(),
+            "exists": exists,
+            "changed": changed,
+            "additions": additions,
+            "deletions": deletions,
+            "diff": diff,
+            "patch": diff,
+        }));
+    }
+    items
+}
+
 fn clean_single_cli_target(home: &Path, target: &str) -> CliSyncTargetOutcome {
     let Some((root, parent_dir, rel_path)) = cli_sync_spec(home, target) else {
         return outcome_with_status(

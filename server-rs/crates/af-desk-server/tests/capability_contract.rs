@@ -79,6 +79,22 @@ const RUNTIME_PROBED_IDS: &[&str] = &[
 const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ("GET", "/api/remote-image/cap-probe", "images.remote_fetch"),
     ("POST", "/api/remote-image", "images.remote_fetch"),
+    ("GET", "/api/agent-config/diff", "agent_config.diff"),
+    (
+        "POST",
+        "/api/mcp-marketplace/preview",
+        "mcp_marketplace.preview",
+    ),
+    (
+        "POST",
+        "/api/mcp-marketplace/preview-test",
+        "mcp_marketplace.preview",
+    ),
+    (
+        "POST",
+        "/api/mcp-marketplace/installs/inst-1/test",
+        "mcp_marketplace.install_test",
+    ),
 ];
 
 const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
@@ -298,12 +314,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "GET",
         "/api/bots/library/",
         "bots.library_index",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/mcp-marketplace/installs/inst-1/test",
-        "mcp_marketplace.install_test",
         "not_built",
     ),
     ("POST", "/api/af/gc", "af.gc_run", "missing_dependency"),
