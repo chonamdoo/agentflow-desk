@@ -2,15 +2,18 @@ pub mod bot_approvals;
 pub mod bot_genui_skills;
 pub mod bot_skills_tone;
 pub mod bot_templates;
+pub mod bot_workflows;
 pub mod bots_platform;
 pub mod channels_connectors;
 pub mod channels_ops;
 pub mod connectors_runtime;
+pub mod derived_sessions;
 pub mod mobile_crypto;
 pub mod mobile_parity;
 pub mod qa_summary_turn;
 pub mod room_summary;
 pub mod sessions_inbox_orch;
+pub mod studios_smalls;
 pub mod studios_workbench_factory;
 
 use std::collections::{BTreeMap, HashMap};
@@ -897,6 +900,11 @@ pub async fn try_handle_batch3_with_headers(
     {
         return Some(resp);
     }
+    if trimmed.starts_with("/sessions/")
+        && let Some(resp) = derived_sessions::handle(method, trimmed, ctx).await
+    {
+        return Some(resp);
+    }
     if let Some(resp) = bot_approvals::try_handle(method, trimmed, ctx).await {
         return Some(resp);
     }
@@ -947,6 +955,9 @@ pub async fn try_handle_batch3_with_headers(
         && let Some(resp) =
             crate::self_improvement::handle_project_route(method, trimmed, ctx).await
     {
+        return Some(resp);
+    }
+    if let Some(resp) = studios_smalls::handle(method, trimmed, ctx) {
         return Some(resp);
     }
     studios_workbench_factory::handle(method, trimmed, ctx).await

@@ -1,0 +1,975 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command as StdCommand;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::providers::SupportedProvider;
+use af_desk_server::providers::drivers::TestProviderExecEnv;
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
+use af_desk_server::setup_status::SetupProbeEnv;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "derived-sessions-e2e-token-0123456789abcdef";
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct DerivedHarness {
+    root: PathBuf,
+    bin_dir: PathBuf,
+    data_dir: PathBuf,
+    repo_dir: PathBuf,
+    server: Option<RunningServer>,
+}
+
+impl DerivedHarness {
+    async fn start(label: &str) -> Self {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "af-derived-e2e-{label}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        let lock_home = root.join("lock");
+        let data_dir = root.join("data");
+        let repo_dir = root.join("repo");
+        for d in [&bin_dir, &home_dir, &lock_home, &data_dir, &repo_dir] {
+            fs::create_dir_all(d).expect("create dir");
+        }
+        let config = Config {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: TEST_TOKEN.to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            lock_home,
+            data_dir: Some(data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+            version: "0.0.0-derived-e2e".to_string(),
+            instance_id: "derived-e2e".to_string(),
+            attach_port: None,
+            headless_host: false,
+            host_mode: HostMode::Normal,
+            resume_cmd: None,
+        };
+        let server =
+            spawn_server_with_isolated_discovery(config, home_dir.clone(), bin_dir.clone(), true)
+                .await
+                .expect("spawn server");
+        let mut child_env = BTreeMap::new();
+        child_env.insert("PATH".to_string(), bin_dir.display().to_string());
+        child_env.insert("HOME".to_string(), home_dir.display().to_string());
+        child_env.insert(
+            "AFDESK_DATA_DIR".to_string(),
+            data_dir.display().to_string(),
+        );
+        server.set_test_setup_probe_env(
+            Some(SetupProbeEnv::for_isolated_path(
+                bin_dir.clone(),
+                home_dir.clone(),
+                Duration::from_millis(600),
+            )),
+            Some(Duration::from_secs(60)),
+        );
+        server.set_test_provider_exec_env(Some(TestProviderExecEnv {
+            bin_dir: bin_dir.clone(),
+            home_dir,
+            child_env,
+            stripped_env_prefixes: vec![
+                "ANTHROPIC_".to_string(),
+                "OPENAI_".to_string(),
+                "GEMINI_".to_string(),
+                "GOOGLE_".to_string(),
+                "CLAUDE_".to_string(),
+                "CODEX_".to_string(),
+                "AGY_".to_string(),
+            ],
+        }));
+        Self {
+            root,
+            bin_dir,
+            data_dir,
+            repo_dir,
+            server: Some(server),
+        }
+    }
+
+    fn install_provider(&self, provider: SupportedProvider) {
+        let bin_path = self.bin_dir.join(provider.descriptor().binary_name);
+        let root_str = self.root.display();
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+last=""
+for arg do last="$arg"; done
+case "$last" in
+  *"HOLD_RESTORE_TEST"*)
+    printf '%s\n' "holding" > "{root_str}/holding"
+    i=0
+    while [ ! -f "{root_str}/release" ] && [ "$i" -lt 80 ]; do
+      /bin/sleep 0.05
+      i=$((i + 1))
+    done
+    ;;
+esac
+if [ "${{1:-}}" = "exec" ] || [ "${{2:-}}" = "exec" ]; then
+  printf '%s\n' '{{"type":"thread.started","thread_id":"codex-th-1"}}'
+  printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"conformance ok"}}}}'
+  exit 0
+fi
+printf '%s\n' '{{"type":"result","result":"conformance ok","session_id":"claude-s-1"}}'
+"#
+        );
+        fs::write(&bin_path, script).expect("write fake cli");
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).expect("chmod cli");
+    }
+
+    fn server(&self) -> &RunningServer {
+        self.server.as_ref().expect("server active")
+    }
+
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let port = self.server().port();
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let payload = body
+            .map(|v| serde_json::to_vec(&v).expect("json body"))
+            .unwrap_or_default();
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Full::new(bytes::Bytes::from(payload)))
+            .expect("request");
+        let resp = sender.send_request(req).await.expect("send request");
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("bytes").to_bytes();
+        let val = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+        (status, val)
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(server) = self.server.take() {
+            server.shutdown().await;
+        }
+    }
+}
+
+impl Drop for DerivedHarness {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+        let sibling_ws = self.root.join("data-workspaces");
+        let _ = fs::remove_dir_all(sibling_ws);
+    }
+}
+
+fn run_git_sync(dir: &Path, args: &[&str]) -> String {
+    let out = StdCommand::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@localhost")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@localhost")
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn init_git_repo(dir: &Path) {
+    fs::create_dir_all(dir.join("src")).expect("create src");
+    fs::write(dir.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").expect("write lib.rs");
+    run_git_sync(dir, &["init", "-b", "main"]);
+    run_git_sync(dir, &["add", "-A"]);
+    run_git_sync(dir, &["commit", "-m", "initial"]);
+}
+
+async fn wait_for_session_idle(harness: &DerivedHarness, session_id: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let (status, snap) = harness.call(Method::GET, "/api/snapshot", None).await;
+        assert_eq!(status, StatusCode::OK);
+        if let Some(sess) = snap["sessions"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|s| s["id"] == session_id))
+        {
+            let st = sess["status"].as_str().unwrap_or("");
+            if matches!(st, "idle" | "completed" | "failed" | "interrupted") {
+                return sess.clone();
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for session {session_id} to settle"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_for_checkpoint_count(
+    harness: &DerivedHarness,
+    session_id: &str,
+    min_count: usize,
+) -> Vec<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let (status, body) = harness
+            .call(
+                Method::GET,
+                &format!("/api/sessions/{session_id}/checkpoints"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if let Some(arr) = body["checkpoints"].as_array()
+            && arr.len() >= min_count
+        {
+            return arr.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {min_count} checkpoints on {session_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn checkpoints_restore_handoff_and_review_real_server_journey() {
+    let harness = DerivedHarness::start("git-flow").await;
+    harness.install_provider(SupportedProvider::Codex);
+    harness.install_provider(SupportedProvider::Claude);
+    init_git_repo(&harness.repo_dir);
+
+    let (st, proj) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "demo", "path": harness.repo_dir })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, sess_resp) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "Implement feature X",
+                "cwd": harness.repo_dir,
+                "input": { "text": "Step 1 initial work" },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_resp}");
+    let sid = sess_resp["sessionId"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+
+    let settled_1 = wait_for_session_idle(&harness, &sid).await;
+    assert_eq!(settled_1["status"], "idle", "{settled_1}");
+    let cps_after_t1 = wait_for_checkpoint_count(&harness, &sid, 2).await;
+    assert_eq!(cps_after_t1[0]["index"], 0);
+    assert!(cps_after_t1[0]["turnId"].is_null());
+    assert_eq!(cps_after_t1[1]["index"], 1);
+    let t1_id = cps_after_t1[1]["turnId"]
+        .as_str()
+        .expect("turn1 id")
+        .to_string();
+
+    let (st, restore_t1) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "turnId": t1_id })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{restore_t1}");
+
+    fs::write(
+        harness.repo_dir.join("src/lib.rs"),
+        "pub fn v() -> i32 { 2 }\n",
+    )
+    .expect("modify lib.rs");
+    fs::write(harness.repo_dir.join("added_after_t1.txt"), "new file\n").expect("create file");
+    std::os::unix::fs::symlink("src/lib.rs", harness.repo_dir.join("added_symlink"))
+        .expect("create symlink");
+
+    let (st, msg2) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "Step 2 follow-up" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{msg2}");
+    let t2_id = msg2["turnId"].as_str().expect("turn2 id").to_string();
+    let _ = wait_for_session_idle(&harness, &sid).await;
+    let cps_after_t2 = wait_for_checkpoint_count(&harness, &sid, 3).await;
+    assert_eq!(cps_after_t2[2]["index"], 2);
+    assert_eq!(cps_after_t2[2]["turnId"], t2_id);
+
+    fs::write(
+        harness.repo_dir.join("src/lib.rs"),
+        "pub fn v() -> i32 { 999 }\n",
+    )
+    .expect("dirty lib.rs");
+    fs::write(harness.repo_dir.join("should_be_deleted.txt"), "temp\n").expect("temp file");
+
+    let (st, bad_restore) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "turnId": t1_id, "index": 0 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_restore}");
+
+    let (st, bad_path) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "index": 0, "paths": ["../escape.txt"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_path}");
+    assert_eq!(bad_path["error"]["code"], "invalid_path");
+
+    let (st, restored) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "turnId": t2_id })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{restored}");
+    assert_eq!(restored["index"], 1);
+    assert!(
+        !harness.repo_dir.join("added_after_t1.txt").exists(),
+        "file added before turn 2 should be deleted when restoring before turn 2"
+    );
+    assert!(
+        !harness.repo_dir.join("should_be_deleted.txt").exists(),
+        "dirty untracked file should be deleted"
+    );
+    assert!(
+        fs::symlink_metadata(harness.repo_dir.join("added_symlink")).is_err(),
+        "symlink added before turn 2 should be unlinked when restoring before turn 2"
+    );
+    let (st, hold_msg) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "HOLD_RESTORE_TEST active guard" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{hold_msg}");
+    let hold_flag = harness.root.join("holding");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !hold_flag.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("provider started holding");
+    let (st, running_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "index": 0 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{running_err}");
+    assert_eq!(running_err["error"]["code"], "turn_running");
+    fs::write(harness.root.join("release"), b"go").expect("release hold");
+    let _ = wait_for_session_idle(&harness, &sid).await;
+    assert_eq!(
+        fs::read_to_string(harness.repo_dir.join("src/lib.rs")).expect("read lib.rs"),
+        "pub fn v() -> i32 { 1 }\n"
+    );
+
+    let (st, restored_cp2) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "index": 2 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{restored_cp2}");
+    assert_eq!(restored_cp2["index"], 2);
+    assert_eq!(
+        fs::read_to_string(harness.repo_dir.join("src/lib.rs")).expect("read lib.rs"),
+        "pub fn v() -> i32 { 2 }\n"
+    );
+    fs::write(
+        harness.repo_dir.join("dirty_after_cp.txt"),
+        "later dirty edit\n",
+    )
+    .expect("dirty file after cp3");
+
+    let (st, blank_note) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/handoff"),
+            Some(json!({ "provider": "claude", "note": "   \t\n  " })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{blank_note}");
+    assert_eq!(blank_note["error"]["code"], "invalid_request");
+
+    let (st, over_note) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/handoff"),
+            Some(json!({ "provider": "claude", "note": "x".repeat(4_001) })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{over_note}");
+    assert_eq!(over_note["error"]["code"], "invalid_request");
+
+    let (st, handoff) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/handoff"),
+            Some(json!({ "provider": "claude", "note": "Add edge-case tests" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{handoff}");
+    let handoff_id = handoff["sessionId"]
+        .as_str()
+        .expect("handoff id")
+        .to_string();
+    let handoff_sess = wait_for_session_idle(&harness, &handoff_id).await;
+    assert_eq!(handoff_sess["provider"], "claude");
+    assert_eq!(handoff_sess["forkedFrom"]["kind"], "handoff");
+    assert_eq!(handoff_sess["forkedFrom"]["sessionId"], sid);
+    assert_eq!(handoff_sess["forkedFrom"]["checkpoint"], 3);
+    let wt_path = PathBuf::from(
+        handoff_sess["worktreePath"]
+            .as_str()
+            .expect("handoff worktree"),
+    );
+    assert!(wt_path.is_dir(), "handoff worktree exists");
+    assert_eq!(
+        fs::read_to_string(wt_path.join("src/lib.rs")).expect("wt lib.rs"),
+        "pub fn v() -> i32 { 1 }\n"
+    );
+    assert!(!wt_path.join("dirty_after_cp.txt").exists());
+    assert!(!wt_path.join("added_after_t1.txt").exists());
+
+    let (st, blank_focus) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/review"),
+            Some(json!({ "provider": "claude", "focus": "   " })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{blank_focus}");
+    assert_eq!(blank_focus["error"]["code"], "invalid_request");
+
+    let (st, over_focus) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/review"),
+            Some(json!({ "provider": "claude", "focus": "y".repeat(4_001) })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{over_focus}");
+    assert_eq!(over_focus["error"]["code"], "invalid_request");
+
+    let (st, agy_review) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/review"),
+            Some(json!({ "provider": "agy" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{agy_review}");
+    assert_eq!(agy_review["error"]["code"], "capability_unavailable");
+    assert_eq!(agy_review["error"]["capability"], "providers.agy_read_only");
+
+    let (st, review) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/review"),
+            Some(json!({ "provider": "claude", "focus": "Check concurrency" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{review}");
+    let review_id = review["sessionId"].as_str().expect("review id").to_string();
+    let review_sess = wait_for_session_idle(&harness, &review_id).await;
+    assert_eq!(review_sess["autonomy"], "read_only");
+    assert_eq!(review_sess["planMode"], false);
+    assert_eq!(review_sess["forkedFrom"]["kind"], "review");
+    assert_eq!(review_sess["forkedFrom"]["sessionId"], sid);
+    assert_eq!(review_sess["forkedFrom"]["checkpoint"], 3);
+    let review_wt_path = PathBuf::from(
+        review_sess["worktreePath"]
+            .as_str()
+            .expect("review worktree"),
+    );
+    assert_eq!(
+        fs::read_to_string(review_wt_path.join("src/lib.rs")).expect("review wt lib.rs"),
+        "pub fn v() -> i32 { 1 }\n"
+    );
+    assert!(!review_wt_path.join("dirty_after_cp.txt").exists());
+    assert!(!review_wt_path.join("added_after_t1.txt").exists());
+
+    let (st, bad_promote) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/promote"),
+            Some(json!({ "target": "note" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_promote}");
+    assert_eq!(bad_promote["error"]["code"], "invalid_session_mode");
+
+    let (st, missing_cp_idx) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "index": 999 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{missing_cp_idx}");
+    assert_eq!(missing_cp_idx["error"]["code"], "checkpoint_not_found");
+
+    let (st, missing_cp_turn) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "turnId": "no-such-turn" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{missing_cp_turn}");
+    assert_eq!(missing_cp_turn["error"]["code"], "checkpoint_not_found");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn everyday_promote_and_guards_real_server_journey() {
+    let harness = DerivedHarness::start("promote").await;
+    harness.install_provider(SupportedProvider::Codex);
+    let project_target = harness.root.join("promoted-proj");
+    init_git_repo(&project_target);
+
+    let fake_af = harness.bin_dir.join("af");
+    let fake_af_body = r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "project" ] && [ "${2:-}" = "add" ]; then
+  printf '{"project":{"id":"proj-promoted-1","path":"%s"}}\n' "$3"
+  exit 0
+fi
+exit 1
+"#;
+    fs::write(&fake_af, fake_af_body).expect("write fake af");
+    fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+    let lock_json = json!({
+        "schema": 1,
+        "af": { "path": fake_af }
+    });
+    fs::write(
+        harness.data_dir.join("tools.lock.json"),
+        serde_json::to_vec_pretty(&lock_json).expect("lock json"),
+    )
+    .expect("write tools.lock.json");
+
+    let (st, ev_sess) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "role": "agent",
+                "provider": "codex",
+                "sessionMode": "ideation",
+                "purpose": "Explore product ideas",
+                "input": { "text": "Should we build offline sync?" },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{ev_sess}");
+    let ev_id = ev_sess["sessionId"]
+        .as_str()
+        .expect("everyday id")
+        .to_string();
+    let _ = wait_for_session_idle(&harness, &ev_id).await;
+
+    let (st, no_git) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ev_id}/handoff"),
+            Some(json!({ "provider": "codex" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{no_git}");
+    assert_eq!(no_git["error"]["code"], "everyday_session_no_git");
+
+    let (st, note) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ev_id}/promote"),
+            Some(json!({ "target": "note", "filename": "offline-sync-note" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{note}");
+    assert_eq!(note["target"], "note");
+    assert_eq!(note["fileName"], "offline-sync-note.md");
+    let note_path = PathBuf::from(note["path"].as_str().expect("note path"));
+    assert!(note_path.is_file());
+    assert!(
+        note["markdown"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Should we build offline sync?")
+    );
+
+    let (st, dup) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ev_id}/promote"),
+            Some(json!({ "target": "note", "filename": "offline-sync-note.md" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{dup}");
+    assert_eq!(dup["error"]["code"], "file_already_exists");
+
+    let (st, bad_fn) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ev_id}/promote"),
+            Some(json!({ "target": "note", "filename": "../escape.md" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_fn}");
+    assert_eq!(bad_fn["error"]["code"], "invalid_filename");
+
+    let (st, prd) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ev_id}/promote"),
+            Some(json!({ "target": "prd" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{prd}");
+    assert_eq!(prd["target"], "prd");
+    assert!(PathBuf::from(prd["path"].as_str().expect("prd path")).is_file());
+
+    let (st, proj_promote) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ev_id}/promote"),
+            Some(json!({ "target": "project", "path": project_target })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{proj_promote}");
+    assert_eq!(proj_promote["target"], "project");
+    assert_eq!(proj_promote["action"], "registered_project");
+    assert_eq!(proj_promote["projectId"], "proj-promoted-1");
+    assert_eq!(proj_promote["afStartDraft"]["projectId"], "proj-promoted-1");
+    assert!(PathBuf::from(proj_promote["prdPath"].as_str().expect("prdPath")).is_file());
+
+    let db_af = Arc::clone(harness.server().state().db.as_ref().expect("server db"));
+    let target_c = project_target.clone();
+    let af_sess = tokio::task::spawn_blocking(move || {
+        let (sess, _) = db_af.create_session(&json!({
+            "role": "agent",
+            "provider": "codex",
+            "purpose": "Managed af run",
+            "cwd": target_c,
+        }))?;
+        db_af.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE sessions SET af_run = 'run-123' WHERE id = ?1",
+                af_desk_db::rusqlite::params![sess.id],
+            )?;
+            Ok(())
+        })?;
+        Ok::<_, af_desk_db::DbError>(sess)
+    })
+    .await
+    .expect("join")
+    .expect("create af session");
+    let (st, af_refusal) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{}/restore", af_sess.id),
+            Some(json!({ "index": 0 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{af_refusal}");
+    assert_eq!(af_refusal["error"]["code"], "af_session_unsupported");
+
+    let (st, ev_restore_refusal) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ev_id}/restore"),
+            Some(json!({ "index": 0 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{ev_restore_refusal}");
+    assert_eq!(
+        ev_restore_refusal["error"]["code"],
+        "everyday_session_no_git"
+    );
+
+    let non_git_dir = harness.root.join("plain-dir-restore");
+    fs::create_dir_all(&non_git_dir).expect("create non-git dir");
+    let db_solo = Arc::clone(harness.server().state().db.as_ref().expect("server db"));
+    let non_git_c = non_git_dir.clone();
+    let solo_cp_sess = tokio::task::spawn_blocking(move || {
+        let (s2, _) = db_solo.create_session(&json!({
+            "role": "agent",
+            "provider": "codex",
+            "purpose": "Solo turn without baseline",
+            "cwd": non_git_c,
+        }))?;
+        db_solo.insert_session_checkpoint(
+            &s2.id,
+            0,
+            "refs/codeden/checkpoints/solo/0",
+            "0000000000000000000000000000000000000000",
+            Some("solo-turn-0"),
+            "2026-01-01T00:00:00Z",
+        )?;
+        Ok::<_, af_desk_db::DbError>(s2)
+    })
+    .await
+    .expect("join")
+    .expect("create solo cp session");
+
+    let (st, no_base_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{}/restore", solo_cp_sess.id),
+            Some(json!({ "turnId": "solo-turn-0" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{no_base_err}");
+    assert_eq!(no_base_err["error"]["code"], "no_baseline");
+
+    let (st, bad_proj_path) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ev_id}/promote"),
+            Some(json!({ "target": "project", "path": "relative/proj" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_proj_path}");
+    assert_eq!(bad_proj_path["error"]["code"], "invalid_project_path");
+
+    let empty_git_dir = harness.root.join("empty-git-repo");
+    fs::create_dir_all(&empty_git_dir).expect("mkdir empty-git");
+    run_git_sync(&empty_git_dir, &["init", "-q"]);
+    let db_neg = Arc::clone(harness.server().state().db.as_ref().expect("server db"));
+    let empty_c = empty_git_dir.clone();
+    let target_neg = project_target.clone();
+    let (empty_sid, missing_br_sid, arch_pid) = tokio::task::spawn_blocking(move || {
+        let (proj, _) = db_neg.create_project(&json!({ "id": "proj-arch-1", "path": target_neg }))?;
+        db_neg.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE projects SET archived_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+                af_desk_db::rusqlite::params![proj.id],
+            )?;
+            Ok(())
+        })?;
+        let (s1, _) = db_neg.create_session(&json!({
+            "role": "agent",
+            "provider": "codex",
+            "purpose": "Empty repo",
+            "cwd": empty_c,
+        }))?;
+        let (s2, _) = db_neg.create_session(&json!({
+            "role": "agent",
+            "provider": "codex",
+            "purpose": "Missing branch",
+            "cwd": target_neg,
+            "branch": "nonexistent-branch-for-test",
+        }))?;
+        db_neg.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE sessions SET branch = 'nonexistent-branch-for-test' WHERE id = ?1",
+                af_desk_db::rusqlite::params![s2.id],
+            )?;
+            for sid in [&s1.id, &s2.id] {
+                tx.execute(
+                    "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) VALUES (?1, ?2, ?3, 'completed', '2026-01-01T00:00:00Z', 'turn')",
+                    af_desk_db::rusqlite::params![sid, format!("t-{sid}"), format!("th-{sid}")],
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok::<_, af_desk_db::DbError>((s1.id, s2.id, proj.id))
+    })
+    .await
+    .expect("join")
+    .expect("seed negative fixtures");
+
+    let (st, arch_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ev_id}/promote"),
+            Some(json!({ "target": "project", "projectId": arch_pid })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{arch_err}");
+    assert_eq!(arch_err["error"]["code"], "project_archived");
+
+    let (st, fork_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{empty_sid}/handoff"),
+            Some(json!({ "provider": "codex" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{fork_err}");
+    assert_eq!(fork_err["error"]["code"], "fork_unsupported");
+
+    let (st, wt_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{missing_br_sid}/handoff"),
+            Some(json!({ "provider": "codex" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{wt_err}");
+    assert_eq!(wt_err["error"]["code"], "worktree_setup_failed");
+
+    let cp1_repo = harness.root.join("cp1-materialization-repo");
+    init_git_repo(&cp1_repo);
+    fs::write(cp1_repo.join("src/lib.rs"), "pub fn v() -> i32 { 10 }\n").expect("write cp1 lib");
+    fs::write(cp1_repo.join("cp1_only.txt"), "from checkpoint 1\n").expect("write cp1 file");
+    let (st, cp1_proj) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "cp1-proj", "path": cp1_repo })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{cp1_proj}");
+    let cp1_proj_id = cp1_proj["project"]["id"]
+        .as_str()
+        .expect("cp1 project id")
+        .to_string();
+    let (st, cp1_sess_resp) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": cp1_proj_id,
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "Verify checkpoint 1 materialization",
+                "cwd": cp1_repo,
+                "input": { "text": "Write checkpoint 1 state" },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{cp1_sess_resp}");
+    let cp1_sid = cp1_sess_resp["sessionId"]
+        .as_str()
+        .expect("cp1 session id")
+        .to_string();
+    let _ = wait_for_session_idle(&harness, &cp1_sid).await;
+    let cp1_cps = wait_for_checkpoint_count(&harness, &cp1_sid, 2).await;
+    assert_eq!(cp1_cps.last().and_then(|c| c["index"].as_i64()), Some(1));
+
+    fs::write(cp1_repo.join("src/lib.rs"), "pub fn v() -> i32 { 999 }\n").expect("dirty lib");
+    fs::write(cp1_repo.join("cp1_only.txt"), "dirty overwrite\n").expect("dirty cp1 file");
+    fs::write(cp1_repo.join("dirty_after_cp1.txt"), "dirty extra\n").expect("dirty extra");
+
+    let (st, cp1_handoff) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{cp1_sid}/handoff"),
+            Some(json!({ "provider": "claude", "note": "n".repeat(4_000) })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cp1_handoff}");
+    let cp1_ho_sess = wait_for_session_idle(
+        &harness,
+        cp1_handoff["sessionId"].as_str().expect("cp1 handoff id"),
+    )
+    .await;
+    assert_eq!(cp1_ho_sess["forkedFrom"]["checkpoint"], 1);
+    let cp1_ho_wt = PathBuf::from(cp1_ho_sess["worktreePath"].as_str().expect("cp1 ho wt"));
+    assert_eq!(
+        fs::read_to_string(cp1_ho_wt.join("src/lib.rs")).expect("cp1 ho lib"),
+        "pub fn v() -> i32 { 10 }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(cp1_ho_wt.join("cp1_only.txt")).expect("cp1 ho file"),
+        "from checkpoint 1\n"
+    );
+    assert!(!cp1_ho_wt.join("dirty_after_cp1.txt").exists());
+
+    let (st, cp1_review) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{cp1_sid}/review"),
+            Some(json!({ "provider": "claude", "focus": "f".repeat(4_000) })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cp1_review}");
+    let cp1_rv_sess = wait_for_session_idle(
+        &harness,
+        cp1_review["sessionId"].as_str().expect("cp1 review id"),
+    )
+    .await;
+    assert_eq!(cp1_rv_sess["forkedFrom"]["checkpoint"], 1);
+    let cp1_rv_wt = PathBuf::from(cp1_rv_sess["worktreePath"].as_str().expect("cp1 rv wt"));
+    assert_eq!(
+        fs::read_to_string(cp1_rv_wt.join("src/lib.rs")).expect("cp1 rv lib"),
+        "pub fn v() -> i32 { 10 }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(cp1_rv_wt.join("cp1_only.txt")).expect("cp1 rv file"),
+        "from checkpoint 1\n"
+    );
+    assert!(!cp1_rv_wt.join("dirty_after_cp1.txt").exists());
+
+    harness.shutdown().await;
+}

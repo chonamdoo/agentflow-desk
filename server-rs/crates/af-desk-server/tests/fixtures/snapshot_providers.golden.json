@@ -26,7 +26,8 @@
         "reasoningEffort": true,
         "routingTools": false,
         "autoFallback": true,
-        "afCodingDelegation": true
+        "afCodingDelegation": true,
+        "readOnly": true
       },
       "cliSyncSupported": true,
       "cliSyncPath": ".claude/CLAUDE.md",
@@ -47,7 +48,8 @@
         "reasoningEffort": true,
         "routingTools": false,
         "autoFallback": true,
-        "afCodingDelegation": true
+        "afCodingDelegation": true,
+        "readOnly": true
       },
       "cliSyncSupported": true,
       "cliSyncPath": ".codex/AGENTS.md",
@@ -68,7 +70,8 @@
         "reasoningEffort": false,
         "routingTools": true,
         "autoFallback": false,
-        "afCodingDelegation": false
+        "afCodingDelegation": false,
+        "readOnly": false
       },
       "cliSyncSupported": true,
       "cliSyncPath": ".gemini/GEMINI.md",

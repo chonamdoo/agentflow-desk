@@ -4,6 +4,8 @@ pub mod automations_github_qa;
 pub mod network_mobile_config;
 pub mod projects_settings;
 pub mod providers_secrets;
+pub mod smalls;
+pub mod smalls_history;
 
 use std::collections::HashMap;
 use std::fs;
@@ -154,6 +156,9 @@ pub struct Batch2State {
     pub(crate) secrets_lock: Mutex<()>,
     pub mcp_install_intents: crate::mcp_marketplace_runtime::McpInstallIntentStore,
     pub mcp_remote_catalog: crate::mcp_marketplace_runtime::McpRemoteCatalogCache,
+    pub claude_sdk: Mutex<smalls::ClaudeSdkRuntimeState>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub image_test_overrides: Mutex<smalls::ImageTestOverrides>,
 }
 
 impl Batch2State {
@@ -198,6 +203,18 @@ impl Batch2State {
     pub fn set_test_remote_image_grant_ttl(&self, ttl: Option<Duration>) {
         if let Ok(mut guard) = self.remote_image_grant_ttl.lock() {
             *guard = ttl;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_image_api_bases(
+        &self,
+        openai_base_url: Option<String>,
+        gemini_base_url: Option<String>,
+    ) {
+        if let Ok(mut guard) = self.image_test_overrides.lock() {
+            guard.openai_base_url = openai_base_url;
+            guard.gemini_base_url = gemini_base_url;
         }
     }
 
@@ -1106,6 +1123,12 @@ pub async fn try_handle_batch2(
     }
     if trimmed.starts_with("/af/") || trimmed == "/af" {
         return af_cli::handle(method, trimmed, ctx).await;
+    }
+    if let Some(resp) = smalls::handle(method, trimmed, ctx).await {
+        return Some(resp);
+    }
+    if let Some(resp) = smalls_history::handle(method, trimmed, ctx).await {
+        return Some(resp);
     }
     if trimmed.starts_with("/skills/sync/") {
         return handle_skills_sync_route(method, trimmed, ctx).await;

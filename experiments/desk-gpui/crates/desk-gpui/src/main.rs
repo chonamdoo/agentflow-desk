@@ -138,6 +138,7 @@ use crate::features::workflows::af_workflow_codec;
 use crate::features::workflows::af_workflow_modal::{
     AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowModalPaste,
 };
+use crate::features::workflows::review_slots_panel::ReviewPanelCallbacks;
 use crate::features::workflows::workflow_modal::{
     WorkflowModal, WorkflowModalPaste, WorkflowSavePayload,
 };
@@ -3614,6 +3615,22 @@ impl DeskApp {
                 },
             )
         });
+        let backend_review_refresh = backend.clone();
+        let backend_review_save = backend.clone();
+        let backend_review_floor = backend.clone();
+        af_workflow_modal.update(cx, |modal, _| {
+            modal.set_review_callbacks(ReviewPanelCallbacks {
+                on_refresh: Arc::new(move |connection, project_id| {
+                    backend_review_refresh.load_af_review_status(connection, project_id, true);
+                }),
+                on_save_config: Arc::new(move |connection, req| {
+                    backend_review_save.update_af_review_config(connection, req);
+                }),
+                on_set_floor: Arc::new(move |connection, req| {
+                    backend_review_floor.set_af_review_floor(connection, req);
+                }),
+            });
+        });
 
         let pending_af_start_open_tasks_pr = Arc::new(AtomicBool::new(false));
         let af_start_callbacks =
@@ -4911,7 +4928,9 @@ impl DeskApp {
         if !is_active_session {
             *self.draft_model_slot.lock().expect("draft_model") = selection.clone();
         }
+        let thread_registry = self.provider_registry.clone();
         self.thread_pane.update(cx, |pane, cx| {
+            pane.set_provider_registry(thread_registry, cx);
             pane.set_model_picker_state(enabled_providers, selection, false, cx);
         });
     }
@@ -8769,8 +8788,11 @@ impl DeskApp {
                         modal.state.apply_list_response(list);
                         modal.state.loading = true;
                     }
+                    modal.state.review.loading = true;
                     cx.notify();
                 });
+                self.backend
+                    .load_af_review_status(generation, project_id.clone(), false);
                 self.backend.list_af_compositions(generation, project_id);
                 if self
                     .picker_providers
@@ -8967,6 +8989,49 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::AfReviewStatusLoaded {
+                project_id, result, ..
+            } => {
+                if let Ok(status) = &result {
+                    let st = (**status).clone();
+                    self.af_start_modal.update(cx, |modal, cx| {
+                        if modal.state.project_id == project_id {
+                            modal.state.review_status = Some(st);
+                            cx.notify();
+                        }
+                    });
+                }
+                self.af_workflow_modal.update(cx, |modal, cx| {
+                    if modal.state.project_id == project_id {
+                        modal.state.review.apply_status_result(result.map(|b| *b));
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            BackendMsg::AfReviewConfigSaved {
+                project_id, result, ..
+            }
+            | BackendMsg::AfReviewFloorSaved {
+                project_id, result, ..
+            } => {
+                if let Ok(mut_res) = &result {
+                    let st = mut_res.status.clone();
+                    self.af_start_modal.update(cx, |modal, cx| {
+                        if modal.state.project_id == project_id {
+                            modal.state.review_status = Some(st);
+                            cx.notify();
+                        }
+                    });
+                }
+                self.af_workflow_modal.update(cx, |modal, cx| {
+                    if modal.state.project_id == project_id {
+                        modal.state.review.apply_mutation_result(result.map(|b| *b));
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
             BackendMsg::OpenAfStartModal { project_id } => {
                 if !self.surface_state.can_start_work() {
                     self.server_error = Some(if !self.surface_state.connection.connected {
@@ -9023,6 +9088,8 @@ impl DeskApp {
                     }
                     cx.notify();
                 });
+                self.backend
+                    .load_af_review_status(generation, project_id.clone(), false);
                 self.backend.list_af_compositions(generation, project_id);
                 if self
                     .picker_providers
@@ -10746,6 +10813,7 @@ impl DeskApp {
                         desired: r.desired.clone().unwrap_or_else(|| "-".to_string()),
                         worktree: r.worktree.clone().unwrap_or_else(|| "-".to_string()),
                         qa_verdict: self.qa_verdicts_by_run.get(&r.run).copied(),
+                        review: r.review.clone(),
                     });
                 }
             }
@@ -11166,6 +11234,38 @@ impl DeskApp {
                 }
             }
             let snap_registry = self.provider_registry.clone();
+            let global_autonomy_read_only = state
+                .snapshot
+                .as_ref()
+                .map(|snap| {
+                    let doc = desk_protocol::SettingsDocument::from_snapshot_value(&snap.settings);
+                    matches!(
+                        doc.autonomy.default.trim().to_ascii_lowercase().as_str(),
+                        "read_only" | "readonly" | "read-only"
+                    )
+                })
+                .unwrap_or(false);
+            let read_only_project_ids: std::collections::HashSet<String> = state
+                .snapshot
+                .as_ref()
+                .map(|snap| {
+                    snap.projects
+                        .iter()
+                        .filter(|p| {
+                            p.autonomy
+                                .as_deref()
+                                .map(|raw| {
+                                    matches!(
+                                        raw.trim().to_ascii_lowercase().as_str(),
+                                        "read_only" | "readonly" | "read-only"
+                                    )
+                                })
+                                .unwrap_or(global_autonomy_read_only)
+                        })
+                        .map(|p| p.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
             self.global_search_modal.update(cx, |modal, cx| {
                 modal.set_registry(snap_registry.clone());
                 modal.set_snapshot_context(search_projects, search_sessions, cx);
@@ -11176,6 +11276,9 @@ impl DeskApp {
             });
             self.new_session_modal.update(cx, |modal, cx| {
                 modal.state.set_registry(snap_registry);
+                modal
+                    .state
+                    .sync_read_only_context(global_autonomy_read_only, read_only_project_ids);
                 modal.state.sync_disabled_providers(disabled_providers);
                 modal
                     .state

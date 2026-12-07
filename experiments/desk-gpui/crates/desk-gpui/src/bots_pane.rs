@@ -33,6 +33,9 @@ use gpui::{
 };
 
 use crate::backend::BotChatSettings;
+
+#[path = "bot_workflows_view.rs"]
+mod bot_workflows_view;
 use crate::bot_avatars::{
     ResolvedBotAvatar, render_composite_group_avatar, render_resolved_bot_avatar,
     resolve_bot_avatar,
@@ -16125,23 +16128,9 @@ impl BotsPane {
             );
 
         if let Some(dry) = &self.workflow_dry_run_notice {
-            let approval_count = dry.would_require_approval.len();
-            card = card.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(7.0))
-                    .bg(rgb(palette.bg))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
-                    .text_size(px(10.0))
-                    .text_color(rgb(palette.done))
-                    .child(format!(
-                        "사전 점검: 총 {}단계 (승인 경계 {}건)",
-                        dry.steps_planned.len(),
-                        approval_count
-                    )),
-            );
+            card = card.child(bot_workflows_view::render_workflow_dry_run_notice(
+                dry, palette,
+            ));
         }
 
         if defs.is_empty() {
@@ -16315,8 +16304,7 @@ impl BotsPane {
                 let run_id_i = run.workflow_run_id.clone();
                 let run_id_c = run.workflow_run_id.clone();
                 let bot_c = bot.bot_id.clone();
-                let active_run =
-                    !matches!(run.status.as_str(), "completed" | "failed" | "cancelled");
+                let active_run = bot_workflows_view::is_workflow_run_active(&run.status);
                 card = card.child(
                     div()
                         .id(("bots-wf-run-row", ridx))
@@ -16389,122 +16377,14 @@ impl BotsPane {
         if let Some(trace_id) = &self.selected_workflow_run_id
             && let Some(trace) = self.workflow_trace_by_run.get(trace_id)
         {
-            let mut trace_box = div()
-                .p(px(7.0))
-                .rounded(px(7.0))
-                .bg(rgb(palette.bg))
-                .border_1()
-                .border_color(rgba(palette.line2))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(palette.fg))
-                        .child(format!(
-                            "실행 추적 {} ({})",
-                            short_run_id(&trace.workflow_run.workflow_run_id),
-                            trace.workflow_run.status
-                        )),
-                );
-            for step in &trace.steps {
-                trace_box = trace_box.child(
-                    div()
-                        .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(9.5))
-                        .text_color(rgb(palette.fg3))
-                        .child(format!(
-                            "{}. {} [{}] -> {}",
-                            step.step_index + 1,
-                            step.step_name,
-                            step.step_kind,
-                            step.status
-                        )),
-                );
-            }
-            for (hidx, handoff) in trace
-                .handoffs
-                .iter()
-                .filter(|h| h.state == "dispatched" || h.state == "pending")
-                .enumerate()
-            {
-                let on_approve = self.callbacks.on_complete_workflow_handoff.clone();
-                let on_reject = self.callbacks.on_complete_workflow_handoff.clone();
-                let bot_a = bot.bot_id.clone();
-                let bot_j = bot.bot_id.clone();
-                let run_a = trace.workflow_run.workflow_run_id.clone();
-                let run_j = trace.workflow_run.workflow_run_id.clone();
-                let hid_a = handoff.handoff_id.clone();
-                let hid_j = handoff.handoff_id.clone();
-                trace_box = trace_box.child(
-                    div()
-                        .pt(px(3.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.needs))
-                                .child(format!("확인 대기 ({})", handoff.kind)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .id(("bots-wf-handoff-approve", hidx))
-                                        .px(px(7.0))
-                                        .py(px(2.0))
-                                        .rounded(px(5.0))
-                                        .bg(rgb(palette.action_bg))
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.action_fg))
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, _| {
-                                            if !blocked {
-                                                on_approve(
-                                                    bot_a.clone(),
-                                                    run_a.clone(),
-                                                    hid_a.clone(),
-                                                    true,
-                                                );
-                                            }
-                                        })
-                                        .child("승인"),
-                                )
-                                .child(
-                                    div()
-                                        .id(("bots-wf-handoff-reject", hidx))
-                                        .px(px(7.0))
-                                        .py(px(2.0))
-                                        .rounded(px(5.0))
-                                        .bg(danger_bg)
-                                        .text_size(px(10.0))
-                                        .text_color(danger_fg)
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, _| {
-                                            if !blocked {
-                                                on_reject(
-                                                    bot_j.clone(),
-                                                    run_j.clone(),
-                                                    hid_j.clone(),
-                                                    false,
-                                                );
-                                            }
-                                        })
-                                        .child("거절"),
-                                ),
-                        ),
-                );
-            }
+            let trace_box = bot_workflows_view::render_workflow_trace_box(
+                &bot.bot_id,
+                &short_run_id(&trace.workflow_run.workflow_run_id),
+                trace,
+                blocked,
+                palette,
+                self.callbacks.on_complete_workflow_handoff.clone(),
+            );
             card = card.child(trace_box);
         }
 
@@ -22373,6 +22253,7 @@ mod tests {
                     routing_tools: false,
                     auto_fallback,
                     af_coding_delegation: auto_fallback,
+                    read_only: true,
                 },
                 cli_sync_supported: false,
                 cli_sync_path: None,
@@ -22784,6 +22665,7 @@ mod tests {
                 routing_tools: true,
                 auto_fallback: false,
                 af_coding_delegation: false,
+                read_only: false,
             },
             cli_sync_supported: false,
             cli_sync_path: None,
@@ -22805,6 +22687,7 @@ mod tests {
                 routing_tools: true,
                 auto_fallback: true,
                 af_coding_delegation: true,
+                read_only: true,
             },
             cli_sync_supported: false,
             cli_sync_path: None,

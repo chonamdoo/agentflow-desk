@@ -21,14 +21,14 @@ use crate::providers::claude::{
     matches_claude_session_not_found_signature, parse_claude_output,
 };
 use crate::providers::codex::{
-    CODEX_SESSION_NOT_FOUND_SIGNATURES, codex_assistant_message_text,
-    codex_object_has_assistant_message, ingest_codex_value,
-    matches_codex_session_not_found_signature, parse_codex_output,
+    CODEX_SESSION_NOT_FOUND_SIGNATURES, archive_codex_thread, codex_assistant_message_text,
+    codex_object_has_assistant_message, ingest_codex_value, is_codex_archived_thread_error,
+    matches_codex_session_not_found_signature, parse_codex_output, unarchive_codex_thread,
 };
 use crate::providers::{
-    AccountEnvSpec, ApiKeyEnv, ClaudeControlStdioSpec, ProcessSpec, ProviderError, StartupTimeout,
-    StreamDialect, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
-    TurnTransport,
+    AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, ClaudeControlStdioSpec, ProcessSpec,
+    ProviderError, StartupTimeout, StreamDialect, SupportedProvider, TurnExecutionEvidence,
+    TurnExecutionEvidenceSink, TurnTransport,
 };
 use crate::routes_batch3::Batch3State;
 use crate::session_runner::{
@@ -424,13 +424,24 @@ pub(crate) struct OneShotControlOptions<'a> {
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
 }
 
+fn extract_codex_resume_token(args: &[String]) -> Option<&str> {
+    let exec_pos = args.iter().position(|a| a == "exec")?;
+    if args.get(exec_pos + 1).map(String::as_str) != Some("resume") {
+        return None;
+    }
+    args.get(exec_pos + 2)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+}
+
 pub(crate) async fn run_turn_with_evidence_and_approval<F>(
     cli: &ProviderCli,
     transport: &TurnTransport,
     handles: TurnHandles<'_>,
     evidence_sink: Option<TurnExecutionEvidenceSink>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
-    on_progress: F,
+    mut on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
     F: FnMut(CliProgressSignal),
@@ -442,20 +453,73 @@ where
             startup_timeout,
             interactive_control,
         } => {
-            run_one_shot_with_evidence_and_approval(
+            let provider_label = handles.provider_label;
+            let heartbeat_interval = handles.heartbeat_interval;
+            let retry_usage = handles.usage_sink.clone();
+            let retry_file = handles.file_sink.clone();
+            let retry_activity = handles.activity_sink.clone();
+            let retry_evidence = evidence_sink.clone();
+            let retry_approval = tool_approval.clone();
+            let first = run_one_shot_with_evidence_and_approval(
                 cli,
                 spawn,
                 *dialect,
                 *startup_timeout,
                 handles,
                 OneShotControlOptions {
-                    evidence_sink,
+                    evidence_sink: evidence_sink.clone(),
                     interactive_control: interactive_control.as_ref(),
                     tool_approval,
                 },
-                on_progress,
+                &mut on_progress,
             )
-            .await
+            .await;
+            let zero_side_effects = evidence_sink.as_ref().is_none_or(|sink| {
+                sink.lock()
+                    .ok()
+                    .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0)
+            });
+            if let Err(ref err) = first
+                && *dialect == StreamDialect::CodexJsonl
+                && zero_side_effects
+                && let Some(resume_tok) = extract_codex_resume_token(&spawn.args)
+                && is_codex_archived_thread_error(&err.message)
+            {
+                let runtime_env = AccountRuntimeEnv {
+                    env: spawn.env.clone(),
+                    env_remove: spawn.env_remove.clone(),
+                };
+                if unarchive_codex_thread(cli, &runtime_env, resume_tok)
+                    .await
+                    .is_ok()
+                {
+                    let retry_handles = TurnHandles {
+                        provider_label,
+                        heartbeat_interval,
+                        usage_sink: retry_usage,
+                        file_sink: retry_file,
+                        activity_sink: retry_activity,
+                        cancel_rx: None,
+                    };
+                    let retried = run_one_shot_with_evidence_and_approval(
+                        cli,
+                        spawn,
+                        *dialect,
+                        *startup_timeout,
+                        retry_handles,
+                        OneShotControlOptions {
+                            evidence_sink: retry_evidence,
+                            interactive_control: interactive_control.as_ref(),
+                            tool_approval: retry_approval,
+                        },
+                        &mut on_progress,
+                    )
+                    .await;
+                    let _ = archive_codex_thread(cli, &runtime_env, resume_tok).await;
+                    return retried;
+                }
+            }
+            first
         }
         TurnTransport::AcpSession { spawn, plan } => {
             run_agy_acp_turn(
@@ -1127,6 +1191,20 @@ fn observe_codex_value_evidence(val: &Value, evidence: &mut TurnExecutionEvidenc
                     if let Some(txt) = extract_codex_item_text(item) {
                         evidence.output_text_bytes =
                             evidence.output_text_bytes.saturating_add(txt.len() as u64);
+                    }
+                }
+                Some("todo_list" | "plan") => {
+                    if let Some(txt) = extract_codex_item_text(item) {
+                        evidence.output_text_bytes =
+                            evidence.output_text_bytes.saturating_add(txt.len() as u64);
+                    }
+                    if let Some(items) = item.get("items").and_then(Value::as_array) {
+                        for entry in items {
+                            if let Some(txt) = non_empty_trimmed(entry.get("text")) {
+                                evidence.output_text_bytes =
+                                    evidence.output_text_bytes.saturating_add(txt.len() as u64);
+                            }
+                        }
                     }
                 }
                 Some(
@@ -2909,6 +2987,73 @@ fn format_tool_activity_label(tool_name: &str, input: Option<&Value>) -> Option<
     }
 }
 
+fn codex_item_activity_label(item: &serde_json::Map<String, Value>) -> Option<String> {
+    match item.get("type").and_then(Value::as_str) {
+        Some("command_execution") => Some("명령 실행 중…".to_string()),
+        Some("file_change") => {
+            let first_path = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(p) = first_path
+                && let Some(name) = Path::new(p).file_name().and_then(|n| n.to_str())
+                && !name.is_empty()
+            {
+                return Some(format!("{name} 수정 중…"));
+            }
+            Some("코드 수정 중…".to_string())
+        }
+        Some("web_search") => Some("웹 검색 중…".to_string()),
+        Some("mcp_tool_call") => {
+            let tool = item
+                .get("tool")
+                .or_else(|| item.get("name"))
+                .or_else(|| item.get("toolName"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let args = item.get("arguments").or_else(|| item.get("input"));
+            if let Some(name) = tool {
+                if let Some(mapped) = format_tool_activity_label(name, args) {
+                    return Some(mapped);
+                }
+                return Some(format!("{name} 실행 중…"));
+            }
+            Some("MCP 도구 실행 중…".to_string())
+        }
+        Some("tool_call" | "function_call" | "custom_tool_call") => {
+            let name = item
+                .get("name")
+                .or_else(|| item.get("tool"))
+                .or_else(|| item.get("toolName"))
+                .or_else(|| item.get("function").and_then(|f| f.get("name")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let args = item
+                .get("arguments")
+                .or_else(|| item.get("input"))
+                .or_else(|| item.get("function").and_then(|f| f.get("arguments")));
+            if let Some(name) = name {
+                if let Some(mapped) = format_tool_activity_label(name, args) {
+                    return Some(mapped);
+                }
+                return Some(format!("{name} 실행 중…"));
+            }
+            Some("도구 실행 중…".to_string())
+        }
+        Some("reasoning") => Some("생각 중…".to_string()),
+        Some("todo_list") => Some("할 일 정리 중…".to_string()),
+        Some("plan") => Some("계획 정리 중…".to_string()),
+        Some("agent_message" | "assistant_message") => Some("답변 작성 중…".to_string()),
+        _ => None,
+    }
+}
+
 pub(crate) fn extract_live_tool_activity_label(value: &Value) -> Option<String> {
     if let Some(arr) = value.as_array() {
         return arr.iter().rev().find_map(extract_live_tool_activity_label);
@@ -2928,13 +3073,10 @@ pub(crate) fn extract_live_tool_activity_label(value: &Value) -> Option<String> 
             }
         }
     }
-    if let Some(item) = obj.get("item").and_then(Value::as_object) {
-        match item.get("type").and_then(Value::as_str) {
-            Some("command_execution") => return Some("명령 실행 중…".to_string()),
-            Some("file_change") => return Some("코드 수정 중…".to_string()),
-            Some("web_search") => return Some("웹 검색 중…".to_string()),
-            _ => {}
-        }
+    if let Some(item) = obj.get("item").and_then(Value::as_object)
+        && let Some(label) = codex_item_activity_label(item)
+    {
+        return Some(label);
     }
     None
 }
@@ -3123,6 +3265,58 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
         assert_eq!(tool_ev.tool_use_count, 2);
         assert_eq!(tool_ev.unknown_tool_or_block_count, 0);
         assert!(!tool_ev.is_side_effect_free());
+    }
+
+    #[test]
+    fn codex_jsonl_item_started_reasoning_mcp_todo_and_plan_emit_activity_without_unknown_blocks() {
+        let activity_sink: ActivityLabelSink = Arc::new(std::sync::Mutex::new(None));
+        let evidence_sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
+            TurnExecutionEvidence::for_turn(false),
+        ));
+        let mut tracker = StreamingUsageTracker::new(StreamDialect::CodexJsonl, None);
+        tracker.activity_sink = Some(Arc::clone(&activity_sink));
+        tracker.evidence_sink = Some(Arc::clone(&evidence_sink));
+
+        let events = [
+            (
+                r#"{"type":"item.started","item":{"id":"r1","type":"reasoning","text":""}}"#,
+                "생각 중…",
+            ),
+            (
+                r#"{"type":"item.updated","item":{"id":"t1","type":"todo_list","items":[{"text":"Inspect repo","completed":false}]}}"#,
+                "할 일 정리 중…",
+            ),
+            (
+                r#"{"type":"item.started","item":{"id":"p1","type":"plan","text":"Step 1"}}"#,
+                "계획 정리 중…",
+            ),
+            (
+                r#"{"type":"item.started","item":{"id":"m1","type":"mcp_tool_call","server":"docs","tool":"search_docs","arguments":{"query":"codex"}}}"#,
+                "search_docs 실행 중…",
+            ),
+            (
+                r#"{"type":"item.completed","item":{"id":"f1","type":"file_change","changes":[{"path":"src/thread_pane.rs","kind":"update"}]}}"#,
+                "thread_pane.rs 수정 중…",
+            ),
+        ];
+
+        for (line, expected) in events {
+            tracker.feed_bytes(format!("{line}\n").as_bytes());
+            assert!(
+                tracker.take_activity_changed(),
+                "expected activity change for {line}"
+            );
+            assert_eq!(
+                activity_sink.lock().expect("activity").as_deref(),
+                Some(expected)
+            );
+        }
+        tracker.flush_remaining();
+
+        let ev = evidence_sink.lock().expect("evidence").clone();
+        assert_eq!(ev.unknown_tool_or_block_count, 0);
+        assert_eq!(ev.tool_use_count, 2);
+        assert!(ev.output_text_bytes > 0);
     }
 
     #[test]
@@ -3648,5 +3842,22 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             ),
             Some(allowed)
         );
+    }
+
+    #[test]
+    fn extracts_codex_resume_token_from_spawn_args() {
+        let with_search = vec![
+            "--search".to_string(),
+            "exec".to_string(),
+            "resume".to_string(),
+            "th-hidden-1".to_string(),
+            "--json".to_string(),
+        ];
+        assert_eq!(
+            super::extract_codex_resume_token(&with_search),
+            Some("th-hidden-1")
+        );
+        let fresh = vec!["exec".to_string(), "--json".to_string()];
+        assert_eq!(super::extract_codex_resume_token(&fresh), None);
     }
 }

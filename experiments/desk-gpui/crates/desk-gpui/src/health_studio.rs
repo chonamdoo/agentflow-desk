@@ -718,10 +718,10 @@ impl HealthStudioPane {
             .id(id)
             .min_w(px(140.0))
             .flex_1()
-            .p(px(12.0))
+            .p(px(space::S3U))
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(space::S1U))
             .child(
                 div()
                     .flex_shrink_0()
@@ -780,10 +780,10 @@ impl HealthStudioPane {
         let success_ratio = bot.success_rate.unwrap_or(0.0);
         let cache_ratio = bot.cache_hit_ratio.unwrap_or(0.0);
         card_surface(palette)
-            .p(px(14.0))
+            .p(px(space::S3_5U))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .w_full()
@@ -791,14 +791,14 @@ impl HealthStudioPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .min_w(px(140.0))
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(space::S0_5U))
                             .child(
                                 div()
                                     .text_size(px(type_scale::TITLE))
@@ -826,14 +826,14 @@ impl HealthStudioPane {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(
                         div()
                             .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -864,14 +864,14 @@ impl HealthStudioPane {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(
                         div()
                             .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -901,25 +901,25 @@ impl HealthStudioPane {
     fn render_skill_row(palette: &ThemePalette, skill: &SkillHealthEntryDto) -> Div {
         let (glyph, badge_label, tone) = skill_health_badge(skill);
         card_surface_flat(palette)
-            .p(px(12.0))
+            .p(px(space::S3U))
             .flex()
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
                     .min_w(px(160.0))
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
+                    .gap(px(space::legacy::PX3))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -950,11 +950,11 @@ impl HealthStudioPane {
     }
 
     fn render_bot_health_tab(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> Div {
-        let mut col = div().w_full().flex().flex_col().gap(px(16.0)).child(
+        let mut col = div().w_full().flex().flex_col().gap(px(space::S4U)).child(
             well_surface(palette)
                 .id("health-studio-bot-health-intro")
                 .w_full()
-                .p(px(12.0))
+                .p(px(space::S3U))
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_UI))
                 .text_color(rgb(palette.fg2))
@@ -967,9 +967,13 @@ impl HealthStudioPane {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(8.0));
+            .gap(px(space::S2U));
 
-        let mut window_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        let mut window_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S1_5U));
         for days in HEALTH_WINDOW_OPTIONS {
             let active = self.window_days == days;
             let (bg, fg) = if active {
@@ -982,8 +986,8 @@ impl HealthStudioPane {
                     .id(SharedString::from(format!("health-window-{days}d")))
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(10.0))
-                    .py(px(5.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX5))
                     .rounded(px(radius::PILL))
                     .bg(bg)
                     .border_1()
@@ -1005,7 +1009,11 @@ impl HealthStudioPane {
             );
         }
 
-        let mut status_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        let mut status_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S1_5U));
         for filter in BotHealthFilter::ALL {
             let active = self.bot_filter == filter;
             let (bg, fg) = if active {
@@ -1018,8 +1026,8 @@ impl HealthStudioPane {
                     .id(filter.id())
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(10.0))
-                    .py(px(5.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX5))
                     .rounded(px(radius::PILL))
                     .bg(bg)
                     .border_1()
@@ -1059,7 +1067,7 @@ impl HealthStudioPane {
                 });
             return col.child(
                 well_surface(palette)
-                    .p(px(18.0))
+                    .p(px(space::legacy::PX18))
                     .text_size(px(type_scale::UI))
                     .text_color(rgb(palette.fg3))
                     .child(message),
@@ -1072,7 +1080,7 @@ impl HealthStudioPane {
             .w_full()
             .flex()
             .flex_wrap()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(Self::render_stat_card(
                 palette,
                 "health-stat-total-bots",
@@ -1121,7 +1129,7 @@ impl HealthStudioPane {
         col = col.child(stats_row);
 
         let visible_bots = filter_bots(&summary.bots, self.bot_filter);
-        let mut bots_section = div().w_full().flex().flex_col().gap(px(8.0)).child(
+        let mut bots_section = div().w_full().flex().flex_col().gap(px(space::S2U)).child(
             div()
                 .text_size(px(type_scale::TITLE))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -1131,7 +1139,7 @@ impl HealthStudioPane {
         if visible_bots.is_empty() {
             bots_section = bots_section.child(
                 well_surface(palette)
-                    .p(px(14.0))
+                    .p(px(space::S3_5U))
                     .text_size(px(type_scale::UI))
                     .text_color(rgb(palette.fg3))
                     .child("선택한 상태에 해당하는 봇이 없습니다."),
@@ -1143,7 +1151,7 @@ impl HealthStudioPane {
         }
         col = col.child(bots_section);
 
-        let mut skills_section = div().w_full().flex().flex_col().gap(px(8.0)).child(
+        let mut skills_section = div().w_full().flex().flex_col().gap(px(space::S2U)).child(
             div()
                 .text_size(px(type_scale::TITLE))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -1153,7 +1161,7 @@ impl HealthStudioPane {
         if summary.skills.is_empty() {
             skills_section = skills_section.child(
                 well_surface(palette)
-                    .p(px(14.0))
+                    .p(px(space::S3_5U))
                     .text_size(px(type_scale::UI))
                     .text_color(rgb(palette.fg3))
                     .child("봇에 고정된 스킬이 아직 없습니다."),
@@ -1167,7 +1175,7 @@ impl HealthStudioPane {
     }
 
     fn render_repro_tab(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> Div {
-        let mut col = div().w_full().flex().flex_col().gap(px(14.0));
+        let mut col = div().w_full().flex().flex_col().gap(px(space::S3_5U));
         let server_b_off = self
             .snapshot
             .repro_error
@@ -1180,14 +1188,14 @@ impl HealthStudioPane {
             div()
                 .id("health-studio-repro-safety-banner")
                 .w_full()
-                .p(px(12.0))
+                .p(px(space::S3U))
                 .rounded(px(radius::LG))
                 .bg(needs_bg)
                 .border_1()
                 .border_color(needs_border)
                 .flex()
                 .items_start()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(icon_svg(IconName::Shield, 16.0, needs_fg))
                 .child(
                     div()
@@ -1205,7 +1213,7 @@ impl HealthStudioPane {
         if let Some(notice) = &self.action_notice {
             col = col.child(
                 well_surface(palette)
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg2))
                     .child(notice.clone()),
@@ -1215,14 +1223,18 @@ impl HealthStudioPane {
         if disabled_b_off {
             return col.child(
                 well_surface(palette)
-                    .p(px(16.0))
+                    .p(px(space::S4U))
                     .text_size(px(type_scale::UI))
                     .text_color(rgb(palette.fg3))
                     .child("확장 기능이 비활성화되어 문제 재현 기능이 꺼져 있습니다."),
             );
         }
 
-        let mut surface_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        let mut surface_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S1_5U));
         for surface in [
             ReproSurfaceDto::Gpui,
             ReproSurfaceDto::Web,
@@ -1244,8 +1256,8 @@ impl HealthStudioPane {
                     )))
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(10.0))
-                    .py(px(5.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX5))
                     .rounded(px(radius::PILL))
                     .bg(bg)
                     .border_1()
@@ -1269,10 +1281,10 @@ impl HealthStudioPane {
         let (btn_bg, btn_fg) = primary_action_style(palette, create_enabled);
         let selected_surface = self.repro_surface;
         let create_card = card_surface_flat(palette)
-            .p(px(14.0))
+            .p(px(space::S3_5U))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .text_size(px(type_scale::TITLE))
@@ -1296,15 +1308,15 @@ impl HealthStudioPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(neutral_chip(palette, "HEAD~1 → main"))
                     .child(
                         div()
                             .id("health-studio-create-repro-btn")
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(12.0))
-                            .py(px(7.0))
+                            .px(px(space::S3U))
+                            .py(px(space::legacy::PX7))
                             .rounded(px(radius::MD))
                             .bg(btn_bg)
                             .text_color(btn_fg)
@@ -1354,7 +1366,7 @@ impl HealthStudioPane {
                 .unwrap_or_else(|| "점검 계획 목록을 불러오는 중입니다…".to_string());
             return col.child(
                 well_surface(palette)
-                    .p(px(14.0))
+                    .p(px(space::S3_5U))
                     .text_size(px(type_scale::UI))
                     .text_color(rgb(palette.fg3))
                     .child(msg),
@@ -1366,7 +1378,7 @@ impl HealthStudioPane {
                 .w_full()
                 .flex()
                 .flex_wrap()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(Self::render_stat_card(
                     palette,
                     "repro-stat-total",
@@ -1400,7 +1412,7 @@ impl HealthStudioPane {
         if repro.runs.is_empty() {
             return col.child(
                 well_surface(palette)
-                    .p(px(16.0))
+                    .p(px(space::S4U))
                     .text_size(px(type_scale::UI))
                     .text_color(rgb(palette.fg3))
                     .child("아직 만든 점검 계획이 없습니다. 위에서 확인할 영역을 고른 뒤 '점검 계획 만들기'를 눌러 시작해 보세요."),
@@ -1413,7 +1425,7 @@ impl HealthStudioPane {
             .and_then(|id| repro.runs.iter().find(|r| r.plan_id == id))
             .or_else(|| repro.runs.first());
 
-        let mut list_col = div().w_full().flex().flex_col().gap(px(6.0));
+        let mut list_col = div().w_full().flex().flex_col().gap(px(space::S1_5U));
         for plan in &repro.runs {
             let (glyph, label, tone) = approval_status_badge(plan.approval_status);
             let is_selected = selected_plan.is_some_and(|sel| sel.plan_id == plan.plan_id);
@@ -1422,7 +1434,7 @@ impl HealthStudioPane {
                 div()
                     .id(SharedString::from(format!("repro-item-{}", plan.plan_id)))
                     .w_full()
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(if is_selected { palette.s2 } else { palette.s1 }))
                     .border_1()
@@ -1443,14 +1455,14 @@ impl HealthStudioPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .min_w(px(160.0))
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(space::S0_5U))
                             .child(
                                 div()
                                     .text_size(px(type_scale::UI))
@@ -1493,16 +1505,16 @@ impl HealthStudioPane {
         let (s_glyph, s_label, s_tone) = severity_badge(plan.severity);
         let mut detail = card_surface(palette)
             .id("health-studio-repro-detail")
-            .p(px(14.0))
+            .p(px(space::S3_5U))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(status_pill(palette, a_glyph, a_label, a_tone))
                     .child(status_pill(palette, s_glyph, s_label, s_tone))
                     .child(neutral_chip(
@@ -1533,10 +1545,10 @@ impl HealthStudioPane {
             detail = detail.child(
                 well_surface(palette)
                     .id("health-studio-repro-approval-box")
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .text_size(px(type_scale::XS2))
@@ -1549,14 +1561,14 @@ impl HealthStudioPane {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .id("health-studio-repro-approve-btn")
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px(px(12.0))
-                                    .py(px(6.0))
+                                    .px(px(space::S3U))
+                                    .py(px(space::S1_5U))
                                     .rounded(px(radius::MD))
                                     .bg(approve_bg)
                                     .text_color(approve_fg)
@@ -1583,8 +1595,8 @@ impl HealthStudioPane {
                                     .id("health-studio-repro-reject-btn")
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px(px(12.0))
-                                    .py(px(6.0))
+                                    .px(px(space::S3U))
+                                    .py(px(space::S1_5U))
                                     .rounded(px(radius::MD))
                                     .bg(reject_bg)
                                     .border_1()
@@ -1644,7 +1656,7 @@ impl HealthStudioPane {
             detail = detail.child(decision_box);
         }
 
-        let mut steps_col = div().flex().flex_col().gap(px(6.0)).child(
+        let mut steps_col = div().flex().flex_col().gap(px(space::S1_5U)).child(
             div()
                 .text_size(px(type_scale::UI))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -1654,17 +1666,17 @@ impl HealthStudioPane {
         for step in &plan.steps {
             steps_col = steps_col.child(
                 well_surface(palette)
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
+                    .gap(px(space::legacy::PX3))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(
                                 div()
                                     .min_w(px(140.0))
@@ -1698,7 +1710,7 @@ impl HealthStudioPane {
             .id("health-studio-repro-diag-toggle")
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .cursor_pointer()
             .text_size(px(type_scale::XS2))
             .font_weight(FontWeight::SEMIBOLD)
@@ -1722,10 +1734,10 @@ impl HealthStudioPane {
             .child("진단 및 증거 영수증");
 
         let mut diag_box = well_surface(palette)
-            .p(px(10.0))
+            .p(px(space::S2_5U))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(diag_toggle);
         if self.repro_diagnostics_expanded {
             diag_box = diag_box
@@ -1766,10 +1778,10 @@ impl HealthStudioPane {
             _ => "비교 대기",
         };
         let mut card = card_surface(palette)
-            .p(px(14.0))
+            .p(px(space::S3_5U))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 self.probe_children(
                     "health-hill-card-hdr",
@@ -1830,14 +1842,14 @@ impl HealthStudioPane {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(
                         div()
                             .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -1871,12 +1883,12 @@ impl HealthStudioPane {
             };
             card = card.child(
                 well_surface(palette)
-                    .p(px(9.0))
+                    .p(px(space::legacy::PX9))
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .min_w(px(140.0))
@@ -1892,7 +1904,7 @@ impl HealthStudioPane {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -1943,7 +1955,7 @@ impl HealthStudioPane {
                 .unwrap_or_default();
             card = card.child(
                 well_surface(palette)
-                    .p(px(9.0))
+                    .p(px(space::legacy::PX9))
                     .font_family(MONO_FONT_FAMILY)
                     .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.fg3))
@@ -2206,7 +2218,7 @@ impl HealthStudioPane {
     }
 
     fn render_hill_climb_tab(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> Div {
-        let mut col = div().w_full().flex().flex_col().gap(px(14.0));
+        let mut col = div().w_full().flex().flex_col().gap(px(space::S3_5U));
         let cap = self
             .snapshot
             .hill_climb_runs
@@ -2219,14 +2231,14 @@ impl HealthStudioPane {
             div()
                 .id("health-studio-hill-climb-banner")
                 .w_full()
-                .p(px(12.0))
+                .p(px(space::S3U))
                 .rounded(px(radius::LG))
                 .bg(run_bg)
                 .border_1()
                 .border_color(run_border)
                 .flex()
                 .items_start()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(icon_svg(IconName::Shield, 16.0, run_fg))
                 .child(
                     div()
@@ -2279,7 +2291,7 @@ impl HealthStudioPane {
             let (btn_bg, btn_fg) = primary_action_style(palette, !self.loading);
             return col.child(
                 well_surface(palette)
-                    .p(px(14.0))
+                    .p(px(space::S3_5U))
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -2362,7 +2374,7 @@ impl HealthStudioPane {
             let (btn_bg, btn_fg) = primary_action_style(palette, !self.loading);
             return col.child(
                 well_surface(palette)
-                    .p(px(16.0))
+                    .p(px(space::S4U))
                     .flex()
                     .flex_col()
                     .gap(px(space::S2U))
@@ -2415,7 +2427,7 @@ impl HealthStudioPane {
                 .id("health-studio-hill-diag-toggle")
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .cursor_pointer()
                 .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -2467,8 +2479,8 @@ impl Render for HealthStudioPane {
         let header = div()
             .w_full()
             .flex_shrink_0()
-            .px(px(20.0))
-            .py(px(14.0))
+            .px(px(space::S5U))
+            .py(px(space::S3_5U))
             .bg(rgb(palette.s1))
             .border_b_1()
             .border_color(rgba(palette.border_subtle))
@@ -2476,19 +2488,19 @@ impl Render for HealthStudioPane {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .min_w(px(180.0))
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(icon_svg(IconName::Sparkles, 18.0, rgb(palette.fg2).into()))
                             .child(
                                 div()
@@ -2515,15 +2527,15 @@ impl Render for HealthStudioPane {
                     .id("health-studio-refresh-btn")
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(10.0))
-                    .py(px(6.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg2))
@@ -2547,15 +2559,15 @@ impl Render for HealthStudioPane {
         let mut tabs_bar = div()
             .w_full()
             .flex_shrink_0()
-            .px(px(20.0))
-            .py(px(10.0))
+            .px(px(space::S5U))
+            .py(px(space::S2_5U))
             .bg(rgb(palette.s1))
             .border_b_1()
             .border_color(rgba(palette.border_subtle))
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0));
+            .gap(px(space::S1_5U));
         for tab in HealthStudioTab::ALL {
             let active = self.active_tab == tab;
             let (bg, fg) = if active {
@@ -2573,8 +2585,8 @@ impl Render for HealthStudioPane {
                     .id(tab.id())
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(12.0))
-                    .py(px(6.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S1_5U))
                     .rounded(px(radius::PILL))
                     .bg(bg)
                     .border_1()
@@ -2593,17 +2605,16 @@ impl Render for HealthStudioPane {
             );
         }
 
-        let body_inner =
-            div()
-                .w_full()
-                .px(px(20.0))
-                .py(px(18.0))
-                .pb(px(36.0))
-                .child(match self.active_tab {
-                    HealthStudioTab::BotHealth => self.render_bot_health_tab(palette, cx),
-                    HealthStudioTab::OncallRepro => self.render_repro_tab(palette, cx),
-                    HealthStudioTab::HillClimb => self.render_hill_climb_tab(palette, cx),
-                });
+        let body_inner = div()
+            .w_full()
+            .px(px(space::S5U))
+            .py(px(space::legacy::PX18))
+            .pb(px(space::legacy::PX36))
+            .child(match self.active_tab {
+                HealthStudioTab::BotHealth => self.render_bot_health_tab(palette, cx),
+                HealthStudioTab::OncallRepro => self.render_repro_tab(palette, cx),
+                HealthStudioTab::HillClimb => self.render_hill_climb_tab(palette, cx),
+            });
 
         div()
             .id("health-studio-pane")

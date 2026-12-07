@@ -439,6 +439,7 @@ fn sample_claude_registry() -> ProviderRegistry {
             routing_tools: false,
             auto_fallback: true,
             af_coding_delegation: true,
+            read_only: true,
         },
         cli_sync_supported: false,
         cli_sync_path: None,

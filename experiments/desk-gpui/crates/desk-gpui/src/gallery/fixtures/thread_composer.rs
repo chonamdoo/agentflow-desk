@@ -9,7 +9,7 @@ use crate::theme::ThemeMode;
 use crate::thread_pane::ThreadPane;
 use crate::thread_pane::chat_send::{SendFailure, SendIntent};
 
-const SOURCES: &[&str] = &["thread_pane.rs", "send_recovery.rs"];
+const SOURCES: &[&str] = &["thread_pane.rs", "send_recovery.rs", "slash_commands.rs"];
 const SESSION_ID: &str = "session-demo";
 
 pub const ENTRIES: &[GalleryEntry] = &[

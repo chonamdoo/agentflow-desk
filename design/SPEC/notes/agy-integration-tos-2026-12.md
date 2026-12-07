@@ -288,6 +288,7 @@ af는 네트워크에 묻는 사전 확인을 넣지 않는다. `af review show 
 - 선행 설계 §6.1의 리뷰어 사유 낱말은 이렇게 옮긴다. `no_launcher`는 `not_built`, `no_backend`는 `unsupported_platform`, `not_pinned`는 `missing_dependency`, `disabled`는 `disabled`. `no_credential`, `logged_out`, `unknown`은 설정 상태에 남긴다.
 - ADR-0027의 관문은 경로와 메서드만 본다. 요청 본문의 프로바이더에 따라 갈리는 거절(`POST /api/af/start`의 `provider: agy`)은 핸들러가 같은 `unavailable_response()`를 부른다(ADR-0027 §2.1). 지금의 `unsupported_af_coding_provider`(`cli.rs:839-847`)를 그 응답으로 바꾼다.
 - ADR-0027이 병합되지 않으면 표는 버리고, 지금의 오류 코드와 `SetupCheck`만 쓴다.
+- **2026-12-06 갱신:** ADR-0027이 `origin/main`에 병합돼 K14를 `docs/adr/0027-desk-capability-flags-and-fail-closed-gate.md` §2.4·§3에 반영했다. 반영 시 ADR-0027 §2.3과 `CONTRACTS.md` §28("두 표지는 서로의 값을 읽거나 섞지 않는다")에 맞춰 위 `[제안]` 표의 kit 조건(`afdesk/7`·`afdesk/8`·kit 빌드 상수)은 `af` 층에 남기고 Desk 표지는 서버·호스트 수준 조건(배선, OS 백엔드, 호스트 `tools.lock.json` 고정, 사용자 끄기)만으로 확정했다.
 
 ### 7.4 측정 (사람이 손으로)
 
@@ -360,7 +361,7 @@ ADR-0002 §2.3의 구분이다. Desk 쪽 B는 `AFDESK_B_OFF=1`로 꺼진다. af 
 | 워커 측정 뒤 | K1, K2, K3a, K4, K5, K10, K15 | M-12와 M-13이 통과한다. 실패하면 반영하지 않는다 | D-C0b |
 | 리뷰어 측정 뒤 | K3b, K7 | R-1~R-6이 통과한다. 실패하면 반영하지 않는다 | A-R2와 같은 때 |
 | 변경 없음 | K8 | | |
-| 보류 | K14 | ADR-0027이 병합된다 | |
+| 반영 완료 (2026-12-06) | K14 | ADR-0027이 병합된다 (충족) | K14 |
 | 다른 저장소 | K11 | 그 저장소의 설계 개정 절차 | A-W0, A-R0 |
 
 K15는 결정 당시의 목록(§16)에 없었다. r2에서 `CONTRACTS.md` §18.1과 ADR-0002 C-3이 "`claude | codex` 코딩 워커 스코프"를 따로 적고 있는 것을 확인해 더했다. 결정 1의 귀결이지만 승인받은 목록 밖이므로 D-C0b의 PR에서 사람이 한 번 더 확인한다.
@@ -760,9 +761,11 @@ agy 리뷰어는 `agy-integration-tos-2026-12.md` §6의 조건(측정 R-1~R-6, 
 
 C5 항목은 지우지 않는다. 바로 아래에 §11.4의 인용 문단("**2026-12-05 갱신.**"으로 시작하는 문단)을 그대로 더한다.
 
-### K14. ADR-0027 §2.4의 초기 표 (보류)
+### K14. ADR-0027 §2.4의 초기 표 (2026-12-06 반영)
 
 ADR-0027이 병합되면 §7.3의 세 행을 더한다. 병합되지 않으면 하지 않는다.
+
+- **2026-12-06 갱신:** ADR-0027 병합 뒤 `docs/adr/0027-desk-capability-flags-and-fail-closed-gate.md` §2.4·§3·§5에 반영했다. `CONTRACTS.md` §28과 ADR-0027 §2.3의 층 분리에 따라 kit 조건(`afdesk/7`·`afdesk/8`)은 `af` 층에 두고, Desk 표지는 서버·호스트 수준 조건으로 확정했다.
 
 ### K15. `design/SPEC/CONTRACTS.md` §18.1 (`:1031`)과 ADR-0002 C-3 행 (`:17`)
 
@@ -886,7 +889,7 @@ Linux cgroups v2 역할 범위는 그대로 유지한다. 코딩 워커 스코�
 | U9 | `:988`(조사 시점 `:897`) 실패의 재현과 원인 | D-F1의 크기 | D-F1의 첫 단계 |
 | U10 | Desk의 실행 경로 전체에 구독 계정의 자동 전환이나 소유자 아닌 시작이 없는가. 두 경로만 읽었다 | T4의 구현 범위 | D-T3의 첫 단계에서 전수 확인 |
 | U11 | 관리형 워커의 진행을 Desk 화면이 어떻게 보이는가. macOS에서는 agy가 첫 관리형 워커다 | D-C1의 화면 범위 | D-C1 착수 때 `af status --board`의 관리형 run 출력으로 확인 |
-| U12 | ADR-0027(기능 표지)이 병합되는가 | §7.3 | 병합 뒤 K14 |
+| U12 | ADR-0027(기능 표지)이 병합되는가 | §7.3 | 닫힘(2026-12-06): ADR-0027 병합 및 K14 반영 완료 |
 | U13 | `-p`에서 `--settings`가 사용자 설정과 어떻게 합쳐지는가 `[인계]` | 없음(`-p`를 채택하지 않는다) | 측정하지 않는다 |
 | U14 | `[인계]`의 OSS 사례 PR 번호와 내용 | 없음(근거로 쓰지 않았다) | 필요하면 다시 조회 |
 | U15 | `--include-default-customizations=false`가 무엇을 끄는가 | §6 ①의 대안이 될 수 있다 | R-1 때 함께 본다 |

@@ -30,6 +30,13 @@ pub(crate) const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_g
 
 pub(crate) const SESSION_SELECT: &str = "SELECT id, project_id, role, parent_session_id, started_by, purpose, work_key, scope, progress, title, provider, account_id, model, effort, autonomy, plan_mode, checks, status, cwd, worktree_path, branch, base_branch, issue, pr, resume_token, runner_id, automation_run_id, root_thread_id, created_at, updated_at, ended_at, archived_at, worktree_removed_at, forked_from, start_meta, af_run, af_task, af_attempt, result, start_error, mcp_servers FROM sessions";
 
+pub struct RecordedProviderSession {
+    pub session_id: String,
+    pub title: Option<String>,
+    pub resume_token: String,
+    pub status: String,
+}
+
 fn parse_json_opt(raw: Option<String>) -> Option<Value> {
     raw.and_then(|s| serde_json::from_str(&s).ok())
 }
@@ -201,7 +208,7 @@ fn row_to_thread(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
     })
 }
 
-fn row_to_turn(row: &Row<'_>) -> rusqlite::Result<TurnRecord> {
+pub(crate) fn row_to_turn(row: &Row<'_>) -> rusqlite::Result<TurnRecord> {
     Ok(TurnRecord {
         session_id: row.get(0)?,
         id: row.get(1)?,
@@ -1133,6 +1140,39 @@ impl DeskDb {
                 code: "artifact_not_found",
                 message: format!("No artifact {id}"),
             })
+        })
+    }
+
+    pub fn list_recorded_provider_sessions(
+        &self,
+        provider_id: &str,
+        limit: usize,
+    ) -> Result<Vec<RecordedProviderSession>, DbError> {
+        let normalized = normalize_provider_id(provider_id);
+        let max_rows = i64::try_from(limit.max(1)).unwrap_or(500);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, resume_token, status
+                 FROM sessions
+                 WHERE LOWER(provider) = LOWER(?1)
+                   AND resume_token IS NOT NULL
+                   AND TRIM(resume_token) != ''
+                 ORDER BY created_at DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![normalized, max_rows], |row| {
+                Ok(RecordedProviderSession {
+                    session_id: row.get(0)?,
+                    title: row.get(1)?,
+                    resume_token: row.get(2)?,
+                    status: row.get(3)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
         })
     }
 

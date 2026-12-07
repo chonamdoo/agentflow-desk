@@ -62,7 +62,7 @@ fn is_safe_route_id(id: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
 }
 
-fn ensure_studios_loaded(ctx: &Batch3Context<'_>) {
+pub(crate) fn ensure_studios_loaded(ctx: &Batch3Context<'_>) {
     if ctx.state.studios_loaded.load(Ordering::Acquire) {
         return;
     }
@@ -90,7 +90,7 @@ fn ensure_studios_loaded(ctx: &Batch3Context<'_>) {
     ctx.state.studios_loaded.store(true, Ordering::Release);
 }
 
-fn persist_studios(ctx: &Batch3Context<'_>) {
+pub(crate) fn persist_studios(ctx: &Batch3Context<'_>) {
     let studios_val = ctx
         .state
         .studios
@@ -757,13 +757,13 @@ async fn run_git_readonly(workdir: &Path, args: &[&str]) -> Result<std::process:
     run_git_with_optional_locks(workdir, args, true).await
 }
 
-fn is_safe_git_ref(raw: &str) -> bool {
+pub(crate) fn is_safe_git_ref(raw: &str) -> bool {
     !raw.is_empty()
         && !raw.starts_with('-')
         && raw.chars().all(|c| !c.is_control() && !c.is_whitespace())
 }
 
-fn is_safe_repo_rel_path(raw: &str) -> bool {
+pub(crate) fn is_safe_repo_rel_path(raw: &str) -> bool {
     if raw.is_empty() || raw.starts_with('-') || raw.contains('\0') {
         return false;
     }
@@ -1471,7 +1471,7 @@ impl Drop for AbortOnDrop {
     }
 }
 
-async fn run_with_workspace_write_lease<T, F, Fut>(
+pub(crate) async fn run_with_workspace_write_lease<T, F, Fut>(
     ctx: &Batch3Context<'_>,
     workdir: &Path,
     err_code: &'static str,

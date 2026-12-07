@@ -13,7 +13,9 @@ use gpui::{
 
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::provider_accounts_view::{ACCOUNT_ENDPOINT_PROVIDER_KINDS, display_provider_name};
-use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius};
+use crate::theme::{
+    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space, type_scale,
+};
 
 actions!(desk_add_account, [AddAccountPaste]);
 
@@ -786,22 +788,22 @@ impl Render for AddAccountModal {
             .border_1()
             .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
-            .p_5()
+            .p(px(space::S5U))
             .flex()
             .flex_col()
-            .gap_3p5()
+            .gap(px(space::S3_5U))
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_sm()
+                            .text_size(px(type_scale::BODY))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child("프로바이더 계정 추가"),
@@ -811,13 +813,13 @@ impl Render for AddAccountModal {
                             .id("add-account-close")
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::legacy::R6))
                             .bg(rgb(palette.s2))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg3))
                             .cursor_pointer()
                             .on_click(move |_, _, _| on_close_header())
@@ -828,10 +830,10 @@ impl Render for AddAccountModal {
         let mut body = div()
             .w_full()
             .min_w_0()
-            .py(px(4.0))
+            .py(px(space::S1U))
             .flex()
             .flex_col()
-            .gap_3p5()
+            .gap(px(space::S3_5U))
             .child(
                 div()
                     .w_full()
@@ -839,16 +841,16 @@ impl Render for AddAccountModal {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_2()
-                    .text_xs()
+                    .gap(px(space::S2U))
+                    .text_size(px(type_scale::legacy::T12))
                     .child(
                         div()
                             .id("add-account-cycle-provider")
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded_md()
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1_5U))
+                            .rounded(px(radius::legacy::R6))
                             .bg(rgb(palette.s2))
                             .border_1()
                             .border_color(rgba(palette.line2))
@@ -866,9 +868,9 @@ impl Render for AddAccountModal {
                                 .id("add-account-auth-cli")
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .px_2p5()
-                                .py_1p5()
-                                .rounded_md()
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1_5U))
+                                .rounded(px(radius::legacy::R6))
                                 .bg(
                                     if self.state.auth_mode
                                         == ProviderAccountAuthMode::SubscriptionCli
@@ -902,9 +904,9 @@ impl Render for AddAccountModal {
                                 .id("add-account-auth-key")
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .px_2p5()
-                                .py_1p5()
-                                .rounded_md()
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1_5U))
+                                .rounded(px(radius::legacy::R6))
                                 .bg(if self.state.auth_mode == ProviderAccountAuthMode::ApiKey {
                                     palette.tint_bg(palette.done)
                                 } else {
@@ -928,13 +930,13 @@ impl Render for AddAccountModal {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::legacy::R6))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .child("클라우드 서버에서는 API 키 방식을 권장합니다. 소유자 전용(0600) 시크릿 저장소에 별도로 보관됩니다."),
             );
@@ -947,10 +949,10 @@ impl Render for AddAccountModal {
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(px(space::S1U))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg2))
                         .child("계정 이름"),
@@ -961,7 +963,7 @@ impl Render for AddAccountModal {
                         .w_full()
                         .min_w_0()
                         .overflow_hidden()
-                        .rounded_xl()
+                        .rounded(px(radius::LG))
                         .bg(rgb(palette.sunk))
                         .border_1()
                         .border_color(if label_active && is_focused {
@@ -999,10 +1001,10 @@ impl Render for AddAccountModal {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("API 키 (저장 후 비공개)"),
@@ -1013,7 +1015,7 @@ impl Render for AddAccountModal {
                             .w_full()
                             .min_w_0()
                             .overflow_hidden()
-                            .rounded_xl()
+                            .rounded(px(radius::LG))
                             .bg(rgb(palette.sunk))
                             .border_1()
                             .border_color(if key_active && is_focused {
@@ -1052,10 +1054,10 @@ impl Render for AddAccountModal {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("엔드포인트 URL (선택)"),
@@ -1066,7 +1068,7 @@ impl Render for AddAccountModal {
                             .w_full()
                             .min_w_0()
                             .overflow_hidden()
-                            .rounded_xl()
+                            .rounded(px(radius::LG))
                             .bg(rgb(palette.sunk))
                             .border_1()
                             .border_color(if ep_active && is_focused {
@@ -1102,13 +1104,13 @@ impl Render for AddAccountModal {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::legacy::R8))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
@@ -1127,16 +1129,16 @@ impl Render for AddAccountModal {
                 .flex_wrap()
                 .items_center()
                 .justify_end()
-                .gap_2()
-                .text_xs()
+                .gap(px(space::S2U))
+                .text_size(px(type_scale::legacy::T12))
                 .child(
                     div()
                         .id("add-account-cancel")
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px_3()
-                        .py_1p5()
-                        .rounded_md()
+                        .px(px(space::S3U))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::legacy::R6))
                         .bg(rgb(palette.s2))
                         .border_1()
                         .border_color(rgba(palette.line))
@@ -1150,9 +1152,9 @@ impl Render for AddAccountModal {
                         .id("add-account-submit")
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px_3p5()
-                        .py_1p5()
-                        .rounded_md()
+                        .px(px(space::S3_5U))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::legacy::R6))
                         .bg(action_bg)
                         .text_color(action_fg)
                         .font_weight(FontWeight::SEMIBOLD)

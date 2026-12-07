@@ -5,7 +5,7 @@ use gpui::{
 };
 
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{StatusTone, ThemePalette, radius};
+use crate::theme::{StatusTone, ThemePalette, radius, space, type_scale};
 use crate::ui_components::HoverPausableTimer;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,28 +100,28 @@ pub fn render_failover_toast(
         .border_1()
         .border_color(rgba(palette.line2))
         .shadow(palette.lift_3())
-        .p(px(14.0))
+        .p(px(space::S3_5U))
         .on_hover(move |hovered, _, cx| on_hover(*hovered, cx))
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .child(
             div()
                 .flex()
                 .items_start()
                 .justify_between()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .min_w_0()
                         .flex_1()
                         .child(icon_svg(IconName::Alert, 15.0, Hsla::from(rgb(tone_hex))))
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(px(type_scale::UI))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
                                 .child(toast.title.clone()),
@@ -130,11 +130,11 @@ pub fn render_failover_toast(
                 .child(
                     div()
                         .id("failover-toast-dismiss")
-                        .px(px(6.0))
-                        .py(px(2.0))
+                        .px(px(space::S1_5U))
+                        .py(px(space::S0_5U))
                         .rounded(px(radius::SM))
                         .hover(|s| s.bg(rgb(palette.s2)))
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
                         .cursor_pointer()
                         .on_click(move |_, _, _| on_dismiss())
@@ -143,7 +143,7 @@ pub fn render_failover_toast(
         )
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.fg2))
                 .child(toast.detail.clone()),
         )
@@ -152,18 +152,18 @@ pub fn render_failover_toast(
                 .flex()
                 .items_center()
                 .justify_end()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
                         .id("failover-toast-settings")
-                        .px(px(10.0))
-                        .py(px(4.0))
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1U))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
                         .hover(|s| s.bg(rgb(palette.s1)))
                         .border_1()
                         .border_color(rgba(palette.line2))
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.fg))
                         .cursor_pointer()
