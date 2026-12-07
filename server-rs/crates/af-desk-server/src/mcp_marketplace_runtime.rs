@@ -8,7 +8,7 @@ use af_desk_db::write::{new_uuid, sha256_lower_hex};
 use af_redact::redact_sensitive_text;
 use http::header::{ACCEPT, CONTENT_TYPE, HOST};
 use http::{Method, Request};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde_json::{Map, Value, json};
@@ -443,6 +443,14 @@ pub fn prepare_install_payload(
         return Ok((normalized, warnings));
     }
 
+    if !provided_secrets.is_empty() {
+        return Err((
+            400,
+            "invalid_install_id",
+            "installId is required when secrets are provided".to_string(),
+        ));
+    }
+
     if let Some(spec) = normalized
         .get("specWithoutSecrets")
         .or_else(|| normalized.get("spec"))
@@ -835,7 +843,7 @@ async fn probe_stdio_mcp(
         Some(handle) => handle
             .await
             .ok()
-            .map(|s| redact_sensitive_text(s.trim()))
+            .map(|s| scrub_secret_output(s.trim(), secrets))
             .filter(|s| !s.is_empty()),
         None => None,
     };
@@ -873,7 +881,7 @@ async fn probe_stdio_mcp(
             }
         }
         Ok(Err((stage, err))) => {
-            let safe_err = redact_sensitive_text(&err);
+            let safe_err = scrub_secret_output(&err, secrets);
             McpProbeOutcome {
                 ok: false,
                 error: Some(safe_err.clone()),
@@ -1074,7 +1082,7 @@ async fn probe_http_mcp(
             }
         }
         Ok(Err((stage, err))) => {
-            let safe_err = redact_sensitive_text(&err);
+            let safe_err = scrub_secret_output(&err, secrets);
             McpProbeOutcome {
                 ok: false,
                 error: Some(safe_err.clone()),
@@ -1139,11 +1147,10 @@ async fn post_http_jsonrpc(
         .await
         .map_err(|e| format!("HTTP send failed: {e}"))?;
     let status = resp.status();
-    let bytes = resp
-        .into_body()
+    let bytes = Limited::new(resp.into_body(), MCP_STDIO_MAX_LINE_BYTES)
         .collect()
         .await
-        .map_err(|e| format!("HTTP read failed: {e}"))?
+        .map_err(|e| format!("HTTP read failed or exceeded size limit: {e}"))?
         .to_bytes();
     if !status.is_success() {
         return Err(format!("HTTP status {status}"));
@@ -1163,20 +1170,29 @@ async fn post_http_jsonrpc(
 }
 
 fn validate_mcp_http_url(raw: &str) -> Result<Url, String> {
+    let allow_loopback = cfg!(any(test, feature = "test-support"))
+        || std::env::var("AFDESK_TEST").as_deref() == Ok("1");
+    validate_mcp_http_url_with_policy(raw, allow_loopback)
+}
+
+fn validate_mcp_http_url_with_policy(raw: &str, allow_loopback: bool) -> Result<Url, String> {
     let url = Url::parse(raw).map_err(|_| "Invalid MCP endpoint URL".to_string())?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err("MCP URL must not embed credentials".to_string());
     }
-    let allow_loopback = cfg!(any(test, feature = "test-support"))
-        || std::env::var("AFDESK_TEST").as_deref() == Ok("1");
-    match url.scheme() {
-        "https" => {}
-        "http" if allow_loopback => {}
-        _ => return Err("Remote MCP endpoint must use https://".to_string()),
-    }
     let host = url
         .host()
         .ok_or_else(|| "MCP URL missing host".to_string())?;
+    let is_explicit_loopback = match &host {
+        Host::Ipv4(ip) => ip.is_loopback(),
+        Host::Ipv6(ip) => ip.is_loopback(),
+        Host::Domain(dom) => dom.eq_ignore_ascii_case("localhost"),
+    };
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_loopback && is_explicit_loopback => {}
+        _ => return Err("Remote MCP endpoint must use https://".to_string()),
+    }
     match host {
         Host::Ipv4(ip) => {
             if ip.is_loopback() {
@@ -1198,14 +1214,19 @@ fn validate_mcp_http_url(raw: &str) -> Result<Url, String> {
         }
         Host::Domain(dom) => {
             let lower = dom.to_ascii_lowercase();
-            if lower == "localhost" {
-                if !allow_loopback {
+            let trimmed = lower.trim_end_matches('.');
+            if trimmed.is_empty() {
+                return Err("Invalid MCP endpoint host".to_string());
+            }
+            if trimmed == "localhost" {
+                if !allow_loopback || lower != "localhost" {
                     return Err("Loopback MCP host blocked by SSRF policy".to_string());
                 }
-            } else if lower.ends_with(".local")
-                || lower.ends_with(".internal")
-                || lower.ends_with(".ts.net")
-                || lower.parse::<IpAddr>().is_ok()
+            } else if trimmed.ends_with(".localhost")
+                || trimmed.ends_with(".local")
+                || trimmed.ends_with(".internal")
+                || trimmed.ends_with(".ts.net")
+                || trimmed.parse::<IpAddr>().is_ok()
             {
                 return Err("Local/internal MCP host blocked by SSRF policy".to_string());
             }
@@ -1228,8 +1249,19 @@ fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
+        || ip.to_ipv4_mapped().is_some_and(is_non_public_ipv4)
         || (ip.segments()[0] & 0xfe00) == 0xfc00
         || (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn scrub_secret_output(raw: &str, secrets: &BTreeMap<String, String>) -> String {
+    let mut out = redact_sensitive_text(raw);
+    for value in secrets.values() {
+        if value.len() >= 6 && out.contains(value.as_str()) {
+            out = out.replace(value.as_str(), "[REDACTED]");
+        }
+    }
+    out
 }
 
 async fn write_jsonrpc_line(
@@ -1695,4 +1727,104 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn http_ssrf_blocks_ipv4_mapped_ipv6_trailing_dots_and_non_loopback_http() {
+        let always_blocked = [
+            "https://[::ffff:169.254.169.254]/mcp",
+            "https://[::ffff:127.0.0.1]/mcp",
+            "https://[::ffff:10.0.0.1]/mcp",
+            "https://[::ffff:100.64.0.1]/mcp",
+            "http://[::ffff:127.0.0.1]:8080/mcp",
+            "https://localhost./mcp",
+            "http://localhost./mcp",
+            "https://sub.localhost./mcp",
+            "https://foo.internal./mcp",
+            "https://metadata.internal/mcp",
+            "https://host.ts.net./mcp",
+            "https://printer.local./mcp",
+            "http://example.com/mcp",
+        ];
+        for raw in always_blocked {
+            assert!(
+                validate_mcp_http_url_with_policy(raw, false).is_err(),
+                "expected production policy to reject {raw}"
+            );
+            assert!(
+                validate_mcp_http_url_with_policy(raw, true).is_err(),
+                "expected allow_loopback policy to reject {raw}"
+            );
+        }
+
+        assert!(validate_mcp_http_url_with_policy("http://127.0.0.1:8080/mcp", false).is_err());
+        assert!(validate_mcp_http_url_with_policy("http://[::1]:8080/mcp", false).is_err());
+        assert!(validate_mcp_http_url_with_policy("http://localhost:8080/mcp", false).is_err());
+
+        assert!(validate_mcp_http_url_with_policy("http://127.0.0.1:8080/mcp", true).is_ok());
+        assert!(validate_mcp_http_url_with_policy("http://[::1]:8080/mcp", true).is_ok());
+        assert!(validate_mcp_http_url_with_policy("http://localhost:8080/mcp", true).is_ok());
+        assert!(validate_mcp_http_url_with_policy("https://example.com/mcp", false).is_ok());
+        assert!(validate_mcp_http_url_with_policy("https://example.com/mcp", true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn post_http_jsonrpc_rejects_oversized_response_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let oversized = vec![b'A'; MCP_STDIO_MAX_LINE_BYTES + 1024];
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    oversized.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&oversized).await;
+            }
+        });
+
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/mcp")).expect("url");
+        let err = post_http_jsonrpc(&url, &[], &json!({ "jsonrpc": "2.0", "id": 1 }))
+            .await
+            .expect_err("oversized body must fail");
+        assert!(
+            err.contains("limit") || err.contains("HTTP read failed"),
+            "unexpected error: {err}"
+        );
+        let _ = server_task.await;
+    }
+
+    #[test]
+    fn scrub_secret_output_masks_custom_non_regex_values_and_rejects_missing_install_id_with_secrets()
+     {
+        let mut secrets = BTreeMap::new();
+        secrets.insert(
+            "CUSTOM_KEY".to_string(),
+            "my-custom-opaque-val-42".to_string(),
+        );
+        let scrubbed =
+            scrub_secret_output("stderr leaked my-custom-opaque-val-42 in trace", &secrets);
+        assert!(!scrubbed.contains("my-custom-opaque-val-42"));
+        assert!(scrubbed.contains("[REDACTED]"));
+
+        let intents = McpInstallIntentStore::default();
+        let err = prepare_install_payload(
+            &json!({
+                "secrets": { "CUSTOM_KEY": "my-custom-opaque-val-42" }
+            }),
+            &intents,
+            None,
+        )
+        .expect_err("secrets without installId must be rejected");
+        assert_eq!(err.0, 400);
+        assert_eq!(err.1, "invalid_install_id");
+    }
 }
