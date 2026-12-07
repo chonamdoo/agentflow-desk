@@ -214,6 +214,7 @@ pub enum BackendMsg {
     NavigateAutomations,
     SelectSchedule,
     SelectHealthStudio,
+    OpenGlobalSearch,
     HealthStudioLoaded {
         request_gen: u64,
         snapshot: desk_protocol::HealthStudioSnapshot,

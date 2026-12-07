@@ -4,7 +4,9 @@ import {
   ArchiveSessionResponse,
   ConflictRecord,
   EventEnvelope,
+  HomeWorkCardRef,
   InboxItemKind,
+  MessageDeliveryStatus,
   Notice,
   NoticeBatchData,
   Overview,
@@ -13,7 +15,9 @@ import {
   ProviderCapabilities,
   ProviderSwitchData,
   RoleMessageRequest,
+  RoleMessageResponse,
   RunnerCommand,
+  SendMessageResponse,
   Session,
   SessionOptions,
   Settings,
@@ -403,5 +407,55 @@ describe("session archive and worktree cleanup (§9)", () => {
     const s = Settings.parse({});
     expect(s.worktrees).toEqual({ cleanup: true, afterDays: 7 });
     expect(() => Settings.parse({ worktrees: { afterDays: 0 } })).toThrow();
+  });
+
+  it("normalizes live server status 'running' to 'sent' for RoleMessageResponse and SendMessageResponse (G-02)", () => {
+    expect(MessageDeliveryStatus.parse("running")).toBe("sent");
+    expect(MessageDeliveryStatus.parse("sent")).toBe("sent");
+    expect(MessageDeliveryStatus.parse("queued")).toBe("queued");
+    expect(MessageDeliveryStatus.parse("steered")).toBe("steered");
+    expect(() => MessageDeliveryStatus.parse("failed")).toThrow();
+    expect(() => MessageDeliveryStatus.parse("")).toThrow();
+
+    expect(
+      RoleMessageResponse.parse({
+        sessionId: "orch-1",
+        status: "running",
+        workCard: {
+          requestId: "req-1",
+          projectId: "proj-1",
+          projectName: "Demo",
+          sessionId: "sess-1",
+          status: "running",
+          title: "First home send",
+        },
+      }),
+    ).toEqual({
+      sessionId: "orch-1",
+      status: "sent",
+      workCard: {
+        requestId: "req-1",
+        projectId: "proj-1",
+        projectName: "Demo",
+        sessionId: "sess-1",
+        status: "sent",
+        title: "First home send",
+      },
+    });
+
+    expect(
+      HomeWorkCardRef.parse({
+        requestId: "req-2",
+        projectId: "proj-1",
+        projectName: "Demo",
+        sessionId: "sess-2",
+        status: "queued",
+        title: "Queued card",
+      }).status,
+    ).toBe("queued");
+
+    expect(SendMessageResponse.parse({ status: "running" })).toEqual({ status: "sent" });
+    expect(SendMessageResponse.parse({ status: "steered" })).toEqual({ status: "steered" });
+    expect(() => RoleMessageResponse.parse({ sessionId: "orch-1", status: "bogus" })).toThrow();
   });
 });
