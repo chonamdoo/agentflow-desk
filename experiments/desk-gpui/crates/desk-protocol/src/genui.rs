@@ -515,7 +515,7 @@ impl<'de> Deserialize<'de> for GenUiKind {
 }
 
 /// Form input field inside a `form` GenUI block.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenUiField {
     #[serde(default, alias = "name", deserialize_with = "null_as_default")]
@@ -536,6 +536,14 @@ pub struct GenUiField {
         skip_serializing_if = "Option::is_none"
     )]
     pub field_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_expr: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder_expr: Option<Value>,
 }
 
 impl GenUiField {
@@ -1007,6 +1015,22 @@ impl From<GenUiBlockWire> for GenUiBlock {
                 })
             });
 
+        let has_explicit_legacy_body = content_ref.is_some_and(|c| {
+            c.get("fields").is_some()
+                || c.get("options").is_some()
+                || c.get("toggles").is_some()
+                || c.get("items").is_some()
+                || c.get("progressItems").is_some()
+                || c.get("columns").is_some()
+                || c.get("tableHeaders").is_some()
+        }) || payload.get("fields").is_some()
+            || payload.get("options").is_some()
+            || payload.get("toggles").is_some()
+            || payload.get("items").is_some()
+            || payload.get("progressItems").is_some()
+            || payload.get("columns").is_some()
+            || payload.get("tableHeaders").is_some();
+
         if let Some(a2ui_raw) = a2ui_candidate {
             match validate_and_classify_a2ui_surface(a2ui_raw) {
                 Err(err) => {
@@ -1030,8 +1054,15 @@ impl From<GenUiBlockWire> for GenUiBlock {
                         submitted_values,
                     };
                 }
-                Ok((_, validated)) if raw_kind.trim().is_empty() => {
-                    let compiled_payload = validated.to_payload_value();
+                Ok((surface, validated))
+                    if raw_kind.trim().is_empty() || !has_explicit_legacy_body =>
+                {
+                    let mut compiled_payload = validated.to_payload_value();
+                    if let Value::Object(ref mut map) = compiled_payload
+                        && surface.data_model.is_object()
+                    {
+                        map.insert("a2uiDataModel".to_string(), surface.data_model);
+                    }
                     return Self {
                         block_id,
                         bot_id: wire.bot_id,
@@ -1191,6 +1222,22 @@ impl GenUiBlock {
         extract_vec_field(self.content.as_ref(), "fields")
             .or_else(|| extract_vec_field(Some(&self.payload), "fields"))
             .unwrap_or_default()
+    }
+
+    pub fn a2ui_title_expr(&self) -> Option<&Value> {
+        self.content
+            .as_ref()
+            .and_then(|c| c.get("titleExpr"))
+            .or_else(|| self.payload.get("titleExpr"))
+            .filter(|v| !v.is_null())
+    }
+
+    pub fn a2ui_data_model(&self) -> Option<&Value> {
+        self.content
+            .as_ref()
+            .and_then(|c| c.get("a2uiDataModel"))
+            .or_else(|| self.payload.get("a2uiDataModel"))
+            .filter(|v| v.is_object())
     }
 
     /// Extracts choice list options, preferring `content.options` (which includes `selected`), with `Stored` evidence filtering.

@@ -241,6 +241,7 @@ pub struct A2UiValidationError {
 pub struct A2UiValidatedBlock {
     pub kind: GenUiKind,
     pub title: String,
+    pub title_expr: Option<Value>,
     pub subtitle: Option<String>,
     pub submit_label: Option<String>,
     pub action_name: Option<String>,
@@ -325,12 +326,43 @@ impl A2UiValidatedBlock {
                 payload.insert("max".to_string(), json!(max));
             }
         }
+        if let Some(title_expr) = &self.title_expr {
+            payload.insert("titleExpr".to_string(), title_expr.clone());
+        }
         payload.insert(
             "fallbackText".to_string(),
             Value::String(self.fallback.clone()),
         );
         Value::Object(payload)
     }
+}
+
+pub fn sanitize_a2ui_live_text(raw: &str) -> String {
+    crate::mcp::sanitize_mcp_error_message(raw)
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn dynamic_expr_of(raw: Option<&Value>) -> Option<Value> {
+    let value = raw?;
+    if is_a2ui_path_binding(value).is_some() || is_a2ui_call_expression(value) {
+        Some(value.clone())
+    } else {
+        None
+    }
+}
+
+fn checks_of(node: &A2UiComponentNode) -> Option<Value> {
+    let raw = node
+        .props
+        .get("checks")
+        .or_else(|| node.props.get("@checks"))?;
+    raw.as_array()
+        .filter(|arr| !arr.is_empty())
+        .map(|_| raw.clone())
 }
 
 /// Returns the JSON Pointer string if `value` is an A2UI `{ "@path": "/..." }` binding object.
@@ -980,6 +1012,7 @@ fn try_classify_choice_list(
     Some(A2UiValidatedBlock {
         kind: GenUiKind::ChoiceList,
         title: resolved_title,
+        title_expr: None,
         subtitle: None,
         submit_label: None,
         action_name: None,
@@ -1019,7 +1052,9 @@ fn try_classify_form(
     }
 
     let mut title = String::new();
+    let mut title_expr: Option<Value> = None;
     let mut pending_label: Option<String> = None;
+    let mut pending_label_expr: Option<Value> = None;
     let mut fields = Vec::new();
     let mut submit_label = None;
     let mut action_name = None;
@@ -1028,26 +1063,39 @@ fn try_classify_form(
         match child.component.as_str() {
             "Text" => {
                 let txt = node_text(child, data_model);
+                let raw_text = child
+                    .props
+                    .get("text")
+                    .or_else(|| child.props.get("label"))
+                    .or_else(|| child.props.get("title"));
                 if title.is_empty() && fields.is_empty() && pending_label.is_none() {
                     title = txt;
+                    title_expr = dynamic_expr_of(raw_text);
                 } else {
                     pending_label = Some(txt);
+                    pending_label_expr = dynamic_expr_of(raw_text);
                 }
             }
             "TextField" => {
+                let bound_value = child.props.get("value").or_else(|| child.props.get("text"));
+                let binding_path = bound_value
+                    .and_then(is_a2ui_path_binding)
+                    .map(str::to_string);
                 let explicit_label = resolve_bound_string(child.props.get("label"), data_model);
                 let label = if !explicit_label.is_empty() {
                     explicit_label
                 } else {
                     pending_label.take().unwrap_or_else(|| child.id.clone())
                 };
+                let label_expr =
+                    dynamic_expr_of(child.props.get("label")).or_else(|| pending_label_expr.take());
                 pending_label = None;
+                pending_label_expr = None;
                 let placeholder = resolve_bound_string(child.props.get("placeholder"), data_model);
-                let value = resolve_bound_string(
-                    child.props.get("value").or_else(|| child.props.get("text")),
-                    data_model,
-                );
+                let placeholder_expr = dynamic_expr_of(child.props.get("placeholder"));
+                let value = resolve_bound_string(bound_value, data_model);
                 let required = resolve_bound_bool(child.props.get("required"), data_model);
+                let checks = checks_of(child);
                 if is_secret_field_hint(&child.id)
                     || is_secret_field_hint(&label)
                     || is_secret_field_hint(&placeholder)
@@ -1084,23 +1132,32 @@ fn try_classify_form(
                     placeholder,
                     required,
                     field_type,
+                    binding_path,
+                    checks,
+                    label_expr,
+                    placeholder_expr,
                 });
             }
             "CheckBox" => {
+                let bound_value = child
+                    .props
+                    .get("value")
+                    .or_else(|| child.props.get("checked"));
+                let binding_path = bound_value
+                    .and_then(is_a2ui_path_binding)
+                    .map(str::to_string);
                 let explicit_label = resolve_bound_string(child.props.get("label"), data_model);
                 let label = if !explicit_label.is_empty() {
                     explicit_label
                 } else {
                     pending_label.take().unwrap_or_else(|| child.id.clone())
                 };
+                let label_expr =
+                    dynamic_expr_of(child.props.get("label")).or_else(|| pending_label_expr.take());
                 pending_label = None;
-                let checked = resolve_bound_bool(
-                    child
-                        .props
-                        .get("value")
-                        .or_else(|| child.props.get("checked")),
-                    data_model,
-                );
+                pending_label_expr = None;
+                let checked = resolve_bound_bool(bound_value, data_model);
+                let checks = checks_of(child);
                 fields.push(GenUiField {
                     id: child.id.clone(),
                     label,
@@ -1108,6 +1165,10 @@ fn try_classify_form(
                     placeholder: String::new(),
                     required: false,
                     field_type: Some("boolean".to_string()),
+                    binding_path,
+                    checks,
+                    label_expr,
+                    placeholder_expr: None,
                 });
             }
             "Button" => {
@@ -1155,6 +1216,7 @@ fn try_classify_form(
     Some(Ok(A2UiValidatedBlock {
         kind: GenUiKind::Form,
         title: resolved_title,
+        title_expr,
         subtitle: None,
         submit_label,
         action_name,
@@ -1225,6 +1287,7 @@ fn try_classify_table(
         } else {
             title
         },
+        title_expr: None,
         subtitle: None,
         submit_label: None,
         action_name: None,
@@ -1354,6 +1417,7 @@ fn try_classify_preview_card(
     Some(A2UiValidatedBlock {
         kind: GenUiKind::PreviewCard,
         title: title.clone(),
+        title_expr: None,
         subtitle: subtitle.clone(),
         submit_label: None,
         action_name: None,
@@ -1455,6 +1519,7 @@ fn try_classify_toggle_group(
         } else {
             title
         },
+        title_expr: None,
         subtitle: None,
         submit_label: None,
         action_name: None,
@@ -1583,6 +1648,7 @@ fn try_classify_progress_group(
         } else {
             title
         },
+        title_expr: None,
         subtitle: None,
         submit_label: None,
         action_name: None,
@@ -1765,6 +1831,7 @@ fn classify_breakdown_node(
     Some(Ok(A2UiValidatedBlock {
         kind: GenUiKind::Breakdown,
         title,
+        title_expr: None,
         subtitle,
         submit_label,
         action_name,

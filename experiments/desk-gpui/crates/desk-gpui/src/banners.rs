@@ -1,4 +1,6 @@
-use desk_protocol::{AbortTarget, HostMode};
+use desk_protocol::{
+    AbortTarget, Capabilities, CapabilityId, CapabilityState, CapabilityUnavailableReason, HostMode,
+};
 use gpui::{
     Div, FontWeight, Hsla, InteractiveElement, ParentElement, Styled, div, prelude::*, px, rgb,
     rgba,
@@ -9,8 +11,8 @@ use crate::icons::{IconName, icon_svg};
 use crate::remote_attach::{RemoteAttachProgress, RemoteAttachStepState};
 use crate::surface_state::{ConnectionHealth, HostModeState, PinnedAbortEntry, RequestBanner};
 use crate::theme::{
-    StatusTone, ThemePalette, danger_pill_colors, primary_action_style, radius, status_pill,
-    transparent,
+    StatusTone, ThemePalette, danger_pill_colors, primary_action_style, radius, space, status_pill,
+    transparent, type_scale,
 };
 
 /// Badge copy shown whenever a Mac-local-only feature is disabled in remote VM mode.
@@ -880,4 +882,122 @@ pub fn render_vm_runtime_notice(
                 .child(mode_detail),
         )
         .child(render_remote_local_only_badge(palette))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnavailableCapabilityInfo {
+    pub id: CapabilityId,
+    pub label_ko: &'static str,
+    pub reason: CapabilityUnavailableReason,
+    pub reason_ko: &'static str,
+}
+
+pub fn capability_label_ko(id: CapabilityId) -> &'static str {
+    match id {
+        CapabilityId::OncallRepro => "문제 재현",
+        CapabilityId::AutomationsImport => "자동화 가져오기",
+        CapabilityId::AutomationsStarter => "자동화 시작 템플릿",
+        CapabilityId::AutomationsTemplates => "자동화 템플릿",
+        CapabilityId::AutomationsUpcoming => "예정 자동화",
+        CapabilityId::AutomationsPowerGate => "자동화 전력 게이트",
+        CapabilityId::ChannelsDelivery => "채널 메시지 전달",
+        CapabilityId::ConnectorsRuntime => "외부 커넥터 실행",
+        CapabilityId::FactorySetType => "팩토리 유형 변경",
+        CapabilityId::FactoryFollowUps => "팩토리 후속 작업",
+        CapabilityId::BotsBrowser => "봇 내장 브라우저",
+        CapabilityId::BotsComputerControl => "봇 컴퓨터 제어",
+        CapabilityId::BotsTemplates => "봇 템플릿 갤러리",
+        CapabilityId::BotsWorkflowDefinitions => "봇 워크플로 정의",
+        CapabilityId::AgentConfigDiff => "에이전트 설정 차이 미리보기",
+        CapabilityId::QaHeadlessBrowser => "QA 헤드리스 브라우저",
+        CapabilityId::QaMobileTooling => "QA 모바일 도구",
+        CapabilityId::QaIosSimulatorInput => "QA iOS 시뮬레이터 입력",
+        CapabilityId::SessionsSideChat => "사이드 대화",
+        CapabilityId::VoiceSpeech => "음성 합성",
+        CapabilityId::VoiceLocalStt => "로컬 음성 인식",
+        _ => id.id(),
+    }
+}
+
+pub fn capability_reason_ko(reason: CapabilityUnavailableReason) -> &'static str {
+    match reason {
+        CapabilityUnavailableReason::NotBuilt => "미지원 기능",
+        CapabilityUnavailableReason::UnsupportedPlatform => "현재 플랫폼 미지원",
+        CapabilityUnavailableReason::MissingDependency => "필수 도구 미설치",
+        CapabilityUnavailableReason::Disabled => "비활성화됨",
+    }
+}
+
+pub fn collect_unavailable_capabilities(
+    caps: Option<&Capabilities>,
+    required: &[CapabilityId],
+) -> Vec<UnavailableCapabilityInfo> {
+    let Some(caps) = caps else {
+        return Vec::new();
+    };
+    required
+        .iter()
+        .filter_map(|&id| match caps.items.get(id.id()) {
+            Some(CapabilityState::Unavailable { reason }) => Some(UnavailableCapabilityInfo {
+                id,
+                label_ko: capability_label_ko(id),
+                reason: *reason,
+                reason_ko: capability_reason_ko(*reason),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn render_surface_capability_banner(
+    palette: &'static ThemePalette,
+    items: &[UnavailableCapabilityInfo],
+) -> Option<Div> {
+    if items.is_empty() {
+        return None;
+    }
+    let summary = items
+        .iter()
+        .map(|it| format!("{} ({})", it.label_ko, it.reason_ko))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
+    Some(
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(space::S4U))
+            .py(px(space::S2U))
+            .bg(bg)
+            .border_b_1()
+            .border_color(border)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(space::S9U))
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .child(icon_svg(IconName::Shield, 14.0, fg))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(space::S9U))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .child(format!("일부 서버 기능 제한: {summary}")),
+                    ),
+            )
+            .child(status_pill(
+                palette,
+                "▲",
+                format!("제한 {}건", items.len()),
+                StatusTone::Needs,
+            )),
+    )
 }
