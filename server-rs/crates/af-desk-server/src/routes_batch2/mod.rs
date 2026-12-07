@@ -153,6 +153,7 @@ pub struct Batch2State {
     remote_access_lock: Mutex<()>,
     pub(crate) secrets_lock: Mutex<()>,
     pub mcp_install_intents: crate::mcp_marketplace_runtime::McpInstallIntentStore,
+    pub mcp_remote_catalog: crate::mcp_marketplace_runtime::McpRemoteCatalogCache,
 }
 
 impl Batch2State {
@@ -639,6 +640,15 @@ impl Batch2State {
         }
     }
 
+    pub fn live_mobile_device_ids(&self) -> std::collections::HashSet<String> {
+        let now = Instant::now();
+        let Ok(mut sessions) = self.mobile_sessions.lock() else {
+            return std::collections::HashSet::new();
+        };
+        sessions.retain(|_, s| s.expires_at > now);
+        sessions.keys().cloned().collect()
+    }
+
     pub fn revoke_device(&self, device_id: &str) -> bool {
         self.revoke_device_with_persist(device_id, || Ok::<(), std::convert::Infallible>(()))
             .unwrap_or(false)
@@ -1083,6 +1093,17 @@ pub async fn try_handle_batch2(
 ) -> Option<Response<Full<Bytes>>> {
     let trimmed = decoded_path.strip_prefix("/api")?;
 
+    if trimmed == "/af/review" || trimmed.starts_with("/af/review/") {
+        return crate::features::af_cli::review::handle(method, trimmed, ctx).await;
+    }
+    if trimmed == "/af/start" && *method == Method::POST {
+        let preflight = crate::features::af_cli::review::collect_start_preflight_for_ctx(ctx).await;
+        let mut resp = af_cli::handle(method, trimmed, ctx).await?;
+        if let Some(pf) = preflight {
+            crate::features::af_cli::review::attach_start_preflight_value(pf, &mut resp).await;
+        }
+        return Some(resp);
+    }
     if trimmed.starts_with("/af/") || trimmed == "/af" {
         return af_cli::handle(method, trimmed, ctx).await;
     }

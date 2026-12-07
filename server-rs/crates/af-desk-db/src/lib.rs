@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 
 pub mod af_delegations;
+pub mod bot_approvals;
 pub mod bot_browser_db;
 pub mod bot_home_skills;
 pub mod bot_policy;
 pub mod bot_skill_health;
+pub mod bot_skills_tone;
 pub mod bot_templates;
 pub mod bot_turn_context;
+pub mod bot_workflows;
 pub mod channel_pairings;
 pub mod channel_tickets;
 pub mod connectors;
@@ -14,6 +17,7 @@ pub mod doctor_probe;
 pub mod factory;
 pub mod history_paging;
 pub mod migrate;
+pub mod mobile_push;
 pub mod models;
 pub mod project_brief_read;
 pub mod project_config;
@@ -22,6 +26,7 @@ pub mod qa_nodes_leases;
 pub mod qa_summary_read;
 pub mod read;
 pub mod read_bots;
+pub mod room_summary;
 pub mod rooms;
 pub mod self_improvement;
 pub mod session_lifecycle;
@@ -48,12 +53,16 @@ pub use af_delegations::{
     CreateAfDelegationInput, UpdateAfDelegationStatusInput, is_terminal_af_delegation_status,
     is_valid_af_delegation_status,
 };
+pub use bot_approvals::{
+    AttachPendingApprovalMetaInput, BotApprovalCardsResult, DenyBotApprovalInput,
+};
 pub use bot_skill_health::{
     BOT_SKILL_HEALTH_SCHEMA_VERSION, BotHealthEntry, BotHealthStatus, BotSkillHealthSummary,
     BotSkillHealthTotals, DEFAULT_HEALTH_WINDOW_DAYS, MAX_HEALTH_WINDOW_DAYS,
     MIN_HEALTH_WINDOW_DAYS, SkillHealthEntry, clamp_health_window_days, classify_bot_health,
     compute_cache_hit_ratio, load_bundled_skill_ids,
 };
+pub use bot_skills_tone::{BotToneFile, ImportBotSkillFile, ImportBotSkillInput};
 pub use channel_pairings::{
     CHANNEL_ALLOWED_SCOPES, CHANNEL_PROVIDERS, ChannelPairingsList, ConfirmChannelPairingInput,
     CreateChannelPairingRequestInput, DEFAULT_PAIRING_TOKEN_TTL_MS, DEFAULT_PENDING_PAIRING_TTL_MS,
@@ -97,11 +106,14 @@ pub use session_tool_approvals::{
 pub use settings::{
     ACCOUNT_FAILOVER_MAX_BACKUPS, ACCOUNT_FAILOVER_PROVIDERS, AccountFailoverSettingsData,
     KNOWN_PROVIDER_IDS, ProviderAccountFailoverPolicy, SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY,
-    SelfImprovementSettingsData, SettingsData, is_known_provider_id, is_provider_disabled,
-    is_setup_completed, normalize_autonomy_level, normalize_provider_id,
-    read_account_failover_settings, read_account_failover_settings_from_dir,
-    read_disabled_providers, read_self_improvement_settings, read_settings_json,
-    resolve_enabled_provider, resolve_session_body_with_enabled_provider,
+    SelfImprovementSettingsData, SessionsSettingsData, SettingsData, TokenSaverLevel,
+    WorktreesSettingsData, check_endpoint_url_against_hosts, is_known_provider_id,
+    is_provider_disabled, is_setup_completed, is_valid_http_endpoint_host,
+    normalize_autonomy_level, normalize_provider_id, read_account_failover_settings,
+    read_account_failover_settings_from_dir, read_automations_enabled, read_disabled_providers,
+    read_http_endpoint_hosts, read_self_improvement_settings, read_sessions_settings,
+    read_settings_json, read_token_saver_level, read_worktrees_settings, resolve_enabled_provider,
+    resolve_session_body_with_enabled_provider,
 };
 pub use types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
 pub use validation::{

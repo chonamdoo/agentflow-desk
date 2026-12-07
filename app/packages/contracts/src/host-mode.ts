@@ -10,6 +10,7 @@ export const HostStatusResponse = z.object({
   headlessHost: z.boolean(),
   canResume: z.boolean(),
   instanceId: z.string().min(1),
+  reason: z.string().optional(),
 });
 export type HostStatusResponse = z.infer<typeof HostStatusResponse>;
 

@@ -137,6 +137,7 @@ use crate::features::workflows::af_workflow_codec;
 use crate::features::workflows::af_workflow_modal::{
     AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowModalPaste,
 };
+use crate::features::workflows::review_slots_panel::ReviewPanelCallbacks;
 use crate::features::workflows::workflow_modal::{
     WorkflowModal, WorkflowModalPaste, WorkflowSavePayload,
 };
@@ -1919,6 +1920,8 @@ pub struct DeskApp {
     picker_providers: Vec<PickerProvider>,
     settings_providers: serde_json::Value,
     sessions_meta: HashMap<String, SessionModelMeta>,
+    side_chat_sessions: HashSet<String>,
+    slash_commands_scope_key: Option<String>,
     project_defaults: HashMap<String, ProjectDefaultModel>,
     project_paths: HashMap<String, std::path::PathBuf>,
     af_workflow_defaults: HashMap<String, af_workflow_codec::AfWorkflowModelDefault>,
@@ -2455,6 +2458,8 @@ impl DeskApp {
         let thread_active_project_for_new_task = thread_active_project_slot.clone();
         let thread_diff_tx = backend.ui_tx.clone();
         let backend_for_recovery = backend.clone();
+        let backend_for_side_chat = backend.clone();
+        let backend_for_compact = backend.clone();
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
                 cx,
@@ -2539,6 +2544,12 @@ impl DeskApp {
                 }),
                 Arc::new(|_| {}),
             );
+            pane.set_on_side_chat(Arc::new(move |sid, question| {
+                backend_for_side_chat.start_side_chat(sid, question);
+            }));
+            pane.set_on_compact_session(Arc::new(move |sid| {
+                backend_for_compact.compact_session(sid);
+            }));
             pane.set_on_transition_work_item(Arc::new(
                 move |sid, item_id, status, evidence_ref| {
                     backend_for_work_items.transition_work_item(sid, item_id, status, evidence_ref);
@@ -2661,11 +2672,13 @@ impl DeskApp {
         let backend_for_decide = backend.clone();
         let backend_for_dismiss = backend.clone();
         let backend_for_bot_decide = backend.clone();
+        let backend_for_bot_answer = backend.clone();
         let backend_for_attach_retry = backend.clone();
         let jump_ui_tx = backend.ui_tx.clone();
         let inbox_decide_tx = backend.ui_tx.clone();
         let inbox_dismiss_tx = backend.ui_tx.clone();
         let inbox_bot_decide_tx = backend.ui_tx.clone();
+        let inbox_bot_answer_tx = backend.ui_tx.clone();
         let inbox_pane = cx.new(|cx| {
             InboxPane::new(
                 cx,
@@ -2693,6 +2706,12 @@ impl DeskApp {
                     backend_for_bot_decide.decide_bot_approval_card(card, approve);
                 }),
             )
+            .with_bot_question_answer_handler(Arc::new(move |card, selected_option| {
+                let _ = inbox_bot_answer_tx.try_send(BackendMsg::OptimisticRemoveBotApproval(
+                    card.card_id.clone(),
+                ));
+                backend_for_bot_answer.answer_bot_approval_card(card, selected_option);
+            }))
             .with_attach_retry_handler(Arc::new(move |item_id, target| {
                 backend_for_attach_retry.retry_af_attach(item_id, target);
             }))
@@ -2966,8 +2985,16 @@ impl DeskApp {
             let backend_for_room_page = backend.clone();
             let backend_for_tool_blob = backend.clone();
             let backend_for_bot_instructions_upgrade = backend.clone();
+            let backend_for_room_summarize_chain = backend.clone();
+            let backend_for_room_delete_queue = backend.clone();
             pane.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_bots_refresh_models.refresh_provider_models(pid);
+            }));
+            pane.on_summarize_room_chain = Some(Arc::new(move |rid, stop_active| {
+                backend_for_room_summarize_chain.summarize_room_chain(rid, stop_active);
+            }));
+            pane.on_delete_room_queue_item = Some(Arc::new(move |rid, qid| {
+                backend_for_room_delete_queue.delete_room_queue_item(rid, qid);
             }));
             pane.on_save_subagent_config = Some(Arc::new(move |bot_id, config| {
                 backend_for_bot_subagents.patch_bot_subagent_config(bot_id, config);
@@ -3046,6 +3073,22 @@ impl DeskApp {
                         },
                     );
                 }
+            }));
+            let backend_for_skill_import = backend.clone();
+            pane.on_import_bot_skill_zip = Some(Arc::new(move |bot_id, zip_base64, filename| {
+                backend_for_skill_import.import_bot_skill_zip(bot_id, zip_base64, filename);
+            }));
+            let backend_for_skill_unpin = backend.clone();
+            pane.on_unpin_bot_skill = Some(Arc::new(move |bot_id, skill_id| {
+                backend_for_skill_unpin.unpin_bot_skill(bot_id, skill_id);
+            }));
+            let backend_for_tone_upload = backend.clone();
+            pane.on_upload_bot_tone = Some(Arc::new(move |bot_id, filename, content| {
+                backend_for_tone_upload.upload_bot_tone_file(bot_id, filename, content);
+            }));
+            let backend_for_tone_remove = backend.clone();
+            pane.on_remove_bot_tone = Some(Arc::new(move |bot_id| {
+                backend_for_tone_remove.remove_bot_tone_file(bot_id);
             }));
             pane
         });
@@ -3571,6 +3614,22 @@ impl DeskApp {
                 },
             )
         });
+        let backend_review_refresh = backend.clone();
+        let backend_review_save = backend.clone();
+        let backend_review_floor = backend.clone();
+        af_workflow_modal.update(cx, |modal, _| {
+            modal.set_review_callbacks(ReviewPanelCallbacks {
+                on_refresh: Arc::new(move |connection, project_id| {
+                    backend_review_refresh.load_af_review_status(connection, project_id, true);
+                }),
+                on_save_config: Arc::new(move |connection, req| {
+                    backend_review_save.update_af_review_config(connection, req);
+                }),
+                on_set_floor: Arc::new(move |connection, req| {
+                    backend_review_floor.set_af_review_floor(connection, req);
+                }),
+            });
+        });
 
         let pending_af_start_open_tasks_pr = Arc::new(AtomicBool::new(false));
         let af_start_callbacks =
@@ -3944,6 +4003,8 @@ impl DeskApp {
             provider_registry: Default::default(),
             provider_registry_slot,
             sessions_meta: HashMap::new(),
+            side_chat_sessions: HashSet::new(),
+            slash_commands_scope_key: None,
             project_defaults: HashMap::new(),
             project_paths: HashMap::new(),
             af_workflow_defaults: HashMap::new(),
@@ -4269,6 +4330,8 @@ impl DeskApp {
         self.sync_thread_model_picker(cx);
         self.backend.refresh_mcp_preview(target_pid, None);
         self.sync_thread_resumable_session(cx);
+        self.sync_thread_side_chat_context(cx);
+        self.refresh_thread_slash_commands(cx);
         cx.notify();
         true
     }
@@ -5052,6 +5115,53 @@ impl DeskApp {
         self.backend.refresh_mcp_preview(pid, None);
         self.sync_thread_resumable_session(cx);
         self.sync_status_bar_usage(true);
+        self.sync_thread_side_chat_context(cx);
+        self.refresh_thread_slash_commands(cx);
+    }
+
+    fn sync_thread_side_chat_context(&self, cx: &mut Context<Self>) {
+        let is_side_chat = self
+            .active_session_id
+            .as_deref()
+            .is_some_and(|sid| self.side_chat_sessions.contains(sid));
+        let workflow_btw_priority = self.selected_workflow().is_some();
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.set_side_chat_context(is_side_chat, workflow_btw_priority, cx);
+        });
+    }
+
+    fn refresh_thread_slash_commands(&mut self, _cx: &mut Context<Self>) {
+        if let Some(sid) = self.active_session_id.clone() {
+            let key = format!("session:{sid}");
+            if self.slash_commands_scope_key.as_deref() != Some(key.as_str()) {
+                self.slash_commands_scope_key = Some(key.clone());
+                self.backend.load_session_slash_commands(key, sid);
+            }
+        } else if let Some(pid) = self
+            .draft_project_slot
+            .lock()
+            .expect("draft_project")
+            .clone()
+            .or_else(|| self.active_project_id.clone())
+        {
+            let provider = self
+                .project_defaults
+                .get(&pid)
+                .and_then(|d| d.provider.clone())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "claude".to_string());
+            let key = format!("project:{pid}:{provider}");
+            if self.slash_commands_scope_key.as_deref() != Some(key.as_str()) {
+                self.slash_commands_scope_key = Some(key.clone());
+                self.backend.load_project_slash_commands(key, pid, provider);
+            }
+        } else {
+            let key = "global".to_string();
+            if self.slash_commands_scope_key.as_deref() != Some(key.as_str()) {
+                self.slash_commands_scope_key = Some(key.clone());
+                self.backend.load_global_slash_commands(key, None);
+            }
+        }
     }
 
     fn activate_home_session(
@@ -5078,6 +5188,8 @@ impl DeskApp {
         self.sync_thread_pending_approvals(cx);
         self.sync_sidebar_selection(cx);
         self.sync_thread_model_picker(cx);
+        self.sync_thread_side_chat_context(cx);
+        self.refresh_thread_slash_commands(cx);
     }
 
     fn start_fresh_home_conversation(&mut self, cx: &mut Context<Self>) {
@@ -6232,6 +6344,58 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::SlashCommandsLoaded {
+                scope_key,
+                commands,
+            } => {
+                if self.slash_commands_scope_key.as_deref() == Some(scope_key.as_str()) {
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.set_slash_commands(commands, cx);
+                    });
+                }
+            }
+            BackendMsg::SideChatStarted {
+                parent_session_id,
+                result,
+            } => {
+                match result {
+                    Ok(side_session_id) => {
+                        self.side_chat_sessions.insert(side_session_id.clone());
+                        let _ = self
+                            .backend
+                            .ui_tx
+                            .try_send(BackendMsg::SelectSession(side_session_id));
+                    }
+                    Err(err) => {
+                        if self.active_session_id.as_deref() == Some(parent_session_id.as_str()) {
+                            self.thread_pane.update(cx, |pane, cx| {
+                                pane.error_message = Some(err);
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::SessionCompacted { session_id, result } => {
+                match result {
+                    Ok(()) => {
+                        if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                            let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                            self.backend.request_thread(session_id, t_gen);
+                        }
+                    }
+                    Err(err) => {
+                        if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                            self.thread_pane.update(cx, |pane, cx| {
+                                pane.error_message = Some(err);
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
+                cx.notify();
+            }
             BackendMsg::JumpToSearchHit {
                 session_id,
                 thread_id,
@@ -6301,6 +6465,8 @@ impl DeskApp {
                 self.backend
                     .refresh_mcp_preview(self.active_project_id.clone(), None);
                 self.sync_thread_resumable_session(cx);
+                self.sync_thread_side_chat_context(cx);
+                self.refresh_thread_slash_commands(cx);
                 cx.notify();
             }
             BackendMsg::SelectProject(project_id) => {
@@ -6407,6 +6573,8 @@ impl DeskApp {
                 self.sync_thread_model_picker(cx);
                 self.backend.refresh_mcp_preview(Some(project_id), None);
                 self.sync_thread_resumable_session(cx);
+                self.sync_thread_side_chat_context(cx);
+                self.refresh_thread_slash_commands(cx);
                 cx.notify();
             }
             BackendMsg::NavigateHome => {
@@ -8317,6 +8485,8 @@ impl DeskApp {
                 provider_preference,
                 provider_binding,
                 subagent_config,
+                skills,
+                tone_file,
             } => {
                 let run_views: Vec<BotRunItemView> =
                     runs.into_iter().map(bot_run_to_view).collect();
@@ -8336,6 +8506,7 @@ impl DeskApp {
                         }
                         if detail_loaded {
                             pane.set_bot_subagent_config(&bot_id, subagent_config, cx);
+                            pane.set_bot_tone_file(&bot_id, tone_file, cx);
                         }
                     }
                     pane.set_genui_blocks(&bot_id, genui_blocks, cx);
@@ -8346,6 +8517,7 @@ impl DeskApp {
                         automations,
                         cx,
                     );
+                    pane.set_bot_skills(&bot_id, skills, cx);
                     pane.set_workflows(&bot_id, workflows, workflow_runs, cx);
                     if allow_model_snapshot {
                         pane.set_bot_model_preference(
@@ -8360,6 +8532,18 @@ impl DeskApp {
                 if has_verified_settings {
                     self.auto_upgrade_legacy_template_bots(&[bot_id], cx);
                 }
+                cx.notify();
+            }
+            BackendMsg::BotSkillsLoaded { bot_id, skills } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_bot_skills(&bot_id, skills, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::BotToneLoaded { bot_id, tone_file } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_bot_tone_file(&bot_id, tone_file, cx);
+                });
                 cx.notify();
             }
             BackendMsg::BotModelPatchFailed { bot_id, message } => {
@@ -8601,8 +8785,11 @@ impl DeskApp {
                         modal.state.apply_list_response(list);
                         modal.state.loading = true;
                     }
+                    modal.state.review.loading = true;
                     cx.notify();
                 });
+                self.backend
+                    .load_af_review_status(generation, project_id.clone(), false);
                 self.backend.list_af_compositions(generation, project_id);
                 if self
                     .picker_providers
@@ -8799,6 +8986,49 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::AfReviewStatusLoaded {
+                project_id, result, ..
+            } => {
+                if let Ok(status) = &result {
+                    let st = (**status).clone();
+                    self.af_start_modal.update(cx, |modal, cx| {
+                        if modal.state.project_id == project_id {
+                            modal.state.review_status = Some(st);
+                            cx.notify();
+                        }
+                    });
+                }
+                self.af_workflow_modal.update(cx, |modal, cx| {
+                    if modal.state.project_id == project_id {
+                        modal.state.review.apply_status_result(result.map(|b| *b));
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            BackendMsg::AfReviewConfigSaved {
+                project_id, result, ..
+            }
+            | BackendMsg::AfReviewFloorSaved {
+                project_id, result, ..
+            } => {
+                if let Ok(mut_res) = &result {
+                    let st = mut_res.status.clone();
+                    self.af_start_modal.update(cx, |modal, cx| {
+                        if modal.state.project_id == project_id {
+                            modal.state.review_status = Some(st);
+                            cx.notify();
+                        }
+                    });
+                }
+                self.af_workflow_modal.update(cx, |modal, cx| {
+                    if modal.state.project_id == project_id {
+                        modal.state.review.apply_mutation_result(result.map(|b| *b));
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
             BackendMsg::OpenAfStartModal { project_id } => {
                 if !self.surface_state.can_start_work() {
                     self.server_error = Some(if !self.surface_state.connection.connected {
@@ -8855,6 +9085,8 @@ impl DeskApp {
                     }
                     cx.notify();
                 });
+                self.backend
+                    .load_af_review_status(generation, project_id.clone(), false);
                 self.backend.list_af_compositions(generation, project_id);
                 if self
                     .picker_providers
@@ -10504,6 +10736,7 @@ impl DeskApp {
         let mut project_overviews = Vec::new();
 
         let mut sessions_meta = HashMap::new();
+        let mut side_chat_sessions: HashSet<String> = HashSet::new();
         let mut session_roles = HashMap::new();
         let mut session_providers = HashMap::new();
         let mut project_defaults = HashMap::new();
@@ -10527,7 +10760,9 @@ impl DeskApp {
                 &settings_doc.models,
             );
             let response_style = settings_doc.response_style.clone();
+            let snap_caps = snap.capabilities.clone();
             self.settings_pane.update(cx, |p, cx| {
+                p.set_capabilities(snap_caps, cx);
                 p.sync_from_snapshot(
                     &snap.settings,
                     &snap.runner.providers,
@@ -10575,10 +10810,14 @@ impl DeskApp {
                         desired: r.desired.clone().unwrap_or_else(|| "-".to_string()),
                         worktree: r.worktree.clone().unwrap_or_else(|| "-".to_string()),
                         qa_verdict: self.qa_verdicts_by_run.get(&r.run).copied(),
+                        review: r.review.clone(),
                     });
                 }
             }
             for s in &snap.sessions {
+                if s.forked_from.as_ref().and_then(|f| f.kind.as_deref()) == Some("side_chat") {
+                    side_chat_sessions.insert(s.id.clone());
+                }
                 session_roles.insert(s.id.clone(), s.role.clone());
                 session_providers.insert(s.id.clone(), s.provider.clone());
                 sessions_meta.insert(
@@ -11024,6 +11263,10 @@ impl DeskApp {
             .snapshot
             .as_ref()
             .and_then(|snap| snap.capabilities.clone());
+        let caps_for_settings = self.capabilities.clone();
+        self.settings_pane.update(cx, |p, cx| {
+            p.set_capabilities(caps_for_settings, cx);
+        });
 
         self.projects = project_overviews;
         cap_af_compositions_cache(&mut self.af_compositions_by_project, &self.projects);
@@ -11237,6 +11480,7 @@ impl DeskApp {
             }
         }
         self.sessions_meta = sessions_meta;
+        self.side_chat_sessions = side_chat_sessions;
         *self.session_roles_slot.lock().expect("session_roles") = session_roles;
         {
             let pending_guard = self
@@ -11257,6 +11501,8 @@ impl DeskApp {
         self.project_defaults = project_defaults;
         self.project_paths = project_paths;
         self.sync_pane_workspace_roots(cx);
+        self.sync_thread_side_chat_context(cx);
+        self.refresh_thread_slash_commands(cx);
         if let Some(active_sid) = self.active_session_id.clone() {
             let (repo_label, branch, worktree_path) =
                 self.resolve_workspace_context_for_session(&active_sid);
@@ -11402,6 +11648,7 @@ fn bot_summary_to_view(bot: BotSummary) -> BotListItemView {
         origin_template_id: bot.origin_template_id,
         conversation_id: bot.conversation_id,
         avatar_seed: bot.avatar_seed,
+        exec_host_id: bot.exec_host_id,
         state: bot.state,
         autonomy_level: bot.autonomy_level,
         approval_mode: bot.approval_mode,
@@ -17220,6 +17467,7 @@ mod tests {
         assert_eq!(resolve_new_task_target_project(None, None, &[]), None);
 
         let mut sessions_meta = HashMap::new();
+        let _side_chat_sessions: HashSet<String> = HashSet::new();
         sessions_meta.insert(
             "sess-beta".to_string(),
             SessionModelMeta {
@@ -17516,6 +17764,7 @@ mod tests {
                 base_branch: None,
                 runner_id: None,
                 root_thread_id: None,
+                forked_from: None,
                 archived_at: archived.then(|| "2026-11-27T00:00:00Z".to_string()),
                 af_run: None,
                 created_at: updated_at.to_string(),
@@ -19120,6 +19369,7 @@ mod tests {
                 origin_template_id: None,
                 conversation_id: None,
                 avatar_seed: None,
+                exec_host_id: None,
                 state: "idle".to_string(),
                 autonomy_level,
                 approval_mode: Some(approval_mode.to_string()),
@@ -19219,6 +19469,7 @@ mod tests {
                 origin_template_id: None,
                 conversation_id: None,
                 avatar_seed: None,
+                exec_host_id: None,
                 state: "idle".to_string(),
                 autonomy_level,
                 approval_mode: Some(approval_mode.to_string()),

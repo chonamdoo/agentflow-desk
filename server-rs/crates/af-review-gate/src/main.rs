@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_review_gate::breaker::{
     BreakerEvent, BreakerGuards, BreakerState, evaluate_breaker, parse_breaker_events_json,
@@ -1964,17 +1965,37 @@ struct BlindCaseTempDir {
 
 impl BlindCaseTempDir {
     fn new() -> Result<Self, String> {
-        let seq = BLIND_CASE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            env::temp_dir().join(format!("af-review-gate-blind-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).map_err(|err| {
-            format!(
-                "failed to create blind case temp dir {}: {err}",
-                path.display()
-            )
-        })?;
-        Ok(Self { path })
+        let base = env::temp_dir();
+        for _ in 0..16 {
+            let seq = BLIND_CASE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let nonce_src = format!("{}-{seq}-{nanos}", std::process::id());
+            let nonce = &sha256_hex(nonce_src.as_bytes())[..16];
+            let path = base.join(format!(
+                "af-review-gate-blind-{}-{seq}-{nonce}",
+                std::process::id()
+            ));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "failed to create blind case temp dir {}: {err}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        Err("failed to allocate unique blind case temp dir after 16 attempts".to_string())
     }
 
     fn path(&self) -> &Path {
@@ -2524,4 +2545,31 @@ fn print_usage() {
     eprintln!(
         "  af-review-gate eval run --live --config <path> --cases-dir <dir> --runner-cmd <bin> --run-date <YYYY-MM-DD> [--repo-root <dir>] [--seal <file>] [--budget <N>] [--cassettes-out <dir>] [--out <json>]"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BlindCaseTempDir;
+
+    #[test]
+    fn blind_case_temp_dir_uses_unique_nonce_private_mode_and_cleans_up() {
+        let d1 = BlindCaseTempDir::new().expect("d1");
+        let d2 = BlindCaseTempDir::new().expect("d2");
+        assert_ne!(d1.path(), d2.path());
+        assert!(d1.path().is_dir());
+        assert!(d2.path().is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(d1.path())
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let p1 = d1.path().to_path_buf();
+        drop(d1);
+        assert!(!p1.exists());
+    }
 }

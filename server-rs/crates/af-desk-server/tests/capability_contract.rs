@@ -108,34 +108,65 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "/api/mcp-marketplace/installs/inst-1/test",
         "mcp_marketplace.install_test",
     ),
-];
-
-const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
+    ("POST", "/api/sessions/s-1/side-chat", "sessions.side_chat"),
     (
         "POST",
-        "/api/prs/pr-1/merge",
-        "github.pr_merge",
-        "not_built",
+        "/api/bots/estop/release-challenge",
+        "mobile.biometric",
     ),
     (
         "POST",
-        "/api/bots/packs/preview",
-        "bots.templates",
-        "not_built",
+        "/api/bots/tickets/biometric-challenge",
+        "mobile.biometric",
     ),
+    ("POST", "/api/mobile/push-token", "mobile.push"),
+    ("GET", "/api/bots/library", "bots.library_index"),
+    ("POST", "/api/automations/import", "automations.import"),
+    (
+        "POST",
+        "/api/automations/import/preview",
+        "automations.import",
+    ),
+    ("POST", "/api/automations/import/link", "automations.import"),
+    ("POST", "/api/automations/reload", "automations.import"),
+    ("GET", "/api/github/connection", "github.sync"),
+    ("POST", "/api/projects/p-1/github/sync", "github.sync"),
+    ("GET", "/api/sessions/s-1/github", "github.sync"),
+    ("GET", "/api/prs/pr-1", "github.sync"),
+    ("POST", "/api/prs/pr-1/merge", "github.pr_merge"),
+    ("GET", "/api/bots/templates", "bots.templates"),
+    ("GET", "/api/bots/role-packs", "bots.templates"),
+    ("POST", "/api/bots/packs/preview", "bots.templates"),
     (
         "POST",
         "/api/bots/packs/install-approvals",
         "bots.templates",
-        "not_built",
+    ),
+    ("POST", "/api/bots/packs/commit", "bots.templates"),
+    ("POST", "/api/bots/draft", "bots.templates"),
+    (
+        "GET",
+        "/api/bots/b-1/workflows/w-1",
+        "bots.workflow_definitions",
+    ),
+    (
+        "PATCH",
+        "/api/bots/b-1/workflows/w-1",
+        "bots.workflow_definitions",
+    ),
+    (
+        "DELETE",
+        "/api/bots/b-1/workflows/w-1",
+        "bots.workflow_definitions",
     ),
     (
         "POST",
-        "/api/bots/packs/commit",
-        "bots.templates",
-        "not_built",
+        "/api/bots/b-1/workflows/w-1/run",
+        "bots.workflow_definitions",
     ),
-    ("POST", "/api/bots/draft", "bots.templates", "not_built"),
+];
+
+const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
     (
         "POST",
         "/api/bots/backups/restore",
@@ -144,35 +175,8 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "POST",
-        "/api/bots/estop/release-challenge",
-        "mobile.biometric",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/bots/tickets/biometric-challenge",
-        "mobile.biometric",
-        "not_built",
-    ),
-    ("POST", "/api/mobile/push-token", "mobile.push", "not_built"),
-    ("GET", "/api/github/connection", "github.sync", "not_built"),
-    (
-        "POST",
-        "/api/projects/p-1/github/sync",
-        "github.sync",
-        "not_built",
-    ),
-    ("GET", "/api/prs/pr-1", "github.sync", "not_built"),
-    (
-        "POST",
         "/api/sessions/s-1/restore",
         "sessions.checkpoints",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/sessions/s-1/side-chat",
-        "sessions.side_chat",
         "not_built",
     ),
     (
@@ -188,30 +192,9 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "disabled",
     ),
     (
-        "GET",
-        "/api/bots/library",
-        "bots.library_index",
-        "not_built",
-    ),
-    (
         "POST",
         "/api/utility/speech-summary",
         "voice.speech",
-        "not_built",
-    ),
-    ("POST", "/api/prs/merge", "github.pr_merge", "not_built"),
-    ("POST", "/api/prs//merge", "github.pr_merge", "not_built"),
-    ("GET", "/api/prs/", "github.sync", "not_built"),
-    (
-        "POST",
-        "/api/projects//github/sync",
-        "github.sync",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/projects/a/b/github/sync",
-        "github.sync",
         "not_built",
     ),
     (
@@ -227,27 +210,9 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "not_built",
     ),
     (
-        "GET",
-        "/api/sessions/a/b/github",
-        "github.sync",
-        "not_built",
-    ),
-    (
         "POST",
         "/api/sessions//review",
         "sessions.review",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/bots/templates//preview",
-        "bots.templates",
-        "not_built",
-    ),
-    (
-        "GET",
-        "/api/bots/library/",
-        "bots.library_index",
         "not_built",
     ),
     ("POST", "/api/af/gc", "af.gc_run", "missing_dependency"),
@@ -579,11 +544,10 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
     }
 
     for (method, path) in [
-        ("HEAD", "/api/bots/library"),
-        ("HEAD", "/api/prs/pr-1"),
-        ("PUT", "/api/bots/packs"),
-        ("DELETE", "/api/bots/packs/p-1"),
-        ("PATCH", "/api/bots/b-1/workflows/w-1"),
+        ("HEAD", "/api/automations/upcoming"),
+        ("PUT", "/api/voice/local"),
+        ("DELETE", "/api/voice/local/m-1"),
+        ("PATCH", "/api/tts"),
         ("OPTIONS", "/api/stt"),
     ] {
         let row = rows()
@@ -775,7 +739,7 @@ async fn t5_other_error_envelopes_keep_their_shape() {
     );
     let (status, body) = request(h.port(), Some(TOKEN), "GET", "/api/updates").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.get("error").is_none(), "{body}");
+    assert!(body.get("error") == Some(&Value::Null), "{body}");
     h.shutdown().await;
 }
 
@@ -786,17 +750,16 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
     for (method, path, capability, reason) in [
         (
             "POST",
-            "/api/prs/pr-1/merge",
-            "github.pr_merge",
+            "/api/sessions/s-1/restore",
+            "sessions.checkpoints",
             "not_built",
         ),
         (
             "POST",
-            "/api/bots/packs/preview",
-            "bots.templates",
+            "/api/bots/backups/restore",
+            "bots.backup_restore",
             "not_built",
         ),
-        ("POST", "/api/mobile/push-token", "mobile.push", "not_built"),
     ] {
         let (status, body) = request(h.port(), Some(TOKEN), method, path).await;
         assert_rejected(

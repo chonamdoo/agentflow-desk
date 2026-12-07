@@ -169,3 +169,15 @@ macOS 릴리스 직전과 직후에 순서대로 확인한다.
 | **P2A-5** | Round 3 마이너 수정: `BotWorkspaceWrite` 핸드오프 경로 제거 및 `conversationId` 트리밍 | `BotWorkspaceWrite` `@봇` 핸드오프 컨텍스트 생성 및 `GET /api/bots/:botId/messages?conversationId=%20id%20` 호출 | `BotWorkspaceWrite` 핸드오프 첨부 요약에는 파일명만 포함되고 원시 디스크 경로(`$DATA_DIR/...`)가 노출되지 않는다. `GET`의 `conversationId` 쿼리 파라미터 앞뒤 공백이 `POST`와 일관되게 제거된다. |
 
 - [ ] **P2A-1 ~ P2A-5** `af` 위임·`run.done` 폴러·프리필 폴백·`replyTarget`·작업 공간·소요 시간·Round 3 경계 회귀 통과
+
+---
+
+## 10. 구독 기반 병렬 리뷰 슬롯·사전 점검·원장 스냅샷 (Q2)
+
+| ID | 점검 항목 | 확인 경로 / 조건 | 합격 기준 |
+|---|---|---|---|
+| **Q2-1** | 구독 사용 가능 집계·오류 거부 (`T-D1`, `T-D2`) | `GET /api/af/review/status?projectId=<id>`, `PUT /api/af/review/config`, `POST /api/af/review/floor` | 미로그인·비활성·미설치 공급자 제외 후 `usableCount`와 `drift`(`fewer`/`none`/`more`)를 계산한다. `provider_unusable`(`409`), `invalid_effort`(`422`), `confirm: true` 누락(`400`)을 거부한다. |
+| **Q2-2** | Web/GPUI 슬롯·병렬 제한·하한 확인 (`T-D3`, `T-D4`) | Web `af-workflow-dialog`/`af-start-dialog`, GPUI `AfWorkflowModal`/`AfStartTaskModal` | `usableCount < 2`이면 `af-review-parallel-2`를 숨기고 `af-review-degraded-notice`를 표시한다. `supportsEffort=false` 공급자는 강도 선택기를 숨기고, `af-review-floor-toggle`은 확인 후 `confirm: true`만 전송한다. |
+| **Q2-3** | 실행 카드 원장 스냅샷 분리 (`T-D5`, `T-D6`) | `af-board/1` `runs[].review`, Web `AfRunReviewersView`, GPUI `render_run_reviewers`, `review_slots_layout` | 실행 카드는 라이브 구독 캐시가 아닌 `run.review` 원장 스냅샷으로만 배지(`단일 리뷰` 포함)를 렌더링하며, 다크/라이트·창 크기별 `review_slots_layout`과 `af-feature-map-check`를 모두 통과한다. |
+
+- [ ] **Q2-1 ~ Q2-3** `af_review_q2_e2e`, Web `af-review-panel.test.tsx`, GPUI `review_slots_layout`, `af-feature-map-check` 통과

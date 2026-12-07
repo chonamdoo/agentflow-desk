@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -6,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use desk_protocol::{FileAttachmentSource, ImageAttachmentSource, MessageAttachment};
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, Div, ElementId, FontWeight, Hsla, Image,
-    ImageFormat, MouseButton, Pixels, Point, Rgba, Stateful, Task, TextRun, UnderlineStyle,
-    Window, WrappedLine, div, prelude::*, px, rgb, rgba, size,
+    ImageFormat, MouseButton, Pixels, Point, Rgba, Stateful, Task, TextRun, UnderlineStyle, Window,
+    WrappedLine, div, prelude::*, px, rgb, rgba, size,
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -17,6 +18,9 @@ use crate::theme::{ThemePalette, radius};
 
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 pub const COMPOSER_MAX_HEIGHT_PX: f32 = 160.0;
+pub const DEFAULT_COMPOSER_MAX_BYTES: usize = 256 * 1024;
+pub const MAX_SINGLE_LINE_CANVAS_BYTES: usize = 4 * 1024;
+pub const MAX_MULTILINE_CANVAS_BYTES: usize = 64 * 1024;
 pub const MAX_COMPOSER_ATTACHMENT_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_COMPOSER_TOTAL_ATTACHMENT_BYTES: u64 = 12 * 1024 * 1024;
 pub const MAX_COMPOSER_ATTACHMENTS: usize = 4;
@@ -70,21 +74,13 @@ impl CursorBlink {
         accessor(view).visible
     }
 
-    pub fn touch<V: 'static>(
-        view: &mut V,
-        accessor: fn(&mut V) -> &mut Self,
-        cx: &mut Context<V>,
-    ) {
+    pub fn touch<V: 'static>(view: &mut V, accessor: fn(&mut V) -> &mut Self, cx: &mut Context<V>) {
         if accessor(view).active {
             Self::arm(view, accessor, cx);
         }
     }
 
-    fn arm<V: 'static>(
-        view: &mut V,
-        accessor: fn(&mut V) -> &mut Self,
-        cx: &mut Context<V>,
-    ) {
+    fn arm<V: 'static>(view: &mut V, accessor: fn(&mut V) -> &mut Self, cx: &mut Context<V>) {
         let state = accessor(view);
         state.active = true;
         state.visible = true;
@@ -119,11 +115,23 @@ pub struct ComposerBuffer {
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
+    max_bytes: Option<usize>,
 }
 
 impl ComposerBuffer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            max_bytes: Some(max_bytes),
+            ..Self::default()
+        }
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes.unwrap_or(DEFAULT_COMPOSER_MAX_BYTES)
     }
 
     pub fn text(&self) -> &str {
@@ -181,9 +189,7 @@ impl ComposerBuffer {
     }
 
     pub fn marked_text_range_utf16(&self) -> Option<Range<usize>> {
-        self.marked_range
-            .as_ref()
-            .map(|r| self.range_to_utf16(r))
+        self.marked_range.as_ref().map(|r| self.range_to_utf16(r))
     }
 
     pub fn unmark_text(&mut self) {
@@ -195,8 +201,8 @@ impl ComposerBuffer {
 
     pub fn replace_text_in_range(&mut self, range_utf16: Option<Range<usize>>, new_text: &str) {
         let range = self.resolve_utf8_range(range_utf16);
-        self.splice_text(range.clone(), new_text);
-        let end = range.start + new_text.len();
+        let inserted = self.splice_text(range.clone(), new_text);
+        let end = range.start + inserted;
         self.selected_range = end..end;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -209,16 +215,16 @@ impl ComposerBuffer {
         new_selected_range_utf16: Option<Range<usize>>,
     ) {
         let range = self.resolve_utf8_range(range_utf16);
-        self.splice_text(range.clone(), new_text);
+        let inserted = self.splice_text(range.clone(), new_text);
         self.selection_reversed = false;
 
-        if new_text.is_empty() {
+        if inserted == 0 {
             self.marked_range = None;
             self.selected_range = range.start..range.start;
             return;
         }
 
-        let marked_end = range.start + new_text.len();
+        let marked_end = range.start + inserted;
         self.marked_range = Some(range.start..marked_end);
 
         self.selected_range = match new_selected_range_utf16 {
@@ -235,8 +241,8 @@ impl ComposerBuffer {
     pub fn insert_newline(&mut self) {
         self.unmark_text();
         let range = self.selected_range.clone();
-        self.splice_text(range.clone(), "\n");
-        let end = range.start + 1;
+        let inserted = self.splice_text(range.clone(), "\n");
+        let end = range.start + inserted;
         self.selected_range = end..end;
         self.selection_reversed = false;
     }
@@ -475,8 +481,12 @@ impl ComposerBuffer {
     }
 
     pub fn selected_text(&self) -> Option<String> {
-        let start = self.text.floor_char_boundary(self.selected_range.start.min(self.text.len()));
-        let end = self.text.floor_char_boundary(self.selected_range.end.min(self.text.len()));
+        let start = self
+            .text
+            .floor_char_boundary(self.selected_range.start.min(self.text.len()));
+        let end = self
+            .text
+            .floor_char_boundary(self.selected_range.end.min(self.text.len()));
         if start >= end {
             None
         } else {
@@ -513,7 +523,8 @@ impl ComposerBuffer {
 
     pub fn restore_if_empty(&mut self, draft: &str) {
         if self.text.trim().is_empty() && !draft.trim().is_empty() {
-            self.text = draft.to_string();
+            let cap = floor_char_boundary(draft, self.max_bytes());
+            self.text = draft[..cap].to_string();
             let end = self.text.len();
             self.selected_range = end..end;
             self.selection_reversed = false;
@@ -530,7 +541,10 @@ impl ComposerBuffer {
     pub fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
         let total = utf16_len(&self.text);
         let start = offset_from_utf16(&self.text, range_utf16.start.min(total));
-        let end = offset_from_utf16(&self.text, range_utf16.end.min(total).max(range_utf16.start.min(total)));
+        let end = offset_from_utf16(
+            &self.text,
+            range_utf16.end.min(total).max(range_utf16.start.min(total)),
+        );
         start..end
     }
 
@@ -542,14 +556,78 @@ impl ComposerBuffer {
             .unwrap_or_else(|| self.selected_range.clone())
     }
 
-    fn splice_text(&mut self, range: Range<usize>, replacement: &str) {
+    fn splice_text(&mut self, range: Range<usize>, replacement: &str) -> usize {
         let start = self
             .text
             .floor_char_boundary(range.start.min(self.text.len()));
         let end = self
             .text
             .floor_char_boundary(range.end.min(self.text.len()).max(start));
-        self.text.replace_range(start..end, replacement);
+        let kept = self.text.len().saturating_sub(end - start);
+        let remaining = self.max_bytes().saturating_sub(kept);
+        let capped_len = floor_char_boundary(replacement, remaining);
+        let bounded = &replacement[..capped_len];
+        self.text.replace_range(start..end, bounded);
+        bounded.len()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClampedCanvasText<'a> {
+    pub text: Cow<'a, str>,
+    pub selected: Range<usize>,
+    pub marked: Option<Range<usize>>,
+}
+
+pub fn clamp_single_line_canvas_text<'a>(
+    text: &'a str,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    max_bytes: usize,
+) -> ClampedCanvasText<'a> {
+    let clamped_len = floor_char_boundary(text, max_bytes);
+    let prefix = &text[..clamped_len];
+    let sanitized: Cow<'a, str> = if prefix.contains(['\r', '\n']) {
+        Cow::Owned(prefix.replace(['\r', '\n'], " "))
+    } else {
+        Cow::Borrowed(prefix)
+    };
+    clamp_canvas_ranges(sanitized, selected, marked)
+}
+
+pub fn clamp_multiline_canvas_text<'a>(
+    text: &'a str,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    max_bytes: usize,
+) -> ClampedCanvasText<'a> {
+    let clamped_len = floor_char_boundary(text, max_bytes);
+    let prefix = &text[..clamped_len];
+    let normalized: Cow<'a, str> = if prefix.contains('\r') {
+        Cow::Owned(prefix.replace('\r', " "))
+    } else {
+        Cow::Borrowed(prefix)
+    };
+    clamp_canvas_ranges(normalized, selected, marked)
+}
+
+fn clamp_canvas_ranges<'a>(
+    text: Cow<'a, str>,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+) -> ClampedCanvasText<'a> {
+    let len = text.len();
+    let sel_start = floor_char_boundary(&text, selected.start.min(len));
+    let sel_end = floor_char_boundary(&text, selected.end.min(len)).max(sel_start);
+    let clamped_marked = marked.and_then(|r| {
+        let m_start = floor_char_boundary(&text, r.start.min(len));
+        let m_end = floor_char_boundary(&text, r.end.min(len)).max(m_start);
+        (m_start < m_end).then_some(m_start..m_end)
+    });
+    ClampedCanvasText {
+        text,
+        selected: sel_start..sel_end,
+        marked: clamped_marked,
     }
 }
 
@@ -582,7 +660,12 @@ fn next_char_boundary(s: &str, offset: usize) -> usize {
     if clamped >= s.len() {
         return s.len();
     }
-    clamped + s[clamped..].chars().next().map(|c| c.len_utf8()).unwrap_or(0)
+    clamped
+        + s[clamped..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(0)
 }
 
 fn nth_char_byte_offset(text: &str, line_start: usize, line_end: usize, col_chars: usize) -> usize {
@@ -789,7 +872,10 @@ pub fn hit_test_wrapped_lines(
             let local = line
                 .closest_index_for_position(gpui::point(rel_x, rel_y), line_height)
                 .unwrap_or_else(|ix| ix);
-            return floor_char_boundary(text, (byte_offset + local.min(segment.len())).min(text.len()));
+            return floor_char_boundary(
+                text,
+                (byte_offset + local.min(segment.len())).min(text.len()),
+            );
         }
         y += height;
         byte_offset += segment.len() + 1;
@@ -995,7 +1081,8 @@ pub fn paint_wrapped_selection(
                     .position_for_index(local_end, line_height)
                     .unwrap_or_else(|| gpui::point(max_line_w, line_sz.height - line_height));
 
-                let row_start = (f32::from(p0.y) / f32::from(line_height).max(1.0)).round() as usize;
+                let row_start =
+                    (f32::from(p0.y) / f32::from(line_height).max(1.0)).round() as usize;
                 let row_end = (f32::from(p1.y) / f32::from(line_height).max(1.0)).round() as usize;
 
                 if row_start == row_end {
@@ -1264,7 +1351,9 @@ pub fn clipboard_item_images(item: &ClipboardItem) -> Vec<Image> {
         .collect()
 }
 
-fn clipboard_image_format_meta(format: ImageFormat) -> (&'static str, &'static str, ComposerAttachmentKind) {
+fn clipboard_image_format_meta(
+    format: ImageFormat,
+) -> (&'static str, &'static str, ComposerAttachmentKind) {
     match format {
         ImageFormat::Png => ("png", "image/png", ComposerAttachmentKind::Image),
         ImageFormat::Jpeg => ("jpg", "image/jpeg", ComposerAttachmentKind::Image),
@@ -1291,7 +1380,10 @@ fn is_clipboard_temp_file_in_dir(path: &Path, dir: &Path) -> bool {
     if path.starts_with(dir) {
         return true;
     }
-    match (std::fs::canonicalize(dir), path.parent().and_then(|p| std::fs::canonicalize(p).ok())) {
+    match (
+        std::fs::canonicalize(dir),
+        path.parent().and_then(|p| std::fs::canonicalize(p).ok()),
+    ) {
         (Ok(canon_dir), Some(canon_parent)) => canon_parent == canon_dir,
         _ => false,
     }
@@ -1356,7 +1448,9 @@ fn ensure_secure_clipboard_dir(dir: &Path) -> Result<(), String> {
                 .map_err(|e| format!("클립보드 이미지 저장 폴더를 만들지 못했습니다: {e}"))?;
         }
         Err(err) => {
-            return Err(format!("클립보드 이미지 저장 폴더를 확인하지 못했습니다: {err}"));
+            return Err(format!(
+                "클립보드 이미지 저장 폴더를 확인하지 못했습니다: {err}"
+            ));
         }
     }
     let meta = std::fs::symlink_metadata(dir)
@@ -1537,7 +1631,9 @@ pub fn add_composer_attachments(
                 if existing.iter().any(|item| item.path == att.path) {
                     continue;
                 }
-                if current_total.saturating_add(att.size_bytes) > MAX_COMPOSER_TOTAL_ATTACHMENT_BYTES {
+                if current_total.saturating_add(att.size_bytes)
+                    > MAX_COMPOSER_TOTAL_ATTACHMENT_BYTES
+                {
                     errors.push(format!(
                         "첨부 파일 합계는 12MB 이하만 가능합니다: {}",
                         att.name
@@ -1593,13 +1689,22 @@ fn take_by_display_width(text: &str, max_width: usize) -> String {
 }
 
 pub fn truncate_attachment_name(name: &str, max_width: usize) -> String {
-    if display_width(name) <= max_width || max_width < 6 {
+    if max_width == 0 {
+        return String::new();
+    }
+    if display_width(name) <= max_width {
         return name.to_string();
     }
-    if let Some(dot) = name.rfind('.') {
+    if max_width < 6 {
+        let prefix = take_by_display_width(name, max_width - 1);
+        return format!("{prefix}…");
+    }
+    if let Some(dot) = name.rfind('.')
+        && dot > 0
+    {
         let ext = &name[dot..];
         let ext_w = display_width(ext);
-        if ext_w > 1 && ext_w <= 8 && max_width > ext_w + 3 {
+        if ext_w > 1 && ext_w <= 12 && max_width > ext_w + 3 {
             let keep_w = max_width - ext_w - 1;
             let prefix = take_by_display_width(&name[..dot], keep_w);
             return format!("{prefix}…{ext}");
@@ -1838,6 +1943,7 @@ pub fn render_attachment_chips(
 
         let mut pill = div()
             .id((id_prefix, idx))
+            .min_w(px(crate::theme::space::S8U))
             .max_w(px(260.0))
             .overflow_hidden()
             .px(px(8.0))
@@ -1852,12 +1958,14 @@ pub fn render_attachment_chips(
             .child(kind_badge)
             .child(
                 div()
-                    .overflow_hidden()
-                    .text_size(px(11.5))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(crate::theme::type_scale::legacy::T11_5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg))
                     .whitespace_nowrap()
-                    .child(truncate_attachment_name(&att.name, 26)),
+                    .child(truncate_attachment_name(&att.name, 18)),
             )
             .child(
                 div()
@@ -1930,11 +2038,7 @@ pub fn render_attach_button(
         .child(icon_svg(
             IconName::Plus,
             12.0,
-            Hsla::from(rgb(if disabled {
-                palette.fg4
-            } else {
-                palette.fg2
-            })),
+            Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg2 })),
         ))
         .child("파일 추가")
         .child(
@@ -2052,7 +2156,8 @@ mod tests {
         assert!(row_end >= 2);
         assert!(col_end <= 24);
 
-        let long_ko = "안녕하세요입력창이오른쪽테두리를넘어가지않도록자동줄바꿈이정확하게동작해야합니다";
+        let long_ko =
+            "안녕하세요입력창이오른쪽테두리를넘어가지않도록자동줄바꿈이정확하게동작해야합니다";
         let ko_rows = measure_soft_wrapped_rows(long_ko, 20);
         assert!(ko_rows >= 4);
         let (ko_row, ko_col) = compute_soft_wrapped_caret_coords(long_ko, long_ko.len(), 20);
@@ -2092,7 +2197,12 @@ mod tests {
         let mut pending = Vec::new();
         let (added, errs) = add_composer_attachments(
             &mut pending,
-            &[png_path.clone(), txt_path.clone(), png_path.clone(), dir.clone()],
+            &[
+                png_path.clone(),
+                txt_path.clone(),
+                png_path.clone(),
+                dir.clone(),
+            ],
         );
         assert_eq!(added, 2);
         assert_eq!(pending.len(), 2);
@@ -2108,7 +2218,10 @@ mod tests {
         assert_eq!(wire_json[0]["type"], "image");
         assert_eq!(wire_json[0]["mediaType"], "image/png");
         assert_eq!(wire_json[0]["source"]["type"], "base64");
-        assert_eq!(wire_json[0]["source"]["data"], encode_base64(&[0x89, b'P', b'N', b'G']));
+        assert_eq!(
+            wire_json[0]["source"]["data"],
+            encode_base64(&[0x89, b'P', b'N', b'G'])
+        );
         assert_eq!(wire_json[1]["type"], "file");
         assert_eq!(wire_json[1]["path"], "notes.txt");
         assert_eq!(wire_json[1]["source"]["type"], "base64");
@@ -2270,7 +2383,9 @@ mod tests {
         }
 
         let mp4_path = dir.join("demo.mp4");
-        let mp4_bytes = [0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2'];
+        let mp4_bytes = [
+            0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2',
+        ];
         std::fs::write(&mp4_path, mp4_bytes).unwrap();
         let mut mp4_pending = Vec::new();
         let (added_mp4, errs_mp4) = add_composer_attachments(&mut mp4_pending, &[mp4_path]);
@@ -2297,7 +2412,11 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].kind, ComposerAttachmentKind::Image);
         assert_eq!(pending[0].media_type, "image/png");
-        assert!(pending[0].path.starts_with(std::fs::canonicalize(&dir).unwrap()));
+        assert!(
+            pending[0]
+                .path
+                .starts_with(std::fs::canonicalize(&dir).unwrap())
+        );
 
         let wire = build_protocol_attachments(&pending).unwrap();
         assert_eq!(wire.len(), 1);
@@ -2325,10 +2444,8 @@ mod tests {
         std::fs::write(&five_mb_c, &five_mb_payload).unwrap();
 
         let mut total_check = Vec::new();
-        let (added_total, errs_total) = add_composer_attachments(
-            &mut total_check,
-            &[five_mb_a, five_mb_b, five_mb_c],
-        );
+        let (added_total, errs_total) =
+            add_composer_attachments(&mut total_check, &[five_mb_a, five_mb_b, five_mb_c]);
         assert_eq!(added_total, 2);
         assert_eq!(errs_total.len(), 1);
         assert!(errs_total[0].contains("12MB"));
@@ -2396,7 +2513,10 @@ mod tests {
         assert!(errs_real_clip.is_empty());
         let clip_temp_path = real_clip_pending[0].path.clone();
         assert!(clip_temp_path.exists());
-        assert!(remove_composer_attachment(&mut real_clip_pending, &clip_temp_path));
+        assert!(remove_composer_attachment(
+            &mut real_clip_pending,
+            &clip_temp_path
+        ));
         assert!(!clip_temp_path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2490,7 +2610,10 @@ mod tests {
 
         let line2_pos = sample.find("AgentFlow").unwrap();
         drag.begin_click(&mut buf, line2_pos, 3, false);
-        assert_eq!(buf.selected_text().as_deref(), Some("Second line AgentFlow"));
+        assert_eq!(
+            buf.selected_text().as_deref(),
+            Some("Second line AgentFlow")
+        );
         drag.end_drag();
 
         buf.set_cursor_utf8(sample.find("복사").unwrap());
@@ -2535,6 +2658,73 @@ mod tests {
         assert_eq!(word_range_at_utf8(empty_first, 0), 0..0);
         let double_nl = "첫줄\n\n   셋째";
         let empty_mid_nl = double_nl.find("\n\n").unwrap() + 1;
-        assert_eq!(word_range_at_utf8(double_nl, empty_mid_nl), empty_mid_nl..empty_mid_nl);
+        assert_eq!(
+            word_range_at_utf8(double_nl, empty_mid_nl),
+            empty_mid_nl..empty_mid_nl
+        );
+    }
+
+    #[test]
+    fn composer_buffer_enforces_byte_limit_on_utf8_boundaries() {
+        let mut buf = ComposerBuffer::with_max_bytes(8);
+        buf.replace_text_in_range(None, "가나다라");
+        assert_eq!(buf.text(), "가나");
+        assert_eq!(buf.selected_range(), 6..6);
+
+        buf.replace_and_mark_text_in_range(None, "다라", None);
+        assert_eq!(buf.text(), "가나");
+        assert!(!buf.is_composing());
+
+        buf.insert_newline();
+        assert_eq!(buf.text(), "가나\n");
+        buf.insert_newline();
+        assert_eq!(buf.text(), "가나\n\n");
+        buf.insert_newline();
+        assert_eq!(buf.text(), "가나\n\n");
+
+        let mut restored = ComposerBuffer::with_max_bytes(5);
+        restored.restore_if_empty("가나다");
+        assert_eq!(restored.text(), "가");
+    }
+
+    #[test]
+    fn canvas_text_clamp_sanitizes_newlines_and_clamps_ranges() {
+        let clamped = clamp_single_line_canvas_text("첫줄\r\n둘째줄", 4..99, Some(3..99), 8);
+        assert!(!clamped.text.contains(['\r', '\n']));
+        assert!(clamped.text.len() <= 8);
+        assert!(clamped.selected.end <= clamped.text.len());
+        assert!(clamped.text.is_char_boundary(clamped.selected.start));
+        assert!(clamped.text.is_char_boundary(clamped.selected.end));
+        assert!(
+            clamped
+                .marked
+                .as_ref()
+                .is_some_and(|r| r.end <= clamped.text.len())
+        );
+
+        let multi = clamp_multiline_canvas_text("a\r\nb\nc", 0..99, None, 4);
+        assert!(!multi.text.contains('\r'));
+        assert!(multi.text.len() <= 4);
+        assert_eq!(multi.selected, 0..multi.text.len());
+    }
+
+    #[test]
+    fn long_attachment_filenames_preserve_extension_and_width_limits() {
+        assert_eq!(truncate_attachment_name("abcdef.png", 0), "");
+        let tiny = truncate_attachment_name("abcdef.png", 4);
+        assert!(display_width(&tiny) <= 4);
+        assert!(tiny.ends_with('…'));
+
+        let dotfile = truncate_attachment_name(".gitignore_very_long_hidden_filename", 18);
+        assert!(display_width(&dotfile) <= 18);
+        assert!(dotfile.ends_with('…'));
+
+        let md = truncate_attachment_name("architecture_specification_final_v2.markdown", 18);
+        assert!(md.ends_with(".markdown"));
+        assert!(display_width(&md) <= 18);
+
+        let wide = truncate_attachment_name(&format!("{}.png", "W".repeat(32)), 18);
+        assert!(wide.ends_with(".png"));
+        assert!(display_width(&wide) <= 18);
     }
 }

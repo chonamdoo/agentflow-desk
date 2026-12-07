@@ -1,0 +1,21 @@
+import type { AgentConfigProvider, AgentConfigScope, HookHandler } from "@codeden/contracts";
+
+export const SCOPE_LABELS: Record<AgentConfigScope, string> = {
+  user: "User",
+  project: "Project (shared)",
+  local: "Local (private)",
+};
+
+export const PROVIDER_LABELS: Record<AgentConfigProvider, string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  agy: "AGY",
+};
+
+export function hookSummary(h: HookHandler): string {
+  const main = h.command ?? h.url ?? h.prompt;
+  if (main) return main;
+  if (typeof h.server === "string" && typeof h.tool === "string") return `${h.server} · ${h.tool}`;
+  const { type: _type, timeout: _timeout, ...rest } = h;
+  return JSON.stringify(rest);
+}
