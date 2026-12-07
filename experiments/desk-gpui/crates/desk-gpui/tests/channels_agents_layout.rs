@@ -137,6 +137,7 @@ fn sample_hooks() -> Vec<AgentHookItem> {
         event: "PreToolUse".to_string(),
         matcher: Some("Bash".to_string()),
         command: Some("sh tools/check-safe-cmd.sh".to_string()),
+        handler: None,
         file: Some(".claude/settings.json".to_string()),
         enabled: Some(true),
     }]
