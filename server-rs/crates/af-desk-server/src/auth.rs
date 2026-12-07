@@ -1004,8 +1004,8 @@ pub fn is_ssh_attach_denied_path(method: &Method, path: &str) -> bool {
     {
         return true;
     }
-    (*method == Method::PUT && path == "/api/network")
-        || (*method == Method::DELETE && matches_path_prefix(path, "/api/network/devices"))
+    (!matches!(*method, Method::GET | Method::HEAD) && path == "/api/network")
+        || matches_path_prefix(path, "/api/network/devices")
 }
 
 fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
@@ -1637,7 +1637,7 @@ fn html_response(
 
 #[cfg(test)]
 mod cds_denied_path_tests {
-    use super::is_cds_denied_path;
+    use super::{is_cds_denied_path, is_ssh_attach_denied_path};
     use http::Method;
 
     #[test]
@@ -1790,6 +1790,66 @@ mod cds_denied_path_tests {
                 is_cds_denied_path(&method, path, "qa:node"),
                 "expected {method} {path} denied for qa:node"
             );
+        }
+    }
+
+    #[test]
+    fn network_and_tailscale_auth_matrix_enforces_remote_boundaries() {
+        assert!(!is_ssh_attach_denied_path(&Method::GET, "/api/network"));
+        assert!(!is_ssh_attach_denied_path(
+            &Method::GET,
+            "/api/network/tailscale"
+        ));
+        assert!(!is_ssh_attach_denied_path(
+            &Method::GET,
+            "/api/network/tailscale/probe"
+        ));
+        assert!(!is_ssh_attach_denied_path(
+            &Method::POST,
+            "/api/network/tailscale/enable"
+        ));
+        assert!(!is_ssh_attach_denied_path(
+            &Method::POST,
+            "/api/network/tailscale/disable"
+        ));
+        assert!(!is_ssh_attach_denied_path(
+            &Method::POST,
+            "/api/network/tailscale/pair"
+        ));
+
+        for (method, path) in [
+            (Method::PUT, "/api/network"),
+            (Method::POST, "/api/network"),
+            (Method::PATCH, "/api/network"),
+            (Method::DELETE, "/api/network"),
+            (Method::POST, "/api/network/password"),
+            (Method::DELETE, "/api/network/devices"),
+            (Method::DELETE, "/api/network/devices/dev-1"),
+        ] {
+            assert!(
+                is_ssh_attach_denied_path(&method, path),
+                "ssh-attach must deny {method} {path}"
+            );
+        }
+
+        for scope in ["mobile:standard", "mobile:readonly", "qa:node"] {
+            for (method, path) in [
+                (Method::GET, "/api/network"),
+                (Method::PUT, "/api/network"),
+                (Method::POST, "/api/network/mobile-pair"),
+                (Method::GET, "/api/network/tailscale"),
+                (Method::GET, "/api/network/tailscale/probe"),
+                (Method::POST, "/api/network/tailscale/enable"),
+                (Method::POST, "/api/network/tailscale/disable"),
+                (Method::POST, "/api/network/tailscale/pair"),
+                (Method::POST, "/api/network/password"),
+                (Method::DELETE, "/api/network/devices"),
+            ] {
+                assert!(
+                    is_cds_denied_path(&method, path, scope),
+                    "cds scope {scope} must deny {method} {path}"
+                );
+            }
         }
     }
 }

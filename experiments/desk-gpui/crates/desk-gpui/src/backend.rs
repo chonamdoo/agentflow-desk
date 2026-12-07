@@ -6659,6 +6659,15 @@ impl BackendController {
 
     /// Issues a single-use mobile pairing QR payload tagged with a UI request generation.
     pub fn issue_mobile_pair_with_gen(&self, scope: Option<MobileScope>, request_gen: u64) {
+        self.issue_mobile_pair_with_loopback_gen(scope, false, request_gen);
+    }
+
+    pub fn issue_mobile_pair_with_loopback_gen(
+        &self,
+        scope: Option<MobileScope>,
+        allow_loopback: bool,
+        request_gen: u64,
+    ) {
         let effective_scope = scope.unwrap_or(MobileScope::MobileStandard);
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::MobilePairIssued {
@@ -6671,7 +6680,7 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
-                .issue_mobile_pair(Some(effective_scope))
+                .issue_mobile_pair_with_loopback(Some(effective_scope), allow_loopback)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx

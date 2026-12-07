@@ -3144,8 +3144,12 @@ impl DeskApp {
                     mobile_ts_toggle_scoped_backend
                         .set_tailscale_enabled_with_gen(enabled, scope, req_gen);
                 }),
-                Arc::new(move |scope, req_gen| {
-                    mobile_pair_gen_backend.issue_mobile_pair_with_gen(Some(scope), req_gen);
+                Arc::new(move |scope, allow_loopback, req_gen| {
+                    mobile_pair_gen_backend.issue_mobile_pair_with_loopback_gen(
+                        Some(scope),
+                        allow_loopback,
+                        req_gen,
+                    );
                 }),
                 Arc::new(move |scope, req_gen| {
                     mobile_ts_pair_gen_backend.issue_tailscale_pair_with_gen(scope, req_gen);
