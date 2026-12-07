@@ -1,4 +1,5 @@
 pub mod bot_approvals;
+pub mod bot_genui_skills;
 pub mod bot_skills_tone;
 pub mod bot_templates;
 pub mod bot_workflows;
@@ -12,6 +13,7 @@ pub mod mobile_parity;
 pub mod qa_summary_turn;
 pub mod room_summary;
 pub mod sessions_inbox_orch;
+pub mod studios_smalls;
 pub mod studios_workbench_factory;
 
 use std::collections::{BTreeMap, HashMap};
@@ -54,7 +56,6 @@ pub struct Batch3State {
     pub recipes: Mutex<BTreeMap<String, Value>>,
     pub qa_evidence: Mutex<BTreeMap<String, Value>>,
     pub bot_routines: Mutex<BTreeMap<String, Value>>,
-    pub bot_genui: Mutex<BTreeMap<String, Value>>,
     pub bot_backups: Mutex<Vec<Value>>,
     pub studios_loaded: AtomicBool,
     pub active_turns: Mutex<HashMap<String, ActiveTurnHandle>>,
@@ -954,6 +955,9 @@ pub async fn try_handle_batch3_with_headers(
         && let Some(resp) =
             crate::self_improvement::handle_project_route(method, trimmed, ctx).await
     {
+        return Some(resp);
+    }
+    if let Some(resp) = studios_smalls::handle(method, trimmed, ctx) {
         return Some(resp);
     }
     studios_workbench_factory::handle(method, trimmed, ctx).await

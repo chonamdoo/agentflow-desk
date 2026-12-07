@@ -305,6 +305,11 @@ pub mod workspace_empty {
     pub const SHORTCUTS_MAX_WIDTH_PX: f32 = 270.0;
 }
 
+pub mod bot_slash_popup {
+    pub const POPUP_WIDTH_PX: f32 = 360.0;
+    pub const FALLBACK_BOTTOM_PX: f32 = 64.0;
+}
+
 pub mod diff_layout {
     pub const TOOLBAR_ROW_HEIGHT_PX: f32 = 26.0;
 }

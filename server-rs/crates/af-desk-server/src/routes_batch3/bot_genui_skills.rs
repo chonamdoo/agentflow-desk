@@ -1,0 +1,677 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use af_desk_db::write::new_uuid;
+use af_desk_db::{DeskDb, is_provider_disabled, read_disabled_providers};
+use bytes::Bytes;
+use http::{Method, StatusCode};
+use http_body_util::Full;
+use hyper::Response;
+use serde_json::{Value, json};
+
+use crate::bot_chat_runner::{
+    BotChatOrigin, BotChatRuntime, prepare_bot_chat_turn, resolve_account_runtime_env,
+    spawn_bot_chat_turn,
+};
+use crate::chat_attachments::SavedChatAttachment;
+use crate::event_hub::sync_db_events_and_notify;
+use crate::providers::{
+    AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
+    SupportedProvider, TurnInstructions, TurnRequest,
+    drivers::{ProviderCli, TurnHandles, run_turn},
+};
+use crate::routes_batch1::{db_error_response, run_db};
+use crate::routes_batch3::qa_summary_turn::{
+    ModelOneShotRequest, ModelOneShotResponse, ProposedQaToolCall, QaSummaryTurnParams,
+    TextOnlyModelExecutor, TextOnlyProviderTarget, execute_qa_summary_turn, is_non_chat_mode,
+    parse_turn_skill_selection,
+};
+use crate::routes_batch3::{Batch3Context, Batch3State};
+use crate::routes_wave0::json_response_opts;
+use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+use crate::workspace_isolation::ensure_bot_workspace_dir;
+
+const ONE_SHOT_TIMEOUT: Duration = Duration::from_secs(45);
+
+fn is_forbidden_genui_action_name(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "approve" | "deny" | "reject" | "bypass" | "execute_approval"
+    )
+}
+
+fn extract_genui_submit_values(
+    body: &Value,
+) -> Result<Value, (StatusCode, &'static str, &'static str)> {
+    if let Some(action) = body.get("action") {
+        let action_name = action
+            .get("name")
+            .or_else(|| action.get("event").and_then(|ev| ev.get("name")))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !action_name.is_empty() && is_forbidden_genui_action_name(action_name) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_genui_submit",
+                "Action name must not mimic an approval decision",
+            ));
+        }
+    }
+
+    if let Some(values) = body.get("values").filter(|v| v.is_object()) {
+        return Ok(values.clone());
+    }
+    if let Some(ctx_obj) = body
+        .get("action")
+        .and_then(|a| {
+            a.get("context")
+                .or_else(|| a.get("event").and_then(|e| e.get("context")))
+        })
+        .filter(|v| v.is_object())
+    {
+        return Ok(ctx_obj.clone());
+    }
+    Err((
+        StatusCode::BAD_REQUEST,
+        "invalid_genui_submit",
+        "Expected { values: { ... } }",
+    ))
+}
+
+pub async fn handle_bot_genui_route(
+    bot_id: String,
+    tail: &str,
+    method: &Method,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+    if tail == "genui" {
+        if *method == Method::GET {
+            let bid = bot_id.clone();
+            return Some(
+                match run_db(ctx.db, move |db| db.list_bot_genui_blocks(&bid)).await {
+                    Ok(items) => json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "blocks": items }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
+                    Err(err) => db_error_response(err, &b1),
+                },
+            );
+        }
+        if *method == Method::POST {
+            let mut body = match ctx.parse_json_or_empty() {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            let block_id = body
+                .get("blockId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(new_uuid);
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("blockId".into(), Value::String(block_id));
+                obj.insert("botId".into(), Value::String(bot_id.clone()));
+                obj.entry("status").or_insert_with(|| json!("open"));
+            }
+            crate::decision_evidence::normalize_genui_block_agent_input(
+                &mut body,
+                &crate::agy_routing::redact_clean_text,
+            );
+            let bid = bot_id.clone();
+            return Some(
+                match run_db(ctx.db, move |db| db.create_bot_genui_block(&bid, &body)).await {
+                    Ok(stored) => {
+                        json_response_opts(StatusCode::CREATED, &stored, ctx.csp_host, ctx.skip_csp)
+                    }
+                    Err(err) => db_error_response(err, &b1),
+                },
+            );
+        }
+        return None;
+    }
+
+    let genui_rest = tail.strip_prefix("genui/")?;
+    if let Some(block_id) = genui_rest.strip_suffix("/triangulate")
+        && !block_id.is_empty()
+        && !block_id.contains('/')
+        && *method == Method::POST
+    {
+        return Some(
+            crate::triangulation::handle_bot_genui_triangulate(&bot_id, block_id, ctx).await,
+        );
+    }
+
+    if let Some(block_id) = genui_rest.strip_suffix("/submit")
+        && !block_id.is_empty()
+        && !block_id.contains('/')
+        && *method == Method::POST
+    {
+        let body = match ctx.parse_json() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let values = match extract_genui_submit_values(&body) {
+            Ok(v) => v,
+            Err((status, code, msg)) => return Some(ctx.err(status, code, msg)),
+        };
+        let bid = bot_id.clone();
+        let blk_id = block_id.to_string();
+        let actor = ctx.actor.to_string();
+        let res = run_db(ctx.db, move |db| {
+            db.submit_bot_genui_block(&bid, &blk_id, &values, &actor)
+        })
+        .await;
+        return Some(match res {
+            Ok(record) => {
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                let aid = &record.approval_id;
+                json_response_opts(
+                    StatusCode::CREATED,
+                    &json!({
+                        "blockId": record.block_id,
+                        "approvalId": aid,
+                        "cardId": format!("apr:{aid}"),
+                        "runId": record.run_id,
+                        "actionClass": "write_external",
+                        "payloadSha256": record.payload_sha256,
+                        "policyEpoch": record.policy_epoch,
+                        "expiresAt": record.expires_at,
+                        "values": record.values,
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )
+            }
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if !genui_rest.is_empty() && !genui_rest.contains('/') && *method == Method::GET {
+        let bid = bot_id.clone();
+        let blk = genui_rest.to_string();
+        let res = run_db(ctx.db, move |db| db.get_bot_genui_block(&bid, &blk)).await;
+        return Some(match res {
+            Ok(Some(block)) => {
+                json_response_opts(StatusCode::OK, &block, ctx.csp_host, ctx.skip_csp)
+            }
+            Ok(None) => ctx.err(
+                StatusCode::NOT_FOUND,
+                "block_not_found",
+                "GenUI block not found",
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    None
+}
+
+fn format_genui_submission_prompt(title: &str, block_id: &str, values: &Value) -> String {
+    let ordered: BTreeMap<&str, String> = values
+        .as_object()
+        .map(|obj| {
+            obj.iter()
+                .map(|(k, v)| match v {
+                    Value::String(s) => (k.as_str(), s.clone()),
+                    other => (k.as_str(), other.to_string()),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let lines: Vec<String> = ordered
+        .into_iter()
+        .map(|(k, v)| format!("- {k}: {v}"))
+        .collect();
+    let trimmed_title = title.trim();
+    let header = if trimmed_title.is_empty() {
+        format!("[Owner form submission ({block_id})]")
+    } else {
+        format!("[Owner form submission \"{trimmed_title}\" ({block_id})]")
+    };
+    if lines.is_empty() {
+        header
+    } else {
+        format!("{header}\n{}", lines.join("\n"))
+    }
+}
+
+pub async fn handle_genui_approval_outcome(
+    bot_id: &str,
+    approval_id: &str,
+    decision: &str,
+    result_payload: &mut Value,
+    ctx: &Batch3Context<'_>,
+) -> Result<(), Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+    let bid = bot_id.to_string();
+    let aid = approval_id.to_string();
+    if decision == "deny" {
+        run_db(ctx.db, move |db| {
+            db.mark_genui_submission_cancelled_for_approval(&bid, &aid)
+        })
+        .await
+        .map_err(|err| db_error_response(err, &b1))?;
+        return Ok(());
+    }
+    if decision != "approve" {
+        return Ok(());
+    }
+    let Some(delivery) = run_db(ctx.db, move |db| {
+        db.consume_genui_submission_for_approval(&bid, &aid)
+    })
+    .await
+    .map_err(|err| db_error_response(err, &b1))?
+    else {
+        return Ok(());
+    };
+
+    let conv_id = delivery
+        .conversation_id
+        .unwrap_or_else(|| format!("conv-{}", delivery.bot_id));
+    let prompt =
+        format_genui_submission_prompt(&delivery.title, &delivery.block_id, &delivery.values);
+    let body = json!({
+        "conversationId": conv_id,
+        "clientMessageId": format!("genui-submit:{}", delivery.approval_id),
+        "content": prompt,
+    });
+    let delivery_bot_id = delivery.bot_id;
+    let (_payload, maybe_turn) = run_db(ctx.db, move |db| {
+        prepare_bot_chat_turn(db, &delivery_bot_id, &body, BotChatOrigin::Direct)
+    })
+    .await
+    .map_err(|err| db_error_response(err, &b1))?;
+    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    if let Some(turn) = maybe_turn {
+        spawn_bot_chat_turn(
+            BotChatRuntime {
+                db: ctx.db.clone(),
+                state: ctx.state.clone(),
+                realtime: ctx.realtime.clone(),
+                data_dir: ctx.data_dir.to_path_buf(),
+            },
+            turn,
+        );
+    }
+
+    if let Some(obj) = result_payload.as_object_mut() {
+        obj.insert("genuiDelivered".to_string(), Value::Bool(true));
+        obj.insert("genuiRunId".to_string(), Value::String(delivery.run_id));
+        obj.insert("genuiBlockId".to_string(), Value::String(delivery.block_id));
+    }
+    Ok(())
+}
+
+pub struct HostTextOnlyModelExecutor {
+    pub db: Arc<DeskDb>,
+    pub state: Arc<Batch3State>,
+    pub data_dir: PathBuf,
+    pub bot_id: String,
+    pub account_id: Option<String>,
+}
+
+fn parse_tool_call_from_json_value(val: &Value) -> Option<ProposedQaToolCall> {
+    let obj = val.as_object()?;
+    let tool = obj
+        .get("tool")
+        .or_else(|| obj.get("name"))
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    if tool.is_empty() {
+        return None;
+    }
+    let args = obj
+        .get("args")
+        .or_else(|| obj.get("arguments"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    Some(ProposedQaToolCall {
+        tool,
+        args,
+        caller_action_class: obj
+            .get("actionClass")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        caller_reversible: obj.get("reversible").and_then(Value::as_bool),
+    })
+}
+
+pub fn parse_proposed_tool_call_from_text(text: &str) -> Option<ProposedQaToolCall> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && let Some(call) = parse_tool_call_from_json_value(&val)
+    {
+        return Some(call);
+    }
+
+    let mut rest = trimmed;
+    while let Some(fence_start) = rest.find("```") {
+        let after_ticks = &rest[fence_start + 3..];
+        let Some(nl) = after_ticks.find('\n') else {
+            break;
+        };
+        let after_lang = &after_ticks[nl + 1..];
+        let Some(fence_end) = after_lang.find("```") else {
+            break;
+        };
+        let block = after_lang[..fence_end].trim();
+        if let Ok(val) = serde_json::from_str::<Value>(block)
+            && let Some(call) = parse_tool_call_from_json_value(&val)
+        {
+            return Some(call);
+        }
+        rest = &after_lang[fence_end + 3..];
+    }
+
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && start < end
+        && let Ok(val) = serde_json::from_str::<Value>(&trimmed[start..=end])
+        && let Some(call) = parse_tool_call_from_json_value(&val)
+    {
+        return Some(call);
+    }
+
+    None
+}
+
+impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
+    fn invoke_one_shot(
+        &self,
+        target: &TextOnlyProviderTarget,
+        request: &ModelOneShotRequest,
+    ) -> Result<ModelOneShotResponse, &'static str> {
+        let provider = SupportedProvider::from_id(&target.provider_id)
+            .map_err(|_| "capability_unavailable")?;
+        if !provider.descriptor().capabilities.text_only_one_shot {
+            return Err("capability_unavailable");
+        }
+        let disabled = read_disabled_providers(&self.data_dir);
+        if is_provider_disabled(provider.id(), &disabled) {
+            return Err("capability_unavailable");
+        }
+
+        let cwd = ensure_bot_workspace_dir(&self.data_dir, &self.bot_id)
+            .map_err(|_| "model_unreachable")?;
+        let cli = ProviderCli::resolve(&self.state, provider, &self.data_dir, &cwd)
+            .map_err(|_| "capability_unavailable")?;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "model_unreachable")?;
+
+        let db = Arc::clone(&self.db);
+        let data_dir = self.data_dir.clone();
+        let pid = provider.id().to_string();
+        let account_id = self.account_id.clone();
+        let heartbeat_interval = self.state.progress_heartbeat_interval();
+
+        rt.block_on(async move {
+            let env_res = resolve_account_runtime_env(
+                &db,
+                &data_dir,
+                &pid,
+                account_id.as_deref(),
+                None,
+                true,
+            )
+            .await
+            .map_err(|_| "capability_unavailable")?;
+            let acc_env = AccountRuntimeEnv {
+                env: env_res.env,
+                env_remove: env_res.env_remove,
+            };
+            let instructions = TurnInstructions::with_bot_identity(
+                request.instructions_md.clone(),
+                EffectiveInstructions::empty_for_compat(),
+            );
+            let permission = ResolvedPermission::from_parts(
+                ToolProfile::NoTools,
+                TurnPermissionPolicy::UnattendedReject,
+                true,
+            );
+            let transport = provider
+                .try_launch(&TurnRequest {
+                    prompt: &request.user_prompt,
+                    resume_token: None,
+                    model: None,
+                    effort: None,
+                    instructions: &instructions,
+                    handoff_context: None,
+                    permission,
+                    isolation: IsolationScope::Bot,
+                    account_env: &acc_env,
+                    routing: None,
+                    readonly_mcp: None,
+                    session_work_items_mcp: None,
+                    skill_mcp: None,
+                    attachments: &[],
+                    extra_readable_dirs: &[],
+                    cwd: Some(&cli.cwd),
+                })
+                .map_err(|_| "capability_unavailable")?;
+
+            let handles = TurnHandles {
+                provider_label: &pid,
+                heartbeat_interval,
+                usage_sink: None,
+                file_sink: None,
+                activity_sink: None,
+                cancel_rx: None,
+            };
+            let out = tokio::time::timeout(
+                ONE_SHOT_TIMEOUT,
+                run_turn(&cli, &transport, handles, |_| {}),
+            )
+            .await
+            .map_err(|_| "model_unreachable")?
+            .map_err(|_| "model_unreachable")?;
+
+            let prose = out.parsed.text;
+            let tool_call = parse_proposed_tool_call_from_text(&prose);
+            Ok(ModelOneShotResponse { prose, tool_call })
+        })
+    }
+}
+
+pub struct PinnedSkillTurnInput<'a> {
+    pub bot_id: &'a str,
+    pub body: &'a Value,
+    pub content_text: &'a str,
+    pub is_runs_route: bool,
+    pub has_explicit_model_selection: bool,
+    pub model_selection: Option<af_desk_db::write_sessions::ChatTurnModel>,
+    pub effort_override: Option<String>,
+    pub attachment_context: Option<String>,
+    pub saved_attachments: &'a [SavedChatAttachment],
+}
+
+pub async fn handle_pinned_release_skill_turn(
+    input: PinnedSkillTurnInput<'_>,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+    let selected_skill = match parse_turn_skill_selection(input.body, input.content_text) {
+        Ok(Some(sel)) => sel,
+        Ok(None) => return None,
+        Err((status, code, msg)) => return Some(ctx.err(status, code, &msg)),
+    };
+
+    let bots_root = ctx.db.data_dir().unwrap_or(ctx.data_dir).join("bots");
+    let bid = input.bot_id.to_string();
+    let skill_name = selected_skill.clone();
+    let resolved = match run_db(ctx.db, move |db| {
+        db.resolve_pinned_bot_skill_for_turn(&bid, &bots_root, &skill_name)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => return Some(db_error_response(err, &b1)),
+    };
+
+    if let Some(binding) = resolved.release_binding {
+        if is_non_chat_mode(input.is_runs_route, input.body, input.content_text) {
+            return Some(ctx.err(
+                StatusCode::CONFLICT,
+                "skill_requires_chat_mode",
+                "This skill release can execute only in chat mode",
+            ));
+        }
+
+        if binding.skill_id == "qa-summary" {
+            if !input.is_runs_route && input.has_explicit_model_selection {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "skill_model_fixed",
+                    "This skill controls its own model",
+                ));
+            }
+            let db = Arc::clone(ctx.db);
+            let state = Arc::clone(ctx.state);
+            let data_dir = ctx.data_dir.to_path_buf();
+            let bots_root = db.data_dir().unwrap_or(ctx.data_dir).join("bots");
+            let bid_turn = input.bot_id.to_string();
+            let content_owned = input.content_text.to_string();
+            let body_owned = input.body.clone();
+            let account_id = input
+                .model_selection
+                .as_ref()
+                .and_then(|m| m.account_id.clone());
+            let turn_res = tokio::task::spawn_blocking(move || {
+                let executor = HostTextOnlyModelExecutor {
+                    db: Arc::clone(&db),
+                    state,
+                    data_dir,
+                    bot_id: bid_turn.clone(),
+                    account_id,
+                };
+                execute_qa_summary_turn(QaSummaryTurnParams {
+                    db: &db,
+                    bots_root: &bots_root,
+                    bot_id: &bid_turn,
+                    body: &body_owned,
+                    content: &content_owned,
+                    binding: &binding,
+                    executor: &executor,
+                    override_targets: None,
+                })
+            })
+            .await;
+            return Some(match turn_res {
+                Ok(Ok(v)) => {
+                    let is_dup = v.get("duplicate").and_then(Value::as_bool) == Some(true);
+                    if !is_dup
+                        && let Some(conv_id) = v.get("conversationId").and_then(Value::as_str)
+                    {
+                        pin_saved_attachments_helper(ctx.db, conv_id, input.saved_attachments)
+                            .await;
+                    }
+                    let status = if is_dup {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::CREATED
+                    };
+                    json_response_opts(status, &v, ctx.csp_host, ctx.skip_csp)
+                }
+                Ok(Err(err)) => db_error_response(err, &b1),
+                Err(err) => ctx.err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    &err.to_string(),
+                ),
+            });
+        }
+
+        if input.is_runs_route {
+            return None;
+        }
+        let skill_label = format!("{}@{}", binding.skill_id, binding.version);
+        let skill_instructions = binding.instructions_md.clone();
+        let bid_turn = input.bot_id.to_string();
+        let body_owned = input.body.clone();
+        let attachments_for_turn = input.saved_attachments.to_vec();
+        let model_selection = input.model_selection;
+        let effort_override = input.effort_override;
+        let attachment_context = input.attachment_context;
+        let res = run_db(ctx.db, move |db| {
+            let (mut payload, mut turn) =
+                prepare_bot_chat_turn(db, &bid_turn, &body_owned, BotChatOrigin::Direct)?;
+            if let Some(turn) = turn.as_mut() {
+                turn.model_selection = model_selection;
+                turn.effort_override = effort_override;
+                turn.attachment_context = attachment_context;
+                turn.attachments = attachments_for_turn;
+                turn.pinned_skill = Some((skill_label.clone(), skill_instructions));
+            }
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("release".to_string(), Value::String(skill_label));
+            }
+            Ok((payload, turn))
+        })
+        .await;
+        return Some(match res {
+            Ok((payload, Some(turn))) => {
+                let is_dup = payload.get("duplicate").and_then(Value::as_bool) == Some(true);
+                if !is_dup
+                    && let Some(conv_id) = payload.get("conversationId").and_then(Value::as_str)
+                {
+                    pin_saved_attachments_helper(ctx.db, conv_id, input.saved_attachments).await;
+                }
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                spawn_bot_chat_turn(
+                    BotChatRuntime {
+                        db: ctx.db.clone(),
+                        state: ctx.state.clone(),
+                        realtime: ctx.realtime.clone(),
+                        data_dir: ctx.data_dir.to_path_buf(),
+                    },
+                    turn,
+                );
+                json_response_opts(StatusCode::CREATED, &payload, ctx.csp_host, ctx.skip_csp)
+            }
+            Ok((payload, None)) => {
+                let is_dup = payload.get("duplicate").and_then(Value::as_bool) == Some(true);
+                if !is_dup
+                    && let Some(conv_id) = payload.get("conversationId").and_then(Value::as_str)
+                {
+                    pin_saved_attachments_helper(ctx.db, conv_id, input.saved_attachments).await;
+                }
+                json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+            }
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    None
+}
+
+async fn pin_saved_attachments_helper(
+    db: &Arc<DeskDb>,
+    owner_id: &str,
+    attachments: &[SavedChatAttachment],
+) {
+    let trimmed_owner = owner_id.trim();
+    if trimmed_owner.is_empty() || attachments.is_empty() {
+        return;
+    }
+    let ids: Vec<String> = attachments.iter().map(|att| att.id.clone()).collect();
+    let pin_owner = trimmed_owner.to_string();
+    let _ = run_db(db, move |d| {
+        for id in ids {
+            let _ = d.pin_temp_blob(&id, "chat_message", &pin_owner);
+        }
+        Ok(())
+    })
+    .await;
+}

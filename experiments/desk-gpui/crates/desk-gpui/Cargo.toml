@@ -126,3 +126,7 @@ harness = false
 [[test]]
 name = "review_slots_layout"
 harness = false
+
+[[test]]
+name = "bot_genui_skills_g66_g67_real_server"
+harness = false

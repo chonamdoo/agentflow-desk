@@ -11,7 +11,11 @@ use crate::gallery::registry::{
     FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
 };
 
-const SOURCES: &[&str] = &["bots_pane.rs", "bot_workflows_view.rs"];
+const SOURCES: &[&str] = &[
+    "bots_pane.rs",
+    "bot_workflows_view.rs",
+    "bot_genui_skills_view.rs",
+];
 const BOT_ID: &str = "bot-demo";
 const CONVERSATION_ID: &str = "conv-demo";
 

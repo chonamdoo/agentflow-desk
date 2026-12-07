@@ -62,7 +62,7 @@ fn is_safe_route_id(id: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
 }
 
-fn ensure_studios_loaded(ctx: &Batch3Context<'_>) {
+pub(crate) fn ensure_studios_loaded(ctx: &Batch3Context<'_>) {
     if ctx.state.studios_loaded.load(Ordering::Acquire) {
         return;
     }
@@ -90,7 +90,7 @@ fn ensure_studios_loaded(ctx: &Batch3Context<'_>) {
     ctx.state.studios_loaded.store(true, Ordering::Release);
 }
 
-fn persist_studios(ctx: &Batch3Context<'_>) {
+pub(crate) fn persist_studios(ctx: &Batch3Context<'_>) {
     let studios_val = ctx
         .state
         .studios

@@ -1369,6 +1369,10 @@ enum A2UiThreadAction {
         toggle_id: String,
         enabled: bool,
     },
+    ValidationError {
+        session_id: Option<String>,
+        message: String,
+    },
 }
 
 type ModelChangeHandler = Arc<dyn Fn(Option<String>, ModelSelection) + Send + Sync>;
@@ -3165,6 +3169,15 @@ impl ThreadPane {
                 .insert(toggle_id, enabled);
                 cx.notify();
             }
+            A2UiThreadAction::ValidationError {
+                session_id,
+                message,
+            } => {
+                if self.session_id == session_id && !self.session_archived {
+                    self.error_message = Some(message);
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -3311,11 +3324,7 @@ impl ThreadPane {
             self.working_details_expanded,
             now,
         )?;
-        if card.visual_state == WorkingVisualState::Active {
-            card.phase_label = card
-                .phase_label
-                .or_else(|| self.working_progress.phase_label.clone());
-        }
+        apply_progress_to_working_card(&mut card, &self.working_progress);
         Some(card)
     }
 
@@ -7672,6 +7681,17 @@ fn render_assistant_message(
                             _ => "모델이 제안한 선택 카드 · 누르면 대화 메시지로 전송됩니다",
                         });
                         ctx.toggle_overrides = a2ui_ctx.toggle_overrides.get(&block_id);
+                        if a2ui_ctx.can_submit {
+                            let err_tx = a2ui_ctx.tx.clone();
+                            let err_session_id = a2ui_ctx.session_id.clone();
+                            ctx.on_form_validation_error =
+                                Some(Arc::new(move |message: String| {
+                                    let _ = err_tx.try_send(A2UiThreadAction::ValidationError {
+                                        session_id: err_session_id.clone(),
+                                        message,
+                                    });
+                                }));
+                        }
                         ctx.layout_probe = a2ui_ctx.layout_probe.clone();
                         ctx.click_probe = a2ui_ctx.click_probe.clone();
                         content = content.child(render_genui_block(&a2ui_block, &ctx));
@@ -8740,13 +8760,83 @@ pub(crate) fn build_thread_working_card_data(
 pub(crate) struct ThreadTurnProgressTracker {
     pub active_turn_id: Option<String>,
     pub phase_label: Option<String>,
+    pub progress_phase: Option<String>,
+    pub recent_steps: Vec<(WorkingStepKind, String)>,
     pub finished_turn_ids: HashSet<String>,
+}
+
+fn classify_progress_step(label: &str, phase: Option<&str>) -> (WorkingStage, WorkingStepKind) {
+    let clean_label = label.trim();
+    let norm_phase = phase.map(str::trim).unwrap_or("");
+    if clean_label.contains("작성 중")
+        || clean_label.contains("쓰는 중")
+        || norm_phase.eq_ignore_ascii_case("writing")
+    {
+        return (WorkingStage::Writing, WorkingStepKind::Write);
+    }
+    if clean_label.contains("대기 중")
+        || matches!(
+            norm_phase.to_ascii_lowercase().as_str(),
+            "waiting" | "waiting_workspace"
+        )
+    {
+        return (WorkingStage::Waiting, WorkingStepKind::Generic);
+    }
+    if clean_label.contains("수정 중") || clean_label.contains("파일 변경") {
+        return (WorkingStage::UsingTools, WorkingStepKind::Write);
+    }
+    if clean_label.contains("읽는 중")
+        || clean_label.contains("이미지 확인 중")
+        || clean_label.contains("검색 중")
+    {
+        return (WorkingStage::UsingTools, WorkingStepKind::ReadFiles);
+    }
+    if clean_label.contains("실행 중")
+        || clean_label.contains("확인 중")
+        || clean_label.contains("분석 중")
+        || norm_phase.eq_ignore_ascii_case("using_tools")
+    {
+        return (WorkingStage::UsingTools, WorkingStepKind::RunCommand);
+    }
+    (WorkingStage::Thinking, WorkingStepKind::Thinking)
+}
+
+fn apply_progress_to_working_card(
+    card: &mut WorkingCardData,
+    progress: &ThreadTurnProgressTracker,
+) {
+    if card.visual_state != WorkingVisualState::Active {
+        return;
+    }
+    card.phase_label = card
+        .phase_label
+        .clone()
+        .or_else(|| progress.phase_label.clone());
+    if card.stage == WorkingStage::Thinking
+        && let Some(label) = card.phase_label.as_deref()
+    {
+        let (inferred_stage, _) = classify_progress_step(label, progress.progress_phase.as_deref());
+        card.stage = inferred_stage;
+    }
+    if card.steps.is_empty() && !progress.recent_steps.is_empty() {
+        let last_ix = progress.recent_steps.len().saturating_sub(1);
+        for (ix, (kind, step_label)) in progress.recent_steps.iter().enumerate() {
+            let step = if ix == last_ix {
+                WorkingStep::running(*kind, step_label.clone(), None)
+            } else {
+                WorkingStep::done(*kind, step_label.clone(), None)
+            };
+            card.steps.push(step);
+        }
+    }
 }
 
 impl ThreadTurnProgressTracker {
     pub(crate) fn begin_turn(&mut self) {
         self.active_turn_id = None;
         self.phase_label = None;
+        self.progress_phase = None;
+        self.recent_steps.clear();
     }
 
     pub(crate) fn finish_turn(&mut self) {
@@ -8754,11 +8844,15 @@ impl ThreadTurnProgressTracker {
             self.finished_turn_ids.insert(turn_id);
         }
         self.phase_label = None;
+        self.progress_phase = None;
+        self.recent_steps.clear();
     }
 
     pub(crate) fn reset(&mut self) {
         self.active_turn_id = None;
         self.phase_label = None;
+        self.progress_phase = None;
+        self.recent_steps.clear();
         self.finished_turn_ids.clear();
     }
 
@@ -8770,11 +8864,12 @@ impl ThreadTurnProgressTracker {
         session_id: &str,
         turn_id: &str,
         label: &str,
-        _phase: Option<&str>,
+        phase: Option<&str>,
         heartbeat: bool,
         working_last_activity_at: &mut Option<Instant>,
         now: Instant,
     ) -> bool {
+        const MAX_PROGRESS_STEPS: usize = 3;
         if active_session_id != Some(session_id) || !is_turn_active {
             return false;
         }
@@ -8787,15 +8882,39 @@ impl ThreadTurnProgressTracker {
                 && prev_turn_id != turn_key
             {
                 self.finished_turn_ids.insert(prev_turn_id.to_string());
+                self.recent_steps.clear();
             }
             self.active_turn_id = Some(turn_key.to_string());
         }
         if !heartbeat {
             *working_last_activity_at = Some(now);
         }
+        let clean_phase = phase
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if clean_phase.is_some() {
+            self.progress_phase = clean_phase;
+        }
         let trimmed_label = label.trim();
         if !trimmed_label.is_empty() {
             self.phase_label = Some(trimmed_label.to_string());
+            if !heartbeat && trimmed_label != "응답 생성 중…" {
+                let (_, step_kind) =
+                    classify_progress_step(trimmed_label, self.progress_phase.as_deref());
+                let should_push = self
+                    .recent_steps
+                    .last()
+                    .is_none_or(|(_, prev)| prev != trimmed_label);
+                if should_push {
+                    self.recent_steps
+                        .push((step_kind, trimmed_label.to_string()));
+                    if self.recent_steps.len() > MAX_PROGRESS_STEPS {
+                        let drop_count = self.recent_steps.len() - MAX_PROGRESS_STEPS;
+                        self.recent_steps.drain(..drop_count);
+                    }
+                }
+            }
         }
         true
     }
@@ -10189,10 +10308,80 @@ mod tests {
             at_25s + Duration::from_secs(4),
         )
         .expect("active card after progress");
-        card.phase_label = tracker.phase_label.clone();
+        apply_progress_to_working_card(&mut card, &tracker);
         assert_eq!(card.visual_state, WorkingVisualState::Active);
         assert!(card.note.is_none());
         assert_eq!(card.header_status_label(), "도구 결과 분석 중…");
+        assert_eq!(card.stage, WorkingStage::UsingTools);
+        assert_eq!(card.steps.len(), 1);
+        assert_eq!(card.steps[0].label, "도구 결과 분석 중…");
+        assert_eq!(
+            card.steps[0].status,
+            crate::working_card::WorkingStepStatus::Running
+        );
+
+        assert!(tracker.apply_progress(
+            Some("sess-1"),
+            true,
+            "sess-1",
+            "turn-2",
+            "생각 중…",
+            Some("running"),
+            false,
+            &mut last_activity,
+            at_25s + Duration::from_secs(5),
+        ));
+        assert!(tracker.apply_progress(
+            Some("sess-1"),
+            true,
+            "sess-1",
+            "turn-2",
+            "search_docs 실행 중…",
+            Some("running"),
+            false,
+            &mut last_activity,
+            at_25s + Duration::from_secs(6),
+        ));
+        assert!(tracker.apply_progress(
+            Some("sess-1"),
+            true,
+            "sess-1",
+            "turn-2",
+            "thread_pane.rs 수정 중…",
+            Some("running"),
+            false,
+            &mut last_activity,
+            at_25s + Duration::from_secs(7),
+        ));
+        let mut codex_card = build_thread_working_card_data(
+            "sess-1",
+            "working",
+            false,
+            &[],
+            None,
+            Some(base),
+            last_activity,
+            None,
+            false,
+            false,
+            at_25s + Duration::from_secs(8),
+        )
+        .expect("codex active card");
+        apply_progress_to_working_card(&mut codex_card, &tracker);
+        assert_eq!(codex_card.stage, WorkingStage::UsingTools);
+        assert_eq!(codex_card.steps.len(), 3);
+        assert_eq!(
+            codex_card.steps[0].status,
+            crate::working_card::WorkingStepStatus::Done
+        );
+        assert_eq!(codex_card.steps[0].label, "생각 중…");
+        assert_eq!(codex_card.steps[1].label, "search_docs 실행 중…");
+        assert_eq!(codex_card.steps[2].label, "thread_pane.rs 수정 중…");
+        assert_eq!(
+            codex_card.steps[2].status,
+            crate::working_card::WorkingStepStatus::Running
+        );
+        assert_eq!(codex_card.steps[2].kind, WorkingStepKind::Write);
 
         tracker.finish_turn();
         assert_eq!(tracker.phase_label, None);
@@ -10210,7 +10399,8 @@ mod tests {
             &mut last_activity,
             at_35s,
         ));
-        assert_eq!(last_activity, Some(at_25s));
+        let last_active_at = at_25s + Duration::from_secs(7);
+        assert_eq!(last_activity, Some(last_active_at));
         assert_eq!(tracker.phase_label, None);
 
         assert!(!tracker.apply_progress(
@@ -10224,7 +10414,7 @@ mod tests {
             &mut last_activity,
             at_35s,
         ));
-        assert_eq!(last_activity, Some(at_25s));
+        assert_eq!(last_activity, Some(last_active_at));
         assert_eq!(tracker.phase_label, None);
     }
 
