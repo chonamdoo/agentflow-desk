@@ -1434,3 +1434,19 @@ fn a2ui_v1_expressions_parity_security_checks_and_reactive_reevaluation() {
     assert!(chk_pass.valid);
     assert!(chk_pass.failures.is_empty());
 }
+
+#[test]
+fn genui_submit_response_accepts_numeric_epoch_ms_expires_at() {
+    let parsed: desk_protocol::GenUiSubmitResponse = serde_json::from_value(json!({
+        "blockId": "blk-epoch",
+        "approvalId": "apr-1",
+        "cardId": "apr:apr-1",
+        "runId": "run-1",
+        "actionClass": "write_external",
+        "payloadSha256": "abcd",
+        "policyEpoch": 1,
+        "expiresAt": 1796659549939i64
+    }))
+    .expect("decode numeric expiresAt");
+    assert_eq!(parsed.expires_at.as_deref(), Some("1796659549939"));
+}

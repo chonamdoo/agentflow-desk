@@ -4504,6 +4504,9 @@ async fn handle_bot_subroute(
             .map(ToString::to_string);
         let expected_epoch = body.get("expectedPolicyEpoch").and_then(Value::as_i64);
         let approval_id = aid.to_string();
+        let bid_for_genui = bot_id.clone();
+        let aid_for_genui = aid.to_string();
+        let decision_for_genui = decision.clone();
         let res = run_db(ctx.db, move |db| {
             db.consume_bot_approval_cas(ConsumeBotApprovalInput {
                 bot_id: &bot_id,
@@ -4519,7 +4522,21 @@ async fn handle_bot_subroute(
         })
         .await;
         return Some(match res {
-            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Ok(mut v) => {
+                if let Err(resp) =
+                    crate::routes_batch3::bot_genui_skills::handle_genui_approval_outcome(
+                        &bid_for_genui,
+                        &aid_for_genui,
+                        &decision_for_genui,
+                        &mut v,
+                        ctx,
+                    )
+                    .await
+                {
+                    return Some(resp);
+                }
+                json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+            }
             Err(af_desk_db::DbError::Conflict {
                 code: "approval_bot_mismatch",
                 ..
@@ -6072,217 +6089,15 @@ async fn handle_bot_subroute(
         });
     }
 
-    if tail == "genui" {
-        if *method == Method::GET {
-            let items: Vec<Value> = ctx
-                .state
-                .bot_genui
-                .lock()
-                .map(|m| {
-                    m.iter()
-                        .filter(|(k, _)| k.starts_with(&format!("{bot_id}:")))
-                        .map(|(_, v)| v.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "blocks": items }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
-        if *method == Method::POST {
-            let mut body = match ctx.parse_json_or_empty() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            let block_id = body
-                .get("blockId")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(new_uuid);
-            if let Some(obj) = body.as_object_mut() {
-                obj.insert("blockId".to_string(), Value::String(block_id.clone()));
-                obj.insert("botId".to_string(), Value::String(bot_id.clone()));
-                obj.entry("status".to_string())
-                    .or_insert_with(|| Value::String("open".to_string()));
-            }
-            crate::decision_evidence::normalize_genui_block_agent_input(
-                &mut body,
-                &crate::agy_routing::redact_clean_text,
-            );
-            if let Ok(mut m) = ctx.state.bot_genui.lock() {
-                m.insert(format!("{bot_id}:{block_id}"), body.clone());
-            }
-            return Some(json_response_opts(
-                StatusCode::CREATED,
-                &body,
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
-    }
-
-    if let Some(genui_rest) = tail.strip_prefix("genui/") {
-        if let Some(block_id) = genui_rest.strip_suffix("/triangulate")
-            && !block_id.is_empty()
-            && !block_id.contains('/')
-            && *method == Method::POST
-        {
-            return Some(
-                crate::triangulation::handle_bot_genui_triangulate(&bot_id, block_id, ctx).await,
-            );
-        }
-        if let Some(block_id) = genui_rest.strip_suffix("/submit")
-            && !block_id.is_empty()
-            && !block_id.contains('/')
-            && *method == Method::POST
-        {
-            let body = match ctx.parse_json() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            let Some(values) = body.get("values").filter(|v| v.is_object()).cloned() else {
-                return Some(ctx.err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_genui_submit",
-                    "Expected { values: { ... } }",
-                ));
-            };
-            let key = format!("{bot_id}:{block_id}");
-            let mut block = {
-                let Ok(mut guard) = ctx.state.bot_genui.lock() else {
-                    return Some(ctx.err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "state_lock_failed",
-                        "Failed to acquire GenUI lock",
-                    ));
-                };
-                let Some(entry) = guard.get_mut(&key) else {
-                    return Some(ctx.err(
-                        StatusCode::NOT_FOUND,
-                        "block_not_found",
-                        "GenUI block not found",
-                    ));
-                };
-                let status = entry
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("open");
-                if status == "submitted" || status == "submitting" {
-                    return Some(ctx.err(
-                        StatusCode::CONFLICT,
-                        "block_already_submitted",
-                        "GenUI block already submitted",
-                    ));
-                }
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert(
-                        "status".to_string(),
-                        Value::String("submitting".to_string()),
-                    );
-                }
-                entry.clone()
-            };
-            let bid = bot_id.clone();
-            let blk_id = block_id.to_string();
-            let run_id_opt = block
-                .get("runId")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let res = run_db(ctx.db, move |db| {
-                let (estop, _) = db.get_estop()?;
-                if estop {
-                    return Err(af_desk_db::DbError::Conflict {
-                        code: "estop_active",
-                        message: "Form submission blocked while estop is active".to_string(),
-                    });
-                }
-                let run_id = match run_id_opt {
-                    Some(rid) if !rid.is_empty() => rid,
-                    _ => {
-                        let created = db.create_bot_run(&bid, &json!({ "domain": "custom" }))?;
-                        created
-                            .get("runId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string()
-                    }
-                };
-                db.create_bot_approval(
-                    &bid,
-                    &run_id,
-                    &format!("genui:{blk_id}"),
-                    "write_external",
-                    Some("desktop"),
-                )
-            })
-            .await;
-            return Some(match res {
-                Ok(approval) => {
-                    if let Some(obj) = block.as_object_mut() {
-                        obj.insert("status".to_string(), Value::String("submitted".to_string()));
-                        obj.insert("submittedValues".to_string(), values.clone());
-                        obj.insert(
-                            "approvalId".to_string(),
-                            approval.get("approvalId").cloned().unwrap_or(Value::Null),
-                        );
-                    }
-                    if let Ok(mut m) = ctx.state.bot_genui.lock() {
-                        m.insert(key, block);
-                    }
-                    let aid = approval
-                        .get("approvalId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    json_response_opts(
-                        StatusCode::CREATED,
-                        &json!({
-                            "blockId": block_id,
-                            "approvalId": aid,
-                            "cardId": format!("apr:{aid}"),
-                            "runId": approval.get("runId").cloned().unwrap_or(Value::Null),
-                            "actionClass": "write_external",
-                            "payloadSha256": approval.get("payloadSha256").cloned().unwrap_or(Value::Null),
-                            "policyEpoch": approval.get("policyEpoch").cloned().unwrap_or(Value::Null),
-                            "expiresAt": approval.get("expiresAt").cloned().unwrap_or(Value::Null),
-                            "values": values
-                        }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    )
-                }
-                Err(err) => {
-                    if let Ok(mut guard) = ctx.state.bot_genui.lock()
-                        && let Some(entry) = guard.get_mut(&key)
-                        && let Some(obj) = entry.as_object_mut()
-                    {
-                        obj.insert("status".to_string(), Value::String("open".to_string()));
-                    }
-                    db_error_response(err, &b1)
-                }
-            });
-        }
-        if !genui_rest.is_empty() && !genui_rest.contains('/') && *method == Method::GET {
-            let key = format!("{bot_id}:{genui_rest}");
-            let found = ctx
-                .state
-                .bot_genui
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&key).cloned());
-            return Some(match found {
-                Some(block) => {
-                    json_response_opts(StatusCode::OK, &block, ctx.csp_host, ctx.skip_csp)
-                }
-                None => ctx.err(
-                    StatusCode::NOT_FOUND,
-                    "block_not_found",
-                    "GenUI block not found",
-                ),
-            });
-        }
+    if let Some(resp) = crate::routes_batch3::bot_genui_skills::handle_bot_genui_route(
+        bot_id.clone(),
+        tail,
+        method,
+        ctx,
+    )
+    .await
+    {
+        return Some(resp);
     }
 
     if tail == "routines" {

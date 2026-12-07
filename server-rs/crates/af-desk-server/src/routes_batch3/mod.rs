@@ -1,3 +1,4 @@
+pub mod bot_genui_skills;
 pub mod bot_templates;
 pub mod bots_platform;
 pub mod channels_connectors;
@@ -46,7 +47,6 @@ pub struct Batch3State {
     pub recipes: Mutex<BTreeMap<String, Value>>,
     pub qa_evidence: Mutex<BTreeMap<String, Value>>,
     pub bot_routines: Mutex<BTreeMap<String, Value>>,
-    pub bot_genui: Mutex<BTreeMap<String, Value>>,
     pub bot_backups: Mutex<Vec<Value>>,
     pub studios_loaded: AtomicBool,
     pub active_turns: Mutex<HashMap<String, ActiveTurnHandle>>,

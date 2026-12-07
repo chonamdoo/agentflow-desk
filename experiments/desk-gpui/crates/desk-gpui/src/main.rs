@@ -13,6 +13,7 @@ pub(crate) mod banners;
 #[allow(dead_code)]
 pub(crate) mod bench;
 pub(crate) mod bot_avatars;
+pub(crate) mod bot_genui_skills_view;
 pub(crate) mod bot_import_views;
 pub(crate) mod bots_pane;
 pub(crate) mod channels_ops_view;

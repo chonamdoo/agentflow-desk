@@ -619,25 +619,6 @@ pub async fn handle_room_card_triangulate(
     }
 }
 
-fn with_open_genui<F: FnOnce(&mut Value) -> bool>(
-    ctx: &Batch3Context<'_>,
-    key: &str,
-    f: F,
-) -> Result<Value, HttpErr> {
-    let Ok(mut g) = ctx.state.bot_genui.lock() else {
-        let code = "state_lock_failed";
-        return Err(he(ctx, S::INTERNAL_SERVER_ERROR, code, "Lock failed"));
-    };
-    let Some(entry) = g.get_mut(key) else {
-        return Err(he(ctx, S::NOT_FOUND, "block_not_found", "Not found"));
-    };
-    if entry["status"].as_str().unwrap_or("open") != "open" || !f(entry) {
-        let code = "block_already_submitted";
-        return Err(he(ctx, S::CONFLICT, code, "Block not open"));
-    }
-    Ok(entry.clone())
-}
-
 fn build_genui_ws_content(merged: &Value) -> Value {
     let content_obj = merged.get("content").filter(|v| v.is_object());
     let payload_obj = merged.get("payload").filter(|v| v.is_object());
@@ -671,12 +652,29 @@ pub async fn handle_bot_genui_triangulate(
     if let Err(resp) = check_access(ctx) {
         return *resp;
     }
-    let key = format!("{bot_id}:{block_id}");
-    let snapshot = match with_open_genui(ctx, &key, |_| true) {
-        Ok(v) => v,
-        Err(resp) => return *resp,
-    };
     let b1 = ctx.as_batch1();
+    let bid_load = bot_id.to_string();
+    let blk_load = block_id.to_string();
+    let snapshot = match run_db(ctx.db, move |d| {
+        let Some(block) = d.get_bot_genui_block(&bid_load, &blk_load)? else {
+            return Err(DbError::NotFound {
+                code: "block_not_found",
+                message: "Not found".to_string(),
+            });
+        };
+        if block["status"].as_str().unwrap_or("open") != "open" {
+            return Err(DbError::Conflict {
+                code: "block_already_submitted",
+                message: "Block not open".to_string(),
+            });
+        }
+        Ok(block)
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => return db_error_response(err, &b1),
+    };
     let bid_db = bot_id.to_string();
     let pid = [
         "/projectId",
@@ -712,9 +710,18 @@ pub async fn handle_bot_genui_triangulate(
         Ok(t) => t,
         Err(resp) => return *resp,
     };
-    let merged = match with_open_genui(ctx, &key, |e| merge_genui_block_triangulation(e, &tri)) {
+    let bid_upd = bot_id.to_string();
+    let blk_upd = block_id.to_string();
+    let tri_for_db = tri.clone();
+    let merged = match run_db(ctx.db, move |d| {
+        d.update_open_bot_genui_block_with(&bid_upd, &blk_upd, |entry| {
+            merge_genui_block_triangulation(entry, &tri_for_db)
+        })
+    })
+    .await
+    {
         Ok(v) => v,
-        Err(resp) => return *resp,
+        Err(err) => return db_error_response(err, &b1),
     };
     let ws_c = build_genui_ws_content(&merged);
     let ws_p = json!({ "blockId": block_id, "botId": bot_id, "runId": merged["runId"], "status": merged["status"].as_str().unwrap_or("open"), "content": ws_c, "updatedAt": chrono::Utc::now().to_rfc3339() });

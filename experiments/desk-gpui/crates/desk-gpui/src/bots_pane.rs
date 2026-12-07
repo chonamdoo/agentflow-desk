@@ -12,7 +12,7 @@ use desk_protocol::{
     BotBrowserStepEvent, BotBrowserWallEvent, BotCapability, BotChannelBinding,
     BotChannelBindingMode, BotIntegrationAuthKind, BotIntegrationRecord, BotProviderBinding,
     BotProviderPreference, BotResponseStreamCleaner, BotRoutineSummary, BotWorkloadScope,
-    ComputerStatusDto, ExternalConnectorStatus, GenUiBlock, HostMode, McpPreviewServer,
+    ComputerStatusDto, ExternalConnectorStatus, GenUiBlock, GenUiField, HostMode, McpPreviewServer,
     ProviderRegistry, QaJobState, QaPlatform, QaRequest, QaRequestState, QaVerdict, QuietRunAction,
     QuietRunWatcher, RecoveryDecision, RecoveryFailureKind, RecoveryPolicy, RoomDetail,
     RoomMemberRef, RoomMessage, RoomMessagesPage, RoomMode, RoomProgressEvent, RoomReplyTarget,
@@ -52,9 +52,10 @@ use crate::features::qa::state::{
     latest_attempt_for_platform,
 };
 use crate::genui_view::{
-    GenUiCallbacks, GenUiChoiceHandler, GenUiRenderContext, GenUiToggleHandler,
-    RoomActionProposalClick, RoomActionProposalClickHandler, RoomActionProposalRenderCtx,
-    parse_inline_a2ui_block, render_genui_block, render_room_action_proposal_card,
+    GenUiCallbacks, GenUiChoiceHandler, GenUiFormSubmitHandler, GenUiRenderContext,
+    GenUiToggleHandler, RoomActionProposalClick, RoomActionProposalClickHandler,
+    RoomActionProposalRenderCtx, parse_inline_a2ui_block, render_genui_block,
+    render_room_action_proposal_card,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::media_preview::{
@@ -2140,6 +2141,15 @@ enum BotInlineA2UiAction {
         turn_seq: Option<i64>,
         block_id: String,
         label: String,
+    },
+    SubmitForm {
+        bot_id: String,
+        room_id: Option<String>,
+        room_turn_seq: Option<i64>,
+        block_id: String,
+        title: String,
+        fields: Vec<GenUiField>,
+        values: HashMap<String, String>,
     },
     Toggle {
         block_id: String,
@@ -5343,6 +5353,77 @@ impl BotsPane {
                     },
                 );
                 cx.notify();
+            }
+            BotInlineA2UiAction::SubmitForm {
+                bot_id,
+                room_id,
+                room_turn_seq,
+                block_id,
+                title,
+                fields,
+                values,
+            } => {
+                if self.is_input_disabled() {
+                    return;
+                }
+                match crate::bot_genui_skills_view::format_bot_a2ui_form_reply(
+                    &title, &fields, &values,
+                ) {
+                    Ok((summary, reply_text)) => {
+                        self.submitted_inline_a2ui_labels
+                            .insert(block_id.clone(), format!("제출 완료 · {summary}"));
+                        self.last_inline_a2ui_submit = Some(block_id);
+                        self.pending_scroll_to_bottom = true;
+                        if let Some(rid) = room_id {
+                            self.scroll_chat_to_bottom();
+                            self.dispatch_room_message(
+                                rid,
+                                SendRoomMessageRequest {
+                                    content: reply_text,
+                                    sender_bot_id: None,
+                                    turn_seq: room_turn_seq,
+                                    send_mode: None,
+                                    resume: None,
+                                    deep_drill: None,
+                                    reply_target: None,
+                                    attachments: Vec::new(),
+                                },
+                            );
+                        } else {
+                            let now = self.now_ms();
+                            self.quiet_watchers
+                                .entry(bot_id.clone())
+                                .or_default()
+                                .on_activity(now);
+                            self.working_turns_by_bot.insert(
+                                bot_id.clone(),
+                                BotWorkingTurnState {
+                                    started_at_ms: now,
+                                    last_activity_ms: now,
+                                    final_elapsed_ms: None,
+                                    outcome: None,
+                                    details_expanded: false,
+                                    last_prompt: Some(reply_text.clone()),
+                                    attachment_only: false,
+                                    streaming_message_id: None,
+                                    error_detail: None,
+                                    phase_label: None,
+                                },
+                            );
+                            if let Some(policy) = self.recovery_policies.get_mut(&bot_id) {
+                                policy.reset();
+                            }
+                            self.sync_liveness_poll_timer(cx);
+                            self.follow_submitted_scroll_bot_id = Some(bot_id.clone());
+                            self.scroll_chat_to_bottom();
+                            (self.callbacks.on_run_prompt)(bot_id, reply_text);
+                        }
+                        cx.notify();
+                    }
+                    Err(msg) => {
+                        self.set_error(Some(msg), cx);
+                    }
+                }
             }
             BotInlineA2UiAction::Toggle {
                 block_id,
@@ -16388,6 +16469,24 @@ fn render_assistant_markdown_blocks_with_params(
                     }
                     if let Some(a2ui_block) = parse_inline_a2ui_block(&block_id, &code) {
                         let callbacks = if params.can_submit_a2ui {
+                            let form_tx = params.a2ui_tx.clone();
+                            let form_bot_id = params.bot_id.to_string();
+                            let form_room_id = params.room_id.map(str::to_string);
+                            let form_room_turn_seq = params.room_turn_seq;
+                            let form_title = a2ui_block.title.clone();
+                            let form_fields = a2ui_block.fields();
+                            let on_submit_form: GenUiFormSubmitHandler =
+                                Arc::new(move |bid: String, values: HashMap<String, String>| {
+                                    let _ = form_tx.try_send(BotInlineA2UiAction::SubmitForm {
+                                        bot_id: form_bot_id.clone(),
+                                        room_id: form_room_id.clone(),
+                                        room_turn_seq: form_room_turn_seq,
+                                        block_id: bid,
+                                        title: form_title.clone(),
+                                        fields: form_fields.clone(),
+                                        values,
+                                    });
+                                });
                             let choice_tx = params.a2ui_tx.clone();
                             let block_for_choice = a2ui_block.clone();
                             let bot_id_owned = params.bot_id.to_string();
@@ -16430,7 +16529,7 @@ fn render_assistant_markdown_blocks_with_params(
                                     });
                                 });
                             GenUiCallbacks {
-                                on_submit_form: None,
+                                on_submit_form: Some(on_submit_form),
                                 on_select_choice: Some(on_select_choice),
                                 on_toggle: Some(on_toggle),
                             }

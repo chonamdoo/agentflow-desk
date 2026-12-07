@@ -1386,7 +1386,33 @@ pub async fn handle_bot_ticket_route(
                 })
                 .await
                 {
-                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                    Ok(mut v) => {
+                        if let Some(aid) = v
+                            .get("approvalId")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                        {
+                            let dec = if v.get("action").and_then(Value::as_str) == Some("approve")
+                            {
+                                "approve"
+                            } else {
+                                "deny"
+                            };
+                            if let Err(resp) =
+                                crate::routes_batch3::bot_genui_skills::handle_genui_approval_outcome(
+                                    "",
+                                    &aid,
+                                    dec,
+                                    &mut v,
+                                    ctx,
+                                )
+                                .await
+                            {
+                                return resp;
+                            }
+                        }
+                        json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                    }
                     Err(err) => db_error_response(err, &b1),
                 };
             }
