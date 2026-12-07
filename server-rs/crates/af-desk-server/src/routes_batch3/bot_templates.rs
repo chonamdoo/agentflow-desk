@@ -800,7 +800,7 @@ async fn analyze_and_persist(
         "enabledCapabilities": [],
     });
     let pack_str = serde_json::to_string(&pack).unwrap_or_else(|_| "{}".to_string());
-    let pack_sha = sha256_lower_hex(pack_str.as_bytes());
+    let pack_sha = sha256_lower_hex(format!("pack:{bundle_sha}").as_bytes());
     let prev_sha = sha256_lower_hex(format!("{bundle_sha}:{pack_sha}:{format}").as_bytes());
     let loss = json!({ "droppedKeys": dropped, "droppedMultiAgentTopology": agents.len() > 1, "splitAgentPreviews": split_previews });
     let db_in = UpsertInstallIntentInput {
@@ -1235,10 +1235,10 @@ async fn handle_pack_commit(
     let display_name = jstr(&body, &["displayName"])
         .unwrap_or("가져온 봇")
         .to_string();
-    let pack_sha256 = jstr(&body, &["packSha256"])
-        .filter(|s| s.len() == 64)
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_else(|| sha256_lower_hex(format!("pack:{bundle_sha}").as_bytes()));
+    let pack_sha256 = match jstr(&body, &["packSha256"]) {
+        Some(raw) => raw.to_ascii_lowercase(),
+        None => sha256_lower_hex(format!("pack:{bundle_sha}").as_bytes()),
+    };
     let commit_in = CommitPackInstallInput {
         intent_id: jstr(&body, &["intentId"]).unwrap_or("").to_string(),
         preview_sha256: jstr(&body, &["previewSha256"]).unwrap_or("").to_string(),

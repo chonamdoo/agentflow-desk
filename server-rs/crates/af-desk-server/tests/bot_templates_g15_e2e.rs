@@ -291,6 +291,23 @@ async fn g15_catalog_preview_two_step_approval_commit_and_tamper_guards() {
     assert_eq!(st, StatusCode::CONFLICT, "{tampered}");
     assert_eq!(tampered["error"]["code"], "bundle_tampered");
 
+    let (st, wrong_pack) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/commit",
+        Some(json!({
+            "intentId": intent_id,
+            "previewSha256": preview_sha,
+            "approvalId": approval_id,
+            "policyEpoch": policy_epoch,
+            "packSha256": "1".repeat(64),
+            "files": files,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{wrong_pack}");
+    assert_eq!(wrong_pack["error"]["code"], "pack_sha256_mismatch");
+
     let (st, committed) = req_json(
         p,
         "POST",
