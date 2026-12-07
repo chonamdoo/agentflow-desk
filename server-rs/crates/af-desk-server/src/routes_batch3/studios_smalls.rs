@@ -859,7 +859,7 @@ fn handle_bot_command(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     if parsed.mutating && ctx.actor == "mobile:readonly" {
         return ctx.err(
             StatusCode::FORBIDDEN,
-            "mobile_scope_denied",
+            "forbidden",
             &format!(
                 "Read-only mobile session cannot execute mutating bot command: /bot {}",
                 parsed.verb
@@ -1369,7 +1369,7 @@ fn handle_bot_approve(
                 || d.get("id").and_then(Value::as_str) == Some(artifact_id)
         })?;
         let actual_sha = deliv.get("sha256").and_then(Value::as_str).unwrap_or("");
-        if !actual_sha.is_empty() && !safe_hex_equal(actual_sha, expected_sha) {
+        if !safe_hex_equal(actual_sha, expected_sha) {
             return Some(Err("sha256_mismatch"));
         }
         if let Some(dobj) = deliv.as_object_mut() {

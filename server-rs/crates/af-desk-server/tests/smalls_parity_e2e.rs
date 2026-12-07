@@ -901,7 +901,7 @@ async fn studios_bot_command_enforces_mobile_readonly_and_bot_self_approval_guar
         .expect("body")
         .to_bytes();
     let ro_json: Value = serde_json::from_slice(&ro_bytes).expect("json");
-    assert_eq!(ro_json["error"]["code"], "mobile_scope_denied");
+    assert_eq!(ro_json["error"]["code"], "forbidden");
 
     let bot_ctx = af_desk_server::routes_batch3::Batch3Context {
         actor: "bot:auto-runner",
@@ -1050,6 +1050,37 @@ async fn studios_negative_error_codes_cover_all_rejection_paths() {
     .await;
     assert_eq!(st_deliv, StatusCode::NOT_FOUND);
     assert_eq!(body_deliv["error"]["code"], "deliverable_not_found");
+
+    {
+        let srv_state = h.server.state();
+        let mut map = srv_state.batch3_state.studios.lock().expect("studios lock");
+        let studio = map.get_mut(studio_id).expect("studio entry");
+        studio["deliverables"] = json!([
+            {
+                "id": "art-missing-sha",
+                "artifactId": "art-missing-sha",
+                "verificationStatus": "pending",
+                "verified": false
+            }
+        ]);
+    }
+    let (st_empty_sha, body_empty_sha) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/bot/command",
+        Some(
+            &json!({
+                "command": format!("/bot approve {studio_id} art-missing-sha"),
+                "confirmedHuman": true,
+                "expectedSha256": "a".repeat(64)
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st_empty_sha, StatusCode::CONFLICT);
+    assert_eq!(body_empty_sha["error"]["code"], "sha256_mismatch");
 
     h.shutdown().await;
 }

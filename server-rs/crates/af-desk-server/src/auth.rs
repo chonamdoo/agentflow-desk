@@ -1792,6 +1792,17 @@ mod cds_denied_path_tests {
     }
 
     #[test]
+    fn studios_backup_verify_is_denied_for_mobile_sessions() {
+        for scope in ["mobile:standard", "mobile:readonly"] {
+            assert!(is_cds_denied_path(
+                &Method::POST,
+                "/api/studios/backup/verify",
+                scope
+            ));
+        }
+    }
+
+    #[test]
     fn bot_backups_are_denied_for_mobile_sessions() {
         for scope in ["mobile:standard", "mobile:readonly"] {
             assert!(is_cds_denied_path(
