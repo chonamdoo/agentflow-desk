@@ -1292,6 +1292,7 @@ impl BuildEnv {
             last_request_id: Some(req.to_string()),
             protected_touched: false,
             retry_count: 0,
+            spec_approval: None,
             data,
         };
         let ev = ItemEvent::IssueSeen {
@@ -4994,6 +4995,191 @@ async fn scout_and_tick_routes_execute_real_intake_and_report_accurate_counts() 
     assert_eq!(tick_idle["executed"], false);
     assert_eq!(tick_idle["executedCount"], 0);
     assert_eq!(tick_idle["queuedCount"], 0);
+
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn g72_spec_approval_producer_and_consumer_gate_builds_and_reconcile_inbox() {
+    let env = BuildEnv::new_with_db_inbox(
+        "g72-spec-approval",
+        json!({
+            "maxConcurrentBuilds": 1,
+            "maxOpenPrs": 2,
+            "dailyBudgetUsd": 50.0,
+            "specApproval": true
+        }),
+    )
+    .await;
+
+    let (st, admitted) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/admit", env.pid),
+        Some(json!({
+            "workKey": "issue:acme/demo#972",
+            "title": "Add spec approval gate"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{admitted}");
+    let item_id = admitted["id"].as_str().expect("item id").to_string();
+
+    let (st, tick1) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/tick", env.pid),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tick1}");
+    assert_eq!(tick1["executed"], true);
+    assert_eq!(tick1["buildsStarted"], 0);
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Start { .. })),
+        "specApproval=true must block af start before approval"
+    );
+
+    let (st, item_after_tick1) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("/api/projects/{}/factory/items/{item_id}", env.pid),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(item_after_tick1["stage"], "building");
+    assert_eq!(item_after_tick1["item"]["specApproval"]["state"], "pending");
+
+    let open_inbox = get_inbox(&env, "open").await;
+    assert_eq!(open_inbox.len(), 1);
+    assert_eq!(open_inbox[0]["kind"], "spec_approval");
+
+    let (st, tick_still_pending) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/tick", env.pid),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tick_still_pending}");
+    assert_eq!(tick_still_pending["buildsStarted"], 0);
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Start { .. }))
+    );
+
+    let (st, req_changes) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/items/{item_id}/spec", env.pid),
+        Some(json!({
+            "decision": "changes_requested",
+            "feedback": "add rollback steps"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{req_changes}");
+    assert_eq!(
+        req_changes["item"]["specApproval"]["state"],
+        "changes_requested"
+    );
+    assert_eq!(req_changes["item"]["specApproval"]["rounds"], 1);
+    assert_eq!(
+        req_changes["item"]["specApproval"]["feedback"],
+        "add rollback steps"
+    );
+
+    let (st, conflict_again) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/items/{item_id}/spec", env.pid),
+        Some(json!({ "decision": "approve" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{conflict_again}");
+    assert_eq!(conflict_again["error"]["code"], "spec_not_pending");
+
+    let (st, tick_changes) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/tick", env.pid),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tick_changes}");
+    assert_eq!(tick_changes["buildsStarted"], 0);
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Start { .. }))
+    );
+    assert!(get_inbox(&env, "open").await.is_empty());
+
+    let (st, retry_resp) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/items/{item_id}/retry", env.pid),
+        Some(json!({ "mode": "rebuild" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{retry_resp}");
+    assert_eq!(retry_resp["stage"], "queued");
+
+    let (st, tick2) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/tick", env.pid),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tick2}");
+    assert_eq!(tick2["buildsStarted"], 0);
+
+    let (st, approved) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/items/{item_id}/spec", env.pid),
+        Some(json!({ "decision": "approve" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+    assert_eq!(approved["item"]["specApproval"]["state"], "approved");
+
+    let (st, tick3) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/tick", env.pid),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tick3}");
+    assert_eq!(tick3["buildsStarted"], 1);
+    assert!(
+        env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Start { .. })),
+        "approved spec must start af build on next pass"
+    );
+    assert!(get_inbox(&env, "open").await.is_empty());
 
     env.finish().await;
 }

@@ -296,6 +296,130 @@ pub fn build_autonomy_mode_payload(
     }
 }
 
+pub fn saved_spec_approval_enabled(limits: Option<&Value>) -> bool {
+    limits
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("specApproval"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+pub fn build_autonomy_payload_with_spec_approval(
+    mode: FactoryAutonomyMode,
+    current_limits: Option<&Value>,
+    enabled: bool,
+) -> Value {
+    let mut map = current_limits
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    map.insert("specApproval".to_string(), Value::Bool(enabled));
+    json!({
+        "mode": mode.as_str(),
+        "limits": Value::Object(map),
+    })
+}
+
+pub fn factory_spec_approval_badge(item: &FactoryItemRecord) -> Option<(&'static str, StatusTone)> {
+    let state = item
+        .item
+        .get("specApproval")
+        .and_then(|s| s.get("state"))
+        .and_then(Value::as_str)?;
+    match state {
+        "pending" if item.stage == "building" => Some(("계획 승인 대기", StatusTone::Needs)),
+        "changes_requested" => Some(("계획 수정 요청", StatusTone::Failed)),
+        "approved" => Some(("계획 승인됨", StatusTone::Done)),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactoryDigestSummary {
+    pub day: String,
+    pub created_at: String,
+    pub shipped_count: usize,
+    pub waiting_count: usize,
+    pub rejected_count: usize,
+    pub total_items: usize,
+    pub summary_text: String,
+    pub highlights: Vec<String>,
+}
+
+pub fn summarize_factory_digest(
+    record: &desk_protocol::FactoryDigestRecord,
+) -> FactoryDigestSummary {
+    let shipped = record
+        .digest
+        .get("shipped")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let waiting = record
+        .digest
+        .get("waiting")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let rejected = record
+        .digest
+        .get("rejected")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let shipped_count = shipped.len();
+    let waiting_count = waiting.len();
+    let rejected_count = rejected.len();
+    let total_items = record
+        .digest
+        .get("totalItems")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(shipped_count + waiting_count + rejected_count);
+    let summary_text = format!(
+        "완료 {shipped_count}건 · 진행·대기 {waiting_count}건 · 제외·실패 {rejected_count}건 (전체 {total_items}건)"
+    );
+    let mut highlights = Vec::new();
+    for (prefix, group) in [("완료", shipped), ("진행", waiting), ("제외", rejected)] {
+        for entry in group {
+            if highlights.len() >= 3 {
+                break;
+            }
+            if let Some(title) = entry
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                highlights.push(format!("[{prefix}] {title}"));
+            }
+        }
+        if highlights.len() >= 3 {
+            break;
+        }
+    }
+    let day = if record.day.trim().is_empty() {
+        record
+            .digest
+            .get("day")
+            .and_then(Value::as_str)
+            .unwrap_or("날짜 없음")
+            .to_string()
+    } else {
+        record.day.clone()
+    };
+    FactoryDigestSummary {
+        day,
+        created_at: record.created_at.clone(),
+        shipped_count,
+        waiting_count,
+        rejected_count,
+        total_items,
+        summary_text,
+        highlights,
+    }
+}
+
 /// Categorized error kind for actionable Factory workbench banners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactoryErrorKind {
@@ -2139,6 +2263,75 @@ impl FactoryIncidentsPane {
         .detach();
     }
 
+    pub(crate) fn toggle_spec_approval(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(mode) = self.resolved_autonomy_mode() else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(pid) = self.active_project_id.clone() else {
+            self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
+            return;
+        };
+        let next_enabled = !saved_spec_approval_enabled(self.effective_factory_limits());
+        let payload = build_autonomy_payload_with_spec_approval(
+            mode,
+            self.effective_factory_limits(),
+            next_enabled,
+        );
+        let Some(next_limits) = payload.get("limits").cloned() else {
+            return;
+        };
+        self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
+        let mutation_gen = self.autonomy_mutation_generation;
+        self.busy = true;
+        self.error_message = None;
+        cx.notify();
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .set_project_autonomy(&pid, &payload)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send((pid, res)).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((pid, res)) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    if pane.autonomy_mutation_generation != mutation_gen
+                        || pane.active_project_id.as_deref() != Some(pid.as_str())
+                    {
+                        return;
+                    }
+                    pane.busy = false;
+                    match res {
+                        Ok(_) => {
+                            pane.error_message = None;
+                            pane.factory_limits = Some(next_limits);
+                            pane.has_snapshot_limits = true;
+                            pane.status_message = Some(
+                                if next_enabled {
+                                    "구현 전 계획 승인을 켰습니다."
+                                } else {
+                                    "구현 전 계획 승인을 껐습니다."
+                                }
+                                .to_string(),
+                            );
+                            pane.reload(cx);
+                        }
+                        Err(err) => pane.record_error(&err, cx),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn save_daily_budget(&mut self, cx: &mut Context<Self>) {
         let Some(mode) = self.resolved_autonomy_mode() else {
             return;
@@ -2432,6 +2625,14 @@ impl FactoryIncidentsPane {
                     match res {
                         Ok(_) => {
                             pane.error_message = None;
+                            pane.status_message = Some(
+                                if decision == "approve" {
+                                    "작업 계획을 승인했습니다."
+                                } else {
+                                    "작업 계획 수정을 요청했습니다."
+                                }
+                                .to_string(),
+                            );
                             pane.reload(cx);
                         }
                         Err(err) => pane.record_error(&err, cx),
@@ -3473,6 +3674,253 @@ impl FactoryIncidentsPane {
             )
     }
 
+    pub(crate) fn render_spec_approval_toggle_row(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let enabled = saved_spec_approval_enabled(self.effective_factory_limits());
+        let (badge_label, badge_tone) = if enabled {
+            ("켜짐", StatusTone::Done)
+        } else {
+            ("꺼짐", StatusTone::Idle)
+        };
+        let row = div()
+            .w_full()
+            .px(px(space::legacy::PX11))
+            .py(px(space::S2U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .min_w(px(space::S9U + space::S9U + space::S8U))
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S0_5U))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(space::S1_5U))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("구현 전 계획 승인"),
+                            )
+                            .child(status_pill(palette, "•", badge_label, badge_tone).flex_shrink_0()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child("켜면 대기 중인 할 일을 바로 구현하지 않고 작업 계획 승인을 먼저 요청합니다."),
+                    ),
+            )
+            .child(
+                render_secondary_button(
+                    "fi-spec-approval-toggle",
+                    if enabled { "승인 끄기" } else { "승인 켜기" },
+                    palette,
+                )
+                .px(px(space::S2_5U))
+                .py(px(space::S1_5U))
+                .text_color(rgb(palette.fg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_spec_approval(cx);
+                })),
+            );
+        self.probe_children("fi-spec-approval-section", row)
+    }
+
+    pub(crate) fn render_factory_digests_section(
+        &self,
+        palette: &'static ThemePalette,
+    ) -> gpui::Div {
+        let digests = self
+            .factory_state
+            .as_ref()
+            .map(|s| s.digests.as_slice())
+            .unwrap_or(&[]);
+        let mut section = div().w_full().flex().flex_col().gap(px(space::S2U)).child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child(format!("진행 요약 ({})", digests.len())),
+        );
+        if digests.is_empty() {
+            section = section.child(
+                div()
+                    .id("fi-digests-empty")
+                    .w_full()
+                    .px(px(space::S5U))
+                    .py(px(space::S5U))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(space::S1U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("아직 만든 진행 요약이 없습니다"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child("위의 '진행 요약 만들기'를 누르면 최근 작업 결과가 날짜별로 이곳에 쌓입니다."),
+                    ),
+            );
+            return self.probe_children("fi-digests-section", section);
+        }
+
+        for (ix, record) in digests.iter().take(10).enumerate() {
+            let summary = summarize_factory_digest(record);
+            let counts = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S1U))
+                .flex_shrink_0()
+                .child(
+                    status_pill(
+                        palette,
+                        "•",
+                        format!("완료 {}", summary.shipped_count),
+                        StatusTone::Done,
+                    )
+                    .flex_shrink_0(),
+                )
+                .child(
+                    status_pill(
+                        palette,
+                        "•",
+                        format!("진행·대기 {}", summary.waiting_count),
+                        if summary.waiting_count > 0 {
+                            StatusTone::Running
+                        } else {
+                            StatusTone::Idle
+                        },
+                    )
+                    .flex_shrink_0(),
+                )
+                .child(
+                    status_pill(
+                        palette,
+                        "•",
+                        format!("제외·실패 {}", summary.rejected_count),
+                        if summary.rejected_count > 0 {
+                            StatusTone::Failed
+                        } else {
+                            StatusTone::Idle
+                        },
+                    )
+                    .flex_shrink_0(),
+                );
+            let mut card = div()
+                .id(("fi-digest-card", ix))
+                .w_full()
+                .p(px(space::legacy::PX13))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.surface_card))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(space::S2U))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(type_scale::UI))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(summary.day),
+                                )
+                                .when(!summary.created_at.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .text_size(px(type_scale::XS3))
+                                            .text_color(rgb(palette.fg3))
+                                            .child(summary.created_at),
+                                    )
+                                }),
+                        )
+                        .child(counts),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_UI))
+                        .text_color(rgb(palette.fg2))
+                        .child(summary.summary_text),
+                );
+            if !summary.highlights.is_empty() {
+                let mut list = div()
+                    .w_full()
+                    .pt(px(space::S1U))
+                    .border_t_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S0_5U));
+                for line in summary.highlights {
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .min_w(px(space::S9U + space::S9U))
+                            .truncate()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(line),
+                    );
+                }
+                card = card.child(list);
+            }
+            section = section.child(card);
+        }
+        self.probe_children("fi-digests-section", section)
+    }
+
     pub(crate) fn render_factory_tab(
         &self,
         window: &mut Window,
@@ -3601,6 +4049,7 @@ impl FactoryIncidentsPane {
                         ),
                 )
                 .child(daily_budget_section)
+                .child(self.render_spec_approval_toggle_row(palette, cx))
                 .when(vision_is_empty, |d| {
                     d.child(
                         div()
@@ -3823,6 +4272,15 @@ impl FactoryIncidentsPane {
                         .and_then(|s| s.get("state"))
                         .and_then(Value::as_str)
                         == Some("pending");
+                let spec_badge = factory_spec_approval_badge(item);
+                let spec_feedback = item
+                    .item
+                    .get("specApproval")
+                    .and_then(|s| s.get("feedback"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 let id_retry = item.id.clone();
                 let id_rebuild = item.id.clone();
                 let id_dismiss = item.id.clone();
@@ -3860,12 +4318,40 @@ impl FactoryIncidentsPane {
                                 ))
                                 .child(
                                     div()
-                                        .truncate()
-                                        .font_family(MONO_FONT_FAMILY)
-                                        .text_size(px(type_scale::XS3))
-                                        .text_color(rgb(palette.fg3))
-                                        .child(format!("{} · {}", item.work_key, item.updated_at)),
-                                ),
+                                        .w_full()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(space::S1_5U))
+                                        .child(
+                                            div()
+                                                .min_w(px(space::S9U + space::S8U))
+                                                .flex_1()
+                                                .truncate()
+                                                .font_family(MONO_FONT_FAMILY)
+                                                .text_size(px(type_scale::XS3))
+                                                .text_color(rgb(palette.fg3))
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    item.work_key, item.updated_at
+                                                )),
+                                        )
+                                        .when_some(spec_badge, |d, (label, badge_tone)| {
+                                            d.child(
+                                                status_pill(palette, "•", label, badge_tone)
+                                                    .flex_shrink_0(),
+                                            )
+                                        }),
+                                )
+                                .when_some(spec_feedback, |d, fb| {
+                                    d.child(
+                                        div()
+                                            .w_full()
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg2))
+                                            .child(format!("수정 요청 메모: {fb}")),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -4008,6 +4494,8 @@ impl FactoryIncidentsPane {
                 );
             }
         }
+
+        col = col.child(self.render_factory_digests_section(palette));
 
         col
     }
@@ -4606,7 +5094,7 @@ impl FactoryIncidentsPane {
             .gap(px(space::S2_5U))
             .child(
                 div()
-                    .min_w(px(200.0))
+                    .min_w(px(space::S9U + space::S9U + space::S8U))
                     .flex_1()
                     .flex()
                     .flex_col()
@@ -6503,5 +6991,80 @@ mod tests {
         assert_ne!(no_open_pr.message, live_run.message);
         assert_ne!(no_open_pr.message, terminal.message);
         assert_ne!(live_run.message, terminal.message);
+    }
+
+    #[test]
+    fn spec_approval_helpers_and_digest_summary_match_wire_contract() {
+        use serde_json::json;
+        assert!(!super::saved_spec_approval_enabled(None));
+        let limits = json!({ "dailyBudgetUsd": 25.0, "specApproval": true });
+        assert!(super::saved_spec_approval_enabled(Some(&limits)));
+        let updated = super::build_autonomy_payload_with_spec_approval(
+            super::FactoryAutonomyMode::SoftwareFactory,
+            Some(&limits),
+            false,
+        );
+        assert_eq!(updated["mode"], "software_factory");
+        assert_eq!(updated["limits"]["dailyBudgetUsd"], 25.0);
+        assert_eq!(updated["limits"]["specApproval"], false);
+
+        let pending_item = super::FactoryItemRecord {
+            id: "fi-1".to_string(),
+            stage: "building".to_string(),
+            work_key: "issue:1".to_string(),
+            item: json!({ "specApproval": { "state": "pending" } }),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            super::factory_spec_approval_badge(&pending_item),
+            Some(("계획 승인 대기", super::StatusTone::Needs))
+        );
+        let changes_item = super::FactoryItemRecord {
+            id: "fi-2".to_string(),
+            stage: "building".to_string(),
+            work_key: "issue:2".to_string(),
+            item: json!({ "specApproval": { "state": "changes_requested" } }),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            super::factory_spec_approval_badge(&changes_item),
+            Some(("계획 수정 요청", super::StatusTone::Failed))
+        );
+        let approved_item = super::FactoryItemRecord {
+            id: "fi-3".to_string(),
+            stage: "building".to_string(),
+            work_key: "issue:3".to_string(),
+            item: json!({ "specApproval": { "state": "approved" } }),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            super::factory_spec_approval_badge(&approved_item),
+            Some(("계획 승인됨", super::StatusTone::Done))
+        );
+
+        let digest = desk_protocol::FactoryDigestRecord {
+            id: "dig-1".to_string(),
+            day: "2026-12-07".to_string(),
+            digest: json!({
+                "shipped": [{ "itemId": "1", "title": "Auth flow" }],
+                "waiting": [{ "itemId": "2", "title": "Digest UI" }],
+                "rejected": [{ "itemId": "3", "title": "Old draft", "stage": "rejected" }],
+                "totalItems": 3
+            }),
+            created_at: "2026-12-07T12:00:00Z".to_string(),
+        };
+        let summary = super::summarize_factory_digest(&digest);
+        assert_eq!(summary.day, "2026-12-07");
+        assert_eq!(summary.shipped_count, 1);
+        assert_eq!(summary.waiting_count, 1);
+        assert_eq!(summary.rejected_count, 1);
+        assert_eq!(summary.total_items, 3);
+        assert_eq!(summary.highlights.len(), 3);
+        assert!(summary.summary_text.contains("완료 1건"));
+        assert!(summary.summary_text.contains("진행·대기 1건"));
+        assert!(summary.summary_text.contains("제외·실패 1건"));
     }
 }

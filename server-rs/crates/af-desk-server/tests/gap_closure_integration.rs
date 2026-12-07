@@ -1430,60 +1430,171 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    {
-        let state_ref = srv.state();
-        let db = state_ref.db.as_ref().expect("db");
-        let f_admit = db
-            .upsert_factory_item(
-                &proj.id,
-                Some("fi-1"),
-                "building",
-                "issue-10",
-                &json!({
-                    "id": "fi-1",
-                    "workKey": "issue-10",
-                    "stage": "building",
-                    "builderProvider": "codex",
-                    "reviewerProvider": "claude",
-                    "specApproval": { "state": "pending" }
-                }),
-            )
-            .expect("seed fi-1");
-        assert_eq!(f_admit["id"], "fi-1");
-    }
-
-    let (st, f_spec) = http_req(
+    let (st, _) = http_req(
         port,
         token,
-        Method::POST,
-        &format!("/api/projects/{}/factory/items/fi-1/spec", proj.id),
-        Some(json!({ "decision": "approve" })),
+        Method::PUT,
+        &format!("/api/projects/{}/vision", proj.id),
+        Some(json!({ "vision": "# Goals\nShip verified work.\n" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(f_spec["item"]["specApproval"]["state"], "approved");
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{}/autonomy", proj.id),
+        Some(json!({
+            "mode": "software_factory",
+            "limits": {
+                "dailyBudgetUsd": 25.0,
+                "specApproval": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, admitted) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/admit", proj.id),
+        Some(json!({
+            "workKey": "issue:10",
+            "title": "Spec approval real flow"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{admitted}");
+    let fi_id = admitted["id"].as_str().expect("admitted id").to_string();
+
+    let (st, tick_spec) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/tick", proj.id),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tick_spec}");
+
+    let (st, pending_item) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{}/factory/items/{fi_id}", proj.id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pending_item}");
+    assert_eq!(pending_item["stage"], "building", "{pending_item}");
+    assert_eq!(
+        pending_item["item"]["specApproval"]["state"], "pending",
+        "{pending_item}"
+    );
+
+    let (st, f_spec_changes) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/items/{fi_id}/spec", proj.id),
+        Some(json!({ "decision": "changes_requested", "feedback": "tighten scope" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{f_spec_changes}");
+    assert_eq!(
+        f_spec_changes["item"]["specApproval"]["state"],
+        "changes_requested"
+    );
 
     let (st, f_retry) = http_req(
         port,
         token,
         Method::POST,
-        &format!("/api/projects/{}/factory/items/fi-1/retry", proj.id),
+        &format!("/api/projects/{}/factory/items/{fi_id}/retry", proj.id),
         Some(json!({ "mode": "rebuild" })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "{f_retry}");
     assert_eq!(f_retry["stage"], "queued");
+
+    let (st, tick_spec_2) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/tick", proj.id),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tick_spec_2}");
+
+    let (st, f_spec) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/items/{fi_id}/spec", proj.id),
+        Some(json!({ "decision": "approve" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{f_spec}");
+    assert_eq!(f_spec["item"]["specApproval"]["state"], "approved");
 
     let (st, f_dismiss) = http_req(
         port,
         token,
         Method::POST,
-        &format!("/api/projects/{}/factory/items/fi-1/dismiss", proj.id),
+        &format!("/api/projects/{}/factory/items/{fi_id}/dismiss", proj.id),
         Some(json!({ "reason": "not needed" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(f_dismiss["stage"], "rejected");
+
+    let (st, bad_usage) = http_req(
+        port,
+        token,
+        Method::PUT,
+        "/api/usage/settings",
+        Some(json!({
+            "budgets": [{
+                "id": "b-bad",
+                "projectId": null,
+                "period": "yearly",
+                "limitUsd": -5.0,
+                "warnAtPercent": 80,
+                "enabled": true
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_usage}");
+    assert_eq!(bad_usage["error"]["code"], "invalid_usage_settings");
+
+    let (st, valid_disabled_budget) = http_req(
+        port,
+        token,
+        Method::PUT,
+        "/api/usage/settings",
+        Some(json!({
+            "budgets": [{
+                "id": "b-off",
+                "projectId": null,
+                "period": "daily",
+                "limitUsd": 0.01,
+                "warnAtPercent": 50,
+                "enabled": false
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{valid_disabled_budget}");
+    let (st, bud_resp) = http_req(port, token, Method::GET, "/api/usage/budgets", None).await;
+    assert_eq!(st, StatusCode::OK, "{bud_resp}");
+    assert_eq!(bud_resp["budgets"][0]["budget"]["id"], "b-off");
+    assert_eq!(bud_resp["budgets"][0]["budget"]["enabled"], false);
+    assert_eq!(bud_resp["budgets"][0]["state"], "ok");
 
     {
         let state_ref = srv.state();
@@ -1538,6 +1649,18 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     .await;
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(f_dig["digest"]["shipped"].as_array().map(Vec::len), Some(1));
+
+    let (st, f_state) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{}/factory", proj.id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{f_state}");
+    assert_eq!(f_state["digests"].as_array().map(Vec::len), Some(1));
+    assert_eq!(f_state["digests"][0]["id"], f_dig["id"]);
 
     srv.shutdown().await;
 

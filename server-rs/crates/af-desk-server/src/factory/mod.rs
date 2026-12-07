@@ -16,7 +16,7 @@ use af_desk_db::settings::try_read_settings_json;
 use af_desk_db::write::{GlobalFactoryCommand, new_uuid, now_iso};
 use af_factory_core::{
     BoardRunCheck, FactoryLimits, IssueRef, ItemEvent, ItemStage, LimitValidationError, LoopPhase,
-    Rejected, RevertCommit, Timestamp, WorkType, admit_issue, classify_by_labels,
+    Rejected, RevertCommit, SpecDecision, Timestamp, WorkType, admit_issue, classify_by_labels,
     merge_protected_paths_into_limits, next as next_factory_item_state,
     parse_reverted_shas_from_commit_message, parse_vision_protected_paths,
     validate_limits_for_mode,
@@ -591,6 +591,7 @@ async fn handle_project_tick_or_scout(
             .intaken_queued
             .saturating_add(report.intaken_ignored)
             .saturating_add(report.builds_started)
+            .saturating_add(report.spec_requests)
             .saturating_add(report.runs_adopted)
             .saturating_add(report.runs_completed)
             .saturating_add(report.published_prs)
@@ -1244,40 +1245,84 @@ async fn handle_factory_item_action(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let decision = body
+            let decision_raw = body
                 .get("decision")
                 .and_then(Value::as_str)
-                .unwrap_or("approve")
-                .to_string();
-            if !matches!(decision.as_str(), "approve" | "changes_requested") {
-                return Some(ctx.err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "decision must be approve or changes_requested",
-                ));
-            }
+                .unwrap_or("approve");
+            let spec_decision = match decision_raw {
+                "approve" => SpecDecision::Approve,
+                "changes_requested" | "request_changes" => SpecDecision::ChangesRequested,
+                _ => {
+                    return Some(ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "decision must be approve or changes_requested",
+                    ));
+                }
+            };
             let feedback = body
                 .get("feedback")
                 .and_then(Value::as_str)
-                .map(ToString::to_string);
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let actor = if ctx.actor.trim().is_empty() {
+                "user".to_string()
+            } else {
+                ctx.actor.trim().to_string()
+            };
+            let pid_notify = project_id.clone();
             let res = run_db(ctx.db, move |db| {
+                if let Some(row) = db.get_factory_item_state(&project_id, &item_id)? {
+                    let decided_at = now_iso();
+                    let event = ItemEvent::SpecDecided {
+                        decision: spec_decision,
+                        by: actor,
+                        feedback,
+                        decided_at: decided_at.clone(),
+                    };
+                    if let Err(rejected) = next_factory_item_state(&row.state, event.clone()) {
+                        return Err(match rejected {
+                            Rejected::SpecNotPending
+                            | Rejected::InvalidTransition { .. }
+                            | Rejected::TerminalState { .. } => af_desk_db::DbError::Conflict {
+                                code: "spec_not_pending",
+                                message: format!("Item {item_id} has no spec waiting for approval"),
+                            },
+                            other => af_desk_db::DbError::InvalidInput {
+                                code: "invalid_request",
+                                message: other.to_string(),
+                            },
+                        });
+                    }
+                    let updated =
+                        db.apply_item_event(&project_id, &row.id, row.rev, &event, &decided_at)?;
+                    return updated.to_api_json();
+                }
                 let existing = db.get_factory_item(&project_id, &item_id)?;
                 let stage = existing.get("stage").and_then(Value::as_str).unwrap_or("");
-                let spec_state = existing
-                    .get("item")
-                    .and_then(|i| i.get("specApproval"))
+                let existing_spec = existing.get("item").and_then(|i| i.get("specApproval"));
+                let spec_state = existing_spec
                     .and_then(|s| s.get("state"))
                     .and_then(Value::as_str);
-                if stage != "building" || matches!(spec_state, Some(st) if st != "pending") {
+                if stage != "building" || spec_state != Some("pending") {
                     return Err(af_desk_db::DbError::Conflict {
                         code: "spec_not_pending",
                         message: format!("Item {item_id} has no spec waiting for approval"),
                     });
                 }
-                let next_spec_state = if decision == "approve" {
-                    "approved"
-                } else {
-                    "changes_requested"
+                let prev_rounds = existing_spec
+                    .and_then(|s| s.get("rounds"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let requested_at = existing_spec
+                    .and_then(|s| s.get("requestedAt"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let (next_spec_state, next_rounds) = match spec_decision {
+                    SpecDecision::Approve => ("approved", prev_rounds),
+                    SpecDecision::ChangesRequested => {
+                        ("changes_requested", prev_rounds.saturating_add(1))
+                    }
                 };
                 db.update_factory_item_stage(
                     &project_id,
@@ -1286,16 +1331,23 @@ async fn handle_factory_item_action(
                     &json!({
                         "specApproval": {
                             "state": next_spec_state,
+                            "requestedAt": requested_at,
                             "decidedAt": now_iso(),
-                            "by": "user",
-                            "feedback": feedback
+                            "by": actor,
+                            "feedback": feedback,
+                            "rounds": next_rounds
                         }
                     }),
                 )
             })
             .await;
             Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Ok(v) => {
+                    if let Some(sup) = ctx.state.factory_supervisor() {
+                        sup.notify_project_if_tracked(&pid_notify);
+                    }
+                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             })
         }
