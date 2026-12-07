@@ -93,4 +93,110 @@ describe("Web GenUiSurface A2UI v1.0 composition, JSON Pointer binding, and reje
     render(<GenUiSurface agentName="Research & Watch" block={prevBlock} />);
     expect(screen.getByText("실시간")).toBeTruthy();
   });
+
+  it("evaluates reactive @call titles/labels and blocks submit until live @checks pass", () => {
+    const tpl = (raw: string) => raw.replaceAll("#{", "$" + "{");
+    const thenKey = `th${"en"}`;
+    const ifArgs = (condition: unknown, whenTrue: unknown, whenFalse: unknown) =>
+      Object.fromEntries([
+        ["condition", condition],
+        [thenKey, whenTrue],
+        ["else", whenFalse],
+      ]);
+    const block = normalizeServerGenUiBlock(
+      {
+        surfaceId: "surf_expr_form",
+        root: "root",
+        components: [
+          { id: "root", component: "Card", child: "col" },
+          { id: "col", component: "Column", children: ["t", "email", "btn"] },
+          {
+            id: "t",
+            component: "Text",
+            text: { "@call": "formatString", args: { value: tpl("연락처: #{/email}") } },
+          },
+          {
+            id: "email",
+            component: "TextField",
+            label: {
+              "@call": "if",
+              args: ifArgs(
+                { "@call": "email", args: { value: { "@path": "/email" } } },
+                "이메일 (유효)",
+                "이메일 (확인 필요)",
+              ),
+            },
+            value: { "@path": "/email" },
+            "@checks": [
+              {
+                condition: { "@call": "email", args: { value: { "@path": "/email" } } },
+                message: {
+                  "@call": "formatString",
+                  args: { value: tpl("올바른 이메일이 아닙니다: #{/email}") },
+                },
+              },
+            ],
+          },
+          { id: "btn", component: "Button", label: "보내기", action: { name: "genui.submit" } },
+        ],
+        dataModel: { email: "invalid" },
+      },
+      "surf_expr_form",
+    );
+
+    const onSubmitReview = vi.fn();
+    const onA2UiAction = vi.fn();
+
+    render(
+      <GenUiSurface
+        agentName="Research & Watch"
+        block={block}
+        onSubmitReview={onSubmitReview}
+        onA2UiAction={onA2UiAction}
+      />,
+    );
+
+    expect(screen.getByText("연락처: invalid")).toBeTruthy();
+    expect(screen.getByText("이메일 (확인 필요)")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "보내기" }));
+    expect(onSubmitReview).not.toHaveBeenCalled();
+    expect(onA2UiAction).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert").textContent).toBe("올바른 이메일이 아닙니다: invalid");
+
+    const input = screen.getByDisplayValue("invalid") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "sunny@example.com" } });
+
+    expect(screen.getByText("연락처: sunny@example.com")).toBeTruthy();
+    expect(screen.getByText("이메일 (유효)")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "보내기" }));
+    expect(onSubmitReview).toHaveBeenCalledWith({
+      blockId: "surf_expr_form",
+      values: { email: "sunny@example.com" },
+    });
+    expect(onA2UiAction).toHaveBeenCalledTimes(1);
+  });
+
+  it("degrades surfaces with unregistered @call or unsafe expression paths to plain text fallback", () => {
+    const badExprBlock = normalizeServerGenUiBlock(
+      {
+        surfaceId: "surf_bad_expr",
+        root: "root",
+        components: [
+          { id: "root", component: "Card", child: "col" },
+          { id: "col", component: "Column", children: ["t", "f1"] },
+          { id: "t", component: "Text", text: { "@call": "eval", args: { value: "alert(1)" } } },
+          { id: "f1", component: "TextField", label: "메모", value: { "@path": "/__proto__/x" } },
+        ],
+        dataModel: {},
+      },
+      "surf_bad_expr",
+    );
+
+    const { container } = render(<GenUiSurface agentName="Bot" block={badExprBlock} />);
+    const section = container.querySelector('[data-slot="genui-frame"]');
+    expect(section?.getAttribute("data-genui-fallback")).toBe("true");
+  });
 });

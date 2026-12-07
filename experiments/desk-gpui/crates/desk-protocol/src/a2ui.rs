@@ -3,6 +3,10 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+#[path = "a2ui_expressions.rs"]
+mod expressions;
+pub use expressions::*;
+
 use crate::genui::{
     GenUiBreakdown, GenUiBreakdownItem, GenUiField, GenUiKind, GenUiOption, GenUiPreview,
     GenUiProgressItem, GenUiTable, GenUiToggleItem, is_forbidden_submit_label, is_forbidden_title,
@@ -204,6 +208,7 @@ pub enum A2UiRejectionCode {
     InvalidComposition,
     AuthorityMimicry,
     SecretFieldForbidden,
+    InvalidExpression,
 }
 
 impl A2UiRejectionCode {
@@ -218,6 +223,7 @@ impl A2UiRejectionCode {
             Self::InvalidComposition => "invalid_composition",
             Self::AuthorityMimicry => "authority_mimicry",
             Self::SecretFieldForbidden => "secret_field_forbidden",
+            Self::InvalidExpression => "invalid_expression",
         }
     }
 }
@@ -430,12 +436,8 @@ fn set_segments(current: &Value, segments: &[String], new_value: Value) -> Value
 }
 
 /// Resolves either a `{ "@path": "/..." }` binding or a literal JSON value against `data_model`.
-pub fn resolve_bound_value<'a>(bound: &'a Value, data_model: &'a Value) -> Option<&'a Value> {
-    if let Some(pointer) = is_a2ui_path_binding(bound) {
-        resolve_json_pointer(data_model, pointer)
-    } else {
-        Some(bound)
-    }
+pub fn resolve_bound_value(bound: &Value, data_model: &Value) -> Option<Value> {
+    evaluate_a2ui_expression(bound, data_model).ok()
 }
 
 fn resolve_bound_string(bound: Option<&Value>, data_model: &Value) -> String {
@@ -445,12 +447,7 @@ fn resolve_bound_string(bound: Option<&Value>, data_model: &Value) -> String {
     let Some(resolved) = resolve_bound_value(raw, data_model) else {
         return String::new();
     };
-    match resolved {
-        Value::String(s) => s.trim().to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::Bool(b) => b.to_string(),
-        _ => String::new(),
-    }
+    coerce_a2ui_string(Some(&resolved)).trim().to_string()
 }
 
 fn resolve_bound_bool(bound: Option<&Value>, data_model: &Value) -> bool {
@@ -461,7 +458,7 @@ fn resolve_bound_bool(bound: Option<&Value>, data_model: &Value) -> bool {
         return false;
     };
     match resolved {
-        Value::Bool(b) => *b,
+        Value::Bool(b) => b,
         Value::String(s) => s.trim().eq_ignore_ascii_case("true"),
         _ => false,
     }
@@ -941,7 +938,7 @@ fn try_classify_choice_list(
                         .and_then(Value::as_str)
                         .unwrap_or(row.id.as_str());
                     if let Some(resolved) = bound.and_then(|v| resolve_bound_value(v, data_model)) {
-                        selected = match resolved {
+                        selected = match &resolved {
                             Value::Bool(b) => *b,
                             Value::String(s) => s == opt_val || s.as_str() == row.id.as_str(),
                             Value::Array(arr) => arr
@@ -1050,11 +1047,7 @@ fn try_classify_form(
                     child.props.get("value").or_else(|| child.props.get("text")),
                     data_model,
                 );
-                let required = child
-                    .props
-                    .get("required")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let required = resolve_bound_bool(child.props.get("required"), data_model);
                 if is_secret_field_hint(&child.id)
                     || is_secret_field_hint(&label)
                     || is_secret_field_hint(&placeholder)
@@ -1253,12 +1246,7 @@ fn resolve_raw_bound_string(bound: Option<&Value>, data_model: &Value) -> String
     let Some(resolved) = resolve_bound_value(raw, data_model) else {
         return String::new();
     };
-    match resolved {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        Value::Bool(b) => b.to_string(),
-        _ => String::new(),
-    }
+    coerce_a2ui_string(Some(&resolved))
 }
 
 fn try_classify_preview_card(
@@ -1933,6 +1921,18 @@ pub fn validate_and_classify_a2ui_surface(
         });
     }
 
+    for node in &surface.components {
+        if let Err(expr_err) =
+            validate_a2ui_component_props_expressions(&node.props, &surface.data_model)
+        {
+            return Err(A2UiValidationError {
+                code: A2UiRejectionCode::InvalidExpression,
+                message: expr_err.message,
+                fallback_text,
+            });
+        }
+    }
+
     if root_node.component != "Card" {
         return Err(A2UiValidationError {
             code: A2UiRejectionCode::InvalidComposition,
@@ -2034,6 +2034,44 @@ pub fn validate_and_classify_a2ui_surface(
             .to_string(),
         fallback_text,
     })
+}
+
+pub fn reevaluate_a2ui_surface(
+    surface: &A2UiSurface,
+    updated_data_model: Value,
+) -> Result<(A2UiSurface, A2UiValidatedBlock), A2UiValidationError> {
+    let components: Vec<Value> = surface
+        .components
+        .iter()
+        .map(|n| {
+            let mut m = n.props.clone();
+            m.insert("id".into(), Value::String(n.id.clone()));
+            m.insert("component".into(), Value::String(n.component.clone()));
+            if let Some(c) = &n.child {
+                m.insert("child".into(), Value::String(c.clone()));
+            }
+            if !n.children.is_empty() {
+                m.insert("children".into(), json!(n.children));
+            }
+            Value::Object(m)
+        })
+        .collect();
+    let mut raw = Map::from_iter([
+        (
+            "surfaceId".into(),
+            Value::String(surface.surface_id.clone()),
+        ),
+        ("root".into(), Value::String(surface.root.clone())),
+        ("components".into(), Value::Array(components)),
+        ("dataModel".into(), updated_data_model),
+    ]);
+    if let Some(c) = &surface.catalog_id {
+        raw.insert("catalogId".into(), Value::String(c.clone()));
+    }
+    if let Some(k) = &surface.kind_hint {
+        raw.insert("kind".into(), Value::String(k.clone()));
+    }
+    validate_and_classify_a2ui_surface(&Value::Object(raw))
 }
 
 /// Builds a canonical A2UI v1.0 downward message list for testing or round-tripping.

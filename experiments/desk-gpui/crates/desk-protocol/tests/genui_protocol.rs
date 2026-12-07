@@ -6,7 +6,11 @@ use desk_protocol::{
     A2UI_ALLOWED_COMPONENTS, A2UI_REJECTED_CATALOG_COMPONENTS, A2UI_SPEC_VERSION,
     A2UiActionPayload, DeskClient, DeskConfig, DeskError, GENUI_ALLOWED_KINDS,
     GENUI_FORBIDDEN_KINDS, GenUiBlock, GenUiKind, RealtimeClient, RealtimeNotice,
-    a2ui::{A2UI_PRIVACY_REJECTED_COMPONENTS, validate_and_classify_a2ui_surface},
+    a2ui::{
+        A2UI_MAX_EXPR_DEPTH, A2UI_PRIVACY_REJECTED_COMPONENTS, A2UiExpressionErrorCode,
+        A2UiRejectionCode, evaluate_a2ui_checks, evaluate_a2ui_expression, reevaluate_a2ui_surface,
+        validate_and_classify_a2ui_surface,
+    },
     genui::{GENUI_PRIVACY_REJECTED_KINDS, is_privacy_rejected_genui_kind},
     is_forbidden_genui_kind, is_forbidden_submit_label, is_forbidden_title, is_secret_field_hint,
     parse_bot_genui_ws_event, safe_submit_label,
@@ -743,7 +747,10 @@ async fn a2ui_v1_surface_deserialization_and_action_submit_round_trip() {
     assert!(A2UI_ALLOWED_COMPONENTS.contains(&"Breakdown"));
     assert!(A2UI_ALLOWED_COMPONENTS.contains(&"Code"));
     assert!(A2UI_ALLOWED_COMPONENTS.contains(&"Markdown"));
-    assert_eq!(A2UI_PRIVACY_REJECTED_COMPONENTS, ["Map", "Favicon", "LinkCard", "Citation"]);
+    assert_eq!(
+        A2UI_PRIVACY_REJECTED_COMPONENTS,
+        ["Map", "Favicon", "LinkCard", "Citation"]
+    );
     assert_eq!(
         A2UI_REJECTED_CATALOG_COMPONENTS,
         ["Tabs", "Modal", "Map", "Favicon", "LinkCard", "Citation"]
@@ -894,4 +901,532 @@ async fn typed_numeric_form_and_breakdown_submit_round_trip_and_privacy_guard() 
         });
         assert!(validate_and_classify_a2ui_surface(&surface).is_err());
     }
+}
+
+fn build_nested_not(depth: usize) -> Value {
+    let mut expr = json!(true);
+    for _ in 0..depth {
+        expr = json!({ "@call": "not", "args": { "value": expr } });
+    }
+    expr
+}
+
+#[test]
+fn a2ui_v1_expressions_parity_security_checks_and_reactive_reevaluation() {
+    let dm = json!({
+        "user": { "name": "Sunny", "email": "user.name+tag@example.co.kr", "count": 3 },
+        "price": 1234.5,
+        "negPrice": -42.1,
+        "krw": 12500,
+        "flag": true,
+        "empty": null,
+        "meta": { "b": 1, "a": 2 },
+        "tags": ["alpha", "beta"],
+        "ts": "2026-03-15T01:30:00+09:00",
+        "epochMs": 1773532800000i64,
+        "unicode": "가나다😀",
+        "tiny": 1e-7,
+        "negZero": -0.0
+    });
+
+    let vectors: Vec<(Value, Value)> = vec![
+        (
+            json!({"@call":"formatString","args":{"value":"Hello ${/user/name} (${tier})","tier":"Pro"}}),
+            json!("Hello Sunny (Pro)"),
+        ),
+        (
+            json!({"@call":"formatString","args":{"value":"Escaped \\${/user/name} / ${/missing} / ${/flag} / ${/negZero} / ${/tiny}"}}),
+            json!("Escaped ${/user/name} /  / true / 0 / 0.0000001"),
+        ),
+        (
+            json!({"@call":"formatString","args":{"value":"${/meta}|${/tags}"}}),
+            json!("{\"a\":2,\"b\":1}|[\"alpha\",\"beta\"]"),
+        ),
+        (
+            json!({"@call":"formatString","args":{"value":"Hi ${who}","who":{"@call":"upper","args":{"value":{"@path":"/user/name"}}}}}),
+            json!("Hi SUNNY"),
+        ),
+        (
+            json!({"@call":"formatNumber","args":{"value":1234.565,"decimals":2}}),
+            json!("1,234.57"),
+        ),
+        (
+            json!({"@call":"formatNumber","args":{"value":1234.5,"decimals":0,"grouping":false}}),
+            json!("1235"),
+        ),
+        (
+            json!({"@call":"formatNumber","args":{"value":-0.001,"decimals":2}}),
+            json!("0.00"),
+        ),
+        (
+            json!({"@call":"formatNumber","args":{"value":1000000}}),
+            json!("1,000,000"),
+        ),
+        (
+            json!({"@call":"formatCurrency","args":{"value":{"@path":"/price"},"currency":"USD"}}),
+            json!("$1,234.50"),
+        ),
+        (
+            json!({"@call":"formatCurrency","args":{"value":{"@path":"/krw"},"currency":"KRW"}}),
+            json!("₩12,500"),
+        ),
+        (
+            json!({"@call":"formatCurrency","args":{"value":99.9,"currency":"EUR"}}),
+            json!("€99.90"),
+        ),
+        (
+            json!({"@call":"formatCurrency","args":{"value":10,"currency":"GBP"}}),
+            json!("£10.00"),
+        ),
+        (
+            json!({"@call":"formatCurrency","args":{"value":500,"currency":"JPY"}}),
+            json!("¥500"),
+        ),
+        (
+            json!({"@call":"formatCurrency","args":{"value":{"@path":"/negPrice"},"currency":"USD"}}),
+            json!("-$42.10"),
+        ),
+        (
+            json!({"@call":"formatCurrency","args":{"value":12.345,"currency":"CAD","decimals":2}}),
+            json!("CAD 12.35"),
+        ),
+        (
+            json!({"@call":"formatDate","args":{"value":"2026-03-15"}}),
+            json!("2026-03-15"),
+        ),
+        (
+            json!({"@call":"formatDate","args":{"value":{"@path":"/ts"},"format":"datetime"}}),
+            json!("2026-03-14 16:30"),
+        ),
+        (
+            json!({"@call":"formatDate","args":{"value":"2024-02-29T23:59:59Z","format":"iso"}}),
+            json!("2024-02-29T23:59:59Z"),
+        ),
+        (
+            json!({"@call":"formatDate","args":{"value":{"@path":"/epochMs"},"format":"yyyy/MM/dd 100%"}}),
+            json!("2026/03/15 100%"),
+        ),
+        (
+            json!({"@call":"formatDate","args":{"value":"2026-03-15T08:05:09Z","format":"time"}}),
+            json!("08:05"),
+        ),
+        (
+            json!({"@call":"upper","args":{"value":"abc-123"}}),
+            json!("ABC-123"),
+        ),
+        (
+            json!({"@call":"lower","args":{"value":"AbC"}}),
+            json!("abc"),
+        ),
+        (
+            json!({"@call":"trim","args":{"value":"  hello  "}}),
+            json!("hello"),
+        ),
+        (
+            json!({"@call":"pluralize","args":{"count":0,"zero":"none","one":"{count} item","other":"{count} items"}}),
+            json!("none"),
+        ),
+        (
+            json!({"@call":"pluralize","args":{"count":1,"zero":"none","one":"{count} item","other":"{count} items"}}),
+            json!("1 item"),
+        ),
+        (
+            json!({"@call":"pluralize","args":{"count":{"@path":"/user/count"},"one":"{count} item","other":"{count} items"}}),
+            json!("3 items"),
+        ),
+        (
+            json!({"@call":"required","args":{"value":" ok "}}),
+            json!(true),
+        ),
+        (
+            json!({"@call":"required","args":{"value":"   "}}),
+            json!(false),
+        ),
+        (json!({"@call":"required","args":{"value":0}}), json!(true)),
+        (
+            json!({"@call":"required","args":{"value":false}}),
+            json!(false),
+        ),
+        (
+            json!({"@call":"required","args":{"value":{"@path":"/empty"}}}),
+            json!(false),
+        ),
+        (
+            json!({"@call":"required","args":{"value":{"@path":"/tags"}}}),
+            json!(true),
+        ),
+        (
+            json!({"@call":"length","args":{"value":{"@path":"/unicode"},"min":4,"max":4}}),
+            json!(true),
+        ),
+        (
+            json!({"@call":"length","args":{"value":{"@path":"/tags"},"min":2,"max":3}}),
+            json!(true),
+        ),
+        (
+            json!({"@call":"length","args":{"value":{"@path":"/empty"},"min":1}}),
+            json!(false),
+        ),
+        (
+            json!({"@call":"regex","args":{"value":"order_42","pattern":"^[a-z0-9_]+$"}}),
+            json!(true),
+        ),
+        (
+            json!({"@call":"regex","args":{"value":"Order!","pattern":"^[a-z0-9_]+$"}}),
+            json!(false),
+        ),
+        (
+            json!({"@call":"regex","args":{"value":"foo","pattern":"^(foo|bar)?$"}}),
+            json!(true),
+        ),
+        (
+            json!({"@call":"regex","args":{"value":"\\1","pattern":"^\\\\1$"}}),
+            json!(true),
+        ),
+        (
+            json!({"@call":"email","args":{"value":{"@path":"/user/email"}}}),
+            json!(true),
+        ),
+        (
+            json!({"@call":"email","args":{"value":"a..b@example.com"}}),
+            json!(false),
+        ),
+        (
+            json!({"@call":"email","args":{"value":".lead@example.com"}}),
+            json!(false),
+        ),
+        (
+            json!({"@call":"numeric","args":{"value":" 42.5 ","min":10,"max":50}}),
+            json!(true),
+        ),
+        (
+            json!({"@call":"numeric","args":{"value":"42.5","integer":true}}),
+            json!(false),
+        ),
+        (
+            json!({"@call":"numeric","args":{"value":42,"integer":true,"min":42,"max":42}}),
+            json!(true),
+        ),
+        (
+            json!({"@call":"numeric","args":{"value":"abc"}}),
+            json!(false),
+        ),
+        (
+            json!({"@call":"and","args":{"values":[true,{"@call":"gt","args":{"a":5,"b":3}}]}}),
+            json!(true),
+        ),
+        (
+            json!({"@call":"or","args":{"values":[false,{"@call":"lte","args":{"left":3,"right":3}}]}}),
+            json!(true),
+        ),
+        (json!({"@call":"not","args":{"value":false}}), json!(true)),
+        (json!({"@call":"eq","args":{"a":1,"b":1.0}}), json!(true)),
+        (
+            json!({"@call":"eq","args":{"left":{"b":1,"a":2},"right":{"a":2,"b":1}}}),
+            json!(true),
+        ),
+        (
+            json!({"@call":"eq","args":{"a":{"@path":"/missing"},"b":null}}),
+            json!(true),
+        ),
+        (json!({"@call":"neq","args":{"a":1,"b":"1"}}), json!(true)),
+        (json!({"@call":"gt","args":{"a":10,"b":2}}), json!(true)),
+        (json!({"@call":"gte","args":{"a":2,"b":2}}), json!(true)),
+        (json!({"@call":"lt","args":{"a":1,"b":2}}), json!(true)),
+        (json!({"@call":"lte","args":{"a":3,"b":2}}), json!(false)),
+        (
+            json!({"@call":"if","args":{"condition":{"@call":"gt","args":{"a":{"@path":"/user/count"},"b":2}},"then":"many","else":"few"}}),
+            json!("many"),
+        ),
+        (
+            json!({"@call":"if","args":{"condition":false,"then":"yes"}}),
+            json!(null),
+        ),
+    ];
+
+    for (expr, expected) in vectors {
+        let actual =
+            evaluate_a2ui_expression(&expr, &dm).unwrap_or_else(|e| panic!("failed {expr}: {e:?}"));
+        assert_eq!(actual, expected, "mismatch for {expr}");
+    }
+
+    assert_eq!(A2UI_MAX_EXPR_DEPTH, 8);
+    assert_eq!(
+        evaluate_a2ui_expression(&build_nested_not(8), &dm).unwrap(),
+        json!(true)
+    );
+
+    let bad_vectors: Vec<(Value, A2UiExpressionErrorCode)> = vec![
+        (
+            json!({"@call":"eval","args":{"value":"1+1"}}),
+            A2UiExpressionErrorCode::UnregisteredFunction,
+        ),
+        (
+            json!({"@call":"fetch","args":{"value":"https://example.com"}}),
+            A2UiExpressionErrorCode::UnregisteredFunction,
+        ),
+        (
+            json!({"@call":"require","args":{"value":"fs"}}),
+            A2UiExpressionErrorCode::UnregisteredFunction,
+        ),
+        (
+            json!({"@call":"constructor","args":{}}),
+            A2UiExpressionErrorCode::UnregisteredFunction,
+        ),
+        (
+            json!({"@call":"__proto__","args":{}}),
+            A2UiExpressionErrorCode::UnregisteredFunction,
+        ),
+        (
+            json!({"@call":"","args":{}}),
+            A2UiExpressionErrorCode::UnregisteredFunction,
+        ),
+        (
+            json!({"@path":"/__proto__/polluted"}),
+            A2UiExpressionErrorCode::UnsafePath,
+        ),
+        (
+            json!({"@path":"/a/constructor/b"}),
+            A2UiExpressionErrorCode::UnsafePath,
+        ),
+        (
+            json!({"@path":"/prototype/x"}),
+            A2UiExpressionErrorCode::UnsafePath,
+        ),
+        (
+            json!({"@call":"formatString","args":{"__proto__":{"polluted":true}}}),
+            A2UiExpressionErrorCode::UnsafePath,
+        ),
+        (
+            json!({"@call":"formatString","args":{"value":"${/__proto__/x}"}}),
+            A2UiExpressionErrorCode::UnsafePath,
+        ),
+        (
+            json!({"@call":"formatString","args":{"value":"${constructor}"}}),
+            A2UiExpressionErrorCode::UnsafePath,
+        ),
+        (
+            json!({"@call":"if","args":{"condition":true,"then":"ok","else":{"@call":"eval","args":{}}}}),
+            A2UiExpressionErrorCode::UnregisteredFunction,
+        ),
+        (
+            json!({"@call":"if","args":{"condition":true,"then":"ok","else":{"@call":"formatString","args":{"value":"${/__proto__/x}"}}}}),
+            A2UiExpressionErrorCode::UnsafePath,
+        ),
+        (build_nested_not(9), A2UiExpressionErrorCode::DepthExceeded),
+        (
+            json!({"@path":"/user/name","@call":"upper"}),
+            A2UiExpressionErrorCode::InvalidExpression,
+        ),
+        (
+            json!({"@call":"regex","args":{"value":"aaaaaaaaaaaaaaaaaaaaaaaaaaaa!","pattern":"(a+)+$"}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"regex","args":{"value":"aaaaaaaaaaaaaaaaaaaaaaaaaaaa!","pattern":"([a-z]+)*b"}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"regex","args":{"value":"aaaaaaaaaaaaaaaaaaaaaaaaaaaa!","pattern":"(a|aa)+$"}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"regex","args":{"value":"aaaa","pattern":"(a{2,5}){2,5}"}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"regex","args":{"value":"aaaa","pattern":"a{99}"}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"regex","args":{"value":"aaaa","pattern":"a{5,2}"}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"regex","args":{"value":"aa","pattern":"(a)\\1"}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"regex","args":{"value":"ab","pattern":"(?=a)ab"}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"regex","args":{"value":"a","pattern":"[]"}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"regex","args":{"value":"a","pattern":"a++"}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"regex","args":{"value":"a","pattern":"a+?"}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"regex","args":{"value":"a","pattern":"a".repeat(129)}}),
+            A2UiExpressionErrorCode::SizeLimitExceeded,
+        ),
+        (
+            json!({"@call":"regex","args":{"value":"a".repeat(513),"pattern":"^a+$"}}),
+            A2UiExpressionErrorCode::SizeLimitExceeded,
+        ),
+        (
+            json!({"@call":"upper","args":{"value":"a".repeat(4097)}}),
+            A2UiExpressionErrorCode::SizeLimitExceeded,
+        ),
+        (
+            json!({"@call":"formatString","args":{"value":"${/a}".repeat(65)}}),
+            A2UiExpressionErrorCode::SizeLimitExceeded,
+        ),
+        (
+            json!({"@call":"formatNumber","args":{"value":2e15}}),
+            A2UiExpressionErrorCode::SizeLimitExceeded,
+        ),
+        (
+            json!({"@call":"formatDate","args":{"value":"2026-02-30"}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"formatCurrency","args":{"value":10,"currency":"usd"}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"formatNumber","args":{"value":10,"decimals":null}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"length","args":{"value":"abc","min":5,"max":2}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"numeric","args":{"value":5,"min":10,"max":2}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"and","args":{"values":[false,123]}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"if","args":{"condition":"not-bool","then":1}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+        (
+            json!({"@call":"upper","args":{"value":"hi","extra":true}}),
+            A2UiExpressionErrorCode::InvalidArgs,
+        ),
+    ];
+
+    for (expr, expected_code) in bad_vectors {
+        let err = evaluate_a2ui_expression(&expr, &dm)
+            .expect_err(&format!("expected failure for {expr}"));
+        assert_eq!(err.code, expected_code, "wrong error code for {expr}");
+    }
+
+    let too_many_checks = Value::Array(
+        (0..33)
+            .map(|_| json!({"condition":true,"message":"m"}))
+            .collect(),
+    );
+    assert_eq!(
+        evaluate_a2ui_checks(Some(&too_many_checks), &dm)
+            .unwrap_err()
+            .code,
+        A2UiExpressionErrorCode::SizeLimitExceeded
+    );
+
+    let computed_approve = validate_and_classify_a2ui_surface(&json!({
+        "surfaceId": "expr_spoof_btn",
+        "root": "root",
+        "components": [
+            { "id": "root", "component": "Card", "child": "col" },
+            { "id": "col", "component": "Column", "children": ["t", "f1", "btn"] },
+            { "id": "t", "component": "Text", "text": "가게 정보" },
+            { "id": "f1", "component": "TextField", "label": "이름", "value": { "@path": "/name" } },
+            { "id": "btn", "component": "Button", "label": { "@call": "upper", "args": { "value": "approve" } }, "action": { "name": "submit" } }
+        ],
+        "dataModel": { "name": "써니" }
+    }));
+    assert_eq!(
+        computed_approve.unwrap_err().code,
+        A2UiRejectionCode::AuthorityMimicry
+    );
+
+    let computed_secret = validate_and_classify_a2ui_surface(&json!({
+        "surfaceId": "expr_secret_field",
+        "root": "root",
+        "components": [
+            { "id": "root", "component": "Card", "child": "col" },
+            { "id": "col", "component": "Column", "children": ["t", "f1"] },
+            { "id": "t", "component": "Text", "text": "입력" },
+            { "id": "f1", "component": "TextField", "label": { "@call": "formatString", "args": { "value": "${/lbl}" } }, "value": { "@path": "/v" } }
+        ],
+        "dataModel": { "lbl": "비밀번호", "v": "" }
+    }));
+    assert_eq!(
+        computed_secret.unwrap_err().code,
+        A2UiRejectionCode::SecretFieldForbidden
+    );
+
+    let bad_expr_surface = validate_and_classify_a2ui_surface(&json!({
+        "surfaceId": "expr_invalid",
+        "root": "root",
+        "components": [
+            { "id": "root", "component": "Card", "child": "col" },
+            { "id": "col", "component": "Column", "children": ["t", "f1"] },
+            { "id": "t", "component": "Text", "text": { "@call": "eval", "args": { "value": "1" } } },
+            { "id": "f1", "component": "TextField", "label": "메모", "value": { "@path": "/m" } }
+        ],
+        "dataModel": { "m": "" }
+    }));
+    assert_eq!(
+        bad_expr_surface.unwrap_err().code,
+        A2UiRejectionCode::InvalidExpression
+    );
+
+    let (surface, block) = validate_and_classify_a2ui_surface(&json!({
+        "surfaceId": "expr_reactive",
+        "root": "root",
+        "components": [
+            { "id": "root", "component": "Card", "child": "col" },
+            { "id": "col", "component": "Column", "children": ["t", "email", "btn"] },
+            { "id": "t", "component": "Text", "text": { "@call": "formatString", "args": { "value": "주문: ${/shop}" } } },
+            {
+                "id": "email",
+                "component": "TextField",
+                "label": "이메일",
+                "value": { "@path": "/email" },
+                "@checks": [
+                    {
+                        "condition": { "@call": "email", "args": { "value": { "@path": "/email" } } },
+                        "message": { "@call": "formatString", "args": { "value": "잘못된 이메일: ${/email}" } }
+                    }
+                ]
+            },
+            { "id": "btn", "component": "Button", "label": "보내기", "action": { "name": "submit" } }
+        ],
+        "dataModel": { "shop": "써니", "email": "bad" }
+    }))
+    .unwrap();
+    assert_eq!(block.title, "주문: 써니");
+    let chk_fail = evaluate_a2ui_checks(
+        surface.components[3].props.get("@checks"),
+        &surface.data_model,
+    )
+    .unwrap();
+    assert!(!chk_fail.valid);
+    assert_eq!(chk_fail.failures[0].message, "잘못된 이메일: bad");
+
+    let (updated_surface, updated_block) = reevaluate_a2ui_surface(
+        &surface,
+        json!({ "shop": "베이커리", "email": "ok@example.com" }),
+    )
+    .unwrap();
+    assert_eq!(updated_block.title, "주문: 베이커리");
+    let chk_pass = evaluate_a2ui_checks(
+        updated_surface.components[3].props.get("@checks"),
+        &updated_surface.data_model,
+    )
+    .unwrap();
+    assert!(chk_pass.valid);
+    assert!(chk_pass.failures.is_empty());
 }
