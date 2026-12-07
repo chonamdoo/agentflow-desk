@@ -80,6 +80,8 @@ dependencies = [
 name = "af-desk-tools"
 version = "0.1.0"
 dependencies = [
+ "af-journey-runner",
+ "af-leader-mcp",
  "af-protocol",
  "af-redact",
  "af-review-gate",

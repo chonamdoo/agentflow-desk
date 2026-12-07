@@ -11,16 +11,17 @@ const MAX_VERSION_PART_DIGITS: usize = 9;
 const WINDOWS_RESERVED_STEMS: &[&str] = &["con", "prn", "aux", "nul"];
 
 fn is_windows_reserved(segment: &str) -> bool {
-    let stem = segment
-        .split('.')
-        .next()
-        .unwrap_or(segment)
-        .to_ascii_lowercase();
-    let numbered = |prefix: &str| {
-        stem.strip_prefix(prefix)
-            .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
-    };
-    WINDOWS_RESERVED_STEMS.contains(&stem.as_str()) || numbered("com") || numbered("lpt")
+    let stem = segment.split('.').next().unwrap_or(segment);
+    if WINDOWS_RESERVED_STEMS
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    bytes.len() == 4
+        && (bytes[..3].eq_ignore_ascii_case(b"com") || bytes[..3].eq_ignore_ascii_case(b"lpt"))
+        && matches!(bytes[3], b'1'..=b'9')
 }
 
 /// Returns true for a segment made only of ASCII letters, digits, `.`, `_` and `-` that is not hidden,
@@ -56,18 +57,28 @@ pub fn validate_rel_path(path: &str) -> Result<(), SkillBundleError> {
     if path.is_empty() || path.len() > MAX_PATH_BYTES {
         return reject("Path is empty or too long");
     }
-    let segments: Vec<&str> = path.split('/').collect();
-    if let Some(bad) = segments.iter().find(|seg| !is_safe_segment(seg)) {
-        return reject(&format!("Unsafe or hidden path segment '{bad}'"));
+    let mut segments = path.split('/');
+    let Some(first) = segments.next() else {
+        return reject("Path is empty or too long");
+    };
+    if !is_safe_segment(first) {
+        return reject(&format!("Unsafe or hidden path segment '{first}'"));
     }
-    if segments.len() == 1 {
-        return if is_allowed_top_entry(segments[0], false) {
+    let mut has_more = false;
+    for seg in segments {
+        has_more = true;
+        if !is_safe_segment(seg) {
+            return reject(&format!("Unsafe or hidden path segment '{seg}'"));
+        }
+    }
+    if !has_more {
+        return if is_allowed_top_entry(first, false) {
             Ok(())
         } else {
             reject("Only SKILL.md and manifest.yaml may sit at the skill root")
         };
     }
-    if !ALLOWED_TOP_DIRS.contains(&segments[0]) {
+    if !ALLOWED_TOP_DIRS.contains(&first) {
         return reject("Top-level directory must be references, scripts or assets");
     }
     Ok(())

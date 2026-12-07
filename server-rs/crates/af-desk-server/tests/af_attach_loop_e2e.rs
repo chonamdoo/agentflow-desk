@@ -671,8 +671,11 @@ async fn invoker_start_with_host_on_kit_without_afdesk2_fails_closed_without_ret
     fx.af.knob("kit_caps", "afdesk/1");
     let repo = fx.create_git_repo("repo-kit");
 
-    let res = fx.route_start(&repo, "c-kit").await;
+    let (st, res) = fx.route_start_raw(&repo, "c-kit", json!({})).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{res}");
     assert_eq!(res["code"], 78, "{res}");
+    assert_eq!(res["diagnostic"]["code"], "kit_too_old", "{res}");
+    assert_eq!(res["diagnostic"]["exitCode"], 78, "{res}");
     assert!(
         res["stderr"]
             .as_str()

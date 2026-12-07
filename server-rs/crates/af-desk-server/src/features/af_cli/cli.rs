@@ -35,6 +35,7 @@ const AF_LONG_WRITE_TIMEOUT: Duration = Duration::from_secs(600);
 const AF_KILL_GRACE: Duration = Duration::from_secs(2);
 
 static AF_CALLS_LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static AF_INCIDENTS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static DESK_HOST_IDS: OnceLock<Mutex<HashMap<(PathBuf, PathBuf), String>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,30 +283,7 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let mut store = read_incidents_store(ctx.data_dir);
-        let id = body
-            .get("id")
-            .or_else(|| body.get("draftId"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(new_uuid);
-        let record = json!({
-            "id": id,
-            "action": action,
-            "updatedAt": now_iso(),
-            "data": body,
-        });
-        if action == "tracking" {
-            let mut tracking = read_json_object(&ctx.data_dir.join("af-incidents-tracking.json"));
-            if let Some(obj) = tracking.as_object_mut() {
-                obj.insert(id.clone(), record.clone());
-            }
-            let _ = write_json_atomic(&ctx.data_dir.join("af-incidents-tracking.json"), &tracking);
-        }
-        if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
-            drafts.insert(id.clone(), record.clone());
-        }
-        let _ = write_json_atomic(&ctx.data_dir.join("af-incidents.json"), &store);
+        let (id, record) = record_incident_action(ctx.data_dir, action, &body);
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true, "id": id, "record": record }),
@@ -509,6 +487,18 @@ pub async fn handle(
                 .await;
             }
             return Some(af_result_response_with_extra(out, Some(&reg), ctx));
+        }
+        if op == "start" {
+            return Some(match res {
+                Ok(out) => af_start_result_response(&out, ctx),
+                Err(err) => json_error_opts(
+                    StatusCode::BAD_GATEWAY,
+                    err.code,
+                    &err.message,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+            });
         }
         return Some(af_result_response(res, ctx));
     }
@@ -2205,6 +2195,139 @@ fn af_result_response_with_extra(
     json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
+fn parse_stdout_refusal_json(stdout: &str) -> Option<Value> {
+    stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .find_map(|line| {
+            serde_json::from_str::<Value>(line)
+                .ok()
+                .filter(|v| v.get("refused").and_then(Value::as_str).is_some())
+        })
+}
+
+fn extract_stderr_prefixed_refusal(stderr: &str, code: &str) -> Option<Option<String>> {
+    let prefix = format!("{code}:");
+    stderr.lines().rev().find_map(|line| {
+        let trimmed = line.trim();
+        let body = trimmed
+            .strip_prefix("af:")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        body.strip_prefix(&prefix).map(|rest| {
+            let msg = rest.trim();
+            if msg.is_empty() {
+                None
+            } else {
+                Some(msg.to_string())
+            }
+        })
+    })
+}
+
+fn classify_af_start_refusal(out: &AfInvokeResult) -> Option<(StatusCode, Value)> {
+    if out.timed_out || is_secret_start_refusal(out.code, &out.stdout) {
+        return None;
+    }
+    let exit_code = out.code?;
+    let stdout_json = parse_stdout_refusal_json(&out.stdout);
+    let stdout_code = stdout_json
+        .as_ref()
+        .and_then(|v| v.get("refused").and_then(Value::as_str));
+    let stdout_msg = stdout_json
+        .as_ref()
+        .and_then(|v| v.get("message").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    match exit_code {
+        2 => {
+            let stderr_match = extract_stderr_prefixed_refusal(&out.stderr, "composition_invalid");
+            if stdout_code != Some("composition_invalid") && stderr_match.is_none() {
+                return None;
+            }
+            let message = stdout_msg
+                .or_else(|| stderr_match.flatten())
+                .unwrap_or_else(|| "Custom composition validation failed".to_string());
+            let mut diag = json!({
+                "code": "composition_invalid",
+                "exitCode": 2,
+                "message": message,
+            });
+            if let Some(errors) = stdout_json
+                .as_ref()
+                .and_then(|v| v.get("errors"))
+                .filter(|e| e.is_array())
+                && let Some(obj) = diag.as_object_mut()
+            {
+                obj.insert("errors".to_string(), errors.clone());
+            }
+            Some((StatusCode::UNPROCESSABLE_ENTITY, diag))
+        }
+        78 => {
+            for (refusal_code, default_msg) in [
+                (
+                    "kit_upgrade_blocked",
+                    "Project kit upgrade is blocked by active runs",
+                ),
+                (
+                    "kit_too_old",
+                    "Project kit version is too old for this workflow",
+                ),
+            ] {
+                let stderr_match = extract_stderr_prefixed_refusal(&out.stderr, refusal_code);
+                if stdout_code == Some(refusal_code) || stderr_match.is_some() {
+                    let message = stdout_msg
+                        .or_else(|| stderr_match.flatten())
+                        .unwrap_or_else(|| default_msg.to_string());
+                    return Some((
+                        StatusCode::CONFLICT,
+                        json!({
+                            "code": refusal_code,
+                            "exitCode": 78,
+                            "message": message,
+                        }),
+                    ));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn af_start_result_payload(out: &AfInvokeResult) -> (StatusCode, Value) {
+    let mut payload = json!({
+        "code": out.code,
+        "stdout": out.stdout,
+        "stderr": out.stderr,
+        "timedOut": out.timed_out,
+    });
+    if let Some((status, diagnostic)) = classify_af_start_refusal(out) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("diagnostic".to_string(), diagnostic);
+        }
+        return (status, payload);
+    }
+    let status = if out.timed_out {
+        StatusCode::GATEWAY_TIMEOUT
+    } else {
+        StatusCode::OK
+    };
+    (status, payload)
+}
+
+fn af_start_result_response(
+    out: &AfInvokeResult,
+    ctx: &Batch2Context<'_>,
+) -> Response<Full<Bytes>> {
+    let (status, payload) = af_start_result_payload(out);
+    json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
+}
+
 fn af_result_response(
     res: Result<AfInvokeResult, AfInvokeError>,
     ctx: &Batch2Context<'_>,
@@ -2247,13 +2370,216 @@ fn read_json_object(path: &Path) -> Value {
     json!({})
 }
 
+fn non_empty_json_str(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn incident_entry_id(val: &Value) -> Option<&str> {
+    non_empty_json_str(val.get("id"))
+        .or_else(|| non_empty_json_str(val.get("draftId")))
+        .or_else(|| non_empty_json_str(val.get("draft_id")))
+}
+
+fn merge_incident_data(existing_record: Option<&Value>, body: &Value) -> Value {
+    let mut merged = serde_json::Map::new();
+    if let Some(existing_data) = existing_record
+        .and_then(|r| r.get("data"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in existing_data {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(rec) = existing_record.and_then(Value::as_object) {
+        for key in [
+            "summary",
+            "title",
+            "description",
+            "body",
+            "target",
+            "projectId",
+        ] {
+            if non_empty_json_str(merged.get(key)).is_none()
+                && let Some(val) = non_empty_json_str(rec.get(key))
+            {
+                merged.insert(key.to_string(), json!(val));
+            }
+        }
+    }
+    if let Some(incoming) = body.as_object() {
+        for (k, v) in incoming {
+            if v.is_null() && merged.contains_key(k) {
+                continue;
+            }
+            if matches!(
+                k.as_str(),
+                "summary" | "title" | "description" | "body" | "target"
+            ) && v.as_str().is_some_and(|s| s.trim().is_empty())
+                && non_empty_json_str(merged.get(k)).is_some()
+            {
+                continue;
+            }
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(merged)
+}
+
+fn build_incident_record(
+    id: &str,
+    action: &str,
+    body: &Value,
+    existing_record: Option<&Value>,
+    now: &str,
+) -> Value {
+    let data = merge_incident_data(existing_record, body);
+    let created_at = existing_record
+        .and_then(|r| {
+            non_empty_json_str(r.get("createdAt"))
+                .or_else(|| non_empty_json_str(r.get("updatedAt")))
+        })
+        .unwrap_or(now)
+        .to_string();
+    let mut history = existing_record
+        .and_then(|r| r.get("history"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut seeded = Vec::new();
+            if let Some(prev) = existing_record
+                && let Some(prev_action) = non_empty_json_str(prev.get("action"))
+            {
+                seeded.push(json!({
+                    "action": prev_action,
+                    "updatedAt": non_empty_json_str(prev.get("updatedAt")).unwrap_or(now),
+                    "data": prev.get("data").cloned().unwrap_or_else(|| json!({})),
+                }));
+            }
+            seeded
+        });
+    history.push(json!({
+        "action": action,
+        "updatedAt": now,
+        "data": body,
+    }));
+    if history.len() > 64 {
+        let excess = history.len() - 64;
+        history.drain(..excess);
+    }
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".to_string(), json!(id));
+    obj.insert("action".to_string(), json!(action));
+    obj.insert("createdAt".to_string(), json!(created_at));
+    obj.insert("updatedAt".to_string(), json!(now));
+    if let Some(summary) = non_empty_json_str(data.get("summary")) {
+        obj.insert("summary".to_string(), json!(summary));
+    }
+    if let Some(title) = non_empty_json_str(data.get("title")) {
+        obj.insert("title".to_string(), json!(title));
+    }
+    obj.insert("data".to_string(), data);
+    obj.insert("history".to_string(), Value::Array(history));
+    Value::Object(obj)
+}
+
+fn upsert_incident_list_entry(incidents: &mut Vec<Value>, id: &str, record: &Value) {
+    if let Some(pos) = incidents
+        .iter()
+        .position(|item| incident_entry_id(item) == Some(id))
+    {
+        incidents[pos] = record.clone();
+    } else {
+        incidents.push(record.clone());
+    }
+}
+
+fn normalize_incidents_store(mut val: Value) -> Value {
+    let Some(obj) = val.as_object_mut() else {
+        return json!({ "incidents": [], "drafts": {} });
+    };
+    if !obj.get("drafts").is_some_and(Value::is_object) {
+        obj.insert("drafts".to_string(), json!({}));
+    }
+    if !obj.get("incidents").is_some_and(Value::is_array) {
+        obj.insert("incidents".to_string(), json!([]));
+    }
+    let draft_entries: Vec<(String, Value)> = obj
+        .get("drafts")
+        .and_then(Value::as_object)
+        .map(|drafts| drafts.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    if let Some(incidents) = obj.get_mut("incidents").and_then(Value::as_array_mut) {
+        for (draft_id, draft_val) in draft_entries {
+            if !incidents
+                .iter()
+                .any(|item| incident_entry_id(item) == Some(draft_id.as_str()))
+            {
+                incidents.push(draft_val);
+            }
+        }
+    }
+    val
+}
+
+fn record_incident_action(data_dir: &Path, action: &str, body: &Value) -> (String, Value) {
+    let _guard = AF_INCIDENTS_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut store = read_incidents_store(data_dir);
+    let id = incident_entry_id(body)
+        .map(ToString::to_string)
+        .unwrap_or_else(new_uuid);
+    let existing_from_drafts = store.get("drafts").and_then(|d| d.get(&id)).cloned();
+    let existing_from_incidents =
+        store
+            .get("incidents")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| incident_entry_id(item) == Some(id.as_str()))
+                    .cloned()
+            });
+    let mut tracking = if action == "tracking" {
+        Some(read_json_object(
+            &data_dir.join("af-incidents-tracking.json"),
+        ))
+    } else {
+        None
+    };
+    let existing_from_tracking = tracking.as_ref().and_then(|t| t.get(&id)).cloned();
+    let existing = existing_from_drafts
+        .or(existing_from_incidents)
+        .or(existing_from_tracking);
+    let now = now_iso();
+    let record = build_incident_record(&id, action, body, existing.as_ref(), &now);
+    if let Some(ref mut trk) = tracking {
+        if let Some(obj) = trk.as_object_mut() {
+            obj.insert(id.clone(), record.clone());
+        }
+        let _ = write_json_atomic(&data_dir.join("af-incidents-tracking.json"), trk);
+    }
+    if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
+        drafts.insert(id.clone(), record.clone());
+    }
+    if let Some(incidents) = store.get_mut("incidents").and_then(Value::as_array_mut) {
+        upsert_incident_list_entry(incidents, &id, &record);
+    }
+    let _ = write_json_atomic(&data_dir.join("af-incidents.json"), &store);
+    (id, record)
+}
+
 fn read_incidents_store(data_dir: &Path) -> Value {
     let path = data_dir.join("af-incidents.json");
     if let Ok(raw) = fs::read_to_string(path)
         && let Ok(val) = serde_json::from_str::<Value>(&raw)
         && val.is_object()
     {
-        return val;
+        return normalize_incidents_store(val);
     }
     json!({ "incidents": [], "drafts": {} })
 }
@@ -2917,5 +3243,230 @@ mod tests {
         assert_eq!(resolved, claude_bin);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classify_af_start_refusal_maps_structured_contract_and_preserves_other_failures() {
+        let make = |code: Option<i32>, stdout: &str, stderr: &str, timed_out: bool| {
+            super::AfInvokeResult {
+                code,
+                stdout: stdout.to_string(),
+                stderr: stderr.to_string(),
+                timed_out,
+                exe: "/usr/local/bin/af".to_string(),
+            }
+        };
+
+        let (comp_status, comp_body) = super::af_start_result_payload(&make(
+            Some(2),
+            r#"{"refused":"composition_invalid","message":"graph invalid","errors":[{"code":"V14","path":"nodes.work.rounds_max","message":"rounds_max 11 is outside 1..10"}]}"#,
+            "af: composition_invalid: graph invalid\n",
+            false,
+        ));
+        assert_eq!(comp_status, http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(comp_body["code"], 2);
+        assert_eq!(comp_body["timedOut"], false);
+        assert_eq!(
+            comp_body["stderr"],
+            "af: composition_invalid: graph invalid\n"
+        );
+        let comp_diag = &comp_body["diagnostic"];
+        assert_eq!(comp_diag["code"], "composition_invalid");
+        assert_eq!(comp_diag["exitCode"], 2);
+        assert_eq!(comp_diag["message"], "graph invalid");
+        assert_eq!(comp_diag["errors"][0]["code"], "V14");
+
+        let (old_status, old_body) = super::af_start_result_payload(&make(
+            Some(78),
+            r#"{"refused":"kit_too_old","message":"custom flow requires afdesk/5"}"#,
+            "af: kit_too_old: custom flow requires afdesk/5\n",
+            false,
+        ));
+        assert_eq!(old_status, http::StatusCode::CONFLICT);
+        assert_eq!(old_body["code"], 78);
+        let old_diag = &old_body["diagnostic"];
+        assert_eq!(old_diag["code"], "kit_too_old");
+        assert_eq!(old_diag["exitCode"], 78);
+        assert_eq!(old_diag["message"], "custom flow requires afdesk/5");
+
+        let (blocked_status, blocked_body) = super::af_start_result_payload(&make(
+            Some(78),
+            "",
+            "af: kit_upgrade_blocked: project has 1 unfinished run(s) running an older kit (run-1)\n",
+            false,
+        ));
+        assert_eq!(blocked_status, http::StatusCode::CONFLICT);
+        assert_eq!(blocked_body["code"], 78);
+        assert_eq!(blocked_body["stdout"], "");
+        assert_eq!(
+            blocked_body["stderr"],
+            "af: kit_upgrade_blocked: project has 1 unfinished run(s) running an older kit (run-1)\n"
+        );
+        let blocked_diag = &blocked_body["diagnostic"];
+        assert_eq!(blocked_diag["code"], "kit_upgrade_blocked");
+        assert_eq!(blocked_diag["exitCode"], 78);
+        assert_eq!(
+            blocked_diag["message"],
+            "project has 1 unfinished run(s) running an older kit (run-1)"
+        );
+
+        let (secret_status, secret_body) = super::af_start_result_payload(&make(
+            Some(2),
+            r#"{"refused":"secret_shaped","message":"secret detected"}"#,
+            "af: composition_invalid: spoofed\n",
+            false,
+        ));
+        assert_eq!(secret_status, http::StatusCode::OK);
+        assert!(secret_body.get("diagnostic").is_none());
+
+        let (missing_spec_status, missing_spec_body) = super::af_start_result_payload(&make(
+            Some(2),
+            r#"{"refused":"missing_spec","message":"spec missing"}"#,
+            "af: start: spec missing\n",
+            false,
+        ));
+        assert_eq!(missing_spec_status, http::StatusCode::OK);
+        assert!(missing_spec_body.get("diagnostic").is_none());
+
+        let (keeper_status, keeper_body) =
+            super::af_start_result_payload(&make(Some(78), "", "af: keeper is not ready\n", false));
+        assert_eq!(keeper_status, http::StatusCode::OK);
+        assert!(keeper_body.get("diagnostic").is_none());
+
+        let (ok_status, ok_body) = super::af_start_result_payload(&make(
+            Some(0),
+            r#"{"refused":"kit_upgrade_blocked"}"#,
+            "af: kit_upgrade_blocked: ignored\n",
+            false,
+        ));
+        assert_eq!(ok_status, http::StatusCode::OK);
+        assert!(ok_body.get("diagnostic").is_none());
+
+        let (timeout_status, timeout_body) = super::af_start_result_payload(&make(
+            None,
+            "",
+            "af: kit_upgrade_blocked: timed out\n",
+            true,
+        ));
+        assert_eq!(timeout_status, http::StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(timeout_body["timedOut"], true);
+        assert!(timeout_body.get("diagnostic").is_none());
+    }
+
+    #[test]
+    fn incidents_store_preserves_summary_prior_fields_and_projects_incidents_across_all_actions() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-cli-incidents-test-{}-{}",
+            std::process::id(),
+            super::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let (id, report_rec) = super::record_incident_action(
+            &dir,
+            "report",
+            &json!({
+                "summary": "Worker stall during merge",
+                "title": "Merge stall",
+                "projectId": "p1",
+                "severity": "high"
+            }),
+        );
+        assert_eq!(report_rec["action"], "report");
+        assert_eq!(report_rec["data"]["summary"], "Worker stall during merge");
+
+        let followup_actions = [
+            ("forward-diagnostic", json!({ "id": id, "projectId": "p1" })),
+            (
+                "reassign",
+                json!({ "id": id, "draftId": id, "target": "desk/repo#77", "summary": "" }),
+            ),
+            ("merge", json!({ "id": id, "mergedWith": "inc-old" })),
+            (
+                "split",
+                json!({ "id": id, "splitReason": "separate root cause" }),
+            ),
+            ("link", json!({ "id": id, "linkedIssue": "desk/repo#77" })),
+            ("publish-config", json!({ "id": id, "summary": null })),
+            ("approve", json!({ "id": id, "draftId": id })),
+            (
+                "publish",
+                json!({ "id": id, "publishedUrl": "https://example.invalid/77" }),
+            ),
+            ("evaluate-reopen", json!({ "id": id, "reopen": false })),
+            ("tracking", json!({ "id": id, "assigned": true })),
+        ];
+
+        for (step, (action, body)) in followup_actions.iter().enumerate() {
+            let (returned_id, rec) = super::record_incident_action(&dir, action, body);
+            assert_eq!(returned_id, id, "{action}");
+            assert_eq!(rec["action"], *action, "{action}");
+            assert_eq!(
+                rec["data"]["summary"], "Worker stall during merge",
+                "{action} wiped summary"
+            );
+            assert_eq!(rec["data"]["title"], "Merge stall", "{action} wiped title");
+            assert_eq!(
+                rec["data"]["severity"], "high",
+                "{action} wiped prior severity"
+            );
+            if step >= 1 {
+                assert_eq!(
+                    rec["data"]["target"], "desk/repo#77",
+                    "{action} wiped prior target"
+                );
+            }
+            assert_eq!(
+                rec["history"].as_array().map(Vec::len),
+                Some(step + 2),
+                "{action} history length"
+            );
+        }
+
+        let store = super::read_incidents_store(&dir);
+        let draft = &store["drafts"][&id];
+        assert_eq!(draft["action"], "tracking");
+        assert_eq!(draft["data"]["summary"], "Worker stall during merge");
+        assert_eq!(draft["data"]["target"], "desk/repo#77");
+        let incidents = store["incidents"].as_array().expect("incidents array");
+        assert_eq!(incidents.len(), 1);
+        assert_eq!(incidents[0]["id"], id);
+        assert_eq!(incidents[0]["action"], "tracking");
+        assert_eq!(incidents[0]["data"]["summary"], "Worker stall during merge");
+
+        let tracking_raw =
+            std::fs::read_to_string(dir.join("af-incidents-tracking.json")).expect("read tracking");
+        let tracking: serde_json::Value =
+            serde_json::from_str(&tracking_raw).expect("parse tracking");
+        assert_eq!(
+            tracking[&id]["data"]["summary"],
+            "Worker stall during merge"
+        );
+
+        std::fs::write(
+            dir.join("af-incidents.json"),
+            serde_json::to_vec(&json!({
+                "incidents": [],
+                "drafts": {
+                    "legacy-1": {
+                        "id": "legacy-1",
+                        "action": "report",
+                        "updatedAt": "2026-12-01T00:00:00Z",
+                        "data": { "summary": "Legacy draft only" }
+                    }
+                }
+            }))
+            .expect("serialize legacy store"),
+        )
+        .expect("write legacy store");
+        let legacy_store = super::read_incidents_store(&dir);
+        let legacy_incidents = legacy_store["incidents"]
+            .as_array()
+            .expect("legacy incidents projected");
+        assert_eq!(legacy_incidents.len(), 1);
+        assert_eq!(legacy_incidents[0]["id"], "legacy-1");
+        assert_eq!(legacy_incidents[0]["data"]["summary"], "Legacy draft only");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

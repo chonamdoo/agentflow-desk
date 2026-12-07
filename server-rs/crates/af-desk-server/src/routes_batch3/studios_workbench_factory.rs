@@ -773,15 +773,45 @@ fn is_safe_repo_rel_path(raw: &str) -> bool {
             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
-fn parse_git_status_output(raw: &str) -> (Option<String>, Vec<Value>) {
+fn parse_ahead_behind(tracking: &str) -> (u64, u64) {
+    let trimmed = tracking.trim_end();
+    let Some(open) = trimmed.rfind('[') else {
+        return (0, 0);
+    };
+    let Some(inner) = trimmed[open + 1..].strip_suffix(']') else {
+        return (0, 0);
+    };
+    let mut ahead = 0u64;
+    let mut behind = 0u64;
+    for part in inner.split(',') {
+        let token = part.trim();
+        if let Some(n) = token.strip_prefix("ahead ") {
+            ahead = n.trim().parse::<u64>().unwrap_or(0);
+        } else if let Some(n) = token.strip_prefix("behind ") {
+            behind = n.trim().parse::<u64>().unwrap_or(0);
+        }
+    }
+    (ahead, behind)
+}
+
+fn parse_git_status_output(raw: &str) -> (Option<String>, u64, u64, Vec<Value>) {
     let mut branch: Option<String> = None;
+    let mut ahead = 0u64;
+    let mut behind = 0u64;
     let mut files = Vec::new();
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("## ") {
             let head = rest.strip_prefix("No commits yet on ").unwrap_or(rest);
-            let b = head.split("...").next().unwrap_or(head).trim();
+            let (b_raw, tracking) = match head.split_once("...") {
+                Some((local, remote_info)) => (local, Some(remote_info)),
+                None => (head, None),
+            };
+            let b = b_raw.trim();
             if !b.is_empty() {
                 branch = Some(b.to_string());
+            }
+            if let Some(track) = tracking {
+                (ahead, behind) = parse_ahead_behind(track);
             }
             continue;
         }
@@ -803,7 +833,7 @@ fn parse_git_status_output(raw: &str) -> (Option<String>, Vec<Value>) {
             "status": format!("{index_status}{worktree_status}")
         }));
     }
-    (branch, files)
+    (branch, ahead, behind, files)
 }
 
 fn split_unified_diff_by_file(raw: &str) -> Vec<(String, String, &str)> {
@@ -1097,6 +1127,48 @@ async fn append_untracked_files_to_diff(
     untracked_truncated
 }
 
+fn load_diff_turns(
+    db: &af_desk_db::DeskDb,
+    session_id: &str,
+) -> Result<Vec<Value>, af_desk_db::DbError> {
+    let turns = db.list_turns(session_id)?;
+    if turns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let evidence_turns: std::collections::HashSet<(String, String)> = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT thread_id, turn_id FROM items \
+             WHERE session_id = ?1 \
+               AND kind IN ('assistant_message', 'error') \
+               AND json_valid(data) \
+               AND json_type(data, '$.fileEvidence.files') = 'array'",
+        )?;
+        let rows = stmt.query_map([session_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut set = std::collections::HashSet::new();
+        for row in rows {
+            set.insert(row?);
+        }
+        Ok(set)
+    })?;
+    let mut out = Vec::new();
+    for (idx, turn) in turns.into_iter().enumerate() {
+        if !evidence_turns.contains(&(turn.thread_id, turn.id.clone())) {
+            continue;
+        }
+        let n = (idx + 1) as u64;
+        let at = turn.completed_at.unwrap_or(turn.started_at);
+        out.push(json!({
+            "id": turn.id,
+            "index": n,
+            "label": format!("{n}턴"),
+            "at": at,
+        }));
+    }
+    Ok(out)
+}
+
 async fn historical_diff(
     ctx: &Batch3Context<'_>,
     session_id: &str,
@@ -1116,23 +1188,26 @@ async fn historical_diff(
     };
     let sid = session_id.to_owned();
     let tid = turn_id.map(str::to_owned);
-    let (evidence, no_comment_policy) = match run_db(ctx.db, move |db| {
+    let (evidence, no_comment_policy, turns) = match run_db(ctx.db, move |db| {
         let evidence = db.historical_file_evidence(&sid, tid.as_deref())?;
-        let policy_on = if evidence.is_some() {
-            db.get_session(&sid)
+        let (policy_on, turns) = if evidence.is_some() {
+            let policy_on = db
+                .get_session(&sid)
                 .ok()
                 .and_then(|s| s.project_id)
                 .and_then(|pid| db.get_project(&pid).ok())
-                .is_some_and(|p| p.no_comment_policy)
+                .is_some_and(|p| p.no_comment_policy);
+            let turns = load_diff_turns(db, &sid)?;
+            (policy_on, turns)
         } else {
-            false
+            (false, Vec::new())
         };
-        Ok((evidence, policy_on))
+        Ok((evidence, policy_on, turns))
     })
     .await
     {
-        Ok((Some(evidence), policy_on)) => (evidence, policy_on),
-        Ok((None, _)) => {
+        Ok((Some(evidence), policy_on, turns)) => (evidence, policy_on, turns),
+        Ok((None, _, _)) => {
             let (code, message) = if turn_id.is_some() {
                 (
                     "turn_file_evidence_unavailable",
@@ -1169,7 +1244,7 @@ async fn historical_diff(
         Some(id) => json!({ "kind": "turn", "turnId": id }),
         None => json!({ "kind": "session" }),
     };
-    let mut result = json!({ "scope": scope, "turns": [], "source": "recordedEvidence" });
+    let mut result = json!({ "scope": scope, "turns": turns, "source": "recordedEvidence" });
     result["files"] = Value::Array(files);
     result["fileEvidence"] = evidence;
     if let Some(report) = comment_policy
@@ -1253,13 +1328,15 @@ async fn handle_workbench(
                 }
             };
             let raw = String::from_utf8_lossy(&out.stdout);
-            let (branch, files) = parse_git_status_output(&raw);
+            let (branch, ahead, behind, files) = parse_git_status_output(&raw);
             Some(json_response_opts(
                 StatusCode::OK,
                 &json!({
                     "clean": files.is_empty(),
                     "branch": branch,
                     "baseBranch": session.base_branch,
+                    "ahead": ahead,
+                    "behind": behind,
                     "files": files
                 }),
                 ctx.csp_host,
@@ -1322,18 +1399,18 @@ async fn handle_workbench(
                 .filter(|o| o.status.success())
                 .map(|o| parse_numstat_files(&String::from_utf8_lossy(&o.stdout), &diff_text))
                 .unwrap_or_default();
-            let no_comment_policy = if let Some(pid) = session.project_id.clone() {
-                run_db(ctx.db, move |db| {
-                    Ok(db
-                        .get_project(&pid)
-                        .ok()
-                        .is_some_and(|p| p.no_comment_policy))
-                })
-                .await
-                .unwrap_or(false)
-            } else {
-                false
-            };
+            let sid_for_diff = session.id.clone();
+            let pid_for_diff = session.project_id.clone();
+            let (no_comment_policy, turns) = run_db(ctx.db, move |db| {
+                let policy_on = pid_for_diff
+                    .as_deref()
+                    .and_then(|pid| db.get_project(pid).ok())
+                    .is_some_and(|p| p.no_comment_policy);
+                let turns = load_diff_turns(db, &sid_for_diff).unwrap_or_default();
+                Ok((policy_on, turns))
+            })
+            .await
+            .unwrap_or((false, Vec::new()));
             let untracked_truncated = if include_untracked {
                 append_untracked_files_to_diff(
                     &workdir,
@@ -1360,7 +1437,12 @@ async fn handle_workbench(
             } else {
                 json!({ "kind": "uncommitted" })
             };
-            let mut payload = json!({ "scope": scope_resp, "diff": diff_text, "files": files });
+            let mut payload = json!({
+                "scope": scope_resp,
+                "diff": diff_text,
+                "files": files,
+                "turns": turns,
+            });
             if let Some(report) = comment_policy
                 && let Ok(val) = serde_json::to_value(&report)
             {

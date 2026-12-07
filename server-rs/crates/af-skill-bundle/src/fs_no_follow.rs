@@ -77,6 +77,17 @@ pub fn read_regular_file_no_follow(
     read_opened_regular_no_follow(&cur, max_bytes)
 }
 
+fn is_disallowed_entry_name(name: &str) -> bool {
+    name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.starts_with('.')
+        || FORBIDDEN_PATH_SEGMENTS
+            .iter()
+            .any(|f| name.eq_ignore_ascii_case(f))
+}
+
+#[cfg(not(unix))]
 fn collect_desk_skill_tree_no_follow(
     dir: &Path,
     prefix: &str,
@@ -105,14 +116,7 @@ fn collect_desk_skill_tree_no_follow(
                 format!("Non-UTF-8 file name in desk skill release: {name_os:?}"),
             ));
         };
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.starts_with('.')
-            || FORBIDDEN_PATH_SEGMENTS
-                .iter()
-                .any(|f| name.eq_ignore_ascii_case(f))
-        {
+        if is_disallowed_entry_name(name) {
             return Err(SkillBundleError::rejected(
                 "unexpected_skill_files",
                 format!("Disallowed entry '{name}' in desk skill release"),
@@ -174,22 +178,30 @@ fn collect_desk_skill_tree_no_follow(
 pub fn read_desk_skill_dir_tree_no_follow(
     dir: &Path,
 ) -> Result<Vec<(String, Vec<u8>)>, SkillBundleError> {
-    let dir_meta = fs::symlink_metadata(dir)?;
-    if dir_meta.file_type().is_symlink() {
-        return Err(SkillBundleError::rejected(
-            "symlink_rejected",
-            format!("Skill directory cannot be a symlink: {}", dir.display()),
-        ));
-    }
-    if !dir_meta.file_type().is_dir() {
-        return Err(SkillBundleError::rejected(
-            "not_a_directory",
-            format!("Skill path is not a directory: {}", dir.display()),
-        ));
-    }
     let mut total_bytes = 0u64;
     let mut out = Vec::new();
-    collect_desk_skill_tree_no_follow(dir, "", 0, &mut total_bytes, &mut out)?;
+    #[cfg(unix)]
+    {
+        let fd = open_dir_fd_no_follow(dir)?;
+        collect_desk_skill_fd_no_follow(fd, "", 0, &mut total_bytes, &mut out)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let dir_meta = fs::symlink_metadata(dir)?;
+        if dir_meta.file_type().is_symlink() {
+            return Err(SkillBundleError::rejected(
+                "symlink_rejected",
+                format!("Skill directory cannot be a symlink: {}", dir.display()),
+            ));
+        }
+        if !dir_meta.file_type().is_dir() {
+            return Err(SkillBundleError::rejected(
+                "not_a_directory",
+                format!("Skill path is not a directory: {}", dir.display()),
+            ));
+        }
+        collect_desk_skill_tree_no_follow(dir, "", 0, &mut total_bytes, &mut out)?;
+    }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
 }
@@ -199,8 +211,208 @@ pub fn read_desk_skill_tree_no_follow(
     repo_root: &Path,
     rel_dir: &str,
 ) -> Result<Vec<(String, Vec<u8>)>, SkillBundleError> {
-    let target = walk_existing_dir_no_follow(repo_root, rel_dir, true)?;
+    let target = walk_dir_no_follow_steps(repo_root, rel_dir, true, false)?;
     read_desk_skill_dir_tree_no_follow(&target)
+}
+
+#[cfg(unix)]
+fn open_dir_fd_no_follow(dir: &Path) -> Result<rustix::fd::OwnedFd, SkillBundleError> {
+    use rustix::fs::{Mode, OFlags};
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match rustix::fs::open(dir, flags, Mode::empty()) {
+        Ok(fd) => Ok(fd),
+        Err(errno) => match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(SkillBundleError::rejected(
+                "symlink_rejected",
+                format!("Skill directory cannot be a symlink: {}", dir.display()),
+            )),
+            Ok(meta) if !meta.file_type().is_dir() => Err(SkillBundleError::rejected(
+                "not_a_directory",
+                format!("Skill path is not a directory: {}", dir.display()),
+            )),
+            _ => Err(SkillBundleError::Io(std::io::Error::from(errno))),
+        },
+    }
+}
+
+#[cfg(unix)]
+fn open_child_at_no_follow(
+    parent: &rustix::fd::OwnedFd,
+    name: &std::ffi::CStr,
+    is_dir: bool,
+    display_label: &str,
+) -> Result<rustix::fd::OwnedFd, SkillBundleError> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+
+    let base_flags = if is_dir {
+        OFlags::DIRECTORY
+    } else {
+        OFlags::NONBLOCK
+    };
+    let flags = base_flags | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(parent, name, flags, Mode::empty()) {
+        Ok(fd) => Ok(fd),
+        Err(errno) => {
+            if let Ok(st) = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                let ftype = FileType::from_raw_mode(st.st_mode);
+                if ftype == FileType::Symlink {
+                    return Err(SkillBundleError::rejected(
+                        "symlink_rejected",
+                        format!("Symlink rejected in desk skill release: {display_label}"),
+                    ));
+                }
+                if is_dir && ftype != FileType::Directory {
+                    return Err(SkillBundleError::rejected(
+                        "not_a_directory",
+                        format!("Path segment is not a directory: {display_label}"),
+                    ));
+                }
+                if !is_dir && ftype != FileType::RegularFile {
+                    return Err(SkillBundleError::rejected(
+                        "non_regular_file",
+                        format!("Non-regular file in desk skill release: {display_label}"),
+                    ));
+                }
+            }
+            Err(SkillBundleError::Io(std::io::Error::from(errno)))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn dup_dir_fd_cloexec(fd: &rustix::fd::OwnedFd) -> Result<rustix::fd::OwnedFd, SkillBundleError> {
+    rustix::io::fcntl_dupfd_cloexec(fd, 0)
+        .map_err(|err| SkillBundleError::Io(std::io::Error::from(err)))
+}
+
+#[cfg(unix)]
+fn collect_desk_skill_fd_no_follow(
+    fd: rustix::fd::OwnedFd,
+    prefix: &str,
+    depth: usize,
+    total_bytes: &mut u64,
+    out: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), SkillBundleError> {
+    use rustix::fs::{AtFlags, Dir, FileType, statat};
+
+    if depth > MAX_SKILL_TREE_DEPTH {
+        return Err(SkillBundleError::rejected(
+            "nesting_too_deep",
+            "Skill directory nesting exceeds maximum depth",
+        ));
+    }
+    let dup_fd = dup_dir_fd_cloexec(&fd)?;
+    let mut dir =
+        Dir::new(dup_fd).map_err(|err| SkillBundleError::Io(std::io::Error::from(err)))?;
+    let mut entries = Vec::new();
+    while let Some(entry_res) = dir.read() {
+        let entry = entry_res.map_err(|err| SkillBundleError::Io(std::io::Error::from(err)))?;
+        let raw = entry.file_name().to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        let mut kind = entry.file_type();
+        if kind == FileType::Unknown {
+            let st = statat(&fd, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|err| SkillBundleError::Io(std::io::Error::from(err)))?;
+            kind = FileType::from_raw_mode(st.st_mode);
+        }
+        entries.push((entry.file_name().to_owned(), kind));
+    }
+    drop(dir);
+    if entries.len() > 1 {
+        entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    }
+
+    for (cname, kind) in entries {
+        let Ok(name) = cname.to_str() else {
+            return Err(SkillBundleError::rejected(
+                "unexpected_skill_files",
+                format!("Non-UTF-8 file name in desk skill release: {cname:?}"),
+            ));
+        };
+        if is_disallowed_entry_name(name) {
+            return Err(SkillBundleError::rejected(
+                "unexpected_skill_files",
+                format!("Disallowed entry '{name}' in desk skill release"),
+            ));
+        }
+        if kind == FileType::Symlink {
+            return Err(SkillBundleError::rejected(
+                "symlink_rejected",
+                format!("Symlink rejected in desk skill release: {name}"),
+            ));
+        }
+        let rel = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        match kind {
+            FileType::Directory => {
+                if depth + 1 > MAX_SKILL_TREE_DEPTH {
+                    return Err(SkillBundleError::rejected(
+                        "nesting_too_deep",
+                        "Skill directory nesting exceeds maximum depth",
+                    ));
+                }
+                let child_fd = open_child_at_no_follow(&fd, &cname, true, &rel)?;
+                collect_desk_skill_fd_no_follow(child_fd, &rel, depth + 1, total_bytes, out)?;
+            }
+            FileType::RegularFile => {
+                if out.len() >= MAX_FILES {
+                    return Err(SkillBundleError::rejected(
+                        "too_many_files",
+                        format!("Desk skill release exceeds {MAX_FILES} files"),
+                    ));
+                }
+                let max_for_file = if rel == "SKILL.md" {
+                    MAX_DESK_SKILL_MD_BYTES
+                } else {
+                    MAX_TEXT_FILE_BYTES
+                };
+                let child_fd = open_child_at_no_follow(&fd, &cname, false, &rel)?;
+                let file = File::from(child_fd);
+                let meta = file.metadata()?;
+                if meta.file_type().is_symlink() {
+                    return Err(SkillBundleError::rejected(
+                        "symlink_rejected",
+                        format!("Symlink rejected in desk skill release: {rel}"),
+                    ));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(SkillBundleError::rejected(
+                        "non_regular_file",
+                        format!("Non-regular file in desk skill release: {rel}"),
+                    ));
+                }
+                if meta.len() > max_for_file {
+                    return Err(SkillBundleError::rejected(
+                        "file_too_large",
+                        format!("File exceeds {max_for_file} bytes: {rel}"),
+                    ));
+                }
+                let bytes =
+                    read_bounded_with_hint(file, meta.len(), max_for_file, Path::new(&rel))?;
+                *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                if *total_bytes > MAX_TOTAL_BYTES {
+                    return Err(SkillBundleError::rejected(
+                        "release_too_large",
+                        format!("Desk skill release exceeds {MAX_TOTAL_BYTES} bytes"),
+                    ));
+                }
+                out.push((rel, bytes));
+            }
+            _ => {
+                return Err(SkillBundleError::rejected(
+                    "non_regular_file",
+                    format!("Non-regular file in desk skill release: {rel}"),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn assert_desk_skill_dir_absent_no_follow(
@@ -282,6 +494,15 @@ pub fn walk_existing_dir_no_follow(
     rel_dir: &str,
     reject_forbidden_segments: bool,
 ) -> Result<PathBuf, SkillBundleError> {
+    walk_dir_no_follow_steps(base, rel_dir, reject_forbidden_segments, true)
+}
+
+fn walk_dir_no_follow_steps(
+    base: &Path,
+    rel_dir: &str,
+    reject_forbidden_segments: bool,
+    check_last: bool,
+) -> Result<PathBuf, SkillBundleError> {
     if rel_dir.is_empty()
         || rel_dir.starts_with('/')
         || rel_dir.contains('\\')
@@ -300,7 +521,8 @@ pub fn walk_existing_dir_no_follow(
         ));
     }
     let mut cur = base.to_path_buf();
-    for seg in rel_dir.split('/') {
+    let mut segments = rel_dir.split('/').peekable();
+    while let Some(seg) = segments.next() {
         let forbidden = reject_forbidden_segments
             && FORBIDDEN_PATH_SEGMENTS
                 .iter()
@@ -312,6 +534,10 @@ pub fn walk_existing_dir_no_follow(
             ));
         }
         cur.push(seg);
+        let is_last = segments.peek().is_none();
+        if is_last && !check_last {
+            continue;
+        }
         let meta = fs::symlink_metadata(&cur)?;
         if meta.file_type().is_symlink() {
             return Err(SkillBundleError::rejected(
@@ -531,7 +757,19 @@ pub fn open_dir_no_follow(path: &Path) -> Result<(File, fs::Metadata), SkillBund
 
 /// Reads at most `max_bytes` from an opened file and fails if the file holds more.
 pub fn read_bounded(file: File, max_bytes: u64, label: &Path) -> Result<Vec<u8>, SkillBundleError> {
-    let mut buf = Vec::new();
+    read_bounded_with_hint(file, 0, max_bytes, label)
+}
+
+fn read_bounded_with_hint(
+    file: File,
+    size_hint: u64,
+    max_bytes: u64,
+    label: &Path,
+) -> Result<Vec<u8>, SkillBundleError> {
+    let cap = usize::try_from(size_hint.min(max_bytes))
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut buf = Vec::with_capacity(cap);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)?;
     if buf.len() as u64 > max_bytes {
@@ -555,7 +793,7 @@ pub fn read_opened_regular_no_follow(
             format!("File exceeds {max_bytes} bytes: {}", path.display()),
         ));
     }
-    read_bounded(file, max_bytes, path)
+    read_bounded_with_hint(file, meta.len(), max_bytes, path)
 }
 
 fn is_macos_root_alias(cur: &Path) -> bool {
@@ -677,4 +915,28 @@ pub fn read_utf8_no_follow_ancestors(
             format!("File is not valid UTF-8: {}", path.display()),
         )
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use rustix::io::{FdFlags, fcntl_getfd};
+
+    use super::{dup_dir_fd_cloexec, open_dir_fd_no_follow};
+
+    #[test]
+    fn dup_dir_fd_cloexec_preserves_fd_cloexec_flag() {
+        let dir = std::env::temp_dir();
+        let fd = open_dir_fd_no_follow(&dir).expect("open temp dir");
+        assert!(
+            fcntl_getfd(&fd)
+                .expect("getfd original")
+                .contains(FdFlags::CLOEXEC)
+        );
+        let duped = dup_dir_fd_cloexec(&fd).expect("dup cloexec");
+        assert!(
+            fcntl_getfd(&duped)
+                .expect("getfd duped")
+                .contains(FdFlags::CLOEXEC)
+        );
+    }
 }

@@ -111,6 +111,7 @@ pub const fn autonomy_mode_description_ko(mode: FactoryAutonomyMode) -> &'static
 }
 
 pub const DAILY_BUDGET_LABEL_KO: &str = "일일 예산 (USD)";
+pub const DAILY_SPEND_TODAY_PREFIX_KO: &str = "오늘 사용";
 pub const DAILY_BUDGET_HELPER_KO: &str = "하루 동안 공장이 새 작업을 시작할 수 있는 비용 한도예요. 넘으면 새 작업만 멈추고, 다음 자정에 풀려요.";
 pub const DAILY_BUDGET_SAVE_BUTTON_KO: &str = "예산 저장";
 pub const DAILY_BUDGET_GATE_HINT_KO: &str = "공장 모드를 켜려면 일일 예산을 먼저 저장해 주세요.";
@@ -151,6 +152,20 @@ pub fn format_daily_budget_input(budget_usd: Option<f64>) -> String {
         Some(value) => value.to_string(),
         None => String::new(),
     }
+}
+
+pub fn format_daily_spend_summary_ko(
+    spend_today_usd: Option<f64>,
+    daily_budget_usd: Option<f64>,
+) -> Option<String> {
+    let spend = spend_today_usd
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| if v == 0.0 { 0.0 } else { v })?;
+    let budget = daily_budget_usd.filter(|&v| is_valid_daily_budget_usd(v));
+    Some(match budget {
+        Some(limit) => format!("{DAILY_SPEND_TODAY_PREFIX_KO} ${spend:.2} / ${limit:.2}"),
+        None => format!("{DAILY_SPEND_TODAY_PREFIX_KO} ${spend:.2}"),
+    })
 }
 
 pub const fn is_factory_autonomy_mode(mode: FactoryAutonomyMode) -> bool {
@@ -1183,6 +1198,11 @@ pub fn incident_action_badge(action: &str) -> (&'static str, StatusTone) {
     match action.trim() {
         "report" => ("초안 등록", StatusTone::Needs),
         "forward-diagnostic" => ("진단 전달", StatusTone::Running),
+        "reassign" => ("담당자 변경", StatusTone::Running),
+        "merge" => ("합치기", StatusTone::Needs),
+        "split" => ("나누기", StatusTone::Needs),
+        "link" => ("항목 연결", StatusTone::Running),
+        "publish-config" => ("게시 설정", StatusTone::Idle),
         "approve" => ("승인됨", StatusTone::Done),
         "publish" => ("게시됨", StatusTone::Merged),
         "tracking" => ("추적 중", StatusTone::Running),
@@ -1494,6 +1514,35 @@ impl FactoryIncidentsPane {
         saved_daily_budget_usd(self.effective_factory_limits())
     }
 
+    pub fn active_loop_record(&self) -> Option<&FactoryLoopRecord> {
+        self.factory_state.as_ref().and_then(|s| {
+            s.loop_state
+                .as_ref()
+                .filter(|l| l.project_id == s.project_id)
+        })
+    }
+
+    pub fn spend_today_usd(&self) -> Option<f64> {
+        self.active_loop_record()
+            .and_then(FactoryLoopRecord::spend_today_usd)
+    }
+
+    pub fn spend_today_summary_ko(&self) -> Option<String> {
+        format_daily_spend_summary_ko(self.spend_today_usd(), self.saved_daily_budget_usd())
+    }
+
+    pub fn is_daily_budget_exceeded(&self) -> bool {
+        let paused_for_budget = self
+            .active_loop_record()
+            .and_then(FactoryLoopRecord::paused_reason)
+            == Some("daily_budget");
+        let spend_exceeded = match (self.spend_today_usd(), self.saved_daily_budget_usd()) {
+            (Some(spend), Some(limit)) => spend >= limit,
+            _ => false,
+        };
+        paused_for_budget || spend_exceeded
+    }
+
     fn effective_factory_limits(&self) -> Option<&Value> {
         if self.has_snapshot_limits || self.factory_limits.is_some() {
             return self.factory_limits.as_ref();
@@ -1523,6 +1572,25 @@ impl FactoryIncidentsPane {
         self.has_snapshot_limits || self.factory_limits.is_some() || self.factory_state.is_some()
     }
 
+    pub fn incident_entries(&self) -> Vec<IncidentRecordEntry> {
+        self.incidents_store
+            .as_ref()
+            .map(IncidentsStoreResponse::merged_records)
+            .unwrap_or_default()
+    }
+
+    pub fn selected_incident_id(&self) -> Option<&str> {
+        self.selected_incident_id.as_deref()
+    }
+
+    pub fn incident_row_summary_text(entry: &IncidentRecordEntry) -> String {
+        let summary = entry.resolved_summary().unwrap_or("요약 없음");
+        match entry.resolved_target() {
+            Some(target) if target != summary => format!("{summary} · {target}"),
+            _ => summary.to_string(),
+        }
+    }
+
     /// Seeds fixture state for deterministic layout and unit tests.
     #[allow(dead_code)]
     pub fn seed_fixtures(
@@ -1538,7 +1606,7 @@ impl FactoryIncidentsPane {
         self.vision_editor.reset(vision);
         self.selected_incident_id = incidents
             .as_ref()
-            .and_then(|s| s.drafts.keys().next().cloned());
+            .and_then(|s| s.merged_records().into_iter().next().map(|r| r.id));
         self.incidents_store = incidents;
         if !self.has_snapshot_limits && !self.daily_budget_dirty {
             let formatted = format_daily_budget_input(self.saved_daily_budget_usd());
@@ -1579,8 +1647,13 @@ impl FactoryIncidentsPane {
                     pane.loading = false;
                     match incidents {
                         Ok(store) => {
-                            if pane.selected_incident_id.is_none() {
-                                pane.selected_incident_id = store.drafts.keys().next().cloned();
+                            let merged = store.merged_records();
+                            let keep_selected = pane
+                                .selected_incident_id
+                                .as_deref()
+                                .is_some_and(|sel| merged.iter().any(|r| r.id == sel));
+                            if !keep_selected {
+                                pane.selected_incident_id = merged.into_iter().next().map(|r| r.id);
                             }
                             pane.incidents_store = Some(store);
                         }
@@ -2201,7 +2274,7 @@ impl FactoryIncidentsPane {
         .detach();
     }
 
-    fn submit_incident_action(
+    pub fn submit_incident_action(
         &mut self,
         action: &'static str,
         draft_id: Option<String>,
@@ -2251,6 +2324,10 @@ impl FactoryIncidentsPane {
                             if action == "report" {
                                 set_composer(&mut pane.incident_summary, "");
                             }
+                            let store = pane
+                                .incidents_store
+                                .get_or_insert_with(IncidentsStoreResponse::default);
+                            store.upsert_record_value(&ack.record);
                             pane.selected_incident_id = Some(ack.id.clone());
                             pane.status_message = Some(format!(
                                 "{} 처리를 기록했습니다 ({}).",
@@ -2689,6 +2766,46 @@ impl FactoryIncidentsPane {
         self.probe_children("fi-autonomy-chips", autonomy_chips)
     }
 
+    pub(crate) fn render_daily_budget_header(&self, palette: &'static ThemePalette) -> gpui::Div {
+        let spend_summary = self.spend_today_summary_ko();
+        let over_budget = self.is_daily_budget_exceeded();
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child(DAILY_BUDGET_LABEL_KO),
+            )
+            .when_some(spend_summary, |d, summary| {
+                d.child(
+                    div()
+                        .id("fi-spend-today-readout")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if over_budget {
+                            palette.needs
+                        } else {
+                            palette.fg2
+                        }))
+                        .child(summary),
+                )
+            })
+    }
+
     pub(crate) fn render_daily_budget_section(
         &self,
         window: &mut Window,
@@ -2750,15 +2867,7 @@ impl FactoryIncidentsPane {
             .flex()
             .flex_col()
             .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .w_full()
-                    .text_size(px(type_scale::XS2))
-                    .line_height(px(type_scale::LH_XS2))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg3))
-                    .child(DAILY_BUDGET_LABEL_KO),
-            )
+            .child(self.render_daily_budget_header(palette))
             .child(self.probe_children("fi-daily-budget-row", input_row))
             .child(
                 div()
@@ -3085,11 +3194,7 @@ impl FactoryIncidentsPane {
             .flex_col()
             .gap(px(space::S3_5U))
             .child(self.render_tab_intro(palette));
-        let loop_record = self.factory_state.as_ref().and_then(|s| {
-            s.loop_state
-                .as_ref()
-                .filter(|l| l.project_id == s.project_id)
-        });
+        let loop_record = self.active_loop_record();
         let (loop_label, loop_tone) =
             factory_loop_state_badge(loop_record.map(|l| l.state.as_str()));
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
@@ -3813,16 +3918,11 @@ impl FactoryIncidentsPane {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
-        let drafts: Vec<&IncidentRecordEntry> = self
-            .incidents_store
-            .as_ref()
-            .map(|s| s.drafts.values().collect())
-            .unwrap_or_default();
+        let entries = self.incident_entries();
         let selected = self
-            .selected_incident_id
-            .as_deref()
-            .and_then(|id| drafts.iter().copied().find(|d| d.id == id))
-            .or_else(|| drafts.first().copied());
+            .selected_incident_id()
+            .and_then(|id| entries.iter().find(|d| d.id == id))
+            .or_else(|| entries.first());
 
         let mut col = div()
             .w_full()
@@ -3910,7 +4010,7 @@ impl FactoryIncidentsPane {
                     ),
             );
 
-        if drafts.is_empty() {
+        if entries.is_empty() {
             let steps = [
                 (
                     "1. 초안 등록",
@@ -3990,16 +4090,10 @@ impl FactoryIncidentsPane {
             );
         }
 
-        for (ix, entry) in drafts.iter().enumerate() {
+        for (ix, entry) in entries.iter().enumerate() {
             let is_selected = selected.is_some_and(|s| s.id == entry.id);
             let (action_label, tone) = incident_action_badge(&entry.action);
-            let summary = entry
-                .data
-                .get("summary")
-                .or_else(|| entry.data.get("title"))
-                .and_then(Value::as_str)
-                .unwrap_or("요약 없음")
-                .to_string();
+            let summary = Self::incident_row_summary_text(entry);
             let entry_id = entry.id.clone();
 
             col = col.child(
@@ -4090,6 +4184,15 @@ impl FactoryIncidentsPane {
                             .text_color(rgb(palette.fg))
                             .child(format!("선택한 초안 처리 · {}", sel.id)),
                     )
+                    .when_some(sel.resolved_summary(), |d, summary_text| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg2))
+                                .child(summary_text.to_string()),
+                        )
+                    })
                     .child(self.render_input_box(
                         "fi-inc-target",
                         FiField::IncidentTarget,
@@ -5137,6 +5240,50 @@ mod tests {
             super::incident_action_badge("report").1,
             super::StatusTone::Needs
         );
+        assert_eq!(
+            super::incident_action_badge("reassign"),
+            ("담당자 변경", super::StatusTone::Running)
+        );
+        assert_eq!(
+            super::incident_action_badge("publish"),
+            ("게시됨", super::StatusTone::Merged)
+        );
+
+        let with_summary = super::IncidentRecordEntry {
+            id: "inc-a".to_string(),
+            action: "approve".to_string(),
+            updated_at: "2026-12-07T00:00:00Z".to_string(),
+            data: serde_json::json!({
+                "summary": "Real incident summary",
+                "target": "org/repo#9"
+            }),
+        };
+        assert_eq!(
+            super::FactoryIncidentsPane::incident_row_summary_text(&with_summary),
+            "Real incident summary · org/repo#9"
+        );
+
+        let with_title_only = super::IncidentRecordEntry {
+            id: "inc-b".to_string(),
+            action: "reassign".to_string(),
+            updated_at: "2026-12-07T00:00:00Z".to_string(),
+            data: serde_json::json!({ "summary": "   ", "title": "Title fallback" }),
+        };
+        assert_eq!(
+            super::FactoryIncidentsPane::incident_row_summary_text(&with_title_only),
+            "Title fallback"
+        );
+
+        let empty_entry = super::IncidentRecordEntry {
+            id: "inc-c".to_string(),
+            action: "report".to_string(),
+            updated_at: "2026-12-07T00:00:00Z".to_string(),
+            data: serde_json::json!({}),
+        };
+        assert_eq!(
+            super::FactoryIncidentsPane::incident_row_summary_text(&empty_entry),
+            "요약 없음"
+        );
     }
 
     #[test]
@@ -5779,5 +5926,46 @@ mod tests {
             "proj-a"
         ));
         assert!(!super::should_apply_admit_response(3, 3, None, "proj-a"));
+    }
+
+    #[test]
+    fn format_daily_spend_summary_ko_formats_budget_and_rejects_invalid_inputs() {
+        assert_eq!(super::format_daily_spend_summary_ko(None, Some(25.0)), None);
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(-0.01), Some(25.0)),
+            None
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(f64::NAN), Some(25.0)),
+            None
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(f64::INFINITY), Some(25.0)),
+            None
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(0.0), None).as_deref(),
+            Some("오늘 사용 $0.00")
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(-0.0), Some(25.0)).as_deref(),
+            Some("오늘 사용 $0.00 / $25.00")
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(-0.0), None).as_deref(),
+            Some("오늘 사용 $0.00")
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(12.5), Some(25.0)).as_deref(),
+            Some("오늘 사용 $12.50 / $25.00")
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(22.5), Some(20.0)).as_deref(),
+            Some("오늘 사용 $22.50 / $20.00")
+        );
+        assert_eq!(
+            super::format_daily_spend_summary_ko(Some(7.25), Some(0.0)).as_deref(),
+            Some("오늘 사용 $7.25")
+        );
     }
 }

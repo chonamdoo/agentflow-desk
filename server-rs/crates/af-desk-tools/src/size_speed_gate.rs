@@ -1,3 +1,5 @@
+pub mod hotpath_bench;
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -15,7 +17,7 @@ use crate::journey::{JOURNEY_RUNNER_BIN_ENV, RunnerInvocation, resolve_runner_in
 
 const NO_TS_HTTP_SERVER_LINE: &str = "No TS HTTP server exists in the repository (app/apps/server was removed), so af-desk-server latency is gated against its own budget rather than against Bun.";
 const MCP_RPC_TIMEOUT: Duration = Duration::from_secs(10);
-const JS_BENCH_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const JS_BENCH_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_SHA256_ITERATIONS: usize = 1000;
 const EVIDENCE_SHA256_REL_PATH: &str = "app/packages/contracts/src/evidence-sha256.ts";
 const JS_SHA256_SCRIPT: &str = concat!(
@@ -89,6 +91,7 @@ pub struct GateArgs {
     pub allow_missing_bun: bool,
     pub allow_missing_node: bool,
     pub sha256_iterations: Option<usize>,
+    pub hotpath_iterations: Option<usize>,
     pub max_bytes_overrides: Vec<(&'static str, u64)>,
 }
 
@@ -102,6 +105,16 @@ fn next_arg_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String
 fn parse_u64_arg(raw: &str, flag: &str) -> Result<u64, String> {
     raw.parse::<u64>()
         .map_err(|_| format!("invalid integer for {flag}: {raw}"))
+}
+
+fn parse_positive_usize_arg(raw: &str, flag: &str) -> Result<usize, String> {
+    let val = raw
+        .parse::<usize>()
+        .map_err(|_| format!("invalid integer for {flag}: {raw}"))?;
+    if val == 0 {
+        return Err(format!("{flag} must be at least 1"));
+    }
+    Ok(val)
 }
 
 pub fn parse_gate_args(args: &[String]) -> Result<GateArgs, String> {
@@ -124,13 +137,11 @@ pub fn parse_gate_args(args: &[String]) -> Result<GateArgs, String> {
             "--allow-missing-node" => p.allow_missing_node = true,
             "--sha256-iterations" => {
                 let raw = next_arg_value(args, &mut i, f)?;
-                let iters = raw
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid integer for {f}: {raw}"))?;
-                if iters == 0 {
-                    return Err("--sha256-iterations must be at least 1".to_string());
-                }
-                p.sha256_iterations = Some(iters);
+                p.sha256_iterations = Some(parse_positive_usize_arg(&raw, f)?);
+            }
+            "--hotpath-iterations" => {
+                let raw = next_arg_value(args, &mut i, f)?;
+                p.hotpath_iterations = Some(parse_positive_usize_arg(&raw, f)?);
             }
             "--max-af-provider-exec-bytes"
             | "--max-af-desk-server-bytes"
@@ -592,14 +603,14 @@ fn read_all_pipe<R: Read>(mut reader: R) -> Vec<u8> {
     out
 }
 
-enum TimedCommandOutcome {
+pub(crate) enum TimedCommandOutcome {
     Missing,
     TimedOut,
     SpawnFailed(String),
     Completed { status: ExitStatus, stdout: Vec<u8> },
 }
 
-fn sanitized_js_env() -> BTreeMap<String, String> {
+pub(crate) fn sanitized_js_env() -> BTreeMap<String, String> {
     const SAFE_VARS: [&str; 13] = [
         "PATH",
         "HOME",
@@ -626,7 +637,7 @@ fn sanitized_js_env() -> BTreeMap<String, String> {
     out
 }
 
-fn run_command_with_timeout(
+pub(crate) fn run_command_with_timeout(
     program: &str,
     args: &[&str],
     env_map: &BTreeMap<String, String>,
@@ -1104,6 +1115,7 @@ fn run_cli_inner(args: &[String], stdout: &mut dyn Write) -> Result<(), (i32, St
         validate_leader_mcp_measurements(&mcp_m, lb, bun_ms).map_err(|e| (1, e))?;
         check_js_sha256_and_startup_gate(&repo_root, &parsed, mcp_m.init_p50_ms, bun_ms, stdout)
             .map_err(|e| (1, e))?;
+        hotpath_bench::check_js_hotpaths_gate(&parsed, stdout).map_err(|e| (1, e))?;
     }
     let _ = writeln!(stdout, "size-speed-gate PASS");
     Ok(())
@@ -1113,7 +1125,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
         let _ = writeln!(
             stdout,
-            "Usage: af-desk-tools size-speed-gate [--repo-root <dir>] [--budget-file <path>] [--root-target-dir <dir>] [--server-target-dir <dir>] [--gpui-target-dir <dir>] [--include-gpui] [--size-only] [--bench-only] [--strict] [--allow-missing-bun] [--allow-missing-node] [--sha256-iterations <N>] [--max-af-provider-exec-bytes <N>] [--max-af-desk-server-bytes <N>] [--max-af-leader-mcp-bytes <N>] [--max-desk-gpui-bytes <N>]"
+            "Usage: af-desk-tools size-speed-gate [--repo-root <dir>] [--budget-file <path>] [--root-target-dir <dir>] [--server-target-dir <dir>] [--gpui-target-dir <dir>] [--include-gpui] [--size-only] [--bench-only] [--strict] [--allow-missing-bun] [--allow-missing-node] [--sha256-iterations <N>] [--hotpath-iterations <N>] [--max-af-provider-exec-bytes <N>] [--max-af-desk-server-bytes <N>] [--max-af-leader-mcp-bytes <N>] [--max-desk-gpui-bytes <N>]"
         );
         return 0;
     }

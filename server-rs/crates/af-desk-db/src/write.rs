@@ -2364,11 +2364,25 @@ fn parse_qa_request_params(input: &Value) -> Result<QaRequestCreateParams, DbErr
         .and_then(Value::as_str)
         .unwrap_or("card-1")
         .to_string();
-    let commit_sha = input
+    let commit_sha_raw = input
         .get("commitSha")
         .and_then(Value::as_str)
-        .unwrap_or("0000000")
-        .to_string();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DbError::InvalidInput {
+            code: "invalid_request",
+            message: "commitSha is required and must be a non-zero git commit SHA".to_string(),
+        })?;
+    if !(7..=64).contains(&commit_sha_raw.len())
+        || !commit_sha_raw.bytes().all(|b| b.is_ascii_hexdigit())
+        || commit_sha_raw.bytes().all(|b| b == b'0')
+    {
+        return Err(DbError::InvalidInput {
+            code: "invalid_request",
+            message: "commitSha must be a 7-64 char non-zero hex git commit SHA".to_string(),
+        });
+    }
+    let commit_sha = commit_sha_raw.to_ascii_lowercase();
     let suite_id = input
         .get("suiteId")
         .and_then(Value::as_str)

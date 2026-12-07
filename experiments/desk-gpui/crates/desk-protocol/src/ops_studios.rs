@@ -242,6 +242,24 @@ pub struct FactoryLoopRecord {
     pub updated_at: String,
 }
 
+impl FactoryLoopRecord {
+    pub fn spend_today_usd(&self) -> Option<f64> {
+        self.loop_data
+            .get("spendToday")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| if v == 0.0 { 0.0 } else { v })
+    }
+
+    pub fn paused_reason(&self) -> Option<&str> {
+        self.loop_data
+            .get("pausedReason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
 /// Factory work item record returned in `/api/projects/:id/factory`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -424,6 +442,90 @@ pub struct IncidentRecordEntry {
     pub data: Value,
 }
 
+fn non_empty_trimmed_str(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn entry_from_incident_value(val: &Value) -> Option<IncidentRecordEntry> {
+    let id = non_empty_trimmed_str(val.get("id"))
+        .or_else(|| non_empty_trimmed_str(val.get("draftId")))
+        .or_else(|| non_empty_trimmed_str(val.get("draft_id")))?
+        .to_string();
+    let action = non_empty_trimmed_str(val.get("action"))
+        .unwrap_or_default()
+        .to_string();
+    let updated_at = non_empty_trimmed_str(val.get("updatedAt"))
+        .or_else(|| non_empty_trimmed_str(val.get("updated_at")))
+        .unwrap_or_default()
+        .to_string();
+    let mut data_map = val
+        .get("data")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for key in [
+        "summary",
+        "title",
+        "description",
+        "body",
+        "target",
+        "projectId",
+        "linkedIssue",
+    ] {
+        if non_empty_trimmed_str(data_map.get(key)).is_none()
+            && let Some(text) = non_empty_trimmed_str(val.get(key))
+        {
+            data_map.insert(key.to_string(), Value::String(text.to_string()));
+        }
+    }
+    Some(IncidentRecordEntry {
+        id,
+        action,
+        updated_at,
+        data: Value::Object(data_map),
+    })
+}
+
+fn merge_incident_record(base: &mut IncidentRecordEntry, extra: &IncidentRecordEntry) {
+    if base.action.trim().is_empty() && !extra.action.trim().is_empty() {
+        base.action = extra.action.clone();
+    }
+    if base.updated_at.trim().is_empty() && !extra.updated_at.trim().is_empty() {
+        base.updated_at = extra.updated_at.clone();
+    }
+    if let Some(extra_obj) = extra.data.as_object() {
+        if !base.data.is_object() {
+            base.data = Value::Object(serde_json::Map::new());
+        }
+        if let Some(base_obj) = base.data.as_object_mut() {
+            for (k, v) in extra_obj {
+                if non_empty_trimmed_str(base_obj.get(k)).is_none() && !v.is_null() {
+                    let is_empty_str = v.as_str().is_some_and(|s| s.trim().is_empty());
+                    if !is_empty_str || !base_obj.contains_key(k) {
+                        base_obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl IncidentRecordEntry {
+    pub fn resolved_summary(&self) -> Option<&str> {
+        ["summary", "title", "description", "body", "target"]
+            .into_iter()
+            .find_map(|key| non_empty_trimmed_str(self.data.get(key)))
+            .or_else(|| self.data.as_str().map(str::trim).filter(|s| !s.is_empty()))
+    }
+
+    pub fn resolved_target(&self) -> Option<&str> {
+        non_empty_trimmed_str(self.data.get("target"))
+            .or_else(|| non_empty_trimmed_str(self.data.get("linkedIssue")))
+    }
+}
+
 /// Incidents store response returned by `GET /api/af/incidents`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -432,6 +534,91 @@ pub struct IncidentsStoreResponse {
     pub incidents: Vec<Value>,
     #[serde(default)]
     pub drafts: BTreeMap<String, IncidentRecordEntry>,
+}
+
+impl IncidentsStoreResponse {
+    pub fn merged_records(&self) -> Vec<IncidentRecordEntry> {
+        let mut by_id = BTreeMap::new();
+        for (key, entry) in &self.drafts {
+            let mut normalized = entry.clone();
+            if normalized.id.trim().is_empty() {
+                normalized.id = key.clone();
+            }
+            if !normalized.id.trim().is_empty() {
+                by_id.insert(normalized.id.clone(), normalized);
+            }
+        }
+        for raw in &self.incidents {
+            let Some(inc_entry) = entry_from_incident_value(raw) else {
+                continue;
+            };
+            match by_id.get_mut(&inc_entry.id) {
+                Some(existing) => merge_incident_record(existing, &inc_entry),
+                None => {
+                    by_id.insert(inc_entry.id.clone(), inc_entry);
+                }
+            }
+        }
+        by_id.into_values().collect()
+    }
+
+    pub fn upsert_record_value(&mut self, val: &Value) {
+        if let Some(entry) = entry_from_incident_value(val) {
+            let id = entry.id.clone();
+            let existing_pos = self.incidents.iter().position(|item| {
+                non_empty_trimmed_str(item.get("id"))
+                    .or_else(|| non_empty_trimmed_str(item.get("draftId")))
+                    .or_else(|| non_empty_trimmed_str(item.get("draft_id")))
+                    == Some(id.as_str())
+            });
+            if let Some(pos) = existing_pos
+                && let Some(inc_entry) = entry_from_incident_value(&self.incidents[pos])
+            {
+                match self.drafts.get_mut(&id) {
+                    Some(existing) => merge_incident_record(existing, &inc_entry),
+                    None => {
+                        self.drafts.insert(id.clone(), inc_entry);
+                    }
+                }
+            }
+            match self.drafts.get_mut(&id) {
+                Some(existing) => {
+                    if !entry.action.trim().is_empty() {
+                        existing.action = entry.action.clone();
+                    }
+                    if !entry.updated_at.trim().is_empty() {
+                        existing.updated_at = entry.updated_at.clone();
+                    }
+                    if let Some(new_obj) = entry.data.as_object() {
+                        if !existing.data.is_object() {
+                            existing.data = Value::Object(serde_json::Map::new());
+                        }
+                        if let Some(old_obj) = existing.data.as_object_mut() {
+                            for (k, v) in new_obj {
+                                if !v.is_null() && !v.as_str().is_some_and(|s| s.trim().is_empty())
+                                {
+                                    old_obj.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    self.drafts.insert(id.clone(), entry);
+                }
+            }
+            let synced_val = self
+                .drafts
+                .get(&id)
+                .and_then(|merged| serde_json::to_value(merged).ok())
+                .unwrap_or_else(|| val.clone());
+            if let Some(pos) = existing_pos {
+                self.incidents[pos] = synced_val;
+            } else {
+                self.incidents.push(synced_val);
+            }
+        }
+    }
 }
 
 /// Response returned by `POST /api/af/incidents/:action`.
@@ -588,6 +775,74 @@ struct DeliverableEnvelope {
 struct VaultEnvelope {
     #[serde(default, deserialize_with = "null_as_default")]
     items: Vec<StudioDeliverableRecord>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkSessionMode {
+    Ideation,
+    General,
+    Doc,
+}
+
+impl ThinkSessionMode {
+    pub const ALL: [Self; 3] = [Self::Ideation, Self::General, Self::Doc];
+
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ideation" => Some(Self::Ideation),
+            "general" => Some(Self::General),
+            "doc" => Some(Self::Doc),
+            _ => None,
+        }
+    }
+
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Ideation => "ideation",
+            Self::General => "general",
+            Self::Doc => "doc",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkLensKind {
+    FreeBrainstorm,
+    DevilsAdvocate,
+    Decision2x2,
+    WritingPlanning,
+    LifeCareerOps,
+}
+
+impl ThinkLensKind {
+    pub const ALL: [Self; 5] = [
+        Self::FreeBrainstorm,
+        Self::DevilsAdvocate,
+        Self::Decision2x2,
+        Self::WritingPlanning,
+        Self::LifeCareerOps,
+    ];
+
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "free_brainstorm" => Some(Self::FreeBrainstorm),
+            "devils_advocate" => Some(Self::DevilsAdvocate),
+            "decision_2x2" => Some(Self::Decision2x2),
+            "writing_planning" => Some(Self::WritingPlanning),
+            "life_career_ops" => Some(Self::LifeCareerOps),
+            _ => None,
+        }
+    }
+
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::FreeBrainstorm => "free_brainstorm",
+            Self::DevilsAdvocate => "devils_advocate",
+            Self::Decision2x2 => "decision_2x2",
+            Self::WritingPlanning => "writing_planning",
+            Self::LifeCareerOps => "life_career_ops",
+        }
+    }
 }
 
 /// Request payload for starting a Think-mode everyday session via `POST /api/sessions`.
@@ -1327,12 +1582,22 @@ impl DeskClient {
                 "think prompt text must not be empty".to_string(),
             ));
         }
+        let session_mode =
+            ThinkSessionMode::from_wire_str(&request.session_mode).ok_or_else(|| {
+                DeskError::InvalidConfig(format!(
+                    "invalid think sessionMode: {}",
+                    request.session_mode.trim()
+                ))
+            })?;
+        let lens = ThinkLensKind::from_wire_str(&request.lens).ok_or_else(|| {
+            DeskError::InvalidConfig(format!("invalid think lens: {}", request.lens.trim()))
+        })?;
         let url = self.config().http_url("api/sessions")?;
         let wire = StartThinkSessionWire {
             project_id: None,
             role: "agent",
-            session_mode: request.session_mode.trim(),
-            lens: request.lens.trim(),
+            session_mode: session_mode.as_wire_str(),
+            lens: lens.as_wire_str(),
             input: ThinkInput { text: trimmed },
         };
         self.bots_send_json(Method::POST, url, Some(&wire)).await
@@ -1678,5 +1943,206 @@ mod tests {
         assert_eq!(vis.path.as_deref(), Some(".agent-flow/VISION.md"));
         assert_eq!(vis.exists, Some(true));
         assert_eq!(vis.vision_text(), "# Goals");
+    }
+
+    #[test]
+    fn factory_loop_record_parses_scalar_spend_today_and_paused_reason() {
+        let paused: FactoryProjectState = serde_json::from_value(json!({
+            "projectId": "p1",
+            "loop": {
+                "projectId": "p1",
+                "state": "paused",
+                "loop": {
+                    "mode": "software_factory",
+                    "pausedReason": "daily_budget",
+                    "spendToday": 22.5,
+                    "consecutiveFailures": 0
+                },
+                "updatedAt": "2026-12-07T00:00:00Z"
+            }
+        }))
+        .expect("deserialize factory state with spendToday");
+        let loop_rec = paused.loop_state.as_ref().expect("loop record");
+        assert_eq!(loop_rec.spend_today_usd(), Some(22.5));
+        assert_eq!(loop_rec.paused_reason(), Some("daily_budget"));
+
+        let zero_int: FactoryLoopRecord = serde_json::from_value(json!({
+            "projectId": "p1",
+            "state": "idle",
+            "loop": { "spendToday": 0, "pausedReason": null }
+        }))
+        .expect("deserialize zero spendToday");
+        assert_eq!(zero_int.spend_today_usd(), Some(0.0));
+        assert_eq!(zero_int.paused_reason(), None);
+
+        let neg_zero = FactoryLoopRecord {
+            project_id: "p1".to_string(),
+            state: "idle".to_string(),
+            loop_data: json!({ "spendToday": -0.0 }),
+            updated_at: String::new(),
+        };
+        assert!(
+            neg_zero
+                .spend_today_usd()
+                .is_some_and(|v| v == 0.0 && v.is_sign_positive())
+        );
+
+        for invalid in [
+            json!({ "projectId": "p1", "state": "idle", "loop": {} }),
+            json!({ "projectId": "p1", "state": "idle", "loop": { "spendToday": -1.0 } }),
+            json!({ "projectId": "p1", "state": "idle", "loop": { "spendToday": "22.5" } }),
+            json!({ "projectId": "p1", "state": "idle", "loop": { "spendToday": { "usd": 22.5 } } }),
+        ] {
+            let rec: FactoryLoopRecord =
+                serde_json::from_value(invalid).expect("deserialize invalid spendToday");
+            assert_eq!(rec.spend_today_usd(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn start_think_session_rejects_invalid_mode_and_lens_fail_closed() {
+        let client =
+            DeskClient::new(DeskConfig::new("http://127.0.0.1:9999", "tok").unwrap()).unwrap();
+        let bad_mode = client
+            .start_think_session(&StartThinkSessionRequest {
+                session_mode: "code".to_string(),
+                lens: "decision_2x2".to_string(),
+                text: "Compare deployment options".to_string(),
+            })
+            .await;
+        assert!(matches!(bad_mode, Err(DeskError::InvalidConfig(_))));
+
+        let empty_mode = client
+            .start_think_session(&StartThinkSessionRequest {
+                session_mode: "   ".to_string(),
+                lens: "free_brainstorm".to_string(),
+                text: "Compare deployment options".to_string(),
+            })
+            .await;
+        assert!(matches!(empty_mode, Err(DeskError::InvalidConfig(_))));
+
+        let bad_lens = client
+            .start_think_session(&StartThinkSessionRequest {
+                session_mode: "ideation".to_string(),
+                lens: "unknown_lens".to_string(),
+                text: "Compare deployment options".to_string(),
+            })
+            .await;
+        assert!(matches!(bad_lens, Err(DeskError::InvalidConfig(_))));
+
+        let empty_text = client
+            .start_think_session(&StartThinkSessionRequest {
+                session_mode: "doc".to_string(),
+                lens: "writing_planning".to_string(),
+                text: "   ".to_string(),
+            })
+            .await;
+        assert!(matches!(empty_text, Err(DeskError::InvalidConfig(_))));
+    }
+
+    #[tokio::test]
+    async fn start_think_session_emits_top_level_mode_and_all_five_lenses() {
+        for mode in ThinkSessionMode::ALL {
+            for lens in ThinkLensKind::ALL {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap();
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let (_, raw_body) = req.split_once("\r\n\r\n").unwrap();
+                    let body_json: Value = serde_json::from_str(raw_body.trim()).unwrap();
+                    let resp_body = json!({
+                        "status": "started",
+                        "sessionId": "sess-think-1",
+                        "seq": 1
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                    body_json
+                });
+                let client =
+                    DeskClient::new(DeskConfig::new(format!("http://{addr}"), "tok").unwrap())
+                        .unwrap();
+                let outcome = client
+                    .start_think_session(&StartThinkSessionRequest {
+                        session_mode: format!(" {} ", mode.as_wire_str().to_ascii_uppercase()),
+                        lens: format!(" {} ", lens.as_wire_str().to_ascii_uppercase()),
+                        text: "  Explore strategy  ".to_string(),
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    outcome,
+                    StartSessionOutcome::Started { session_id, .. } if session_id == "sess-think-1"
+                ));
+                let sent = server.await.unwrap();
+                assert_eq!(sent["projectId"], Value::Null);
+                assert_eq!(sent["role"], json!("agent"));
+                assert_eq!(sent["sessionMode"], json!(mode.as_wire_str()));
+                assert_eq!(sent["lens"], json!(lens.as_wire_str()));
+                assert_eq!(sent["input"]["text"], json!("Explore strategy"));
+            }
+        }
+    }
+
+    #[test]
+    fn incidents_store_merges_drafts_and_incidents_and_resolves_summary() {
+        let mut store = IncidentsStoreResponse {
+            incidents: vec![
+                json!({
+                    "id": "inc-1",
+                    "action": "approve",
+                    "updatedAt": "2026-12-07T01:00:00Z",
+                    "summary": "Top-level summary preserved",
+                    "data": { "target": "org/repo#12" }
+                }),
+                json!({
+                    "id": "inc-2",
+                    "action": "report",
+                    "updatedAt": "2026-12-07T02:00:00Z",
+                    "data": { "summary": "", "title": "Fallback title", "description": "Detail" }
+                }),
+            ],
+            drafts: BTreeMap::from([(
+                "inc-1".to_string(),
+                IncidentRecordEntry {
+                    id: "inc-1".to_string(),
+                    action: "approve".to_string(),
+                    updated_at: "2026-12-07T01:00:00Z".to_string(),
+                    data: json!({ "target": "org/repo#12" }),
+                },
+            )]),
+        };
+
+        let merged = store.merged_records();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            merged[0].resolved_summary(),
+            Some("Top-level summary preserved")
+        );
+        assert_eq!(merged[0].resolved_target(), Some("org/repo#12"));
+        assert_eq!(merged[1].id, "inc-2");
+        assert_eq!(merged[1].resolved_summary(), Some("Fallback title"));
+
+        store.upsert_record_value(&json!({
+            "id": "inc-1",
+            "action": "publish",
+            "updatedAt": "2026-12-07T03:00:00Z",
+            "data": { "published": true }
+        }));
+        let updated = store.merged_records();
+        assert_eq!(updated[0].action, "publish");
+        assert_eq!(
+            updated[0].resolved_summary(),
+            Some("Top-level summary preserved")
+        );
+        assert_eq!(updated[0].resolved_target(), Some("org/repo#12"));
     }
 }

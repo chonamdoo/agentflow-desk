@@ -2709,7 +2709,7 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
-                .refresh_self_improvement(&project_id)
+                .refresh_self_improvement_with_mode(&project_id, "auto")
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx
@@ -6019,38 +6019,23 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         let active_qa_scope = self.active_qa_scope.clone();
         self.runtime.spawn(async move {
-            let req_id = format!(
-                "qa-gpui-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            );
-            let body = CreateQaRequestBody {
-                request_id: req_id,
-                project_id: project_id.clone(),
-                af_run: af_run.clone(),
-                suite_id: "af-mobile-smoke".to_string(),
-                required_platforms,
-            };
-            match client.create_qa_request(&body).await {
-                Ok(_) => {
-                    refresh_qa_requests_after_mutation(
-                        &client,
-                        &active_qa_scope,
-                        project_id,
-                        af_run,
-                        &tx,
-                    )
-                    .await;
-                    let _ = tx.send(BackendMsg::QaActionResult(Ok(()))).await;
-                }
+            let commit_sha = match resolve_qa_commit_sha(&client, &project_id, &af_run).await {
+                Ok(sha) => sha,
                 Err(err) => {
-                    let _ = tx
-                        .send(BackendMsg::QaActionResult(Err(err.to_string())))
-                        .await;
+                    let _ = tx.send(BackendMsg::QaActionResult(Err(err))).await;
+                    return;
                 }
-            }
+            };
+            submit_qa_request(
+                &client,
+                &active_qa_scope,
+                &tx,
+                project_id,
+                af_run,
+                commit_sha,
+                required_platforms,
+            )
+            .await;
         });
     }
 
@@ -6973,6 +6958,139 @@ async fn ensure_preset_bot(
     let bot_id = created.bot_id.clone();
     known_bots.push(created);
     Ok((bot_id, true))
+}
+
+async fn resolve_git_head_sha(repo_path: &str) -> Result<String, String> {
+    let path = repo_path.to_string();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&path)
+            .args(["rev-parse", "--verify", "HEAD"])
+            .output()
+    })
+    .await
+    .map_err(|err| format!("git rev-parse 태스크 오류: {err}"))?
+    .map_err(|err| format!("git rev-parse 실행 실패: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "git HEAD 커밋을 확인할 수 없습니다".to_string()
+        } else {
+            format!("git HEAD 조회 실패: {stderr}")
+        });
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !desk_protocol::qa::is_valid_qa_commit_sha(&sha) {
+        return Err("유효한 non-zero Git 커밋 SHA가 아닙니다".to_string());
+    }
+    Ok(sha.to_ascii_lowercase())
+}
+
+async fn resolve_qa_commit_sha(
+    client: &DeskClient,
+    project_id: &str,
+    af_run: &str,
+) -> Result<String, String> {
+    let snapshot = client
+        .get_snapshot()
+        .await
+        .map_err(|err| format!("프로젝트 커밋 정보를 불러오지 못했습니다: {err}"))?;
+
+    if let Some(af) = snapshot.af.as_ref()
+        && let Some(pr_sha) = af.pr_sha_for_run(af_run)
+        && desk_protocol::qa::is_valid_qa_commit_sha(&pr_sha)
+    {
+        return Ok(pr_sha.trim().to_ascii_lowercase());
+    }
+
+    let mut repo_candidates: Vec<String> = Vec::new();
+    let push_candidate = |candidates: &mut Vec<String>, path: &str| {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() && !candidates.iter().any(|c| c == trimmed) {
+            candidates.push(trimmed.to_string());
+        }
+    };
+    if let Some(af) = snapshot.af.as_ref() {
+        if let Some(worktree) = af
+            .runs
+            .iter()
+            .find(|r| r.run == af_run && r.project.as_deref().is_none_or(|p| p == project_id))
+            .and_then(|r| r.worktree.as_deref())
+        {
+            push_candidate(&mut repo_candidates, worktree);
+        }
+        if let Some(path) = af
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.path.as_str())
+        {
+            push_candidate(&mut repo_candidates, path);
+        }
+    }
+    if let Some(path) = snapshot
+        .projects
+        .iter()
+        .find(|p| p.id == project_id)
+        .map(|p| p.path.as_str())
+    {
+        push_candidate(&mut repo_candidates, path);
+    }
+
+    let mut last_err: Option<String> = None;
+    for candidate in repo_candidates {
+        if !std::path::Path::new(&candidate).exists() {
+            continue;
+        }
+        match resolve_git_head_sha(&candidate).await {
+            Ok(sha) => return Ok(sha),
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        "프로젝트의 유효한 Git HEAD 또는 PR 커밋 SHA를 확인할 수 없어 QA 요청을 만들 수 없습니다."
+            .to_string()
+    }))
+}
+
+async fn submit_qa_request(
+    client: &DeskClient,
+    active_qa_scope: &Mutex<Option<QaScope>>,
+    tx: &async_channel::Sender<BackendMsg>,
+    project_id: String,
+    af_run: String,
+    commit_sha: String,
+    required_platforms: Vec<QaPlatform>,
+) {
+    let req_id = format!(
+        "qa-gpui-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let body = CreateQaRequestBody {
+        request_id: req_id,
+        project_id: project_id.clone(),
+        af_run: af_run.clone(),
+        commit_sha,
+        suite_id: "af-mobile-smoke".to_string(),
+        required_platforms,
+    };
+    match client.create_qa_request(&body).await {
+        Ok(_) => {
+            refresh_qa_requests_after_mutation(client, active_qa_scope, project_id, af_run, tx)
+                .await;
+            let _ = tx.send(BackendMsg::QaActionResult(Ok(()))).await;
+        }
+        Err(err) => {
+            let _ = tx
+                .send(BackendMsg::QaActionResult(Err(err.to_string())))
+                .await;
+        }
+    }
 }
 
 async fn refresh_qa_requests_after_mutation(
@@ -11628,6 +11746,574 @@ Idle: 2
     }
 
     #[test]
+    fn refresh_self_improvement_proposals_sends_explicit_mode_and_emits_project_loaded() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let (tx, rx) = async_channel::bounded(8);
+        let backend = BackendController::new(rt.clone(), tx);
+
+        let (addr, server) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.expect("read");
+                let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                assert!(
+                    req_text.starts_with(
+                        "POST /api/projects/proj-1/self-improvement/refresh HTTP/1.1"
+                    ),
+                    "unexpected request: {req_text}"
+                );
+                let body_str = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+                let body_json: serde_json::Value =
+                    serde_json::from_str(body_str).expect("parse request body");
+                assert_eq!(body_json, serde_json::json!({ "mode": "auto" }));
+                let resp_body = serde_json::json!({
+                    "projectId": "proj-1",
+                    "settings": {
+                        "enabled": true,
+                        "captureReviewLessons": true,
+                        "proposalMode": "draft_only"
+                    },
+                    "g7PromotionBlocked": true,
+                    "maxAllowedStage": "proposed",
+                    "proposals": [],
+                    "lessons": []
+                })
+                .to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream
+                    .write_all(http_resp.as_bytes())
+                    .await
+                    .expect("write response");
+            });
+            (addr, server)
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").expect("cfg");
+        let client = DeskClient::new(cfg).expect("client");
+        *backend.client_slot.lock().expect("client slot") = Some(client);
+
+        let conn = backend.connection_generation();
+        backend.refresh_self_improvement_proposals(conn, "proj-1".to_string());
+
+        let msg = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), rx.recv()).await })
+            .expect("msg timeout")
+            .expect("msg");
+        match msg {
+            BackendMsg::SelfImprovementProjectLoaded {
+                connection,
+                project_id,
+                result,
+                ..
+            } => {
+                assert_eq!(connection, conn);
+                assert_eq!(project_id, "proj-1");
+                let state = result.expect("loaded state");
+                assert_eq!(state.project_id, "proj-1");
+                assert!(state.settings.capture_review_lessons);
+            }
+            _ => panic!("expected SelfImprovementProjectLoaded"),
+        }
+        rt.block_on(server).expect("server join");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backend_refresh_self_improvement_proposals_real_server_journey_e2e() {
+        use std::fs::{self, File};
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        const TEST_TOKEN: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+        static SERVER_BIN: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct ServerHandle {
+            port: u16,
+            child: Child,
+            _guard: TempDirGuard,
+        }
+        impl Drop for ServerHandle {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        let (server_bin, migrations_dir) = SERVER_BIN
+            .get_or_init(|| {
+                let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+                let repo_root = manifest_dir
+                    .ancestors()
+                    .find(|p| {
+                        p.join("server-rs/Cargo.toml").is_file()
+                            && p.join("server-rs/crates/af-desk-db/migrations").is_dir()
+                    })
+                    .expect("locate repo root")
+                    .to_path_buf();
+                let migrations = repo_root.join("server-rs/crates/af-desk-db/migrations");
+                if let Ok(raw) = std::env::var("AFDESK_SERVER_BIN") {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        let p = PathBuf::from(trimmed);
+                        let resolved = if p.is_absolute() {
+                            p
+                        } else {
+                            repo_root.join(p)
+                        };
+                        assert!(resolved.is_file(), "missing AFDESK_SERVER_BIN");
+                        return (resolved, migrations);
+                    }
+                }
+                let target_dir = std::env::var("CARGO_TARGET_DIR")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .map(|v| {
+                        let p = PathBuf::from(v);
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            repo_root.join(p)
+                        }
+                    })
+                    .unwrap_or_else(|| repo_root.join("server-rs/target"));
+                let manifest = repo_root.join("server-rs/Cargo.toml");
+                let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+                let status = Command::new(cargo)
+                    .current_dir(&repo_root)
+                    .args([
+                        "build",
+                        "--locked",
+                        "--quiet",
+                        "--manifest-path",
+                        &manifest.display().to_string(),
+                        "--target-dir",
+                        &target_dir.display().to_string(),
+                        "-p",
+                        "af-desk-server",
+                        "--bin",
+                        "af-desk-server",
+                    ])
+                    .status()
+                    .expect("build af-desk-server");
+                assert!(status.success(), "cargo build af-desk-server failed");
+                let bin = target_dir
+                    .join("debug")
+                    .join(format!("af-desk-server{}", std::env::consts::EXE_SUFFIX));
+                assert!(bin.is_file(), "built af-desk-server missing");
+                (bin, migrations)
+            })
+            .clone();
+
+        let spawn_srv = |label: &str, af_bin: Option<&Path>| -> (PathBuf, ServerHandle) {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "af-desk-gpui-si-{label}-{}-{seq}-{nanos}",
+                std::process::id()
+            ));
+            for sub in ["home", "xdg-state", "afdesk-home", "data", "lock"] {
+                fs::create_dir_all(root.join(sub)).expect("create temp sub");
+            }
+            let guard = TempDirGuard(root.clone());
+
+            fs::write(
+                root.join("data/settings.json"),
+                serde_json::to_string(&serde_json::json!({
+                    "providers": { "disabled": ["claude", "codex", "cursor", "gemini"] },
+                    "selfImprovement": {
+                        "enabled": true,
+                        "captureReviewLessons": true,
+                        "proposalMode": "draft_only"
+                    }
+                }))
+                .expect("serialize settings"),
+            )
+            .expect("write settings");
+
+            let token_file = root.join("install-token");
+            fs::write(&token_file, format!("{TEST_TOKEN}\n")).expect("write token");
+            fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600))
+                .expect("chmod token");
+            let stderr_file = File::create(root.join("server.stderr")).expect("create stderr");
+
+            let path_env =
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/opt/homebrew/bin".into());
+            let mut cmd = Command::new(&server_bin);
+            cmd.env_clear()
+                .env("PATH", path_env)
+                .env("HOME", root.join("home"))
+                .env("XDG_STATE_HOME", root.join("xdg-state"))
+                .env("AFDESK_HOME", root.join("afdesk-home"))
+                .env("AFDESK_TEST", "1")
+                .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+                .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+                .env("AFDESK_DISABLE_STORAGE_MAINTENANCE", "1")
+                .env("NO_PROXY", "127.0.0.1,localhost,::1")
+                .env("no_proxy", "127.0.0.1,localhost,::1")
+                .args([
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "0",
+                    "--version",
+                    "0.1.0-desk-gpui-si-e2e",
+                ])
+                .arg("--token-file")
+                .arg(&token_file)
+                .arg("--lock-home")
+                .arg(root.join("lock"))
+                .arg("--data-dir")
+                .arg(root.join("data"))
+                .arg("--migrations-dir")
+                .arg(&migrations_dir)
+                .arg("--instance-id")
+                .arg(format!("desk-gpui-si-{seq}"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(stderr_file));
+
+            for k in ["TMPDIR", "LANG", "LC_ALL"] {
+                if let Ok(v) = std::env::var(k) {
+                    cmd.env(k, v);
+                }
+            }
+            if let Some(af) = af_bin {
+                cmd.env("AF_BIN", af);
+            }
+
+            let mut child = cmd.spawn().expect("spawn af-desk-server");
+            let stdout = child.stdout.take().expect("capture stdout");
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read ready line");
+            assert!(n > 0, "af-desk-server exited before ready line");
+            let ready: serde_json::Value = serde_json::from_str(line.trim()).expect("parse ready");
+            let port = ready["port"].as_u64().expect("ready port") as u16;
+            assert!(port > 0, "ready port must be positive");
+            (
+                root,
+                ServerHandle {
+                    port,
+                    child,
+                    _guard: guard,
+                },
+            )
+        };
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+
+        let create_project = |port: u16, name: &str, path: &Path| -> String {
+            let body = serde_json::json!({
+                "name": name,
+                "path": path.display().to_string()
+            })
+            .to_string();
+            let req = format!(
+                "POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let raw_resp = rt.block_on(async {
+                let mut stream = TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .expect("connect server");
+                stream
+                    .write_all(req.as_bytes())
+                    .await
+                    .expect("write create project");
+                let mut buf = Vec::new();
+                stream
+                    .read_to_end(&mut buf)
+                    .await
+                    .expect("read create resp");
+                String::from_utf8(buf).expect("utf8 resp")
+            });
+            let resp_body = raw_resp.split("\r\n\r\n").nth(1).expect("http body");
+            let parsed: serde_json::Value = serde_json::from_str(resp_body).expect("project json");
+            parsed["project"]["id"]
+                .as_str()
+                .expect("project id")
+                .to_string()
+        };
+
+        let wait_healthy = |port: u16| {
+            rt.block_on(async {
+                for _ in 0..40 {
+                    if DeskClient::probe_health(&format!("http://127.0.0.1:{port}"))
+                        .await
+                        .is_ok()
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                panic!("server did not become healthy");
+            });
+        };
+
+        let (no_af_root, no_af_srv) = spawn_srv("no-af", None);
+        wait_healthy(no_af_srv.port);
+        let no_af_repo = no_af_root.join("git-repo");
+        fs::create_dir_all(no_af_repo.join(".agent-flow")).expect("create .agent-flow");
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&no_af_repo)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        fs::write(
+            no_af_repo.join(".agent-flow/arch-rules.toml"),
+            "schema_version = \"af-arch-rules/1\"\n\n[repo]\ndefault_branch = \"main\"\nbaseline_file = \".agent-flow/arch-baseline.json\"\nexclude_globs = []\n\n[[rules]]\nid = \"shadow-no-legacy-hack\"\nkind = \"diff_token_ratchet\"\nmode = \"shadow\"\nenabled = true\ntokens = [\"LEGACY_HACK\"]\nnet_delta = false\norigin = \"test\"\nmax_dismissal_rate = 0.25\nmin_eval_samples = 10\n",
+        )
+        .expect("write arch-rules.toml");
+        fs::write(no_af_repo.join("lib.rs"), "pub fn ok() -> i32 { 1 }\n").expect("write");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "feat: initial"]);
+        fs::write(
+            no_af_repo.join("lib.rs"),
+            "pub fn bad() -> i32 { LEGACY_HACK }\n",
+        )
+        .expect("write");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "feat: add hack"]);
+        fs::write(no_af_repo.join("lib.rs"), "pub fn ok() -> i32 { 2 }\n").expect("write");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "fix: remove hack"]);
+
+        let pid_local = create_project(no_af_srv.port, "GPUI Local Git", &no_af_repo);
+        let (tx, rx) = async_channel::bounded(8);
+        let backend = BackendController::new(rt.clone(), tx);
+        let cfg = DeskConfig::new(format!("http://127.0.0.1:{}", no_af_srv.port), TEST_TOKEN)
+            .expect("cfg");
+        let client = DeskClient::new(cfg).expect("client");
+        *backend.client_slot.lock().expect("client slot") = Some(client);
+
+        let conn = backend.connection_generation();
+        backend.refresh_self_improvement_proposals(conn, pid_local.clone());
+        let local_msg = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), rx.recv()).await })
+            .expect("local refresh timeout")
+            .expect("local refresh msg");
+        match local_msg {
+            BackendMsg::SelfImprovementProjectLoaded {
+                project_id,
+                result: Ok(state),
+                ..
+            } => {
+                assert_eq!(project_id, pid_local);
+                assert!(!state.proposals.is_empty());
+            }
+            BackendMsg::SelfImprovementProjectLoaded {
+                result: Err(err), ..
+            } => panic!("expected Ok SelfImprovementProjectLoaded, got Err: {err}"),
+            _ => panic!("expected SelfImprovementProjectLoaded"),
+        }
+
+        fs::write(
+            no_af_repo.join(".agent-flow/arch-rules.toml"),
+            "invalid = [toml",
+        )
+        .expect("write broken arch-rules.toml");
+        backend.refresh_self_improvement_proposals(conn, pid_local.clone());
+        let bad_msg = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), rx.recv()).await })
+            .expect("bad toml timeout")
+            .expect("bad toml msg");
+        match bad_msg {
+            BackendMsg::SelfImprovementProjectLoaded {
+                project_id,
+                result: Err(err_msg),
+                ..
+            } => {
+                assert_eq!(project_id, pid_local);
+                assert!(
+                    err_msg.contains("arch_backtest_failed"),
+                    "expected arch_backtest_failed in UI error, got {err_msg}"
+                );
+            }
+            BackendMsg::SelfImprovementProjectLoaded { result: Ok(_), .. } => {
+                panic!("expected Err SelfImprovementProjectLoaded, got Ok");
+            }
+            _ => panic!("expected SelfImprovementProjectLoaded"),
+        }
+
+        drop(no_af_srv);
+
+        let af_seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let af_bin_root = std::env::temp_dir().join(format!(
+            "af-desk-gpui-si-bin-{}-{af_seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&af_bin_root).expect("create af bin root");
+        let _af_bin_guard = TempDirGuard(af_bin_root.clone());
+        let retro_json_path = af_bin_root.join("retro.json");
+        fs::write(
+            &retro_json_path,
+            serde_json::to_string(&serde_json::json!({
+                "format": "af-retro/1",
+                "read_only": true,
+                "run": null,
+                "runs_analyzed": 1,
+                "outcomes": {
+                    "done": 1, "aborted": 0, "active": 0,
+                    "blocked_events": 0, "task_failures": 0, "provider_errors": 0
+                },
+                "verify": {
+                    "total": 1, "green": 1, "failed": 0, "error": 0, "unavailable": 0,
+                    "incomplete": 0, "invalid": 0, "flaky": 0, "contract_broken": 0,
+                    "test_first": 0, "failing_gates": {}
+                },
+                "cost": {
+                    "calls": 2, "usd": 0.1, "known_usd": 0.1, "usd_missing": 0,
+                    "effort_drift_calls": 0, "effort_unknown_calls": 0, "model_drift_calls": 0
+                },
+                "review": {
+                    "total": 2, "approve": 1, "request_changes": 1, "unavailable": 0,
+                    "rework_renders": 1, "ungrounded_findings": 0,
+                    "partial_or_failed_coverage": 0, "limit_reached": 0,
+                    "max_request_changes_per_run": 1
+                },
+                "skills": {
+                    "renders": 1, "budget_over_renders": 0, "truncated_renders": 0,
+                    "total_render_bytes": 128, "total_skill_bytes": 64, "skipped_skill_events": 0,
+                    "skill_reads": 1, "full_reads": 1, "partial_reads": 0,
+                    "duplicate_reads": 0, "top_read_files": []
+                },
+                "runs": [
+                    {
+                        "run": "run-1", "composition": "default", "model_observed": "model-a",
+                        "status": "done", "verify_total": 1, "verify_failed": 0, "verify_error": 0,
+                        "verify_unavailable": 0, "verify_incomplete": 0, "verify_invalid": 0,
+                        "verify_flaky": 0, "review_request_changes": 1, "rework_renders": 1,
+                        "calls": 2, "known_usd": 0.1, "usd_missing": 0, "effort_drift_calls": 0,
+                        "skill_reads": 1, "duplicate_skill_reads": 0, "budget_over_renders": 0
+                    }
+                ],
+                "recommendations": [
+                    {
+                        "code": "review_contract_drift",
+                        "severity": "high",
+                        "category": "review",
+                        "targetSurface": "skills",
+                        "evidence": "Review drift with Bearer gpuiSecret1234567890",
+                        "action": "Check contract before review"
+                    }
+                ]
+            }))
+            .expect("retro json"),
+        )
+        .expect("write retro fixture");
+        let fake_af = af_bin_root.join("fake-af.sh");
+        fs::write(
+            &fake_af,
+            format!(
+                "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nexit 2\n",
+                retro_json_path.display()
+            ),
+        )
+        .expect("write fake af");
+        fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+
+        let (af_root, af_srv) = spawn_srv("with-af", Some(&fake_af));
+        wait_healthy(af_srv.port);
+        let af_repo = af_root.join("repo");
+        fs::create_dir_all(&af_repo).expect("af repo");
+        let pid_af = create_project(af_srv.port, "GPUI AF Retro", &af_repo);
+
+        let cfg_af = DeskConfig::new(format!("http://127.0.0.1:{}", af_srv.port), TEST_TOKEN)
+            .expect("cfg af");
+        let client_af = DeskClient::new(cfg_af).expect("client af");
+        *backend.client_slot.lock().expect("client slot") = Some(client_af);
+        let conn_af = backend.connection_generation();
+        backend.refresh_self_improvement_proposals(conn_af, pid_af.clone());
+        let af_msg = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), rx.recv()).await })
+            .expect("af refresh timeout")
+            .expect("af refresh msg");
+        match af_msg {
+            BackendMsg::SelfImprovementProjectLoaded {
+                project_id,
+                result: Ok(state),
+                ..
+            } => {
+                assert_eq!(project_id, pid_af);
+                assert!(
+                    state
+                        .proposals
+                        .iter()
+                        .any(|p| p.lesson.contains("Check contract before review"))
+                );
+                assert!(
+                    state
+                        .lessons
+                        .iter()
+                        .any(|l| l.source_ref.as_deref() == Some("retro:review_contract_drift"))
+                );
+                assert!(
+                    state
+                        .lessons
+                        .iter()
+                        .all(|l| !l.text.contains("gpuiSecret1234567890"))
+                );
+            }
+            BackendMsg::SelfImprovementProjectLoaded {
+                result: Err(err), ..
+            } => panic!("expected Ok SelfImprovementProjectLoaded, got Err: {err}"),
+            _ => panic!("expected SelfImprovementProjectLoaded"),
+        }
+    }
+
+    #[test]
     fn format_work_item_error_ko_maps_all_errors_to_korean_without_raw_english() {
         let cases = [
             (
@@ -12143,5 +12829,312 @@ Idle: 2
         assert_eq!(sent_json["accountId"], "acc-1");
         assert_eq!(sent_json["input"]["text"], "작업 폴더에서 새 대화 시작");
         assert_eq!(sent_json["workspace"], serde_json::json!({}));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qa_create_request_resolves_real_git_head_sha_and_fails_closed_without_head() {
+        use std::fs;
+        use std::io::{BufRead, BufReader};
+        use std::path::{Path, PathBuf};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        const TEST_TOKEN: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+        static QA_SERVER_BIN: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct ServerHandle {
+            port: u16,
+            child: Child,
+            _guard: TempDirGuard,
+        }
+        impl Drop for ServerHandle {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        let (server_bin, migrations_dir) = QA_SERVER_BIN
+            .get_or_init(|| {
+                let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .ancestors()
+                    .find(|p| p.join("server-rs/Cargo.toml").is_file())
+                    .expect("locate repo root")
+                    .to_path_buf();
+                let migrations = repo_root.join("server-rs/crates/af-desk-db/migrations");
+                if let Some(raw) = std::env::var("AFDESK_SERVER_BIN")
+                    .or_else(|_| std::env::var("AF_DESK_SERVER_BIN"))
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                {
+                    let p = PathBuf::from(&raw);
+                    return (
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            repo_root.join(p)
+                        },
+                        migrations,
+                    );
+                }
+                let target_dir = std::env::var("CARGO_TARGET_DIR")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .map(|v| {
+                        let p = PathBuf::from(v);
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            repo_root.join(p)
+                        }
+                    })
+                    .unwrap_or_else(|| repo_root.join("server-rs/target"));
+                let candidate = target_dir.join("debug/af-desk-server");
+                assert!(
+                    candidate.is_file(),
+                    "missing server bin at {}",
+                    candidate.display()
+                );
+                (candidate, migrations)
+            })
+            .clone();
+
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "af-gpui-qa-g22-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        let (data_dir, lock_home, fake_home) = (
+            root.join("data"),
+            root.join("lock-home"),
+            root.join("fake-home"),
+        );
+        for d in [&data_dir, &lock_home, &fake_home] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+        let guard = TempDirGuard(root.clone());
+
+        let mut child = Command::new(&server_bin)
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--data-dir",
+                data_dir.to_str().expect("data utf8"),
+                "--migrations-dir",
+                migrations_dir.to_str().expect("migrations utf8"),
+                "--lock-home",
+                lock_home.to_str().expect("lock utf8"),
+            ])
+            .env("AFDESK_TOKEN", TEST_TOKEN)
+            .env("AFDESK_HOME", &root)
+            .env("AF_DESK_HOME", &root)
+            .env("HOME", &fake_home)
+            .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+            .env_remove("AGY_HOME")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn af-desk-server");
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+        let mut line = String::new();
+        assert!(
+            reader.read_line(&mut line).expect("read ready") > 0,
+            "server exited early"
+        );
+        let ready: serde_json::Value = serde_json::from_str(line.trim()).expect("ready json");
+        let srv = ServerHandle {
+            port: ready["port"].as_u64().expect("port") as u16,
+            child,
+            _guard: guard,
+        };
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        rt.block_on(async {
+            for _ in 0..40 {
+                if DeskClient::probe_health(&format!("http://127.0.0.1:{}", srv.port))
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("server health timeout");
+        });
+
+        let repo_dir = root.join("real-repo");
+        fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        run_git(&repo_dir, &["config", "user.name", "QA Tester"]);
+        run_git(&repo_dir, &["config", "user.email", "qa@example.com"]);
+        fs::write(repo_dir.join("README.md"), "real commit\n").expect("write readme");
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "-m", "init qa commit"]);
+        let head_sha = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+        assert!(desk_protocol::qa::is_valid_qa_commit_sha(&head_sha));
+
+        let unborn_dir = root.join("unborn-repo");
+        fs::create_dir_all(&unborn_dir).expect("mkdir unborn");
+        run_git(&unborn_dir, &["init", "-b", "main"]);
+
+        let create_project = |name: &str, path: &Path| -> String {
+            let body = serde_json::json!({
+                "name": name,
+                "path": path.display().to_string()
+            })
+            .to_string();
+            let req = format!(
+                "POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                srv.port,
+                body.len(),
+                body
+            );
+            let raw_resp = rt.block_on(async {
+                let mut stream = TcpStream::connect(("127.0.0.1", srv.port))
+                    .await
+                    .expect("connect");
+                stream.write_all(req.as_bytes()).await.expect("write");
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.expect("read");
+                String::from_utf8(buf).expect("utf8")
+            });
+            let resp_body = raw_resp.split("\r\n\r\n").nth(1).expect("body");
+            let parsed: serde_json::Value = serde_json::from_str(resp_body).expect("json");
+            parsed["project"]["id"].as_str().expect("pid").to_string()
+        };
+
+        let pid_real = create_project("RealGitRepo", &repo_dir);
+        let pid_unborn = create_project("UnbornGitRepo", &unborn_dir);
+
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(rt.clone(), tx);
+        let client = DeskClient::new(
+            DeskConfig::new(format!("http://127.0.0.1:{}", srv.port), TEST_TOKEN).expect("cfg"),
+        )
+        .expect("client");
+        *backend.client_slot.lock().expect("client slot") = Some(client.clone());
+
+        backend.create_qa_request(
+            pid_real.clone(),
+            "run-real-head".to_string(),
+            vec![QaPlatform::Android, QaPlatform::Ios],
+        );
+
+        let mut saw_loaded = false;
+        let mut saw_ok = false;
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while tokio::time::Instant::now() < deadline && (!saw_loaded || !saw_ok) {
+                if let Ok(Ok(msg)) =
+                    tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                {
+                    match msg {
+                        BackendMsg::QaRequestsLoaded {
+                            result: Ok(reqs), ..
+                        } => {
+                            assert_eq!(reqs.len(), 1);
+                            assert_eq!(reqs[0].commit_sha, head_sha);
+                            assert_ne!(reqs[0].commit_sha, "0000000");
+                            saw_loaded = true;
+                        }
+                        BackendMsg::QaActionResult(res) => {
+                            res.expect("create_qa_request must succeed");
+                            saw_ok = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        assert!(
+            saw_loaded && saw_ok,
+            "expected QaRequestsLoaded and QaActionResult(Ok)"
+        );
+
+        let stored = rt
+            .block_on(client.list_qa_requests(Some(&pid_real), Some("run-real-head")))
+            .expect("list persisted qa requests");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].commit_sha, head_sha);
+        assert_ne!(stored[0].commit_sha, "0000000");
+
+        backend.create_qa_request(
+            pid_unborn.clone(),
+            "run-unborn".to_string(),
+            vec![QaPlatform::Android],
+        );
+        let unborn_msg = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), rx.recv()).await })
+            .expect("unborn timeout")
+            .expect("unborn msg");
+        match unborn_msg {
+            BackendMsg::QaActionResult(Err(err)) => {
+                assert!(
+                    err.contains("HEAD") || err.contains("Git"),
+                    "unexpected error message: {err}"
+                );
+            }
+            _ => panic!("expected QaActionResult(Err) for unborn repo"),
+        }
+        let unborn_reqs = rt
+            .block_on(client.list_qa_requests(Some(&pid_unborn), None))
+            .expect("list unborn");
+        assert!(unborn_reqs.is_empty());
+
+        rt.block_on(submit_qa_request(
+            &client,
+            &backend.active_qa_scope,
+            &backend.ui_tx,
+            pid_real,
+            "run-zero".to_string(),
+            "0000000".to_string(),
+            vec![QaPlatform::Android],
+        ));
+        let zero_msg = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), rx.recv()).await })
+            .expect("zero timeout")
+            .expect("zero msg");
+        assert!(matches!(zero_msg, BackendMsg::QaActionResult(Err(_))));
     }
 }

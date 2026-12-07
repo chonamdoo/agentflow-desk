@@ -62,25 +62,21 @@ fn list<'a>(value: &'a Value, key: &str) -> Result<&'a [Value], SkillBundleError
         .ok_or_else(|| invalid(format!("manifest.yaml '{key}' must be a list")))
 }
 
-fn string_items<'a>(value: &'a Value, key: &str) -> Result<Vec<&'a str>, SkillBundleError> {
-    list(value, key)?
-        .iter()
-        .map(|item| {
-            item.as_str()
-                .ok_or_else(|| invalid(format!("manifest.yaml '{key}' must hold strings")))
-        })
-        .collect()
-}
-
 fn names_list(value: &Value, key: &str) -> Result<(), SkillBundleError> {
-    let mut seen = BTreeSet::new();
-    for item in string_items(value, key)? {
+    let slice = list(value, key)?;
+    let mut seen = (slice.len() > 1).then(BTreeSet::new);
+    for item_val in slice {
+        let item = item_val
+            .as_str()
+            .ok_or_else(|| invalid(format!("manifest.yaml '{key}' must hold strings")))?;
         if !is_name(item) {
             return Err(invalid(format!(
                 "manifest.yaml '{key}' entry '{item}' must match [a-z0-9-]{{1,64}}"
             )));
         }
-        if !seen.insert(item) {
+        if let Some(set) = seen.as_mut()
+            && !set.insert(item)
+        {
             return Err(invalid(format!(
                 "manifest.yaml '{key}' lists '{item}' more than once"
             )));
@@ -90,7 +86,10 @@ fn names_list(value: &Value, key: &str) -> Result<(), SkillBundleError> {
 }
 
 fn one_of_list(value: &Value, key: &str, allowed: &[&str]) -> Result<(), SkillBundleError> {
-    for item in string_items(value, key)? {
+    for item_val in list(value, key)? {
+        let item = item_val
+            .as_str()
+            .ok_or_else(|| invalid(format!("manifest.yaml '{key}' must hold strings")))?;
         if !allowed.contains(&item) {
             return Err(invalid(format!(
                 "manifest.yaml '{key}' entry '{item}' must be one of {}",
@@ -122,14 +121,14 @@ fn reject_unknown(
     allowed: &[&str],
     scope: &str,
 ) -> Result<(), SkillBundleError> {
+    if object.keys().all(|key| allowed.contains(&key.as_str())) {
+        return Ok(());
+    }
     let unknown: Vec<&str> = object
         .keys()
         .map(String::as_str)
         .filter(|key| !allowed.contains(key))
         .collect();
-    if unknown.is_empty() {
-        return Ok(());
-    }
     Err(invalid(format!(
         "{scope} has unknown keys: {}",
         unknown.join(", ")
@@ -140,8 +139,12 @@ fn check_inject(
     value: &Value,
     release_paths: &BTreeSet<&str>,
 ) -> Result<Vec<String>, SkillBundleError> {
-    let mut inject = Vec::new();
-    for path in string_items(value, "inject")? {
+    let slice = list(value, "inject")?;
+    let mut inject = Vec::with_capacity(slice.len());
+    for item in slice {
+        let path = item
+            .as_str()
+            .ok_or_else(|| invalid("manifest.yaml 'inject' must hold strings"))?;
         validate_rel_path(path).map_err(|err| invalid(format!("inject entry: {err}")))?;
         if path == MANIFEST_YAML || !release_paths.contains(path) {
             return Err(invalid(format!(

@@ -290,3 +290,199 @@ async fn factory_tick_throttles_cost_unknown_and_allows_start_when_cost_known() 
 
     sb.shutdown().await;
 }
+
+#[tokio::test]
+async fn factory_tick_enforces_daily_budget_pause_and_clears_on_budget_increase() {
+    let paths = ensure_paths();
+    let mut providers = BTreeMap::new();
+    for p in SUPPORTED_PROVIDERS {
+        providers.insert(p.to_string(), FakeProviderSpec::default());
+    }
+    let mut cfg = SandboxLaunchConfig::minimal("j09-f5-daily-budget", &paths, providers);
+    cfg.fake_af = true;
+    cfg.fake_gh = true;
+    cfg.git_repos = vec![GitRepoFixture {
+        name: "main".into(),
+        init_git: true,
+        initial_files: BTreeMap::from([
+            ("README.md".into(), "# j9 f5 test\n".into()),
+            ("src/lib.rs".into(), "pub fn ok() -> bool { true }\n".into()),
+            (
+                "VISION.md".into(),
+                "# Goals\n- Safe factory\n\n# Protected Paths\n- secrets/**\n".into(),
+            ),
+        ]),
+    }];
+
+    let sb = OutOfProcessSandbox::start(cfg)
+        .await
+        .expect("start sandbox");
+    let repo_main = sb.path("repos/main").display().to_string();
+    let (st, proj) = sb
+        .request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "J9 F5 Budget",
+                "path": repo_main,
+                "kind": "github",
+                "github": { "owner": "acme", "repo": "demo" }
+            })),
+        )
+        .await
+        .expect("create project");
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = proj["id"]
+        .as_str()
+        .or_else(|| proj["project"]["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let (st, _) = sb
+        .request(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "factory": { "enabled": true } })),
+        )
+        .await
+        .expect("enable factory");
+    assert_eq!(st, StatusCode::OK);
+
+    update_af_board_state(&sb.path("fake"), |board| {
+        board.cost_unknown = false;
+        board.cost_usd = Some(22.5);
+    })
+    .expect("set exceeded cost");
+
+    let (st, autonomy_resp) = sb
+        .request(
+            Method::PUT,
+            &format!("/api/projects/{pid}/autonomy"),
+            Some(json!({
+                "mode": "software_factory",
+                "limits": { "dailyBudgetUsd": 20.0, "maxConcurrentBuilds": 2, "maxOpenPrs": 4 }
+            })),
+        )
+        .await
+        .expect("enable software_factory");
+    assert_eq!(st, StatusCode::OK);
+    let snap_idle = sb
+        .wait_for_factory_tick(&pid, autonomy_resp["updatedAt"].as_str().unwrap_or(""))
+        .await
+        .expect("idle exceeded tick");
+    assert_eq!(snap_idle["loop"]["state"], "paused");
+    assert_eq!(snap_idle["loop"]["loop"]["pausedReason"], "daily_budget");
+    assert_eq!(snap_idle["loop"]["loop"]["spendToday"], 22.5);
+
+    let (st, admitted) = sb
+        .request(
+            Method::POST,
+            &format!("/api/projects/{pid}/factory/admit"),
+            Some(json!({ "workKey": "issue:acme/demo#104", "title": "F5 blocked item" })),
+        )
+        .await
+        .expect("admit 104");
+    assert_eq!(st, StatusCode::CREATED);
+    let item_104_id = admitted["id"].as_str().expect("item 104 id").to_string();
+
+    update_af_board_state(&sb.path("fake"), |board| {
+        board.cost_unknown = true;
+    })
+    .expect("set cost_unknown while paused");
+    let (st, tick_unk) = sb
+        .request(
+            Method::POST,
+            &format!("/api/projects/{pid}/factory/tick"),
+            Some(json!({})),
+        )
+        .await
+        .expect("tick unknown");
+    assert_eq!(st, StatusCode::OK);
+    let snap_unk = sb
+        .wait_for_factory_tick(&pid, tick_unk["updatedAt"].as_str().unwrap_or(""))
+        .await
+        .expect("wait unknown paused");
+    assert_eq!(snap_unk["loop"]["state"], "paused");
+    assert_eq!(snap_unk["loop"]["loop"]["pausedReason"], "daily_budget");
+    assert_eq!(snap_unk["loop"]["loop"]["spendToday"], 22.5);
+    assert_eq!(
+        snap_unk["loop"]["loop"]["lastError"],
+        "cost_unknown: usd_missing"
+    );
+    let af_recs_unk = sb.read_af_invocations().expect("read af invocations");
+    assert!(!af_recs_unk.iter().any(|r| r.command == "start"));
+
+    update_af_board_state(&sb.path("fake"), |board| {
+        board.cost_unknown = false;
+        board.cost_usd = Some(24.0);
+    })
+    .expect("set higher known cost while paused");
+    let (st, tick_hi) = sb
+        .request(
+            Method::POST,
+            &format!("/api/projects/{pid}/factory/tick"),
+            Some(json!({})),
+        )
+        .await
+        .expect("tick higher cost");
+    assert_eq!(st, StatusCode::OK);
+    let snap_hi = sb
+        .wait_for_factory_tick(&pid, tick_hi["updatedAt"].as_str().unwrap_or(""))
+        .await
+        .expect("wait higher cost paused");
+    assert_eq!(snap_hi["loop"]["state"], "paused");
+    assert_eq!(snap_hi["loop"]["loop"]["pausedReason"], "daily_budget");
+    assert_eq!(snap_hi["loop"]["loop"]["spendToday"], 24.0);
+    assert!(snap_hi["loop"]["loop"]["lastError"].is_null());
+    let af_recs_hi = sb.read_af_invocations().expect("read af invocations");
+    assert!(!af_recs_hi.iter().any(|r| r.command == "start"));
+
+    let (st, _) = sb
+        .request(
+            Method::PUT,
+            &format!("/api/projects/{pid}/autonomy"),
+            Some(json!({
+                "mode": "software_factory",
+                "limits": { "dailyBudgetUsd": 40.0, "maxConcurrentBuilds": 2, "maxOpenPrs": 4 }
+            })),
+        )
+        .await
+        .expect("raise daily budget");
+    assert_eq!(st, StatusCode::OK);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let snap_cleared = loop {
+        let (st_get, snap) = sb
+            .request(Method::GET, &format!("/api/projects/{pid}/factory"), None)
+            .await
+            .expect("poll cleared factory state");
+        assert_eq!(st_get, StatusCode::OK);
+        if snap["loop"]["state"] == "building" {
+            break snap;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for daily_budget clear: {snap}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+    assert_eq!(snap_cleared["loop"]["state"], "building", "{snap_cleared}");
+    assert!(snap_cleared["loop"]["loop"]["pausedReason"].is_null());
+    assert_eq!(snap_cleared["loop"]["loop"]["spendToday"], 24.0);
+    let item_104 = snap_cleared["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .find(|it| it["id"] == item_104_id)
+        .expect("item 104 present");
+    assert_eq!(item_104["stage"], "building");
+    let af_recs_cleared = sb.read_af_invocations().expect("read af invocations");
+    assert_eq!(
+        af_recs_cleared
+            .iter()
+            .filter(|r| r.command == "start")
+            .count(),
+        1
+    );
+
+    sb.shutdown().await;
+}

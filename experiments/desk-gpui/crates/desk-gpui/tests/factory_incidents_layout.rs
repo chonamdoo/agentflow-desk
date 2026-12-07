@@ -18,11 +18,17 @@ mod ui_components;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
-use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
     DeskClient, DeskConfig, FactoryAutonomyMode, FactoryItemRecord, FactoryLoopRecord,
@@ -30,11 +36,11 @@ use desk_protocol::{
     KillSwitchResponse, ScorecardParticipantRow,
 };
 use gpui::{
-    AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, EntityInputHandler,
-    IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions,
-    canvas, div, point, px, size,
+    AnyElement, AnyWindowHandle, App, AppContext, Application, AvailableSpace, Bounds, Context,
+    Entity, EntityInputHandler, IntoElement, ParentElement, Pixels, Render, Styled, Window,
+    WindowBounds, WindowOptions, canvas, div, point, px, size,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
 use crate::factory_incidents_pane::{
@@ -1274,33 +1280,502 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
 
     run_autonomy_http_wiring_checks(&rt, &factory_stop, cx, &mut failures);
 
+    pane.update(cx, |p, cx| {
+        p.set_context(
+            None,
+            Some("p-spend".to_string()),
+            Some("예산 테스트".to_string()),
+            Some("software_factory"),
+            cx,
+        );
+        p.sync_snapshot_autonomy(
+            Some("software_factory"),
+            Some(json!({ "dailyBudgetUsd": 20.0 })),
+            cx,
+        );
+        p.seed_fixtures(
+            Some(FactoryProjectState {
+                project_id: "p-spend".to_string(),
+                loop_state: Some(FactoryLoopRecord {
+                    project_id: "p-spend".to_string(),
+                    state: "paused".to_string(),
+                    loop_data: json!({
+                        "mode": "software_factory",
+                        "pausedReason": "daily_budget",
+                        "spendToday": 22.5
+                    }),
+                    updated_at: "2026-12-07T00:00:00Z".to_string(),
+                }),
+                ..FactoryProjectState::default()
+            }),
+            None,
+            VISION_STARTER_TEMPLATE,
+            None,
+        );
+        p.set_tab(FactoryIncidentsTab::Factory, cx);
+    });
+    if pane.read(cx).spend_today_usd() != Some(22.5) {
+        failures.push(format!(
+            "expected spend_today_usd Some(22.5), got {:?}",
+            pane.read(cx).spend_today_usd()
+        ));
+    }
+    if pane.read(cx).spend_today_summary_ko().as_deref() != Some("오늘 사용 $22.50 / $20.00") {
+        failures.push(format!(
+            "expected spend_today_summary_ko Some(\"오늘 사용 $22.50 / $20.00\"), got {:?}",
+            pane.read(cx).spend_today_summary_ko()
+        ));
+    }
+    if !pane.read(cx).is_daily_budget_exceeded() {
+        failures.push(
+            "expected is_daily_budget_exceeded() == true when spendToday >= budget".to_string(),
+        );
+    }
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        let palette = ThemePalette::for_mode(theme);
+        for w in [220.0_f32, 420.0, 900.0, 1280.0] {
+            let header = pane.update(cx, |p, _| p.render_daily_budget_header(palette));
+            let (hdr_outer, hdr_children) = measure_direct_children(header, w, window, cx);
+            if hdr_children.len() != 2 {
+                failures.push(format!(
+                    "spendToday daily_budget_header expected 2 children, got {} ({theme:?}@{w:.0})",
+                    hdr_children.len()
+                ));
+            } else {
+                for (ix, child) in hdr_children.iter().enumerate() {
+                    let tag = format!("spend_today_header_child[{ix}]/{theme:?}@{w:.0}");
+                    check_horizontal_bounds(&tag, *child, w, &mut failures);
+                    check_vertical_crush(&tag, *child, &mut failures);
+                }
+                if rects_intersect(hdr_children[0], hdr_children[1]) {
+                    failures.push(format!(
+                        "spendToday daily_budget_header children intersect ({theme:?}@{w:.0})"
+                    ));
+                }
+                if w >= 420.0
+                    && (px_f(hdr_children[0].top()) - px_f(hdr_children[1].top())).abs() > 1.5
+                {
+                    failures.push(format!(
+                        "spendToday daily_budget_header wrapped unexpectedly at {w:.0} ({theme:?}): y0={:.1} y1={:.1}",
+                        px_f(hdr_children[0].top()),
+                        px_f(hdr_children[1].top())
+                    ));
+                }
+            }
+            check_horizontal_bounds(
+                &format!("spend_today_budget_header/{theme:?}@{w:.0}"),
+                hdr_outer,
+                w,
+                &mut failures,
+            );
+            if w < 420.0 {
+                continue;
+            }
+            let bsec = pane.update(cx, |p, cx| {
+                p.render_daily_budget_section(window, palette, cx)
+            });
+            let (bsec_outer, bsec_children) = measure_direct_children(bsec, w, window, cx);
+            if bsec_children.len() != 3 {
+                failures.push(format!(
+                    "spendToday daily_budget_section expected 3 children, got {}",
+                    bsec_children.len()
+                ));
+            }
+            check_horizontal_bounds(
+                &format!("spend_today_budget_section/{theme:?}@{w:.0}"),
+                bsec_outer,
+                w,
+                &mut failures,
+            );
+            for (ix, child) in bsec_children.iter().enumerate() {
+                let tag = format!("spend_today_budget_child[{ix}]/{theme:?}@{w:.0}");
+                check_horizontal_bounds(&tag, *child, w, &mut failures);
+                check_vertical_crush(&tag, *child, &mut failures);
+            }
+        }
+    }
+
+    let guard_dir =
+        std::env::temp_dir().join(format!("af-factory-guard-check-{}", std::process::id()));
+    std::fs::create_dir_all(&guard_dir).expect("create guard_dir");
+    let sleep_child = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn dummy sleep child");
+    let guard_srv = Mutex::new(Some(ChildGuard(Some(sleep_child))));
+    let guard_tmp = Mutex::new(Some(TempDirGuard(guard_dir.clone())));
+    cleanup_isolated_guards(&guard_srv, &guard_tmp);
+    if guard_dir.exists() {
+        failures.push(format!(
+            "cleanup_isolated_guards did not remove {}",
+            guard_dir.display()
+        ));
+    }
+    if guard_srv.lock().expect("lock").is_some() {
+        failures.push("cleanup_isolated_guards did not clear ChildGuard".to_string());
+    }
+
     failures
 }
 
-struct ProbeRoot;
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn shutdown(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn cleanup_isolated_guards(
+    server_guard: &Mutex<Option<ChildGuard>>,
+    tmp_guard: &Mutex<Option<TempDirGuard>>,
+) {
+    if let Ok(mut guard) = server_guard.lock() {
+        drop(guard.take());
+    }
+    if let Ok(mut guard) = tmp_guard.lock() {
+        drop(guard.take());
+    }
+}
+
+fn resolve_desk_server_bin() -> PathBuf {
+    if let Some(bin) = std::env::var_os("AF_DESK_SERVER_BIN").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(bin);
+        assert!(
+            path.is_file(),
+            "AF_DESK_SERVER_BIN does not point to an existing file: {}",
+            path.display()
+        );
+        return path;
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let server_manifest = manifest_dir.join("../../../../server-rs/Cargo.toml");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("../../../../server-rs/target"));
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let status = Command::new(cargo)
+        .args(["build", "--locked", "--quiet", "--manifest-path"])
+        .arg(&server_manifest)
+        .args(["--target-dir"])
+        .arg(&target_dir)
+        .args(["-p", "af-desk-server", "--bin", "af-desk-server"])
+        .status()
+        .expect("invoke cargo build for af-desk-server");
+    assert!(status.success(), "cargo build af-desk-server failed");
+    let exe = format!("af-desk-server{}", std::env::consts::EXE_SUFFIX);
+    let candidate = target_dir.join("debug").join(exe);
+    assert!(
+        candidate.is_file(),
+        "af-desk-server binary missing after build: {}",
+        candidate.display()
+    );
+    candidate
+}
+
+fn http_post_json(
+    base_url: &str,
+    path: &str,
+    token: &str,
+    body: &serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let addr = base_url
+        .strip_prefix("http://")
+        .expect("http:// base_url")
+        .trim_end_matches('/');
+    let payload = serde_json::to_string(body).expect("serialize body");
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let mut stream = TcpStream::connect(addr).expect("connect isolated server");
+    stream
+        .write_all(req.as_bytes())
+        .expect("write HTTP request");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read HTTP response");
+    let (head, resp_body) = raw.split_once("\r\n\r\n").expect("split HTTP response");
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .expect("parse HTTP status");
+    let parsed = serde_json::from_str::<serde_json::Value>(resp_body.trim())
+        .unwrap_or_else(|_| json!({ "raw": resp_body }));
+    (status, parsed)
+}
+
+fn setup_fake_git_repo(repo_dir: &Path) {
+    std::fs::create_dir_all(repo_dir).expect("create repo_dir");
+    std::fs::write(
+        repo_dir.join("VISION.md"),
+        "# Goals\n- Safe factory\n\n# Protected Paths\n- secrets/**\n",
+    )
+    .expect("write VISION.md");
+    for args in [
+        vec!["init"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test User"],
+        vec!["add", "VISION.md"],
+        vec!["commit", "-m", "init"],
+    ] {
+        let out = Command::new("git")
+            .current_dir(repo_dir)
+            .args(&args)
+            .output()
+            .expect("run git setup");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+fn write_fake_af_script(bin_dir: &Path, cost_file: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(bin_dir).expect("create bin_dir");
+    let af_bin = bin_dir.join("af");
+    let cost_path = cost_file.display();
+    let script = format!(
+        "#!/bin/sh\n\
+         sub=\"\"\n\
+         while [ \"$#\" -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             --host|--host-id|--state-dir|--since|--by|--format)\n\
+               shift 2 ;;\n\
+             --json)\n\
+               shift ;;\n\
+             -*)\n\
+               shift ;;\n\
+             *)\n\
+               sub=\"$1\"; break ;;\n\
+           esac\n\
+         done\n\
+         if [ \"$sub\" = \"cost\" ]; then\n\
+           usd=$(cat \"{cost_path}\")\n\
+           printf '{{\"format\":\"af-cost/1\",\"currency\":\"USD\",\"by\":\"run\",\"summary\":{{\"calls\":1,\"usd\":%s,\"known_usd\":%s,\"usd_missing\":0}},\"calls\":[],\"groups\":[]}}\\n' \"$usd\" \"$usd\"\n\
+           exit 0\n\
+         fi\n\
+         printf '{{\"ok\":true}}\\n'\n"
+    );
+    std::fs::write(&af_bin, script).expect("write fake af");
+    std::fs::set_permissions(&af_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake af");
+    af_bin
+}
+
+fn start_isolated_factory_server(
+    root: &Path,
+    data_dir: &Path,
+    fake_host_home: &Path,
+    af_bin: &Path,
+    token: &str,
+) -> (String, ChildGuard) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = resolve_desk_server_bin();
+    let lock_dir = root.join("lock");
+    std::fs::create_dir_all(&lock_dir).expect("create lock_dir");
+    let tools_lock = json!({
+        "schema": 1,
+        "af": { "path": af_bin.display().to_string() }
+    });
+    std::fs::write(
+        data_dir.join("tools.lock.json"),
+        serde_json::to_vec(&tools_lock).expect("serialize tools.lock"),
+    )
+    .expect("write tools.lock.json");
+    let tok_file = root.join("install-token");
+    std::fs::write(&tok_file, format!("{token}\n")).expect("write token file");
+    std::fs::set_permissions(&tok_file, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod token");
+    let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../server-rs/crates/af-desk-db/migrations");
+    assert!(
+        migrations_dir.is_dir(),
+        "migrations_dir missing: {}",
+        migrations_dir.display()
+    );
+    let child = Command::new(bin)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--token-file",
+            tok_file.to_str().expect("tok_file utf8"),
+            "--lock-home",
+            lock_dir.to_str().expect("lock_dir utf8"),
+            "--data-dir",
+            data_dir.to_str().expect("data_dir utf8"),
+            "--migrations-dir",
+            migrations_dir.to_str().expect("migrations_dir utf8"),
+        ])
+        .env("AF_BIN", af_bin)
+        .env("AFDESK_HOME", root)
+        .env("AF_DESK_HOME", root)
+        .env("HOME", fake_host_home)
+        .env_remove("AGY_HOME")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn af-desk-server");
+    let mut server_guard = ChildGuard(Some(child));
+    let stdout = server_guard
+        .0
+        .as_mut()
+        .expect("spawned child")
+        .stdout
+        .take()
+        .expect("capture af-desk-server stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .expect("read af-desk-server ready line");
+    assert!(n > 0, "af-desk-server exited before emitting ready JSON");
+    let ready: Value = serde_json::from_str(line.trim()).expect("parse ready JSON line");
+    assert_eq!(ready["ready"], true, "unexpected ready JSON: {ready}");
+    let url = ready["url"]
+        .as_str()
+        .expect("ready url missing")
+        .to_string();
+    (url, server_guard)
+}
+
+struct ProbeRoot {
+    started: Rc<Cell<bool>>,
+    done: Rc<Cell<bool>>,
+    measure_pane: Rc<RefCell<Option<Entity<FactoryIncidentsPane>>>>,
+    measure_done: Arc<AtomicBool>,
+    incidents_measure_ready: Arc<AtomicBool>,
+    incidents_measure_done: Arc<AtomicBool>,
+    server_guard: Arc<Mutex<Option<ChildGuard>>>,
+    tmp_guard: Arc<Mutex<Option<TempDirGuard>>>,
+}
 
 impl Render for ProbeRoot {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let started = Rc::clone(&self.started);
+        let done = Rc::clone(&self.done);
+        let measure_pane = Rc::clone(&self.measure_pane);
+        let measure_done = Arc::clone(&self.measure_done);
+        let incidents_measure_ready = Arc::clone(&self.incidents_measure_ready);
+        let incidents_measure_done = Arc::clone(&self.incidents_measure_done);
+        let server_guard = Arc::clone(&self.server_guard);
+        let tmp_guard = Arc::clone(&self.tmp_guard);
         canvas(
-            |_bounds, window, cx| {
-                let outcome = catch_unwind(AssertUnwindSafe(|| run_checks(window, cx)));
-                match outcome {
-                    Ok(failures) if failures.is_empty() => {
-                        println!(
-                            "factory_incidents_layout: all CoreText/Taffy checks passed across 900x640 & 1280x800 (Dark + Light, 0 overflow, 0 vertical crush, inner headings & soft-wrap verified)"
-                        );
-                        std::process::exit(0);
-                    }
-                    Ok(failures) => {
-                        for f in &failures {
-                            eprintln!("FAIL: {f}");
+            move |_bounds, window, cx| {
+                if !started.get() {
+                    started.set(true);
+                    let outcome = catch_unwind(AssertUnwindSafe(|| run_checks(window, cx)));
+                    match outcome {
+                        Ok(failures) if failures.is_empty() => {
+                            println!(
+                                "factory_incidents_layout: all CoreText/Taffy checks passed across 900x640 & 1280x800 (Dark + Light, 0 overflow, 0 vertical crush, inner headings & soft-wrap verified)"
+                            );
+                            done.set(true);
                         }
-                        std::process::exit(1);
+                        Ok(failures) => {
+                            for f in &failures {
+                                eprintln!("FAIL: {f}");
+                            }
+                            cleanup_isolated_guards(&server_guard, &tmp_guard);
+                            std::process::exit(1);
+                        }
+                        Err(_) => {
+                            eprintln!("FAIL: unexpected panic in factory_incidents_layout");
+                            cleanup_isolated_guards(&server_guard, &tmp_guard);
+                            std::process::exit(1);
+                        }
                     }
-                    Err(_) => {
-                        eprintln!("FAIL: unexpected panic in factory_incidents_layout");
-                        std::process::exit(1);
+                    return;
+                }
+                if let Some(pane) = measure_pane.borrow().as_ref().cloned()
+                    && !measure_done.load(Ordering::Acquire)
+                {
+                    let mut failures = Vec::new();
+                    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+                        let palette = ThemePalette::for_mode(theme);
+                        let hdr = pane.update(cx, |p, _| p.render_daily_budget_header(palette));
+                        let (hdr_outer, hdr_children) =
+                            measure_direct_children(hdr, 420.0, window, cx);
+                        assert_eq!(hdr_children.len(), 2);
+                        assert!(!rects_intersect(hdr_children[0], hdr_children[1]));
+                        check_horizontal_bounds(
+                            &format!("real_server_spend_header/{theme:?}"),
+                            hdr_outer,
+                            420.0,
+                            &mut failures,
+                        );
+                        let bsec = pane.update(cx, |p, cx| {
+                            p.render_daily_budget_section(window, palette, cx)
+                        });
+                        let (bsec_outer, bsec_children) =
+                            measure_direct_children(bsec, 420.0, window, cx);
+                        assert_eq!(bsec_children.len(), 3);
+                        check_horizontal_bounds(
+                            &format!("real_server_spend_today/{theme:?}"),
+                            bsec_outer,
+                            420.0,
+                            &mut failures,
+                        );
                     }
+                    if !failures.is_empty() {
+                        cleanup_isolated_guards(&server_guard, &tmp_guard);
+                        panic!("layout failures: {failures:?}");
+                    }
+                    measure_done.store(true, Ordering::Release);
+                }
+                if let Some(pane) = measure_pane.borrow().as_ref().cloned()
+                    && incidents_measure_ready.load(Ordering::Acquire)
+                    && !incidents_measure_done.load(Ordering::Acquire)
+                {
+                    let mut failures = Vec::new();
+                    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+                        let palette = ThemePalette::for_mode(theme);
+                        let inc_div =
+                            pane.update(cx, |p, cx| p.render_incidents_tab(window, palette, cx));
+                        let (inc_outer, inc_children) =
+                            measure_direct_children(inc_div, 960.0, window, cx);
+                        check_horizontal_bounds(
+                            &format!("real_server_incidents_tab/{theme:?}"),
+                            inc_outer,
+                            960.0,
+                            &mut failures,
+                        );
+                        for (ix, child) in inc_children.iter().enumerate() {
+                            let tag = format!("real_server_incidents_child[{ix}]/{theme:?}");
+                            check_horizontal_bounds(&tag, *child, 960.0, &mut failures);
+                            check_vertical_crush(&tag, *child, &mut failures);
+                        }
+                    }
+                    if !failures.is_empty() {
+                        cleanup_isolated_guards(&server_guard, &tmp_guard);
+                        panic!("real-server incidents tab layout failures: {failures:?}");
+                    }
+                    incidents_measure_done.store(true, Ordering::Release);
                 }
             },
             |_, _, _, _| {},
@@ -1310,19 +1785,474 @@ impl Render for ProbeRoot {
 }
 
 fn main() {
-    Application::new().run(|cx: &mut App| {
-        let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
-        if let Err(err) = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(win_bounds)),
-                show: false,
-                focus: false,
-                ..Default::default()
-            },
-            |_, cx| cx.new(|_| ProbeRoot),
-        ) {
-            eprintln!("FAIL: failed to open hidden layout window: {err}");
-            std::process::exit(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "af-factory-spend-today-e2e-{}-{nanos}",
+        std::process::id()
+    ));
+    let data_dir = root.join("data");
+    let fake_host_home = root.join("fake-host-home");
+    let repo_dir = root.join("repo");
+    let bin_dir = root.join("bin");
+    let cost_file = root.join("cost_usd.txt");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+    std::fs::create_dir_all(&fake_host_home).expect("create fake_host_home");
+    std::fs::write(&cost_file, "22.5").expect("write initial cost_usd");
+    setup_fake_git_repo(&repo_dir);
+    let af_bin = write_fake_af_script(&bin_dir, &cost_file);
+
+    let tmp_guard = Arc::new(Mutex::new(Some(TempDirGuard(root.clone()))));
+    let token = "factory-spend-today-real-server-token-0123456789";
+    let (base_url, server_guard) =
+        start_isolated_factory_server(&root, &data_dir, &fake_host_home, &af_bin, token);
+    let server_guard = Arc::new(Mutex::new(Some(server_guard)));
+    let panic_server_guard = Arc::clone(&server_guard);
+    let panic_tmp_guard = Arc::clone(&tmp_guard);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        cleanup_isolated_guards(&panic_server_guard, &panic_tmp_guard);
+        default_hook(info);
+        std::process::exit(1);
+    }));
+
+    let runtime = Arc::new(Runtime::new().expect("tokio runtime"));
+    let client = DeskClient::new(DeskConfig::new(&base_url, token).expect("DeskConfig"))
+        .expect("DeskClient");
+    let (proj_status, proj_json) = http_post_json(
+        &base_url,
+        "/api/projects",
+        token,
+        &json!({
+            "name": "Spend Today Real Server",
+            "path": repo_dir.display().to_string()
+        }),
+    );
+    assert_eq!(proj_status, 201, "create project failed: {proj_json}");
+    let project_id = proj_json["project"]["id"]
+        .as_str()
+        .expect("created project id")
+        .to_string();
+
+    runtime.block_on(async {
+        let health = DeskClient::probe_health(&base_url)
+            .await
+            .expect("probe_health");
+        assert!(health.ok, "server health not ok: {health:?}");
+
+        client
+            .patch_settings(&json!({ "factory": { "enabled": true } }))
+            .await
+            .expect("enable global factory");
+        client
+            .set_project_autonomy(
+                &project_id,
+                &json!({
+                    "mode": "software_factory",
+                    "limits": { "dailyBudgetUsd": 20.0 }
+                }),
+            )
+            .await
+            .expect("set autonomy with dailyBudgetUsd");
+        let _ = client
+            .trigger_factory_control(&project_id, "factory/tick", None)
+            .await
+            .expect("trigger factory tick");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut observed_spend = None;
+        while Instant::now() < deadline {
+            let state = client
+                .get_factory_state(&project_id)
+                .await
+                .expect("get_factory_state");
+            if let Some(loop_rec) = state.loop_state.as_ref()
+                && loop_rec.spend_today_usd() == Some(22.5)
+                && loop_rec.state == "paused"
+                && loop_rec.paused_reason() == Some("daily_budget")
+            {
+                observed_spend = loop_rec.spend_today_usd();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        assert_eq!(
+            observed_spend,
+            Some(22.5),
+            "real server did not expose spendToday=22.5 via GET /api/projects/:id/factory"
+        );
+
+        let reported = client
+            .post_incident_action(
+                "report",
+                &json!({
+                    "summary": "실서버 장애 초안 요약 보존 점검",
+                    "title": "Inc Title",
+                    "projectId": project_id
+                }),
+            )
+            .await
+            .expect("post incident report");
+        let inc_id = reported.id.clone();
+        assert!(!inc_id.is_empty(), "report must return incident id");
+
+        for (ix, action) in [
+            "forward-diagnostic",
+            "reassign",
+            "merge",
+            "split",
+            "link",
+            "publish-config",
+            "approve",
+            "publish",
+            "evaluate-reopen",
+            "tracking",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut payload = json!({
+                "id": inc_id,
+                "draftId": inc_id,
+                "projectId": project_id
+            });
+            if ix == 1 {
+                payload["target"] = json!("owner/repo#42");
+            }
+            let ack = client
+                .post_incident_action(action, &payload)
+                .await
+                .expect("post follow-up incident action");
+            assert_eq!(ack.id, inc_id, "{action} changed incident id");
+            let store = client
+                .get_incidents_store()
+                .await
+                .expect("get_incidents_store");
+            let draft = store
+                .drafts
+                .get(&inc_id)
+                .unwrap_or_else(|| panic!("{action}: missing draft {inc_id}"));
+            assert_eq!(draft.action, action, "{action}: draft action mismatch");
+            assert_eq!(
+                draft.data.get("summary").and_then(Value::as_str),
+                Some("실서버 장애 초안 요약 보존 점검"),
+                "{action}: wiped data.summary (got {:?})",
+                draft.data
+            );
+            assert_eq!(
+                draft.data.get("title").and_then(Value::as_str),
+                Some("Inc Title"),
+                "{action}: wiped data.title"
+            );
+            if ix >= 1 {
+                assert_eq!(
+                    draft.data.get("target").and_then(Value::as_str),
+                    Some("owner/repo#42"),
+                    "{action}: wiped prior data.target"
+                );
+            }
+            assert!(
+                store
+                    .incidents
+                    .iter()
+                    .any(|item| item.get("id").and_then(Value::as_str) == Some(inc_id.as_str())),
+                "{action}: store.incidents remained empty or missing {inc_id}: {:?}",
+                store.incidents
+            );
+            let single = client
+                .get_incident_draft(&inc_id)
+                .await
+                .expect("get_incident_draft");
+            assert_eq!(
+                single["data"]["summary"].as_str(),
+                Some("실서버 장애 초안 요약 보존 점검"),
+                "{action}: single draft lost summary"
+            );
+        }
+    });
+
+    Application::new().run(move |cx: &mut App| {
+        let checks_started = Rc::new(Cell::new(false));
+        let checks_done = Rc::new(Cell::new(false));
+        let measure_pane: Rc<RefCell<Option<Entity<FactoryIncidentsPane>>>> =
+            Rc::new(RefCell::new(None));
+        let measure_done = Arc::new(AtomicBool::new(false));
+        let incidents_measure_ready = Arc::new(AtomicBool::new(false));
+        let incidents_measure_done = Arc::new(AtomicBool::new(false));
+        let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
+        let win_started = Rc::clone(&checks_started);
+        let win_done = Rc::clone(&checks_done);
+        let win_measure_pane = Rc::clone(&measure_pane);
+        let win_measure_done = Arc::clone(&measure_done);
+        let win_inc_ready = Arc::clone(&incidents_measure_ready);
+        let win_inc_done = Arc::clone(&incidents_measure_done);
+        let win_server_guard = Arc::clone(&server_guard);
+        let win_tmp_guard = Arc::clone(&tmp_guard);
+        let win = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|_| ProbeRoot {
+                        started: win_started,
+                        done: win_done,
+                        measure_pane: win_measure_pane,
+                        measure_done: win_measure_done,
+                        incidents_measure_ready: win_inc_ready,
+                        incidents_measure_done: win_inc_done,
+                        server_guard: win_server_guard,
+                        tmp_guard: win_tmp_guard,
+                    })
+                },
+            )
+            .expect("open hidden layout window");
+
+        let rt_clone = Arc::clone(&runtime);
+        let client_clone = client.clone();
+        let pid_clone = project_id.clone();
+        let cost_file_clone = cost_file.clone();
+        let server_guard_exit = Arc::clone(&server_guard);
+        let tmp_guard_exit = Arc::clone(&tmp_guard);
+
+        cx.spawn(async move |cx| {
+            let started = Instant::now();
+            while !checks_done.get() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "layout checks did not run within 10s"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+
+            let factory_stop = cx
+                .new(|_| FactoryStopControl::new(|_| false))
+                .expect("create factory_stop");
+            let pane = cx
+                .new(|cx| {
+                    let mut p = FactoryIncidentsPane::new(cx, Arc::clone(&rt_clone), factory_stop);
+                    p.set_context(
+                        Some(client_clone.clone()),
+                        Some(pid_clone.clone()),
+                        Some("Spend Today Real Server".to_string()),
+                        Some("software_factory"),
+                        cx,
+                    );
+                    p.set_tab(FactoryIncidentsTab::Factory, cx);
+                    p
+                })
+                .expect("create FactoryIncidentsPane");
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let ready = pane
+                    .read_with(cx, |p, _| p.spend_today_usd() == Some(22.5))
+                    .expect("read pane spendToday");
+                if ready {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "FactoryIncidentsPane did not load spendToday=22.5 from real server"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+
+            pane.read_with(cx, |p, _| {
+                assert_eq!(p.spend_today_usd(), Some(22.5));
+                assert_eq!(
+                    p.spend_today_summary_ko().as_deref(),
+                    Some("오늘 사용 $22.50 / $20.00")
+                );
+                assert!(p.is_daily_budget_exceeded());
+            })
+            .expect("assert initial real server spendToday UI state");
+
+            *measure_pane.borrow_mut() = Some(pane.clone());
+            let any_win: AnyWindowHandle = win.into();
+            any_win
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .expect("measure real-server daily budget section");
+            assert!(
+                measure_done.load(Ordering::Acquire),
+                "real-server daily budget layout check did not run during window.draw"
+            );
+
+            std::fs::write(&cost_file_clone, "24.0").expect("update cost_usd to 24.0");
+            rt_clone.block_on(async {
+                let _ = client_clone
+                    .trigger_factory_control(&pid_clone, "factory/tick", None)
+                    .await
+                    .expect("trigger second tick");
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    let state = client_clone
+                        .get_factory_state(&pid_clone)
+                        .await
+                        .expect("poll updated factory state");
+                    if state
+                        .loop_state
+                        .as_ref()
+                        .and_then(FactoryLoopRecord::spend_today_usd)
+                        == Some(24.0)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+
+            pane.update(cx, |p, cx| p.reload(cx))
+                .expect("reload pane after cost increase");
+            let deadline2 = Instant::now() + Duration::from_secs(10);
+            loop {
+                let updated = pane
+                    .read_with(cx, |p, _| p.spend_today_usd() == Some(24.0))
+                    .expect("read updated spendToday");
+                if updated {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline2,
+                    "FactoryIncidentsPane did not refresh spendToday=24.0"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+            pane.read_with(cx, |p, _| {
+                assert_eq!(
+                    p.spend_today_summary_ko().as_deref(),
+                    Some("오늘 사용 $24.00 / $20.00")
+                );
+                assert!(p.is_daily_budget_exceeded());
+            })
+            .expect("assert updated spendToday=24.0");
+
+            rt_clone.block_on(async {
+                client_clone
+                    .set_project_autonomy(
+                        &pid_clone,
+                        &json!({
+                            "mode": "software_factory",
+                            "limits": { "dailyBudgetUsd": 40.0 }
+                        }),
+                    )
+                    .await
+                    .expect("raise dailyBudgetUsd to 40.0");
+                let _ = client_clone
+                    .trigger_factory_control(&pid_clone, "factory/tick", None)
+                    .await
+                    .expect("trigger tick after budget raise");
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    let state = client_clone
+                        .get_factory_state(&pid_clone)
+                        .await
+                        .expect("poll cleared pausedReason");
+                    if let Some(loop_rec) = state.loop_state.as_ref()
+                        && loop_rec.paused_reason().is_none()
+                        && loop_rec.spend_today_usd() == Some(24.0)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+
+            pane.update(cx, |p, cx| p.reload(cx))
+                .expect("reload pane after budget raise");
+            let deadline3 = Instant::now() + Duration::from_secs(10);
+            loop {
+                let cleared = pane
+                    .read_with(cx, |p, _| {
+                        p.saved_daily_budget_usd() == Some(40.0) && !p.is_daily_budget_exceeded()
+                    })
+                    .expect("read cleared budget exceeded state");
+                if cleared {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline3,
+                    "FactoryIncidentsPane did not clear exceeded state after raising budget to 40.0"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+            pane.read_with(cx, |p, _| {
+                assert_eq!(
+                    p.spend_today_summary_ko().as_deref(),
+                    Some("오늘 사용 $24.00 / $40.00")
+                );
+                assert!(!p.is_daily_budget_exceeded());
+                let entries = p.incident_entries();
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].action, "tracking");
+                assert_eq!(
+                    entries[0].resolved_summary(),
+                    Some("실서버 장애 초안 요약 보존 점검")
+                );
+                assert_eq!(entries[0].resolved_target(), Some("owner/repo#42"));
+                assert_eq!(
+                    FactoryIncidentsPane::incident_row_summary_text(&entries[0]),
+                    "실서버 장애 초안 요약 보존 점검 · owner/repo#42"
+                );
+            })
+            .expect("assert cleared spendToday=24.0 / 40.0 and preserved incident summary");
+
+            let pane_inc_id = pane
+                .read_with(cx, |p, _| p.incident_entries()[0].id.clone())
+                .expect("read incident id");
+            pane.update(cx, |p, cx| {
+                p.set_tab(FactoryIncidentsTab::Incidents, cx);
+                p.submit_incident_action("approve", Some(pane_inc_id.clone()), cx);
+            })
+            .expect("submit follow-up approve action from FactoryIncidentsPane");
+
+            let deadline4 = Instant::now() + Duration::from_secs(10);
+            loop {
+                let approved = pane
+                    .read_with(cx, |p, _| {
+                        p.incident_entries().first().is_some_and(|e| {
+                            e.id == pane_inc_id
+                                && e.action == "approve"
+                                && e.resolved_summary()
+                                    == Some("실서버 장애 초안 요약 보존 점검")
+                                && e.resolved_target() == Some("owner/repo#42")
+                        })
+                    })
+                    .expect("poll pane incident approve update");
+                if approved {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline4,
+                    "FactoryIncidentsPane lost incident summary or failed to reload approve action"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+
+            incidents_measure_ready.store(true, Ordering::Release);
+            any_win
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .expect("measure real-server incidents tab layout");
+            assert!(
+                incidents_measure_done.load(Ordering::Acquire),
+                "real-server incidents tab layout check did not run during window.draw"
+            );
+
+            cleanup_isolated_guards(&server_guard_exit, &tmp_guard_exit);
+            println!(
+                "factory_incidents_layout: real isolated af-desk-server spendToday & incidents round-trip PASSED"
+            );
+            std::process::exit(0);
+        })
+        .detach();
     });
 }

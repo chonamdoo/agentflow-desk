@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "J09-dark-factory",
-  "title": "다크 팩토리 F1-F4·F6(신뢰 이슈→af start→run.done→PR 게시·무자동머지, 비신뢰 무시→admit, 보호경로 held+INBOX, 사람중단 무재시도, 킬스위치, E-STOP·boot-hold 409)",
+  "title": "다크 팩토리 F1-F6(신뢰 이슈→af start→run.done→PR 게시·무자동머지, 비신뢰 무시→admit, 보호경로 held+INBOX, 일일예산 초과 정지·spendToday 갱신·상향 해제, 사람중단 무재시도, 킬스위치, E-STOP·boot-hold 409)",
   "category": "feature",
   "ciBucket": "ci2",
   "tiers": ["T0_fake"],
@@ -591,6 +591,181 @@
       }
     },
     {
+      "id": "j9-f5-tick-idle-exceeded-budget",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F5: 유휴 상태에서 af cost가 dailyBudgetUsd(20.0)를 초과(22.5)하면 spendToday 갱신 및 daily_budget 일시정지로 전환된다",
+      "fakeControl": { "afBoardMode": "empty", "afCostUsd": 22.5, "afCostUnknown": false },
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      }
+    },
+    {
+      "id": "j9-f5-verify-idle-paused-daily-budget",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F5: 루프가 paused(daily_budget) 상태이고 spendToday=22.5임을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/projects/$VAR_PID/factory",
+        "expectStatus": 200,
+        "expectJson": {
+          "/loop/state": "paused",
+          "/loop/loop/pausedReason": "daily_budget",
+          "/loop/loop/spendToday": 22.5
+        }
+      }
+    },
+    {
+      "id": "j9-f5-admit-104-while-paused",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F5: 일일 예산 초과 정지 상태에서 이슈 #104를 admit하면 queued 상태로 대기한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/admit",
+        "expectStatus": 201,
+        "body": { "workKey": "issue:acme/demo#104", "title": "Budget gated item" },
+        "expectJson": { "/stage": "queued" }
+      },
+      "save": { "item_104_id": "/id" }
+    },
+    {
+      "id": "j9-f5-tick-cost-unknown-holds-pause",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F5: 정지 중 cost_unknown(usd_missing) 응답 시 fail-closed로 daily_budget 정지를 유지하고 af start를 호출하지 않는다",
+      "fakeControl": { "afCostUnknown": true },
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      }
+    },
+    {
+      "id": "j9-f5-verify-unknown-holds-pause",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F5: cost_unknown 상태에서 pausedReason=daily_budget, spendToday=22.5, lastError=cost_unknown: usd_missing, #104 queued, af start 3회 유지를 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/projects/$VAR_PID/factory",
+        "expectStatus": 200,
+        "expectJson": {
+          "/loop/state": "paused",
+          "/loop/loop/pausedReason": "daily_budget",
+          "/loop/loop/spendToday": 22.5,
+          "/loop/loop/lastError": "cost_unknown: usd_missing"
+        },
+        "expectArrayAny": {
+          "/items": { "id": "$VAR_ITEM_104_ID", "stage": "queued" }
+        }
+      },
+      "fakeAssert": {
+        "afRecording": { "command": "start", "count": 3 }
+      }
+    },
+    {
+      "id": "j9-f5-tick-paused-refresh-higher-spend",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F5: 정지 중 알려진 비용이 24.0으로 증가하면 spendToday=24.0을 갱신하고 daily_budget 정지를 유지한다",
+      "fakeControl": { "afCostUnknown": false, "afCostUsd": 24.0 },
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      }
+    },
+    {
+      "id": "j9-f5-verify-paused-refresh-higher-spend",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F5: spendToday=24.0 갱신·lastError 해제·#104 queued·af start 3회 유지를 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/projects/$VAR_PID/factory",
+        "expectStatus": 200,
+        "expectJson": {
+          "/loop/state": "paused",
+          "/loop/loop/pausedReason": "daily_budget",
+          "/loop/loop/spendToday": 24.0
+        },
+        "expectJsonAbsent": ["/loop/loop/lastError"],
+        "expectArrayAny": {
+          "/items": { "id": "$VAR_ITEM_104_ID", "stage": "queued" }
+        }
+      },
+      "fakeAssert": {
+        "afRecording": { "command": "start", "count": 3 }
+      }
+    },
+    {
+      "id": "j9-f5-raise-daily-budget-clears-pause",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F5: dailyBudgetUsd를 spendToday(24.0)보다 큰 40.0으로 상향하면 daily_budget 정지가 해제되고 #104 빌드가 시작된다",
+      "api": {
+        "method": "PUT",
+        "path": "/api/projects/$VAR_PID/autonomy",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {
+          "mode": "software_factory",
+          "limits": { "dailyBudgetUsd": 40.0, "maxConcurrentBuilds": 2, "maxOpenPrs": 4 }
+        },
+        "expectJson": { "/mode": "software_factory" }
+      }
+    },
+    {
+      "id": "j9-f5-verify-104-building-and-pause-cleared",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F5: pausedReason 해제(null), spendToday=24.0, #104 building, af start 4회(--origin issue:104)를 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/projects/$VAR_PID/factory",
+        "expectStatus": 200,
+        "waitPollMs": 5000,
+        "expectJson": {
+          "/loop/loop/spendToday": 24.0
+        },
+        "expectJsonAbsent": ["/loop/loop/pausedReason"],
+        "expectArrayAny": {
+          "/items": {
+            "id": "$VAR_ITEM_104_ID",
+            "stage": "building",
+            "item": { "data": { "run": "0190a1b2-c3d4-7e5f-8a9b-000000000004" } }
+          }
+        }
+      },
+      "fakeAssert": {
+        "afRecording": { "command": "start", "count": 4, "argvContains": ["--origin", "issue:104"] }
+      }
+    },
+    {
+      "id": "j9-f5-settle-104-aborted",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F5 후속 정리: #104를 aborted로 전환해 F4 검증 전 보드를 정리한다",
+      "fakeControl": { "afBoardMode": "aborted" },
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/tick",
+        "expectStatus": 200,
+        "waitTerminal": "factory",
+        "body": {}
+      }
+    },
+    {
       "id": "j9-f4-create-estop-bot",
       "tier": "T0",
       "actor": "clientA",
@@ -678,7 +853,7 @@
         }
       },
       "fakeAssert": {
-        "afRecording": { "command": "start", "count": 3 }
+        "afRecording": { "command": "start", "count": 4 }
       }
     },
     {

@@ -4344,3 +4344,189 @@ async fn safety_partial_or_error_cost_run_preserves_known_lower_bound_hold() {
     }
     env.finish().await;
 }
+
+#[tokio::test]
+async fn safety_idle_and_paused_ticks_refresh_spend_today_and_update_daily_budget_pause() {
+    let env = BuildEnv::new_with_db_inbox(
+        "safety-idle-paused-daily-budget",
+        json!({
+            "dailyBudgetUsd": 10.0,
+            "maxConcurrentBuilds": 1,
+            "maxOpenPrs": 2
+        }),
+    )
+    .await;
+
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(
+            1_764_892_800,
+            12.5,
+            std::collections::BTreeMap::new(),
+        )),
+    );
+    let p_idle_exceeded = env
+        .srv
+        .factory_supervisor()
+        .expect("sup")
+        .run_pass(&env.pid, PassTrigger::Scheduled)
+        .await
+        .expect("scheduled idle pass");
+    assert_eq!(p_idle_exceeded.phase, LoopPhase::Paused);
+    assert_eq!(p_idle_exceeded.builds_started, 0);
+    let st_idle = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("st_idle");
+    assert_eq!(st_idle["loop"]["state"], "paused");
+    assert_eq!(st_idle["loop"]["loop"]["pausedReason"], "daily_budget");
+    assert_eq!(st_idle["loop"]["loop"]["spendToday"], 12.5);
+
+    env.seed(
+        861,
+        StageData::Queued {
+            request_id: "req-861".to_string(),
+            resume_required: false,
+        },
+        "req-861",
+    );
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(
+            1_764_892_800,
+            14.0,
+            std::collections::BTreeMap::new(),
+        )),
+    );
+    let p_paused_refresh = env.pass().await;
+    assert_eq!(p_paused_refresh.phase, LoopPhase::Paused);
+    assert_eq!(p_paused_refresh.builds_started, 0);
+    assert_eq!(env.item(861).state.stage(), ItemStage::Queued);
+    let st_paused = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("st_paused");
+    assert_eq!(st_paused["loop"]["state"], "paused");
+    assert_eq!(st_paused["loop"]["loop"]["pausedReason"], "daily_budget");
+    assert_eq!(st_paused["loop"]["loop"]["spendToday"], 14.0);
+
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::unknown(1_764_892_800, "usd_missing")),
+    );
+    let p_unknown = env.pass().await;
+    assert_eq!(p_unknown.phase, LoopPhase::Paused);
+    assert_eq!(p_unknown.builds_started, 0);
+    let st_unknown = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("st_unknown");
+    assert_eq!(st_unknown["loop"]["state"], "paused");
+    assert_eq!(st_unknown["loop"]["loop"]["pausedReason"], "daily_budget");
+    assert_eq!(st_unknown["loop"]["loop"]["spendToday"], 14.0);
+    assert_eq!(
+        st_unknown["loop"]["loop"]["lastError"],
+        "cost_unknown: usd_missing"
+    );
+
+    env.af.set_cost(
+        &env.pid,
+        Err(PortError::CommandFailed {
+            code: Some(2),
+            message: "cost failed".to_string(),
+        }),
+    );
+    let p_err = env.pass().await;
+    assert_eq!(p_err.phase, LoopPhase::Paused);
+    assert_eq!(p_err.builds_started, 0);
+    let st_err = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("st_err");
+    assert_eq!(st_err["loop"]["loop"]["pausedReason"], "daily_budget");
+    assert_eq!(st_err["loop"]["loop"]["spendToday"], 14.0);
+
+    let (st_put, _) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::PUT,
+        &format!("/api/projects/{}/autonomy", env.pid),
+        Some(json!({
+            "mode": "software_factory",
+            "limits": { "dailyBudgetUsd": 25.0, "maxConcurrentBuilds": 1, "maxOpenPrs": 2 }
+        })),
+    )
+    .await;
+    assert_eq!(st_put, StatusCode::OK);
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(
+            1_764_892_800,
+            14.0,
+            std::collections::BTreeMap::new(),
+        )),
+    );
+    let p_cleared = env.pass().await;
+    assert_eq!(p_cleared.phase, LoopPhase::Building);
+    assert_eq!(p_cleared.builds_started, 1);
+    assert_eq!(env.item(861).state.stage(), ItemStage::Building);
+    let st_cleared = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("st_cleared");
+    assert_eq!(st_cleared["loop"]["state"], "building");
+    assert_eq!(st_cleared["loop"]["loop"]["pausedReason"], Value::Null);
+    assert_eq!(st_cleared["loop"]["loop"]["spendToday"], 14.0);
+    assert_eq!(st_cleared["loop"]["loop"]["lastError"], Value::Null);
+
+    env.db()
+        .upsert_factory_loop_state(
+            &env.pid,
+            "paused",
+            &json!({
+                "pausedReason": "failures",
+                "consecutiveFailures": 3,
+                "spendToday": 14.0,
+                "currentDay": "2025-12-05"
+            }),
+        )
+        .expect("seed failures pause");
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(
+            1_764_892_800,
+            15.0,
+            std::collections::BTreeMap::new(),
+        )),
+    );
+    let p_failures_kept = env.pass().await;
+    assert_eq!(p_failures_kept.phase, LoopPhase::Paused);
+    assert_eq!(p_failures_kept.builds_started, 0);
+    let st_failures = env
+        .db()
+        .get_factory_project_state(&env.pid)
+        .expect("st_failures");
+    assert_eq!(st_failures["loop"]["loop"]["pausedReason"], "failures");
+    assert_eq!(st_failures["loop"]["loop"]["spendToday"], 15.0);
+
+    env.db()
+        .set_project_factory_mode_at(
+            &env.pid,
+            "software_factory",
+            Some(&json!({})),
+            1_764_892_800,
+        )
+        .expect("clear daily budget");
+    env.af.clear_calls();
+    let p_no_budget = env.pass().await;
+    assert_eq!(p_no_budget.phase, LoopPhase::Paused);
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::CostSince { .. })),
+        "unconfigured dailyBudgetUsd without itemBudgetUsd must not spawn cost_since"
+    );
+
+    env.finish().await;
+}

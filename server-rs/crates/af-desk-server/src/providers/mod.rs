@@ -4,6 +4,7 @@ pub mod agy;
 pub mod agy_model_discovery;
 pub mod agy_usage_probe;
 pub mod claude;
+pub mod claude_isolation;
 pub mod codex;
 pub mod drivers;
 
@@ -63,7 +64,10 @@ macro_rules! supported_providers {
 
             pub fn try_launch(self, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
                 ensure_provider_supports_permission(self, request.permission)?;
-                Ok(self.launch(request))
+                match self {
+                    SupportedProvider::Claude => ClaudeAdapter.try_launch(request),
+                    SupportedProvider::Codex | SupportedProvider::Agy => Ok(self.launch(request)),
+                }
             }
 
             /// Probes installation and authentication status for this provider.
@@ -319,6 +323,8 @@ pub enum ProviderError {
         reason: af_protocol::capabilities::CapabilityUnavailableReason,
         message: String,
     },
+    #[error("격리 정책 위반으로 실행을 차단했습니다 ({code}): {message}")]
+    IsolationRejected { code: &'static str, message: String },
 }
 
 impl ProviderError {
@@ -327,12 +333,14 @@ impl ProviderError {
             Self::Unsupported { .. } => "unsupported_provider",
             Self::SessionNotFound { .. } => "session_not_found",
             Self::CapabilityUnavailable { .. } => CAPABILITY_UNAVAILABLE_CODE,
+            Self::IsolationRejected { code, .. } => code,
         }
     }
 
     pub fn message(&self) -> String {
         match self {
-            Self::CapabilityUnavailable { message, .. } => message.clone(),
+            Self::CapabilityUnavailable { message, .. }
+            | Self::IsolationRejected { message, .. } => message.clone(),
             Self::Unsupported { .. } | Self::SessionNotFound { .. } => self.to_string(),
         }
     }
