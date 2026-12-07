@@ -213,10 +213,12 @@ actions!(
     [
         FocusTasks,
         FocusThread,
+        FocusHome,
         FocusDiff,
         FocusInbox,
         FocusBots,
         FocusSearch,
+        OpenSettings,
         ToggleSidebar,
         ToggleTheme,
         OpenWebUi,
@@ -2306,6 +2308,7 @@ impl DeskApp {
         let task_workflows_project_slot = workflow_target_project_slot.clone();
         let task_schedule_tx = backend.ui_tx.clone();
         let task_health_studio_tx = backend.ui_tx.clone();
+        let task_open_search_tx = backend.ui_tx.clone();
         let task_settings_tx = backend.ui_tx.clone();
         let task_web_tx = backend.ui_tx.clone();
         let task_theme_tx = backend.ui_tx.clone();
@@ -2410,6 +2413,9 @@ impl DeskApp {
             );
             pane.set_on_select_health_studio(Arc::new(move || {
                 let _ = task_health_studio_tx.try_send(BackendMsg::SelectHealthStudio);
+            }));
+            pane.set_on_open_search(Arc::new(move || {
+                let _ = task_open_search_tx.try_send(BackendMsg::OpenGlobalSearch);
             }));
             pane
         });
@@ -5689,6 +5695,7 @@ impl DeskApp {
                         }
                     }
                     ConnectionState::Disconnected => {
+                        self.ensured_orchestrator = false;
                         self.surface_state
                             .on_transport_closed("realtime disconnected");
                         self.factory_stop
@@ -6456,6 +6463,15 @@ impl DeskApp {
                     .update(cx, |pane, cx| pane.begin_loading(cx));
                 self.backend.fetch_health_studio(days, request_gen);
                 self.sync_sidebar_selection(cx);
+                cx.notify();
+            }
+            BackendMsg::OpenGlobalSearch => {
+                self.show_global_search_modal = true;
+                self.pending_global_search_focus = true;
+                let mode = self.theme_mode;
+                self.global_search_modal.update(cx, |m, cx| {
+                    m.set_theme_mode(mode, cx);
+                });
                 cx.notify();
             }
             BackendMsg::HealthStudioLoaded {
@@ -11008,10 +11024,6 @@ impl DeskApp {
             .snapshot
             .as_ref()
             .and_then(|snap| snap.capabilities.clone());
-        let runner_connected = state
-            .snapshot
-            .as_ref()
-            .is_some_and(|snap| snap.runner.state == desk_protocol::RunnerState::Connected);
 
         self.projects = project_overviews;
         cap_af_compositions_cache(&mut self.af_compositions_by_project, &self.projects);
@@ -11162,11 +11174,12 @@ impl DeskApp {
                     self.clear_active_session_surfaces(session_slot, cx);
                 }
             }
-            if self.orchestrator_session_id.is_none()
-                && runner_connected
-                && self.surface_state.can_start_work()
-                && !self.ensured_orchestrator
-            {
+            if should_auto_ensure_orchestrator(
+                state.snapshot.is_some(),
+                self.orchestrator_session_id.as_deref(),
+                self.surface_state.can_start_work(),
+                self.ensured_orchestrator,
+            ) {
                 self.ensured_orchestrator = true;
                 self.backend.ensure_orchestrator();
             }
@@ -15944,6 +15957,12 @@ impl Render for DeskApp {
                 this.project_tab = ProjectTab::Chat;
                 this.switch_session_submode(target, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &FocusHome, window, cx| {
+                this.switch_session_submode(CenterMode::Home, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.navigate_to_settings(None, cx);
+            }))
             .on_action(cx.listener(|this, _: &FocusDiff, window, cx| {
                 if !matches!(
                     this.center_mode,
@@ -16138,6 +16157,15 @@ impl Render for DeskApp {
     }
 }
 
+pub fn should_auto_ensure_orchestrator(
+    has_snapshot: bool,
+    orchestrator_session_id: Option<&str>,
+    can_start_work: bool,
+    already_ensured: bool,
+) -> bool {
+    has_snapshot && orchestrator_session_id.is_none() && can_start_work && !already_ensured
+}
+
 pub fn surface_capabilities_for_mode(
     mode: CenterMode,
     project_tab: ProjectTab,
@@ -16172,10 +16200,12 @@ pub fn build_app_keybindings() -> Vec<KeyBinding> {
     let base = vec![
         KeyBinding::new("secondary-1", FocusTasks, None),
         KeyBinding::new("secondary-2", FocusThread, None),
+        KeyBinding::new("secondary-3", FocusHome, None),
         KeyBinding::new("secondary-4", FocusDiff, None),
         KeyBinding::new("secondary-5", FocusInbox, None),
         KeyBinding::new("secondary-6", FocusBots, None),
         KeyBinding::new("secondary-k", FocusSearch, None),
+        KeyBinding::new("secondary-,", OpenSettings, None),
         KeyBinding::new("secondary-\\", ToggleSidebar, None),
         KeyBinding::new("secondary-shift-t", ToggleTheme, None),
         KeyBinding::new("secondary-shift-w", OpenWebUi, None),
@@ -19939,6 +19969,81 @@ mod tests {
         assert_eq!(nav_from_home.last_workspace_mode, CenterMode::Project);
         assert_eq!(nav_from_home.project_tab, ProjectTab::TasksPr);
         assert_eq!(nav_from_home.active_project_id.as_deref(), Some("proj-2"));
+    }
+
+    #[test]
+    fn home_boot_auto_ensures_orchestrator_without_connected_runner_g02() {
+        assert!(should_auto_ensure_orchestrator(true, None, true, false));
+        assert!(!should_auto_ensure_orchestrator(false, None, true, false));
+        assert!(!should_auto_ensure_orchestrator(
+            true,
+            Some("orch-1"),
+            true,
+            false
+        ));
+        assert!(!should_auto_ensure_orchestrator(true, None, false, false));
+        assert!(!should_auto_ensure_orchestrator(true, None, true, true));
+    }
+
+    #[test]
+    fn settings_shortcuts_ssot_matches_live_app_keybindings_g77() {
+        let bindings = build_app_keybindings();
+        let live_keystrokes: std::collections::HashSet<String> = bindings
+            .iter()
+            .map(|b| {
+                b.keystrokes()
+                    .iter()
+                    .map(|ks| ks.unparse())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+
+        let normalize = |spec: &str| -> String {
+            gpui::Keystroke::parse(spec)
+                .expect("valid keystroke spec")
+                .unparse()
+        };
+
+        let listed_keystrokes: std::collections::HashSet<String> = settings_pane::SHORTCUT_ENTRIES
+            .iter()
+            .filter_map(|entry| entry.binding_keystroke)
+            .map(normalize)
+            .collect();
+
+        for entry in settings_pane::SHORTCUT_ENTRIES {
+            if let Some(spec) = entry.binding_keystroke {
+                let norm = normalize(spec);
+                assert!(
+                    live_keystrokes.contains(&norm),
+                    "Settings shortcut '{}' ({spec} -> {norm}) is NOT bound in build_app_keybindings()",
+                    entry.label_ko
+                );
+            }
+        }
+
+        let alt_f4 = normalize("alt-f4");
+        for binding in &bindings {
+            if binding.predicate().is_none() {
+                let norm = binding
+                    .keystrokes()
+                    .iter()
+                    .map(|ks| ks.unparse())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if norm == alt_f4 {
+                    continue;
+                }
+                assert!(
+                    listed_keystrokes.contains(&norm),
+                    "Live global keybinding '{norm}' is missing from settings_pane::SHORTCUT_ENTRIES"
+                );
+            }
+        }
+
+        assert!(listed_keystrokes.contains(&normalize("secondary-3")));
+        assert!(listed_keystrokes.contains(&normalize("secondary-,")));
+        assert!(listed_keystrokes.contains(&normalize("secondary-k")));
     }
 
     #[test]
