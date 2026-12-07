@@ -1369,6 +1369,10 @@ enum A2UiThreadAction {
         toggle_id: String,
         enabled: bool,
     },
+    ValidationError {
+        session_id: Option<String>,
+        message: String,
+    },
 }
 
 type ModelChangeHandler = Arc<dyn Fn(Option<String>, ModelSelection) + Send + Sync>;
@@ -3146,6 +3150,15 @@ impl ThreadPane {
                 .or_default()
                 .insert(toggle_id, enabled);
                 cx.notify();
+            }
+            A2UiThreadAction::ValidationError {
+                session_id,
+                message,
+            } => {
+                if self.session_id == session_id && !self.session_archived {
+                    self.error_message = Some(message);
+                    cx.notify();
+                }
             }
         }
     }
@@ -7636,6 +7649,17 @@ fn render_assistant_message(
                             _ => "모델이 제안한 선택 카드 · 누르면 대화 메시지로 전송됩니다",
                         });
                         ctx.toggle_overrides = a2ui_ctx.toggle_overrides.get(&block_id);
+                        if a2ui_ctx.can_submit {
+                            let err_tx = a2ui_ctx.tx.clone();
+                            let err_session_id = a2ui_ctx.session_id.clone();
+                            ctx.on_form_validation_error =
+                                Some(Arc::new(move |message: String| {
+                                    let _ = err_tx.try_send(A2UiThreadAction::ValidationError {
+                                        session_id: err_session_id.clone(),
+                                        message,
+                                    });
+                                }));
+                        }
                         ctx.layout_probe = a2ui_ctx.layout_probe.clone();
                         ctx.click_probe = a2ui_ctx.click_probe.clone();
                         content = content.child(render_genui_block(&a2ui_block, &ctx));
