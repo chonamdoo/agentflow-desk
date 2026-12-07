@@ -1,0 +1,31 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit(./app/apps/web/src/generated/**)",
+      "Write(./app/apps/web/src/generated/**)",
+      "Read(./target/**)",
+      "Read(./server-rs/target/**)",
+      "Read(./experiments/desk-gpui/target/**)",
+      "Read(./design/model/target/**)",
+      "Read(./app/node_modules/**)",
+      "Read(./app/apps/web/dist/**)",
+      "Read(./mobile/android/build/**)",
+      "Read(./mobile/android/.gradle/**)",
+      "Read(./mobile/ios/.build/**)",
+      "Read(./mobile/ios/DerivedData/**)",
+      "Read(./native/computer-use-macos/.build/**)"
+    ]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh tools/claude-dev-hook.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
