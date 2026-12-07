@@ -1730,3 +1730,85 @@ fn dry_run_preview_defensively_decodes_optional_null_and_invalid_quiet_hours() {
         })
     );
 }
+
+#[test]
+fn workflow_steps_response_decodes_server_canonical_trace_and_handoff_fields() {
+    let payload = json!({
+        "workflowRun": {
+            "workflowRunId": "wfr_123",
+            "workflowId": "wf_abc",
+            "definitionVersion": 2,
+            "botId": "bot-1",
+            "status": "WAITING_HANDOFF",
+            "stepCount": 2,
+            "completedSteps": 1,
+            "currentStepIndex": 1,
+            "createdAt": 1700000000000i64,
+            "updatedAt": 1700000001000i64
+        },
+        "steps": [
+            {
+                "workflowRunId": "wfr_123",
+                "stepIndex": 0,
+                "attempt": 1,
+                "stepName": "check_ready",
+                "kind": "check",
+                "status": "succeeded",
+                "outputKey": "check_1",
+                "output": { "passed": true },
+                "outputJson": "{\"passed\":true}",
+                "llmCalls": 0,
+                "startedAt": 1700000000000i64,
+                "endedAt": 1700000000120i64
+            }
+        ],
+        "handoffs": [
+            {
+                "handoffId": "hoff_1",
+                "workflowRunId": "wfr_123",
+                "stepIndex": 1,
+                "generation": 1,
+                "kind": "ask_owner",
+                "state": "dispatched",
+                "goal": { "question": "배포를 승인할까요?", "stepName": "ask_owner_2" },
+                "goalJson": "{\"question\":\"배포를 승인할까요?\"}",
+                "deadlineAt": 1700001800000i64,
+                "escalationCardId": null,
+                "result": null
+            }
+        ]
+    });
+    let decoded: desk_protocol::WorkflowRunStepsResponse =
+        serde_json::from_value(payload).expect("decode steps response");
+    assert_eq!(decoded.steps.len(), 1);
+    assert_eq!(decoded.steps[0].kind, "check");
+    assert_eq!(decoded.steps[0].step_name, "check_ready");
+    assert_eq!(decoded.steps[0].ended_at, Some(1700000000120));
+    assert_eq!(decoded.steps[0].output_key.as_deref(), Some("check_1"));
+    assert_eq!(decoded.handoffs.len(), 1);
+    assert_eq!(
+        decoded.handoffs[0]
+            .goal
+            .as_ref()
+            .and_then(|g| g.get("question"))
+            .and_then(Value::as_str),
+        Some("배포를 승인할까요?")
+    );
+    assert!(desk_protocol::workflows::is_workflow_run_active(
+        "WAITING_HANDOFF"
+    ));
+    assert!(!desk_protocol::workflows::is_workflow_run_active(
+        "SUCCEEDED"
+    ));
+    assert!(desk_protocol::workflows::is_handoff_pending("queued"));
+    assert!(desk_protocol::workflows::is_handoff_pending("dispatched"));
+    assert!(!desk_protocol::workflows::is_handoff_pending("consumed"));
+    assert_eq!(
+        desk_protocol::workflows::format_step_trace_line(&decoded.steps[0]),
+        "1. check_ready [check] -> succeeded (120ms)"
+    );
+    assert_eq!(
+        desk_protocol::workflows::format_handoff_goal_summary(&decoded.handoffs[0]).as_deref(),
+        Some("배포를 승인할까요?")
+    );
+}
