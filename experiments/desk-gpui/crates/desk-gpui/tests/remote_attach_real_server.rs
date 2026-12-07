@@ -1,0 +1,932 @@
+#![forbid(unsafe_code)]
+
+#[path = "../src/main.rs"]
+mod desk_app_bin;
+
+pub(crate) use desk_app_bin::{
+    CenterMode, ConfirmedSessionModelPatch, EmptyProjectSessionFallback, PendingDeleteConfirm,
+    ProjectOverview, ProjectSelectionTarget, ProjectTaskItem, SessionModelMeta, add_account_modal,
+    add_bot_modal, add_project_modal, agent_config_pane, apply_session_model_patch_confirmed,
+    apply_session_model_patch_failed, automations_pane, backend, banners, bench, bot_avatars,
+    bot_import_views, bots_pane, build_delete_confirm_copy, build_sidebar_project_items,
+    channels_ops_view, cli, composer, connect_wizard_modal, connections_pane, diff_pane,
+    evidence_decision_card, factory_incidents_pane, failover_toast, features, genui_view,
+    global_search_modal, health_studio, home_start_fresh_button_label, icons, ime, inbox_pane,
+    is_active_turn_status, mcp_install_modal, mcp_marketplace_pane, media_preview,
+    mobile_pairing_view, model_picker, new_session_modal, next_session_for_project,
+    normalize_session_provider_id, provider_accounts_view, remote_attach, reports_pane,
+    resolve_active_session_selection, resolve_empty_project_session_fallback,
+    resolve_project_selection_target, resolve_session_model_patch, routine_modal, schedule_pane,
+    selectable_text, server_host, settings_pane, setup_view,
+    should_enter_workspace_empty_on_project_remove, studios_think_pane, surface_state, task_pane,
+    theme, thread_pane, ui_components, workbench_git_pane, working_card, workspace_empty_subtitle,
+};
+
+use std::cell::RefCell;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use clap::Parser;
+use desk_protocol::{DeskClient, HostMode};
+use gpui::{
+    AnyWindowHandle, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity,
+    IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions,
+    canvas, div, point, px, size,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use desk_app_bin::backend::{BackendController, ConnectionMode};
+use desk_app_bin::banners::render_remote_attach_card;
+use desk_app_bin::bench::BenchTracker;
+use desk_app_bin::cli::Args;
+use desk_app_bin::icons::DeskAssets;
+use desk_app_bin::remote_attach::{
+    RemoteAttachFailureStage, RemoteAttachProgress, RemoteAttachStepState, StartupBootstrapOutcome,
+    resolve_startup_with_autostart,
+};
+use desk_app_bin::theme::{ThemeMode, ThemePalette};
+use desk_app_bin::ui_components::render_modal_scrim;
+use desk_app_bin::{DeskApp, build_app_keybindings};
+
+const TOKEN: &str = "g64-g65-remote-attach-e2e-token-0123456789abcdef";
+const INSTANCE_ID: &str = "inst-real-remote-e2e";
+const SERVER_VERSION: &str = "0.9.1";
+const SCRIM_PAD: f32 = 24.0;
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn reserve_free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("local_addr").port()
+}
+
+fn write_executable_script(dir: &Path, name: &str, content: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, content).expect("write script");
+    let mut perms = fs::metadata(&path).expect("meta").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&path, perms).expect("chmod");
+    path
+}
+
+fn resolve_server_binary() -> PathBuf {
+    if let Some(bin) = std::env::var_os("AFDESK_SERVER_BIN")
+        .or_else(|| std::env::var_os("AF_DESK_SERVER_BIN"))
+        .filter(|v| !v.is_empty())
+    {
+        let path = PathBuf::from(bin);
+        assert!(path.is_file(), "missing server bin: {}", path.display());
+        return path;
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let server_manifest = manifest_dir.join("../../../../server-rs/Cargo.toml");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("../../../../server-rs/target"));
+    let candidate = target_dir.join("debug/af-desk-server");
+    if candidate.is_file() {
+        return candidate;
+    }
+
+    let status = Command::new("cargo")
+        .args(["build", "--locked", "--manifest-path"])
+        .arg(&server_manifest)
+        .args(["-p", "af-desk-server"])
+        .status()
+        .expect("build af-desk-server");
+    assert!(status.success(), "cargo build af-desk-server failed");
+    assert!(
+        candidate.is_file(),
+        "af-desk-server binary missing after build at {}",
+        candidate.display()
+    );
+    candidate
+}
+
+async fn http_post_json(port: u16, path: &str, bearer: &str, payload: &Value) -> (u16, Value) {
+    let bytes = serde_json::to_vec(payload).expect("encode json");
+    let header = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect main port");
+    stream
+        .write_all(header.as_bytes())
+        .await
+        .expect("write head");
+    stream.write_all(&bytes).await.expect("write body");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read resp");
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("http separator");
+    let head_str = String::from_utf8_lossy(&raw[..split]);
+    let status: u16 = head_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .expect("http status");
+    let body = serde_json::from_slice(&raw[split + 4..]).unwrap_or(Value::Null);
+    (status, body)
+}
+
+fn dynamic_ssh_script(issue_json_file: &Path, attach_port: u16, pid_file: &Path) -> String {
+    format!(
+        r#"#!/bin/sh
+is_forward=0
+local_port=""
+for arg in "$@"; do
+  if [ "$arg" = "-N" ]; then
+    is_forward=1
+  fi
+  case "$arg" in
+    127.0.0.1:*:127.0.0.1:*)
+      local_port=$(printf '%s' "$arg" | cut -d: -f2)
+      ;;
+  esac
+done
+if [ "$is_forward" = "0" ]; then
+  if [ -f "{issue_file}.fail_issue" ]; then
+    echo "ssh: remote session issue failed" >&2
+    exit 255
+  fi
+  cat "{issue_file}"
+  exit 0
+fi
+if [ -f "{issue_file}.fail_forward" ]; then
+  echo "bind [127.0.0.1]:$local_port: Address already in use" >&2
+  exit 255
+fi
+echo $$ > "{pid_file}"
+exec python3 -c '
+import socket, threading, sys
+lp = int(sys.argv[1])
+tp = int(sys.argv[2])
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", lp))
+srv.listen(16)
+def pipe(src, dst):
+    try:
+        while True:
+            data = src.recv(4096)
+            if not data: break
+            dst.sendall(data)
+    except Exception:
+        pass
+    finally:
+        try: dst.shutdown(socket.SHUT_WR)
+        except Exception: pass
+while True:
+    c, _ = srv.accept()
+    u = socket.create_connection(("127.0.0.1", tp))
+    threading.Thread(target=pipe, args=(c, u), daemon=True).start()
+    threading.Thread(target=pipe, args=(u, c), daemon=True).start()
+' "$local_port" "{attach_target}"
+"#,
+        issue_file = issue_json_file.display(),
+        pid_file = pid_file.display(),
+        attach_target = attach_port
+    )
+}
+
+struct RemoteCardLayoutAudit {
+    cases: Vec<(&'static str, RemoteAttachProgress)>,
+    failures: Arc<Mutex<Option<Vec<String>>>>,
+}
+
+impl Render for RemoteCardLayoutAudit {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let cases = self.cases.clone();
+        let failures_slot = Arc::clone(&self.failures);
+        canvas(
+            move |_bounds, window, cx| {
+                let mut failures = Vec::new();
+                for &(win_w, win_h) in &[(900.0_f32, 640.0_f32), (1280.0_f32, 800.0_f32)] {
+                    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                        let palette = ThemePalette::for_mode(mode);
+                        for (case_name, progress) in &cases {
+                            let (card_bounds, child_bounds) = measure_remote_card_layout(
+                                window, cx, win_w, win_h, palette, progress,
+                            );
+                            let label = format!("{case_name}-{mode:?}");
+                            if let Err(err) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    assert_remote_card_bounds(
+                                        &label,
+                                        win_w,
+                                        win_h,
+                                        card_bounds,
+                                        &child_bounds,
+                                    );
+                                }))
+                            {
+                                let msg = if let Some(s) = err.downcast_ref::<String>() {
+                                    s.clone()
+                                } else if let Some(s) = err.downcast_ref::<&str>() {
+                                    (*s).to_string()
+                                } else {
+                                    format!("{label}@{win_w}x{win_h}: bounds panic")
+                                };
+                                failures.push(msg);
+                            }
+                        }
+                    }
+                }
+                *failures_slot.lock().expect("failures lock") = Some(failures);
+            },
+            |_, _, _, _| {},
+        )
+        .size_full()
+    }
+}
+
+fn measure_remote_card_layout(
+    window: &mut Window,
+    cx: &mut App,
+    win_w: f32,
+    win_h: f32,
+    palette: &'static ThemePalette,
+    progress: &RemoteAttachProgress,
+) -> (Bounds<Pixels>, Vec<Bounds<Pixels>>) {
+    let card_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+    let kids_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> = Rc::new(RefCell::new(Vec::new()));
+    let card_cap = Rc::clone(&card_slot);
+    let kids_cap = Rc::clone(&kids_slot);
+    let card = render_remote_attach_card(progress, palette, || {}).on_children_prepainted(
+        move |children, _, _| {
+            *kids_cap.borrow_mut() = children.to_vec();
+        },
+    );
+    let scrim = render_modal_scrim(palette, card).on_children_prepainted(move |children, _, _| {
+        if let Some(first) = children.first().copied() {
+            *card_cap.borrow_mut() = Some(first);
+        }
+    });
+    let mut root = div()
+        .w(px(win_w))
+        .h(px(win_h))
+        .relative()
+        .child(scrim)
+        .into_any_element();
+    let available = size(
+        AvailableSpace::Definite(px(win_w)),
+        AvailableSpace::Definite(px(win_h)),
+    );
+    root.prepaint_as_root(point(px(0.0), px(0.0)), available, window, cx);
+    (
+        card_slot.borrow().expect("card bounds captured"),
+        kids_slot.borrow().clone(),
+    )
+}
+
+fn assert_remote_card_bounds(
+    label: &str,
+    win_w: f32,
+    win_h: f32,
+    card_bounds: Bounds<Pixels>,
+    child_bounds: &[Bounds<Pixels>],
+) {
+    let min_x = SCRIM_PAD - 0.5;
+    let max_x = win_w - SCRIM_PAD + 0.5;
+    let min_y = SCRIM_PAD - 0.5;
+    let max_y = win_h - SCRIM_PAD + 0.5;
+    let card_left = f32::from(card_bounds.left());
+    let card_right = f32::from(card_bounds.right());
+    let card_top = f32::from(card_bounds.top());
+    let card_bottom = f32::from(card_bounds.bottom());
+    let card_h = f32::from(card_bounds.size.height);
+    let card_w = f32::from(card_bounds.size.width);
+    if !(card_left >= min_x
+        && card_right <= max_x
+        && card_top >= min_y
+        && card_bottom <= max_y
+        && card_h <= (win_h - SCRIM_PAD * 2.0) + 1.0)
+    {
+        let mut details = format!(
+            "{label}@{win_w}x{win_h}: card=({card_left:.1},{card_top:.1},{card_w:.1}x{card_h:.1}) children={}",
+            child_bounds.len()
+        );
+        for (i, ch) in child_bounds.iter().enumerate() {
+            details.push_str(&format!(
+                " [{i}:({:.1},{:.1},{:.1}x{:.1})]",
+                f32::from(ch.left()),
+                f32::from(ch.top()),
+                f32::from(ch.size.width),
+                f32::from(ch.size.height)
+            ));
+        }
+        panic!("{details}");
+    }
+    assert!(
+        child_bounds.len() >= 6,
+        "{label}@{win_w}x{win_h}: expected header + 4 steps + security note + retry, got {}",
+        child_bounds.len()
+    );
+    let mut prev_bottom = card_top;
+    for (idx, child) in child_bounds.iter().enumerate() {
+        let l = f32::from(child.left());
+        let r = f32::from(child.right());
+        let t = f32::from(child.top());
+        let b = f32::from(child.bottom());
+        let w = f32::from(child.size.width);
+        let h = f32::from(child.size.height);
+        assert!(
+            l >= card_left - 0.5 && r <= card_right + 0.5,
+            "{label}@{win_w}x{win_h} child[{idx}]: horizontal overflow l={l:.1} r={r:.1} card=[{card_left:.1}..{card_right:.1}]"
+        );
+        let mut details = format!(
+            "{label}@{win_w}x{win_h} child[{idx}]: vertical overflow t={t:.1} b={b:.1} card=[{card_top:.1}..{card_bottom:.1}] children:"
+        );
+        for (i, ch) in child_bounds.iter().enumerate() {
+            details.push_str(&format!(
+                " [{i}:({:.1},{:.1},{:.1}x{:.1})]",
+                f32::from(ch.left()),
+                f32::from(ch.top()),
+                f32::from(ch.size.width),
+                f32::from(ch.size.height)
+            ));
+        }
+        assert!(t >= card_top - 0.5 && b <= card_bottom + 0.5, "{details}");
+        assert!(
+            !(w < 28.0 && h > 44.0),
+            "{label}@{win_w}x{win_h} child[{idx}]: vertical crush w={w:.1} h={h:.1}"
+        );
+        if idx > 0 {
+            assert!(
+                t >= prev_bottom - 0.5,
+                "{label}@{win_w}x{win_h} child[{idx}]: vertical overlap top={t:.1} < prev_bottom={prev_bottom:.1}"
+            );
+        }
+        prev_bottom = b;
+    }
+}
+
+async fn wait_for_progress_predicate(
+    app_entity: &Entity<DeskApp>,
+    win: AnyWindowHandle,
+    cx: &mut gpui::AsyncApp,
+    timeout: Duration,
+    label: &str,
+    mut predicate: impl FnMut(&DeskApp) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let _ = win.update(cx, |_, window, cx| {
+            window.draw(cx).clear();
+        });
+        let matched = app_entity
+            .read_with(cx, |app, _| predicate(app))
+            .expect("read app");
+        if matched {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let summary = app_entity
+                .read_with(cx, |app, _| {
+                    format!(
+                        "progress={:?} mode={:?} connected={}",
+                        app.remote_attach_progress(),
+                        app.connection_mode(),
+                        app.is_connected_health()
+                    )
+                })
+                .unwrap_or_default();
+            panic!("timed out waiting for {label}: {summary}");
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+}
+
+fn main() {
+    let _main_fn: fn() -> anyhow::Result<()> = desk_app_bin::main;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "af-g64-g65-remote-e2e-{}-{nanos}",
+        std::process::id()
+    ));
+    let data_dir = root.join("data");
+    let lock_home = root.join("lock");
+    let fake_home = root.join("home");
+    let host_mode_file = root.join("host-mode");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_home).expect("mkdir lock");
+    fs::create_dir_all(&fake_home).expect("mkdir home");
+    fs::write(&host_mode_file, "boot-hold\n").expect("write host mode file");
+    let tmp_guard = Arc::new(Mutex::new(Some(TempDirGuard(root.clone()))));
+
+    let attach_port = reserve_free_port();
+    let server_bin = resolve_server_binary();
+    let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../server-rs/crates/af-desk-db/migrations");
+    let mut child = Command::new(&server_bin)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--attach-port",
+            &attach_port.to_string(),
+            "--headless-host",
+            "--host-mode",
+            "boot-hold",
+            "--host-mode-file",
+            host_mode_file.to_str().expect("host mode utf8"),
+            "--instance-id",
+            INSTANCE_ID,
+            "--version",
+            SERVER_VERSION,
+            "--lock-home",
+            lock_home.to_str().expect("lock utf8"),
+            "--data-dir",
+            data_dir.to_str().expect("data utf8"),
+            "--migrations-dir",
+            migrations_dir.to_str().expect("migrations utf8"),
+        ])
+        .env("AFDESK_TOKEN", TOKEN)
+        .env("AFDESK_HOME", &root)
+        .env("AF_DESK_HOME", &root)
+        .env("HOME", &fake_home)
+        .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+        .env_remove("AGY_HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn af-desk-server");
+
+    let stdout = child.stdout.take().expect("capture stdout");
+    let stderr = child.stderr.take().expect("capture stderr");
+    let server_guard = Arc::new(Mutex::new(Some(ChildGuard(Some(child)))));
+    let panic_server_guard = Arc::clone(&server_guard);
+    let panic_tmp_guard = Arc::clone(&tmp_guard);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut guard) = panic_server_guard.lock() {
+            drop(guard.take());
+        }
+        if let Ok(mut guard) = panic_tmp_guard.lock() {
+            drop(guard.take());
+        }
+        default_hook(info);
+        std::process::exit(1);
+    }));
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).expect("read ready");
+    if n == 0 {
+        let mut err_buf = String::new();
+        let _ = std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut err_buf);
+        panic!("server exited early: {err_buf}");
+    }
+    let ready: Value = serde_json::from_str(line.trim()).expect("ready json");
+    let main_port = ready["port"].as_u64().expect("ready port") as u16;
+    let attach_url = format!("http://127.0.0.1:{attach_port}");
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    runtime.block_on(async {
+        let mut healthy = false;
+        for _ in 0..40 {
+            if let Ok(h) = DeskClient::probe_health(&attach_url).await
+                && h.ok
+            {
+                assert_eq!(h.instance_id.as_deref(), Some(INSTANCE_ID));
+                assert_eq!(h.host_mode, Some(HostMode::BootHold));
+                healthy = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            healthy,
+            "real af-desk-server attach ingress never became healthy"
+        );
+    });
+
+    let issue_file = root.join("ssh-issue.json");
+    let pid_file = root.join("ssh-fwd.pid");
+    let ssh_bin = write_executable_script(
+        &root,
+        "fake-ssh-dynamic.sh",
+        &dynamic_ssh_script(&issue_file, attach_port, &pid_file),
+    );
+
+    fs::write(
+        &issue_file,
+        serde_json::to_string(&json!({
+            "code": "WRONG_CODE_FOR_STEP4",
+            "instanceId": INSTANCE_ID,
+            "version": SERVER_VERSION,
+        }))
+        .expect("json"),
+    )
+    .expect("write initial issue json");
+
+    let (ui_tx, ui_rx) = async_channel::unbounded();
+    let empty_dest_args =
+        Args::try_parse_from(["desk-gpui", "--remote-ssh", ""]).expect("parse empty dest args");
+    let autostart_calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = autostart_calls.clone();
+    let startup_outcome = resolve_startup_with_autostart(
+        &runtime,
+        &empty_dest_args,
+        Some(ui_tx.clone()),
+        |_| {},
+        move || -> anyhow::Result<desk_app_bin::backend::ResolvedConnection> {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("unexpected local autostart");
+        },
+    )
+    .expect("startup outcome");
+    assert_eq!(autostart_calls.load(Ordering::SeqCst), 0);
+
+    let initial_progress = match startup_outcome {
+        StartupBootstrapOutcome::RemoteFailed(failure) => {
+            assert_eq!(failure.stage, RemoteAttachFailureStage::Destination);
+            failure.to_progress()
+        }
+        _ => panic!("expected Step 1 Destination RemoteFailed on empty --remote-ssh"),
+    };
+    assert!(matches!(
+        initial_progress.step_destination,
+        RemoteAttachStepState::Failed(_)
+    ));
+    assert_eq!(
+        initial_progress.step_issue_code,
+        RemoteAttachStepState::Pending
+    );
+    assert_eq!(
+        initial_progress.step_forward,
+        RemoteAttachStepState::Pending
+    );
+    assert_eq!(
+        initial_progress.step_verify_exchange,
+        RemoteAttachStepState::Pending
+    );
+
+    let active_args = Args::try_parse_from([
+        "desk-gpui",
+        "--remote-ssh",
+        "afdesk@vm-real-e2e.tailnet.ts.net",
+        "--remote-attach-port",
+        &attach_port.to_string(),
+        "--ssh-bin",
+        ssh_bin.to_str().expect("utf8 ssh bin"),
+    ])
+    .expect("parse active remote args");
+
+    let backend = Arc::new(BackendController::new(runtime.clone(), ui_tx));
+    let bench = Arc::new(Mutex::new(BenchTracker::start_from(
+        Instant::now(),
+        None,
+        None,
+    )));
+    type AppSlot = Arc<Mutex<Option<(AnyWindowHandle, Entity<DeskApp>)>>>;
+    let app_slot: AppSlot = Arc::new(Mutex::new(None));
+
+    let backend_ui = backend.clone();
+    let bench_ui = bench.clone();
+    let args_ui = active_args.clone();
+    let ui_rx_ui = ui_rx;
+    let app_slot_ui = app_slot.clone();
+    let initial_progress_ui = initial_progress;
+
+    let runtime_test = runtime.clone();
+    let issue_file_test = issue_file.clone();
+    let server_guard_test = server_guard.clone();
+    let tmp_guard_test = tmp_guard.clone();
+    let app_slot_test = app_slot;
+    let backend_test = backend.clone();
+
+    Application::new()
+        .with_assets(DeskAssets)
+        .run(move |cx: &mut App| {
+            cx.bind_keys(build_app_keybindings());
+            let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
+            let win = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let entity = cx.new(|cx| {
+                            DeskApp::new(
+                                window,
+                                cx,
+                                &args_ui,
+                                backend_ui,
+                                bench_ui,
+                                ui_rx_ui,
+                                None,
+                                ConnectionMode::Remote {
+                                    destination: "afdesk@vm-real-e2e.tailnet.ts.net".to_string(),
+                                    instance_id: String::new(),
+                                    local_port: 0,
+                                },
+                                None,
+                                Some(initial_progress_ui),
+                            )
+                        });
+                        *app_slot_ui.lock().expect("app slot") =
+                            Some((window.window_handle(), entity.clone()));
+                        entity
+                    },
+                )
+                .expect("open window");
+
+            let (win_handle, app_entity) = app_slot_test
+                .lock()
+                .expect("slot")
+                .clone()
+                .expect("window + app");
+            let expected_win: AnyWindowHandle = win.into();
+            assert!(expected_win == win_handle);
+
+            cx.spawn(async move |cx| {
+                let layout_cases = [
+                    (
+                        "step1-active",
+                        RemoteAttachProgress::checking_destination("afdesk@vm-prod-01"),
+                    ),
+                    (
+                        "step2-active",
+                        RemoteAttachProgress::connecting("afdesk@vm-prod-01"),
+                    ),
+                    (
+                        "step3-active",
+                        RemoteAttachProgress::forwarding(
+                            "afdesk@vm-prod-01",
+                            Some(14327),
+                            Some(4327),
+                        ),
+                    ),
+                    (
+                        "step4-active",
+                        RemoteAttachProgress::verifying_exchange(
+                            "afdesk@vm-prod-01",
+                            14327,
+                            Some(4327),
+                        ),
+                    ),
+                    (
+                        "connected",
+                        RemoteAttachProgress::connected("afdesk@vm-prod-01", 14327, Some(4327)),
+                    ),
+                    (
+                        "step1-failed-long",
+                        RemoteAttachProgress::destination_failed(
+                            "very-long-user@vm-very-long-destination-host-01.tailnet-abcde.ts.net",
+                            Some(4327),
+                            "1단계(목적지 확인) 실패: 원격 SSH 목적지 호스트명을 해석할 수 없습니다.",
+                        ),
+                    ),
+                    (
+                        "step2-failed",
+                        RemoteAttachProgress::issue_code_failed(
+                            "afdesk@vm-prod-01",
+                            Some(4327),
+                            "2단계(일회용 코드 발급) 실패 — 로컬 서버로 대체하지 않습니다",
+                        ),
+                    ),
+                    (
+                        "step3-failed",
+                        RemoteAttachProgress::forward_failed(
+                            "afdesk@vm-prod-01",
+                            Some(14327),
+                            "3단계(SSH 포워드 및 헬스 확인) 실패: bind Address already in use",
+                        ),
+                    ),
+                    (
+                        "step4-failed-long",
+                        RemoteAttachProgress::verify_exchange_failed(
+                            "very-long-user@vm-very-long-destination-host-01.tailnet-abcde.ts.net",
+                            Some(14327),
+                            Some(4327),
+                            "4단계(서버 신원 확인) 실패: instance mismatch: expected inst-EXPECTED-111, got inst-ACTUAL-999-very-long-suffix",
+                        ),
+                    ),
+                ];
+
+                let audit_failures: Arc<Mutex<Option<Vec<String>>>> = Arc::new(Mutex::new(None));
+                let audit_failures_view = Arc::clone(&audit_failures);
+                let audit_win = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                point(px(0.0), px(0.0)),
+                                size(px(900.0), px(640.0)),
+                            ))),
+                            show: false,
+                            focus: false,
+                            ..Default::default()
+                        },
+                        move |_, cx| {
+                            cx.new(|_| RemoteCardLayoutAudit {
+                                cases: layout_cases.to_vec(),
+                                failures: audit_failures_view,
+                            })
+                        },
+                    )
+                    .expect("open layout audit window");
+                let audit_deadline = Instant::now();
+                let failures = loop {
+                    if let Some(f) = audit_failures.lock().expect("audit failures").take() {
+                        break f;
+                    }
+                    let _ = audit_win.update(cx, |_, window, cx| {
+                        window.refresh();
+                        cx.notify();
+                    });
+                    assert!(
+                        audit_deadline.elapsed() < Duration::from_secs(5),
+                        "layout audit canvas did not run"
+                    );
+                    cx.background_executor().timer(Duration::from_millis(15)).await;
+                };
+                let _ = audit_win.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+                assert!(
+                    failures.is_empty(),
+                    "remote attach card layout audit failures:\n{}",
+                    failures.join("\n")
+                );
+
+                let fail_issue_flag = issue_file_test.with_extension("json.fail_issue");
+                let fail_fwd_flag = issue_file_test.with_extension("json.fail_forward");
+
+                fs::write(&fail_issue_flag, b"1").expect("write fail_issue");
+                cx.update(|cx| {
+                    win_handle
+                        .update(cx, |_, _, cx| {
+                            app_entity.update(cx, |app, cx| {
+                                app.set_theme_mode(ThemeMode::Light, cx);
+                                app.trigger_remote_attach_retry(cx);
+                            });
+                        })
+                        .expect("trigger step2 fail");
+                })
+                .expect("cx step2");
+                wait_for_progress_predicate(
+                    &app_entity,
+                    win_handle,
+                    cx,
+                    Duration::from_secs(5),
+                    "step2 issue failure",
+                    |app| {
+                        app.remote_attach_progress().is_some_and(|p| {
+                            p.failed_stage() == Some(RemoteAttachFailureStage::IssueCode)
+                        })
+                    },
+                )
+                .await;
+                let _ = fs::remove_file(&fail_issue_flag);
+
+                fs::write(&fail_fwd_flag, b"1").expect("write fail_forward");
+                cx.update(|cx| {
+                    win_handle
+                        .update(cx, |_, _, cx| {
+                            app_entity.update(cx, |app, cx| {
+                                app.set_theme_mode(ThemeMode::Dark, cx);
+                                app.trigger_remote_attach_retry(cx);
+                            });
+                        })
+                        .expect("trigger step3 fail");
+                })
+                .expect("cx step3");
+                wait_for_progress_predicate(
+                    &app_entity,
+                    win_handle,
+                    cx,
+                    Duration::from_secs(5),
+                    "step3 forward failure",
+                    |app| {
+                        app.remote_attach_progress().is_some_and(|p| {
+                            p.failed_stage() == Some(RemoteAttachFailureStage::Forward)
+                        })
+                    },
+                )
+                .await;
+                let _ = fs::remove_file(&fail_fwd_flag);
+
+                cx.update(|cx| {
+                    win_handle
+                        .update(cx, |_, _, cx| {
+                            app_entity.update(cx, |app, cx| {
+                                app.trigger_remote_attach_retry(cx);
+                            });
+                        })
+                        .expect("trigger step4 real-server exchange fail");
+                })
+                .expect("cx step4 fail");
+                wait_for_progress_predicate(
+                    &app_entity,
+                    win_handle,
+                    cx,
+                    Duration::from_secs(8),
+                    "step4 real-server wrong code failure",
+                    |app| {
+                        app.remote_attach_progress().is_some_and(|p| {
+                            p.failed_stage() == Some(RemoteAttachFailureStage::VerifyExchange)
+                                && p.local_port.is_some()
+                        })
+                    },
+                )
+                .await;
+
+                let (issue_status, issue_body) = runtime_test.block_on(http_post_json(
+                    main_port,
+                    "/api/auth/device/issue",
+                    TOKEN,
+                    &json!({ "deviceLabel": "gpui-real-e2e" }),
+                ));
+                assert_eq!(issue_status, 200, "device issue failed: {issue_body}");
+                fs::write(
+                    &issue_file_test,
+                    serde_json::to_string(&issue_body).expect("encode issued json"),
+                )
+                .expect("write valid issue json");
+
+                cx.update(|cx| {
+                    win_handle
+                        .update(cx, |_, _, cx| {
+                            app_entity.update(cx, |app, cx| {
+                                app.trigger_remote_attach_retry(cx);
+                            });
+                        })
+                        .expect("trigger real-server attach success");
+                })
+                .expect("cx success retry");
+                wait_for_progress_predicate(
+                    &app_entity,
+                    win_handle,
+                    cx,
+                    Duration::from_secs(10),
+                    "real-server remote attach connected",
+                    |app| {
+                        app.remote_attach_progress().is_none()
+                            && matches!(
+                                app.connection_mode(),
+                                ConnectionMode::Remote { instance_id, .. }
+                                    if instance_id == INSTANCE_ID
+                            )
+                            && app.is_connected_health()
+                    },
+                )
+                .await;
+
+                backend_test.shutdown_remote_tunnel();
+                backend_test.shutdown();
+                if let Ok(mut guard) = server_guard_test.lock() {
+                    drop(guard.take());
+                }
+                if let Ok(mut guard) = tmp_guard_test.lock() {
+                    drop(guard.take());
+                }
+                println!(
+                    "remote_attach_real_server: PASSED attach_port={attach_port} layout_cases=36 step1..4=verified real_server_connected=true"
+                );
+                std::process::exit(0);
+            })
+            .detach();
+        });
+}
