@@ -5071,6 +5071,7 @@ fn measure_agent_config_pane(
                     event: "PreToolUse".to_string(),
                     matcher: Some("Bash|Edit|Write".to_string()),
                     command: Some("sh tools/lint-diff.sh --staged".to_string()),
+                    handler: None,
                     file: Some(".claude/settings.json".to_string()),
                     enabled: Some(true),
                 }],
