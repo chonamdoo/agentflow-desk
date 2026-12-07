@@ -4,6 +4,7 @@ use gpui::{
     rgba,
 };
 
+use crate::cli::DEFAULT_REMOTE_ATTACH_PORT;
 use crate::icons::{IconName, icon_svg};
 use crate::remote_attach::{RemoteAttachProgress, RemoteAttachStepState};
 use crate::surface_state::{ConnectionHealth, HostModeState, PinnedAbortEntry, RequestBanner};
@@ -520,6 +521,20 @@ pub fn render_abort_request_banner(
     Some(row)
 }
 
+fn truncate_remote_label(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "미지정".to_string();
+    }
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 /// Renders the 4-step Remote Attach progress/error card matching `screen-remote.html`.
 pub fn render_remote_attach_card(
     progress: &RemoteAttachProgress,
@@ -527,16 +542,54 @@ pub fn render_remote_attach_card(
     on_retry: impl Fn() + 'static,
 ) -> Div {
     let (action_bg, action_fg) = primary_action_style(palette, true);
+    let remote_port = progress.remote_port.unwrap_or(DEFAULT_REMOTE_ATTACH_PORT);
     let port_desc = progress
         .local_port
-        .map(|p| format!("127.0.0.1:{p} → VM 붙기 포트"))
-        .unwrap_or_else(|| "빈 로컬 포트 → VM 붙기 포트(4327)".to_string());
+        .map(|p| format!("127.0.0.1:{p} → VM 붙기 포트({remote_port})"))
+        .unwrap_or_else(|| format!("빈 로컬 포트 → VM 붙기 포트({remote_port})"));
+    let dest_step_desc = if progress.destination.trim().is_empty() {
+        "목적지 미지정 · tailnet 안".to_string()
+    } else {
+        format!(
+            "{} · tailnet 안",
+            truncate_remote_label(&progress.destination, 38)
+        )
+    };
+    let subtitle_dest = if progress.destination.trim().is_empty() {
+        "목적지 미지정".to_string()
+    } else {
+        progress.destination.clone()
+    };
+    let (header_glyph, header_tone) = if progress.failed_stage().is_some() {
+        ("!", StatusTone::Failed)
+    } else if matches!(
+        (
+            &progress.step_destination,
+            &progress.step_issue_code,
+            &progress.step_forward,
+            &progress.step_verify_exchange,
+        ),
+        (
+            RemoteAttachStepState::Done,
+            RemoteAttachStepState::Done,
+            RemoteAttachStepState::Done,
+            RemoteAttachStepState::Done,
+        )
+    ) {
+        ("✓", StatusTone::Done)
+    } else {
+        ("●", StatusTone::Running)
+    };
+    let header_pill_label = format!(
+        "원격 VM · {}",
+        truncate_remote_label(&progress.destination, 24)
+    );
 
     let steps: [(&str, &str, String, &RemoteAttachStepState); 4] = [
         (
             "1",
             "목적지 확인",
-            format!("{} · tailnet 안", progress.destination),
+            dest_step_desc,
             &progress.step_destination,
         ),
         (
@@ -569,6 +622,7 @@ pub fn render_remote_attach_card(
         .gap(px(12.0))
         .child(
             div()
+                .flex_shrink_0()
                 .w_full()
                 .min_w_0()
                 .flex()
@@ -599,14 +653,14 @@ pub fn render_remote_attach_card(
                                 .font_family(crate::theme::MONO_FONT_FAMILY)
                                 .text_size(px(11.0))
                                 .text_color(rgb(palette.fg3))
-                                .child(format!("{} · 포워드 전용 키", progress.destination)),
+                                .child(format!("{subtitle_dest} · 포워드 전용 키")),
                         ),
                 )
                 .child(div().flex_shrink_0().child(status_pill(
                     palette,
-                    "●",
-                    format!("원격 VM · {}", progress.destination),
-                    StatusTone::Running,
+                    header_glyph,
+                    header_pill_label,
+                    header_tone,
                 ))),
         );
 
@@ -624,9 +678,13 @@ pub fn render_remote_attach_card(
             RemoteAttachStepState::Failed(_) => "!",
             _ => num,
         };
+        let detail_text = err_msg
+            .map(|msg| truncate_remote_label(msg, 50))
+            .unwrap_or(desc);
         card = card.child(
             div()
                 .relative()
+                .flex_shrink_0()
                 .w_full()
                 .px(px(12.0))
                 .py(px(10.0))
@@ -685,7 +743,7 @@ pub fn render_remote_attach_card(
                                         } else {
                                             rgb(palette.fg3)
                                         })
-                                        .child(err_msg.unwrap_or(desc.as_str()).to_string()),
+                                        .child(detail_text),
                                 ),
                         ),
                 )
@@ -697,6 +755,7 @@ pub fn render_remote_attach_card(
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         card = card.child(
             div()
+                .flex_shrink_0()
                 .w_full()
                 .px(px(12.0))
                 .py(px(10.0))
@@ -721,6 +780,7 @@ pub fn render_remote_attach_card(
 
     card.child(
         div()
+            .flex_shrink_0()
             .w_full()
             .px(px(12.0))
             .py(px(9.0))
@@ -747,6 +807,7 @@ pub fn render_remote_attach_card(
     )
     .child(
         div()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_end()
@@ -785,9 +846,7 @@ pub fn render_vm_runtime_notice(
             )
         }
         HostMode::BootHold => {
-            format!(
-                "{surface_name} — 재개 대기 중이라 새 실행·자동 복구가 잠겨 있습니다."
-            )
+            format!("{surface_name} — 재개 대기 중이라 새 실행·자동 복구가 잠겨 있습니다.")
         }
         HostMode::Quarantine => {
             format!(

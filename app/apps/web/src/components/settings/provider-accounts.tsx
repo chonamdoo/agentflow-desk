@@ -15,9 +15,37 @@ import {
 } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
-import { providerAccountsKey, useProviderAccountsList } from "@/lib/api/provider-accounts-api";
+import {
+  accountQuotaSummary,
+  failoverSettingsKey,
+  providerAccountsKey,
+  providerUsageLimitsKey,
+  useProviderAccountsList,
+  useProviderUsageLimits,
+} from "@/lib/api/provider-accounts-api";
 import { AddAccountDialog } from "./add-account-dialog";
 import { SettingsSection } from "./settings-ui";
+
+function shellQuoteEnvValue(val: string): string {
+  if (val.length === 0) {
+    return "''";
+  }
+  if (/[^A-Za-z0-9_./:@%+=,-]/.test(val)) {
+    return `'${val.replaceAll("'", "'\\''")}'`;
+  }
+  return val;
+}
+
+export function formatIsolatedLoginCommand(cmd: AccountLoginCommandResponse): string {
+  const trimmed = cmd.command.trim();
+  const prefixes: string[] = [];
+  for (const [key, value] of Object.entries(cmd.env)) {
+    const cleanKey = key.trim();
+    if (!cleanKey || trimmed.includes(`${cleanKey}=`)) continue;
+    prefixes.push(`${cleanKey}=${shellQuoteEnvValue(value)}`);
+  }
+  return prefixes.length > 0 ? `${prefixes.join(" ")} ${trimmed}` : trimmed;
+}
 
 function authStateLabel(state: ProviderAccountWithStatus["status"]["authState"]): string {
   switch (state) {
@@ -69,14 +97,21 @@ export function ProviderAccountsSettings() {
   const client = useClient();
   const queryClient = useQueryClient();
   const { data, isLoading } = useProviderAccountsList();
+  const { data: usageLimits } = useProviderUsageLimits();
   const [addOpen, setAddOpen] = useState(false);
   const [probingId, setProbingId] = useState<string | null>(null);
   const [loginInfo, setLoginInfo] = useState<AccountLoginCommandResponse | null>(null);
 
   const accounts = data?.accounts ?? [];
   const hostKind = data?.hostKind ?? "local_other";
+  const isBOff = data?.isBOff ?? false;
+  const windows = usageLimits?.windows ?? [];
 
-  const refresh = () => void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
+    void queryClient.invalidateQueries({ queryKey: failoverSettingsKey });
+    void queryClient.invalidateQueries({ queryKey: providerUsageLimitsKey });
+  };
 
   const handleToggle = async (item: ProviderAccountWithStatus, enabled: boolean) => {
     try {
@@ -105,7 +140,7 @@ export function ProviderAccountsSettings() {
   const handleProbe = async (id: string) => {
     setProbingId(id);
     try {
-      await client.providerAccounts.probe(id);
+      await client.providerAccounts.probe(id, { refresh: "manual" });
       refresh();
       toast.success("계정 상태를 확인했습니다.");
     } catch (error) {
@@ -133,6 +168,8 @@ export function ProviderAccountsSettings() {
       toast.error(error instanceof Error ? error.message : "계정을 삭제하지 못했습니다.");
     }
   };
+
+  const formattedLoginCommand = loginInfo ? formatIsolatedLoginCommand(loginInfo) : "";
 
   return (
     <>
@@ -166,7 +203,9 @@ export function ProviderAccountsSettings() {
             <ul className="space-y-2" data-testid="provider-accounts-list">
               {accounts.map((item, idx) => {
                 const { account, status } = item;
-                const remaining = status.quotaSnapshot.worstRemainingPercent;
+                const quota = isBOff
+                  ? { remainingPercent: null, isLimited: false }
+                  : accountQuotaSummary(item, windows);
                 return (
                   <li
                     key={account.id}
@@ -202,9 +241,14 @@ export function ProviderAccountsSettings() {
                           {status.accountEmail && <span>{status.accountEmail}</span>}
                           {status.authState === "not_connected" ? (
                             <span>연결되지 않음</span>
+                          ) : !isBOff && quota.isLimited ? (
+                            <span className="text-[var(--failed)]">한도 도달</span>
                           ) : (
-                            remaining !== null && (
-                              <span className="tabular-nums">잔여 한도 {remaining}%</span>
+                            !isBOff &&
+                            quota.remainingPercent !== null && (
+                              <span className="tabular-nums">
+                                잔여 한도 {quota.remainingPercent}%
+                              </span>
                             )
                           )}
                           {status.cooldownUntil && (
@@ -304,7 +348,7 @@ export function ProviderAccountsSettings() {
       />
 
       <Dialog open={loginInfo !== null} onOpenChange={(open) => !open && setLoginInfo(null)}>
-        <DialogContent className="sm:max-w-lg">
+        <DialogContent className="sm:max-w-lg" data-testid="login-command-dialog">
           <DialogHeader>
             <DialogTitle>격리 프로필 로그인 명령</DialogTitle>
             <DialogDescription>
@@ -313,9 +357,25 @@ export function ProviderAccountsSettings() {
           </DialogHeader>
           {loginInfo && (
             <div className="space-y-2 text-xs">
-              <pre className="overflow-x-auto rounded-md border border-border bg-muted/50 p-3 font-mono text-xs text-foreground">
-                {loginInfo.command}
+              <pre
+                data-testid="login-command-text"
+                className="overflow-x-auto rounded-md border border-border bg-muted/50 p-3 font-mono text-xs text-foreground"
+              >
+                {formattedLoginCommand}
               </pre>
+              {Object.keys(loginInfo.env).length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-muted-foreground">격리 환경 변수:</span>
+                  {Object.entries(loginInfo.env).map(([k, v]) => (
+                    <code
+                      key={k}
+                      className="rounded border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-[11px]"
+                    >
+                      {k}={v}
+                    </code>
+                  ))}
+                </div>
+              )}
               <p className="text-muted-foreground">프로필 경로: {loginInfo.profileDir}</p>
             </div>
           )}
@@ -325,7 +385,7 @@ export function ProviderAccountsSettings() {
               variant="outline"
               onClick={() => {
                 if (loginInfo) {
-                  void navigator.clipboard?.writeText(loginInfo.command);
+                  void navigator.clipboard?.writeText(formattedLoginCommand);
                   toast.success("명령어가 복사되었습니다.");
                 }
               }}

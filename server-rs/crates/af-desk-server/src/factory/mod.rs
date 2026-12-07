@@ -11,12 +11,12 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use af_desk_db::DbError;
-use af_desk_db::factory::{FactoryRevertScan, normalize_factory_autonomy_mode};
+use af_desk_db::factory::{FactoryPassOutcome, FactoryRevertScan, normalize_factory_autonomy_mode};
 use af_desk_db::settings::try_read_settings_json;
 use af_desk_db::write::{GlobalFactoryCommand, new_uuid, now_iso};
 use af_factory_core::{
-    BoardRunCheck, FactoryLimits, IssueRef, ItemEvent, ItemStage, LimitValidationError, Rejected,
-    RevertCommit, Timestamp, WorkType, admit_issue, classify_by_labels,
+    BoardRunCheck, FactoryLimits, IssueRef, ItemEvent, ItemStage, LimitValidationError, LoopPhase,
+    Rejected, RevertCommit, Timestamp, WorkType, admit_issue, classify_by_labels,
     merge_protected_paths_into_limits, next as next_factory_item_state,
     parse_reverted_shas_from_commit_message, parse_vision_protected_paths,
     validate_limits_for_mode,
@@ -562,45 +562,85 @@ async fn handle_project_tick_or_scout(
             "Global factory kill-switch is active",
         );
     }
-    if action == "tick"
-        && let Some(sup) = ctx.state.factory_supervisor()
+    let pid_validate = project_id.clone();
+    let project = match run_db(ctx.db, move |db| {
+        db.validate_factory_control_target(&pid_validate, action)
+    })
+    .await
     {
-        let pid_notify = project_id.clone();
-        let live_worker = sup
-            .live_worker_status_for_project(&project_id)
-            .map(|w| w.to_json());
+        Ok(proj) => proj,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    if let Some(sup) = ctx.state.factory_supervisor() {
+        let report = match sup
+            .run_pass(&project_id, loop_task::PassTrigger::Tick)
+            .await
+        {
+            Ok(report) => report,
+            Err(err) => {
+                let (status, code) =
+                    if matches!(err.as_str(), "project_not_found" | "project_archived") {
+                        (StatusCode::NOT_FOUND, "project_not_found")
+                    } else {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "factory_pass_failed")
+                    };
+                return ctx.err(status, code, &err);
+            }
+        };
+        let executed_count = report
+            .intaken_queued
+            .saturating_add(report.intaken_ignored)
+            .saturating_add(report.builds_started)
+            .saturating_add(report.runs_adopted)
+            .saturating_add(report.runs_completed)
+            .saturating_add(report.published_prs)
+            .saturating_add(report.aborted_runs)
+            .saturating_add(report.gates_evaluated)
+            .saturating_add(report.ready_items)
+            .saturating_add(report.head_moves)
+            .saturating_add(report.cleanup_events)
+            .saturating_add(report.inbox_raised)
+            .saturating_add(report.inbox_resolved);
+        let executed = executed_count > 0;
+        let has_repo = loop_task::resolve_project_repo(&project).is_some();
+        let fallback_reason = if !executed && action == "scout" && !has_repo {
+            "github_repo_not_configured".to_string()
+        } else {
+            String::new()
+        };
+        let phase_wire = match report.phase {
+            LoopPhase::Stopped => "stopped",
+            LoopPhase::Paused => "paused",
+            LoopPhase::Verifying => "verifying",
+            LoopPhase::Building => "building",
+            LoopPhase::Idle => "idle",
+        };
+        let outcome = FactoryPassOutcome {
+            action: action.to_string(),
+            state: phase_wire.to_string(),
+            executed,
+            executed_count,
+            intaken_queued: report.intaken_queued,
+            intaken_ignored: report.intaken_ignored,
+            builds_started: report.builds_started,
+            fallback_reason,
+            worker: report.worker.to_json(),
+        };
         let res = run_db(ctx.db, move |db| {
-            db.record_factory_tick_request(&project_id, live_worker.as_ref())
+            db.record_factory_pass_outcome(&project_id, &outcome)
         })
         .await;
         return match res {
-            Ok(v) => {
-                let is_autonomous = v["loop"]["mode"]
-                    .as_str()
-                    .is_some_and(|m| matches!(m, "software_factory" | "dark_factory"));
-                if is_autonomous {
-                    sup.request_tick(&pid_notify).await;
-                }
-                json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
-            }
+            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
         };
     }
-    let pid_scout = project_id.clone();
     let res = run_db(ctx.db, move |db| {
         db.record_factory_idle_probe(&project_id, action)
     })
     .await;
     match res {
-        Ok(mut v) => {
-            if let Some(sup) = ctx.state.factory_supervisor()
-                && let Some(live) = sup.live_worker_status_for_project(&pid_scout)
-                && let Some(obj) = v.as_object_mut()
-            {
-                obj.insert("worker".to_string(), live.to_json());
-            }
-            json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
-        }
+        Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
         Err(err) => db_error_response(err, &b1),
     }
 }
@@ -1115,8 +1155,7 @@ async fn handle_factory_item_action(
                     });
                 }
                 let has_pr = existing.get("item").is_some_and(|item| {
-                    item.get("pr").is_some_and(|v| !v.is_null())
-                        || item.get("ownedPr").is_some_and(|v| !v.is_null())
+                    is_open_legacy_pr(item.get("pr")) || is_open_legacy_pr(item.get("ownedPr"))
                 });
                 let resolved_mode = requested_mode.unwrap_or(if has_pr {
                     RetryMode::Rereview
@@ -1331,6 +1370,21 @@ pub struct ParsedAdmitWorkKey {
     pub repo: String,
     pub number: u64,
     pub is_issue: bool,
+}
+
+fn is_open_legacy_pr(val: Option<&Value>) -> bool {
+    let Some(pr) = val.filter(|v| !v.is_null()) else {
+        return false;
+    };
+    let Some(obj) = pr.as_object() else {
+        return true;
+    };
+    if obj.get("merged").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    !obj.get("state")
+        .and_then(Value::as_str)
+        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "closed" | "merged"))
 }
 
 fn validate_admit_stage(body: &Value) -> Result<(), (&'static str, &'static str)> {

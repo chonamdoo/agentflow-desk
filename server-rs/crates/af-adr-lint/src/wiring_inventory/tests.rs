@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::{
-    collect_all_repo_calls, collect_rust_repo_calls, collect_web_repo_calls, extract_rust_calls,
-    extract_web_calls, is_skipped_rust_path, is_skipped_web_path, normalize_api_path,
+    GuardViolationReason, UnavailableUiBehavior, analyze_sources_guard_inventory,
+    collect_all_repo_calls, collect_repo_guard_inventory, collect_rust_repo_calls,
+    collect_web_repo_calls, extract_rust_calls, extract_web_calls, is_skipped_rust_path,
+    is_skipped_web_path, normalize_api_path, verify_unavailable_ui_guards,
 };
 
 #[test]
@@ -655,4 +658,1250 @@ export async function callers(unknownOpts: RequestInit, buildOpts: () => Request
     assert_eq!(count_of("GET", "/api/multi-a/x"), 1, "pairs={pairs:?}");
     assert_eq!(count_of("GET", "/api/multi-b/x"), 1, "pairs={pairs:?}");
     assert_eq!(count_of("POST", "/api/wrapper-ping"), 1, "pairs={pairs:?}");
+}
+
+#[test]
+fn r3_minor_eval_obj_init_preserves_state_before_param_spread() {
+    let src = r#"
+async function postFirstWrapper(path: string, init: RequestInit = {}) {
+  return await fetch(`/api/post-first${path}`, { method: "POST", ...init });
+}
+
+async function unknownFirstWrapper(
+  path: string,
+  unknownGlobal: RequestInit,
+  init: RequestInit = {},
+) {
+  return await fetch(`/api/unknown-first${path}`, { ...unknownGlobal, ...init });
+}
+
+export async function run(unknownGlobal: RequestInit) {
+  async function unknownOuterWrapper(path: string, init: RequestInit = {}) {
+    return await fetch(`/api/unknown-outer${path}`, { ...unknownGlobal, ...init });
+  }
+
+  await postFirstWrapper("/default");
+  await postFirstWrapper("/with-creds", { credentials: "include" });
+  await postFirstWrapper("/override", { method: "PATCH" });
+  await unknownFirstWrapper("/omitted", unknownGlobal);
+  await unknownFirstWrapper("/explicit-del", unknownGlobal, { method: "DELETE" });
+  await unknownOuterWrapper("/omitted");
+  await unknownOuterWrapper("/explicit-put", { method: "PUT" });
+}
+"#;
+    let calls = extract_web_calls(src, "app/apps/web/src/lib/api/r3-minor.ts").expect("extract");
+    let pairs: Vec<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    assert!(
+        pairs.contains(&("POST", "/api/post-first/default")),
+        "pairs={pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("POST", "/api/post-first/with-creds")),
+        "pairs={pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("PATCH", "/api/post-first/override")),
+        "pairs={pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("DELETE", "/api/unknown-first/explicit-del")),
+        "pairs={pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("PUT", "/api/unknown-outer/explicit-put")),
+        "pairs={pairs:?}"
+    );
+    for bad in [
+        ("GET", "/api/post-first/default"),
+        ("GET", "/api/post-first/with-creds"),
+        ("GET", "/api/unknown-first/omitted"),
+        ("GET", "/api/unknown-first/explicit-del"),
+        ("GET", "/api/unknown-outer/omitted"),
+        ("GET", "/api/unknown-outer/explicit-put"),
+    ] {
+        assert!(!pairs.contains(&bad), "unexpected {bad:?} in {pairs:?}");
+    }
+}
+
+#[test]
+fn cap_guard_gpui_multihop_hidden_and_disabled() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "experiments/desk-gpui/crates/desk-protocol/src/client.rs".into(),
+        r#"
+impl DeskClient {
+    pub async fn run_terminal(&self) -> Result<(), DeskError> {
+        let url = self.config.http_url("api/terminal/run")?;
+        let _ = self.authorized_request(Method::POST, url)?.send().await;
+        Ok(())
+    }
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/controller.rs".into(),
+        r#"
+impl BackendController {
+    pub fn start_terminal(&self) {
+        self.client.run_terminal();
+    }
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/toolbar.rs".into(),
+        r#"
+impl Toolbar {
+    pub fn render_when(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().when(is_capability_available(CapabilityId::TerminalPty), |d| {
+            d.on_click(cx.listener(Self::handle_launch))
+        })
+    }
+
+    pub fn render_disabled(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ok = self.capabilities.get(&CapabilityId::TerminalPty) == CapabilityState::Available;
+        div()
+            .disabled(!ok)
+            .on_click(cx.listener(Self::handle_launch))
+    }
+
+    pub fn render_early_return(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if capability_state(CapabilityId::TerminalPty) != CapabilityState::Available {
+            return div();
+        }
+        div().on_click(move |_, _, _| self.handle_launch())
+    }
+
+    fn handle_launch(&self) {
+        self.controller.start_terminal();
+    }
+}
+"#
+        .into(),
+    );
+
+    let audit =
+        verify_unavailable_ui_guards(&files, "gpui", "POST", "/api/terminal/run", "terminal.pty")
+            .expect("all three GPUI entry points should be guarded");
+    assert!(audit.is_guarded(), "audit={audit:?}");
+    let bindings = audit.guard_bindings();
+    assert_eq!(bindings.len(), 3, "bindings={bindings:?}");
+    assert!(bindings.iter().any(|b| {
+        b.entry_symbol == "Toolbar::render_when" && b.ui_behavior == UnavailableUiBehavior::Hidden
+    }));
+    assert!(bindings.iter().any(|b| {
+        b.entry_symbol == "Toolbar::render_disabled"
+            && b.ui_behavior == UnavailableUiBehavior::Disabled
+    }));
+    assert!(bindings.iter().any(|b| {
+        b.entry_symbol == "Toolbar::render_early_return"
+            && b.ui_behavior == UnavailableUiBehavior::Hidden
+    }));
+}
+
+#[test]
+fn cap_guard_rejects_unrelated_unused_comment_cfg_test_wrong_cap_and_click_only() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/client.rs".into(),
+        r#"
+impl DeskClient {
+    pub async fn run_terminal(&self) -> Result<(), DeskError> {
+        let url = self.config.http_url("api/terminal/run")?;
+        let _ = self.authorized_request(Method::POST, url)?.send().await;
+        Ok(())
+    }
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/unrelated.rs".into(),
+        r#"
+pub fn somewhere_else(&self) {
+    if is_capability_available(CapabilityId::TerminalPty) {
+        render_badge();
+    }
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/view.rs".into(),
+        r#"
+impl View {
+    pub fn render_unused_and_comment(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let _unused = is_capability_available(CapabilityId::TerminalPty);
+        /* if is_capability_available(CapabilityId::TerminalPty) {} */
+        if is_capability_available(CapabilityId::SearchVector) {
+            return div().on_click(move |_, _, _| self.client.run_terminal());
+        }
+        div()
+    }
+
+    pub fn render_click_only_guard(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().on_click(move |_, _, _| {
+            if !is_capability_available(CapabilityId::TerminalPty) {
+                return;
+            }
+            self.client.run_terminal();
+        })
+    }
+
+    #[cfg(test)]
+    fn test_only_guard(&self) {
+        if is_capability_available(CapabilityId::TerminalPty) {
+            self.client.run_terminal();
+        }
+    }
+}
+"#
+        .into(),
+    );
+
+    let inv = analyze_sources_guard_inventory(&files).expect("analyze rust");
+    let audit = inv.audit_endpoint("gpui", "POST", "/api/terminal/run", "terminal.pty");
+    assert!(!audit.is_guarded(), "audit={audit:?}");
+    let r_unused = audit
+        .entry_reports
+        .iter()
+        .find(|r| r.entry.entry_symbol == "View::render_unused_and_comment")
+        .expect("render_unused_and_comment report");
+    assert_eq!(r_unused.violation, Some(GuardViolationReason::MissingGuard));
+    let r_click = audit
+        .entry_reports
+        .iter()
+        .find(|r| r.entry.entry_symbol == "View::render_click_only_guard")
+        .expect("render_click_only_guard report");
+    assert_eq!(
+        r_click.violation,
+        Some(GuardViolationReason::MissingUnavailableUiBehavior)
+    );
+    assert!(
+        audit
+            .entry_reports
+            .iter()
+            .all(|r| !r.entry.entry_symbol.contains("test_only_guard")),
+        "cfg(test) fn leaked into entry_reports: {:?}",
+        audit.entry_reports
+    );
+    assert!(
+        inv.verify_guarded("gpui", "POST", "/api/terminal/run", "terminal.pty")
+            .is_err()
+    );
+}
+
+#[test]
+fn cap_guard_sibling_m5_fails_when_second_control_unguarded() {
+    let mut gpui = BTreeMap::new();
+    gpui.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/client.rs".into(),
+        r#"
+impl DeskClient {
+    pub async fn run_terminal(&self) -> Result<(), DeskError> {
+        let url = self.config.http_url("api/terminal/run")?;
+        let _ = self.authorized_request(Method::POST, url)?.send().await;
+        Ok(())
+    }
+}
+"#
+        .into(),
+    );
+    gpui.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/panels.rs".into(),
+        r#"
+impl PanelA {
+    pub fn render(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().when(is_capability_available(CapabilityId::TerminalPty), |d| {
+            d.on_click(move |_, _, _| self.client.run_terminal())
+        })
+    }
+}
+
+impl PanelB {
+    pub fn render(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().on_click(move |_, _, _| self.client.run_terminal())
+    }
+}
+"#
+        .into(),
+    );
+    let inv = analyze_sources_guard_inventory(&gpui).expect("analyze gpui m5");
+    let audit = inv.audit_endpoint("gpui", "POST", "/api/terminal/run", "terminal.pty");
+    assert!(
+        !audit.is_guarded(),
+        "M5 sibling unguarded control must fail"
+    );
+    assert!(
+        audit
+            .entry_reports
+            .iter()
+            .any(|r| r.entry.entry_symbol == "PanelA::render" && r.guarded)
+    );
+    let b = audit
+        .entry_reports
+        .iter()
+        .find(|r| r.entry.entry_symbol == "PanelB::render")
+        .expect("PanelB::render");
+    assert!(!b.guarded);
+    assert_eq!(b.violation, Some(GuardViolationReason::MissingGuard));
+    let err = inv
+        .verify_guarded("gpui", "POST", "/api/terminal/run", "terminal.pty")
+        .expect_err("PanelB unguarded must error");
+    assert!(err.contains("PanelB::render"), "err={err}");
+}
+
+#[test]
+fn cap_guard_live_repo_smoke_resolves_real_entry_points() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let inv = collect_repo_guard_inventory(&repo_root).expect("live repo guard scan");
+    let gpui_eps = inv.entry_points_for("gpui", "POST", "/api/connectors/{param}/test");
+    assert!(
+        !gpui_eps.is_empty(),
+        "expected gpui entry points for POST /api/connectors/{{param}}/test"
+    );
+    let mut sorted = gpui_eps.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(
+        gpui_eps, sorted,
+        "entry_points_for must be sorted and unique"
+    );
+    let audit = inv.audit_endpoint(
+        "gpui",
+        "POST",
+        "/api/connectors/{param}/test",
+        "connectors.runtime",
+    );
+    assert!(!audit.is_guarded(), "audit={audit:?}");
+    let web_eps = inv.entry_points_for("web", "POST", "/api/connectors/{param}/test");
+    assert!(
+        !web_eps.is_empty(),
+        "expected web entry points for POST /api/connectors/{{param}}/test"
+    );
+    assert!(
+        web_eps
+            .iter()
+            .any(|e| e.source_file == "app/apps/web/src/routes/channels.tsx"
+                && e.entry_symbol == "ChannelsPage"),
+        "expected ChannelsPage in web_eps={web_eps:?}"
+    );
+    let mut web_sorted = web_eps.clone();
+    web_sorted.sort();
+    web_sorted.dedup();
+    assert_eq!(
+        web_eps, web_sorted,
+        "web entry_points_for must be sorted and unique"
+    );
+    let web_audit = inv.audit_endpoint(
+        "web",
+        "POST",
+        "/api/connectors/{param}/test",
+        "connectors.runtime",
+    );
+    assert_eq!(web_audit.missing_reason, None, "web_audit={web_audit:?}");
+    assert!(!web_audit.is_guarded(), "web_audit={web_audit:?}");
+}
+
+#[test]
+fn cap_guard_r2_demorgan_conjunctive_and_deep_walk_fail_closed() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/client.rs".into(),
+        r#"
+impl DeskClient {
+    pub async fn run_terminal(&self) -> Result<(), DeskError> {
+        let url = self.config.http_url("api/terminal/run")?;
+        let _ = self.authorized_request(Method::POST, url)?.send().await;
+        Ok(())
+    }
+    pub async fn run_search(&self) -> Result<(), DeskError> {
+        let url = self.config.http_url("api/search/run")?;
+        let _ = self.authorized_request(Method::POST, url)?.send().await;
+        Ok(())
+    }
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/logic.rs".into(),
+        r#"
+impl View {
+    pub fn render_demorgan(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let a = is_capability_available(CapabilityId::TerminalPty);
+        let b = is_capability_available(CapabilityId::SearchVector);
+        let blocked = !(a && b);
+        if !blocked {
+            return div().on_click(move |_, _, _| self.client.run_terminal());
+        }
+        div().disabled(blocked).on_click(move |_, _, _| self.client.run_search())
+    }
+
+    pub fn render_or_demorgan_early(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let a = is_capability_available(CapabilityId::TerminalPty);
+        let b = is_capability_available(CapabilityId::SearchVector);
+        if !a || !b {
+            return div();
+        }
+        div().on_click(move |_, _, _| self.client.run_terminal())
+    }
+
+    pub fn render_branch_partial(&self, flag: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let go = cx.listener(Self::launch_term);
+        if flag {
+            if is_capability_available(CapabilityId::TerminalPty) {
+                return div().on_click(go);
+            }
+            div()
+        } else {
+            div().on_click(go)
+        }
+    }
+
+    fn launch_term(&self) {
+        self.client.run_terminal();
+    }
+
+    fn converge_guarded(&self) {
+        if is_capability_available(CapabilityId::TerminalPty) {
+            self.launch_term();
+        }
+    }
+
+    fn converge_unguarded(&self) {
+        self.launch_term();
+    }
+
+    fn converge_step(&self) {
+        self.converge_guarded();
+        self.converge_unguarded();
+    }
+
+    pub fn render_converge(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().on_click(move |_, _, _| self.converge_step())
+    }
+}
+
+fn hop_01(&self) { hop_02(); }
+fn hop_02(&self) { hop_03(); }
+fn hop_03(&self) { hop_04(); }
+fn hop_04(&self) { hop_05(); }
+fn hop_05(&self) { hop_06(); }
+fn hop_06(&self) { hop_07(); }
+fn hop_07(&self) { hop_08(); }
+fn hop_08(&self) { hop_09(); }
+fn hop_09(&self) { hop_10(); }
+fn hop_10(&self) { hop_11(); }
+fn hop_11(&self) { hop_12(); }
+fn hop_12(&self) { hop_13(); }
+fn hop_13(&self) { hop_14(); }
+fn hop_14(&self) { hop_15(); }
+fn hop_15(&self) { hop_16(); }
+fn hop_16(&self) { hop_17(); }
+fn hop_17(&self) { hop_18(); }
+fn hop_18(&self) { self.client.run_search(); }
+impl DeepView {
+    pub fn render(&self) -> impl IntoElement {
+        if is_capability_available(CapabilityId::SearchVector) {
+            return div().on_click(move |_, _, _| self.hop_01());
+        }
+        div()
+    }
+}
+"#
+        .into(),
+    );
+
+    let inv = analyze_sources_guard_inventory(&files).expect("analyze r2 b1/b3");
+    let term_audit = inv.audit_endpoint("gpui", "POST", "/api/terminal/run", "terminal.pty");
+    assert!(
+        !term_audit.is_guarded(),
+        "partial branch must fail: {term_audit:?}"
+    );
+    assert!(
+        term_audit
+            .entry_reports
+            .iter()
+            .any(|r| r.entry.entry_symbol == "View::render_branch_partial"
+                && r.violation == Some(GuardViolationReason::MissingGuard)),
+        "partial branch must report MissingGuard: {term_audit:?}"
+    );
+    for sym in ["View::render_demorgan", "View::render_or_demorgan_early"] {
+        assert!(
+            term_audit
+                .entry_reports
+                .iter()
+                .any(|r| r.entry.entry_symbol == sym && r.guarded),
+            "{sym} should be guarded for terminal.pty: {term_audit:?}"
+        );
+    }
+    let term_b = inv.audit_endpoint("gpui", "POST", "/api/terminal/run", "search.vector");
+    assert!(
+        term_b
+            .entry_reports
+            .iter()
+            .any(|r| r.entry.entry_symbol == "View::render_or_demorgan_early" && r.guarded),
+        "!( !a || !b ) must claim search.vector too: {term_b:?}"
+    );
+    assert!(
+        term_audit
+            .entry_reports
+            .iter()
+            .any(|r| r.entry.entry_symbol == "View::render_converge"
+                && r.violation == Some(GuardViolationReason::MissingGuard)),
+        "multi-path to View::render_converge must fail conjunctively (AND): {term_audit:?}"
+    );
+    let search_audit = inv.audit_endpoint("gpui", "POST", "/api/search/run", "search.vector");
+    assert!(
+        !search_audit.is_guarded(),
+        "deep walk must fail-closed: {search_audit:?}"
+    );
+    assert!(
+        search_audit
+            .entry_reports
+            .iter()
+            .any(|r| r.entry.entry_symbol == "View::render_demorgan" && r.guarded),
+        "disabled(!(a && b)) must claim search.vector: {search_audit:?}"
+    );
+    assert!(
+        search_audit
+            .entry_reports
+            .iter()
+            .any(|r| r.entry.entry_symbol == "hop_03" && !r.guarded),
+        ">16-hop walk must stop and emit unguarded intermediate node rather than bypassing: {search_audit:?}"
+    );
+}
+
+#[test]
+fn cap_guard_r2_gpui_isolation_spoofing_idioms_and_line_col_shadowing() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/client.rs".into(),
+        r#"
+impl DeskClient {
+    pub async fn run_terminal(&self) -> Result<(), DeskError> {
+        let url = self.config.http_url("api/terminal/run")?;
+        let _ = self.authorized_request(Method::POST, url)?.send().await;
+        Ok(())
+    }
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/widgets.rs".into(),
+        r#"
+struct GoodPanel {
+    runner: Runner,
+}
+impl GoodPanel {
+    fn launch(&self) {
+        self.runner.fire();
+    }
+}
+impl Render for GoodPanel {
+    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let on_tap = cx.listener(Self::launch);
+        if let Some(CapabilityState::Available) = self.caps.items.get(&CapabilityId::TerminalPty.id()) {
+            return div().on_click(on_tap);
+        }
+        div()
+    }
+}
+
+struct OuterShell {
+    panel: GoodPanel,
+}
+impl OuterShell {
+    pub fn render(&self) -> impl IntoElement {
+        self.panel.render()
+    }
+}
+
+struct Runner {
+    client: DeskClient,
+}
+impl Runner {
+    fn fire(&self) {
+        self.client.run_terminal();
+    }
+}
+
+impl NonUiHelper {
+    fn run_guarded_non_ui(&self) {
+        if self.caps.items.get(&CapabilityId::TerminalPty.id()) == Some(&CapabilityState::Available) {
+            self.client.run_terminal();
+        }
+    }
+}
+
+impl Render for SameLineAndShadow {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if is_capability_available(CapabilityId::TerminalPty) { let _ = self.authorized_request(Method::POST, self.config.http_url("api/same/line")?); } let _ = self.authorized_request(Method::GET, self.config.http_url("api/same/line")?);
+        let ok = is_capability_available(CapabilityId::TerminalPty);
+        let ok = false;
+        let _ = ok;
+        let mut mut_ok = is_capability_available(CapabilityId::TerminalPty);
+        mut_ok = false;
+        if mut_ok {
+            return div().on_click(move |_, _, _| self.client.run_terminal());
+        }
+        div()
+    }
+}
+
+impl Render for EarlyReturnThenCall {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if !is_capability_available(CapabilityId::TerminalPty) {
+            self.client.run_terminal();
+            return div();
+        }
+        div()
+    }
+}
+"#
+        .into(),
+    );
+
+    let inv = analyze_sources_guard_inventory(&files).expect("analyze r2 gpui");
+    let audit = inv.audit_endpoint("gpui", "POST", "/api/terminal/run", "terminal.pty");
+    assert!(
+        audit
+            .entry_reports
+            .iter()
+            .any(|r| r.entry.entry_symbol == "GoodPanel::render" && r.guarded),
+        "cx.listener + .id() + if let Some(Available) + self.runner.fire() must resolve cleanly: {audit:?}"
+    );
+    assert!(
+        !audit
+            .entry_reports
+            .iter()
+            .any(|r| r.entry.entry_symbol == "OuterShell::render"),
+        "impl Render::render terminal + bare-trait exclusion must prevent OuterShell::render bubble: {audit:?}"
+    );
+    for unguarded_sym in [
+        "NonUiHelper::run_guarded_non_ui",
+        "SameLineAndShadow::render",
+        "EarlyReturnThenCall::render",
+    ] {
+        assert!(
+            audit
+                .entry_reports
+                .iter()
+                .any(|r| r.entry.entry_symbol == unguarded_sym && !r.guarded),
+            "{unguarded_sym} must fail (non-UI helper / shadowed+reassigned / unguarded then_branch): {audit:?}"
+        );
+    }
+    assert!(
+        inv.audit_endpoint("gpui", "POST", "/api/same/line", "terminal.pty")
+            .is_guarded(),
+        "same-line guarded POST call must pass via (line, col)"
+    );
+    assert!(
+        !inv.audit_endpoint("gpui", "GET", "/api/same/line", "terminal.pty")
+            .is_guarded(),
+        "same-line unguarded GET call must fail via (line, col)"
+    );
+}
+
+#[test]
+fn cap_guard_r2_or_patterns_and_matches_macro_fail_closed() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/client.rs".into(),
+        r#"
+impl DeskClient {
+    pub async fn run_terminal(&self) -> Result<(), DeskError> {
+        let url = self.config.http_url("api/terminal/run")?;
+        let _ = self.authorized_request(Method::POST, url)?.send().await;
+        Ok(())
+    }
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/patterns.rs".into(),
+        r#"
+impl Render for BadMatchOrUnavail {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        match capability_state(CapabilityId::TerminalPty) {
+            CapabilityState::Available | CapabilityState::Unavailable { .. } => {
+                div().on_click(move |_, _, _| self.client.run_terminal())
+            }
+        }
+    }
+}
+
+impl Render for BadMatchOrWild {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        match capability_state(CapabilityId::TerminalPty) {
+            CapabilityState::Available | _ => {
+                div().on_click(move |_, _, _| self.client.run_terminal())
+            }
+        }
+    }
+}
+
+impl Render for BadIfLetOr {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let st = capability_state(CapabilityId::TerminalPty);
+        if let CapabilityState::Available | CapabilityState::Unavailable { .. } = st {
+            div().on_click(move |_, _, _| self.client.run_terminal())
+        } else {
+            div()
+        }
+    }
+}
+
+impl Render for BadMatchesMacroOrUnavail {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let st = capability_state(CapabilityId::TerminalPty);
+        if matches!(st, CapabilityState::Available | CapabilityState::Unavailable { .. }) {
+            div().on_click(move |_, _, _| self.client.run_terminal())
+        } else {
+            div()
+        }
+    }
+}
+
+impl Render for BadMatchesMacroOrWild {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let st = capability_state(CapabilityId::TerminalPty);
+        if matches!(st, CapabilityState::Available | _) {
+            div().on_click(move |_, _, _| self.client.run_terminal())
+        } else {
+            div()
+        }
+    }
+}
+
+impl Render for BadMatchesMacroGuard {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let st = capability_state(CapabilityId::TerminalPty);
+        if !matches!(st, CapabilityState::Unavailable { .. } if self.flag) {
+            div().on_click(move |_, _, _| self.client.run_terminal())
+        } else {
+            div()
+        }
+    }
+}
+
+impl Render for BadMatchesMacroNarrowUnavail {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let st = capability_state(CapabilityId::TerminalPty);
+        if !matches!(st, CapabilityState::Unavailable { reason: CapabilityUnavailableReason::Disabled }) {
+            div().on_click(move |_, _, _| self.client.run_terminal())
+        } else {
+            div()
+        }
+    }
+}
+
+impl Render for GoodMatchesAvail {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let st = capability_state(CapabilityId::TerminalPty);
+        if matches!(st, CapabilityState::Available) {
+            div().on_click(move |_, _, _| self.client.run_terminal())
+        } else {
+            div()
+        }
+    }
+}
+
+impl Render for GoodMatchesNotUnavail {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let st = capability_state(CapabilityId::TerminalPty);
+        if !matches!(st, CapabilityState::Unavailable { .. }) {
+            div().on_click(move |_, _, _| self.client.run_terminal())
+        } else {
+            div()
+        }
+    }
+}
+
+impl Render for GoodMatchesSomeAvail {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if matches!(self.caps.items.get(&CapabilityId::TerminalPty.id()), Some(CapabilityState::Available)) {
+            div().on_click(move |_, _, _| self.client.run_terminal())
+        } else {
+            div()
+        }
+    }
+}
+"#
+        .into(),
+    );
+
+    let inv = analyze_sources_guard_inventory(&files).expect("analyze r2 pattern soundness");
+    let audit = inv.audit_endpoint("gpui", "POST", "/api/terminal/run", "terminal.pty");
+    for bad in [
+        "BadMatchOrUnavail::render",
+        "BadMatchOrWild::render",
+        "BadIfLetOr::render",
+        "BadMatchesMacroOrUnavail::render",
+        "BadMatchesMacroOrWild::render",
+        "BadMatchesMacroGuard::render",
+        "BadMatchesMacroNarrowUnavail::render",
+    ] {
+        assert!(
+            audit
+                .entry_reports
+                .iter()
+                .any(|r| r.entry.entry_symbol == bad && !r.guarded),
+            "{bad} must fail closed as unguarded: {audit:?}"
+        );
+    }
+    for good in [
+        "GoodMatchesAvail::render",
+        "GoodMatchesNotUnavail::render",
+        "GoodMatchesSomeAvail::render",
+    ] {
+        assert!(
+            audit
+                .entry_reports
+                .iter()
+                .any(|r| r.entry.entry_symbol == good && r.guarded),
+            "{good} must pass as guarded: {audit:?}"
+        );
+    }
+}
+
+#[test]
+fn cap_guard_web_multihop_jsx_hidden_and_disabled() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/apps/web/src/lib/api/terminal-api.ts".into(),
+        r#"
+export async function runTerminal() {
+    return fetch("/api/terminal/run", { method: "POST" });
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/lib/api/index.ts".into(),
+        r#"
+export { runTerminal } from "./terminal-api";
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/RunLeaf.tsx".into(),
+        r#"
+import { runTerminal } from "@/lib/api";
+
+export default function RunLeaf() {
+    return <button onClick={() => runTerminal()} />;
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/Toolbar.tsx".into(),
+        r#"
+import * as api from "@/lib/api/terminal-api";
+import { runTerminal } from "@/lib/api";
+import RunLeaf from "./RunLeaf";
+
+export function HiddenAnd({ caps }: Props) {
+    const ok = capabilityState(caps, "terminal.pty").state === "available";
+    return <div>{ok && <button onClick={() => runTerminal()} />}</div>;
+}
+
+export function HiddenTernary({ caps }: Props) {
+    return capabilityState(caps, "terminal.pty").state === "available"
+        ? <button onClick={() => api.runTerminal()} />
+        : null;
+}
+
+export function HiddenEarlyReturn({ caps }: Props) {
+    if (capabilityState(caps, "terminal.pty").state !== "available") {
+        return null;
+    }
+    return <RunLeaf />;
+}
+
+export function DisabledCallback({ caps }: Props) {
+    const avail = caps.items["terminal.pty"]?.state === "available";
+    const onLaunch = useCallback(() => {
+        runTerminal();
+    }, []);
+    return <button disabled={!avail} onClick={onLaunch} />;
+}
+
+export function AriaDisabledBtn({ caps }: Props) {
+    const avail = isCapabilityAvailable(caps, "terminal.pty");
+    return <button aria-disabled={!avail} onClick={() => runTerminal()} />;
+}
+
+export const ExpressArrow = ({ caps }: Props) =>
+    capabilityState(caps, "terminal.pty").state === "available" && (
+        <button onClick={() => runTerminal()} />
+    );
+
+export const MemoPanel = React.memo(({ caps }: Props) => {
+    const ok = capabilityState(caps, "terminal.pty").state === "available";
+    return ok ? <button onClick={() => runTerminal()} /> : null;
+});
+"#
+        .into(),
+    );
+
+    let audit =
+        verify_unavailable_ui_guards(&files, "web", "POST", "/api/terminal/run", "terminal.pty")
+            .expect("all seven Web entry points should be guarded");
+    assert!(audit.is_guarded(), "audit={audit:?}");
+    let bindings = audit.guard_bindings();
+    assert_eq!(bindings.len(), 7, "bindings={bindings:?}");
+    for (sym, beh) in [
+        ("HiddenAnd", UnavailableUiBehavior::Hidden),
+        ("HiddenTernary", UnavailableUiBehavior::Hidden),
+        ("HiddenEarlyReturn", UnavailableUiBehavior::Hidden),
+        ("DisabledCallback", UnavailableUiBehavior::Disabled),
+        ("AriaDisabledBtn", UnavailableUiBehavior::Disabled),
+        ("ExpressArrow", UnavailableUiBehavior::Hidden),
+        ("MemoPanel", UnavailableUiBehavior::Hidden),
+    ] {
+        assert!(
+            bindings
+                .iter()
+                .any(|b| b.entry_symbol == sym && b.ui_behavior == beh),
+            "expected {sym} with {beh:?} in bindings={bindings:?}"
+        );
+    }
+}
+
+#[test]
+fn cap_guard_web_negatives_click_only_comment_wrong_cap_non_ui_and_m5() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/apps/web/src/api/terminal-api.ts".into(),
+        r#"
+export function runTerminal() {
+    return fetch("/api/terminal/run", { method: "POST" });
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/BadPanels.tsx".into(),
+        r#"
+import { runTerminal } from "../api/terminal-api";
+
+export function BadClickOnly({ caps }: Props) {
+    const avail = capabilityState(caps, "terminal.pty").state === "available";
+    const onLaunch = () => {
+        if (!avail) return;
+        runTerminal();
+    };
+    return <button onClick={onLaunch} />;
+}
+
+export function BadCommentOnly({ caps }: Props) {
+    const _unused = caps.items["terminal.pty"].state === "available";
+    /* avail && <button onClick={runTerminal} /> */
+    return <button onClick={() => runTerminal()} />;
+}
+
+export function BadWrongCap({ caps }: Props) {
+    const other = capabilityState(caps, "search.fts").state === "available";
+    return <div>{other && <button onClick={() => runTerminal()} />}</div>;
+}
+
+export function useNonUiHookWithGeneric(caps: Capabilities) {
+    const [val] = useState<MyState>(null);
+    if (capabilityState(caps, "terminal.pty").state === "available") {
+        runTerminal();
+    }
+    return val;
+}
+
+export function GoodSibling({ caps }: Props) {
+    const avail = capabilityState(caps, "terminal.pty").state === "available";
+    return <div>{avail && <button onClick={() => runTerminal()} />}</div>;
+}
+
+export function UnguardedSibling() {
+    return <button onClick={() => runTerminal()} />;
+}
+"#
+        .into(),
+    );
+
+    let inv = analyze_sources_guard_inventory(&files).expect("analyze web negatives");
+    let audit = inv.audit_endpoint("web", "POST", "/api/terminal/run", "terminal.pty");
+    assert!(!audit.is_guarded(), "audit={audit:?}");
+    let find = |sym: &str| {
+        audit
+            .entry_reports
+            .iter()
+            .find(|r| r.entry.entry_symbol == sym)
+            .unwrap_or_else(|| panic!("missing {sym} in {audit:?}"))
+    };
+    assert_eq!(
+        find("BadClickOnly").violation,
+        Some(GuardViolationReason::MissingUnavailableUiBehavior)
+    );
+    assert_eq!(
+        find("BadCommentOnly").violation,
+        Some(GuardViolationReason::MissingGuard)
+    );
+    assert_eq!(
+        find("BadWrongCap").violation,
+        Some(GuardViolationReason::MissingGuard)
+    );
+    assert_eq!(
+        find("useNonUiHookWithGeneric").violation,
+        Some(GuardViolationReason::MissingUnavailableUiBehavior)
+    );
+    assert!(find("GoodSibling").guarded);
+    assert_eq!(
+        find("UnguardedSibling").violation,
+        Some(GuardViolationReason::MissingGuard)
+    );
+    let err = inv
+        .verify_guarded("web", "POST", "/api/terminal/run", "terminal.pty")
+        .expect_err("must fail with unguarded sibling");
+    assert!(err.contains("UnguardedSibling"), "err={err}");
+}
+
+#[test]
+fn cap_guard_web_soundness_precedence_demorgan_shadowing_early_return_and_same_line() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/apps/web/src/api/terminal-api.ts".into(),
+        r#"
+export function runTerminal() {
+    return fetch("/api/terminal/run", { method: "POST" });
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/Soundness.tsx".into(),
+        r#"
+import { runTerminal } from "../api/terminal-api";
+
+export function BadNotPrecedence({ caps, other }: Props) {
+    const a = capabilityState(caps, "terminal.pty").state === "available";
+    return <div>{(!a || other) && <button onClick={() => runTerminal()} />}</div>;
+}
+
+export function BadDeMorganDisabledAnd({ caps }: Props) {
+    const a = capabilityState(caps, "terminal.pty").state === "available";
+    const b = capabilityState(caps, "search.fts").state === "available";
+    return <button disabled={!a && !b} onClick={() => runTerminal()} />;
+}
+
+export function BadDeMorganNotOr({ caps }: Props) {
+    const a = capabilityState(caps, "terminal.pty").state === "available";
+    const b = capabilityState(caps, "search.fts").state === "available";
+    return <button disabled={!(a || b)} onClick={() => runTerminal()} />;
+}
+
+export function BadInvertedDisabled({ caps }: Props) {
+    const a = capabilityState(caps, "terminal.pty").state === "available";
+    return <button disabled={a} onClick={() => runTerminal()} />;
+}
+
+export function GoodDeMorganDisabledOr({ caps }: Props) {
+    const a = capabilityState(caps, "terminal.pty").state === "available";
+    const b = capabilityState(caps, "search.fts").state === "available";
+    return <button disabled={!a || !b} onClick={() => runTerminal()} />;
+}
+
+export function GoodDeMorganNotAnd({ caps }: Props) {
+    const a = capabilityState(caps, "terminal.pty").state === "available";
+    const b = capabilityState(caps, "search.fts").state === "available";
+    return <button disabled={!(a && b)} onClick={() => runTerminal()} />;
+}
+
+export function BadShadowAndReassign({ caps }: Props) {
+    let ok = capabilityState(caps, "terminal.pty").state === "available";
+    ok = false;
+    if (ok) {
+        return <button onClick={() => runTerminal()} />;
+    }
+    return null;
+}
+
+export function BadEarlyReturnThenCall({ caps }: Props) {
+    if (capabilityState(caps, "terminal.pty").state !== "available") {
+        runTerminal();
+        return null;
+    }
+    return <div />;
+}
+
+export function BadConditionalEarlyReturn({ caps, flag }: Props) {
+    if (capabilityState(caps, "terminal.pty").state !== "available") {
+        if (flag) return null;
+    }
+    return <button onClick={() => runTerminal()} />;
+}
+
+export function BadNestedFnReturn({ caps }: Props) {
+    if (capabilityState(caps, "terminal.pty").state !== "available") {
+        const helper = () => { return 1; };
+        void helper;
+    }
+    return <button onClick={() => runTerminal()} />;
+}
+
+export function BadObjectTruthiness({ caps }: Props) {
+    const st = capabilityState(caps, "terminal.pty");
+    return <div>{st && <button onClick={() => runTerminal()} />}</div>;
+}
+
+export function SameLineSplit({ caps }: Props) {
+    const ok = capabilityState(caps, "terminal.pty").state === "available";
+    if (ok) { fetch("/api/same/line", { method: "POST" }); } fetch("/api/same/line", { method: "GET" });
+    return <div />;
+}
+"#
+        .into(),
+    );
+
+    let inv = analyze_sources_guard_inventory(&files).expect("analyze web soundness");
+    let audit = inv.audit_endpoint("web", "POST", "/api/terminal/run", "terminal.pty");
+    for bad in [
+        "BadNotPrecedence",
+        "BadDeMorganDisabledAnd",
+        "BadDeMorganNotOr",
+        "BadInvertedDisabled",
+        "BadShadowAndReassign",
+        "BadEarlyReturnThenCall",
+        "BadConditionalEarlyReturn",
+        "BadNestedFnReturn",
+        "BadObjectTruthiness",
+    ] {
+        assert!(
+            audit
+                .entry_reports
+                .iter()
+                .any(|r| r.entry.entry_symbol == bad && !r.guarded),
+            "{bad} must fail closed: {audit:?}"
+        );
+    }
+    for good in ["GoodDeMorganDisabledOr", "GoodDeMorganNotAnd"] {
+        assert!(
+            audit
+                .entry_reports
+                .iter()
+                .any(|r| r.entry.entry_symbol == good && r.guarded),
+            "{good} must pass: {audit:?}"
+        );
+    }
+    assert!(
+        inv.audit_endpoint("web", "POST", "/api/same/line", "terminal.pty")
+            .is_guarded(),
+        "same-line guarded POST must pass via (line, offset)"
+    );
+    assert!(
+        !inv.audit_endpoint("web", "GET", "/api/same/line", "terminal.pty")
+            .is_guarded(),
+        "same-line unguarded GET must fail via (line, offset)"
+    );
+}
+
+#[test]
+fn cap_guard_web_r2_nullable_unavailable_and_namespace_barrel() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/apps/web/src/lib/api/terminal-api.ts".into(),
+        r#"
+export function runTerminal() {
+    return fetch("/api/terminal/run", { method: "POST" });
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/lib/api/index.ts".into(),
+        r#"
+export { runTerminal } from "./terminal-api";
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/Nullable.tsx".into(),
+        r#"
+import * as api from "@/lib/api";
+
+export function BadItemsNotUnavailable({ caps }: Props) {
+    const ok = caps?.items?.["terminal.pty"]?.state !== "unavailable";
+    return <div>{ok && <button onClick={() => api.runTerminal()} />}</div>;
+}
+
+export function BadItemsDisabledUnavailable({ caps }: Props) {
+    return (
+        <button
+            disabled={caps?.items?.["terminal.pty"]?.state === "unavailable"}
+            onClick={() => api.runTerminal()}
+        />
+    );
+}
+
+export function BadOptChainCapStateNotUnavailable({ caps }: Props) {
+    const ok = capabilityState(caps, "terminal.pty")?.state !== "unavailable";
+    return <div>{ok && <button onClick={() => api.runTerminal()} />}</div>;
+}
+
+export function GoodItemsEqAvailable({ caps }: Props) {
+    const ok = caps?.items?.["terminal.pty"]?.state === "available";
+    return <div>{ok && <button onClick={() => api.runTerminal()} />}</div>;
+}
+
+export function GoodCapStateNotUnavailable({ caps }: Props) {
+    const ok = capabilityState(caps, "terminal.pty").state !== "unavailable";
+    return <div>{ok && <button onClick={() => api.runTerminal()} />}</div>;
+}
+
+export function GoodItemsDisabledNotAvailable({ caps }: Props) {
+    return (
+        <button
+            disabled={caps?.items?.["terminal.pty"]?.state !== "available"}
+            onClick={() => api.runTerminal()}
+        />
+    );
+}
+"#
+        .into(),
+    );
+
+    let inv = analyze_sources_guard_inventory(&files).expect("analyze web r2");
+    let audit = inv.audit_endpoint("web", "POST", "/api/terminal/run", "terminal.pty");
+    for bad in [
+        "BadItemsNotUnavailable",
+        "BadItemsDisabledUnavailable",
+        "BadOptChainCapStateNotUnavailable",
+    ] {
+        assert!(
+            audit
+                .entry_reports
+                .iter()
+                .any(|r| r.entry.entry_symbol == bad && !r.guarded),
+            "{bad} must fail closed on nullable unavailable check: {audit:?}"
+        );
+    }
+    for good in [
+        "GoodItemsEqAvailable",
+        "GoodCapStateNotUnavailable",
+        "GoodItemsDisabledNotAvailable",
+    ] {
+        assert!(
+            audit
+                .entry_reports
+                .iter()
+                .any(|r| r.entry.entry_symbol == good && r.guarded),
+            "{good} must pass via barrel namespace import: {audit:?}"
+        );
+    }
 }

@@ -6,8 +6,9 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::mobile::{
-    self, ElementAction, IOS_BASELINE_BLOCKED_REASON, IOS_FRAMESTATS_BLOCKED_REASON,
-    IOS_HIERARCHY_BLOCKED_REASON, IOS_TOUCH_BLOCKED_REASON, Platform, ScrollDirection, UiSelector,
+    self, ElementAction, IOS_BASELINE_BLOCKED_REASON, IOS_ELEMENT_ACTION_BLOCKED_REASON,
+    IOS_FRAMESTATS_BLOCKED_REASON, IOS_HIERARCHY_BLOCKED_REASON, Platform, ScrollDirection,
+    UiSelector,
 };
 use super::policy::{Viewport, browser_url};
 use super::session::{Assertions, Input, Key, Session};
@@ -157,17 +158,21 @@ async fn mobile_screenshot(platform: &str, id: &str) -> QaResult<Reply> {
 async fn mobile_input(platform: &str, id: &str, body: &[u8]) -> QaResult<Reply> {
     let platform = Platform::parse(platform)?;
     if platform == Platform::Ios {
-        return Err(QaError::unavailable(
-            Capability::QaIosSimulatorInput,
-            Reason::NotBuilt,
-            IOS_TOUCH_BLOCKED_REASON,
-        ));
+        mobile::ensure_ios_input_available()?;
     }
     mobile::check_id(platform, id)?;
     let body = JsonBody::parse(body)?;
     match body.required_string("kind")? {
-        "tap" => mobile::tap(id, body.required_number("x")?, body.required_number("y")?).await?,
-        "text" => mobile::text(id, body.required_string("text")?).await?,
+        "tap" => {
+            mobile::tap(
+                platform,
+                id,
+                body.required_number("x")?,
+                body.required_number("y")?,
+            )
+            .await?
+        }
+        "text" => mobile::text(platform, id, body.required_string("text")?).await?,
         _ => return Err(QaError::invalid("Unknown mobile input kind")),
     }
     Ok(Reply::ok(json!({"ok": true, "isAfRunDone": false})))
@@ -215,7 +220,7 @@ async fn mobile_element_action(platform: &str, id: &str, body: &[u8]) -> QaResul
         return Err(QaError::unavailable(
             Capability::QaIosSimulatorInput,
             Reason::NotBuilt,
-            IOS_TOUCH_BLOCKED_REASON,
+            IOS_ELEMENT_ACTION_BLOCKED_REASON,
         ));
     }
     let body = JsonBody::parse(body)?;
@@ -225,11 +230,7 @@ async fn mobile_element_action(platform: &str, id: &str, body: &[u8]) -> QaResul
         .map(Reply::ok)
 }
 
-async fn mobile_baseline(
-    platform: &str,
-    id: &str,
-    manager: &QaBrowserManager,
-) -> QaResult<Reply> {
+async fn mobile_baseline(platform: &str, id: &str, manager: &QaBrowserManager) -> QaResult<Reply> {
     let platform = Platform::parse(platform)?;
     if platform == Platform::Ios {
         return Err(QaError::unavailable(
@@ -243,11 +244,7 @@ async fn mobile_baseline(
         .map(Reply::ok)
 }
 
-async fn mobile_compare(
-    platform: &str,
-    id: &str,
-    manager: &QaBrowserManager,
-) -> QaResult<Reply> {
+async fn mobile_compare(platform: &str, id: &str, manager: &QaBrowserManager) -> QaResult<Reply> {
     let platform = Platform::parse(platform)?;
     if platform == Platform::Ios {
         return Err(QaError::unavailable(

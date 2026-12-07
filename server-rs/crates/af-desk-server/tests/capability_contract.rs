@@ -72,6 +72,7 @@ const EXPECTED_IDS: &[&str] = &[
 const RUNTIME_PROBED_IDS: &[&str] = &[
     "qa.headless_browser",
     "qa.mobile_tooling",
+    "qa.ios_simulator_input",
     "oncall.repro",
     "automations.power_gate",
 ];
