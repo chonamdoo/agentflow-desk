@@ -141,9 +141,7 @@ pub async fn attach_start_preflight_response(
     let old_resp = std::mem::replace(resp, Response::new(Full::new(Bytes::new())));
     let (mut parts, old_body) = old_resp.into_parts();
     use http_body_util::BodyExt;
-    let Ok(collected) = old_body.collect().await else {
-        return;
-    };
+    let Ok(collected) = old_body.collect().await;
     let bytes = collected.to_bytes();
     let Ok(mut payload) = serde_json::from_slice::<Value>(&bytes) else {
         *resp = Response::from_parts(parts, Full::new(bytes));
@@ -1133,29 +1131,17 @@ async fn resolve_review_project_root(
         )
         .ok()
     });
+    let not_found =
+        |msg: String| review_error(StatusCode::NOT_FOUND, "project_not_found", &msg, ctx);
     let Some(raw_path) = candidate else {
-        return Err(review_error(
-            StatusCode::NOT_FOUND,
-            "project_not_found",
-            &format!("Project not found: {project_id}"),
-            ctx,
-        ));
+        return Err(not_found(format!("Project not found: {project_id}")));
     };
-    let Ok(canon) = fs::canonicalize(&raw_path) else {
-        return Err(review_error(
-            StatusCode::NOT_FOUND,
-            "project_not_found",
-            &format!("Project directory does not exist: {raw_path}"),
-            ctx,
-        ));
-    };
+    let canon = fs::canonicalize(&raw_path)
+        .map_err(|_| not_found(format!("Project directory does not exist: {raw_path}")))?;
     if !canon.is_dir() {
-        return Err(review_error(
-            StatusCode::NOT_FOUND,
-            "project_not_found",
-            &format!("Project directory does not exist: {raw_path}"),
-            ctx,
-        ));
+        return Err(not_found(format!(
+            "Project directory does not exist: {raw_path}"
+        )));
     }
     Ok((project_id, canon))
 }
