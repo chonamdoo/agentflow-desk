@@ -555,6 +555,38 @@ async fn g55_local_whisper_sha256_fail_closed_and_stt_e2e() {
     );
 
     fs::write(&model_disk_path, &model_bytes).expect("restore model");
+
+    let (st, _, too_large_body) = f
+        .request_raw(
+            Method::POST,
+            "/api/stt?engine=local",
+            Some(TOKEN),
+            Some("audio/wav"),
+            vec![0u8; 25 * 1024 * 1024 + 1],
+        )
+        .await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+    let too_large_json: Value = serde_json::from_slice(&too_large_body).expect("too large json");
+    assert_eq!(too_large_json["error"]["code"], "audio_too_large");
+
+    f.server.set_test_voice_config(Some(VoiceTestConfig {
+        afconvert_bin: None,
+        ..test_cfg.clone()
+    }));
+    let (st, _, unsup_body) = f
+        .request_raw(
+            Method::POST,
+            "/api/stt?engine=local",
+            Some(TOKEN),
+            Some("audio/wav"),
+            b"NOT-A-VALID-WAV-HEADER".to_vec(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let unsup_json: Value = serde_json::from_slice(&unsup_body).expect("unsupported audio json");
+    assert_eq!(unsup_json["error"]["code"], "unsupported_audio");
+    f.server.set_test_voice_config(Some(test_cfg.clone()));
+
     let runtime_disk_path = f
         .data_dir
         .join("models/whisper/runtime/darwin-arm64-1.7.4-test/whisper-cli");

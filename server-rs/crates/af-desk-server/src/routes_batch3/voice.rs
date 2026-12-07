@@ -484,26 +484,20 @@ fn validate_url(raw: &str, allow_http: bool) -> Result<(Url, bool), VoiceErr> {
 
 fn build_curl_cmd(local: bool, max_redirs: &str, secs: u64) -> Command {
     let mut cmd = Command::new("curl");
-    let (proto, redir) = if local {
-        ("=http,https", "http,https")
-    } else {
-        ("=https", "=https")
-    };
-    let ra = if max_redirs == "0" { "-all" } else { redir };
+    let proto = if local { "=http,https" } else { "=https" };
     let t = secs.to_string();
     cmd.env_clear().args([
-        "-sSL",
+        "-sS",
         "--proto",
         proto,
-        "--proto-redir",
-        ra,
-        "--max-redirs",
-        max_redirs,
         "--connect-timeout",
         "10",
         "--max-time",
         &t,
     ]);
+    if max_redirs != "0" {
+        cmd.args(["-L", "--max-redirs", max_redirs]);
+    }
     for k in CURL_KEEP.split(' ') {
         if let Some(v) = std::env::var_os(k) {
             cmd.env(k, v);
