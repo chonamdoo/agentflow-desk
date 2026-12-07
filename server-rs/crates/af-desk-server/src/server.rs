@@ -73,7 +73,7 @@ use crate::qa_browser::QaBrowserManager;
 use crate::routes_batch1::{AfAttachReadView, Batch1Context, try_handle_batch1};
 use crate::routes_batch2::automations_github_qa::{QaContext, handle_local_qa};
 use crate::routes_batch2::{Batch2Context, Batch2State, try_handle_batch2};
-use crate::routes_batch3::{Batch3Context, Batch3State, try_handle_batch3};
+use crate::routes_batch3::{Batch3Context, Batch3State, try_handle_batch3_with_headers};
 use crate::routes_batch4::{
     Batch4HttpContext, Batch4HttpOutcome, Batch4WsParams, NativeWsFuture, ReadyzContext,
     handle_readyz, try_handle_batch4_http, try_handle_batch4_ws,
@@ -3543,7 +3543,14 @@ async fn dispatch_authenticated(
             raw_query: parts.uri.query(),
             body: &body_bytes,
         };
-        if let Some(resp) = try_handle_batch3(&parts.method, &decoded_path, &batch3_ctx).await {
+        if let Some(resp) = try_handle_batch3_with_headers(
+            &parts.method,
+            &decoded_path,
+            Some(&parts.headers),
+            &batch3_ctx,
+        )
+        .await
+        {
             if matches!(
                 parts.method,
                 Method::POST | Method::PUT | Method::PATCH | Method::DELETE

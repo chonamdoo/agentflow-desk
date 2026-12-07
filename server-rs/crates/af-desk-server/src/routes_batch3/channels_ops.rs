@@ -1,0 +1,1426 @@
+use std::fmt::Write as _;
+
+use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
+use af_desk_db::{
+    AnswerNeedsYouRunInput, CHANNEL_PROVIDERS, CreateChannelTicketInput, IssueBotActionTicketInput,
+    ct_eq_hex_64, millis_to_iso_utc,
+};
+use bytes::Bytes;
+use http::header::{CACHE_CONTROL, HeaderMap, HeaderValue};
+use http::{Method, StatusCode};
+use http_body_util::Full;
+use hyper::Response;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::auth::IngressMode;
+use crate::routes_batch1::{db_error_response, run_db};
+use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::connectors_runtime::{
+    hydrate_connector_status, load_connector_secrets, require_connector_gate_open, resolve_vault,
+    safe_connector_http_request,
+};
+use crate::routes_wave0::json_response_opts;
+
+const MAX_INBOUND_BODY_BYTES: usize = 262_144;
+const MAX_WEBHOOK_REPLAY_SKEW_SECS: i64 = 300;
+const MESSENGER_PROVIDERS: [&str; 4] = ["telegram", "slack", "discord", "whatsapp"];
+
+fn with_no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn require_local_owner_ingress(
+    ingress_mode: &IngressMode,
+    actor: &str,
+    message: &str,
+) -> Result<(), (StatusCode, &'static str, String)> {
+    if matches!(ingress_mode, IngressMode::Local) && actor.starts_with("desktop_owner:") {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            "local_confirmation_required",
+            message.to_string(),
+        ))
+    }
+}
+
+pub fn hmac_sha256_lower_hex(key: &[u8], msg: &[u8]) -> String {
+    let mut block_key = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        block_key[..32].copy_from_slice(&digest);
+    } else {
+        block_key[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= block_key[i];
+        opad[i] ^= block_key[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let outer_hash = outer.finalize();
+
+    let mut out = String::with_capacity(64);
+    for b in outer_hash {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn random_hex(len_bytes: usize) -> Result<String, &'static str> {
+    let mut raw = vec![0u8; len_bytes];
+    getrandom::fill(&mut raw).map_err(|_| "os_rng_unavailable")?;
+    let mut out = String::with_capacity(len_bytes * 2);
+    for b in raw {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn build_ingress_payload(
+    channels: Vec<Value>,
+    paired_count: usize,
+    pending_count: usize,
+    active_tickets: usize,
+) -> Value {
+    let configured_providers: Vec<String> = channels
+        .iter()
+        .filter(|c| c.get("hasCredentials") == Some(&Value::Bool(true)))
+        .filter_map(|c| c.get("kind").and_then(Value::as_str).map(str::to_string))
+        .filter(|k| MESSENGER_PROVIDERS.contains(&k.as_str()))
+        .collect();
+    let configured = !configured_providers.is_empty();
+    let webhook_ingress = json!({
+        "configured": configured,
+        "endpointBasePath": "/api/webhooks",
+        "supportedProviders": MESSENGER_PROVIDERS,
+        "configuredProviders": configured_providers,
+        "signatureHeader": "x-agentflow-signature",
+        "signatureAlgorithm": "hmac-sha256",
+        "maxBodyBytes": MAX_INBOUND_BODY_BYTES,
+        "maxReplaySkewSeconds": MAX_WEBHOOK_REPLAY_SKEW_SECS,
+        "allowedActions": ["board:read", "request:start", "action:approve", "run:abort"],
+    });
+    let inbound_email = json!({
+        "mode": "read_only_trigger",
+        "previewPath": "/api/channels/inbound/email/preview",
+        "taint": 1,
+        "authorityCeiling": 1,
+        "maxAutonomyMode": "read_and_draft",
+        "approvalAllowed": false,
+        "outboundSendAllowed": false,
+        "maxBodyBytes": MAX_INBOUND_BODY_BYTES,
+        "allowedActions": ["read", "draft"],
+        "rejectedCommandClasses": ["action:approve", "run:abort", "send", "financial", "destructive"],
+    });
+    json!({
+        "ok": true,
+        "channels": channels,
+        "emailApprovalEnabled": false,
+        "webhookIngress": webhook_ingress,
+        "inboundEmail": inbound_email,
+        "pairedCount": paired_count,
+        "pendingPairingCount": pending_count,
+        "activeTicketCount": active_tickets,
+    })
+}
+
+pub async fn handle_channel_ingress_or_status(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    let vault = resolve_vault(ctx);
+    let res = run_db(ctx.db, |db| {
+        let connectors = db.list_connectors_rich()?;
+        let pairings = db.list_channel_pairings()?;
+        let tickets = db.list_channel_tickets()?;
+        Ok((connectors, pairings, tickets))
+    })
+    .await;
+    match res {
+        Ok((connectors, pairings, tickets)) => {
+            let hydrated: Vec<Value> = connectors
+                .iter()
+                .map(|rec| hydrate_connector_status(&vault, rec))
+                .collect();
+            let active_pairings = pairings
+                .pairings
+                .iter()
+                .filter(|p| p.revoked_at.is_none())
+                .count();
+            let payload = build_ingress_payload(
+                hydrated,
+                active_pairings,
+                pairings.pending.len(),
+                tickets.len(),
+            );
+            json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+        }
+        Err(err) => db_error_response(err, &b1),
+    }
+}
+
+pub async fn handle_channel_tickets(
+    method: &Method,
+    sub: &str,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+    if sub == "/tickets" || sub == "/tickets/" {
+        if *method == Method::GET {
+            let res = run_db(ctx.db, |db| db.list_channel_tickets()).await;
+            return Some(match res {
+                Ok(tickets) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "ok": true, "tickets": tickets }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        if *method == Method::POST {
+            if let Err((st, code, msg)) = require_local_owner_ingress(
+                ctx.ingress_mode,
+                ctx.actor,
+                "Channel action tickets must be issued from a local Desk owner session",
+            ) {
+                return Some(ctx.err(st, code, &msg));
+            }
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
+            let body = match ctx.parse_json() {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            let input = CreateChannelTicketInput {
+                record_id: body
+                    .get("recordId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                provider: body
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                channel_id: body
+                    .get("channelId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                project: body
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                run: body
+                    .get("run")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                action_key: body
+                    .get("actionKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                op: body
+                    .get("op")
+                    .and_then(Value::as_str)
+                    .unwrap_or("approve")
+                    .to_string(),
+                choice_index: body
+                    .get("choiceIndex")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok()),
+                choice_key: body
+                    .get("choiceKey")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                ttl_ms: body.get("ttlMs").and_then(Value::as_i64),
+            };
+            let res = run_db(ctx.db, move |db| {
+                let ticket = db.create_channel_ticket(&input)?;
+                let tickets = db.list_channel_tickets()?;
+                Ok((ticket, tickets))
+            })
+            .await;
+            return Some(match res {
+                Ok((ticket, tickets)) => with_no_store(json_response_opts(
+                    StatusCode::CREATED,
+                    &json!({ "ok": true, "ticket": ticket, "tickets": tickets }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        return Some(ctx.err(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "Only GET and POST are allowed on /api/channels/tickets",
+        ));
+    }
+
+    if let Some(tid) = sub.strip_prefix("/tickets/")
+        && !tid.is_empty()
+        && !tid.contains('/')
+    {
+        if *method == Method::DELETE {
+            if let Err((st, code, msg)) = require_local_owner_ingress(
+                ctx.ingress_mode,
+                ctx.actor,
+                "Channel action ticket revocation requires a local Desk owner session",
+            ) {
+                return Some(ctx.err(st, code, &msg));
+            }
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
+            let tid_owned = tid.to_string();
+            let res = run_db(ctx.db, move |db| db.revoke_channel_ticket(&tid_owned)).await;
+            return Some(match res {
+                Ok(true) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "ok": true, "actionId": tid }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Ok(false) => ctx.err(
+                    StatusCode::NOT_FOUND,
+                    "ticket_not_found",
+                    "Channel action ticket not found",
+                ),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        return Some(ctx.err(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "Only DELETE is allowed on /api/channels/tickets/:id",
+        ));
+    }
+    None
+}
+
+fn parse_inbound_command(text: &str) -> (Value, Option<&'static str>, Option<String>) {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("/board") {
+        let project = rest.trim();
+        let proj_opt = (!project.is_empty()).then(|| project.to_string());
+        let mut cmd = json!({
+            "kind": "board_status",
+            "requiredScope": "board:read",
+        });
+        if let Some(ref p) = proj_opt {
+            cmd["projectId"] = Value::String(p.clone());
+        }
+        return (cmd, Some("board:read"), proj_opt);
+    }
+    if let Some(rest) = trimmed.strip_prefix("/start") {
+        let rest = rest.trim();
+        if let Some((proj, task)) = rest.split_once(char::is_whitespace) {
+            let proj_t = proj.trim();
+            let task_t = task.trim();
+            if !proj_t.is_empty() && !task_t.is_empty() {
+                return (
+                    json!({
+                        "kind": "request_start",
+                        "requiredScope": "request:start",
+                        "projectId": proj_t,
+                        "task": task_t,
+                    }),
+                    Some("request:start"),
+                    Some(proj_t.to_string()),
+                );
+            }
+        }
+        return (
+            json!({
+                "kind": "rejected",
+                "code": "invalid_command_syntax",
+                "reason": "Usage: /start <projectId> <task>",
+            }),
+            None,
+            None,
+        );
+    }
+    if let Some(rest) = trimmed.strip_prefix("/approve") {
+        let action_id = rest.trim();
+        if !action_id.is_empty() {
+            return (
+                json!({
+                    "kind": "action_approve",
+                    "requiredScope": "action:approve",
+                    "actionId": action_id,
+                }),
+                Some("action:approve"),
+                None,
+            );
+        }
+        return (
+            json!({
+                "kind": "rejected",
+                "code": "invalid_command_syntax",
+                "reason": "Usage: /approve <actionId>",
+            }),
+            None,
+            None,
+        );
+    }
+    if let Some(rest) = trimmed.strip_prefix("/abort") {
+        let mut parts = rest.split_whitespace();
+        if let Some(run_id) = parts.next() {
+            let project_id = parts.next().map(str::to_string);
+            let mut cmd = json!({
+                "kind": "run_abort",
+                "requiredScope": "run:abort",
+                "runId": run_id,
+            });
+            if let Some(ref p) = project_id {
+                cmd["projectId"] = Value::String(p.clone());
+            }
+            return (cmd, Some("run:abort"), project_id);
+        }
+        return (
+            json!({
+                "kind": "rejected",
+                "code": "invalid_command_syntax",
+                "reason": "Usage: /abort <runId> [projectId]",
+            }),
+            None,
+            None,
+        );
+    }
+    (
+        json!({ "kind": "untrusted_text", "text": trimmed }),
+        None,
+        None,
+    )
+}
+
+pub async fn handle_channel_inbound_routes(
+    method: &Method,
+    sub: &str,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+    if sub == "/inbound/email/preview" {
+        if *method != Method::POST {
+            return Some(ctx.err(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "Only POST is allowed on /api/channels/inbound/email/preview",
+            ));
+        }
+        let body = match ctx.parse_json() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let from = body
+            .get("from")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let subject = body
+            .get("subject")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if from.is_empty() || subject.is_empty() {
+            return Some(ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_email_preview",
+                "from and subject must be non-empty strings",
+            ));
+        }
+        let body_text = body.get("bodyText").and_then(Value::as_str).unwrap_or("");
+        if body_text.len() > MAX_INBOUND_BODY_BYTES {
+            return Some(ctx.err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "inbound_body_too_large",
+                "Email bodyText exceeds 262144 byte limit",
+            ));
+        }
+        let message_id = body
+            .get("messageId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("email_{}", new_uuid()));
+        let to = body
+            .get("to")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("desk@localhost");
+        let received_at = millis_to_iso_utc(now_millis());
+        let canonical = json!({
+            "bodyText": body_text,
+            "from": from,
+            "messageId": message_id,
+            "subject": subject,
+            "to": to,
+        });
+        let payload_sha256 = sha256_lower_hex(&serde_json::to_vec(&canonical).unwrap_or_default());
+        let trigger = json!({
+            "source": "inbound_email",
+            "messageId": message_id,
+            "from": from,
+            "to": to,
+            "subject": subject,
+            "receivedAt": received_at,
+            "payloadSha256": payload_sha256,
+            "untrusted": true,
+            "taint": 1,
+            "authorityCeiling": 1,
+            "maxAutonomyMode": "read_and_draft",
+            "canApprove": false,
+            "canConsumeTickets": false,
+            "canResumeRuns": false,
+            "canSignOff": false,
+            "canSendOutbound": false,
+            "canMutateAfLedger": false,
+        });
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "approvalAllowed": false,
+                "preview": trigger,
+                "trigger": trigger,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
+    if sub == "/inbound/test" || sub == "/inbound" {
+        if *method != Method::POST {
+            return Some(ctx.err(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "Only POST is allowed on inbound routes",
+            ));
+        }
+        let body = match ctx.parse_json() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let provider = body
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let source = body
+            .get("source")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if sub == "/inbound" && (provider == "email" || source == "inbound_email") {
+            return Some(ctx.err(
+                StatusCode::FORBIDDEN,
+                "email_approval_channel_forbidden",
+                "Inbound email is restricted to read-only trigger previews and cannot execute channel actions",
+            ));
+        }
+        if !CHANNEL_PROVIDERS.contains(&provider.as_str()) {
+            return Some(ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_provider",
+                "provider must be one of telegram, slack, discord, whatsapp, matrix, webhook",
+            ));
+        }
+        let sender_id = body
+            .get("senderId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let channel_id = body
+            .get("channelId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let raw_text = body.get("text").and_then(Value::as_str).unwrap_or("");
+        if sender_id.is_empty() || channel_id.is_empty() {
+            return Some(ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_inbound_message",
+                "senderId and channelId must be non-empty strings",
+            ));
+        }
+        if raw_text.len() > MAX_INBOUND_BODY_BYTES {
+            return Some(ctx.err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "inbound_body_too_large",
+                "Inbound message text exceeds 262144 byte limit",
+            ));
+        }
+
+        let prov_q = provider.clone();
+        let sender_q = sender_id.to_string();
+        let paired_record = match run_db(ctx.db, move |db| {
+            db.find_active_channel_pairing(&prov_q, &sender_q)
+        })
+        .await
+        {
+            Ok(rec) => rec,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+
+        let (parsed_cmd, required_scope, target_project) = parse_inbound_command(raw_text);
+        let cmd_rejected = parsed_cmd.get("kind").and_then(Value::as_str) == Some("rejected");
+        let sender_paired = paired_record.is_some();
+        let scope_ok = paired_record.as_ref().is_some_and(|rec| {
+            required_scope.is_none_or(|req| rec.scopes.iter().any(|s| s == req))
+        });
+        let project_ok = paired_record.as_ref().is_some_and(|rec| {
+            match (&rec.allowed_projects, &target_project) {
+                (Some(allowed), Some(target)) if !allowed.is_empty() => {
+                    allowed.iter().any(|p| p == target)
+                }
+                _ => true,
+            }
+        });
+        let would_allow = sender_paired && !cmd_rejected && scope_ok && project_ok;
+
+        if sub == "/inbound" {
+            if !sender_paired {
+                return Some(ctx.err(
+                    StatusCode::FORBIDDEN,
+                    "sender_not_paired",
+                    "Inbound sender does not have an active channel pairing",
+                ));
+            }
+            if !scope_ok || !project_ok {
+                return Some(ctx.err(
+                    StatusCode::FORBIDDEN,
+                    "insufficient_channel_scope",
+                    "Paired sender lacks required scope or project permission for this command",
+                ));
+            }
+        }
+
+        let tagged_message = json!({
+            "source": format!("channel:{provider}"),
+            "provider": provider,
+            "senderId": sender_id,
+            "channelId": channel_id,
+            "messageId": format!("inb_{}", new_uuid()),
+            "untrusted": true,
+            "canAuthorizeOwnerTrustWords": false,
+            "canUnlockLocalFiles": false,
+            "canUnlockComputerUse": false,
+            "rawText": raw_text,
+            "receivedAt": millis_to_iso_utc(now_millis()),
+        });
+        let active_tickets = run_db(ctx.db, |db| db.list_channel_tickets())
+            .await
+            .unwrap_or_default();
+
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "taggedMessage": tagged_message,
+                "parsedCommand": parsed_cmd,
+                "senderPaired": sender_paired,
+                "pairedRecord": paired_record,
+                "wouldAllow": would_allow,
+                "tickets": active_tickets,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
+    None
+}
+
+pub async fn handle_channel_connector_delivery(
+    method: &Method,
+    provider: &str,
+    action: &str,
+    headers: Option<&HeaderMap>,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+    if !MESSENGER_PROVIDERS.contains(&provider) {
+        return Some(ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_provider",
+            "provider must be one of telegram, slack, discord, whatsapp",
+        ));
+    }
+    if *method != Method::POST {
+        return Some(ctx.err(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "Only POST is allowed on channel connector delivery routes",
+        ));
+    }
+    match action {
+        "test" => {
+            let body = match ctx.parse_json() {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            let channel_id = body
+                .get("channelId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if channel_id.is_empty() {
+                return Some(ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_channel_id",
+                    "channelId must be a non-empty string",
+                ));
+            }
+            let text = body
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("AgentFlow Desk test message");
+            let dry_run = body.get("dryRun").and_then(Value::as_bool).unwrap_or(true);
+            let formatted = match provider {
+                "slack" => json!({ "channel": channel_id, "text": text }),
+                "telegram" => json!({ "chat_id": channel_id, "text": text }),
+                "discord" => json!({ "content": text }),
+                _ => json!({
+                    "messaging_product": "whatsapp",
+                    "to": channel_id,
+                    "type": "text",
+                    "text": { "body": text },
+                }),
+            };
+            if dry_run {
+                return Some(json_response_opts(
+                    StatusCode::OK,
+                    &json!({
+                        "ok": true,
+                        "dryRun": true,
+                        "provider": provider,
+                        "formattedPayload": formatted,
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
+            let resp = deliver_messenger_payload(provider, channel_id, &formatted, ctx).await;
+            Some(match resp {
+                Ok(delivery) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({
+                        "ok": delivery.get("ok") == Some(&Value::Bool(true)),
+                        "dryRun": false,
+                        "provider": provider,
+                        "formattedPayload": formatted,
+                        "delivery": delivery,
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(err_resp) => err_resp,
+            })
+        }
+        "send" => {
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
+            let body = match ctx.parse_json() {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            let ticket_id = body
+                .get("ticketId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if ticket_id.is_empty() {
+                return Some(ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_ticket_id",
+                    "ticketId must be a non-empty string",
+                ));
+            }
+            let tid_q = ticket_id.to_string();
+            let (ticket, ticket_status) =
+                match run_db(ctx.db, move |db| db.get_channel_ticket_with_status(&tid_q)).await {
+                    Ok(Some(t)) => t,
+                    Ok(None) => {
+                        return Some(ctx.err(
+                            StatusCode::NOT_FOUND,
+                            "ticket_not_found",
+                            "Channel action ticket not found",
+                        ));
+                    }
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+            if ticket_status == "revoked" {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "ticket_revoked",
+                    "Channel action ticket has been revoked",
+                ));
+            }
+            if ticket_status == "consumed" || ticket.consumed_at.is_some() {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "ticket_already_consumed",
+                    "Channel action ticket has already been consumed",
+                ));
+            }
+            let is_expired = chrono::DateTime::parse_from_rfc3339(&ticket.expires_at)
+                .map(|dt| dt.with_timezone(&chrono::Utc) <= chrono::Utc::now())
+                .unwrap_or(true);
+            if is_expired {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "ticket_expired",
+                    "Channel action ticket has expired",
+                ));
+            }
+            if !ticket.provider.eq_ignore_ascii_case(provider) {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "ticket_provider_mismatch",
+                    "Channel action ticket provider does not match delivery provider",
+                ));
+            }
+            let channel_id = body
+                .get("channelId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ticket.channel_id);
+            let title = body
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ActionTicket");
+            let summary = body
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ticket.action_key);
+            let card_text = format!("[{title}] {summary} (ticket: {})", ticket.action_id);
+            let formatted = match provider {
+                "slack" => json!({ "channel": channel_id, "text": card_text }),
+                "telegram" => json!({ "chat_id": channel_id, "text": card_text }),
+                "discord" => json!({ "content": card_text }),
+                _ => json!({
+                    "messaging_product": "whatsapp",
+                    "to": channel_id,
+                    "type": "text",
+                    "text": { "body": card_text },
+                }),
+            };
+            Some(
+                match deliver_messenger_payload(provider, channel_id, &formatted, ctx).await {
+                    Ok(delivery) => json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "delivery": delivery }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
+                    Err(err_resp) => err_resp,
+                },
+            )
+        }
+        "webhook" => Some(handle_signed_webhook(provider, headers, ctx).await),
+        _ => None,
+    }
+}
+
+async fn deliver_messenger_payload(
+    provider: &str,
+    channel_id: &str,
+    payload: &Value,
+    ctx: &Batch3Context<'_>,
+) -> Result<Value, Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+    let prov_owned = provider.to_string();
+    let connectors = run_db(ctx.db, |db| db.list_connectors_rich())
+        .await
+        .map_err(|err| db_error_response(err, &b1))?;
+    let rec = connectors
+        .into_iter()
+        .find(|c| c.id == prov_owned || c.kind == prov_owned)
+        .ok_or_else(|| {
+            ctx.err(
+                StatusCode::NOT_FOUND,
+                "connector_not_found",
+                "No configured connector found for provider",
+            )
+        })?;
+    let vault = resolve_vault(ctx);
+    let secrets = load_connector_secrets(&vault, &rec.id).ok_or_else(|| {
+        ctx.err(
+            StatusCode::CONFLICT,
+            "connector_credentials_missing",
+            "Connector credentials are not loaded in vault",
+        )
+    })?;
+    let base = rec
+        .config_nonsecret
+        .get("apiBaseUrl")
+        .or_else(|| rec.config_nonsecret.get("baseUrl"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| match provider {
+            "slack" => "https://slack.com/api".to_string(),
+            "telegram" => "https://api.telegram.org".to_string(),
+            "discord" => "https://discord.com/api/v10".to_string(),
+            _ => "https://graph.facebook.com/v20.0".to_string(),
+        });
+
+    let (url, hdrs) = match provider {
+        "slack" => {
+            let tok = secrets
+                .get("botToken")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ctx.err(
+                        StatusCode::CONFLICT,
+                        "connector_credentials_missing",
+                        "Missing Slack botToken",
+                    )
+                })?;
+            (
+                format!("{base}/chat.postMessage"),
+                vec![
+                    ("Authorization".to_string(), format!("Bearer {tok}")),
+                    ("Content-Type".to_string(), "application/json".to_string()),
+                ],
+            )
+        }
+        "telegram" => {
+            let tok = secrets
+                .get("botToken")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ctx.err(
+                        StatusCode::CONFLICT,
+                        "connector_credentials_missing",
+                        "Missing Telegram botToken",
+                    )
+                })?;
+            (
+                format!("{base}/bot{tok}/sendMessage"),
+                vec![("Content-Type".to_string(), "application/json".to_string())],
+            )
+        }
+        "discord" => {
+            let tok = secrets
+                .get("botToken")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ctx.err(
+                        StatusCode::CONFLICT,
+                        "connector_credentials_missing",
+                        "Missing Discord botToken",
+                    )
+                })?;
+            let enc_ch: String =
+                url::form_urlencoded::byte_serialize(channel_id.as_bytes()).collect();
+            (
+                format!("{base}/channels/{enc_ch}/messages"),
+                vec![
+                    ("Authorization".to_string(), format!("Bot {tok}")),
+                    ("Content-Type".to_string(), "application/json".to_string()),
+                ],
+            )
+        }
+        _ => {
+            let tok = secrets
+                .get("accessToken")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ctx.err(
+                        StatusCode::CONFLICT,
+                        "connector_credentials_missing",
+                        "Missing WhatsApp accessToken",
+                    )
+                })?;
+            let phone_id = secrets
+                .get("phoneNumberId")
+                .or_else(|| rec.config_nonsecret.get("phoneNumberId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ctx.err(
+                        StatusCode::CONFLICT,
+                        "connector_credentials_missing",
+                        "Missing WhatsApp phoneNumberId",
+                    )
+                })?;
+            (
+                format!("{base}/{phone_id}/messages"),
+                vec![
+                    ("Authorization".to_string(), format!("Bearer {tok}")),
+                    ("Content-Type".to_string(), "application/json".to_string()),
+                ],
+            )
+        }
+    };
+
+    let body_str = payload.to_string();
+    let resp = safe_connector_http_request("POST", &url, &hdrs, Some(&body_str), ctx)
+        .await
+        .map_err(|fail| {
+            ctx.err(
+                fail.status,
+                fail.code,
+                &af_redact::redact_sensitive_text(&fail.message),
+            )
+        })?;
+    let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+    let ok = (200..300).contains(&resp.status)
+        && (!matches!(provider, "slack" | "telegram")
+            || parsed.get("ok") != Some(&Value::Bool(false)));
+    let ext_id = parsed
+        .get("ts")
+        .or_else(|| parsed.get("id"))
+        .or_else(|| parsed.get("result").and_then(|r| r.get("message_id")))
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        });
+    Ok(json!({
+        "ok": ok,
+        "provider": provider,
+        "channelId": channel_id,
+        "externalMessageId": ext_id,
+        "status": resp.status,
+        "deliveredAt": millis_to_iso_utc(now_millis()),
+    }))
+}
+
+pub async fn handle_webhooks(
+    method: &Method,
+    path: &str,
+    headers: Option<&HeaderMap>,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let sub = path.strip_prefix("/webhooks")?;
+    if sub == "/status" && *method == Method::GET {
+        return Some(handle_channel_ingress_or_status(ctx).await);
+    }
+    if let Some(provider) = sub.strip_prefix('/')
+        && !provider.is_empty()
+        && !provider.contains('/')
+    {
+        if *method != Method::POST {
+            return Some(ctx.err(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "Only POST is allowed on /api/webhooks/:provider",
+            ));
+        }
+        return Some(handle_signed_webhook(provider, headers, ctx).await);
+    }
+    Some(ctx.err(
+        StatusCode::NOT_FOUND,
+        "webhook_route_not_found",
+        "Unknown webhook route",
+    ))
+}
+
+async fn handle_signed_webhook(
+    provider: &str,
+    headers: Option<&HeaderMap>,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    if !MESSENGER_PROVIDERS.contains(&provider) {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_provider",
+            "Unsupported webhook provider",
+        );
+    }
+    if ctx.body.len() > MAX_INBOUND_BODY_BYTES {
+        return ctx.err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "inbound_body_too_large",
+            "Webhook payload exceeds 262144 byte limit",
+        );
+    }
+    let connectors = match run_db(ctx.db, |db| db.list_connectors_rich()).await {
+        Ok(list) => list,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    let vault = resolve_vault(ctx);
+    let signing_secret = connectors
+        .into_iter()
+        .filter(|c| c.id == provider || c.kind == provider)
+        .find_map(|c| {
+            let secrets = load_connector_secrets(&vault, &c.id)?;
+            secrets
+                .get("webhookSecret")
+                .or_else(|| secrets.get("signingSecret"))
+                .or_else(|| secrets.get("appSecret"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let Some(secret) = signing_secret else {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "webhook_not_configured",
+            "Webhook signing secret is not configured in vault for this provider",
+        );
+    };
+    let sig_header = headers
+        .and_then(|h| h.get("x-agentflow-signature"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    let sig_hex = sig_header.strip_prefix("sha256=").unwrap_or(sig_header);
+    let Some(ts_raw) = headers
+        .and_then(|h| h.get("x-agentflow-timestamp"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ctx.err(
+            StatusCode::UNAUTHORIZED,
+            "invalid_webhook_signature",
+            "Missing required x-agentflow-timestamp header",
+        );
+    };
+    let Ok(ts_secs) = ts_raw.parse::<i64>() else {
+        return ctx.err(
+            StatusCode::UNAUTHORIZED,
+            "invalid_webhook_signature",
+            "x-agentflow-timestamp must be a valid unix timestamp in seconds",
+        );
+    };
+    let now_secs = now_millis() / 1_000;
+    if (now_secs - ts_secs).abs() > MAX_WEBHOOK_REPLAY_SKEW_SECS {
+        return ctx.err(
+            StatusCode::UNAUTHORIZED,
+            "invalid_webhook_signature",
+            "Webhook timestamp exceeded replay skew window",
+        );
+    }
+    let mut signed_payload = Vec::with_capacity(ts_raw.len() + 1 + ctx.body.len());
+    signed_payload.extend_from_slice(ts_raw.as_bytes());
+    signed_payload.push(b'.');
+    signed_payload.extend_from_slice(ctx.body);
+    let expected = hmac_sha256_lower_hex(secret.as_bytes(), &signed_payload);
+    if !ct_eq_hex_64(&expected, &sig_hex.to_ascii_lowercase()) {
+        return ctx.err(
+            StatusCode::UNAUTHORIZED,
+            "invalid_webhook_signature",
+            "Webhook HMAC-SHA256 signature verification failed",
+        );
+    }
+    json_response_opts(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "provider": provider,
+            "verified": true,
+            "receivedAt": millis_to_iso_utc(now_millis()),
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BotTicketOp {
+    Issue,
+    Dispatch,
+}
+
+pub async fn handle_bot_ticket_route(
+    op: BotTicketOp,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    if let Err(resp) = require_connector_gate_open(ctx).await {
+        return resp;
+    }
+    let b1 = ctx.as_batch1();
+    let body = match ctx.parse_json() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+
+    match op {
+        BotTicketOp::Issue => {
+            if let Some(approval_id) = body
+                .get("approvalId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let action = body
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let payload_sha256 = body
+                    .get("payloadSha256")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let policy_epoch = body.get("policyEpoch").and_then(Value::as_i64).unwrap_or(0);
+                let nonce = match random_hex(16) {
+                    Ok(n) => n,
+                    Err(code) => {
+                        return ctx.err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            code,
+                            "Failed to generate ticket nonce",
+                        );
+                    }
+                };
+                let channel = body
+                    .get("channel")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("desktop")
+                    .to_string();
+                let device_binding = ctx.actor.to_string();
+                let mac_msg = format!(
+                    "{approval_id}|{action}|{payload_sha256}|{policy_epoch}|{channel}|{device_binding}|{nonce}"
+                );
+                let hmac_key = ctx.state.ticket_hmac_key();
+                let mac = hmac_sha256_lower_hex(&hmac_key, mac_msg.as_bytes());
+                let input = IssueBotActionTicketInput {
+                    approval_id: approval_id.to_string(),
+                    action: action.to_string(),
+                    payload_sha256: payload_sha256.to_string(),
+                    policy_epoch,
+                    channel,
+                    device_binding,
+                    nonce,
+                    mac,
+                    ttl_ms: body.get("ttlMs").and_then(Value::as_i64),
+                };
+                return match run_db(ctx.db, move |db| db.issue_bot_action_ticket(&input)).await {
+                    Ok(ticket) => with_no_store(json_response_opts(
+                        StatusCode::CREATED,
+                        &json!({ "ok": true, "ticket": ticket }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )),
+                    Err(err) => db_error_response(err, &b1),
+                };
+            }
+
+            if let Err((st, code, msg)) = require_local_owner_ingress(
+                ctx.ingress_mode,
+                ctx.actor,
+                "Channel action ticket creation requires a local Desk owner session",
+            ) {
+                return ctx.err(st, code, &msg);
+            }
+            let input = CreateChannelTicketInput {
+                record_id: body
+                    .get("recordId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("manual-record")
+                    .to_string(),
+                provider: body
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                channel_id: body
+                    .get("channelId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                project: body
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                run: body
+                    .get("run")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                action_key: body
+                    .get("actionKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                op: body
+                    .get("op")
+                    .and_then(Value::as_str)
+                    .unwrap_or("approve")
+                    .to_string(),
+                choice_index: body
+                    .get("choiceIndex")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok()),
+                choice_key: body
+                    .get("choiceKey")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                ttl_ms: body.get("ttlMs").and_then(Value::as_i64),
+            };
+            return match run_db(ctx.db, move |db| db.create_channel_ticket(&input)).await {
+                Ok(ticket) => with_no_store(json_response_opts(
+                    StatusCode::CREATED,
+                    &json!({ "ok": true, "ticket": ticket }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )),
+                Err(err) => db_error_response(err, &b1),
+            };
+        }
+        BotTicketOp::Dispatch => {
+            let kind = body
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("ticket");
+            let reason = body
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            if kind == "answer" {
+                let input = AnswerNeedsYouRunInput {
+                    bot_id: body
+                        .get("botId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    run_id: body
+                        .get("runId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    selected_option: body
+                        .get("selectedOption")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    approval_id: body
+                        .get("approvalId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    payload_sha256: body
+                        .get("payloadSha256")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    policy_epoch: body.get("policyEpoch").and_then(Value::as_i64),
+                    actor: ctx.actor.to_string(),
+                };
+                return match run_db(ctx.db, move |db| db.answer_needs_you_bot_run(&input)).await {
+                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                };
+            }
+
+            if kind != "ticket" {
+                return ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_dispatch_kind",
+                    "kind must be 'ticket' or 'answer'",
+                );
+            }
+
+            if let Some(ticket_obj) = body.get("ticket").and_then(Value::as_object)
+                && let Some(ticket_id) = ticket_obj
+                    .get("ticketId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let presented_mac = ticket_obj
+                    .get("mac")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let tid_owned = ticket_id.to_string();
+                let actor_owned = ctx.actor.to_string();
+                return match run_db(ctx.db, move |db| {
+                    db.consume_bot_action_ticket(
+                        &tid_owned,
+                        &presented_mac,
+                        &actor_owned,
+                        reason.as_deref(),
+                    )
+                })
+                .await
+                {
+                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                };
+            }
+
+            if let Some(channel_tid) = body
+                .get("ticketId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Err((st, code, msg)) = require_local_owner_ingress(
+                    ctx.ingress_mode,
+                    ctx.actor,
+                    "Channel action ticket dispatch requires a local Desk owner session",
+                ) {
+                    return ctx.err(st, code, &msg);
+                }
+                let tid_owned = channel_tid.to_string();
+                return match run_db(ctx.db, move |db| db.consume_channel_ticket(&tid_owned)).await {
+                    Ok(ticket) => json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "ok": true, "ticket": ticket }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
+                    Err(err) => db_error_response(err, &b1),
+                };
+            }
+
+            ctx.err(
+                StatusCode::BAD_REQUEST,
+                "missing_ticket_id",
+                "ticket.ticketId or ticketId is required",
+            )
+        }
+    }
+}

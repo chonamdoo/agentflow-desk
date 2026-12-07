@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::auth::IngressMode;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::channels_ops;
 use crate::routes_batch3::connectors_runtime::{
     self, build_connector_gate_state, check_opt_connector_urls, delete_connector_secrets,
     hydrate_connector_status, oauth_configured_providers, parse_persistence_mode,
@@ -123,8 +124,20 @@ pub async fn handle(
     path: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
+    handle_with_headers(method, path, None, ctx).await
+}
+
+pub async fn handle_with_headers(
+    method: &Method,
+    path: &str,
+    headers: Option<&http::HeaderMap>,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    if path == "/webhooks" || path.starts_with("/webhooks/") {
+        return channels_ops::handle_webhooks(method, path, headers, ctx).await;
+    }
     if path.starts_with("/channels") {
-        return handle_channels(method, path, ctx).await;
+        return handle_channels(method, path, headers, ctx).await;
     }
     if path == "/connectors" || path.starts_with("/connectors/") {
         return handle_connectors(method, path, ctx).await;
@@ -135,10 +148,21 @@ pub async fn handle(
 async fn handle_channels(
     method: &Method,
     path: &str,
+    headers: Option<&http::HeaderMap>,
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let sub = path.strip_prefix("/channels").unwrap_or("");
     let b1 = ctx.as_batch1();
+
+    if *method == Method::GET && (sub == "/ingress" || sub == "/status") {
+        return Some(channels_ops::handle_channel_ingress_or_status(ctx).await);
+    }
+    if sub == "/tickets" || sub.starts_with("/tickets/") {
+        return channels_ops::handle_channel_tickets(method, sub, ctx).await;
+    }
+    if sub == "/inbound" || sub.starts_with("/inbound/") {
+        return channels_ops::handle_channel_inbound_routes(method, sub, ctx).await;
+    }
 
     match (method, sub) {
         (&Method::GET, "/connectors") => {
@@ -449,6 +473,12 @@ async fn handle_channels(
                 }
                 Err(err) => db_error_response(err, &b1),
             });
+        }
+        if let Some(act) = action {
+            return channels_ops::handle_channel_connector_delivery(
+                method, &provider, act, headers, ctx,
+            )
+            .await;
         }
     }
 

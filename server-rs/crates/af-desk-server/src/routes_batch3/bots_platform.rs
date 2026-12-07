@@ -4048,13 +4048,29 @@ pub async fn handle(
                 Err(err) => db_error_response(err, &b1),
             });
         }
+        (&Method::POST, "/tickets/issue") => {
+            return Some(
+                crate::routes_batch3::channels_ops::handle_bot_ticket_route(
+                    crate::routes_batch3::channels_ops::BotTicketOp::Issue,
+                    ctx,
+                )
+                .await,
+            );
+        }
+        (&Method::POST, "/tickets/dispatch") => {
+            return Some(
+                crate::routes_batch3::channels_ops::handle_bot_ticket_route(
+                    crate::routes_batch3::channels_ops::BotTicketOp::Dispatch,
+                    ctx,
+                )
+                .await,
+            );
+        }
         (&Method::POST, "/backups/restore")
         | (&Method::POST, "/draft")
         | (&Method::POST, "/packs/preview")
         | (&Method::POST, "/packs/install-approvals")
-        | (&Method::POST, "/packs/commit")
-        | (&Method::POST, "/tickets/issue")
-        | (&Method::POST, "/tickets/dispatch") => {
+        | (&Method::POST, "/packs/commit") => {
             return Some(json_response_opts(
                 StatusCode::OK,
                 &json!({ "ok": true }),

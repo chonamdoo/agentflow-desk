@@ -2676,10 +2676,12 @@ impl DeskDb {
                         ch
                     ],
                 )?;
-                let _ = tx.execute(
-                    "UPDATE bot_runs SET state = 'WAITING_APPROVAL', updated_at = ?2 WHERE run_id = ?1",
-                    params![rid, now],
-                );
+                if cls != "resume_run" {
+                    let _ = tx.execute(
+                        "UPDATE bot_runs SET state = 'WAITING_APPROVAL', updated_at = ?2 WHERE run_id = ?1",
+                        params![rid, now],
+                    );
+                }
                 append_event_on_conn(
                     tx,
                     None,

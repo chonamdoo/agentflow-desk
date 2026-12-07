@@ -82,15 +82,15 @@ pub struct StoredSecretsMeta {
     pub warning: Option<VaultWarning>,
 }
 
-struct ConnectorHttpResponse {
-    status: u16,
-    body: Vec<u8>,
+pub(crate) struct ConnectorHttpResponse {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
 }
 
-struct ConnectorHttpFailure {
-    status: StatusCode,
-    code: &'static str,
-    message: String,
+pub(crate) struct ConnectorHttpFailure {
+    pub(crate) status: StatusCode,
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
 }
 
 struct HttpRequestSpec {
@@ -509,7 +509,7 @@ fn build_safe_curl_args(allow_http: bool, connect_to: &str) -> Vec<String> {
     ]
 }
 
-async fn safe_connector_http_request(
+pub(crate) async fn safe_connector_http_request(
     method: &str,
     url_str: &str,
     headers: &[(String, String)],
