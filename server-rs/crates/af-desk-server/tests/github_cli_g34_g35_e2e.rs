@@ -446,6 +446,7 @@ exit 1
     assert_eq!(pr_view["changedFiles"], 1);
     assert_eq!(pr_view["mergeState"], "clean");
     assert_eq!(pr_view["files"][0]["path"], "src/lib.rs");
+    assert_eq!(pr_view["linkedIssues"], json!([]));
 
     let (st, canonical_pr_view) = http_req(
         port,

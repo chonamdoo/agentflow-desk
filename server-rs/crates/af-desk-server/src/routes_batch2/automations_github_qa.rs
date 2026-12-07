@@ -1650,7 +1650,7 @@ async fn handle_github(
                 && let Ok(mut live) = gh.view_pr_details(&repo, number).await
                 && let (Some(live_obj), Some(cached_obj)) = (live.as_object_mut(), pr.as_object())
             {
-                for key in ["id", "projectId", "sessionId"] {
+                for key in ["id", "projectId", "sessionId", "linkedIssues"] {
                     if let Some(val) = cached_obj.get(key) {
                         live_obj.insert(key.into(), val.clone());
                     }
@@ -1664,6 +1664,7 @@ async fn handle_github(
                     ("deletions", json!(0)),
                     ("changedFiles", json!(0)),
                     ("files", json!([])),
+                    ("linkedIssues", json!([])),
                 ] {
                     obj.entry(k).or_insert(def);
                 }
