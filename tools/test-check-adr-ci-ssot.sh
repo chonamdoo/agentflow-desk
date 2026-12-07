@@ -1,0 +1,503 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+CI_SCRIPT="$REPO_ROOT/tools/check-adr-ci.sh"
+
+if [ ! -f "$CI_SCRIPT" ]; then
+  echo "FAIL: missing $CI_SCRIPT" >&2
+  exit 1
+fi
+
+RAW_TMP_BASE="${TMPDIR:-/tmp}"
+TMP_DIR="$(CDPATH= cd -- "$(mktemp -d "${RAW_TMP_BASE%/}/af-check-adr-ci-ssot.XXXXXX")" && pwd -P)"
+cleanup() {
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+echo "==> [1/4] Declarative SSOT parity & live repo target check"
+SSOT_OUT="$(bash "$CI_SCRIPT" --print-ssot)"
+EXPECTED_SSOT=$(cat <<'EOF'
+SSOT_TOTAL_STAGES=10
+STAGE|1|af_adr_lint|run_stage_1|af-adr-lint Rust self-test suite|server-rs/Cargo.toml:af-adr-lint
+STAGE|2|adr_diff_lint|run_stage_2|ADR diff + manifest lint|tools/lint-diff.sh
+STAGE|3|rustfmt_changed|run_stage_3|rustfmt --edition 2024 --check on changed .rs files|rustfmt
+STAGE|4|clippy_server_rs|run_stage_4|cargo clippy (server-rs workspace)|server-rs/Cargo.toml:--workspace
+STAGE|5|clippy_desk_protocol|run_stage_5|cargo clippy (desk-protocol)|experiments/desk-gpui/Cargo.toml:desk-protocol
+STAGE|6|gate_g1|run_stage_6|Gate G1: Rust release sizes, zero-deps, Rust < Bun/Node bench, and server/MCP budgets|Cargo.toml:af-provider-exec+af-provider-exec-bench,server-rs/Cargo.toml:af-desk-server+af-leader-mcp+af-desk-tools+af-journey-runner
+STAGE|7|repo_guards_and_node_lints|run_stage_7|Rust repo guards & Node af boundary/single-core lints|tools/lint-diff.sh,app/scripts/lint-af-boundaries.mjs,app/scripts/lint-single-core.mjs
+STAGE|8|provider_conformance|run_stage_8|provider_conformance test suite|server-rs/Cargo.toml:af-desk-server::provider_conformance
+STAGE|9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|server-rs/Cargo.toml:af-arch-lint,.agent-flow/arch-rules.toml
+STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner,app/apps/web/src/generated/contracts
+EOF
+)
+
+if [ "$SSOT_OUT" != "$EXPECTED_SSOT" ]; then
+  echo "FAIL: --print-ssot parity mismatch" >&2
+  echo "--- expected ---" >&2
+  printf '%s\n' "$EXPECTED_SSOT" >&2
+  echo "--- actual ---" >&2
+  printf '%s\n' "$SSOT_OUT" >&2
+  exit 1
+fi
+
+for req_file in \
+  "Cargo.toml" \
+  "server-rs/Cargo.toml" \
+  "experiments/desk-gpui/Cargo.toml" \
+  "tools/lint-diff.sh" \
+  ".agent-flow/arch-rules.toml" \
+  "app/scripts/lint-af-boundaries.mjs" \
+  "app/scripts/lint-single-core.mjs"; do
+  if [ ! -f "$REPO_ROOT/$req_file" ]; then
+    echo "FAIL: live repo missing declared target file: $req_file" >&2
+    exit 1
+  fi
+done
+
+if [ ! -d "$REPO_ROOT/app/apps/web/src/generated/contracts" ]; then
+  echo "FAIL: live repo missing declared directory: app/apps/web/src/generated/contracts" >&2
+  exit 1
+fi
+
+if ! grep -q -- '--check-repo-guards --repo-guards-base' "$CI_SCRIPT"; then
+  echo "FAIL: check-adr-ci.sh missing --check-repo-guards --repo-guards-base" >&2
+  exit 1
+fi
+
+if command -v node >/dev/null 2>&1; then
+  ROOT_META="$(cargo metadata --no-deps --locked --format-version 1 --manifest-path "$REPO_ROOT/Cargo.toml")"
+  SERVER_META="$(cargo metadata --no-deps --locked --format-version 1 --manifest-path "$REPO_ROOT/server-rs/Cargo.toml")"
+  GPUI_META="$(cargo metadata --no-deps --locked --format-version 1 --manifest-path "$REPO_ROOT/experiments/desk-gpui/Cargo.toml")"
+  printf '%s\n' "$ROOT_META" > "$TMP_DIR/root-meta.json"
+  printf '%s\n' "$SERVER_META" > "$TMP_DIR/server-meta.json"
+  printf '%s\n' "$GPUI_META" > "$TMP_DIR/gpui-meta.json"
+
+  node -e '
+    const fs = require("node:fs");
+    const rootMeta = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    const serverMeta = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+    const gpuiMeta = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+
+    const hasPkg = (meta, name) => meta.packages.some((p) => p.name === name);
+    const hasTarget = (meta, pkgName, targetName, kind) => {
+      const pkg = meta.packages.find((p) => p.name === pkgName);
+      if (!pkg) return false;
+      return pkg.targets.some((t) => t.name === targetName && t.kind.includes(kind));
+    };
+
+    const checks = [
+      [hasPkg(rootMeta, "af-provider-exec"), "Cargo.toml package af-provider-exec"],
+      [hasTarget(rootMeta, "af-provider-exec", "af-provider-exec-bench", "bin"), "af-provider-exec-bench bin"],
+      [hasPkg(serverMeta, "af-adr-lint"), "server-rs package af-adr-lint"],
+      [hasPkg(serverMeta, "af-desk-server"), "server-rs package af-desk-server"],
+      [hasTarget(serverMeta, "af-desk-server", "provider_conformance", "test"), "af-desk-server::provider_conformance test"],
+      [hasPkg(serverMeta, "af-leader-mcp"), "server-rs package af-leader-mcp"],
+      [hasPkg(serverMeta, "af-desk-tools"), "server-rs package af-desk-tools"],
+      [hasTarget(serverMeta, "af-desk-tools", "af-desk-tools", "bin"), "af-desk-tools bin"],
+      [hasPkg(serverMeta, "af-journey-runner"), "server-rs package af-journey-runner"],
+      [hasPkg(serverMeta, "af-arch-lint"), "server-rs package af-arch-lint"],
+      [hasTarget(serverMeta, "af-arch-lint", "af-arch-lint", "bin"), "af-arch-lint bin"],
+      [hasPkg(gpuiMeta, "desk-protocol"), "experiments/desk-gpui package desk-protocol"],
+    ];
+
+    for (const [ok, label] of checks) {
+      if (!ok) {
+        console.error("FAIL: cargo metadata missing " + label);
+        process.exit(1);
+      }
+    }
+  ' "$TMP_DIR/root-meta.json" "$TMP_DIR/server-meta.json" "$TMP_DIR/gpui-meta.json"
+fi
+
+build_sandbox() {
+  local box="$1"
+  rm -rf "$box"
+  mkdir -p \
+    "$box/tools" \
+    "$box/bin" \
+    "$box/src" \
+    "$box/target/release" \
+    "$box/server-rs/target/release" \
+    "$box/.agent-flow" \
+    "$box/app/node_modules/vitest" \
+    "$box/app/scripts" \
+    "$box/app/apps/web/src/generated/contracts"
+
+  cp "$CI_SCRIPT" "$box/tools/check-adr-ci.sh"
+  printf '// sample\n' > "$box/src/sample.rs"
+  printf '# rules\n' > "$box/.agent-flow/arch-rules.toml"
+  printf '// boundaries\n' > "$box/app/scripts/lint-af-boundaries.mjs"
+  printf '// single-core\n' > "$box/app/scripts/lint-single-core.mjs"
+  printf 'placeholder\n' > "$box/target/release/af-provider-exec"
+  printf 'placeholder\n' > "$box/app/node_modules/vitest/index.js"
+
+  cat > "$box/tools/lint-diff.sh" <<'EOF'
+#!/bin/sh
+set -eu
+log="${MOCK_LOG:?}"
+is_repo_guards=0
+for arg in "$@"; do
+  if [ "$arg" = "--check-repo-guards" ]; then
+    is_repo_guards=1
+    break
+  fi
+done
+if [ "$is_repo_guards" -eq 1 ]; then
+  echo "lint-diff-stage7:$*" >> "$log"
+  if [ "${MOCK_FAIL_STAGE:-}" = "7_guards" ]; then
+    exit 42
+  fi
+else
+  echo "lint-diff-stage2:$*" >> "$log"
+  if [ "${MOCK_FAIL_STAGE:-}" = "2" ]; then
+    exit 42
+  fi
+fi
+exit 0
+EOF
+
+  cat > "$box/target/release/af-provider-exec-bench" <<'EOF'
+#!/bin/sh
+set -eu
+echo "bench:$*" >> "${MOCK_LOG:?}"
+if [ "${MOCK_FAIL_STAGE:-}" = "6_bench" ]; then
+  exit 42
+fi
+exit 0
+EOF
+
+  cat > "$box/server-rs/target/release/af-desk-tools" <<'EOF'
+#!/bin/sh
+set -eu
+echo "gate:$*" >> "${MOCK_LOG:?}"
+if [ "${MOCK_FAIL_STAGE:-}" = "6" ]; then
+  exit 42
+fi
+exit 0
+EOF
+
+  cat > "$box/bin/cargo" <<'EOF'
+#!/bin/sh
+set -eu
+log="${MOCK_LOG:?}"
+cmd="$1"
+echo "cargo:$*" >> "$log"
+case "$cmd" in
+  tree)
+    if [ "${MOCK_FAIL_STAGE:-}" = "6_deptree" ]; then
+      printf 'af-provider-exec v0.1.0\n`-- bogus-dep v1.0.0\n'
+    else
+      printf 'af-provider-exec v0.1.0\n'
+    fi
+    exit 0
+    ;;
+  test)
+    case " $* " in
+      *" -p af-adr-lint "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "1" ] && exit 42
+        ;;
+      *" -p af-provider-exec "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "6_test" ] && exit 42
+        ;;
+      *" --test provider_conformance "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "8" ] && exit 42
+        ;;
+      *" -p af-desk-tools "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_desk_tools" ] && exit 42
+        ;;
+      *" -p af-journey-runner "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_journey" ] && exit 42
+        ;;
+    esac
+    exit 0
+    ;;
+  clippy)
+    case " $* " in
+      *"/server-rs/Cargo.toml "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "4" ] && exit 42
+        ;;
+      *" -p desk-protocol "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "5" ] && exit 42
+        ;;
+    esac
+    exit 0
+    ;;
+  run)
+    case " $* " in
+      *" -p af-arch-lint "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "9" ] && exit 42
+        ;;
+      *" gen-ts-contracts "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10" ] && exit 42
+        ;;
+    esac
+    exit 0
+    ;;
+esac
+exit 0
+EOF
+
+  cat > "$box/bin/rustfmt" <<'EOF'
+#!/bin/sh
+set -eu
+echo "rustfmt:$*" >> "${MOCK_LOG:?}"
+if [ "${MOCK_FAIL_STAGE:-}" = "3" ]; then
+  echo "Diff in sample.rs at line 1:"
+  exit 1
+fi
+exit 0
+EOF
+
+  cat > "$box/bin/node" <<'EOF'
+#!/bin/sh
+set -eu
+echo "node:$*" >> "${MOCK_LOG:?}"
+case " $* " in
+  *"lint-single-core.mjs"*)
+    [ "${MOCK_FAIL_STAGE:-}" = "7" ] && exit 42
+    ;;
+esac
+exit 0
+EOF
+
+  cat > "$box/bin/pnpm" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+
+  cat > "$box/bin/bun" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+
+  cat > "$box/bin/git" <<'EOF'
+#!/bin/sh
+set -eu
+echo "git:$*" >> "${MOCK_LOG:?}"
+for a in "$@"; do
+  case "$a" in
+    merge-base)
+      echo "deadbeef"
+      exit 0
+      ;;
+    diff)
+      echo "src/sample.rs"
+      exit 0
+      ;;
+    rev-parse)
+      [ "${MOCK_FAIL_STAGE:-}" = "9_badref" ] && exit 1
+      exit 0
+      ;;
+    ls-files)
+      case " $* " in
+        *" *.py "*)
+          if [ "${MOCK_FAIL_STAGE:-}" = "10_py" ]; then
+            echo "tools/rogue.py"
+          fi
+          exit 0
+          ;;
+        *" --others "*)
+          if [ "${MOCK_FAIL_STAGE:-}" = "10_untracked" ]; then
+            echo "app/apps/web/src/generated/contracts/extra.ts"
+          fi
+          exit 0
+          ;;
+      esac
+      exit 0
+      ;;
+  esac
+done
+exit 0
+EOF
+
+  chmod +x \
+    "$box/tools/check-adr-ci.sh" \
+    "$box/tools/lint-diff.sh" \
+    "$box/target/release/af-provider-exec-bench" \
+    "$box/server-rs/target/release/af-desk-tools" \
+    "$box/bin/cargo" \
+    "$box/bin/rustfmt" \
+    "$box/bin/node" \
+    "$box/bin/pnpm" \
+    "$box/bin/bun" \
+    "$box/bin/git"
+}
+
+echo "==> [2/4] Full 10-stage mocked positive execution (Bash 5 + /bin/bash)"
+POS_BOX="$TMP_DIR/pos"
+build_sandbox "$POS_BOX"
+POS_LOG="$TMP_DIR/pos.log"
+: > "$POS_LOG"
+
+POS_OUT="$(
+  PATH="$POS_BOX/bin:/usr/bin:/bin" \
+  CI=true \
+  MOCK_LOG="$POS_LOG" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$POS_BOX/tools/check-adr-ci.sh" --base main
+)"
+
+for s in 1 2 3 4 5 6 7 8 9 10; do
+  case "$POS_OUT" in
+    *"[stage ${s}/10]"*) ;;
+    *)
+      echo "FAIL: positive run missing [stage ${s}/10]" >&2
+      printf '%s\n' "$POS_OUT" >&2
+      exit 1
+      ;;
+  esac
+done
+
+case "$POS_OUT" in
+  *"check-adr-ci.sh: all 10 stages passed"*) ;;
+  *)
+    echo "FAIL: positive run missing final pass banner" >&2
+    printf '%s\n' "$POS_OUT" >&2
+    exit 1
+    ;;
+esac
+
+for expected_call in \
+  "cargo:test --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-adr-lint" \
+  "lint-diff-stage2:--base main --check-manifests --check-design-tokens" \
+  "rustfmt:--edition 2024 --check" \
+  "cargo:clippy --manifest-path $POS_BOX/server-rs/Cargo.toml --workspace --tests -- -D warnings" \
+  "cargo:clippy --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --tests -- -D warnings" \
+  "cargo:tree --manifest-path $POS_BOX/Cargo.toml -p af-provider-exec --edges normal,build" \
+  "cargo:build --locked --manifest-path $POS_BOX/Cargo.toml -p af-provider-exec --bins --release" \
+  "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server -p af-leader-mcp -p af-desk-tools -p af-journey-runner --release" \
+  "cargo:test --locked --manifest-path $POS_BOX/Cargo.toml -p af-provider-exec" \
+  "bench:--iterations 1000 --strict-vs-js --repo-root $POS_BOX" \
+  "gate:size-speed-gate --repo-root $POS_BOX --root-target-dir $POS_BOX/target --server-target-dir $POS_BOX/server-rs/target --strict" \
+  "lint-diff-stage7:--repo-root $POS_BOX --check-repo-guards --repo-guards-base main" \
+  "node:$POS_BOX/app/scripts/lint-af-boundaries.mjs" \
+  "node:$POS_BOX/app/scripts/lint-single-core.mjs" \
+  "cargo:test --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test provider_conformance" \
+  "cargo:run --quiet --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-arch-lint --bin af-arch-lint -- check --repo-root $POS_BOX --config $POS_BOX/.agent-flow/arch-rules.toml --base main" \
+  "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools" \
+  "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-journey-runner --lib --bins" \
+  "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- gen-ts-contracts --out $POS_BOX/app/apps/web/src/generated/contracts --check"; do
+  if ! grep -Fqx "$expected_call" "$POS_LOG"; then
+    echo "FAIL: positive run missing expected target execution: $expected_call" >&2
+    cat "$POS_LOG" >&2
+    exit 1
+  fi
+done
+
+echo "==> [3/4] Negative controls: SSOT mutations & missing targets"
+NEG_COUNT=0
+
+assert_fails() {
+  local label="$1"
+  local box="$2"
+  local fail_stage="$3"
+  local stop_before_stage="$4"
+  shift 4
+
+  local log="$TMP_DIR/${label}.log"
+  : > "$log"
+  set +e
+  local out
+  out="$(
+    PATH="$box/bin:/usr/bin:/bin" \
+    CI=true \
+    MOCK_LOG="$log" \
+    MOCK_FAIL_STAGE="$fail_stage" \
+    env -u CARGO_TARGET_DIR \
+    /bin/bash "$box/tools/check-adr-ci.sh" "$@" 2>&1
+  )"
+  local rc=$?
+  set -e
+
+  if [ "$rc" -eq 0 ]; then
+    echo "FAIL ($label): expected non-zero exit, got 0" >&2
+    printf '%s\n' "$out" >&2
+    exit 1
+  fi
+  case "$out" in
+    *"all 10 stages passed"*)
+      echo "FAIL ($label): emitted success banner on failure" >&2
+      printf '%s\n' "$out" >&2
+      exit 1
+      ;;
+  esac
+  if [ -n "$stop_before_stage" ]; then
+    case "$out" in
+      *"[stage ${stop_before_stage}/10]"*)
+        echo "FAIL ($label): did not stop before [stage ${stop_before_stage}/10]" >&2
+        printf '%s\n' "$out" >&2
+        exit 1
+        ;;
+    esac
+  fi
+  NEG_COUNT=$((NEG_COUNT + 1))
+}
+
+MUT_BOX="$TMP_DIR/mut"
+
+build_sandbox "$MUT_BOX"
+grep -v '"8|provider_conformance|' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
+mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
+assert_fails "neg_removed_stage_entry" "$MUT_BOX" "" "1" --print-ssot
+
+build_sandbox "$MUT_BOX"
+awk '{ print } /"1\|af_adr_lint\|/ { print }' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
+mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
+assert_fails "neg_duplicate_stage_entry" "$MUT_BOX" "" "1" --print-ssot
+
+build_sandbox "$MUT_BOX"
+awk '/^main "\$@"$/ { print "run_stage_11() {\n  :\n}" } { print }' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
+mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
+assert_fails "neg_orphan_stage_fn" "$MUT_BOX" "" "1" --print-ssot
+
+build_sandbox "$MUT_BOX"
+sed 's/|run_stage_5|/|run_stage_missing|/' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
+mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
+assert_fails "neg_missing_runner_fn" "$MUT_BOX" "" "1" --print-ssot
+
+build_sandbox "$MUT_BOX"
+awk '
+  /^G1_SERVER_PKGS=\(/ { in_arr=1; print "G1_SERVER_PKGS=()"; next }
+  in_arr && /^\)/ { in_arr=0; next }
+  !in_arr { print }
+' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
+mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
+assert_fails "neg_empty_g1_pkgs" "$MUT_BOX" "" "1" --print-ssot
+
+build_sandbox "$MUT_BOX"
+rm -f "$MUT_BOX/tools/lint-diff.sh"
+assert_fails "neg_missing_lint_diff" "$MUT_BOX" "" "3" --base main
+
+build_sandbox "$MUT_BOX"
+rm -f "$MUT_BOX/server-rs/target/release/af-desk-tools"
+assert_fails "neg_missing_gate_bin" "$MUT_BOX" "" "7" --base main
+
+build_sandbox "$MUT_BOX"
+rm -f "$MUT_BOX/app/scripts/lint-single-core.mjs"
+assert_fails "neg_missing_node_script" "$MUT_BOX" "" "8" --base main
+
+build_sandbox "$MUT_BOX"
+rm -rf "$MUT_BOX/app/node_modules/vitest"
+assert_fails "neg_missing_vitest_strict" "$MUT_BOX" "" "8" --base main
+
+echo "==> [4/4] Negative controls: per-stage failure propagation (stages 1..10)"
+build_sandbox "$MUT_BOX"
+assert_fails "neg_stage_1" "$MUT_BOX" "1" "2" --base main
+assert_fails "neg_stage_2" "$MUT_BOX" "2" "3" --base main
+assert_fails "neg_stage_3" "$MUT_BOX" "3" "4" --base main
+assert_fails "neg_stage_4" "$MUT_BOX" "4" "5" --base main
+assert_fails "neg_stage_5" "$MUT_BOX" "5" "6" --base main
+assert_fails "neg_stage_6_gate" "$MUT_BOX" "6" "7" --base main
+assert_fails "neg_stage_6_deptree" "$MUT_BOX" "6_deptree" "7" --base main
+assert_fails "neg_stage_7_node" "$MUT_BOX" "7" "8" --base main
+assert_fails "neg_stage_7_guards" "$MUT_BOX" "7_guards" "8" --base main
+assert_fails "neg_stage_8" "$MUT_BOX" "8" "9" --base main
+assert_fails "neg_stage_9" "$MUT_BOX" "9" "10" --base main
+assert_fails "neg_stage_10_contracts" "$MUT_BOX" "10" "" --base main
+assert_fails "neg_stage_10_python" "$MUT_BOX" "10_py" "" --base main
+assert_fails "neg_stage_10_untracked" "$MUT_BOX" "10_untracked" "" --base main
+
+echo "check-adr-ci-ssot-test PASS: parity=10/10 positive=ok negative_controls=${NEG_COUNT}/23"
