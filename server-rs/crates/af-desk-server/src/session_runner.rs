@@ -41,7 +41,7 @@ use crate::prompt_compaction::{
 use crate::providers::agy::{extract_agy_usage_snapshot, parse_agy_captured_output};
 use crate::providers::drivers::{
     self, ProviderCli, TurnHandles, json_f64, json_i64, json_object_has_error_signal,
-    non_empty_trimmed, parse_json_objects_rev, run_turn_with_evidence,
+    non_empty_trimmed, parse_json_objects_rev, run_turn_with_evidence_and_approval,
 };
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ProfileDirEnv, ProviderError,
@@ -6371,6 +6371,18 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         } else {
             None
         };
+        let tool_approval_ctx =
+            (permission.policy() == TurnPermissionPolicy::Supervised).then(|| {
+                crate::tool_approvals::TurnToolApprovalContext {
+                    broker: Arc::clone(&state.tool_approvals),
+                    db: Arc::clone(&db),
+                    realtime: Arc::clone(&realtime),
+                    session_id: session.id.clone(),
+                    turn_id: turn_id.clone(),
+                    provider: provider.id().to_string(),
+                    cwd: Some(cli.cwd.clone()),
+                }
+            });
         let mut maybe_outcome = {
             let handles = TurnHandles {
                 provider_label: provider.id(),
@@ -6381,11 +6393,12 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 cancel_rx: Some(acp_cancel_rx),
             };
             let activity_for_progress = Arc::clone(&activity_sink);
-            let mut cli_fut = std::pin::pin!(run_turn_with_evidence(
+            let mut cli_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
                 &cli,
                 &active_transport,
                 handles,
                 Some(Arc::clone(&evidence_sink)),
+                tool_approval_ctx.clone(),
                 |signal| {
                     let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
                     emit_turn_progress(
@@ -6474,11 +6487,12 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 cancel_rx: Some(retry_acp_cancel_rx),
             };
             let activity_for_retry = Arc::clone(&activity_sink);
-            let mut retry_fut = std::pin::pin!(run_turn_with_evidence(
+            let mut retry_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
                 &cli,
                 &active_transport,
                 retry_handles,
                 Some(Arc::clone(&evidence_sink)),
+                tool_approval_ctx.clone(),
                 |signal| {
                     let active_label = activity_for_retry.lock().ok().and_then(|g| g.clone());
                     emit_turn_progress(
@@ -6558,11 +6572,12 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 cancel_rx: Some(fb_acp_cancel_rx),
             };
             let activity_for_fb = Arc::clone(&activity_sink);
-            let mut fb_fut = std::pin::pin!(run_turn_with_evidence(
+            let mut fb_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
                 &cli,
                 &active_transport,
                 fb_handles,
                 Some(Arc::clone(&evidence_sink)),
+                tool_approval_ctx.clone(),
                 |signal| {
                     let active_label = activity_for_fb.lock().ok().and_then(|g| g.clone());
                     emit_turn_progress(
@@ -6612,11 +6627,12 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                             cancel_rx: Some(fallback_cancel_rx),
                         };
                         let activity_for_fallback = Arc::clone(&activity_sink);
-                        let mut fallback_fut = std::pin::pin!(run_turn_with_evidence(
+                        let mut fallback_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
                             &cli,
                             &fallback_transport,
                             fallback_handles,
                             Some(Arc::clone(&evidence_sink)),
+                            tool_approval_ctx.clone(),
                             |signal| {
                                 let active_label =
                                     activity_for_fallback.lock().ok().and_then(|g| g.clone());
@@ -7463,11 +7479,22 @@ async fn run_session_account_failover(
                 activity_sink: None,
                 cancel_rx: Some(acp_rx),
             };
-            let mut fut = std::pin::pin!(run_turn_with_evidence(
+            let fo_tool_approval = (ctx.permission.policy() == TurnPermissionPolicy::Supervised)
+                .then(|| crate::tool_approvals::TurnToolApprovalContext {
+                    broker: Arc::clone(&ctx.state.tool_approvals),
+                    db: Arc::clone(ctx.db),
+                    realtime: Arc::clone(ctx.realtime),
+                    session_id: session.id.clone(),
+                    turn_id: ctx.turn_id.to_string(),
+                    provider: ctx.provider.id().to_string(),
+                    cwd: Some(ctx.cli.cwd.clone()),
+                });
+            let mut fut = std::pin::pin!(run_turn_with_evidence_and_approval(
                 ctx.cli,
                 &transport,
                 handles,
                 Some(Arc::clone(&backup_evidence_sink)),
+                fo_tool_approval,
                 |_| {}
             ));
             tokio::select! {
@@ -7883,6 +7910,12 @@ mod tests {
         let claude_default =
             build_cli_invocation("claude", "hello", None, Some("Default"), Some("high"), None);
         assert!(!claude_default.args.iter().any(|a| a == "--model"));
+        let expected_ask_settings = serde_json::json!({
+            "permissions": {
+                "ask": crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
+            }
+        })
+        .to_string();
         assert_eq!(
             claude_default.args,
             with_slice(
@@ -7895,7 +7928,16 @@ mod tests {
                     "--include-partial-messages",
                 ],
                 CLAUDE_SESSION_ISOLATION_ARGS,
-                &["--effort", "high"],
+                &[
+                    "--settings",
+                    expected_ask_settings.as_str(),
+                    "--effort",
+                    "high",
+                    "--input-format",
+                    "stream-json",
+                    "--permission-prompt-tool",
+                    "stdio",
+                ],
             )
         );
 
@@ -8101,6 +8143,12 @@ mod tests {
             tool_profile: ToolProfile::WriteWorker,
             permission_policy: TurnPermissionPolicy::Supervised,
         });
+        let expected_ask_settings = serde_json::json!({
+            "permissions": {
+                "ask": crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
+            }
+        })
+        .to_string();
         assert_eq!(
             claude_fresh.args,
             with_slice(
@@ -8113,7 +8161,16 @@ mod tests {
                     "--include-partial-messages"
                 ],
                 CLAUDE_SESSION_ISOLATION_ARGS,
-                &["--append-system-prompt", rp.as_str()],
+                &[
+                    "--settings",
+                    expected_ask_settings.as_str(),
+                    "--append-system-prompt",
+                    rp.as_str(),
+                    "--input-format",
+                    "stream-json",
+                    "--permission-prompt-tool",
+                    "stdio",
+                ],
             )
         );
 
@@ -8142,6 +8199,8 @@ mod tests {
                 ],
                 CLAUDE_SESSION_ISOLATION_ARGS,
                 &[
+                    "--settings",
+                    expected_ask_settings.as_str(),
                     "--append-system-prompt",
                     rp.as_str(),
                     "--resume",
@@ -8150,6 +8209,10 @@ mod tests {
                     "opus",
                     "--effort",
                     "high",
+                    "--input-format",
+                    "stream-json",
+                    "--permission-prompt-tool",
+                    "stdio",
                 ],
             )
         );
@@ -8304,6 +8367,12 @@ mod tests {
                 .any(|arg| arg == "--sandbox" || arg == "--ephemeral")
         );
 
+        let expected_ask_settings = serde_json::json!({
+            "permissions": {
+                "ask": crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
+            }
+        })
+        .to_string();
         let claude = build_cli_invocation("claude", "inspect repo", None, None, None, None);
         assert_eq!(
             claude.args,
@@ -8317,6 +8386,12 @@ mod tests {
                 "--strict-mcp-config",
                 "--disable-slash-commands",
                 "--no-chrome",
+                "--settings",
+                expected_ask_settings.as_str(),
+                "--input-format",
+                "stream-json",
+                "--permission-prompt-tool",
+                "stdio",
             ]
         );
         assert!(
@@ -8418,6 +8493,12 @@ mod tests {
         assert_eq!(review_model.model.as_deref(), Some("opus"));
         assert_eq!(review_model.effort.as_deref(), Some("high"));
         assert!(review_model.inherited);
+        let expected_ask_settings = serde_json::json!({
+            "permissions": {
+                "ask": crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
+            }
+        })
+        .to_string();
         assert_eq!(
             review_inv.args,
             with_slice(
@@ -8430,7 +8511,18 @@ mod tests {
                     "--include-partial-messages"
                 ],
                 CLAUDE_SESSION_ISOLATION_ARGS,
-                &["--model", "opus", "--effort", "high"],
+                &[
+                    "--settings",
+                    expected_ask_settings.as_str(),
+                    "--model",
+                    "opus",
+                    "--effort",
+                    "high",
+                    "--input-format",
+                    "stream-json",
+                    "--permission-prompt-tool",
+                    "stdio",
+                ],
             )
         );
 

@@ -77,7 +77,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::AgentConfigDiff,
         routes: &[route(Verb::Get, "/api/agent-config/diff")],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::McpMarketplacePreview,
@@ -85,12 +85,12 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/mcp-marketplace/preview"),
             route(Verb::Post, "/api/mcp-marketplace/preview-test"),
         ],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::McpMarketplaceInstallTest,
         routes: &[route(Verb::Post, "/api/mcp-marketplace/installs/**/test")],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::SetupClaudeSdk,

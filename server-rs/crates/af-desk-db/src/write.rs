@@ -1141,7 +1141,25 @@ impl DeskDb {
             .and_then(Value::as_str)
             .unwrap_or("1.0.0")
             .to_string();
-        let spec_json = serde_json::to_string(input.get("spec").unwrap_or(&json!({})))?;
+        let empty_obj = json!({});
+        let spec_val = input
+            .get("specWithoutSecrets")
+            .or_else(|| input.get("spec"))
+            .unwrap_or(&empty_obj);
+        let spec_json = serde_json::to_string(spec_val)?;
+        let vault_refs_json = serde_json::to_string(input.get("vaultRefs").unwrap_or(&json!({})))?;
+        let required_secrets_json =
+            serde_json::to_string(input.get("requiredSecrets").unwrap_or(&json!([])))?;
+        let target_providers_json =
+            serde_json::to_string(input.get("targetProviders").unwrap_or(&json!([])))?;
+        let target_bot_ids_json =
+            serde_json::to_string(input.get("targetBotIds").unwrap_or(&json!([])))?;
+        let enabled = i64::from(
+            input
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        );
         let now_ms = now_millis();
         let iid = install_id.clone();
 
@@ -1153,10 +1171,23 @@ impl DeskDb {
                         transport, risk_tier, pinned_version, enabled, spec_without_secrets_json,
                         vault_refs_json, required_secrets_json, target_providers_json,
                         target_bot_ids_json, installed_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, '{}', '[]', '[]', '[]', ?12, ?12)
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)
                     ON CONFLICT(install_id) DO UPDATE SET
+                        catalog_id = excluded.catalog_id,
+                        name = excluded.name,
+                        title_ko = excluded.title_ko,
+                        publisher = excluded.publisher,
+                        trust_tier = excluded.trust_tier,
+                        category = excluded.category,
+                        transport = excluded.transport,
+                        risk_tier = excluded.risk_tier,
                         pinned_version = excluded.pinned_version,
+                        enabled = excluded.enabled,
                         spec_without_secrets_json = excluded.spec_without_secrets_json,
+                        vault_refs_json = excluded.vault_refs_json,
+                        required_secrets_json = excluded.required_secrets_json,
+                        target_providers_json = excluded.target_providers_json,
+                        target_bot_ids_json = excluded.target_bot_ids_json,
                         updated_at = excluded.updated_at",
                     params![
                         iid,
@@ -1169,7 +1200,12 @@ impl DeskDb {
                         transport,
                         risk_tier,
                         pinned_version,
+                        enabled,
                         spec_json,
+                        vault_refs_json,
+                        required_secrets_json,
+                        target_providers_json,
+                        target_bot_ids_json,
                         now_ms,
                     ],
                 )?;
@@ -1177,6 +1213,49 @@ impl DeskDb {
             })
         })?;
         self.get_mcp_install(&install_id)
+    }
+
+    /// Persists the outcome and discovered tool manifest of a real MCP install probe.
+    pub fn record_mcp_install_test_result(
+        &self,
+        install_id: &str,
+        ok: bool,
+        error: Option<&str>,
+        tool_manifest_sha256: Option<&str>,
+        discovered_tools: &[Value],
+    ) -> Result<Value, DbError> {
+        let _ = self.get_mcp_install(install_id)?;
+        let now_ms = now_millis();
+        let iid = install_id.to_string();
+        let err_owned = error.map(ToString::to_string);
+        let manifest_owned = tool_manifest_sha256.map(ToString::to_string);
+        let tools_json = serde_json::to_string(discovered_tools)?;
+        let tool_count = discovered_tools.len() as i64;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "UPDATE mcp_marketplace_installs
+                     SET last_test_ok = ?1,
+                         last_test_error = ?2,
+                         last_tool_count = ?3,
+                         tool_manifest_sha256 = COALESCE(?4, tool_manifest_sha256),
+                         discovered_tools_json = ?5,
+                         updated_at = ?6
+                     WHERE install_id = ?7",
+                    params![
+                        i64::from(ok),
+                        err_owned,
+                        tool_count,
+                        manifest_owned,
+                        tools_json,
+                        now_ms,
+                        iid,
+                    ],
+                )?;
+                Ok(())
+            })
+        })?;
+        self.get_mcp_install(install_id)
     }
 
     pub fn update_mcp_install(&self, install_id: &str, patch: &Value) -> Result<Value, DbError> {

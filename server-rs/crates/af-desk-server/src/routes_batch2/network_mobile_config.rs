@@ -18,7 +18,8 @@ use crate::agent_instructions::{
     clean_synced_instructions_from_installed_clis, compute_unified_diff,
     discover_agent_config_files, discover_hooks_readonly, discover_loaded_session_config,
     discover_skills_readonly, global_instructions_path, load_global_instructions_for_cli_sync,
-    project_instructions_path, sync_managed_instructions_to_installed_clis,
+    preview_managed_instructions_diff_for_installed_clis, project_instructions_path,
+    sync_managed_instructions_to_installed_clis,
 };
 use crate::agy_account::resolve_user_home_dir;
 use crate::auth::IngressMode;
@@ -817,30 +818,7 @@ async fn handle_agent_config(
 
         let global_content = match load_global_instructions_for_cli_sync(ctx.data_dir) {
             Ok(text) => text,
-            Err(err) => {
-                let (status, code) = match &err {
-                    AgentInstructionsError::SymlinkRejected(_)
-                    | AgentInstructionsError::NotRegularFile(_) => {
-                        (StatusCode::BAD_REQUEST, "invalid_path")
-                    }
-                    AgentInstructionsError::TooLarge(_) => {
-                        (StatusCode::PAYLOAD_TOO_LARGE, "file_too_large")
-                    }
-                    AgentInstructionsError::InvalidUtf8(_) => {
-                        (StatusCode::BAD_REQUEST, "invalid_encoding")
-                    }
-                    AgentInstructionsError::Io(_) => {
-                        (StatusCode::INTERNAL_SERVER_ERROR, "file_read_failed")
-                    }
-                };
-                return Some(json_error_opts(
-                    status,
-                    code,
-                    &err.to_string(),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
+            Err(err) => return Some(agent_instructions_error_response(&err, ctx)),
         };
         if global_content.trim().is_empty() {
             let clean_outcomes =
@@ -882,9 +860,39 @@ async fn handle_agent_config(
 
     if path == "/agent-config/diff" {
         if *method == Method::GET {
+            let global_content = match load_global_instructions_for_cli_sync(ctx.data_dir) {
+                Ok(text) => text,
+                Err(err) => return Some(agent_instructions_error_response(&err, ctx)),
+            };
+            let targets: Option<Vec<String>> = q.get("targets").map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            });
+            let items = preview_managed_instructions_diff_for_installed_clis(
+                &global_content,
+                &home_path,
+                targets.as_deref(),
+            );
+            let combined_diff: String = items
+                .iter()
+                .filter_map(|it| it.get("diff").and_then(Value::as_str))
+                .filter(|d| !d.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let changed = items
+                .iter()
+                .any(|it| it.get("changed").and_then(Value::as_bool) == Some(true));
             return Some(json_response_opts(
                 StatusCode::OK,
-                &json!({ "ok": true, "diff": "", "changed": false, "items": [] }),
+                &json!({
+                    "ok": true,
+                    "diff": combined_diff,
+                    "changed": changed,
+                    "items": items,
+                }),
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
@@ -2045,30 +2053,82 @@ async fn handle_mcp_marketplace(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let res = run_db(ctx.db, move |db| db.upsert_mcp_install(&body)).await;
+        let vault_ref = ctx.server_state.as_ref().map(|s| s.vault.as_ref());
+        let (upsert_payload, vault_warnings) =
+            match crate::mcp_marketplace_runtime::prepare_install_payload(
+                &body,
+                &ctx.state.mcp_install_intents,
+                vault_ref,
+            ) {
+                Ok(pair) => pair,
+                Err((code_num, code, msg)) => {
+                    let status = StatusCode::from_u16(code_num).unwrap_or(StatusCode::BAD_REQUEST);
+                    return Some(json_error_opts(
+                        status,
+                        code,
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
+        let res = run_db(ctx.db, move |db| db.upsert_mcp_install(&upsert_payload)).await;
         return Some(match res {
-            Ok(install) => json_response_opts(
-                StatusCode::CREATED,
-                &json!({ "install": install }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
+            Ok(install) => {
+                let mut payload = json!({ "install": install });
+                if !vault_warnings.is_empty()
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("vaultWarnings".to_string(), json!(vault_warnings));
+                }
+                json_response_opts(StatusCode::CREATED, &payload, ctx.csp_host, ctx.skip_csp)
+            }
             Err(err) => db_error_response(err, &b1),
         });
     }
 
-    if matches!(
-        path,
-        "/mcp-marketplace/preview" | "/mcp-marketplace/preview-test"
-    ) && *method == Method::POST
-    {
-        let _ = parse_json_body_or_empty_obj(ctx.body, ctx);
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true, "tools": [] }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+    if path == "/mcp-marketplace/preview" && *method == Method::POST {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let catalog = builtin_mcp_marketplace_catalog();
+        let host_kind = detect_mcp_marketplace_host_kind();
+        return Some(
+            match crate::mcp_marketplace_runtime::build_preview(
+                &catalog,
+                &body,
+                host_kind,
+                &ctx.state.mcp_install_intents,
+            ) {
+                Ok(preview) => {
+                    json_response_opts(StatusCode::OK, &preview, ctx.csp_host, ctx.skip_csp)
+                }
+                Err((code_num, code, msg)) => {
+                    let status = StatusCode::from_u16(code_num).unwrap_or(StatusCode::BAD_REQUEST);
+                    json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp)
+                }
+            },
+        );
+    }
+
+    if path == "/mcp-marketplace/preview-test" && *method == Method::POST {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let catalog = builtin_mcp_marketplace_catalog();
+        return Some(
+            match crate::mcp_marketplace_runtime::run_preview_test(&catalog, &body).await {
+                Ok(result) => {
+                    json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp)
+                }
+                Err((code_num, code, msg)) => {
+                    let status = StatusCode::from_u16(code_num).unwrap_or(StatusCode::BAD_REQUEST);
+                    json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp)
+                }
+            },
+        );
     }
 
     if let Some(rest) = path.strip_prefix("/mcp-marketplace/installs/") {
@@ -2079,34 +2139,31 @@ async fn handle_mcp_marketplace(
             let res = run_db(ctx.db, move |db| db.get_mcp_install(&iid)).await;
             return Some(match res {
                 Ok(install) => {
-                    let srv_name = install
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("mcp-server")
-                        .to_string();
-                    let srv_ver = install
-                        .get("pinnedVersion")
-                        .and_then(Value::as_str)
-                        .unwrap_or("1.0.0")
-                        .to_string();
-                    let srv_title = install.get("titleKo").cloned().unwrap_or(Value::Null);
+                    let vault_ref = ctx.server_state.as_ref().map(|s| s.vault.as_ref());
+                    let outcome =
+                        crate::mcp_marketplace_runtime::run_installed_test(&install, vault_ref)
+                            .await;
+                    let iid_save = id.to_string();
+                    let ok_flag = outcome.ok;
+                    let err_opt = outcome.error.clone();
+                    let sha_opt = outcome.tool_manifest_sha256.clone();
+                    let tools_vec = outcome.discovered_tools.clone();
+                    let updated_install = run_db(ctx.db, move |db| {
+                        db.record_mcp_install_test_result(
+                            &iid_save,
+                            ok_flag,
+                            err_opt.as_deref(),
+                            sha_opt.as_deref(),
+                            &tools_vec,
+                        )
+                    })
+                    .await
+                    .unwrap_or(install);
                     json_response_opts(
                         StatusCode::OK,
                         &json!({
-                            "install": install,
-                            "result": {
-                                "ok": true,
-                                "durationMs": 0,
-                                "server": {
-                                    "name": srv_name,
-                                    "version": srv_ver,
-                                    "title": srv_title,
-                                },
-                                "protocolVersion": "2025-03-26",
-                                "toolCount": 0,
-                                "morePages": false,
-                                "tools": [],
-                            }
+                            "install": updated_install,
+                            "result": outcome.result_json,
                         }),
                         ctx.csp_host,
                         ctx.skip_csp,
@@ -2135,14 +2192,26 @@ async fn handle_mcp_marketplace(
                     })
                 }
                 Method::DELETE => {
+                    let iid_fetch = iid.clone();
+                    let existing = run_db(ctx.db, move |db| db.get_mcp_install(&iid_fetch))
+                        .await
+                        .ok();
                     let res = run_db(ctx.db, move |db| db.delete_mcp_install(&iid)).await;
                     Some(match res {
-                        Ok(()) => json_response_opts(
-                            StatusCode::OK,
-                            &json!({ "ok": true }),
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ),
+                        Ok(()) => {
+                            if let Some(inst) = existing {
+                                let vault_ref = ctx.server_state.as_ref().map(|s| s.vault.as_ref());
+                                crate::mcp_marketplace_runtime::cleanup_install_vault_secrets(
+                                    &inst, vault_ref,
+                                );
+                            }
+                            json_response_opts(
+                                StatusCode::OK,
+                                &json!({ "ok": true }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            )
+                        }
                         Err(err) => db_error_response(err, &b1),
                     })
                 }
@@ -4137,7 +4206,9 @@ fn builtin_mcp_marketplace_catalog() -> Vec<Value> {
             "commandTemplate": {
                 "command": "npx",
                 "args": ["-y", "@modelcontextprotocol/server-slack@2025.4.25"],
-                "env": Value::Null
+                "env": {
+                    "SLACK_TEAM_ID": "{{teamId}}"
+                }
             },
             "urlTemplate": Value::Null,
             "requiredSecrets": [
@@ -4231,4 +4302,19 @@ fn builtin_mcp_marketplace_catalog() -> Vec<Value> {
             "tags": ["browser", "qa", "e2e", "official"]
         }),
     ]
+}
+
+fn agent_instructions_error_response(
+    err: &AgentInstructionsError,
+    ctx: &Batch2Context<'_>,
+) -> Response<Full<Bytes>> {
+    let (status, code) = match err {
+        AgentInstructionsError::SymlinkRejected(_) | AgentInstructionsError::NotRegularFile(_) => {
+            (StatusCode::BAD_REQUEST, "invalid_path")
+        }
+        AgentInstructionsError::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "file_too_large"),
+        AgentInstructionsError::InvalidUtf8(_) => (StatusCode::BAD_REQUEST, "invalid_encoding"),
+        AgentInstructionsError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "file_read_failed"),
+    };
+    json_error_opts(status, code, &err.to_string(), ctx.csp_host, ctx.skip_csp)
 }

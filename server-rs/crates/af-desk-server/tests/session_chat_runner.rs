@@ -742,6 +742,12 @@ fn cli_invocation_and_output_parsing_cover_claude_codex_and_agy() {
         Some("high"),
         None,
     );
+    let expected_ask_settings = serde_json::json!({
+        "permissions": {
+            "ask": af_desk_server::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
+        }
+    })
+    .to_string();
     assert_eq!(
         claude_inv.args,
         vec![
@@ -754,12 +760,18 @@ fn cli_invocation_and_output_parsing_cover_claude_codex_and_agy() {
             "--strict-mcp-config",
             "--disable-slash-commands",
             "--no-chrome",
+            "--settings",
+            expected_ask_settings.as_str(),
             "--resume",
             "tok-1",
             "--model",
             "claude-sonnet-5-5",
             "--effort",
-            "high"
+            "high",
+            "--input-format",
+            "stream-json",
+            "--permission-prompt-tool",
+            "stdio",
         ]
     );
     let claude_out = parse_cli_output(
