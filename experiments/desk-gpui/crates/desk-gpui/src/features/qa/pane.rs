@@ -1,14 +1,20 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::io::Cursor;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
+use desk_protocol::qa::{QaArtifactDownload, is_valid_qa_commit_sha};
 use desk_protocol::{
-    QaAttempt, QaJobState, QaNodeRecord, QaNodesResponse, QaPlatform, QaRequest, QaRequestState,
-    QaVerdict,
+    DeskClient, QaArtifact, QaAttempt, QaJobState, QaNodeRecord, QaNodesResponse, QaPlatform,
+    QaRequest, QaRequestState, QaVerdict,
 };
 use gpui::{
-    Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
-    SharedString, Stateful, Styled, Window, div, prelude::*, px, rgb, rgba,
+    App, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    RenderImage, ScrollHandle, SharedString, Stateful, Styled, StyledImage, Window, div, img,
+    prelude::*, px, rgb, rgba,
 };
+use image::{Frame, ImageFormat, ImageReader, Limits};
+use tokio::runtime::Runtime;
 
 use super::state::{
     BindingChainLink, BindingLinkStatus, OverallQaVerdict, QaBindingSummary, QaSessionCapability,
@@ -18,10 +24,14 @@ use super::state::{
     latest_attempt_for_platform,
 };
 use crate::icons::{IconName, icon_svg};
+use crate::media_preview::{
+    INLINE_THUMB_STAGE_HEIGHT_PX, MAX_DECODE_ALLOC_BYTES, MAX_IMAGE_DIMENSION,
+};
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, danger_pill_colors, dashed_unfilled_pill,
-    primary_action_style, radius, status_pill, transparent,
+    primary_action_style, radius, space, status_pill, transparent, type_scale,
 };
+use crate::ui_components::truncate_utf8_chars;
 
 const LOCAL_QA_SECTION_TITLE: &str = "로컬 바로 점검";
 const LOCAL_QA_SECTION_BADGE: &str = "PR 없이 즉시 실행";
@@ -35,9 +45,13 @@ const REMOTE_PR_SECTION_SUMMARY: &str = "원격 QA 노드가 PR 커밋을 받아
 const QA_EVIDENCE_BOUNDARY_TITLE: &str =
     "점검 결과는 참고 증거이며 머지·완료 승인을 대신하지 않습니다";
 const QA_EVIDENCE_BOUNDARY_SUBTITLE: &str = "코딩 완료 판정은 AgentFlow 검증 절차에서만 결정됩니다";
+const QA_ARTIFACT_PREVIEW_MAX_TEXT_CHARS: usize = 16_384;
 
 pub(crate) fn remote_pr_hint(available_pr_sha: Option<&str>) -> String {
-    match available_pr_sha.map(str::trim).filter(|s| !s.is_empty()) {
+    match available_pr_sha
+        .map(str::trim)
+        .filter(|s| is_valid_qa_commit_sha(s))
+    {
         Some(sha) => format!(
             "이 작업의 PR 커밋({sha})을 자동으로 사용합니다. 커밋 해시는 직접 입력하지 않습니다."
         ),
@@ -59,6 +73,119 @@ pub struct QaPaneCallbacks {
 /// Interactive Task QA Tab rendering requests, platform attempts, binding hashes, and evidence.
 ///
 /// Intentionally exposes ZERO merge, complete, or release buttons (§8.1: QA is never an `af` input).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QaArtifactTarget {
+    pub request_id: String,
+    pub platform: QaPlatform,
+    pub attempt: u32,
+    pub artifact: QaArtifact,
+}
+
+#[derive(Debug, Clone)]
+pub enum QaArtifactPreviewState {
+    Loading,
+    Text {
+        content_type: String,
+        text: String,
+        bytes: usize,
+        truncated: bool,
+    },
+    Image {
+        content_type: String,
+        image: Arc<RenderImage>,
+        width: u32,
+        height: u32,
+        bytes: usize,
+    },
+    Binary {
+        content_type: String,
+        bytes: usize,
+        sha256: String,
+    },
+    Error(String),
+}
+
+#[cfg(test)]
+use gpui::{Bounds, Pixels};
+#[cfg(test)]
+use std::cell::RefCell;
+
+pub(crate) type QaClickHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+
+#[derive(Clone, Default)]
+struct RenderedClickRecorder {
+    #[cfg(test)]
+    clicks: Rc<RefCell<HashMap<String, QaClickHandler>>>,
+}
+
+impl RenderedClickRecorder {
+    fn clear(&self) {
+        #[cfg(test)]
+        self.clicks.borrow_mut().clear();
+    }
+}
+
+fn attach_rendered_click(
+    el: Stateful<Div>,
+    _id: &str,
+    _recorder: &RenderedClickRecorder,
+    handler: QaClickHandler,
+) -> Stateful<Div> {
+    #[cfg(test)]
+    _recorder
+        .clicks
+        .borrow_mut()
+        .insert(_id.to_string(), Rc::clone(&handler));
+    el.on_click(move |_, window, cx| handler(window, cx))
+}
+
+#[derive(Clone, Default)]
+struct RenderedBoundsRecorder {
+    #[cfg(test)]
+    bounds: Arc<Mutex<HashMap<String, Bounds<Pixels>>>>,
+}
+
+impl RenderedBoundsRecorder {
+    fn clear(&self) {
+        #[cfg(test)]
+        if let Ok(mut map) = self.bounds.lock() {
+            map.clear();
+        }
+    }
+
+    fn record_children(&self, _ids: Vec<String>, el: Div) -> Div {
+        #[cfg(test)]
+        {
+            let map = Arc::clone(&self.bounds);
+            return el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut guard) = map.lock() {
+                    for (id, bounds) in _ids.iter().zip(children.iter().skip(1)) {
+                        guard.insert(id.clone(), *bounds);
+                    }
+                }
+            });
+        }
+        #[cfg(not(test))]
+        el
+    }
+
+    fn record_child_at(&self, _id: &'static str, _idx: usize, el: Div) -> Div {
+        #[cfg(test)]
+        {
+            let map = Arc::clone(&self.bounds);
+            return el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut guard) = map.lock()
+                    && let Some(bounds) = children.get(_idx).copied()
+                {
+                    guard.insert(_id.to_string(), bounds);
+                }
+            });
+        }
+        #[cfg(not(test))]
+        el
+    }
+}
+
 pub struct QaPane {
     pub theme_mode: ThemeMode,
     pub project_id: Option<String>,
@@ -71,6 +198,11 @@ pub struct QaPane {
     pub requests: Vec<QaRequest>,
     pub selected_request_id: Option<String>,
     pub selected_attempts: HashMap<(String, QaPlatform), u32>,
+    pub selected_artifact: Option<QaArtifactTarget>,
+    pub artifact_preview: Option<QaArtifactPreviewState>,
+    artifact_fetch_gen: u64,
+    client_slot: Option<Arc<Mutex<Option<DeskClient>>>>,
+    runtime: Option<Arc<Runtime>>,
     pub busy: bool,
     pub error_message: Option<String>,
     pub remote_pr_expanded: bool,
@@ -78,6 +210,8 @@ pub struct QaPane {
     scroll_handle: ScrollHandle,
     callbacks: QaPaneCallbacks,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
+    rendered_bounds: RenderedBoundsRecorder,
+    rendered_clicks: RenderedClickRecorder,
 }
 
 impl QaPane {
@@ -94,6 +228,11 @@ impl QaPane {
             requests: Vec::new(),
             selected_request_id: None,
             selected_attempts: HashMap::new(),
+            selected_artifact: None,
+            artifact_preview: None,
+            artifact_fetch_gen: 0,
+            client_slot: None,
+            runtime: None,
             busy: false,
             error_message: None,
             remote_pr_expanded: false,
@@ -101,7 +240,166 @@ impl QaPane {
             scroll_handle: ScrollHandle::new(),
             callbacks,
             layout_probe: None,
+            rendered_bounds: RenderedBoundsRecorder::default(),
+            rendered_clicks: RenderedClickRecorder::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn rendered_bounds_snapshot(&self) -> HashMap<String, Bounds<Pixels>> {
+        self.rendered_bounds
+            .bounds
+            .lock()
+            .map(|map| map.clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rendered_click_if_in_bounds(
+        &self,
+        id: &str,
+        expected_bounds: Bounds<Pixels>,
+    ) -> Option<QaClickHandler> {
+        let bounds = self.rendered_bounds.bounds.lock().ok()?.get(id).copied()?;
+        if bounds != expected_bounds
+            || f32::from(bounds.size.width) <= 0.0
+            || f32::from(bounds.size.height) <= 0.0
+        {
+            return None;
+        }
+        self.rendered_clicks.clicks.borrow().get(id).cloned()
+    }
+
+    #[cfg(test)]
+    pub fn artifact_preview_summary(&self) -> Option<String> {
+        match self.artifact_preview.as_ref()? {
+            QaArtifactPreviewState::Loading => Some("loading".to_string()),
+            QaArtifactPreviewState::Error(msg) => Some(format!("error:{msg}")),
+            QaArtifactPreviewState::Image {
+                content_type,
+                width,
+                height,
+                bytes,
+                ..
+            } => Some(format!("image:{content_type}:{width}x{height}:{bytes}")),
+            QaArtifactPreviewState::Text {
+                content_type,
+                text,
+                bytes,
+                truncated,
+            } => Some(format!(
+                "text:{content_type}:{bytes}:truncated={truncated}:{text}"
+            )),
+            QaArtifactPreviewState::Binary {
+                content_type,
+                bytes,
+                sha256,
+            } => Some(format!("binary:{content_type}:{bytes}:{sha256}")),
+        }
+    }
+
+    pub fn set_backend_context(
+        &mut self,
+        client_slot: Arc<Mutex<Option<DeskClient>>>,
+        runtime: Arc<Runtime>,
+        cx: &mut Context<Self>,
+    ) {
+        self.client_slot = Some(client_slot);
+        self.runtime = Some(runtime);
+        cx.notify();
+    }
+
+    fn clear_artifact_preview_state(&mut self) {
+        self.artifact_fetch_gen = self.artifact_fetch_gen.wrapping_add(1);
+        self.selected_artifact = None;
+        self.artifact_preview = None;
+    }
+
+    pub fn close_artifact_preview(&mut self, cx: &mut Context<Self>) {
+        self.clear_artifact_preview_state();
+        cx.notify();
+    }
+
+    pub fn open_artifact(
+        &mut self,
+        request_id: String,
+        platform: QaPlatform,
+        attempt: u32,
+        artifact: QaArtifact,
+        cx: &mut Context<Self>,
+    ) {
+        self.artifact_fetch_gen = self.artifact_fetch_gen.wrapping_add(1);
+        let req_gen = self.artifact_fetch_gen;
+        let expected_sha = artifact.sha256.trim().to_ascii_lowercase();
+        let artifact_id = artifact.artifact_id.clone();
+        self.selected_artifact = Some(QaArtifactTarget {
+            request_id: request_id.clone(),
+            platform,
+            attempt,
+            artifact,
+        });
+        if !self.connected {
+            self.artifact_preview = Some(QaArtifactPreviewState::Error(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            ));
+            cx.notify();
+            return;
+        }
+        let Some(client) = self
+            .client_slot
+            .as_ref()
+            .and_then(|slot| slot.lock().ok())
+            .and_then(|guard| guard.clone())
+        else {
+            self.artifact_preview = Some(QaArtifactPreviewState::Error(
+                "증거를 불러올 Desk 클라이언트가 연결되지 않았습니다.".to_string(),
+            ));
+            cx.notify();
+            return;
+        };
+        let Some(runtime) = self.runtime.clone() else {
+            self.artifact_preview = Some(QaArtifactPreviewState::Error(
+                "백엔드 런타임이 준비되지 않았습니다.".to_string(),
+            ));
+            cx.notify();
+            return;
+        };
+        self.artifact_preview = Some(QaArtifactPreviewState::Loading);
+        cx.notify();
+
+        let (tx, rx) = async_channel::bounded::<QaArtifactPreviewState>(1);
+        runtime.spawn(async move {
+            let preview = match client
+                .download_qa_artifact(&request_id, platform, attempt, &artifact_id)
+                .await
+            {
+                Ok(downloaded) => tokio::task::spawn_blocking(move || {
+                    decode_artifact_preview(&downloaded, &expected_sha)
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    QaArtifactPreviewState::Error(
+                        "증거 아티팩트 디코딩 작업에 실패했습니다.".to_string(),
+                    )
+                }),
+                Err(err) => QaArtifactPreviewState::Error(format!(
+                    "증거 아티팩트({artifact_id})를 불러오지 못했습니다: {err}"
+                )),
+            };
+            let _ = tx.send(preview).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(preview) = rx.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    if view.artifact_fetch_gen != req_gen {
+                        return;
+                    }
+                    view.artifact_preview = Some(preview);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn set_context(
@@ -113,6 +411,7 @@ impl QaPane {
     ) {
         if self.project_id != project_id || self.active_af_run != af_run {
             self.remote_pr_expanded = false;
+            self.clear_artifact_preview_state();
         }
         self.project_id = project_id;
         self.active_af_run = af_run;
@@ -126,16 +425,65 @@ impl QaPane {
         cx.notify();
     }
 
-    pub fn set_requests(&mut self, requests: Vec<QaRequest>, cx: &mut Context<Self>) {
+    pub fn apply_requests_update(&mut self, requests: Vec<QaRequest>) {
         let keep = self
             .selected_request_id
             .as_ref()
             .filter(|id| requests.iter().any(|r| &r.request_id == *id))
             .cloned();
-        self.selected_request_id = keep.or_else(|| requests.first().map(|r| r.request_id.clone()));
+        let next_selected = keep.or_else(|| requests.first().map(|r| r.request_id.clone()));
+        let keep_preview = self.selected_artifact.as_ref().is_some_and(|target| {
+            next_selected.as_deref() == Some(target.request_id.as_str())
+                && requests
+                    .iter()
+                    .find(|r| r.request_id == target.request_id)
+                    .is_some_and(|req| {
+                        self.resolved_attempt(req, target.platform)
+                            .is_some_and(|att| {
+                                att.attempt == target.attempt
+                                    && artifacts_for_attempt(req, target.platform, att.attempt)
+                                        .iter()
+                                        .any(|a| a.artifact_id == target.artifact.artifact_id)
+                            })
+                    })
+        });
+        if !keep_preview {
+            self.clear_artifact_preview_state();
+        }
+        self.selected_request_id = next_selected;
         self.requests = requests;
         self.busy = false;
+    }
+
+    pub fn set_requests(&mut self, requests: Vec<QaRequest>, cx: &mut Context<Self>) {
+        self.apply_requests_update(requests);
         cx.notify();
+    }
+
+    pub fn select_attempt(&mut self, request_id: &str, platform: QaPlatform, attempt: u32) -> bool {
+        let prev = self
+            .selected_attempts
+            .insert((request_id.to_string(), platform), attempt);
+        if prev != Some(attempt) {
+            if self.selected_artifact.as_ref().is_some_and(|sel| {
+                sel.request_id == request_id && sel.platform == platform && sel.attempt != attempt
+            }) {
+                self.clear_artifact_preview_state();
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn artifact_preview_matches_active(&self, req: &QaRequest) -> bool {
+        let Some(target) = self.selected_artifact.as_ref() else {
+            return false;
+        };
+        if target.request_id != req.request_id {
+            return false;
+        }
+        self.resolved_attempt(req, target.platform)
+            .is_some_and(|att| att.attempt == target.attempt)
     }
 
     pub fn active_request(&self) -> Option<&QaRequest> {
@@ -178,7 +526,10 @@ impl QaPane {
             && !self.busy
             && self.project_id.is_some()
             && self.active_af_run.is_some()
-            && self.available_pr_sha.is_some()
+            && self
+                .available_pr_sha
+                .as_deref()
+                .is_some_and(is_valid_qa_commit_sha)
     }
 
     pub fn can_collapse_remote_pr(&self) -> bool {
@@ -372,12 +723,9 @@ impl QaPane {
             )
     }
 
-    fn render_empty_state(&self, palette: &'static ThemePalette) -> Div {
+    fn render_empty_state(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
         let can_create = self.can_create_remote_pr_request();
         let (action_bg, action_fg) = primary_action_style(palette, can_create);
-        let on_create = self.callbacks.on_create_request.clone();
-        let pid = self.project_id.clone();
-        let run = self.active_af_run.clone();
         let pr_hint = remote_pr_hint(self.available_pr_sha.as_deref());
 
         let mut wrapper = div().w_full().flex().flex_col().gap(px(12.0));
@@ -425,13 +773,38 @@ impl QaPane {
                     .text_color(action_fg)
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .on_click(move |_, _, _| {
-                        if can_create
-                            && let (Some(p), Some(r)) = (pid.clone(), run.clone())
-                        {
-                            on_create(p, r, vec![QaPlatform::Android, QaPlatform::Ios]);
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.can_create_remote_pr_request() {
+                            if this.connected
+                                && !this.busy
+                                && this.project_id.is_some()
+                                && this.active_af_run.is_some()
+                                && !this
+                                    .available_pr_sha
+                                    .as_deref()
+                                    .is_some_and(is_valid_qa_commit_sha)
+                            {
+                                this.error_message = Some(
+                                    "유효한 non-zero 커밋 SHA가 없어 원격 PR 검증 요청을 만들 수 없습니다."
+                                        .to_string(),
+                                );
+                                cx.notify();
+                            }
+                            return;
                         }
-                    })
+                        if let (Some(p), Some(r)) =
+                            (this.project_id.clone(), this.active_af_run.clone())
+                        {
+                            this.busy = true;
+                            this.error_message = None;
+                            cx.notify();
+                            (this.callbacks.on_create_request)(
+                                p,
+                                r,
+                                vec![QaPlatform::Android, QaPlatform::Ios],
+                            );
+                        }
+                    }))
                     .child("+ 원격 PR 검증 요청 만들기"),
             )
             .child(
@@ -590,8 +963,9 @@ impl QaPane {
                         })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.selected_attempts.insert((rid.clone(), platform), num);
-                            cx.notify();
+                            if this.select_attempt(&rid, platform, num) {
+                                cx.notify();
+                            }
                         }))
                         .child(format!("시도 #{num}")),
                 );
@@ -718,26 +1092,88 @@ impl QaPane {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg3))
                         .child(format!(
-                            "증거 캡처 · 리포트 (시도 #{} 전용, 라이브 아님)",
+                            "증거 캡처 · 리포트 (시도 #{} 전용, 클릭하여 보기)",
                             att.attempt
                         )),
                 );
+                let mut row_ids = Vec::with_capacity(scoped_artifacts.len());
                 for art in scoped_artifacts {
-                    art_list = art_list.child(
+                    let rid = req.request_id.clone();
+                    let att_num = att.attempt;
+                    let art_owned = art.clone();
+                    let is_selected = self.selected_artifact.as_ref().is_some_and(|sel| {
+                        sel.request_id == req.request_id
+                            && sel.platform == platform
+                            && sel.attempt == att_num
+                            && sel.artifact.artifact_id == art.artifact_id
+                    });
+                    let row_id_str = format!(
+                        "qa-artifact-{}-{}-{}-{}",
+                        req.request_id,
+                        platform.as_str(),
+                        att_num,
+                        art.artifact_id
+                    );
+                    row_ids.push(row_id_str.clone());
+                    let row_id = SharedString::from(row_id_str.clone());
+                    let view = cx.weak_entity();
+                    let row_click: QaClickHandler = Rc::new(move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.open_artifact(
+                                rid.clone(),
+                                platform,
+                                att_num,
+                                art_owned.clone(),
+                                cx,
+                            );
+                        });
+                    });
+                    let row_el = attach_rendered_click(
                         div()
+                            .id(row_id)
+                            .w_full()
                             .px(px(8.0))
                             .py(px(4.0))
                             .rounded(px(radius::XS))
-                            .bg(rgb(palette.s2))
+                            .bg(if is_selected {
+                                palette.tint_bg(palette.ember)
+                            } else {
+                                rgb(palette.s2)
+                            })
+                            .border_1()
+                            .border_color(if is_selected {
+                                palette.tint_border(palette.ember)
+                            } else {
+                                rgba(palette.line)
+                            })
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .cursor_pointer()
                             .font_family(crate::theme::MONO_FONT_FAMILY)
                             .text_size(px(10.0))
                             .text_color(rgb(palette.fg2))
-                            .child(format!(
-                                "{} · {} ({}B)",
-                                art.kind, art.artifact_id, art.bytes
-                            )),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S2U)),
+                        &row_id_str,
+                        &self.rendered_clicks,
+                        row_click,
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(format!("{} · {}", art.kind, art.artifact_id)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(palette.fg3))
+                            .child(format!("{}B · 열기", art.bytes)),
                     );
+                    art_list = art_list.child(row_el);
                 }
+                art_list = self.rendered_bounds.record_children(row_ids, art_list);
                 card = card.child(art_list);
             }
 
@@ -819,6 +1255,8 @@ impl QaPane {
 
 impl Render for QaPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.rendered_clicks.clear();
+        self.rendered_bounds.clear();
         let palette = ThemePalette::for_mode(self.theme_mode);
         let on_refresh = self.callbacks.on_refresh.clone();
         let pid_refresh = self.project_id.clone();
@@ -1001,12 +1439,16 @@ impl Render for QaPane {
             content = content
                 .child(self.render_remote_pr_track_header(
                     palette,
-                    active_req.is_none() && self.remote_pr_expanded,
+                    self.can_collapse_remote_pr(),
                     cx,
                 ))
                 .child(node_strip_card);
         } else {
-            let status_summary = if self.available_pr_sha.is_some() {
+            let status_summary = if self
+                .available_pr_sha
+                .as_deref()
+                .is_some_and(is_valid_qa_commit_sha)
+            {
                 "PR 커밋 준비됨"
             } else if effective_qa_node_online(self.node_online, active_req.as_ref()) {
                 "PR 생성 후 자동 활성화"
@@ -1042,12 +1484,7 @@ impl Render for QaPane {
                                     .text_color(rgb(palette.fg))
                                     .child(REMOTE_PR_SECTION_TITLE),
                             )
-                            .child(status_pill(
-                                palette,
-                                "◈",
-                                status_summary,
-                                StatusTone::Idle,
-                            )),
+                            .child(status_pill(palette, "◈", status_summary, StatusTone::Idle)),
                     )
                     .child(self.render_remote_pr_toggle("고급 설정 보기", palette, cx)),
             );
@@ -1289,8 +1726,20 @@ impl Render for QaPane {
                     platform_row.child(self.render_platform_card(&req, platform, palette, cx));
             }
             content = content.child(platform_row);
+            if let (Some(target), Some(preview)) = (&self.selected_artifact, &self.artifact_preview)
+                && self.artifact_preview_matches_active(&req)
+            {
+                content = content.child(render_artifact_preview_card(
+                    target,
+                    preview,
+                    palette,
+                    &self.rendered_bounds,
+                    &self.rendered_clicks,
+                    cx,
+                ));
+            }
         } else if show_remote_pr_detail {
-            content = content.child(self.render_empty_state(palette));
+            content = content.child(self.render_empty_state(palette, cx));
         }
 
         let mut manual_card = div()
@@ -1569,7 +2018,327 @@ fn render_step_badge(palette: &'static ThemePalette, step: &'static str, tone: S
 }
 
 fn short_sha(raw: &str) -> String {
-    crate::ui_components::truncate_utf8_chars(raw.trim(), 12).to_string()
+    truncate_utf8_chars(raw.trim(), 12).to_string()
+}
+
+fn is_text_artifact_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    [
+        ".json", ".txt", ".log", ".md", ".xml", ".yaml", ".yml", ".csv", ".html", ".htm", ".svg",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn decode_artifact_preview(
+    downloaded: &QaArtifactDownload,
+    expected_sha256: &str,
+) -> QaArtifactPreviewState {
+    if !expected_sha256.is_empty() && !downloaded.sha256.eq_ignore_ascii_case(expected_sha256) {
+        return QaArtifactPreviewState::Error(format!(
+            "증거 SHA-256 검증 실패: 기대값 {}, 수신값 {}",
+            short_sha(expected_sha256),
+            short_sha(&downloaded.sha256)
+        ));
+    }
+
+    let bytes = &downloaded.bytes;
+    let total_bytes = bytes.len();
+    if let Ok(reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format()
+        && matches!(
+            reader.format(),
+            Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif)
+        )
+    {
+        let mut limited = reader;
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+        limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+        limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+        limited.limits(limits);
+        match limited.decode() {
+            Ok(decoded) => {
+                let mut pixels = decoded.into_rgba8();
+                let (width, height) = pixels.dimensions();
+                if width > 0 && height > 0 {
+                    for pixel in pixels.chunks_exact_mut(4) {
+                        pixel.swap(0, 2);
+                    }
+                    let render_image = Arc::new(RenderImage::new([Frame::new(pixels)]));
+                    return QaArtifactPreviewState::Image {
+                        content_type: downloaded.content_type.clone(),
+                        image: render_image,
+                        width,
+                        height,
+                        bytes: total_bytes,
+                    };
+                }
+                return QaArtifactPreviewState::Error(
+                    "이미지 크기가 올바르지 않아 미리볼 수 없습니다.".to_string(),
+                );
+            }
+            Err(_) => {
+                return QaArtifactPreviewState::Error(
+                    "증거 이미지를 디코딩하지 못했습니다.".to_string(),
+                );
+            }
+        }
+    }
+
+    if let Ok(raw_text) = std::str::from_utf8(bytes) {
+        let looks_textual = is_text_artifact_name(&downloaded.artifact_id)
+            || !raw_text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'));
+        if looks_textual {
+            let formatted = if downloaded
+                .artifact_id
+                .trim()
+                .to_ascii_lowercase()
+                .ends_with(".json")
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_text)
+                && let Ok(pretty) = serde_json::to_string_pretty(&val)
+            {
+                pretty
+            } else {
+                raw_text.to_string()
+            };
+            let truncated_str = truncate_utf8_chars(&formatted, QA_ARTIFACT_PREVIEW_MAX_TEXT_CHARS);
+            let truncated = truncated_str.len() < formatted.len();
+            return QaArtifactPreviewState::Text {
+                content_type: downloaded.content_type.clone(),
+                text: truncated_str.to_string(),
+                bytes: total_bytes,
+                truncated,
+            };
+        }
+    }
+
+    QaArtifactPreviewState::Binary {
+        content_type: downloaded.content_type.clone(),
+        bytes: total_bytes,
+        sha256: downloaded.sha256.clone(),
+    }
+}
+
+fn render_artifact_preview_card(
+    target: &QaArtifactTarget,
+    preview: &QaArtifactPreviewState,
+    palette: &'static ThemePalette,
+    rendered_bounds: &RenderedBoundsRecorder,
+    rendered_clicks: &RenderedClickRecorder,
+    cx: &mut Context<QaPane>,
+) -> Stateful<Div> {
+    let close_view = cx.weak_entity();
+    let close_click: QaClickHandler = Rc::new(move |_, cx| {
+        let _ = close_view.update(cx, |this, cx| {
+            this.close_artifact_preview(cx);
+        });
+    });
+    let header_row = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(space::S0_5U))
+                .child(
+                    div()
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .truncate()
+                        .child(format!(
+                            "{} · {} ({})",
+                            target.artifact.kind,
+                            target.artifact.artifact_id,
+                            target.platform.display_label()
+                        )),
+                )
+                .child(
+                    div()
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg3))
+                        .truncate()
+                        .child(format!(
+                            "시도 #{} · {}B · {}",
+                            target.attempt,
+                            target.artifact.bytes,
+                            if target.artifact.rel_path.is_empty() {
+                                target.artifact.artifact_id.as_str()
+                            } else {
+                                target.artifact.rel_path.as_str()
+                            }
+                        )),
+                ),
+        )
+        .child(
+            attach_rendered_click(
+                div()
+                    .id("qa-artifact-preview-close")
+                    .flex_shrink_0()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg2))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(palette.s3))),
+                "qa-artifact-preview-close",
+                rendered_clicks,
+                close_click,
+            )
+            .child("닫기"),
+        );
+    let header_row = rendered_bounds.record_child_at("qa-artifact-preview-close", 1, header_row);
+    let mut card = div()
+        .id("qa-artifact-preview")
+        .relative()
+        .w_full()
+        .flex_shrink_0()
+        .p(px(space::S3U))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .shadow(palette.lift_1())
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .child(header_row);
+
+    let body = match preview {
+        QaArtifactPreviewState::Loading => div()
+            .w_full()
+            .p(px(space::S3U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .text_size(px(type_scale::XS2))
+            .text_color(rgb(palette.fg3))
+            .child("증거 아티팩트를 불러오는 중…")
+            .into_any_element(),
+        QaArtifactPreviewState::Error(msg) => {
+            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+            div()
+                .id("qa-artifact-preview-error")
+                .w_full()
+                .p(px(space::S3U))
+                .rounded(px(radius::MD))
+                .bg(danger_bg)
+                .border_1()
+                .border_color(danger_border)
+                .text_size(px(type_scale::XS2))
+                .text_color(danger_fg)
+                .child(msg.clone())
+                .into_any_element()
+        }
+        QaArtifactPreviewState::Image {
+            content_type,
+            image,
+            width,
+            height,
+            bytes,
+        } => div()
+            .w_full()
+            .p(px(space::S2U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_col()
+            .gap(px(space::S1_5U))
+            .child(
+                div()
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg3))
+                    .child(format!("{width}×{height}px · {bytes}B · {content_type}")),
+            )
+            .child(
+                img(image.clone())
+                    .w_full()
+                    .max_h(px(INLINE_THUMB_STAGE_HEIGHT_PX))
+                    .object_fit(ObjectFit::Contain)
+                    .rounded(px(radius::SM)),
+            )
+            .into_any_element(),
+        QaArtifactPreviewState::Text {
+            content_type,
+            text,
+            bytes,
+            truncated,
+        } => div()
+            .w_full()
+            .p(px(space::S2_5U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_col()
+            .gap(px(space::S1_5U))
+            .child(
+                div()
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg3))
+                    .child(if *truncated {
+                        format!("{bytes}B · {content_type} (앞부분만 표시)")
+                    } else {
+                        format!("{bytes}B · {content_type}")
+                    }),
+            )
+            .child(
+                div()
+                    .id("qa-artifact-preview-text")
+                    .w_full()
+                    .max_h(px(INLINE_THUMB_STAGE_HEIGHT_PX))
+                    .overflow_y_scroll()
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg2))
+                    .child(text.clone()),
+            )
+            .into_any_element(),
+        QaArtifactPreviewState::Binary {
+            content_type,
+            bytes,
+            sha256,
+        } => div()
+            .w_full()
+            .p(px(space::S2_5U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .font_family(crate::theme::MONO_FONT_FAMILY)
+            .text_size(px(type_scale::XS3))
+            .text_color(rgb(palette.fg3))
+            .child(format!(
+                "바이너리 증거 ({bytes}B · {content_type} · SHA-256 {})",
+                short_sha(sha256)
+            ))
+            .into_any_element(),
+    };
+
+    card = card.child(body);
+    card
 }
 
 #[cfg(test)]
@@ -1722,5 +2491,155 @@ mod tests {
             is_af_run_done: false,
         });
         assert!(!pane.can_collapse_remote_pr());
+    }
+
+    #[test]
+    fn qa_pane_rejects_zero_or_invalid_commit_sha_and_decodes_artifact_previews() {
+        let mut pane = QaPane::new(noop_callbacks());
+        pane.project_id = Some("proj-1".to_string());
+        pane.active_af_run = Some("run-1".to_string());
+        pane.available_pr_sha = Some("0000000".to_string());
+        assert!(!pane.can_create_remote_pr_request());
+        assert!(remote_pr_hint(Some("0000000")).contains("아직 PR이 없어"));
+
+        pane.available_pr_sha = Some("d18341d852a0".to_string());
+        assert!(pane.can_create_remote_pr_request());
+
+        let json_download = QaArtifactDownload {
+            artifact_id: "summary.json".to_string(),
+            content_type: "application/octet-stream".to_string(),
+            sha256: "deadbeef1234".to_string(),
+            bytes: br#"{"status":"PASS","tests":2}"#.to_vec(),
+        };
+        match decode_artifact_preview(&json_download, "deadbeef1234") {
+            QaArtifactPreviewState::Text { text, bytes, .. } => {
+                assert_eq!(bytes, json_download.bytes.len());
+                assert!(text.contains("\"status\": \"PASS\""));
+            }
+            other => panic!("expected Text preview, got {other:?}"),
+        }
+
+        match decode_artifact_preview(&json_download, "0000ffff") {
+            QaArtifactPreviewState::Error(msg) => {
+                assert!(msg.contains("SHA-256"));
+            }
+            other => panic!("expected SHA-256 Error preview, got {other:?}"),
+        }
+
+        let mut png_bytes = Vec::new();
+        let rgba = image::RgbaImage::from_raw(2, 2, vec![255; 16]).expect("rgba");
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .expect("encode png");
+        let img_download = QaArtifactDownload {
+            artifact_id: "screen.png".to_string(),
+            content_type: "application/octet-stream".to_string(),
+            sha256: String::new(),
+            bytes: png_bytes,
+        };
+        match decode_artifact_preview(&img_download, "") {
+            QaArtifactPreviewState::Image { width, height, .. } => {
+                assert_eq!((width, height), (2, 2));
+            }
+            other => panic!("expected Image preview, got {other:?}"),
+        }
+
+        let bin_download = QaArtifactDownload {
+            artifact_id: "trace.bin".to_string(),
+            content_type: "application/octet-stream".to_string(),
+            sha256: "abc123def456".to_string(),
+            bytes: vec![0xff, 0x00, 0xfe, 0x01],
+        };
+        match decode_artifact_preview(&bin_download, "abc123def456") {
+            QaArtifactPreviewState::Binary { bytes, sha256, .. } => {
+                assert_eq!(bytes, 4);
+                assert_eq!(sha256, "abc123def456");
+            }
+            other => panic!("expected Binary preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn qa_pane_clears_stale_artifact_preview_on_request_or_attempt_change() {
+        let mut pane = QaPane::new(noop_callbacks());
+        let make_req = |rid: &str| -> QaRequest {
+            serde_json::from_value(serde_json::json!({
+                "requestId": rid,
+                "projectId": "proj-1",
+                "afRun": "run-1",
+                "commitSha": "abcdef12",
+                "suiteId": "smoke",
+                "suiteVersion": "1",
+                "requiredPlatforms": ["android"],
+                "state": "approved",
+                "payloadSha256": "sha1",
+                "attempts": [
+                    {
+                        "platform": "android",
+                        "attempt": 1,
+                        "state": "reported",
+                        "artifacts": [
+                            {
+                                "artifactId": "summary.json",
+                                "kind": "summary_json",
+                                "relPath": "summary.json",
+                                "bytes": 16,
+                                "sha256": "deadbeef"
+                            }
+                        ]
+                    },
+                    {
+                        "platform": "android",
+                        "attempt": 2,
+                        "state": "reported",
+                        "artifacts": []
+                    }
+                ]
+            }))
+            .expect("parse QaRequest")
+        };
+        let req1 = make_req("req-1");
+        let req2 = make_req("req-2");
+        let art = req1.attempts[0].artifacts[0].clone();
+
+        pane.apply_requests_update(vec![req1.clone()]);
+        assert!(pane.select_attempt("req-1", QaPlatform::Android, 1));
+        pane.selected_artifact = Some(QaArtifactTarget {
+            request_id: "req-1".to_string(),
+            platform: QaPlatform::Android,
+            attempt: 1,
+            artifact: art.clone(),
+        });
+        pane.artifact_preview = Some(QaArtifactPreviewState::Loading);
+        assert!(pane.artifact_preview_matches_active(&req1));
+        assert!(!pane.artifact_preview_matches_active(&req2));
+
+        let gen_before = pane.artifact_fetch_gen;
+        assert!(pane.select_attempt("req-1", QaPlatform::Android, 2));
+        assert!(pane.selected_artifact.is_none());
+        assert!(pane.artifact_preview.is_none());
+        assert!(pane.artifact_fetch_gen > gen_before);
+        assert!(!pane.artifact_preview_matches_active(&req1));
+
+        pane.selected_artifact = Some(QaArtifactTarget {
+            request_id: "req-1".to_string(),
+            platform: QaPlatform::Android,
+            attempt: 2,
+            artifact: art,
+        });
+        pane.artifact_preview = Some(QaArtifactPreviewState::Loading);
+        assert_eq!(pane.artifact_preview_summary().as_deref(), Some("loading"));
+        assert!(pane.rendered_bounds_snapshot().is_empty());
+        assert!(
+            pane.rendered_click_if_in_bounds("missing", Bounds::default())
+                .is_none()
+        );
+        let gen_before_req = pane.artifact_fetch_gen;
+        pane.apply_requests_update(vec![req2]);
+        assert_eq!(pane.selected_request_id.as_deref(), Some("req-2"));
+        assert!(pane.selected_artifact.is_none());
+        assert!(pane.artifact_preview.is_none());
+        assert!(pane.artifact_preview_summary().is_none());
+        assert!(pane.artifact_fetch_gen > gen_before_req);
     }
 }

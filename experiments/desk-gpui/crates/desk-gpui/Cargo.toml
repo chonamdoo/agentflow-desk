@@ -32,6 +32,10 @@ name = "af_start_nav_real_server_journey"
 harness = false
 
 [[test]]
+name = "qa_commit_sha_and_artifact_journey"
+harness = false
+
+[[test]]
 name = "mention_bubble_layout"
 harness = false
 

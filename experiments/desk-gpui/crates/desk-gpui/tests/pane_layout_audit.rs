@@ -169,9 +169,10 @@ use desk_protocol::{
     McpMarketplaceHostKind, McpMarketplaceInstallView, McpMarketplaceRiskTier,
     McpMarketplaceTransport, McpMarketplaceTrustTier, McpServerSpec, ProfileIsolation,
     ProviderAccount, ProviderAccountAuthMode, ProviderAccountStatus, ProviderAccountWithStatus,
-    ProviderInfo, QaAttempt, QaJobState, QaPlatform, QaRequest, QaRequestState, RoomDetail,
-    RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary, ScheduleCalendarResponse,
-    ScheduleOccurrenceItem, ScheduleRoutineItem, ScheduleUpcomingItem, SessionWorkItem,
+    ProviderInfo, QaArtifact, QaAttempt, QaJobState, QaPlatform, QaRequest, QaRequestState,
+    RoomDetail, RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary,
+    ScheduleCalendarResponse, ScheduleOccurrenceItem, ScheduleRoutineItem, ScheduleUpcomingItem,
+    SessionWorkItem,
 };
 use gpui::{
     AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity, IntoElement,
@@ -193,7 +194,9 @@ use crate::diff_pane::{DiffPane, DiffPaneCallbacks, DiffScopeChoice, InspectorTa
 use crate::factory_incidents_pane::{FactoryIncidentsPane, FactoryIncidentsTab};
 use crate::features::qa::browser_backend::BrowserUpdate;
 use crate::features::qa::browser_panel::DiagnosticsTab;
-use crate::features::qa::pane::{QaPane, QaPaneCallbacks};
+use crate::features::qa::pane::{
+    QaArtifactPreviewState, QaArtifactTarget, QaPane, QaPaneCallbacks,
+};
 use crate::health_studio::{HealthStudioCallbacks, HealthStudioPane, HealthStudioTab};
 use crate::inbox_pane::{InboxItemView, InboxPane};
 use crate::mcp_marketplace_pane::{McpMarketplaceCallbacks, McpMarketplacePane};
@@ -4225,7 +4228,28 @@ fn measure_qa_marketplace_media_accounts_banners(
                     reason_code: None,
                     binding_chain: None,
                     result: None,
-                    artifacts: vec![],
+                    artifacts: vec![
+                        QaArtifact {
+                            artifact_id: "summary.json".to_string(),
+                            kind: "summary_json".to_string(),
+                            rel_path: "requests/qa-req-1/android/1/summary.json".to_string(),
+                            sha256: "abcdef012345".to_string(),
+                            bytes: 512,
+                            request_id: Some("qa-req-1".to_string()),
+                            platform: Some(QaPlatform::Android),
+                            attempt: Some(1),
+                        },
+                        QaArtifact {
+                            artifact_id: "launch-screen.png".to_string(),
+                            kind: "screenshot".to_string(),
+                            rel_path: "requests/qa-req-1/android/1/launch-screen.png".to_string(),
+                            sha256: "fedcba543210".to_string(),
+                            bytes: 4096,
+                            request_id: Some("qa-req-1".to_string()),
+                            platform: Some(QaPlatform::Android),
+                            attempt: Some(1),
+                        },
+                    ],
                 }],
                 is_af_run_done: false,
             }],
@@ -4233,7 +4257,7 @@ fn measure_qa_marketplace_media_accounts_banners(
         );
         pane
     });
-    let qa_outer = prepaint_entity_in_window(qa_pane, narrow_w, pane_h, window, cx);
+    let qa_outer = prepaint_entity_in_window(qa_pane.clone(), narrow_w, pane_h, window, cx);
     let qmap = qa_probe.lock().expect("qprobe").clone();
     let qa_card = qmap.get("qa-platform-card-0").copied().unwrap_or_default();
     println!(
@@ -4246,6 +4270,39 @@ fn measure_qa_marketplace_media_accounts_banners(
             "qa_pane {win_w}x{win_h}: platform card right {:.1} > outer right {:.1}",
             right_of(qa_card),
             right_of(qa_outer)
+        ));
+    }
+
+    qa_pane.update(cx, |pane, cx| {
+        pane.selected_artifact = Some(QaArtifactTarget {
+            request_id: "qa-req-1".to_string(),
+            platform: QaPlatform::Android,
+            attempt: 1,
+            artifact: QaArtifact {
+                artifact_id: "summary.json".to_string(),
+                kind: "summary_json".to_string(),
+                rel_path: "requests/qa-req-1/android/1/summary.json".to_string(),
+                sha256: "abcdef012345".to_string(),
+                bytes: 512,
+                request_id: Some("qa-req-1".to_string()),
+                platform: Some(QaPlatform::Android),
+                attempt: Some(1),
+            },
+        });
+        pane.artifact_preview = Some(QaArtifactPreviewState::Text {
+            content_type: "application/octet-stream".to_string(),
+            text: "{\n  \"status\": \"PASS\"\n}".to_string(),
+            bytes: 24,
+            truncated: false,
+        });
+        cx.notify();
+    });
+    let qa_preview_outer = prepaint_entity_in_window(qa_pane, narrow_w, pane_h, window, cx);
+    if right_of(qa_preview_outer) > narrow_w + EPS {
+        failures.push(format!(
+            "qa_pane {win_w}x{win_h}: artifact preview right {:.1} > outer {:.1}",
+            right_of(qa_preview_outer),
+            narrow_w
         ));
     }
 

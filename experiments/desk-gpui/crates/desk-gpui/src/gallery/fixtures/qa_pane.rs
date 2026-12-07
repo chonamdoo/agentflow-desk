@@ -51,7 +51,29 @@ fn pass_attempt(attempt: u32) -> Value {
             "installedSha256": "abcdef012345",
             "deviceName": "Pixel 8",
             "osVersion": "Android 15"
-        }
+        },
+        "artifacts": [
+            {
+                "artifactId": "summary.json",
+                "kind": "summary_json",
+                "relPath": format!("requests/req-qa-1/android/{attempt}/summary.json"),
+                "sha256": "abcdef012345",
+                "bytes": 512,
+                "requestId": "req-qa-1",
+                "platform": "android",
+                "attempt": attempt
+            },
+            {
+                "artifactId": "launch-screen.png",
+                "kind": "screenshot",
+                "relPath": format!("requests/req-qa-1/android/{attempt}/launch-screen.png"),
+                "sha256": "fedcba543210",
+                "bytes": 4096,
+                "requestId": "req-qa-1",
+                "platform": "android",
+                "attempt": attempt
+            }
+        ]
     })
 }
 
