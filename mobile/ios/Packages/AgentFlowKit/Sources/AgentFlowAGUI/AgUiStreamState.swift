@@ -532,7 +532,7 @@ public enum AgUiStateReducer {
             return
         }
         state.botChatRevision += 1
-        guard BotMessageMergePolicy.isFinal(message.phase),
+        guard BotMessageMergePolicy.isTerminalEvent(message),
               let messageId = BotMessageMergePolicy.normalizedId(message.messageId) else {
             return
         }

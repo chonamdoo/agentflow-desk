@@ -789,4 +789,349 @@ final class BotMessagePhasePolicyTests: XCTestCase {
             XCTAssertEqual(payload.contentRevision, 2)
         }
     }
+
+    func testA18RetractsDeletedTrailingPendingPairAlongsideOlderMessagesOnRefresh() {
+        let olderUser = BotChatMessage(
+            messageId: "m-old-u",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 1,
+            role: .user,
+            content: "이전 질문",
+            contentRevision: 1,
+            phase: .done,
+            isFinal: true
+        )
+        let olderDone = BotChatMessage(
+            messageId: "m-old-a",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 2,
+            role: .assistant,
+            content: "이전 완료 응답",
+            contentRevision: 1,
+            phase: .done,
+            isFinal: true
+        )
+        let deferredUser = BotChatMessage(
+            messageId: "m-defer-u",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 3,
+            role: .user,
+            content: "자동 루틴 실행",
+            contentRevision: 1,
+            phase: .done,
+            isFinal: true
+        )
+        let deferredPending = BotChatMessage(
+            messageId: "m-defer-a",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 4,
+            role: .assistant,
+            content: "생각 중…",
+            contentRevision: 0,
+            phase: .pending,
+            isFinal: false
+        )
+
+        let reducer = BotsReducer()
+        var state = reducer.reduce(state: BotsState(), intent: .selectBot("bot-1")).state
+        let initialLoad = reducer.reduce(state: state, intent: .loadBotMessages(botId: "bot-1"))
+        state = initialLoad.state
+        let gen1 = state.chatLoadGenerationByBotId["bot-1"]
+
+        state = reducer.reduce(
+            state: state,
+            intent: .botMessagesLoaded(
+                botId: "bot-1",
+                requestedConversationId: nil,
+                generation: gen1,
+                thread: BotChatThread(
+                    conversationId: "conv-1",
+                    messages: [olderUser, olderDone, deferredUser, deferredPending]
+                )
+            )
+        ).state
+        XCTAssertEqual(
+            state.chatMessagesByBotId["bot-1"]?.map(\.messageId),
+            ["m-old-u", "m-old-a", "m-defer-u", "m-defer-a"]
+        )
+
+        let refreshLoad = reducer.reduce(state: state, intent: .loadBotMessages(botId: "bot-1"))
+        state = refreshLoad.state
+        let gen2 = state.chatLoadGenerationByBotId["bot-1"]
+
+        state = reducer.reduce(
+            state: state,
+            intent: .botMessagesLoaded(
+                botId: "bot-1",
+                requestedConversationId: "conv-1",
+                generation: gen2,
+                thread: BotChatThread(
+                    conversationId: "conv-1",
+                    messages: [olderUser, olderDone]
+                )
+            )
+        ).state
+        XCTAssertEqual(state.chatMessagesByBotId["bot-1"]?.map(\.messageId), ["m-old-u", "m-old-a"])
+    }
+
+    func testA19PreservesOutOfWindowOlderCompletedAndNewerTurnsDuringRetraction() {
+        let archivedOlderPending = BotChatMessage(
+            messageId: "m-archived-p",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 1,
+            role: .assistant,
+            content: "구버전 창 밖 메시지",
+            contentRevision: 0,
+            phase: .pending,
+            isFinal: false
+        )
+        let windowDone = BotChatMessage(
+            messageId: "m-win-done",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 10,
+            role: .assistant,
+            content: "창 안의 완료 응답",
+            contentRevision: 1,
+            phase: .done,
+            isFinal: true
+        )
+        let deferredUser = BotChatMessage(
+            messageId: "m-defer-u",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 11,
+            role: .user,
+            content: "회수될 루틴 프롬프트",
+            contentRevision: 1,
+            phase: .done,
+            isFinal: true
+        )
+        let deferredPending = BotChatMessage(
+            messageId: "m-defer-a",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 12,
+            role: .assistant,
+            content: "생각 중…",
+            contentRevision: 0,
+            phase: .pending,
+            isFinal: false
+        )
+
+        let merged = BotMessageMergePolicy.applyPage(
+            activeBotId: "bot-1",
+            activeConversationId: "conv-1",
+            requestBotId: "bot-1",
+            requestConversationId: "conv-1",
+            response: BotChatThread(conversationId: "conv-1", messages: [windowDone]),
+            existingMessages: [archivedOlderPending, windowDone, deferredUser, deferredPending]
+        )
+        XCTAssertEqual(merged?.messages.map(\.messageId), ["m-archived-p", "m-win-done"])
+
+        let newerFollowupDone = BotChatMessage(
+            messageId: "m-new-done",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 13,
+            role: .assistant,
+            content: "로컬에 이미 도착한 신규 완료 응답",
+            contentRevision: 1,
+            phase: .done,
+            isFinal: true
+        )
+        let staleSkipped = BotMessageMergePolicy.applyPage(
+            activeBotId: "bot-1",
+            activeConversationId: "conv-1",
+            requestBotId: "bot-1",
+            requestConversationId: "conv-1",
+            response: BotChatThread(conversationId: "conv-1", messages: [windowDone]),
+            existingMessages: [windowDone, deferredUser, deferredPending, newerFollowupDone]
+        )
+        XCTAssertEqual(
+            staleSkipped?.messages.map(\.messageId),
+            ["m-win-done", "m-defer-u", "m-defer-a", "m-new-done"]
+        )
+
+        let survivingDoneFromOtherWindow = BotMessageMergePolicy.applyPage(
+            activeBotId: "bot-1",
+            activeConversationId: "conv-1",
+            requestBotId: "bot-1",
+            requestConversationId: "conv-1",
+            response: BotChatThread(
+                conversationId: "conv-1",
+                messages: [
+                    BotChatMessage(
+                        messageId: "m-other-conv",
+                        conversationId: "conv-other",
+                        botId: "bot-1",
+                        seq: 99,
+                        role: .assistant,
+                        content: "다른 대화",
+                        phase: .done,
+                        isFinal: true
+                    )
+                ]
+            ),
+            existingMessages: [windowDone, deferredUser, deferredPending]
+        )
+        XCTAssertEqual(
+            survivingDoneFromOtherWindow?.messages.map(\.messageId),
+            ["m-win-done", "m-defer-u", "m-defer-a"]
+        )
+
+        let middleRetractedNewerSurvives = BotMessageMergePolicy.applyPage(
+            activeBotId: "bot-1",
+            activeConversationId: "conv-1",
+            requestBotId: "bot-1",
+            requestConversationId: "conv-1",
+            response: BotChatThread(
+                conversationId: "conv-1",
+                messages: [windowDone, newerFollowupDone]
+            ),
+            existingMessages: [windowDone, deferredUser, deferredPending, newerFollowupDone]
+        )
+        XCTAssertEqual(
+            middleRetractedNewerSurvives?.messages.map(\.messageId),
+            ["m-win-done", "m-new-done"]
+        )
+
+        let missingNonPendingPass2 = BotChatMessage(
+            messageId: "m-pass2-missing",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 12,
+            role: .assistant,
+            content: "실행 중인 pass2",
+            contentRevision: 2,
+            phase: .pass2,
+            isFinal: false
+        )
+        let preservesNonPending = BotMessageMergePolicy.applyPage(
+            activeBotId: "bot-1",
+            activeConversationId: "conv-1",
+            requestBotId: "bot-1",
+            requestConversationId: "conv-1",
+            response: BotChatThread(conversationId: "conv-1", messages: [windowDone]),
+            existingMessages: [windowDone, missingNonPendingPass2]
+        )
+        XCTAssertEqual(
+            preservesNonPending?.messages.map(\.messageId),
+            ["m-win-done", "m-pass2-missing"]
+        )
+    }
+
+    func testA20RealtimePendingFinalRetractionEventReleasesStreamAndRefreshClearsRow() throws {
+        let olderDone = BotChatMessage(
+            messageId: "m-old",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 1,
+            role: .assistant,
+            content: "이전 응답",
+            contentRevision: 1,
+            phase: .done,
+            isFinal: true
+        )
+        let deferredUser = BotChatMessage(
+            messageId: "m-defer-u",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 2,
+            role: .user,
+            content: "루틴 실행",
+            contentRevision: 1,
+            phase: .done,
+            isFinal: true
+        )
+        let deferredPending = BotChatMessage(
+            messageId: "m-defer-a",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 3,
+            role: .assistant,
+            content: "생각 중…",
+            contentRevision: 0,
+            phase: .pending,
+            isFinal: false
+        )
+
+        var session = AgUiSessionState(
+            isRunning: false,
+            liveProgressLabel: "전원 상태 확인 중…",
+            liveProgressPhase: "pending",
+            activeConversationId: "conv-1",
+            activeStreamMessageId: "m-defer-a"
+        )
+        session = AgUiStateReducer.reconcileStream(
+            with: [olderDone, deferredUser, deferredPending],
+            conversationId: "conv-1",
+            in: session
+        )
+        XCTAssertEqual(session.activeChatMessageIds, ["m-defer-a"])
+        XCTAssertEqual(BotChatPollPolicy.activeMessageIds(in: [olderDone, deferredUser, deferredPending]), ["m-defer-a"])
+
+        let retractFrame = """
+        {
+          "seq": 2,
+          "type": "bot.chat.message",
+          "payload": {
+            "botId": "bot-1",
+            "conversationId": "conv-1",
+            "messageId": "m-defer-a",
+            "phase": "pending",
+            "isFinal": true,
+            "toolEvents": []
+          },
+          "ts": 4000
+        }
+        """
+        let events = DeskRealtimeFrameParser.parseAgUiEvents(from: Data(retractFrame.utf8))
+        XCTAssertEqual(events.count, 1)
+        session = AgUiStateReducer.apply(events[0], to: session)
+        XCTAssertEqual(session.botChatRevision, 1)
+        XCTAssertTrue(session.activeChatMessageIds.isEmpty)
+        XCTAssertNil(session.activeStreamMessageId)
+        XCTAssertNil(session.liveProgressLabel)
+        XCTAssertNotNil(session.lastTerminalBotChatMessage)
+
+        let merged = try XCTUnwrap(
+            BotMessageMergePolicy.applyPage(
+                activeBotId: "bot-1",
+                activeConversationId: "conv-1",
+                requestBotId: "bot-1",
+                requestConversationId: "conv-1",
+                response: BotChatThread(conversationId: "conv-1", messages: [olderDone]),
+                existingMessages: [olderDone, deferredUser, deferredPending],
+                activeStreamMessageId: "m-defer-a",
+                terminalEvent: session.lastTerminalBotChatMessage
+            )
+        )
+        XCTAssertEqual(merged.messages.map(\.messageId), ["m-old"])
+        XCTAssertTrue(merged.shouldReleaseActiveStream)
+        XCTAssertTrue(BotChatPollPolicy.activeMessageIds(in: merged.messages).isEmpty)
+
+        session = AgUiStateReducer.reconcileStream(
+            with: merged.messages,
+            conversationId: "conv-1",
+            in: session
+        )
+        XCTAssertTrue(session.activeChatMessageIds.isEmpty)
+        XCTAssertNil(session.activeStreamMessageId)
+
+        let soleTurnCleared = BotMessageMergePolicy.applyPage(
+            activeBotId: "bot-1",
+            activeConversationId: "conv-1",
+            requestBotId: "bot-1",
+            requestConversationId: "conv-1",
+            response: BotChatThread(conversationId: "conv-1", messages: []),
+            existingMessages: [deferredUser, deferredPending]
+        )
+        XCTAssertEqual(soleTurnCleared?.messages, [])
+    }
 }
