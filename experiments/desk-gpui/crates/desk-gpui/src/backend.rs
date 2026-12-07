@@ -14166,7 +14166,7 @@ Idle: 2
         };
 
         let todo = item_to_view(
-            &mk_record(Item::Other(json!({
+            &mk_record(Item::Other(serde_json::json!({
                 "id": "todo-1",
                 "type": "todo_list",
                 "items": [
@@ -14182,7 +14182,7 @@ Idle: 2
         assert_eq!(todo.body, "[✓] Inspect providers · [ ] Wire WorkingCard");
 
         let plan = item_to_view(
-            &mk_record(Item::Other(json!({
+            &mk_record(Item::Other(serde_json::json!({
                 "id": "plan-1",
                 "type": "plan",
                 "steps": [{ "text": "Parse CodexJsonl" }, { "text": "Update GPUI" }]
@@ -14195,7 +14195,7 @@ Idle: 2
         assert_eq!(plan.body, "Parse CodexJsonl · Update GPUI");
 
         let reasoning = item_to_view(
-            &mk_record(Item::Other(json!({
+            &mk_record(Item::Other(serde_json::json!({
                 "id": "reason-1",
                 "type": "reasoning",
                 "summary": "Comparing Codex item schemas"
@@ -14228,8 +14228,8 @@ Idle: 2
                 tool: None,
                 action: None,
                 changes: Some(vec![
-                    json!({ "path": "src/drivers.rs", "kind": "update" }),
-                    json!({ "path": "src/thread_pane.rs", "kind": "update" }),
+                    serde_json::json!({ "path": "src/drivers.rs", "kind": "update" }),
+                    serde_json::json!({ "path": "src/thread_pane.rs", "kind": "update" }),
                 ]),
             }))),
             None,

@@ -1,4 +1,3 @@
-gpui DELETE /api/bots/{param}/workflows/{param} | unguarded_capability:bots.workflow_definitions
 gpui DELETE /api/qa/browser/sessions/{param} | unguarded_capability:qa.headless_browser
 gpui GET /api/automations/upcoming | unguarded_capability:automations.upcoming
 gpui GET /api/oncall/repro-runs | unguarded_capability:oncall.repro
@@ -9,9 +8,7 @@ gpui GET /api/qa/mobile/devices | unguarded_capability:qa.mobile_tooling
 gpui GET /api/qa/mobile/devices/{param}/{param}/screenshot | unguarded_capability:qa.mobile_tooling
 gpui GET /api/voice/local | unguarded_capability:voice.local_stt
 gpui GET /api/voice/voices | unguarded_capability:voice.speech
-gpui PATCH /api/bots/{param}/workflows/{param} | unguarded_capability:bots.workflow_definitions
 gpui POST /api/bots/tickets/biometric-challenge | unguarded_capability:mobile.biometric
-gpui POST /api/bots/{param}/workflows/{param}/run | unguarded_capability:bots.workflow_definitions
 gpui POST /api/computer/permissions/open | unguarded_capability:bots.computer_control
 gpui POST /api/computer/permissions/reset | unguarded_capability:bots.computer_control
 gpui POST /api/images/test | unguarded_capability:images.connection_test
@@ -28,7 +25,6 @@ gpui POST /api/qa/mobile/devices/{param}/{param}/shutdown | unguarded_capability
 gpui POST /api/updates/install | unguarded_capability:app.self_update
 gpui POST /api/updates/restart | unguarded_capability:app.self_update
 gpui POST /api/updates/rollback | unguarded_capability:app.self_update
-web DELETE /api/bots/{param}/workflows/{param} | unguarded_capability:bots.workflow_definitions
 web DELETE /api/voice/local/models/{param} | unguarded_capability:voice.local_stt
 web GET /api/automations/templates | unguarded_capability:automations.templates
 web GET /api/automations/upcoming | unguarded_capability:automations.upcoming
@@ -39,9 +35,7 @@ web GET /api/providers/{param}/history | unguarded_capability:providers.history
 web GET /api/setup/claude-sdk | unguarded_capability:setup.claude_sdk
 web GET /api/voice/local | unguarded_capability:voice.local_stt
 web GET /api/voice/voices | unguarded_capability:voice.speech
-web PATCH /api/bots/{param}/workflows/{param} | unguarded_capability:bots.workflow_definitions
 web POST /api/bots/{param}/onboarding/first-chat/accept | unguarded_capability:bots.onboarding
-web POST /api/bots/{param}/workflows/{param}/run | unguarded_capability:bots.workflow_definitions
 web POST /api/images/test | unguarded_capability:images.connection_test
 web POST /api/oncall/repro-plan | unguarded_capability:oncall.repro
 web POST /api/oncall/repro-runs/{param}/decision | unguarded_capability:oncall.repro

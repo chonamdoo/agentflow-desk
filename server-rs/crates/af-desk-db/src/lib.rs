@@ -9,6 +9,7 @@ pub mod bot_skill_health;
 pub mod bot_skills_tone;
 pub mod bot_templates;
 pub mod bot_turn_context;
+pub mod bot_workflows;
 pub mod channel_pairings;
 pub mod channel_tickets;
 pub mod connectors;
