@@ -5971,7 +5971,8 @@ mod tests {
 
     #[tokio::test]
     async fn blocking_active_room_run_waits_for_completed_teardown_and_blocks_turn_active() {
-        let dir = std::env::temp_dir().join(format!("room-race-test-{}", af_desk_db::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("room-race-test-{}", af_desk_db::write::new_uuid()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("desk.db"), Some(&migrations)).expect("open db"));
