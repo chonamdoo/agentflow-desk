@@ -396,12 +396,11 @@ pub async fn handle_project_route(
         let settings = read_self_improvement_settings(&settings_raw);
         let pid_p = pid.clone();
         let pid_l = pid.clone();
-        let proposals = match run_db(ctx.db, move |db| db.list_self_improvement_proposals(&pid_p))
-            .await
-        {
-            Ok(v) => v,
-            Err(err) => return Some(db_error_response(err, &b1)),
-        };
+        let proposals =
+            match run_db(ctx.db, move |db| db.list_self_improvement_proposals(&pid_p)).await {
+                Ok(v) => v,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
         let lessons = match run_db(ctx.db, move |db| db.list_self_improvement_lessons(&pid_l)).await
         {
             Ok(v) => v,
@@ -519,11 +518,14 @@ pub async fn handle_project_route(
     {
         let pid_d = pid.clone();
         let lid = lesson_id.to_string();
-        let forgotten =
-            match run_db(ctx.db, move |db| db.forget_self_improvement_lesson(&pid_d, &lid)).await {
-                Ok(v) => v,
-                Err(err) => return Some(db_error_response(err, &b1)),
-            };
+        let forgotten = match run_db(ctx.db, move |db| {
+            db.forget_self_improvement_lesson(&pid_d, &lid)
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true, "lessonId": lesson_id, "forgotten": forgotten }),
@@ -627,37 +629,37 @@ fn extract_review_lessons_from_retro(report: &AfRetroReport) -> Vec<(String, Str
     let active_review = has_review_signals(report);
     let mut lessons = Vec::new();
     for rec in &report.recommendations {
-        if (active_review || is_review_recommendation(rec))
+        if is_review_recommendation(rec)
             && let Some(entry) = format_review_lesson(rec)
         {
             lessons.push(entry);
         }
     }
     if active_review && lessons.is_empty() {
-        if report.review.request_changes > 0 || report.review.rework_renders > 0 {
+        let has_rework = report.review.request_changes > 0
+            || report.review.rework_renders > 0
+            || report
+                .runs
+                .iter()
+                .any(|run| run.review_request_changes > 0 || run.rework_renders > 0);
+        if has_rework {
             lessons.push((
-                format!(
-                    "리뷰 수정 요청 {}건·재작업 {}건이 발생했습니다. 제출 전 변경 범위와 계약을 먼저 검증하세요.",
-                    report.review.request_changes, report.review.rework_renders
-                ),
+                "리뷰 수정 요청·재작업이 반복되었습니다. 제출 전 변경 범위와 계약을 먼저 검증하세요."
+                    .to_string(),
                 "retro:review_rework".to_string(),
             ));
         }
         if report.review.ungrounded_findings > 0 || report.review.partial_or_failed_coverage > 0 {
             lessons.push((
-                format!(
-                    "근거 미확인({}) 또는 부분 커버리지({}) 리뷰 지적이 발생했습니다. 전체 diff 확인 후 제출하세요.",
-                    report.review.ungrounded_findings, report.review.partial_or_failed_coverage
-                ),
+                "근거 미확인 또는 부분 커버리지 리뷰 지적이 발생했습니다. 전체 diff 확인 후 제출하세요."
+                    .to_string(),
                 "retro:review_coverage".to_string(),
             ));
         }
         if report.review.limit_reached > 0 {
             lessons.push((
-                format!(
-                    "리뷰 라운드 상한 도달 {}건이 발생했습니다. 리뷰 전 자체 점검으로 라운드를 줄이세요.",
-                    report.review.limit_reached
-                ),
+                "리뷰 라운드 상한 도달이 발생했습니다. 리뷰 전 자체 점검으로 라운드를 줄이세요."
+                    .to_string(),
                 "retro:review_limit".to_string(),
             ));
         }
@@ -704,8 +706,8 @@ fn map_arch_proposals_to_values(items: &[ArchRuleProposal]) -> Vec<Value> {
 
 fn load_repo_arch_config(
     repo_path: &Path,
+    fallback_config: Option<af_arch_lint::schema::ArchRulesConfig>,
 ) -> Result<af_arch_lint::schema::ArchRulesConfig, String> {
-    let plan = build_bootstrap_plan(repo_path)?;
     let rules_path = repo_path.join(".agent-flow/arch-rules.toml");
     if rules_path.is_file() {
         let raw = fs::read_to_string(&rules_path)
@@ -713,8 +715,10 @@ fn load_repo_arch_config(
         let parsed = parse_rules_toml(&raw)?;
         validate_config(&parsed).map_err(|e| e.to_string())?;
         Ok(parsed)
+    } else if let Some(config) = fallback_config {
+        Ok(config)
     } else {
-        Ok(plan.config)
+        Ok(build_bootstrap_plan(repo_path)?.config)
     }
 }
 
@@ -730,7 +734,7 @@ async fn run_local_refresh_fallback(
     let repo_path = PathBuf::from(project_path);
     let local_proposals = if repo_path.join(".git").exists() {
         tokio::task::spawn_blocking(move || {
-            let config = load_repo_arch_config(&repo_path).ok()?;
+            let config = load_repo_arch_config(&repo_path, None).ok()?;
             let backtest = run_backtest(
                 &repo_path,
                 &config,
@@ -754,6 +758,7 @@ async fn run_local_refresh_fallback(
         Vec::new()
     };
 
+    let projection_proposals = local_proposals.clone();
     let pid_prop = project_id.to_string();
     let proposals = if local_proposals.is_empty() {
         match run_db(ctx.db, move |db| {
@@ -801,7 +806,7 @@ async fn run_local_refresh_fallback(
                 "fallbackReason": fallback_reason,
                 "readOnly": true,
                 "llmCallsUsed": 0,
-                "proposals": [],
+                "proposals": projection_proposals,
             },
             "proposals": proposals,
             "lessons": lessons,
@@ -1014,7 +1019,10 @@ async fn handle_proposal_patch(
         }
     };
 
-    let lesson = body.get("lesson").and_then(Value::as_str).map(ToString::to_string);
+    let lesson = body
+        .get("lesson")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
     let remove_when = body
         .get("removeWhen")
         .and_then(Value::as_str)
@@ -1157,10 +1165,9 @@ async fn handle_project_arch_proposals(
         "auto_apply",
         "write_files",
     ];
-    let auto_apply_requested = apply_keys.iter().any(|key| {
-        body.get(*key)
-            .is_some_and(is_non_false_write_request_value)
-    });
+    let auto_apply_requested = apply_keys
+        .iter()
+        .any(|key| body.get(*key).is_some_and(is_non_false_write_request_value));
     if auto_apply_requested {
         return ctx.err(
             StatusCode::FORBIDDEN,
@@ -1260,7 +1267,7 @@ async fn handle_project_arch_proposals(
             validate_config(&parsed).map_err(|e| e.to_string())?;
             parsed
         } else {
-            load_repo_arch_config(&repo_path)?
+            load_repo_arch_config(&repo_path, Some(plan.config))?
         };
 
         let backtest = run_backtest(
@@ -1295,7 +1302,11 @@ async fn handle_project_arch_proposals(
 
     let persisted = if proposal_values.is_empty() {
         let pid_list = project_id.to_string();
-        match run_db(ctx.db, move |db| db.list_self_improvement_proposals(&pid_list)).await {
+        match run_db(ctx.db, move |db| {
+            db.list_self_improvement_proposals(&pid_list)
+        })
+        .await
+        {
             Ok(v) => v,
             Err(err) => return db_error_response(err, &b1),
         }
@@ -1334,7 +1345,9 @@ fn is_non_false_write_request_value(val: &Value) -> bool {
     match val {
         Value::Null => false,
         Value::Bool(b) => *b,
-        Value::Number(n) => n.as_i64() != Some(0) && n.as_u64() != Some(0) && n.as_f64() != Some(0.0),
+        Value::Number(n) => {
+            n.as_i64() != Some(0) && n.as_u64() != Some(0) && n.as_f64() != Some(0.0)
+        }
         Value::String(s) => {
             let norm = s.trim().to_ascii_lowercase();
             !norm.is_empty() && norm != "false" && norm != "0" && norm != "no"

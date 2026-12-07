@@ -959,6 +959,22 @@ fn sample_review_findings_retro_report() -> Value {
     report["runs"][0]["rework_renders"] = json!(1);
     report["recommendations"] = json!([
         {
+            "code": "auth_scope_leak",
+            "severity": "high",
+            "category": "security",
+            "targetSurface": "auth",
+            "evidence": "Token leaked in log",
+            "action": "Harden non-review security boundary"
+        },
+        {
+            "code": "verify_flaky_gate",
+            "severity": "medium",
+            "category": "verify",
+            "targetSurface": "gates",
+            "evidence": "2 flaky runs",
+            "action": "Stabilize non-review verify fixture"
+        },
+        {
             "code": "review_contract_drift",
             "severity": "high",
             "category": "review",
@@ -967,6 +983,24 @@ fn sample_review_findings_retro_report() -> Value {
             "action": "Verify contract fields before review without api_key=sk-proj-9876543210abcdef"
         }
     ]);
+    report
+}
+
+fn sample_per_run_rework_only_report(rework_count: u64) -> Value {
+    let mut report = sample_retro_report();
+    report["review"] = json!({
+        "total": 2,
+        "approve": 2,
+        "request_changes": 0,
+        "unavailable": 0,
+        "rework_renders": 0,
+        "ungrounded_findings": 0,
+        "partial_or_failed_coverage": 0,
+        "limit_reached": 0,
+        "max_request_changes_per_run": 0
+    });
+    report["runs"][0]["review_request_changes"] = json!(rework_count);
+    report["runs"][0]["rework_renders"] = json!(rework_count);
     report
 }
 
@@ -1073,6 +1107,9 @@ async fn capture_review_lessons_automatically_records_redacted_lessons_and_respe
     assert!(!persisted_lessons.is_empty());
 
     let serialized_lessons = serde_json::to_string(&persisted_lessons).expect("serialize");
+    assert_eq!(persisted_lessons.len(), 1);
+    assert!(!serialized_lessons.contains("Harden non-review security boundary"));
+    assert!(!serialized_lessons.contains("Stabilize non-review verify fixture"));
     assert!(!serialized_lessons.contains("autoSecret1234567890"));
     assert!(!serialized_lessons.contains("sk-proj-9876543210abcdef"));
     assert!(serialized_lessons.contains("[REDACTED]"));
@@ -1104,6 +1141,56 @@ async fn capture_review_lessons_automatically_records_redacted_lessons_and_respe
             .expect("lessons")
             .iter()
             .all(|l| l["id"] != lesson_id)
+    );
+
+    let (st_fb_1, fb_1) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/refresh"),
+        Some(json!({ "retro": sample_per_run_rework_only_report(2) })),
+    )
+    .await;
+    assert_eq!(st_fb_1, StatusCode::OK);
+    let fb_lessons_1 = fb_1["lessons"].as_array().expect("fallback lessons");
+    assert_eq!(fb_lessons_1.len(), 1);
+    assert_eq!(fb_lessons_1[0]["sourceRef"], "retro:review_rework");
+    let fb_lesson_id = fb_lessons_1[0]["id"].as_str().expect("id").to_string();
+
+    let (st_fb_2, fb_2) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/refresh"),
+        Some(json!({ "retro": sample_per_run_rework_only_report(3) })),
+    )
+    .await;
+    assert_eq!(st_fb_2, StatusCode::OK);
+    let fb_lessons_2 = fb_2["lessons"].as_array().expect("fallback lessons");
+    assert_eq!(fb_lessons_2.len(), 1);
+    assert_eq!(fb_lessons_2[0]["id"], fb_lesson_id);
+
+    let (st_forget_fb, _) = http_req(
+        port,
+        Method::DELETE,
+        &format!("/api/projects/{project_id}/self-improvement/lessons/{fb_lesson_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_forget_fb, StatusCode::OK);
+
+    let (st_fb_3, fb_3) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/refresh"),
+        Some(json!({ "retro": sample_per_run_rework_only_report(4) })),
+    )
+    .await;
+    assert_eq!(st_fb_3, StatusCode::OK);
+    assert_eq!(
+        fb_3["lessons"]
+            .as_array()
+            .expect("lessons after forget")
+            .len(),
+        0
     );
 
     handle.shutdown().await;
@@ -1257,6 +1344,16 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
         .expect("project id")
         .to_string();
 
+    let (st_omitted_missing, omitted_missing) = http_req(
+        no_af_port,
+        Method::POST,
+        &format!("/api/projects/{pid2}/self-improvement/refresh"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_omitted_missing, StatusCode::BAD_GATEWAY);
+    assert_eq!(omitted_missing["error"]["code"], "tools_lock_missing");
+
     let (st_missing_retro, missing_retro) = http_req(
         no_af_port,
         Method::POST,
@@ -1301,7 +1398,143 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
     assert_eq!(st_invalid_mode, StatusCode::BAD_REQUEST);
     assert_eq!(invalid_mode["error"]["code"], "invalid_refresh_mode");
 
+    let (st_non_str_mode, non_str_mode) = http_req(
+        no_af_port,
+        Method::POST,
+        &format!("/api/projects/{pid2}/self-improvement/refresh"),
+        Some(json!({ "mode": 123 })),
+    )
+    .await;
+    assert_eq!(st_non_str_mode, StatusCode::BAD_REQUEST);
+    assert_eq!(non_str_mode["error"]["code"], "invalid_refresh_mode");
+
     drop(no_af_srv);
+
+    let fail_af_root = unique_temp_dir("fail-af-root");
+    let fail_af_data = fail_af_root.join("data");
+    let fail_af_lock = fail_af_root.join("lock");
+    let fail_af_home = fail_af_root.join("home");
+    let fail_af_repo = fail_af_root.join("git-repo");
+    fs::create_dir_all(&fail_af_data).expect("fail-af data dir");
+    fs::create_dir_all(&fail_af_lock).expect("fail-af lock dir");
+    fs::create_dir_all(&fail_af_home).expect("fail-af home dir");
+    fs::create_dir_all(&fail_af_repo).expect("fail-af repo dir");
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&fail_af_repo)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    fs::create_dir_all(fail_af_repo.join(".agent-flow")).expect("create .agent-flow");
+    fs::write(
+        fail_af_repo.join(".agent-flow/arch-rules.toml"),
+        "schema_version = \"af-arch-rules/1\"\n\n[repo]\ndefault_branch = \"main\"\nbaseline_file = \".agent-flow/arch-baseline.json\"\nexclude_globs = []\n\n[[rules]]\nid = \"shadow-no-legacy-hack\"\nkind = \"diff_token_ratchet\"\nmode = \"shadow\"\nenabled = true\ntokens = [\"LEGACY_HACK\"]\nnet_delta = false\norigin = \"test\"\nmax_dismissal_rate = 0.25\nmin_eval_samples = 10\n",
+    )
+    .expect("write rules");
+    fs::write(fail_af_repo.join("lib.rs"), "pub fn ok() -> i32 { 1 }\n").expect("write");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "feat: initial"]);
+    fs::write(
+        fail_af_repo.join("lib.rs"),
+        "pub fn bad() -> i32 { LEGACY_HACK }\n",
+    )
+    .expect("write");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "feat: add hack"]);
+    fs::write(fail_af_repo.join("lib.rs"), "pub fn ok() -> i32 { 2 }\n").expect("write");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "fix: remove hack"]);
+
+    fs::write(
+        fail_af_data.join("settings.json"),
+        serde_json::to_string(&json!({
+            "providers": { "disabled": ["claude", "codex", "cursor", "gemini"] },
+            "selfImprovement": {
+                "enabled": true,
+                "captureReviewLessons": true,
+                "proposalMode": "draft_only"
+            }
+        }))
+        .expect("serialize"),
+    )
+    .expect("write settings");
+
+    let failing_af = fail_af_root.join("failing-af.sh");
+    fs::write(&failing_af, "#!/bin/sh\necho 'retro broken' >&2\nexit 2\n")
+        .expect("write failing af");
+    fs::set_permissions(&failing_af, fs::Permissions::from_mode(0o755)).expect("chmod failing af");
+
+    let fail_af_srv = spawn_isolated_server(
+        &fail_af_root,
+        &fail_af_data,
+        &fail_af_lock,
+        &fail_af_home,
+        Some(&failing_af),
+    )
+    .await;
+    let fail_af_port = fail_af_srv.port;
+
+    let (st_p3, created_p3) = http_req(
+        fail_af_port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Fail AF & Local Git Backtest",
+            "path": fail_af_repo.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_p3, StatusCode::CREATED);
+    let pid3 = created_p3["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st_auto_err, auto_err) = http_req(
+        fail_af_port,
+        Method::POST,
+        &format!("/api/projects/{pid3}/self-improvement/refresh"),
+        Some(json!({ "mode": "auto" })),
+    )
+    .await;
+    assert_eq!(st_auto_err, StatusCode::BAD_GATEWAY);
+    assert_eq!(auto_err["error"]["code"], "af_retro_failed");
+
+    let (st_local_git, local_git) = http_req(
+        fail_af_port,
+        Method::POST,
+        &format!("/api/projects/{pid3}/self-improvement/refresh"),
+        Some(json!({ "mode": "local" })),
+    )
+    .await;
+    assert_eq!(st_local_git, StatusCode::OK);
+    assert_eq!(local_git["projection"]["provenance"], "local");
+    assert!(
+        !local_git["proposals"]
+            .as_array()
+            .expect("proposals")
+            .is_empty()
+    );
+    assert!(
+        !local_git["projection"]["proposals"]
+            .as_array()
+            .expect("projection proposals")
+            .is_empty()
+    );
+
+    drop(fail_af_srv);
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&no_af_root);
+    let _ = fs::remove_dir_all(&fail_af_root);
 }
