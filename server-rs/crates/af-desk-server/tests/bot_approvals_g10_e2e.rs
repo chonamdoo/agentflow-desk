@@ -658,8 +658,9 @@ async fn g10_bot_approvals_cards_send_preview_deny_and_needs_you_question_option
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{ro_auth}");
-    let ro_token = ro_auth["accessToken"]
+    let ro_token = ro_auth["sessionToken"]
         .as_str()
+        .or_else(|| ro_auth["accessToken"].as_str())
         .or_else(|| ro_auth["token"].as_str())
         .expect("ro token");
     let (st, ro_denied) = send_raw(
