@@ -7702,6 +7702,37 @@ fn resolve_session_auto_retry_delays(state: &Batch3State) -> Vec<Duration> {
     })
 }
 
+fn is_eligible_for_usage_limit_retry(
+    d: &DeskDb,
+    sid: &str,
+    failed_tid: &str,
+) -> Result<bool, DbError> {
+    let session = d.get_session(sid)?;
+    if session.archived_at.is_some() || session.status != "idle" {
+        return Ok(false);
+    }
+    let turns = d.list_turns(sid)?;
+    if turns
+        .last()
+        .is_none_or(|t| t.id != failed_tid || t.status != "failed")
+    {
+        return Ok(false);
+    }
+    let consecutive = turns
+        .iter()
+        .rev()
+        .take_while(|t| {
+            t.status == "failed"
+                && t.error
+                    .as_ref()
+                    .and_then(|v| v.get("code"))
+                    .and_then(Value::as_str)
+                    == Some("usage_limit_reached")
+        })
+        .count();
+    Ok(consecutive <= 3)
+}
+
 async fn maybe_schedule_usage_limit_auto_retry(
     db: &Arc<DeskDb>,
     state: &Arc<Batch3State>,
@@ -7720,64 +7751,38 @@ async fn maybe_schedule_usage_limit_auto_retry(
     let Ok(parsed_reset) = chrono::DateTime::parse_from_rfc3339(raw_reset) else {
         return;
     };
-    let reset_utc = parsed_reset.with_timezone(&chrono::Utc);
-    let now = chrono::Utc::now();
+    let (reset_utc, now) = (parsed_reset.with_timezone(&chrono::Utc), chrono::Utc::now());
     let delta = reset_utc.signed_duration_since(now);
     if delta < chrono::TimeDelta::seconds(-5) || delta > chrono::TimeDelta::days(8) {
         return;
     }
     let delay = match resolve_session_auto_retry_delays_override(state) {
-        Some(delays) => {
-            let Some(first) = delays.first().copied() else {
-                return;
-            };
-            first
-        }
-        None => {
-            let target = reset_utc + chrono::TimeDelta::minutes(1);
-            target
-                .signed_duration_since(now)
-                .to_std()
-                .unwrap_or(Duration::ZERO)
-        }
+        Some(delays) => match delays.first().copied() {
+            Some(first) => first,
+            None => return,
+        },
+        None => (reset_utc + chrono::TimeDelta::minutes(1))
+            .signed_duration_since(now)
+            .to_std()
+            .unwrap_or(Duration::ZERO),
     };
-    let sid_check = session_id.to_string();
-    let failed_tid_check = failed_turn_id.to_string();
-    let eligible = run_db(db, move |d| {
-        let session = d.get_session(&sid_check)?;
-        if session.archived_at.is_some() || session.status != "idle" {
-            return Ok(false);
-        }
-        let turns = d.list_turns(&sid_check)?;
-        if turns.last().is_none_or(|t| t.id != failed_tid_check) {
-            return Ok(false);
-        }
-        let consecutive_limits = turns
-            .iter()
-            .rev()
-            .take_while(|t| {
-                t.status == "failed"
-                    && t.error
-                        .as_ref()
-                        .and_then(|val| val.get("code"))
-                        .and_then(Value::as_str)
-                        == Some("usage_limit_reached")
-            })
-            .count();
-        Ok(consecutive_limits <= 3)
+    let (sid_check, tid_check) = (session_id.to_string(), failed_turn_id.to_string());
+    if !run_db(db, move |d| {
+        is_eligible_for_usage_limit_retry(d, &sid_check, &tid_check)
     })
     .await
-    .unwrap_or(false);
-    if !eligible {
+    .unwrap_or(false)
+    {
         return;
     }
     let epoch = state.current_session_limit_retry_epoch(session_id);
-    let db_c = Arc::clone(db);
-    let state_c = Arc::clone(state);
-    let realtime_c = Arc::clone(realtime);
-    let data_dir_c = data_dir.to_path_buf();
-    let sid_c = session_id.to_string();
-    let failed_tid_c = failed_turn_id.to_string();
+    let (db_c, state_c, realtime_c, data_dir_c) = (
+        Arc::clone(db),
+        Arc::clone(state),
+        Arc::clone(realtime),
+        data_dir.to_path_buf(),
+    );
+    let (sid_c, failed_tid_c) = (session_id.to_string(), failed_turn_id.to_string());
     let mut shutdown_rx = state
         .shutdown_rx
         .lock()
@@ -7788,56 +7793,38 @@ async fn maybe_schedule_usage_limit_auto_retry(
         tokio::pin!(sleeper);
         let cancelled = loop {
             match shutdown_rx.as_mut() {
-                Some(rx) => {
-                    tokio::select! {
-                        biased;
-                        res = rx.changed() => {
-                            if res.is_err() || *rx.borrow() {
-                                break true;
-                            }
-                        }
-                        _ = &mut sleeper => break false,
-                    }
-                }
+                Some(rx) => tokio::select! {
+                    biased;
+                    res = rx.changed() => if res.is_err() || *rx.borrow() { break true; },
+                    _ = &mut sleeper => break false,
+                },
                 None => {
                     sleeper.await;
                     break false;
                 }
             }
         };
-        if cancelled || state_c.current_session_limit_retry_epoch(&sid_c) != epoch {
-            return;
-        }
-        if !read_sessions_settings(&read_settings_json(&data_dir_c)).auto_retry {
+        if cancelled
+            || state_c.current_session_limit_retry_epoch(&sid_c) != epoch
+            || !read_sessions_settings(&read_settings_json(&data_dir_c)).auto_retry
+        {
             return;
         }
         let session_lock = state_c.session_lock(&sid_c);
         let _guard = session_lock.lock().await;
-        if state_c.current_session_limit_retry_epoch(&sid_c) != epoch {
-            return;
-        }
-        let has_active = state_c
-            .active_turns
-            .lock()
-            .is_ok_and(|g| g.contains_key(&sid_c));
-        if has_active {
+        if state_c.current_session_limit_retry_epoch(&sid_c) != epoch
+            || state_c
+                .active_turns
+                .lock()
+                .is_ok_and(|g| g.contains_key(&sid_c))
+        {
             return;
         }
         let retry_prompt =
             "Previous turn stopped (usage limit reached); continue where you left off.".to_string();
-        let prompt_c = retry_prompt.clone();
-        let sid_db = sid_c.clone();
-        let failed_tid_db = failed_tid_c.clone();
-        let prepared = run_db(&db_c, move |d| {
-            let session = d.get_session(&sid_db)?;
-            if session.archived_at.is_some() || session.status != "idle" {
-                return Ok(None);
-            }
-            let turns = d.list_turns(&sid_db)?;
-            if turns
-                .last()
-                .is_none_or(|t| t.id != failed_tid_db || t.status != "failed")
-            {
+        let (prompt_c, sid_db, tid_db) = (retry_prompt.clone(), sid_c.clone(), failed_tid_c);
+        let Ok(Some((refreshed, thread_id, turn_id))) = run_db(&db_c, move |d| {
+            if !is_eligible_for_usage_limit_retry(d, &sid_db, &tid_db)? {
                 return Ok(None);
             }
             let val =
@@ -7846,20 +7833,12 @@ async fn maybe_schedule_usage_limit_auto_retry(
                 return Ok(None);
             }
             let refreshed = d.get_session(&sid_db)?;
-            let thread_id = val
-                .get("threadId")
-                .and_then(Value::as_str)
-                .unwrap_or(&sid_db)
-                .to_string();
-            let turn_id = val
-                .get("turnId")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
+            let thread_id = val["threadId"].as_str().unwrap_or(&sid_db).to_string();
+            let turn_id = val["turnId"].as_str().unwrap_or_default().to_string();
             Ok(Some((refreshed, thread_id, turn_id)))
         })
-        .await;
-        let Ok(Some((refreshed, thread_id, turn_id))) = prepared else {
+        .await
+        else {
             return;
         };
         sync_db_events_and_notify(&db_c, &realtime_c).await;
