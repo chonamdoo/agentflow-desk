@@ -235,20 +235,38 @@ fn seed_real_pairings_and_verify_501(
             })
             .expect("pending pairing id");
 
-        let tickets_err = client
+        let created_ticket = client
+            .create_channel_ticket(&desk_protocol::CreateChannelTicketRequest {
+                record_id: confirmed_id.clone(),
+                provider: "slack".to_string(),
+                channel_id: "C_JOURNEY".to_string(),
+                project: "proj-journey".to_string(),
+                run: "run-journey".to_string(),
+                action_key: "approve-deploy".to_string(),
+                op: "approve".to_string(),
+                choice_index: None,
+            })
+            .await
+            .expect("real server should create channel action ticket");
+        assert!(created_ticket.ok);
+        let tickets_list = client
             .list_channel_tickets()
             .await
-            .expect_err("real server should reject /api/channels/tickets as unavailable");
-        assert!(
-            matches!(
-                tickets_err,
-                DeskError::HttpStatus {
-                    status: 501 | 503,
-                    ..
-                }
-            ),
-            "expected 501/503 from /api/channels/tickets, got {tickets_err:?}"
-        );
+            .expect("real server should list channel action tickets");
+        assert_eq!(tickets_list.tickets.len(), 1);
+        let ingress = client
+            .get_channel_ingress()
+            .await
+            .expect("real server should return channel ingress");
+        assert!(ingress.ok);
+        assert!(ingress.webhook_ingress.is_some());
+        assert!(!ingress.email_approval_enabled);
+        let status = client
+            .get_channel_status()
+            .await
+            .expect("real server should return channel status");
+        assert!(status.ok);
+        assert!(status.webhook_ingress.is_some());
 
         SeededServerState {
             client,
@@ -487,10 +505,10 @@ fn main() {
                     assert_eq!(view.pending_pairings().len(), 1, "expected 1 pending pairing");
                     assert_eq!(view.pending_pairings()[0].effective_id(), pending_id);
                     assert_eq!(view.ticket_record_id_text(), confirmed_id);
-                    assert!(view.tickets().is_empty(), "expected empty tickets");
+                    assert_eq!(view.tickets().len(), 1, "expected 1 created ticket");
                     assert!(
-                        matches!(view.tickets_load_state(), TicketsLoadState::Unavailable(_)),
-                        "expected TicketsLoadState::Unavailable, got {:?}",
+                        matches!(view.tickets_load_state(), TicketsLoadState::Loaded),
+                        "expected TicketsLoadState::Loaded, got {:?}",
                         view.tickets_load_state()
                     );
                 })
@@ -550,7 +568,7 @@ fn main() {
                     assert_eq!(view.pending_pairings().len(), 1);
                     assert!(matches!(
                         view.tickets_load_state(),
-                        TicketsLoadState::Unavailable(_)
+                        TicketsLoadState::Loaded
                     ));
                 })
                 .expect("assert second reload_all state");

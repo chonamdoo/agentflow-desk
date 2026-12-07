@@ -6,6 +6,7 @@ pub mod bot_policy;
 pub mod bot_skill_health;
 pub mod bot_turn_context;
 pub mod channel_pairings;
+pub mod channel_tickets;
 pub mod connectors;
 pub mod doctor_probe;
 pub mod factory;
@@ -56,6 +57,10 @@ pub use channel_pairings::{
     MAX_CONFIRM_ATTEMPTS, MAX_PAIRING_TOKEN_TTL_MS, MAX_PENDING_PAIRING_TTL_MS,
     MIN_PAIRING_TOKEN_TTL_MS, MIN_PENDING_PAIRING_TTL_MS, PairedChannelRecord,
     PendingChannelPairingRecord, ct_eq_hex_64,
+};
+pub use channel_tickets::{
+    BotActionTicketRecord, ChannelActionTicketRecord, CreateChannelTicketInput,
+    DEFAULT_BOT_TICKET_TTL_MS, DEFAULT_CHANNEL_TICKET_TTL_MS, IssueBotActionTicketInput,
 };
 pub use connectors::{
     CONNECTOR_STATES, CONNECTOR_TRANSPORT_MODES, ClaimOutboundSendInput, ConnectorRuntimePatch,

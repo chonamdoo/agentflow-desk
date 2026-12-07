@@ -1,4 +1,4 @@
-use super::{Capability, Row, Verb, available, not_built, route};
+use super::{Capability, Row, Verb, available, route};
 
 pub(super) const ROWS: &[Row] = &[
     Row {
@@ -13,7 +13,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Any, "/api/channels/connectors/*/test"),
             route(Verb::Any, "/api/channels/connectors/*/webhook"),
         ],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::ConnectorsRuntime,

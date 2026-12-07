@@ -1,5 +1,6 @@
 pub mod bots_platform;
 pub mod channels_connectors;
+pub mod channels_ops;
 pub mod connectors_runtime;
 pub mod qa_summary_turn;
 pub mod sessions_inbox_orch;
@@ -67,6 +68,7 @@ pub struct Batch3State {
     pub vault: Mutex<Option<Arc<crate::vault::ServerVault>>>,
     pub oauth_sessions:
         Mutex<HashMap<String, crate::routes_batch3::connectors_runtime::PendingOAuthSession>>,
+    pub ticket_hmac_key: std::sync::OnceLock<[u8; 32]>,
     #[cfg(any(test, feature = "test-support"))]
     pub connector_egress_overrides: Mutex<HashMap<String, std::net::SocketAddr>>,
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
@@ -235,6 +237,21 @@ impl Batch3State {
 
     pub fn vault(&self) -> Option<Arc<crate::vault::ServerVault>> {
         self.vault.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    pub fn ticket_hmac_key(&self) -> [u8; 32] {
+        *self.ticket_hmac_key.get_or_init(|| {
+            let mut key = [0u8; 32];
+            if getrandom::fill(&mut key).is_err() {
+                let mut h = sha2::Sha256::new();
+                use sha2::Digest as _;
+                h.update(af_desk_db::write::now_millis().to_le_bytes());
+                h.update(std::process::id().to_le_bytes());
+                let digest = h.finalize();
+                key.copy_from_slice(&digest[..32]);
+            }
+            key
+        })
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -799,6 +816,15 @@ pub async fn try_handle_batch3(
     decoded_path: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
+    try_handle_batch3_with_headers(method, decoded_path, None, ctx).await
+}
+
+pub async fn try_handle_batch3_with_headers(
+    method: &Method,
+    decoded_path: &str,
+    headers: Option<&http::HeaderMap>,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
     let trimmed = decoded_path.strip_prefix("/api")?;
 
     if trimmed == "/schedules/calendar" {
@@ -826,11 +852,12 @@ pub async fn try_handle_batch3(
         return bots_platform::handle(method, trimmed, ctx).await;
     }
     if trimmed.starts_with("/channels")
-        || trimmed.starts_with("/webhooks")
+        || trimmed == "/webhooks"
+        || trimmed.starts_with("/webhooks/")
         || trimmed == "/connectors"
         || trimmed.starts_with("/connectors/")
     {
-        return channels_connectors::handle(method, trimmed, ctx).await;
+        return channels_connectors::handle_with_headers(method, trimmed, headers, ctx).await;
     }
     if trimmed.starts_with("/projects/")
         && trimmed.contains("/self-improvement")
