@@ -7005,6 +7005,32 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                         })
                         .await;
                     }
+                    let observed_for_empty = output
+                        .usage
+                        .as_ref()
+                        .and_then(|u| normalize_optional_model(u.model.as_deref()));
+                    let empty_telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
+                        provider: provider.id(),
+                        account_id: resolved_account_id.as_deref(),
+                        status: "failed",
+                        error_code: Some("empty_cli_response"),
+                        model_requested: model_requested.as_deref(),
+                        model_executed: model_executed.as_deref(),
+                        model_observed: observed_for_empty.as_deref(),
+                        downgraded: model_downgrade_origin.is_some(),
+                        limit_scope: None,
+                        attempted_models: &attempted_models,
+                    });
+                    let sid_empty = session.id.clone();
+                    let _ = run_db(&db, move |d| {
+                        d.append_event(
+                            Some(&sid_empty),
+                            "provider.model_telemetry",
+                            &empty_telemetry,
+                        )?;
+                        Ok(())
+                    })
+                    .await;
                     fail_turn_and_notify(
                         &db,
                         &realtime,

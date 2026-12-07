@@ -140,10 +140,12 @@ pub fn is_window_unexpired_limited(window: &RateLimitWindowRecord, now_ms: i64) 
     {
         return dt.timestamp_millis() > now_ms;
     }
-    window.window_id == "account"
-        && DateTime::parse_from_rfc3339(window.observed_at.trim()).is_ok_and(|obs| {
-            now_ms.saturating_sub(obs.timestamp_millis()) <= ACCOUNT_LIMIT_FALLBACK_TTL_MS
-        })
+    matches!(
+        window.window_id.as_str(),
+        "account" | "weekly-opus" | "weekly-sonnet"
+    ) && DateTime::parse_from_rfc3339(window.observed_at.trim()).is_ok_and(|obs| {
+        now_ms.saturating_sub(obs.timestamp_millis()) <= ACCOUNT_LIMIT_FALLBACK_TTL_MS
+    })
 }
 
 pub fn is_account_rate_limited(
@@ -1454,6 +1456,44 @@ mod tests {
             ),
             now_ms
         ));
+        for scoped_win in ["weekly-opus", "weekly-sonnet"] {
+            assert!(is_window_unexpired_limited(
+                &mk_window(
+                    "claude",
+                    "acc-c1",
+                    scoped_win,
+                    "limited",
+                    None,
+                    "2026-12-06T11:50:00Z",
+                    false,
+                ),
+                now_ms
+            ));
+            assert!(is_window_unexpired_limited(
+                &mk_window(
+                    "claude",
+                    "acc-c1",
+                    scoped_win,
+                    "limited",
+                    Some("next Monday"),
+                    "2026-12-06T11:50:00Z",
+                    false,
+                ),
+                now_ms
+            ));
+            assert!(!is_window_unexpired_limited(
+                &mk_window(
+                    "claude",
+                    "acc-c1",
+                    scoped_win,
+                    "limited",
+                    None,
+                    "2026-12-06T11:44:59Z",
+                    false,
+                ),
+                now_ms
+            ));
+        }
 
         let windows = vec![
             mk_window(
