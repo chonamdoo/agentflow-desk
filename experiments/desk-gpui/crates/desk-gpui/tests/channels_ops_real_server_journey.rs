@@ -1,0 +1,571 @@
+#![forbid(unsafe_code)]
+
+#[path = "../src/channels_ops_view.rs"]
+mod channels_ops_view;
+#[path = "../src/composer.rs"]
+mod composer;
+#[path = "../src/icons.rs"]
+mod icons;
+#[path = "../src/ime.rs"]
+mod ime;
+#[path = "../src/theme.rs"]
+mod theme;
+
+use std::cell::RefCell;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use desk_protocol::{
+    ConfirmChannelPairingBody, DeskClient, DeskConfig, DeskError, RequestChannelPairingBody,
+};
+use gpui::{
+    AnyWindowHandle, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity,
+    IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions,
+    canvas, div, point, px, size,
+};
+use serde_json::Value;
+
+use crate::channels_ops_view::{ChannelsOpsTab, ChannelsOpsView, TicketsLoadState};
+use crate::theme::{ThemeMode, ThemePalette, space};
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn shutdown(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn resolve_desk_server_bin() -> PathBuf {
+    if let Some(bin) = std::env::var_os("AF_DESK_SERVER_BIN").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(bin);
+        assert!(
+            path.is_file(),
+            "AF_DESK_SERVER_BIN does not point to an existing file: {}",
+            path.display()
+        );
+        return path;
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let server_manifest = manifest_dir.join("../../../../server-rs/Cargo.toml");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("../../../../server-rs/target"));
+    let candidate = target_dir.join("debug/af-desk-server");
+    if candidate.is_file() {
+        return candidate;
+    }
+
+    let status = Command::new("cargo")
+        .args(["build", "--locked", "--manifest-path"])
+        .arg(&server_manifest)
+        .args(["-p", "af-desk-server", "--bin", "af-desk-server"])
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .status()
+        .expect("invoke cargo build for af-desk-server");
+    assert!(status.success(), "cargo build af-desk-server failed");
+    assert!(
+        candidate.is_file(),
+        "af-desk-server binary missing after build: {}",
+        candidate.display()
+    );
+    candidate
+}
+
+fn start_isolated_desk_server(
+    root: &Path,
+    data_dir: &Path,
+    fake_host_home: &Path,
+    token: &str,
+) -> (String, ChildGuard) {
+    let bin = resolve_desk_server_bin();
+    let lock_dir = root.join("lock");
+    std::fs::create_dir_all(&lock_dir).expect("create lock_dir");
+    let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../server-rs/crates/af-desk-db/migrations");
+    assert!(
+        migrations_dir.is_dir(),
+        "migrations_dir missing: {}",
+        migrations_dir.display()
+    );
+    let mut child = Command::new(bin)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--lock-home",
+            lock_dir.to_str().expect("lock_dir utf8"),
+            "--data-dir",
+            data_dir.to_str().expect("data_dir utf8"),
+            "--migrations-dir",
+            migrations_dir.to_str().expect("migrations_dir utf8"),
+        ])
+        .env("AFDESK_TOKEN", token)
+        .env("AFDESK_HOME", root)
+        .env("AF_DESK_HOME", root)
+        .env("HOME", fake_host_home)
+        .env_remove("AGY_HOME")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn af-desk-server");
+    let stdout = child.stdout.take().expect("capture af-desk-server stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .expect("read af-desk-server ready line");
+    assert!(
+        n > 0,
+        "af-desk-server exited before emitting ready JSON line"
+    );
+    let ready: Value = serde_json::from_str(line.trim()).expect("parse ready JSON line");
+    assert_eq!(ready["ready"], true, "unexpected ready JSON: {ready}");
+    let url = ready["url"]
+        .as_str()
+        .expect("ready url missing")
+        .to_string();
+    (url, ChildGuard(Some(child)))
+}
+
+struct SeededServerState {
+    client: DeskClient,
+    confirmed_id: String,
+    pending_id: String,
+}
+
+fn seed_real_pairings_and_verify_501(
+    rt: &tokio::runtime::Runtime,
+    base_url: &str,
+    token: &str,
+) -> SeededServerState {
+    rt.block_on(async {
+        let health = DeskClient::probe_health(base_url)
+            .await
+            .expect("probe_health");
+        assert!(health.ok, "af-desk-server health not ok: {health:?}");
+
+        let client = DeskClient::new(DeskConfig::new(base_url, token).expect("DeskConfig"))
+            .expect("DeskClient");
+
+        let req_confirmed = client
+            .request_channel_pairing(&RequestChannelPairingBody {
+                provider: "telegram".to_string(),
+                sender_id: "tg_journey_ops_1".to_string(),
+                display_name: "Journey Ops Phone".to_string(),
+                requested_scopes: vec!["board:read".to_string(), "action:approve".to_string()],
+                allowed_projects: vec!["proj-journey".to_string()],
+            })
+            .await
+            .expect("request confirmed pairing");
+        let confirmed_id = req_confirmed
+            .id
+            .clone()
+            .or_else(|| {
+                req_confirmed
+                    .pending
+                    .as_ref()
+                    .map(|p| p.effective_id().to_string())
+            })
+            .expect("confirmed pairing id");
+        let code = req_confirmed
+            .confirmation_code
+            .clone()
+            .expect("confirmation code");
+        let confirm_resp = client
+            .confirm_channel_pairing(&ConfirmChannelPairingBody {
+                id: confirmed_id.clone(),
+                pairing_id: confirmed_id.clone(),
+                confirmation_code: code,
+                confirmed_human: true,
+            })
+            .await
+            .expect("confirm channel pairing");
+        assert!(confirm_resp.ok, "confirm response not ok: {confirm_resp:?}");
+        let confirmed_id = confirm_resp
+            .record
+            .as_ref()
+            .map(|r| r.effective_id().to_string())
+            .or_else(|| confirm_resp.id.clone())
+            .unwrap_or(confirmed_id);
+
+        let req_pending = client
+            .request_channel_pairing(&RequestChannelPairingBody {
+                provider: "slack".to_string(),
+                sender_id: "U_JOURNEY_PEND".to_string(),
+                display_name: "Journey Pending Reviewer".to_string(),
+                requested_scopes: vec!["board:read".to_string()],
+                allowed_projects: Vec::new(),
+            })
+            .await
+            .expect("request pending pairing");
+        let pending_id = req_pending
+            .id
+            .clone()
+            .or_else(|| {
+                req_pending
+                    .pending
+                    .as_ref()
+                    .map(|p| p.effective_id().to_string())
+            })
+            .expect("pending pairing id");
+
+        let tickets_err = client
+            .list_channel_tickets()
+            .await
+            .expect_err("real server should reject /api/channels/tickets as unavailable");
+        assert!(
+            matches!(
+                tickets_err,
+                DeskError::HttpStatus {
+                    status: 501 | 503,
+                    ..
+                }
+            ),
+            "expected 501/503 from /api/channels/tickets, got {tickets_err:?}"
+        );
+
+        SeededServerState {
+            client,
+            confirmed_id,
+            pending_id,
+        }
+    })
+}
+
+fn measure_rendered_view(
+    view: &Entity<ChannelsOpsView>,
+    tab: ChannelsOpsTab,
+    mode: ThemeMode,
+    pane_w: f32,
+    pane_h: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let palette = ThemePalette::for_mode(mode);
+    let body = view.update(cx, |v, cx| {
+        v.theme_mode = mode;
+        v.set_active_tab(tab, cx);
+        div()
+            .w_full()
+            .px(px(space::S6U))
+            .py(px(space::legacy::PX22))
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(v.render_tab_contents(palette, window, cx))
+    });
+
+    let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+    let children_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> = Rc::new(RefCell::new(Vec::new()));
+    let outer_cap = Rc::clone(&outer_slot);
+    let children_cap = Rc::clone(&children_slot);
+
+    let measured = div()
+        .w(px(pane_w))
+        .on_children_prepainted(move |children, _, _| {
+            *children_cap.borrow_mut() = children.to_vec();
+        })
+        .child(body);
+    let mut root = div()
+        .w(px(pane_w))
+        .h(px(pane_h))
+        .overflow_hidden()
+        .on_children_prepainted(move |children, _, _| {
+            if let Some(first) = children.first().copied() {
+                *outer_cap.borrow_mut() = Some(first);
+            }
+        })
+        .child(measured)
+        .into_any_element();
+
+    let available = size(
+        AvailableSpace::Definite(px(pane_w)),
+        AvailableSpace::Definite(px(pane_h)),
+    );
+    root.prepaint_as_root(point(px(0.0), px(0.0)), available, window, cx);
+
+    let outer = outer_slot
+        .borrow()
+        .expect("expected outer bounds for prepainted ChannelsOpsView");
+    let children = children_slot.borrow();
+    assert!(
+        f32::from(outer.size.width) > 0.0 && f32::from(outer.size.height) > 0.0,
+        "collapsed bounds for {tab:?}/{mode:?}: {outer:?}"
+    );
+    assert!(
+        !children.is_empty(),
+        "expected rendered children for {tab:?}/{mode:?}"
+    );
+    assert!(
+        f32::from(outer.right()) <= pane_w + 1.5,
+        "horizontal overflow for {tab:?}/{mode:?}: right={} > {pane_w}",
+        f32::from(outer.right())
+    );
+}
+
+struct JourneyRoot {
+    ops_view: Entity<ChannelsOpsView>,
+    measure_requested: Arc<AtomicBool>,
+    measure_done: Arc<AtomicBool>,
+}
+
+impl Render for JourneyRoot {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let ops_view = self.ops_view.clone();
+        let req = Arc::clone(&self.measure_requested);
+        let done = Arc::clone(&self.measure_done);
+        canvas(
+            move |_bounds, window, cx| {
+                if req.load(Ordering::Acquire) && !done.load(Ordering::Acquire) {
+                    for (w, h) in [(900.0_f32, 640.0_f32), (1280.0_f32, 800.0_f32)] {
+                        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                            measure_rendered_view(
+                                &ops_view,
+                                ChannelsOpsTab::Pairings,
+                                mode,
+                                w,
+                                h,
+                                window,
+                                cx,
+                            );
+                            measure_rendered_view(
+                                &ops_view,
+                                ChannelsOpsTab::Tickets,
+                                mode,
+                                w,
+                                h,
+                                window,
+                                cx,
+                            );
+                            measure_rendered_view(
+                                &ops_view,
+                                ChannelsOpsTab::Inbound,
+                                mode,
+                                w,
+                                h,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    done.store(true, Ordering::Release);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .size_full()
+    }
+}
+
+fn main() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "af-channels-ops-journey-{}-{nanos}",
+        std::process::id()
+    ));
+    let data_dir = root.join("data");
+    let fake_host_home = root.join("fake-host-home");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+    std::fs::create_dir_all(&fake_host_home).expect("create fake_host_home");
+
+    let tmp_guard = Arc::new(Mutex::new(Some(TempDirGuard(root.clone()))));
+    let token = "channels-ops-real-server-token-0123456789abcdef";
+    let (base_url, server_guard) =
+        start_isolated_desk_server(&root, &data_dir, &fake_host_home, token);
+    let server_guard = Arc::new(Mutex::new(Some(server_guard)));
+    let panic_server_guard = Arc::clone(&server_guard);
+    let panic_tmp_guard = Arc::clone(&tmp_guard);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut guard) = panic_server_guard.lock() {
+            drop(guard.take());
+        }
+        if let Ok(mut guard) = panic_tmp_guard.lock() {
+            drop(guard.take());
+        }
+        default_hook(info);
+        std::process::exit(1);
+    }));
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    let seeded = seed_real_pairings_and_verify_501(&runtime, &base_url, token);
+    let client_for_revoke = seeded.client.clone();
+    let client_slot = Arc::new(Mutex::new(Some(seeded.client)));
+    let confirmed_id = seeded.confirmed_id;
+    let pending_id = seeded.pending_id;
+
+    Application::new().run(move |cx: &mut App| {
+        let ops_view = cx.new(ChannelsOpsView::new);
+        let measure_requested = Arc::new(AtomicBool::new(false));
+        let measure_done = Arc::new(AtomicBool::new(false));
+        let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
+        let win_ops_view = ops_view.clone();
+        let win_req = Arc::clone(&measure_requested);
+        let win_done = Arc::clone(&measure_done);
+        let win = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|_| JourneyRoot {
+                        ops_view: win_ops_view,
+                        measure_requested: win_req,
+                        measure_done: win_done,
+                    })
+                },
+            )
+            .expect("open hidden window");
+
+        let rt_for_view = Arc::clone(&runtime);
+        let slot_for_view = Arc::clone(&client_slot);
+        ops_view.update(cx, |view, cx| {
+            view.set_backend_context(slot_for_view, rt_for_view, cx);
+        });
+
+        let server_guard_exit = Arc::clone(&server_guard);
+        let tmp_guard_exit = Arc::clone(&tmp_guard);
+        let runtime_revoke = Arc::clone(&runtime);
+
+        cx.spawn(async move |cx| {
+            let started = Instant::now();
+            loop {
+                let done = ops_view
+                    .read_with(cx, |view, _| !view.loading)
+                    .expect("read ops_view loading");
+                if done {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "ChannelsOpsView::reload_all did not settle within 10s"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+
+            ops_view
+                .read_with(cx, |view, _| {
+                    assert!(
+                        view.error_message().is_none(),
+                        "unexpected error_message on 501 tickets reload: {:?}",
+                        view.error_message()
+                    );
+                    assert_eq!(view.pairings().len(), 1, "expected 1 confirmed pairing");
+                    assert_eq!(view.pairings()[0].effective_id(), confirmed_id);
+                    assert_eq!(view.pending_pairings().len(), 1, "expected 1 pending pairing");
+                    assert_eq!(view.pending_pairings()[0].effective_id(), pending_id);
+                    assert_eq!(view.ticket_record_id_text(), confirmed_id);
+                    assert!(view.tickets().is_empty(), "expected empty tickets");
+                    assert!(
+                        matches!(view.tickets_load_state(), TicketsLoadState::Unavailable(_)),
+                        "expected TicketsLoadState::Unavailable, got {:?}",
+                        view.tickets_load_state()
+                    );
+                })
+                .expect("assert initial reload_all state");
+
+            let any_win: AnyWindowHandle = win.into();
+            measure_requested.store(true, Ordering::Release);
+            any_win
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .expect("trigger draw pass for Pairings + Tickets + Inbound tabs");
+
+            assert!(
+                measure_done.load(Ordering::Acquire),
+                "JourneyRoot prepaint measurement did not run during window.draw"
+            );
+
+            runtime_revoke.block_on(async {
+                let revoked = client_for_revoke
+                    .delete_channel_pairing(&confirmed_id)
+                    .await
+                    .expect("revoke confirmed pairing");
+                assert!(revoked.ok, "delete_channel_pairing not ok: {revoked:?}");
+            });
+
+            ops_view
+                .update(cx, |view, cx| {
+                    view.reload_all(cx);
+                })
+                .expect("trigger second reload_all");
+
+            let started_second = Instant::now();
+            loop {
+                let done = ops_view
+                    .read_with(cx, |view, _| !view.loading)
+                    .expect("read ops_view loading");
+                if done {
+                    break;
+                }
+                assert!(
+                    started_second.elapsed() < Duration::from_secs(10),
+                    "second ChannelsOpsView::reload_all did not settle within 10s"
+                );
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+
+            ops_view
+                .read_with(cx, |view, _| {
+                    assert!(
+                        view.error_message().is_none(),
+                        "unexpected error_message after second reload: {:?}",
+                        view.error_message()
+                    );
+                    assert_eq!(view.pairings().len(), 1, "revoked pairing remains listed as revoked");
+                    assert!(view.pairings()[0].is_revoked(), "expected pairing to be marked revoked");
+                    assert_eq!(view.pending_pairings().len(), 1);
+                    assert!(matches!(
+                        view.tickets_load_state(),
+                        TicketsLoadState::Unavailable(_)
+                    ));
+                })
+                .expect("assert second reload_all state");
+
+            if let Ok(mut guard) = server_guard_exit.lock() {
+                drop(guard.take());
+            }
+            if let Ok(mut guard) = tmp_guard_exit.lock() {
+                drop(guard.take());
+            }
+            println!(
+                "channels_ops_real_server_journey: PASSED confirmed={confirmed_id} pending={pending_id}"
+            );
+            std::process::exit(0);
+        })
+        .detach();
+    });
+}
