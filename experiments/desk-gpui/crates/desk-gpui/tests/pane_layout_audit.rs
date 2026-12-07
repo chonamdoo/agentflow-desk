@@ -9,6 +9,8 @@ mod automations_pane;
 mod banners;
 #[path = "../src/bot_avatars.rs"]
 mod bot_avatars;
+#[path = "../src/bot_genui_skills_view.rs"]
+mod bot_genui_skills_view;
 #[path = "../src/bots_pane.rs"]
 mod bots_pane;
 #[path = "../src/channels_ops_view.rs"]

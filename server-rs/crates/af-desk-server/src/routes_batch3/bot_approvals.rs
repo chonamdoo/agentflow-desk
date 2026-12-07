@@ -256,14 +256,19 @@ async fn handle_deny_approval(
     let actor = actor_or_default(ctx);
 
     let res = run_db(ctx.db, move |db| {
-        db.deny_bot_approval(&DenyBotApprovalInput {
+        let out = db.deny_bot_approval(&DenyBotApprovalInput {
             bot_id: bot_id.as_deref(),
             approval_id: &approval_id,
             expected_payload_sha256: expected_sha.as_deref(),
             expected_policy_epoch: expected_epoch,
             actor: &actor,
             reason: reason.as_deref(),
-        })
+        })?;
+        db.mark_genui_submission_cancelled_for_approval(
+            bot_id.as_deref().unwrap_or(""),
+            &approval_id,
+        )?;
+        Ok(out)
     })
     .await;
 

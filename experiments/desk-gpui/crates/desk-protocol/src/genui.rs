@@ -114,6 +114,19 @@ where
     })
 }
 
+fn opt_scalar_or_null_as_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(match raw {
+        Some(Value::String(s)) if !s.is_empty() => Some(s),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        Some(Value::Bool(b)) => Some(b.to_string()),
+        _ => None,
+    })
+}
+
 fn deserialize_optional_timestamp_ms<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
 where
     D: Deserializer<'de>,
@@ -1632,7 +1645,7 @@ pub struct GenUiSubmitResponse {
     pub payload_sha256: Option<String>,
     #[serde(default)]
     pub policy_epoch: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_scalar_or_null_as_string")]
     pub expires_at: Option<String>,
 }
 
