@@ -184,15 +184,34 @@ final class SurfaceMapperTests: XCTestCase {
 
     func testIncidentsRoomsDevicesAndAfActDecode() throws {
         let incidents = try decode(IncidentsOverviewDTO.self, """
-        {"drafts":[{"draft_id":"drf_1","contract_id":"ctr_a","reason_code":"cleanup_timeout","status":"linked_issue","owner_repo":"core","unique_occurrence_count":12}],
+        {"drafts":[{"draft_id":"drf_1","contract_id":"ctr_a","reason_code":"cleanup_timeout","status":"linked_issue","owner_repo":"core","unique_occurrence_count":12,"linked_issue":"https://github.com/org/repo/issues/99"}],
          "privateDrafts":[{"draft_id":"drf_2","contract_id":"ctr_b","reason_code":"secret_in_log","status":"draft","owner_repo":"desk","unique_occurrence_count":1}],
-         "unobserved":[{"occurrence_id":"o"}],"envOnly":[]}
+         "unobserved":[{"occurrence_id":"o"}],"envOnly":[],"publishSupported":true}
         """)
         let overview = SurfaceMapper.incidents(incidents)
         XCTAssertEqual(overview.sharedDrafts.first?.statusLabelKo, "이슈 연결")
+        XCTAssertEqual(overview.sharedDrafts.first?.ownerRepoLabel, "agentflow-core")
+        XCTAssertEqual(overview.sharedDrafts.first?.linkedIssue, "https://github.com/org/repo/issues/99")
         XCTAssertEqual(overview.sharedDrafts.first?.occurrenceCount, 12)
         XCTAssertEqual(overview.privateDrafts.first?.isPrivate, true)
+        XCTAssertEqual(overview.privateDrafts.first?.ownerRepoLabel, "agentflow-desk")
         XCTAssertEqual(overview.unobservedCount, 1)
+        XCTAssertTrue(overview.publishSupported)
+
+        let emptyStore = try decode(IncidentsOverviewDTO.self, #"{"incidents":[],"drafts":{}}"#)
+        let emptyOverview = SurfaceMapper.incidents(emptyStore)
+        XCTAssertTrue(emptyOverview.sharedDrafts.isEmpty)
+        XCTAssertTrue(emptyOverview.privateDrafts.isEmpty)
+        XCTAssertFalse(emptyOverview.publishSupported)
+
+        let dictStore = try decode(IncidentsOverviewDTO.self, """
+        {"incidents":[],"drafts":{"drf_9":{"id":"drf_9","title":"daemon_crash","action":"investigating","data":{"ownerRepo":"both","uniqueOccurrenceCount":3}}}}
+        """)
+        let dictOverview = SurfaceMapper.incidents(dictStore)
+        XCTAssertEqual(dictOverview.sharedDrafts.first?.id, "drf_9")
+        XCTAssertEqual(dictOverview.sharedDrafts.first?.ownerRepoLabel, "agentflow-core · desk")
+        XCTAssertEqual(dictOverview.sharedDrafts.first?.statusLabelKo, "조사 중")
+        XCTAssertEqual(dictOverview.sharedDrafts.first?.occurrenceCount, 3)
 
         let devices = try decode(MobileDevicesDTO.self, """
         {"devices":[{"id":"d1","label":"iPhone","scope":"mobile:standard","last_seen_at":"2026-11-26T00:00:00.000Z","is_current":true}],
