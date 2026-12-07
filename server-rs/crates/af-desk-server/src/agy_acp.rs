@@ -895,7 +895,7 @@ fn extract_acp_tool_call_paths(tool_call: &Value) -> Vec<PathBuf> {
     out
 }
 
-fn permission_outcome_for_policy_with_context(
+pub fn permission_outcome_for_policy_with_context(
     profile: ToolProfile,
     policy: TurnPermissionPolicy,
     params: &Value,
@@ -1013,6 +1013,26 @@ fn permission_outcome_for_policy_with_context(
             return select_permission(params, kinds);
         }
         return select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE);
+    }
+    if policy == TurnPermissionPolicy::Supervised
+        && profile != ToolProfile::NoTools
+        && !is_interaction
+        && has_tool_call_id
+        && kind == "read"
+    {
+        let fallback_cwd = Path::new("/");
+        let base_cwd = cwd.unwrap_or(fallback_cwd);
+        let target_paths = extract_acp_tool_call_paths(tool_call);
+        if !target_paths.is_empty()
+            && target_paths.iter().all(|target| {
+                (cwd.is_some() || target.is_absolute())
+                    && readable_dirs
+                        .iter()
+                        .any(|dir| path_is_within_root(target, dir, base_cwd))
+            })
+        {
+            return select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE);
+        }
     }
     if is_interaction {
         return json!({ "outcome": "cancelled" });
@@ -1787,6 +1807,43 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         })
     }
 
+    fn is_readable_dir_read_permission(&self, params: &Value) -> bool {
+        if self.tool_profile == ToolProfile::NoTools
+            || self.permission_policy == TurnPermissionPolicy::UnattendedReject
+            || !self.capture_updates
+            || !self.matches_active_session(params)
+            || self.readable_dirs.is_empty()
+        {
+            return false;
+        }
+        let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+        if is_interaction_tool_call(tool_call) {
+            return false;
+        }
+        let has_tool_call_id = tool_call
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty());
+        let kind = tool_call
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !has_tool_call_id || kind != "read" {
+            return false;
+        }
+        let fallback_cwd = Path::new("/");
+        let base_cwd = self.cwd.as_deref().unwrap_or(fallback_cwd);
+        let target_paths = extract_acp_tool_call_paths(tool_call);
+        !target_paths.is_empty()
+            && target_paths.iter().all(|target| {
+                (self.cwd.is_some() || target.is_absolute())
+                    && self
+                        .readable_dirs
+                        .iter()
+                        .any(|dir| path_is_within_root(target, dir, base_cwd))
+            })
+    }
+
     fn build_session_mcp_fields(&self, init: &Value) -> Result<Value, AcpFailure> {
         let mut servers = Vec::new();
         let mut eager = Vec::new();
@@ -1922,6 +1979,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             && !self.is_readonly_mcp_permission(params)
             && !self.is_session_work_items_mcp_permission(params)
             && !self.is_skill_mcp_permission(params)
+            && !self.is_readable_dir_read_permission(params)
         {
             self.record_evidence(|ev| {
                 ev.permission_requests = ev.permission_requests.saturating_add(1);
@@ -1994,6 +2052,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     || self.is_readonly_mcp_permission(params)
                     || self.is_session_work_items_mcp_permission(params)
                     || self.is_skill_mcp_permission(params)
+                    || self.is_readable_dir_read_permission(params)
                 {
                     select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
                 } else {
@@ -8222,5 +8281,158 @@ done
                 "case {session_id}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn readonly_and_supervised_allow_read_in_readable_dirs_and_reject_edit_write() {
+        let root =
+            std::env::temp_dir().join(format!("agy-staged-skills-perm-{}", uuid::Uuid::new_v4()));
+        let ws_dir = root.join("workspace");
+        let skills_dir = root.join("data/skills-readonly/coding-and-review-principles@1.1.0");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&ws_dir).expect("ws dir");
+        std::fs::create_dir_all(&skills_dir).expect("skills dir");
+        std::fs::create_dir_all(&outside_dir).expect("outside dir");
+        let staged_skill = skills_dir.join("SKILL.md");
+        let outside_file = outside_dir.join("secret.txt");
+        std::fs::write(&staged_skill, "# skill").expect("write staged");
+        std::fs::write(&outside_file, "secret").expect("write outside");
+
+        let skills_root = root.join("data/skills-readonly");
+        let options = json!([
+            { "optionId": "allow", "kind": "allow_once" },
+            { "optionId": "reject", "kind": "reject_once" }
+        ]);
+        let make_req = |kind: &str, path: &Path| {
+            json!({
+                "sessionId": "acp-staged-1",
+                "toolCall": {
+                    "toolCallId": format!("tc-{kind}"),
+                    "kind": kind,
+                    "rawInput": { "path": path.display().to_string() }
+                },
+                "options": options
+            })
+        };
+
+        for (profile, policy) in [
+            (
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+            ),
+            (ToolProfile::WriteWorker, TurnPermissionPolicy::Supervised),
+        ] {
+            let read_outcome = permission_outcome_for_policy_with_context(
+                profile,
+                policy,
+                &make_req("read", &staged_skill),
+                Some(&ws_dir),
+                std::slice::from_ref(&skills_root),
+                false,
+                false,
+            );
+            assert_eq!(
+                read_outcome["optionId"], "allow",
+                "{policy:?} must allow read under readable_dirs"
+            );
+
+            let outside_outcome = permission_outcome_for_policy_with_context(
+                profile,
+                policy,
+                &make_req("read", &outside_file),
+                Some(&ws_dir),
+                std::slice::from_ref(&skills_root),
+                false,
+                false,
+            );
+            assert_eq!(
+                outside_outcome["optionId"], "reject",
+                "{policy:?} must reject read outside readable_dirs"
+            );
+
+            for write_kind in ["edit", "write"] {
+                let write_outcome = permission_outcome_for_policy_with_context(
+                    profile,
+                    policy,
+                    &make_req(write_kind, &staged_skill),
+                    Some(&ws_dir),
+                    std::slice::from_ref(&skills_root),
+                    false,
+                    false,
+                );
+                assert_eq!(
+                    write_outcome["optionId"], "reject",
+                    "{policy:?} must reject {write_kind} under readable_dirs"
+                );
+            }
+
+            let mut state = TurnState::new(
+                profile,
+                UsageSnapshotSink::default(),
+                Duration::from_secs(10),
+                |_| {},
+            );
+            state.permission_policy = policy;
+            state.session_id = Some("acp-staged-1".to_string());
+            state.capture_updates = true;
+            state.cwd = Some(ws_dir.clone());
+            state.readable_dirs = vec![skills_root.clone()];
+
+            let async_read: Value = serde_json::from_str(
+                &state
+                    .answer_request_async(
+                        &json!(1),
+                        "session/request_permission",
+                        &make_req("read", &staged_skill),
+                    )
+                    .await,
+            )
+            .expect("json");
+            assert_eq!(
+                async_read["result"]["outcome"]["optionId"], "allow",
+                "{policy:?} async request_permission must allow read under readable_dirs"
+            );
+
+            for write_kind in ["edit", "write"] {
+                let async_write: Value = serde_json::from_str(
+                    &state
+                        .answer_request_async(
+                            &json!(2),
+                            "session/request_permission",
+                            &make_req(write_kind, &staged_skill),
+                        )
+                        .await,
+                )
+                .expect("json");
+                assert_eq!(
+                    async_write["result"]["outcome"]["optionId"], "reject",
+                    "{policy:?} async request_permission must reject {write_kind}"
+                );
+            }
+        }
+
+        for (blocked_profile, blocked_policy) in [
+            (ToolProfile::NoTools, TurnPermissionPolicy::ReadOnly),
+            (
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::UnattendedReject,
+            ),
+        ] {
+            let blocked_read = permission_outcome_for_policy_with_context(
+                blocked_profile,
+                blocked_policy,
+                &make_req("read", &staged_skill),
+                Some(&ws_dir),
+                std::slice::from_ref(&skills_root),
+                false,
+                false,
+            );
+            assert_eq!(
+                blocked_read["optionId"], "reject",
+                "{blocked_profile:?}/{blocked_policy:?} must reject read under readable_dirs"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
