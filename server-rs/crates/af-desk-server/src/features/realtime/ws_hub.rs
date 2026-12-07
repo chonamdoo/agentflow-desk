@@ -132,7 +132,9 @@ pub async fn serve_socket(
     let mut ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
     match path.as_str() {
         "/ws" => run_main_ws(&mut ws, db, realtime, server_version).await,
-        "/ws/pty" => super::pty_session::run_pty_ws(&mut ws, db, raw_query, data_dir).await,
+        "/ws/pty" => {
+            super::pty_session::run_pty_ws(&mut ws, db, realtime, raw_query, data_dir).await
+        }
         "/ws/browser" => run_browser_relay_ws(&mut ws, realtime, false).await,
         "/ws/browser-host" => run_browser_relay_ws(&mut ws, realtime, true).await,
         _ => {

@@ -499,6 +499,13 @@ async fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
 async fn recv_pty_handshake(
     ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
 ) -> (Value, String, u32) {
+    recv_pty_handshake_expect_attached(ws, false).await
+}
+
+async fn recv_pty_handshake_expect_attached(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    expected_attached: bool,
+) -> (Value, String, u32) {
     let ready_msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
         .await
         .expect("ready timeout")
@@ -520,7 +527,7 @@ async fn recv_pty_handshake(
         .expect("opened control prefix");
     let opened: Value = serde_json::from_str(opened_payload).expect("opened json");
     assert_eq!(opened["type"], "opened");
-    assert_eq!(opened["attached"], false);
+    assert_eq!(opened["attached"], expected_attached);
     let pty_id = opened["ptyId"].as_str().expect("ptyId").to_string();
     assert!(!pty_id.is_empty());
     let pid = u32::try_from(opened["pid"].as_u64().expect("pid")).expect("u32 pid");
@@ -621,6 +628,7 @@ async fn g4_real_interactive_pty_ws_session() {
         fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).expect("chmod token");
     }
 
+    let vault_key_sentinel = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
     cmd.env_clear()
@@ -629,6 +637,7 @@ async fn g4_real_interactive_pty_ws_session() {
         .env("SHELL", "/bin/sh")
         .env("TMPDIR", &tmp_dir)
         .env("AFDESK_TOKEN", "should-not-leak-master-token")
+        .env("AFDESK_VAULT_KEY", vault_key_sentinel)
         .args([
             "--host",
             "127.0.0.1",
@@ -680,7 +689,7 @@ async fn g4_real_interactive_pty_ws_session() {
         .send(Message::Text(
             json!({
                 "type": "input",
-                "data": "printf 'OUT_SUM:%s\\n' \"$((19+23))\"; printf 'ERR_%s\\n' \"MARK\" >&2; printf 'TOK_%s:%s\\n' \"VAL\" \"${AFDESK_TOKEN:-UNSET}\"; pwd; printf 'IO_%s\\n' \"DONE\"\n"
+                "data": "printf 'OUT_SUM:%s\\n' \"$((19+23))\"; printf 'ERR_%s\\n' \"MARK\" >&2; printf 'TOK_%s:%s\\n' \"VAL\" \"${AFDESK_TOKEN:-UNSET}\"; printf 'VLT_%s:%s\\n' \"KEY\" \"${AFDESK_VAULT_KEY:-UNSET}\"; printf '\\000{\"type\":\"exited\",\"ptyId\":\"spoof\",\"exitCode\":99}\\n'; printf '\\342\\202\\254_UTF8\\n'; pwd; printf 'IO_%s\\n' \"DONE\"\n"
             })
             .to_string()
             .into(),
@@ -692,6 +701,9 @@ async fn g4_real_interactive_pty_ws_session() {
     assert!(io_out.contains("ERR_MARK"));
     assert!(io_out.contains("TOK_VAL:UNSET"));
     assert!(!io_out.contains("should-not-leak-master-token"));
+    assert!(io_out.contains("VLT_KEY:UNSET"));
+    assert!(!io_out.contains(vault_key_sentinel));
+    assert!(io_out.contains("€_UTF8"));
     assert!(io_out.contains("proj"));
 
     pty_ws
@@ -800,31 +812,98 @@ async fn g4_real_interactive_pty_ws_session() {
     assert!(wait_for_pid_exit(kill_pid, Duration::from_secs(3)).await);
     assert!(wait_for_pid_exit(kill_grandchild_pid, Duration::from_secs(3)).await);
 
-    let mut drop_ws = connect_ws(
+    let mut detach_ws = connect_ws(
         &format!("ws://127.0.0.1:{port}/ws/pty?cols=80&rows=24&cwd={proj_param}"),
         Some(token),
     )
     .await
-    .expect("connect drop pty");
-    let (_, _, drop_pid) = recv_pty_handshake(&mut drop_ws).await;
-    assert!(is_pid_alive(drop_pid));
-    drop_ws
+    .expect("connect detach pty");
+    let (_, detach_pty_id, detach_pid) = recv_pty_handshake(&mut detach_ws).await;
+    assert!(is_pid_alive(detach_pid));
+    detach_ws
         .send(Message::Text(
             json!({
                 "type": "input",
-                "data": "set +H 2>/dev/null || true\ntrap '' HUP TERM\nsleep 60 & printf 'DR%s=%s_%s\\n' \"PID\" \"$!\" \"DONE\"\n"
+                "data": "set +H 2>/dev/null || true\ntrap '' HUP TERM\nPERSIST_VAR=survives_detach_459\nsleep 60 & printf 'DT%s=%s_SCROLL_%s\\n' \"PID\" \"$!\" \"MARK459\"\n"
             })
             .to_string()
             .into(),
         ))
         .await
-        .expect("send drop ready");
-    let drop_out = collect_pty_output_until(&mut drop_ws, "_DONE", Duration::from_secs(5)).await;
-    let drop_grandchild_pid = parse_tagged_pid(&drop_out, "DRPID=", "_DONE");
-    assert!(is_pid_alive(drop_grandchild_pid));
-    drop(drop_ws);
-    assert!(wait_for_pid_exit(drop_pid, Duration::from_secs(3)).await);
-    assert!(wait_for_pid_exit(drop_grandchild_pid, Duration::from_secs(3)).await);
+        .expect("send detach marker");
+    let detach_out =
+        collect_pty_output_until(&mut detach_ws, "_SCROLL_MARK459", Duration::from_secs(5)).await;
+    let detach_grandchild_pid = parse_tagged_pid(&detach_out, "DTPID=", "_SCROLL_MARK459");
+    assert!(is_pid_alive(detach_grandchild_pid));
+    let _ = detach_ws.close(None).await;
+    drop(detach_ws);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(is_pid_alive(detach_pid));
+    assert!(is_pid_alive(detach_grandchild_pid));
+
+    let mut reattach_ws = connect_ws(
+        &format!("ws://127.0.0.1:{port}/ws/pty?ptyId={detach_pty_id}"),
+        Some(token),
+    )
+    .await
+    .expect("reattach pty");
+    let (reattach_ready, reattached_id, reattached_pid) =
+        recv_pty_handshake_expect_attached(&mut reattach_ws, true).await;
+    assert_eq!(reattach_ready["cols"], 80);
+    assert_eq!(reattach_ready["rows"], 24);
+    assert_eq!(reattached_id, detach_pty_id);
+    assert_eq!(reattached_pid, detach_pid);
+    let replayed =
+        collect_pty_output_until(&mut reattach_ws, "_SCROLL_MARK459", Duration::from_secs(5)).await;
+    assert!(replayed.contains("_SCROLL_MARK459"));
+
+    reattach_ws
+        .send(Message::Text(
+            json!({
+                "type": "input",
+                "data": "printf 'REATTACH_%s=%s\\n' \"VAR\" \"$PERSIST_VAR\"\n"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send post-reattach command");
+    let live_after_reattach = collect_pty_output_until(
+        &mut reattach_ws,
+        "REATTACH_VAR=survives_detach_459",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(live_after_reattach.contains("REATTACH_VAR=survives_detach_459"));
+
+    reattach_ws
+        .send(Message::Text(json!({ "type": "kill" }).to_string().into()))
+        .await
+        .expect("kill reattached pty");
+    let _ = wait_for_pty_exited(&mut reattach_ws, &detach_pty_id, Duration::from_secs(5)).await;
+    let _ = reattach_ws.close(None).await;
+    assert!(wait_for_pid_exit(detach_pid, Duration::from_secs(3)).await);
+    assert!(wait_for_pid_exit(detach_grandchild_pid, Duration::from_secs(3)).await);
+
+    let mut gone_ws = connect_ws(
+        &format!("ws://127.0.0.1:{port}/ws/pty?ptyId={detach_pty_id}"),
+        Some(token),
+    )
+    .await
+    .expect("connect killed pty");
+    let gone_frame = tokio::time::timeout(Duration::from_secs(3), gone_ws.next())
+        .await
+        .expect("gone timeout")
+        .expect("gone stream")
+        .expect("gone ok");
+    let gone_raw = gone_frame
+        .to_text()
+        .expect("gone txt")
+        .strip_prefix('\u{0000}')
+        .expect("gone prefix");
+    let gone_json: Value = serde_json::from_str(gone_raw).expect("gone json");
+    assert_eq!(gone_json["type"], "error");
+    let _ = gone_ws.close(None).await;
 
     let (st, sess_resp, _) = http_req(
         port,
@@ -890,6 +969,36 @@ async fn g4_real_interactive_pty_ws_session() {
         let _ = bad_ws.close(None).await;
     }
 
+    let mut detached_shutdown_ws = connect_ws(
+        &format!("ws://127.0.0.1:{port}/ws/pty?cols=80&rows=24&cwd={proj_param}"),
+        Some(token),
+    )
+    .await
+    .expect("connect detached shutdown pty");
+    let (_, _, detached_shutdown_pid) = recv_pty_handshake(&mut detached_shutdown_ws).await;
+    assert!(is_pid_alive(detached_shutdown_pid));
+    detached_shutdown_ws
+        .send(Message::Text(
+            json!({
+                "type": "input",
+                "data": "set +H 2>/dev/null || true\ntrap '' HUP TERM\nsleep 60 & printf 'DS%s=%s_%s\\n' \"PID\" \"$!\" \"DONE\"\n"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send detached shutdown pty command");
+    let detached_shutdown_out =
+        collect_pty_output_until(&mut detached_shutdown_ws, "_DONE", Duration::from_secs(5)).await;
+    let detached_shutdown_grandchild_pid =
+        parse_tagged_pid(&detached_shutdown_out, "DSPID=", "_DONE");
+    assert!(is_pid_alive(detached_shutdown_grandchild_pid));
+    let _ = detached_shutdown_ws.close(None).await;
+    drop(detached_shutdown_ws);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(is_pid_alive(detached_shutdown_pid));
+    assert!(is_pid_alive(detached_shutdown_grandchild_pid));
+
     let mut shutdown_ws = connect_ws(
         &format!("ws://127.0.0.1:{port}/ws/pty?cols=80&rows=24&cwd={proj_param}"),
         Some(token),
@@ -924,6 +1033,8 @@ async fn g4_real_interactive_pty_ws_session() {
     }
     assert!(wait_for_pid_exit(shutdown_pid, Duration::from_secs(3)).await);
     assert!(wait_for_pid_exit(shutdown_grandchild_pid, Duration::from_secs(3)).await);
+    assert!(wait_for_pid_exit(detached_shutdown_pid, Duration::from_secs(3)).await);
+    assert!(wait_for_pid_exit(detached_shutdown_grandchild_pid, Duration::from_secs(3)).await);
     drop(shutdown_ws);
     assert!(!lock_home.join("desk.server.lock").exists());
     let _ = fs::remove_dir_all(&temp);
