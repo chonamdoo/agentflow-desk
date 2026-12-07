@@ -1713,9 +1713,7 @@ pub struct ThreadPane {
     pub a2ui_layout_probe: Option<GenUiLayoutProbe>,
     pub a2ui_click_probe: Option<GenUiClickProbe>,
     mcp_preview_servers: Vec<McpPreviewServer>,
-    resumable_session: Option<ResumableSessionEntry>,
-    resuming_recovery: bool,
-    recovery_timer: Option<HoverPausableTimer>,
+    recovery: ThreadRecoveryState,
     on_resume_recovery: Option<Arc<dyn Fn(String) + Send + Sync>>,
     on_dismiss_recovery: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
@@ -1861,9 +1859,7 @@ impl ThreadPane {
             a2ui_layout_probe: None,
             a2ui_click_probe: None,
             mcp_preview_servers: Vec::new(),
-            resumable_session: None,
-            resuming_recovery: false,
-            recovery_timer: None,
+            recovery: ThreadRecoveryState::default(),
             on_resume_recovery: None,
             on_dismiss_recovery: None,
             on_refresh_models: None,
@@ -2441,39 +2437,35 @@ impl ThreadPane {
         }
     }
 
+    pub fn dismiss_resumable_session(&mut self, cx: &mut Context<Self>) {
+        let dismissed_id = self.recovery.dismiss();
+        if let Some(sid) = dismissed_id {
+            if let Some(handler) = self.on_dismiss_recovery.clone() {
+                handler(sid);
+            }
+            cx.notify();
+        }
+    }
+
     pub fn set_resumable_session(
         &mut self,
         entry: Option<ResumableSessionEntry>,
         now_ms: u64,
         cx: &mut Context<Self>,
     ) {
-        self.resuming_recovery = false;
-        self.recovery_timer = entry
-            .as_ref()
-            .map(|_| HoverPausableTimer::new(now_ms, 20_000));
-        self.resumable_session = entry;
-        cx.notify();
+        if self.recovery.set_resumable_session(entry, now_ms) {
+            cx.notify();
+        }
     }
 
     pub fn set_resuming_recovery(&mut self, resuming: bool, cx: &mut Context<Self>) {
-        if self.resuming_recovery != resuming {
-            self.resuming_recovery = resuming;
+        if self.recovery.set_resuming(resuming) {
             cx.notify();
         }
     }
 
     pub fn tick_recovery_timer(&mut self, now_ms: u64) -> bool {
-        let Some(timer) = self.recovery_timer.as_mut() else {
-            return false;
-        };
-        timer.advance(now_ms);
-        if timer.is_expired(now_ms) {
-            self.resumable_session = None;
-            self.recovery_timer = None;
-            self.resuming_recovery = false;
-            return true;
-        }
-        false
+        self.recovery.tick_timer(now_ms)
     }
 
     pub fn set_on_decide_approval(&mut self, handler: ApproveHandler) {
@@ -5607,9 +5599,10 @@ impl Render for ThreadPane {
         }
 
         let now_ms = thread_now_epoch_ms();
-        if let Some(recovery) = self.resumable_session.clone()
+        if let Some(recovery) = self.recovery.resumable_session.clone()
             && self
-                .recovery_timer
+                .recovery
+                .timer
                 .as_ref()
                 .is_none_or(|t| !t.is_expired(now_ms))
         {
@@ -5629,46 +5622,50 @@ impl Render for ThreadPane {
                 None => title.to_string(),
             };
             let resume_sid = recovery.id.clone();
-            let dismiss_sid = recovery.id.clone();
             let pane_resume = cx.entity().clone();
             let pane_dismiss = cx.entity().clone();
             let pane_hover = cx.entity().clone();
             root = root.child(
-                centered_reading_row(div().mt(px(space::S2U)).child(render_restart_recovery_card(
-                    "thread-restart-recovery",
-                    &label,
-                    self.resuming_recovery,
-                    palette,
-                    move |cx| {
-                        let sid = resume_sid.clone();
-                        pane_resume.update(cx, |this, cx| {
-                            this.set_resuming_recovery(true, cx);
-                            if let Some(handler) = this.on_resume_recovery.clone() {
-                                handler(sid);
-                            }
-                        });
-                    },
-                    move |cx| {
-                        let sid = dismiss_sid.clone();
-                        pane_dismiss.update(cx, |this, cx| {
-                            this.resumable_session = None;
-                            this.recovery_timer = None;
-                            this.resuming_recovery = false;
-                            if let Some(handler) = this.on_dismiss_recovery.clone() {
-                                handler(sid);
-                            }
-                            cx.notify();
-                        });
-                    },
-                    move |hovered, cx| {
-                        pane_hover.update(cx, |this, cx| {
-                            if let Some(timer) = this.recovery_timer.as_mut() {
-                                timer.set_hovered(hovered, thread_now_epoch_ms());
-                                cx.notify();
-                            }
-                        });
-                    },
-                )))
+                centered_reading_row(
+                    div()
+                        .mt(px(space::S2U))
+                        .when_some(self.layout_probe.clone(), |el, probe| {
+                            el.on_children_prepainted(move |children, _, _| {
+                                if let Some(bounds) = children.first().copied()
+                                    && let Ok(mut map) = probe.lock()
+                                {
+                                    map.insert("thread-restart-recovery", bounds);
+                                }
+                            })
+                        })
+                        .child(render_restart_recovery_card(
+                            "thread-restart-recovery",
+                            &label,
+                            self.recovery.resuming,
+                            palette,
+                            move |cx| {
+                                let sid = resume_sid.clone();
+                                pane_resume.update(cx, |this, cx| {
+                                    this.set_resuming_recovery(true, cx);
+                                    if let Some(handler) = this.on_resume_recovery.clone() {
+                                        handler(sid);
+                                    }
+                                });
+                            },
+                            move |cx| {
+                                pane_dismiss.update(cx, |this, cx| {
+                                    this.dismiss_resumable_session(cx);
+                                });
+                            },
+                            move |hovered, cx| {
+                                pane_hover.update(cx, |this, cx| {
+                                    if this.recovery.set_hovered(hovered, thread_now_epoch_ms()) {
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                        )),
+                )
                 .flex_shrink_0(),
             );
         }
@@ -8417,6 +8414,124 @@ impl ThreadTurnProgressTracker {
 
 pub const LONG_CONTEXT_COMPACT_THRESHOLD_TOKENS: u64 = 150_000;
 const MAX_DISMISSED_COMPACT_SESSIONS: usize = 64;
+const MAX_DISMISSED_RECOVERY_SESSIONS: usize = 64;
+
+#[derive(Debug, Default)]
+struct ThreadRecoveryState {
+    resumable_session: Option<ResumableSessionEntry>,
+    resuming: bool,
+    timer: Option<HoverPausableTimer>,
+    dismissed: std::collections::VecDeque<(String, String)>,
+}
+
+impl ThreadRecoveryState {
+    fn clear_active(&mut self) -> bool {
+        let changed = self.resumable_session.is_some() || self.timer.is_some() || self.resuming;
+        self.resumable_session = None;
+        self.timer = None;
+        self.resuming = false;
+        changed
+    }
+
+    fn dismiss(&mut self) -> Option<String> {
+        let dismissed_id = if let Some(entry) = self.resumable_session.take() {
+            let id = entry.id.clone();
+            record_dismissed_recovery_session(&mut self.dismissed, entry.id, entry.updated_at);
+            Some(id)
+        } else {
+            None
+        };
+        self.timer = None;
+        self.resuming = false;
+        dismissed_id
+    }
+
+    fn set_resumable_session(&mut self, entry: Option<ResumableSessionEntry>, now_ms: u64) -> bool {
+        let Some(incoming) = entry else {
+            return self.clear_active();
+        };
+
+        if is_recovery_session_dismissed(&self.dismissed, &incoming.id, &incoming.updated_at) {
+            return self.clear_active();
+        }
+
+        if let Some(current) = self.resumable_session.as_ref()
+            && current.id == incoming.id
+            && current.updated_at == incoming.updated_at
+        {
+            if self.timer.as_ref().is_some_and(|t| t.is_expired(now_ms)) {
+                self.dismiss();
+                return true;
+            }
+            if self.timer.is_none() {
+                self.timer = Some(HoverPausableTimer::new(now_ms, 20_000));
+            }
+            if current != &incoming {
+                self.resumable_session = Some(incoming);
+                return true;
+            }
+            return false;
+        }
+
+        self.resuming = false;
+        self.timer = Some(HoverPausableTimer::new(now_ms, 20_000));
+        self.resumable_session = Some(incoming);
+        true
+    }
+
+    fn set_resuming(&mut self, resuming: bool) -> bool {
+        if self.resuming == resuming {
+            return false;
+        }
+        self.resuming = resuming;
+        true
+    }
+
+    fn tick_timer(&mut self, now_ms: u64) -> bool {
+        let Some(timer) = self.timer.as_mut() else {
+            return false;
+        };
+        timer.advance(now_ms);
+        if timer.is_expired(now_ms) {
+            self.dismiss();
+            return true;
+        }
+        false
+    }
+
+    fn set_hovered(&mut self, hovered: bool, now_ms: u64) -> bool {
+        let Some(timer) = self.timer.as_mut() else {
+            return false;
+        };
+        timer.set_hovered(hovered, now_ms);
+        true
+    }
+}
+
+fn record_dismissed_recovery_session(
+    dismissed: &mut std::collections::VecDeque<(String, String)>,
+    id: String,
+    updated_at: String,
+) {
+    let key = (id, updated_at);
+    dismissed.retain(|existing| existing != &key);
+    dismissed.push_back(key);
+    while dismissed.len() > MAX_DISMISSED_RECOVERY_SESSIONS {
+        dismissed.pop_front();
+    }
+}
+
+fn is_recovery_session_dismissed(
+    dismissed: &std::collections::VecDeque<(String, String)>,
+    id: &str,
+    updated_at: &str,
+) -> bool {
+    dismissed
+        .iter()
+        .any(|(dismissed_id, dismissed_updated_at)| {
+            dismissed_id == id && dismissed_updated_at == updated_at
+        })
+}
 
 fn record_dismissed_compact_session(
     dismissed: &mut std::collections::VecDeque<String>,
@@ -10675,5 +10790,120 @@ mod tests {
         assert_eq!(map.len(), MAX_THREAD_A2UI_SESSIONS);
         assert!(!map.contains_key("sess-0"));
         assert!(map.contains_key(&format!("sess-{}", MAX_THREAD_A2UI_SESSIONS + 4)));
+    }
+
+    fn make_resumable_entry(
+        id: &str,
+        updated_at: &str,
+        title: Option<&str>,
+    ) -> ResumableSessionEntry {
+        ResumableSessionEntry {
+            id: id.to_string(),
+            project_id: Some("proj-1".to_string()),
+            title: title.map(ToString::to_string),
+            role: "agent".to_string(),
+            status: "interrupted".to_string(),
+            provider: "claude".to_string(),
+            account_id: None,
+            updated_at: updated_at.to_string(),
+            reason: Some("interrupted".to_string()),
+        }
+    }
+
+    #[test]
+    fn resumable_session_dismiss_persists_across_resyncs_and_allows_new_id_or_updated_timestamp() {
+        let mut state = ThreadRecoveryState::default();
+        let s1_t1 = make_resumable_entry("sess-1", "2026-12-07T00:00:01Z", Some("작업 1"));
+        let s1_t2 = make_resumable_entry("sess-1", "2026-12-07T00:00:02Z", Some("작업 1"));
+        let s2_t1 = make_resumable_entry("sess-2", "2026-12-07T00:00:01Z", Some("작업 2"));
+
+        assert!(state.set_resumable_session(Some(s1_t1.clone()), 1_000));
+        assert_eq!(state.resumable_session.as_ref(), Some(&s1_t1));
+        assert!(state.set_hovered(true, 5_000));
+        assert!(!state.set_resumable_session(Some(s1_t1.clone()), 8_000));
+        let timer = state.timer.as_ref().expect("active timer");
+        assert!(timer.hovered);
+        assert_eq!(timer.last_observed_ms, 5_000);
+        assert_eq!(timer.elapsed_unhovered_ms, 4_000);
+
+        assert_eq!(state.dismiss().as_deref(), Some("sess-1"));
+        assert!(state.resumable_session.is_none());
+        assert!(state.timer.is_none());
+
+        assert!(!state.set_resumable_session(Some(s1_t1.clone()), 9_000));
+        assert!(state.resumable_session.is_none());
+
+        assert!(!state.set_resumable_session(None, 10_000));
+        assert!(!state.set_resumable_session(Some(s1_t1.clone()), 11_000));
+        assert!(state.resumable_session.is_none());
+
+        assert!(state.set_resumable_session(Some(s2_t1.clone()), 12_000));
+        assert_eq!(state.resumable_session.as_ref(), Some(&s2_t1));
+
+        assert!(state.set_resumable_session(Some(s1_t1), 13_000));
+        assert!(state.resumable_session.is_none());
+
+        assert!(state.set_resumable_session(Some(s1_t2.clone()), 14_000));
+        assert_eq!(state.resumable_session.as_ref(), Some(&s1_t2));
+    }
+
+    #[test]
+    fn resumable_session_timer_expiry_records_dismiss_and_same_entry_preserves_hover_timer() {
+        let mut state = ThreadRecoveryState::default();
+        let s1_t1 = make_resumable_entry("sess-exp", "2026-12-07T00:00:01Z", Some("만료 대상"));
+        let s1_t1_relabelled =
+            make_resumable_entry("sess-exp", "2026-12-07T00:00:01Z", Some("제목 갱신"));
+        let s1_t2 = make_resumable_entry("sess-exp", "2026-12-07T00:00:09Z", Some("재중단"));
+
+        assert!(state.set_resumable_session(Some(s1_t1.clone()), 1_000));
+        assert!(state.set_resuming(true));
+        assert!(!state.set_resumable_session(Some(s1_t1.clone()), 10_000));
+        assert!(state.resuming);
+        assert_eq!(
+            state.timer.as_ref().map(|t| t.last_observed_ms),
+            Some(1_000)
+        );
+
+        assert!(state.set_resumable_session(Some(s1_t1_relabelled.clone()), 12_000));
+        assert_eq!(state.resumable_session.as_ref(), Some(&s1_t1_relabelled));
+        assert_eq!(
+            state.timer.as_ref().map(|t| t.last_observed_ms),
+            Some(1_000)
+        );
+
+        assert!(!state.tick_timer(15_000));
+        assert!(state.resumable_session.is_some());
+        assert!(state.tick_timer(21_000));
+        assert!(state.resumable_session.is_none());
+        assert!(!state.resuming);
+
+        assert!(!state.set_resumable_session(Some(s1_t1), 22_000));
+        assert!(state.resumable_session.is_none());
+        assert!(state.set_resumable_session(Some(s1_t2.clone()), 23_000));
+        assert_eq!(state.resumable_session.as_ref(), Some(&s1_t2));
+    }
+
+    #[test]
+    fn dismissed_recovery_sessions_cap_evicts_oldest_entries() {
+        let mut dismissed = std::collections::VecDeque::new();
+        for idx in 0..(MAX_DISMISSED_RECOVERY_SESSIONS + 6) {
+            record_dismissed_recovery_session(
+                &mut dismissed,
+                format!("sess-{idx}"),
+                format!("2026-12-07T00:00:{idx:02}Z"),
+            );
+        }
+        assert_eq!(dismissed.len(), MAX_DISMISSED_RECOVERY_SESSIONS);
+        assert!(!is_recovery_session_dismissed(
+            &dismissed,
+            "sess-0",
+            "2026-12-07T00:00:00Z"
+        ));
+        let last_idx = MAX_DISMISSED_RECOVERY_SESSIONS + 5;
+        assert!(is_recovery_session_dismissed(
+            &dismissed,
+            &format!("sess-{last_idx}"),
+            &format!("2026-12-07T00:00:{last_idx:02}Z")
+        ));
     }
 }
