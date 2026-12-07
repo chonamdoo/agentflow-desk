@@ -17,13 +17,13 @@ use crate::providers::drivers::{
     non_empty_trimmed, parse_json_values_fwd,
 };
 use crate::providers::{
-    AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec,
-    ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy,
-    IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy,
-    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor,
-    ProviderError, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
-    StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher, TurnRequest, TurnSpec,
-    TurnTransport, UsageMode,
+    AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, ClaudeControlStdioSpec,
+    CliSyncSpec, ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel,
+    InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy,
+    ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
+    ProviderDescriptor, ProviderError, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
+    SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher,
+    TurnRequest, TurnSpec, TurnTransport, UsageMode,
 };
 use crate::session_runner::{
     CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
@@ -314,6 +314,7 @@ mod auto_mode_fallback {
             spawn,
             dialect,
             startup_timeout,
+            interactive_control,
         } = transport
         else {
             return None;
@@ -342,6 +343,7 @@ mod auto_mode_fallback {
             },
             dialect: *dialect,
             startup_timeout: *startup_timeout,
+            interactive_control: interactive_control.clone(),
         })
     }
 
@@ -895,8 +897,15 @@ impl ClaudeAdapter {
                     inner.push("--permission-mode".to_string());
                     inner.push("dontAsk".to_string());
                 }
-                TurnPermissionPolicy::BotWorkspaceWrite => {}
-                TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::Supervised => {}
+                TurnPermissionPolicy::BotWorkspaceWrite | TurnPermissionPolicy::ReadOnly => {}
+                TurnPermissionPolicy::Supervised => {
+                    if isolation == IsolationScope::Session {
+                        inner.push("--input-format".to_string());
+                        inner.push("stream-json".to_string());
+                        inner.push("--permission-prompt-tool".to_string());
+                        inner.push("stdio".to_string());
+                    }
+                }
             }
             inner
         };
@@ -992,8 +1001,11 @@ impl ClaudeAdapter {
             handoff_context,
             request.attachments,
         );
+        let framed_prompt = frame_prompt(&effective_prompt, None, handoff_context);
+        let supervised_stdio = request.isolation == IsolationScope::Session
+            && request.permission.policy() == TurnPermissionPolicy::Supervised;
         args.push("-p".to_string());
-        args.push(frame_prompt(&effective_prompt, None, handoff_context));
+        args.push(framed_prompt.clone());
         args.push("--output-format".to_string());
         args.push("stream-json".to_string());
         args.push("--verbose".to_string());
@@ -1006,6 +1018,15 @@ impl ClaudeAdapter {
         if let Some(plan) = isolation_plan.as_ref() {
             args.push("--settings".to_string());
             args.push(plan.settings_json.clone());
+        } else if supervised_stdio {
+            let ask_settings = serde_json::json!({
+                "permissions": {
+                    "ask": crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
+                }
+            })
+            .to_string();
+            args.push("--settings".to_string());
+            args.push(ask_settings);
         }
         if let Some(rp) = request.instructions.as_deref() {
             args.push("--append-system-prompt".to_string());
@@ -1200,6 +1221,17 @@ impl ClaudeAdapter {
             }
         }
 
+        let interactive_control = supervised_stdio.then(|| ClaudeControlStdioSpec {
+            initial_user_message: serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": framed_prompt,
+                }
+            })
+            .to_string(),
+        });
+
         Ok(TurnTransport::OneShotCli {
             spawn: ProcessSpec {
                 args,
@@ -1208,6 +1240,7 @@ impl ClaudeAdapter {
             },
             dialect: StreamDialect::ClaudeStreamJson,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
+            interactive_control,
         })
     }
 }
@@ -1835,6 +1868,7 @@ mod tests {
             },
             dialect: StreamDialect::ClaudeStreamJson,
             startup_timeout: StartupTimeout::Standard,
+            interactive_control: None,
         }
     }
 

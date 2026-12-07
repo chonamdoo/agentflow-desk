@@ -1,0 +1,1086 @@
+#![forbid(unsafe_code)]
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use af_desk_db::{ConsumeSessionToolApprovalInput, DeskDb};
+use af_desk_server::agy_acp::permission_outcome_for_policy;
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
+use bytes::Bytes;
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use http::{Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const TS_HOST: &str = "desk-mac.tailnet.ts.net";
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-g1-approval-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn write_executable(path: &Path, script: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("mkdir parent");
+    }
+    fs::write(path, script).expect("write script");
+    let mut perms = fs::metadata(path).expect("stat").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).expect("chmod");
+}
+
+async fn send_json(
+    port: u16,
+    method: &str,
+    path: &str,
+    host_header: Option<&str>,
+    bearer: Option<&str>,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect server");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(HOST, host_header.unwrap_or("127.0.0.1"));
+    if let Some(tok) = bearer {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let payload = match body {
+        Some(v) => {
+            builder = builder.header(CONTENT_TYPE, "application/json");
+            Bytes::from(serde_json::to_vec(v).expect("encode json"))
+        }
+        None => Bytes::new(),
+    };
+    let req = builder.body(Full::new(payload)).expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+fn write_stateful_stub_tailscale(dir: &Path, state_file: &Path) -> PathBuf {
+    let script_path = dir.join("tailscale-stub");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+           printf '{{\"BackendState\":\"Running\",\"CertDomains\":[\"{host}\"],\"Self\":{{\"DNSName\":\"{host}.\",\"TailscaleIPs\":[\"100.64.0.9\"]}}}}\\n'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
+           if [ -s \"{state}\" ]; then\n\
+             IFS='|' read -r sp tgt < \"{state}\"\n\
+             printf '{{\"Web\":{{\"{host}:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}}}}\\n' \"$sp\" \"$tgt\"\n\
+           else\n\
+             printf '{{}}\\n'\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ]; then\n\
+           sp=\"${{4#--https=}}\"\n\
+           printf '%s|%s\\n' \"$sp\" \"$5\" > \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ]; then\n\
+           for a in \"$@\"; do\n\
+             if [ \"$a\" = \"off\" ]; then\n\
+               rm -f \"{state}\"\n\
+               exit 0\n\
+             fi\n\
+           done\n\
+           exit 0\n\
+         fi\n\
+         exit 1\n",
+        host = TS_HOST,
+        state = state_file.display(),
+    );
+    write_executable(&script_path, &script);
+    script_path
+}
+
+fn write_fake_claude_stdio_script(path: &Path, argv_log: &Path, steps: &Value) {
+    let steps_json = serde_json::to_string(steps).expect("steps json");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+argv = sys.argv[1:]
+settings_val = None
+if "--settings" in argv:
+    idx = argv.index("--settings")
+    if idx + 1 < len(argv):
+        settings_val = json.loads(argv[idx + 1])
+
+init_line = sys.stdin.readline().strip()
+with open(__ARGV_LOG__, "w", encoding="utf-8") as f:
+    json.dump({"argv": argv, "settings": settings_val, "init_line": init_line}, f)
+
+steps = json.loads(__STEPS__)
+results = []
+
+for step in steps:
+    req_id = step["request_id"]
+    tool_name = step["tool_name"]
+    tool_input = step["input"]
+    marker = step.get("marker_file")
+    req = {
+        "type": "control_request",
+        "request_id": req_id,
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": tool_name,
+            "input": tool_input,
+        },
+    }
+    sys.stdout.write(json.dumps(req) + "\n")
+    sys.stdout.flush()
+
+    resp_line = sys.stdin.readline()
+    if not resp_line:
+        results.append(f"{req_id}:eof")
+        continue
+    resp = json.loads(resp_line)
+    inner = resp.get("response", {}).get("response", {})
+    behavior = inner.get("behavior", "deny")
+    if behavior == "allow":
+        if marker:
+            with open(marker, "w", encoding="utf-8") as mf:
+                mf.write("executed:" + req_id)
+        results.append(f"{req_id}:allow")
+    else:
+        results.append(f"{req_id}:deny")
+
+summary = ",".join(results)
+sys.stdout.write(json.dumps({
+    "type": "assistant",
+    "message": {
+        "id": "msg_1",
+        "model": "claude-sonnet-4-5",
+        "content": [{"type": "text", "text": summary}],
+    },
+}) + "\n")
+sys.stdout.write(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "result": summary,
+    "session_id": "cl-g1-1",
+}) + "\n")
+sys.stdout.flush()
+"#
+    .replace(
+        "__ARGV_LOG__",
+        &serde_json::to_string(&argv_log.display().to_string()).unwrap(),
+    )
+    .replace("__STEPS__", &serde_json::to_string(&steps_json).unwrap());
+    write_executable(path, &script);
+}
+
+fn write_fake_agy_acp_script(path: &Path, steps: &Value) {
+    let steps_json = serde_json::to_string(steps).expect("steps json");
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+
+steps = json.loads(__STEPS__)
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": "agy-g1-1",
+                "modes": {"availableModes": [{"id": "default"}, {"id": "plan"}]},
+                "models": {
+                    "currentModelId": "claude-sonnet-5-5-high",
+                    "availableModels": [{"modelId": "claude-sonnet-5-5-high"}],
+                },
+                "configOptions": [],
+            },
+        })
+    elif method in ("session/set_mode", "session/set_model"):
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": []}})
+    elif method == "session/prompt":
+        outcomes = []
+        for idx, step in enumerate(steps, start=100):
+            perm_req_id = idx
+            send({
+                "jsonrpc": "2.0",
+                "id": perm_req_id,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "agy-g1-1",
+                    "toolCall": {
+                        "toolCallId": step["tool_call_id"],
+                        "title": step["title"],
+                        "kind": step["kind"],
+                        "rawInput": step["input"],
+                    },
+                    "options": [
+                        {"optionId": "opt-allow-once", "kind": "allow_once"},
+                        {"optionId": "opt-allow-always", "kind": "allow_always"},
+                        {"optionId": "opt-reject-once", "kind": "reject_once"},
+                    ],
+                },
+            })
+            reply_raw = sys.stdin.readline()
+            if not reply_raw:
+                outcomes.append(f"{step['tool_call_id']}:eof")
+                continue
+            reply = json.loads(reply_raw)
+            opt_id = reply.get("result", {}).get("outcome", {}).get("optionId", "")
+            marker = step.get("marker_file")
+            if opt_id == "opt-allow-once":
+                if marker:
+                    with open(marker, "w", encoding="utf-8") as mf:
+                        mf.write("executed:" + step["tool_call_id"])
+                outcomes.append(f"{step['tool_call_id']}:allow_once")
+            else:
+                outcomes.append(f"{step['tool_call_id']}:{opt_id or 'rejected'}")
+        summary = ",".join(outcomes)
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-g1-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": summary},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        break
+"#
+    .replace("__STEPS__", &serde_json::to_string(&steps_json).unwrap());
+    write_executable(path, &script);
+}
+
+struct ApprovalFixture {
+    server: RunningServer,
+    root: PathBuf,
+    workspace: PathBuf,
+    data_dir: PathBuf,
+    port: u16,
+}
+
+impl ApprovalFixture {
+    async fn start(label: &str, provider_bin: PathBuf, ttl: Option<Duration>) -> Self {
+        let root = temp_dir(label);
+        let data_dir = root.join("data");
+        let lock_dir = root.join("lock");
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&lock_dir).expect("mkdir lock");
+        fs::create_dir_all(&workspace).expect("mkdir workspace");
+
+        let server = spawn_server(
+            Config {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                attach_port: None,
+                token: TEST_TOKEN.to_string(),
+                version: "0.7.10-g1-test".to_string(),
+                host_mode: HostMode::Normal,
+                headless_host: true,
+                instance_id: format!("inst-g1-{label}"),
+                legacy_upstream: None,
+                shadow_log: None,
+                allowed_origins: Vec::new(),
+                resume_cmd: None,
+                lock_home: lock_dir,
+                data_dir: Some(data_dir.clone()),
+                web_dir: None,
+                migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+            },
+            None,
+        )
+        .await
+        .expect("spawn server");
+        let port = server.port();
+        server.set_test_provider_bin(Some(provider_bin));
+        if let Some(d) = ttl {
+            server.set_test_tool_approval_ttl(Some(d));
+        }
+
+        Self {
+            server,
+            root,
+            workspace,
+            data_dir,
+            port,
+        }
+    }
+
+    async fn create_supervised_session(&self, provider: &str) -> String {
+        let (st, created) = send_json(
+            self.port,
+            "POST",
+            "/api/sessions",
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "provider": provider,
+                "role": "worker",
+                "autonomy": "supervised",
+                "cwd": self.workspace.to_str().unwrap(),
+                "title": format!("G1 supervised {provider}"),
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create session: {created}");
+        created["sessionId"]
+            .as_str()
+            .expect("sessionId")
+            .to_string()
+    }
+
+    async fn send_message(&self, session_id: &str, text: &str) {
+        let (st, resp) = send_json(
+            self.port,
+            "POST",
+            &format!("/api/sessions/{session_id}/messages"),
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({ "text": text })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "send message: {resp}");
+    }
+
+    async fn wait_pending_approval(&self, session_id: &str, expected_tool: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let (st, body) = send_json(
+                self.port,
+                "GET",
+                &format!("/api/sessions/{session_id}/tool-approvals?status=pending"),
+                None,
+                Some(TEST_TOKEN),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "list approvals: {body}");
+            if let Some(found) = body["approvals"]
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|a| a["toolName"].as_str() == Some(expected_tool))
+                })
+                .cloned()
+            {
+                return found;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for pending tool approval '{expected_tool}', last={body}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn wait_turn_done(&self, session_id: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let (st, snap) = send_json(
+                self.port,
+                "GET",
+                &format!("/api/sessions/{session_id}"),
+                None,
+                Some(TEST_TOKEN),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "get session: {snap}");
+            let status = snap["turns"]
+                .as_array()
+                .and_then(|t| t.last())
+                .and_then(|t| t["status"].as_str());
+            if matches!(status, Some("completed" | "failed" | "cancelled")) {
+                return snap;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for turn done: {snap}"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
+    async fn finish(self) {
+        self.server.shutdown().await;
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissions_ask() {
+    let stage = temp_dir("claude-approve-deny-stage");
+    let ws_expected = stage.join("markers");
+    fs::create_dir_all(&ws_expected).unwrap();
+    let allowed_marker = ws_expected.join("allowed.marker");
+    let denied_marker = ws_expected.join("denied.marker");
+    let argv_log = stage.join("argv.json");
+    let fake_claude = stage.join("bin/claude");
+
+    write_fake_claude_stdio_script(
+        &fake_claude,
+        &argv_log,
+        &json!([
+            {
+                "request_id": "req-edit-1",
+                "tool_name": "Edit",
+                "input": { "file_path": allowed_marker.to_str().unwrap(), "content": "ok" },
+                "marker_file": allowed_marker.to_str().unwrap(),
+            },
+            {
+                "request_id": "req-bash-2",
+                "tool_name": "Bash",
+                "input": { "command": "echo should-not-run" },
+                "marker_file": denied_marker.to_str().unwrap(),
+            }
+        ]),
+    );
+
+    let fx = ApprovalFixture::start("claude-approve-deny", fake_claude, None).await;
+    let sid = fx.create_supervised_session("claude").await;
+    fx.send_message(&sid, "run two tools").await;
+
+    let edit_card = fx.wait_pending_approval(&sid, "Edit").await;
+    assert_eq!(edit_card["riskLevel"], "medium");
+    assert_eq!(edit_card["mobileApprovable"], true);
+    let edit_aid = edit_card["approvalId"].as_str().unwrap();
+    let edit_hash = edit_card["actionHash"].as_str().unwrap();
+    assert_eq!(edit_hash.len(), 64);
+
+    let (st, dec) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/tool-approvals/{edit_aid}/decision"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "decision": "approve", "actionHash": edit_hash })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "approve edit: {dec}");
+
+    let bash_card = fx.wait_pending_approval(&sid, "Bash").await;
+    assert_eq!(bash_card["riskLevel"], "high");
+    assert_eq!(bash_card["mobileApprovable"], false);
+    let bash_aid = bash_card["approvalId"].as_str().unwrap();
+    let bash_hash = bash_card["actionHash"].as_str().unwrap();
+
+    let (st_d, dec_d) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/tool-approvals/{bash_aid}/decision"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "decision": "deny", "actionHash": bash_hash, "reason": "no shell" })),
+    )
+    .await;
+    assert_eq!(st_d, StatusCode::OK, "deny bash: {dec_d}");
+
+    let snap = fx.wait_turn_done(&sid).await;
+    assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    assert!(allowed_marker.exists(), "approved tool must execute");
+    assert!(!denied_marker.exists(), "denied tool must NOT execute");
+
+    let logged: Value =
+        serde_json::from_str(&fs::read_to_string(&argv_log).expect("read argv log")).unwrap();
+    let argv: Vec<&str> = logged["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--permission-prompt-tool", "stdio"]),
+        "missing --permission-prompt-tool stdio: {argv:?}"
+    );
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--input-format", "stream-json"]),
+        "missing --input-format stream-json: {argv:?}"
+    );
+    let ask_list = logged["settings"]["permissions"]["ask"]
+        .as_array()
+        .expect("permissions.ask must be populated for supervised Claude");
+    assert!(ask_list.iter().any(|v| v == "Bash"));
+    assert!(ask_list.iter().any(|v| v == "Edit"));
+    assert!(
+        logged["settings"]["permissions"]["deny"]
+            .as_array()
+            .is_some_and(|d| !d.is_empty()),
+        "permissions.deny must remain enforced alongside permissions.ask"
+    );
+
+    let (st_all, all_body) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/sessions/{sid}/tool-approvals?status=all"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_all, StatusCode::OK);
+    let cards = all_body["approvals"].as_array().unwrap();
+    let edit_final = cards.iter().find(|c| c["approvalId"] == edit_aid).unwrap();
+    assert_eq!(edit_final["status"], "consumed");
+    assert!(edit_final["consumedAt"].is_string());
+    let bash_final = cards.iter().find(|c| c["approvalId"] == bash_aid).unwrap();
+    assert_eq!(bash_final["status"], "denied");
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
+async fn tampered_or_reused_action_hash_and_sensitive_paths_are_rejected_fail_closed() {
+    let stage = temp_dir("tamper-replay-stage");
+    let markers = stage.join("markers");
+    fs::create_dir_all(&markers).unwrap();
+    let secret_marker = markers.join("secret.marker");
+    let guarded_marker = markers.join("guarded.marker");
+    let argv_log = stage.join("argv.json");
+    let fake_claude = stage.join("bin/claude");
+
+    write_fake_claude_stdio_script(
+        &fake_claude,
+        &argv_log,
+        &json!([
+            {
+                "request_id": "req-hard-deny",
+                "tool_name": "Read",
+                "input": { "file_path": "~/.ssh/id_rsa" },
+                "marker_file": secret_marker.to_str().unwrap(),
+            },
+            {
+                "request_id": "req-guarded",
+                "tool_name": "Edit",
+                "input": { "file_path": guarded_marker.to_str().unwrap(), "content": "v1" },
+                "marker_file": guarded_marker.to_str().unwrap(),
+            }
+        ]),
+    );
+
+    let fx = ApprovalFixture::start("tamper-replay", fake_claude, None).await;
+    let sid = fx.create_supervised_session("claude").await;
+    fx.send_message(&sid, "attempt sensitive read then guarded edit")
+        .await;
+
+    let card = fx.wait_pending_approval(&sid, "Edit").await;
+    assert!(
+        !secret_marker.exists(),
+        "hard-denied ~/.ssh/id_rsa read must never execute"
+    );
+    let aid = card["approvalId"].as_str().unwrap().to_string();
+    let real_hash = card["actionHash"].as_str().unwrap().to_string();
+    let turn_id = card["turnId"].as_str().unwrap().to_string();
+    let tampered_hash = "f".repeat(64);
+
+    let (st_tamper, tamper_body) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/tool-approvals/{aid}/decision"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "decision": "approve", "actionHash": tampered_hash })),
+    )
+    .await;
+    assert_eq!(st_tamper, StatusCode::CONFLICT, "{tamper_body}");
+    assert_eq!(
+        tamper_body["error"]["code"],
+        "approval_action_hash_mismatch"
+    );
+    assert!(
+        !guarded_marker.exists(),
+        "tampered actionHash must not approve or execute tool"
+    );
+
+    let (st_ok, ok_body) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/tool-approvals/{aid}/decision"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "decision": "approve", "actionHash": real_hash })),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "{ok_body}");
+
+    let snap = fx.wait_turn_done(&sid).await;
+    assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    assert!(
+        guarded_marker.exists(),
+        "valid actionHash must execute tool"
+    );
+
+    let (st_replay, replay_body) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/tool-approvals/{aid}/decision"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "decision": "approve", "actionHash": real_hash })),
+    )
+    .await;
+    assert_eq!(st_replay, StatusCode::CONFLICT, "{replay_body}");
+    assert_eq!(replay_body["error"]["code"], "approval_already_decided");
+
+    let db = DeskDb::open(&fx.data_dir.join("agentflow.db"), None).expect("open db");
+    let second_consume = db
+        .consume_approved_session_tool_action(&ConsumeSessionToolApprovalInput {
+            approval_id: &aid,
+            session_id: &sid,
+            turn_id: &turn_id,
+            provider: "claude",
+            request_id: "req-guarded",
+            action_hash: &real_hash,
+            now_rfc3339: &chrono::Utc::now().to_rfc3339(),
+        })
+        .expect("cas check");
+    assert!(
+        !second_consume,
+        "single-use CAS must reject re-consuming an already-consumed approval"
+    );
+
+    let all_cards = db
+        .list_session_tool_approvals(Some(&sid), Some("all"), &chrono::Utc::now().to_rfc3339())
+        .expect("list");
+    assert!(
+        !all_cards.iter().any(|c| c.request_id == "req-hard-deny"),
+        "hard-denied sensitive path must be blocked before creating an approval card"
+    );
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
+async fn timeout_expires_and_fails_closed_for_both_claude_and_agy_w6() {
+    let fallback_outcome = permission_outcome_for_policy(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::Supervised,
+        &json!({
+            "sessionId": "s-w6",
+            "toolCall": { "toolCallId": "tc-1", "kind": "edit" },
+            "options": [
+                { "optionId": "allow-once", "kind": "allow_once" },
+                { "optionId": "reject-once", "kind": "reject_once" }
+            ]
+        }),
+    );
+    assert_eq!(
+        fallback_outcome["optionId"], "reject-once",
+        "W6: Supervised without live broker must default to reject, never allow"
+    );
+
+    let stage = temp_dir("timeout-stage");
+    let claude_marker = stage.join("claude_timeout.marker");
+    let agy_marker = stage.join("agy_timeout.marker");
+    let argv_log = stage.join("claude_timeout_argv.json");
+    let fake_claude = stage.join("bin/claude");
+    write_fake_claude_stdio_script(
+        &fake_claude,
+        &argv_log,
+        &json!([{
+            "request_id": "req-timeout-1",
+            "tool_name": "Edit",
+            "input": { "file_path": claude_marker.to_str().unwrap() },
+            "marker_file": claude_marker.to_str().unwrap(),
+        }]),
+    );
+    let fx_c = ApprovalFixture::start(
+        "claude-timeout",
+        fake_claude,
+        Some(Duration::from_millis(350)),
+    )
+    .await;
+    let sid_c = fx_c.create_supervised_session("claude").await;
+    fx_c.send_message(&sid_c, "no one answers").await;
+    let snap_c = fx_c.wait_turn_done(&sid_c).await;
+    assert_eq!(snap_c["turns"][0]["status"], "completed", "{snap_c}");
+    assert!(
+        !claude_marker.exists(),
+        "expired Claude tool request must fail closed and NOT execute"
+    );
+    let (st_c, list_c) = send_json(
+        fx_c.port,
+        "GET",
+        &format!("/api/sessions/{sid_c}/tool-approvals?status=all"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::OK);
+    assert_eq!(list_c["approvals"][0]["status"], "expired");
+    assert_eq!(list_c["approvals"][0]["decision"], "deny");
+    fx_c.finish().await;
+
+    let fake_agy = stage.join("bin/agy");
+    write_fake_agy_acp_script(
+        &fake_agy,
+        &json!([{
+            "tool_call_id": "agy-to-1",
+            "title": "Edit",
+            "kind": "edit",
+            "input": { "file_path": agy_marker.to_str().unwrap() },
+            "marker_file": agy_marker.to_str().unwrap(),
+        }]),
+    );
+    let fx_a =
+        ApprovalFixture::start("agy-timeout", fake_agy, Some(Duration::from_millis(350))).await;
+    let sid_a = fx_a.create_supervised_session("agy").await;
+    fx_a.send_message(&sid_a, "no one answers agy").await;
+    let snap_a = fx_a.wait_turn_done(&sid_a).await;
+    assert_eq!(snap_a["turns"][0]["status"], "completed", "{snap_a}");
+    assert!(
+        !agy_marker.exists(),
+        "expired agy ACP tool request must fail closed and NOT execute"
+    );
+    let (st_a, list_a) = send_json(
+        fx_a.port,
+        "GET",
+        &format!("/api/sessions/{sid_a}/tool-approvals?status=all"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::OK);
+    assert_eq!(list_a["approvals"][0]["status"], "expired");
+    assert_eq!(list_a["approvals"][0]["decision"], "deny");
+    fx_a.finish().await;
+
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
+async fn agy_acp_supervised_approve_executes_once_and_deny_blocks() {
+    let stage = temp_dir("agy-approve-deny-stage");
+    let approved_marker = stage.join("agy_approved.marker");
+    let denied_marker = stage.join("agy_denied.marker");
+    let fake_agy = stage.join("bin/agy");
+
+    write_fake_agy_acp_script(
+        &fake_agy,
+        &json!([
+            {
+                "tool_call_id": "tc-edit-1",
+                "title": "Edit",
+                "kind": "edit",
+                "input": { "file_path": approved_marker.to_str().unwrap() },
+                "marker_file": approved_marker.to_str().unwrap(),
+            },
+            {
+                "tool_call_id": "tc-exec-2",
+                "title": "Bash",
+                "kind": "execute",
+                "input": { "command": "echo no" },
+                "marker_file": denied_marker.to_str().unwrap(),
+            }
+        ]),
+    );
+
+    let fx = ApprovalFixture::start("agy-approve-deny", fake_agy, None).await;
+    let sid = fx.create_supervised_session("agy").await;
+    fx.send_message(&sid, "run agy tools").await;
+
+    let edit_card = fx.wait_pending_approval(&sid, "Edit").await;
+    assert_eq!(edit_card["provider"], "agy");
+    assert_eq!(edit_card["riskLevel"], "medium");
+    let (st_ok, _) = send_json(
+        fx.port,
+        "POST",
+        &format!(
+            "/api/sessions/{sid}/tool-approvals/{}/decision",
+            edit_card["approvalId"].as_str().unwrap()
+        ),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "approve",
+            "actionHash": edit_card["actionHash"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK);
+
+    let exec_card = fx.wait_pending_approval(&sid, "Bash").await;
+    assert_eq!(exec_card["riskLevel"], "high");
+    assert_eq!(exec_card["mobileApprovable"], false);
+    let (st_deny, _) = send_json(
+        fx.port,
+        "POST",
+        &format!(
+            "/api/sessions/{sid}/tool-approvals/{}/decision",
+            exec_card["approvalId"].as_str().unwrap()
+        ),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "deny",
+            "actionHash": exec_card["actionHash"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_deny, StatusCode::OK);
+
+    let snap = fx.wait_turn_done(&sid).await;
+    assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    assert!(approved_marker.exists(), "approved agy tool must execute");
+    assert!(!denied_marker.exists(), "denied agy tool must NOT execute");
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
+async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly_scope() {
+    let stage = temp_dir("mobile-journey-stage");
+    let markers = stage.join("markers");
+    fs::create_dir_all(&markers).unwrap();
+    let edit_marker = markers.join("mobile_edit.marker");
+    let bash_denied_marker = markers.join("mobile_bash_denied.marker");
+    let bash_desktop_marker = markers.join("desktop_bash_approved.marker");
+    let argv_log = stage.join("mobile_argv.json");
+    let fake_claude = stage.join("bin/claude");
+
+    write_fake_claude_stdio_script(
+        &fake_claude,
+        &argv_log,
+        &json!([
+            {
+                "request_id": "req-m-edit",
+                "tool_name": "Edit",
+                "input": { "file_path": edit_marker.to_str().unwrap() },
+                "marker_file": edit_marker.to_str().unwrap(),
+            },
+            {
+                "request_id": "req-m-bash-1",
+                "tool_name": "Bash",
+                "input": { "command": "echo high-risk-1" },
+                "marker_file": bash_denied_marker.to_str().unwrap(),
+            },
+            {
+                "request_id": "req-m-bash-2",
+                "tool_name": "Bash",
+                "input": { "command": "echo high-risk-2" },
+                "marker_file": bash_desktop_marker.to_str().unwrap(),
+            }
+        ]),
+    );
+
+    let fx = ApprovalFixture::start("mobile-journey", fake_claude, None).await;
+    let serve_state = stage.join("serve-state.txt");
+    let ts_bin = write_stateful_stub_tailscale(&stage.join("bin"), &serve_state);
+    fx.server.set_test_tailscale_bin(Some(ts_bin));
+
+    let (st_en, enabled) = send_json(
+        fx.port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st_en, StatusCode::OK, "enable tailscale: {enabled}");
+    let ingress_port = u16::try_from(enabled["tsIngressPort"].as_u64().unwrap()).unwrap();
+
+    let pair_mobile = |scope: &'static str, device_name: &'static str| async move {
+        let (st_p, pair) = send_json(
+            fx.port,
+            "POST",
+            "/api/network/tailscale/pair",
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({ "scope": scope })),
+        )
+        .await;
+        assert_eq!(st_p, StatusCode::OK, "pair {scope}: {pair}");
+        let (st_ex, ex) = send_json(
+            ingress_port,
+            "POST",
+            "/api/auth/pair/exchange",
+            Some(TS_HOST),
+            None,
+            Some(&json!({
+                "code": pair["code"].as_str().unwrap(),
+                "deviceName": device_name,
+                "platform": "ios",
+                "env": pair["environmentId"].as_str().unwrap(),
+            })),
+        )
+        .await;
+        assert_eq!(st_ex, StatusCode::OK, "exchange {scope}: {ex}");
+        ex["sessionToken"].as_str().unwrap().to_string()
+    };
+
+    let mobile_std = pair_mobile("mobile:standard", "iphone-owner").await;
+    let mobile_ro = pair_mobile("mobile:readonly", "ipad-viewer").await;
+
+    let sid = fx.create_supervised_session("claude").await;
+    fx.send_message(&sid, "mobile approval workflow").await;
+
+    let edit_card = fx.wait_pending_approval(&sid, "Edit").await;
+    let edit_aid = edit_card["approvalId"].as_str().unwrap();
+    let edit_hash = edit_card["actionHash"].as_str().unwrap();
+
+    let (st_ro_get, ro_list) = send_json(
+        ingress_port,
+        "GET",
+        &format!("/api/sessions/{sid}/tool-approvals?status=pending"),
+        Some(TS_HOST),
+        Some(&mobile_ro),
+        None,
+    )
+    .await;
+    assert_eq!(st_ro_get, StatusCode::OK, "{ro_list}");
+    assert_eq!(ro_list["approvals"][0]["approvalId"], edit_aid);
+
+    let (st_ro_post, ro_deny_body) = send_json(
+        ingress_port,
+        "POST",
+        &format!("/api/sessions/{sid}/tool-approvals/{edit_aid}/decision"),
+        Some(TS_HOST),
+        Some(&mobile_ro),
+        Some(&json!({ "decision": "approve", "actionHash": edit_hash })),
+    )
+    .await;
+    assert_eq!(st_ro_post, StatusCode::FORBIDDEN, "{ro_deny_body}");
+
+    let (st_std_edit, std_edit_body) = send_json(
+        ingress_port,
+        "POST",
+        &format!("/api/sessions/{sid}/tool-approvals/{edit_aid}/decision"),
+        Some(TS_HOST),
+        Some(&mobile_std),
+        Some(&json!({ "decision": "approve", "actionHash": edit_hash })),
+    )
+    .await;
+    assert_eq!(st_std_edit, StatusCode::OK, "{std_edit_body}");
+
+    let bash1 = fx.wait_pending_approval(&sid, "Bash").await;
+    assert!(edit_marker.exists(), "mobile-approved medium Edit must run");
+    let bash1_aid = bash1["approvalId"].as_str().unwrap();
+    let bash1_hash = bash1["actionHash"].as_str().unwrap();
+
+    let (st_w11, w11_body) = send_json(
+        ingress_port,
+        "POST",
+        &format!("/api/sessions/{sid}/tool-approvals/{bash1_aid}/decision"),
+        Some(TS_HOST),
+        Some(&mobile_std),
+        Some(&json!({ "decision": "approve", "actionHash": bash1_hash })),
+    )
+    .await;
+    assert_eq!(st_w11, StatusCode::FORBIDDEN, "{w11_body}");
+    assert_eq!(w11_body["error"]["code"], "mobile_tool_risk_blocked");
+    assert!(
+        !bash_denied_marker.exists(),
+        "W11: mobile must NEVER approve high-risk Bash"
+    );
+
+    let (st_m_deny, m_deny_body) = send_json(
+        ingress_port,
+        "POST",
+        &format!("/api/sessions/{sid}/tool-approvals/{bash1_aid}/decision"),
+        Some(TS_HOST),
+        Some(&mobile_std),
+        Some(&json!({ "decision": "deny", "actionHash": bash1_hash })),
+    )
+    .await;
+    assert_eq!(st_m_deny, StatusCode::OK, "{m_deny_body}");
+
+    let bash2 = fx.wait_pending_approval(&sid, "Bash").await;
+    assert!(
+        !bash_denied_marker.exists(),
+        "mobile-denied Bash must NOT execute"
+    );
+    let bash2_aid = bash2["approvalId"].as_str().unwrap();
+    let bash2_hash = bash2["actionHash"].as_str().unwrap();
+
+    let (st_w11_2, _) = send_json(
+        ingress_port,
+        "POST",
+        &format!("/api/sessions/{sid}/tool-approvals/{bash2_aid}/decision"),
+        Some(TS_HOST),
+        Some(&mobile_std),
+        Some(&json!({ "decision": "approve", "actionHash": bash2_hash })),
+    )
+    .await;
+    assert_eq!(st_w11_2, StatusCode::FORBIDDEN);
+
+    let (st_desk, desk_body) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/tool-approvals/{bash2_aid}/decision"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "decision": "approve", "actionHash": bash2_hash })),
+    )
+    .await;
+    assert_eq!(st_desk, StatusCode::OK, "{desk_body}");
+
+    let snap = fx.wait_turn_done(&sid).await;
+    assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    assert!(
+        bash_desktop_marker.exists(),
+        "desktop-owner approved high-risk Bash must execute"
+    );
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}

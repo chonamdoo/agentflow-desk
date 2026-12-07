@@ -21,6 +21,7 @@ pub mod read_bots;
 pub mod rooms;
 pub mod self_improvement;
 pub mod session_lifecycle;
+pub mod session_tool_approvals;
 pub mod settings;
 pub mod skill_release;
 pub mod storage_maintenance;
@@ -69,6 +70,13 @@ pub use project_brief_read::{
 pub use projection::ProjectionReader;
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
 pub use rusqlite;
+pub use session_tool_approvals::{
+    ConsumeSessionToolApprovalInput, CreateSessionToolApprovalInput,
+    DecideSessionToolApprovalInput, SessionToolApprovalRecord, TOOL_APPROVAL_DECISION_APPROVE,
+    TOOL_APPROVAL_DECISION_DENY, TOOL_APPROVAL_STATUS_APPROVED, TOOL_APPROVAL_STATUS_CONSUMED,
+    TOOL_APPROVAL_STATUS_DENIED, TOOL_APPROVAL_STATUS_EXPIRED, TOOL_APPROVAL_STATUS_PENDING,
+    ToolApprovalRiskLevel, compute_tool_action_hash,
+};
 pub use settings::{
     ACCOUNT_FAILOVER_MAX_BACKUPS, ACCOUNT_FAILOVER_PROVIDERS, AccountFailoverSettingsData,
     KNOWN_PROVIDER_IDS, ProviderAccountFailoverPolicy, SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY,

@@ -1034,6 +1034,11 @@ impl RunningServer {
         }
     }
 
+    /// Configures an in-process tool approval timeout override for isolated test runs.
+    pub fn set_test_tool_approval_ttl(&self, ttl: Option<Duration>) {
+        self.state.batch3_state.tool_approvals.set_ttl_override(ttl);
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_provider_exec_env(
         &self,

@@ -1191,6 +1191,11 @@ pub enum StreamDialect {
     CodexJsonl,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeControlStdioSpec {
+    pub initial_user_message: String,
+}
+
 /// Transport produced by `TurnLauncher` and executed by `drivers::run_turn`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnTransport {
@@ -1198,6 +1203,7 @@ pub enum TurnTransport {
         spawn: ProcessSpec,
         dialect: StreamDialect,
         startup_timeout: StartupTimeout,
+        interactive_control: Option<ClaudeControlStdioSpec>,
     },
     AcpSession {
         spawn: ProcessSpec,

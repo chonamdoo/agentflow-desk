@@ -1425,6 +1425,7 @@ gates:
 - **계정 전환.** 같은 프로바이더(`claude`, `codex`, `agy`)의 구독 계정 사이 자동 전환은 기본 금지한다. 자동 전환은 소유자가 설정 또는 한도 모달의 "다음에 묻지 않기"로 프로바이더별 opt-in 관문(`settings.providers.accountFailover.<provider>.autoSwitchOnLimit`, 기본값 `false`, 기존 전역 `settings.providers.autoSwitchOnLimit`과 분리)을 명시적으로 켠 경우에만 허용하며, 설정에서 언제든 끌 수 있어야 한다. opt-in이 꺼져 있으면 세션·봇·룸 어디에서도 한도 오류나 인증 오류 뒤에 같은 프로바이더의 다른 구독 계정으로 다시 시도하지 않고 사용자가 고른 계정만 쓴다. opt-in이 켜진 경우에도 다음 불변식을 지킨다: (1) **한도 오류 한정:** 사용량·속도 한도 오류에만 전환하며, 인증·로그인 오류에는 다른 계정으로 재시도하지 않는다. (2) **소유자 본인 계정 한정:** 소유자가 직접 등록하고 격리한 본인 계정(`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `AGY_HOME`)의 백업 순서 안에서만 전환하며 타인과 계정을 공유하지 않는다. (3) **소진 시 즉시 중단 및 알림:** 백업 계정이 모두 한도에 도달하면 반복·대기 재시도 없이 즉시 멈추고 한도 모달을 띄우며, 자동 전환이 일어나면 사용자에게 알린다. (4) **자격 증명·대화 파일 비접근 및 Desk DB 인계 전용:** 수동·자동 전환 모두 기존 Desk DB 대화 인계 및 `AccountChanged` 구조화 재시드로만 이어 가며, 공식 수정 없는 CLI만 실행하고 로그인 파일·OAuth 토큰·키체인·CLI 대화 파일을 읽거나 복사하거나 고쳐 쓰지 않는다. 한도 잔여량 조회도 공식 경로(`codex app-server` `account/rateLimits/read`, 활성화된 경우의 `agy usage --json`, `rate_limit_windows`)만 쓴다. 자동 전환은 각 프로바이더의 한도 우회 금지 약관과 충돌할 수 있으며, 계정 제한 위험은 opt-in을 켠 소유자 본인 계정에 귀속된다.
 - **실행 방식 (`agy`).** `agy` 실행 파일은 수정하지 않고 공식 인터페이스로만 부른다. `agy`의 로그인 파일, 키체인 항목, 토큰을 읽거나 옮기거나 복사하지 않는다. `agy`를 도구 없는 모델로 부려 응답 글을 다음 실행으로 해석하는 경로를 두지 않는다. `claude`, `codex`의 응답 태그 경로(`BotRouting::ResponseTags`, ADR-0011)는 이 항목의 대상이 아니다.
 - **범위.** 이 절은 Desk가 띄우는 프로바이더 턴(세션, 봇, 룸)에만 적용한다. 다만 1차 적용에서 프로바이더별 opt-in 자동 전환 예외는 Desk 세션과 1:1 봇 턴에만 허용하며, 룸 턴에는 자동 전환을 넣지 않고 기존 무전환 동작을 유지한다(룸에도 이 절의 불변식은 그대로 적용한다). `af` 코딩 워커와 리뷰어의 실행과 호출자 규칙(§3.4, §5.3) 및 같은 프로바이더 복수 계정의 단일 독립 리뷰어 계산(§15.2)은 이 절로 바뀌지 않는다. 소유자 전용, 공유 기능의 범위, 계정 전환은 `agy`만이 아니라 `authMode: "host_cli_login"`(DB `subscription_cli`)으로 도는 프로바이더 전부에 적용하고, 실행 방식은 `agy`에만 적용한다(사람 결정 5, 설계 노트 §8의 T3). 이 절의 불변식(소유자 전용, 기본 OFF opt-in 관문, 자격 증명·CLI 파일 비접근, 소진 시 즉시 중단, `af` 제외)은 영구 코어(Class A)이며, 프로바이더별 백업 순서 순환·한도 모달 사전 선택·잔여량 표시는 삭제 가능한 하네스(Class B, `ADR-0028` §4)로 분리한다.
+- **Supervised 세션 도구 단위 실시간 승인 (G1, `#427`).** Desk `Supervised` 세션은 Claude(`--input-format stream-json --permission-prompt-tool stdio`, `--settings`의 `permissions.ask`와 기존 `permissions.deny` 병행)와 `agy` ACP(`session/request_permission`, `allow_once`만 허용·`allow_always` 금지) 모두에서 실시간 사람 승인 관문을 거치며 다음 Class A 영구 불변식을 지킨다: (1) **기본 거절(W6):** 브로커 부재·입력 오류·DB 오류·무응답 기한 만료(`status = "expired"`, `decision = "deny"`)·턴 중단 시 항상 거절(fail-closed)하며 기본값을 허용으로 두지 않는다. (2) **하드 deny 우선(`deny -> ask -> allow`):** 민감 자격·시스템 경로(`~/.ssh`, `~/.aws`, `.credentials.json`, `/etc/*` 등)·상위 경로 탈출(`..`)·심볼릭 링크 탈출은 승인 카드를 띄우기 전에 즉시 거절한다. (3) **`action_hash` 단일 사용 CAS:** 각 요청은 `(sessionId, turnId, provider, requestId, toolName, canonical(toolInput))`의 64자 SHA-256 `action_hash`로 `session_tool_approvals` 표(§9 금지 이름 0건)에 묶이며, 결정(`POST /api/sessions/:id/tool-approvals/:approvalId/decision`)과 실행 직전 소비(`status = "consumed"`, `consumed_at`) 모두 `IMMEDIATE` 트랜잭션 단일 사용 CAS로 검증해 변조(`409 approval_action_hash_mismatch`)와 재사용(`409 approval_already_decided`·소비 실패)을 차단한다. (4) **모바일 위험도 필터(W11)와 이벤트:** `mobile:readonly`는 조회만 가능하고 결정을 내릴 수 없으며(`403`), `mobile:standard`는 모든 위험도를 거절할 수 있으나 승인은 `low`·`medium`까지만 허용한다(`high`·`critical` 승인 시 `403 mobile_tool_risk_blocked`, 로컬 `desktop_owner`·`ssh_attach` 승인 필요). 요청·확정 시 `session.tool_approval.requested`와 `session.tool_approval.resolved` 이벤트를 발행한다.
 
 ### 26.8 근거 기반 결정 카드 (Evidence-Based Decision Cards)
 
@@ -1543,6 +1544,12 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-07, 설계 결정 (§26.7 Supervised 세션 도구 단위 실시간 승인 — `#420` G1 Option A, `#427`)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§26.7`에 Desk `Supervised` 세션의 Claude stdio(`--permission-prompt-tool stdio`, `permissions.ask`)·`agy` ACP(`session/request_permission` `allow_once` 한정) 도구 단위 실시간 승인 불변식(기본 거절 W6, 하드 deny 우선, `session_tool_approvals` 64자 `action_hash` 단일 사용 CAS, 무응답 만료 거절, 모바일 `low`/`medium` 한정 승인 위험도 필터 W11, `session.tool_approval.requested`/`resolved` 이벤트)을 추가했다 | `Supervised` 세션의 도구 호출을 결정적 사람 승인 관문에 묶고 변조·재사용·무응답·모바일 고위험 승인을 fail-closed로 차단하기 위함(`#427`, `#420` G1) | `af-desk-db`, `af-desk-server` |
 
 ### 2026-12-06, 설계 변경 (§26.7 프로바이더별 복수 계정 백업 전환 opt-in 예외 — `s26-7-amendment`, 안 1, `ADR-0028`)
 
