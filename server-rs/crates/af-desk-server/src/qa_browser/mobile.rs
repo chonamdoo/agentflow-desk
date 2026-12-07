@@ -1,10 +1,13 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -17,6 +20,7 @@ use super::{QaError, QaResult};
 use crate::capability::{Capability, Reason};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const AXE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_INPUT_TEXT_BYTES: usize = 4096;
 const MAX_HIERARCHY_NODES: usize = 512;
 const MAX_MOBILE_BASELINES: usize = 16;
@@ -27,14 +31,13 @@ const MAX_POLL_INTERVAL_MS: u64 = 2_000;
 const MAX_SCROLL_SWIPES: u8 = 10;
 const JANK_FRAME_THRESHOLD_MS: f64 = 16.666_667;
 
-pub(crate) const IOS_TOUCH_BLOCKED_REASON: &str =
-    "iOS 시뮬레이터는 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 지원되지 않습니다.";
-pub(crate) const IOS_HIERARCHY_BLOCKED_REASON: &str =
-    "iOS 시뮬레이터는 현재 UI 계층 조회를 지원하지 않습니다. 부팅, 앱 실행, 화면 캡처만 지원합니다.";
-pub(crate) const IOS_BASELINE_BLOCKED_REASON: &str =
-    "iOS 시뮬레이터는 현재 UI 계층 기반 전후 비교를 지원하지 않습니다. 화면 캡처로 직접 확인해 주세요.";
-pub(crate) const IOS_FRAMESTATS_BLOCKED_REASON: &str =
-    "iOS 시뮬레이터는 현재 프레임 통계 수집을 지원하지 않습니다. Android 에뮬레이터·기기에서만 사용할 수 있습니다.";
+pub(crate) const IOS_INPUT_TOOLING_MISSING_REASON: &str = "iOS 시뮬레이터 터치·텍스트 입력 도구(axe)를 찾지 못했습니다. 현재 부팅, 앱 실행, 화면 캡처만 지원됩니다.";
+pub(crate) const IOS_UNSUPPORTED_PLATFORM_REASON: &str =
+    "iOS 시뮬레이터 터치와 텍스트 자동 입력은 macOS에서만 지원됩니다.";
+pub(crate) const IOS_ELEMENT_ACTION_BLOCKED_REASON: &str = "iOS 시뮬레이터는 UI 계층 기반 요소 선택 터치·입력을 지원하지 않습니다. 좌표 터치와 텍스트 입력만 지원됩니다.";
+pub(crate) const IOS_HIERARCHY_BLOCKED_REASON: &str = "iOS 시뮬레이터는 현재 UI 계층 조회를 지원하지 않습니다. 부팅, 앱 실행, 화면 캡처만 지원합니다.";
+pub(crate) const IOS_BASELINE_BLOCKED_REASON: &str = "iOS 시뮬레이터는 현재 UI 계층 기반 전후 비교를 지원하지 않습니다. 화면 캡처로 직접 확인해 주세요.";
+pub(crate) const IOS_FRAMESTATS_BLOCKED_REASON: &str = "iOS 시뮬레이터는 현재 프레임 통계 수집을 지원하지 않습니다. Android 에뮬레이터·기기에서만 사용할 수 있습니다.";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Platform {
@@ -479,12 +482,17 @@ fn parse_avds(raw: &str) -> Vec<String> {
 }
 
 fn parse_simctl(raw: &[u8]) -> Vec<Device> {
+    parse_simctl_with_input(raw, ios_input_tooling_present())
+}
+
+fn parse_simctl_with_input(raw: &[u8], ios_input_available: bool) -> Vec<Device> {
     let Some(runtimes) = serde_json::from_slice::<Value>(raw)
         .ok()
         .and_then(|value| value["devices"].as_object().cloned())
     else {
         return Vec::new();
     };
+    let blocked_reason = (!ios_input_available).then(ios_touch_blocked_reason);
     runtimes
         .iter()
         .filter(|(runtime, _)| runtime.starts_with("com.apple.CoreSimulator.SimRuntime.iOS-"))
@@ -497,13 +505,15 @@ fn parse_simctl(raw: &[u8]) -> Vec<Device> {
             let id = device["udid"]
                 .as_str()
                 .filter(|id| Uuid::parse_str(id).is_ok())?;
+            let state = device["state"].as_str()?;
+            let can_touch = ios_input_available && is_running_state(state);
             Some(Device {
                 platform: Platform::Ios,
                 id: id.into(),
                 name: device["name"].as_str()?.into(),
-                state: device["state"].as_str()?.into(),
-                can_touch: false,
-                touch_blocked_reason: Some(IOS_TOUCH_BLOCKED_REASON),
+                state: state.into(),
+                can_touch,
+                touch_blocked_reason: blocked_reason,
             })
         })
         .collect()
@@ -544,15 +554,22 @@ pub(crate) async fn ios_launch(id: &str, bundle_id: &str) -> QaResult<Value> {
     check_id(Platform::Ios, id)?;
     validate_ios_bundle_id(bundle_id)?;
     tool("xcrun", &["simctl", "launch", id, bundle_id]).await?;
-    Ok(json!({
+    let can_touch = ios_input_tooling_present();
+    let mut payload = json!({
         "ok": true,
         "platform": "ios",
         "deviceId": id,
         "bundleId": bundle_id,
-        "canTouch": false,
-        "touchBlockedReason": IOS_TOUCH_BLOCKED_REASON,
+        "canTouch": can_touch,
         "isAfRunDone": false,
-    }))
+    });
+    if !can_touch && let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "touchBlockedReason".to_string(),
+            Value::String(ios_touch_blocked_reason().to_string()),
+        );
+    }
+    Ok(payload)
 }
 
 pub(crate) async fn android_hierarchy(id: &str) -> QaResult<Value> {
@@ -609,7 +626,7 @@ pub(crate) async fn android_element_action(id: &str, action: ElementAction) -> Q
             }
             let cx = node.bounds.center_x();
             let cy = node.bounds.center_y();
-            tap(id, f64::from(cx), f64::from(cy)).await?;
+            android_tap(id, f64::from(cx), f64::from(cy)).await?;
             Ok(json!({
                 "ok": true,
                 "action": "tap",
@@ -632,8 +649,8 @@ pub(crate) async fn android_element_action(id: &str, action: ElementAction) -> Q
             }
             let cx = node.bounds.center_x();
             let cy = node.bounds.center_y();
-            tap(id, f64::from(cx), f64::from(cy)).await?;
-            text(id, &input_text).await?;
+            android_tap(id, f64::from(cx), f64::from(cy)).await?;
+            android_text(id, &input_text).await?;
             Ok(json!({
                 "ok": true,
                 "action": "input",
@@ -649,7 +666,8 @@ pub(crate) async fn android_element_action(id: &str, action: ElementAction) -> Q
             poll_interval_ms,
         } => {
             ensure_selector_non_empty(&selector)?;
-            let timeout = Duration::from_millis(timeout_ms.clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS));
+            let timeout =
+                Duration::from_millis(timeout_ms.clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS));
             let poll = Duration::from_millis(
                 poll_interval_ms.clamp(MIN_POLL_INTERVAL_MS, MAX_POLL_INTERVAL_MS),
             );
@@ -710,7 +728,8 @@ pub(crate) async fn android_element_action(id: &str, action: ElementAction) -> Q
                         Some(container) => container,
                         None => {
                             if cached_screen_bounds.is_none() {
-                                cached_screen_bounds = Some(resolve_screen_bounds(id, &snapshot.nodes).await);
+                                cached_screen_bounds =
+                                    Some(resolve_screen_bounds(id, &snapshot.nodes).await);
                             }
                             cached_screen_bounds.unwrap_or(UiBounds {
                                 left: 0,
@@ -743,10 +762,12 @@ pub(crate) async fn android_capture_baseline(
     let captured_at_ms = now_ms();
     let screenshot_bytes = screenshot_png.len();
     let node_count = snapshot.nodes.len();
-    store
-        .lock()
-        .await
-        .insert(id.to_string(), captured_at_ms, screenshot_png, snapshot.nodes);
+    store.lock().await.insert(
+        id.to_string(),
+        captured_at_ms,
+        screenshot_png,
+        snapshot.nodes,
+    );
     Ok(json!({
         "ok": true,
         "deviceId": id,
@@ -840,17 +861,16 @@ fn verify_am_start_output(output: &std::process::Output) -> QaResult<()> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}\n{stderr}");
-    if combined
-        .lines()
-        .any(|line| {
-            let trimmed = line.trim_start();
-            trimmed.starts_with("Error:")
-                || trimmed.starts_with("Error type")
-                || trimmed.contains("Activity class") && trimmed.contains("does not exist")
-                || trimmed.contains("SecurityException")
-        })
-    {
-        return Err(QaError::browser("Android activity launch reported an error"));
+    if combined.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("Error:")
+            || trimmed.starts_with("Error type")
+            || trimmed.contains("Activity class") && trimmed.contains("does not exist")
+            || trimmed.contains("SecurityException")
+    }) {
+        return Err(QaError::browser(
+            "Android activity launch reported an error",
+        ));
     }
     Ok(())
 }
@@ -981,7 +1001,9 @@ pub(crate) fn diff_ui_elements(
 
 pub(crate) fn parse_uiautomator_xml(raw: &str) -> QaResult<HierarchySnapshot> {
     let Some(start) = raw.find("<hierarchy") else {
-        return Err(QaError::browser("Android hierarchy dump did not contain XML"));
+        return Err(QaError::browser(
+            "Android hierarchy dump did not contain XML",
+        ));
     };
     let slice = &raw[start..];
     let xml = match slice.find("</hierarchy>") {
@@ -1095,7 +1117,11 @@ fn parse_xml_attributes(raw: &str) -> BTreeMap<String, String> {
             i += 1;
         }
         let name_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
             i += 1;
         }
         let name = &raw[name_start..i];
@@ -1123,7 +1149,10 @@ fn parse_xml_attributes(raw: &str) -> BTreeMap<String, String> {
             i += 1;
         }
         if !name.is_empty() {
-            attrs.insert(name.to_string(), decode_xml_entities(&raw[val_start..val_end]));
+            attrs.insert(
+                name.to_string(),
+                decode_xml_entities(&raw[val_start..val_end]),
+            );
         }
     }
     attrs
@@ -1223,7 +1252,8 @@ pub(crate) fn parse_framestats(package: &str, raw: &str) -> QaResult<FrameStatsS
             completed_col = cols.iter().position(|&c| c == "FrameCompleted");
             continue;
         }
-        let (Some(f_idx), Some(i_idx), Some(c_idx)) = (flags_col, intended_col, completed_col) else {
+        let (Some(f_idx), Some(i_idx), Some(c_idx)) = (flags_col, intended_col, completed_col)
+        else {
             continue;
         };
         let (Some(f_raw), Some(i_raw), Some(c_raw)) =
@@ -1344,11 +1374,54 @@ pub(crate) fn validate_ios_bundle_id(bundle_id: &str) -> QaResult<()> {
     Ok(())
 }
 
-pub(super) async fn tap(id: &str, x: f64, y: f64) -> QaResult<()> {
+pub(crate) fn ios_touch_blocked_reason() -> &'static str {
+    if cfg!(target_os = "macos") {
+        IOS_INPUT_TOOLING_MISSING_REASON
+    } else {
+        IOS_UNSUPPORTED_PLATFORM_REASON
+    }
+}
+
+pub(crate) fn ensure_ios_input_available() -> QaResult<()> {
+    if !cfg!(target_os = "macos") {
+        return Err(QaError::unavailable(
+            Capability::QaIosSimulatorInput,
+            Reason::UnsupportedPlatform,
+            IOS_UNSUPPORTED_PLATFORM_REASON,
+        ));
+    }
+    if !ios_input_tooling_present() {
+        return Err(QaError::unavailable(
+            Capability::QaIosSimulatorInput,
+            Reason::MissingDependency,
+            IOS_INPUT_TOOLING_MISSING_REASON,
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn tap(platform: Platform, id: &str, x: f64, y: f64) -> QaResult<()> {
+    match platform {
+        Platform::Android => android_tap(id, x, y).await,
+        Platform::Ios => ios_tap(id, x, y).await,
+    }
+}
+
+async fn android_tap(id: &str, x: f64, y: f64) -> QaResult<()> {
     let x = coordinate(x)?.to_string();
     let y = coordinate(y)?.to_string();
     tool("adb", &["-s", id, "shell", "input", "tap", &x, &y]).await?;
     Ok(())
+}
+
+async fn ios_tap(id: &str, x: f64, y: f64) -> QaResult<()> {
+    ensure_ios_input_available()?;
+    let x = finite_non_negative_coord(x)?;
+    let y = finite_non_negative_coord(y)?;
+    let scale = ios_booted_device_scale(id).await?;
+    let sx = format_point(x / scale);
+    let sy = format_point(y / scale);
+    axe_tool(&["tap", "-x", &sx, "-y", &sy, "--udid", id], None).await
 }
 
 async fn swipe(id: &str, x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: u32) -> QaResult<()> {
@@ -1367,21 +1440,44 @@ async fn swipe(id: &str, x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: u32) -
     Ok(())
 }
 
-pub(super) async fn text(id: &str, text: &str) -> QaResult<()> {
+pub(super) async fn text(platform: Platform, id: &str, text: &str) -> QaResult<()> {
+    match platform {
+        Platform::Android => android_text(id, text).await,
+        Platform::Ios => ios_text(id, text).await,
+    }
+}
+
+async fn android_text(id: &str, text: &str) -> QaResult<()> {
     let command = text_command(text)?;
     tool("adb", &["-s", id, "shell", &command]).await?;
     Ok(())
 }
 
-fn text_command(text: &str) -> QaResult<String> {
+async fn ios_text(id: &str, text: &str) -> QaResult<()> {
+    ensure_ios_input_available()?;
+    validate_ascii_input_text(
+        text,
+        "iOS simulator input text requires 1 to 4096 printable ASCII bytes",
+    )?;
+    let _ = ios_booted_device_scale(id).await?;
+    axe_tool(&["type", "--stdin", "--udid", id], Some(text.as_bytes())).await
+}
+
+fn validate_ascii_input_text(text: &str, err_msg: &str) -> QaResult<()> {
     if text.is_empty()
         || text.len() > MAX_INPUT_TEXT_BYTES
         || !text.bytes().all(|byte| (b' '..=b'~').contains(&byte))
     {
-        return Err(QaError::invalid(
-            "Android input text requires 1 to 4096 printable ASCII bytes",
-        ));
+        return Err(QaError::invalid(err_msg));
     }
+    Ok(())
+}
+
+fn text_command(text: &str) -> QaResult<String> {
+    validate_ascii_input_text(
+        text,
+        "Android input text requires 1 to 4096 printable ASCII bytes",
+    )?;
     let mut command = String::new();
     let mut remaining = text;
     while let Some(index) = remaining.find("%s") {
@@ -1553,11 +1649,162 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:[]".contains(&byte))
 }
 
-fn coordinate(value: f64) -> QaResult<i32> {
-    if !(0.0..=f64::from(i32::MAX)).contains(&value) {
+fn finite_non_negative_coord(value: f64) -> QaResult<f64> {
+    if !(0.0..=f64::from(i32::MAX)).contains(&value) || !value.is_finite() {
         return Err(QaError::invalid("Invalid tap coordinates"));
     }
-    Ok(value.round() as i32)
+    Ok(value)
+}
+
+fn coordinate(value: f64) -> QaResult<i32> {
+    Ok(finite_non_negative_coord(value)?.round() as i32)
+}
+
+fn format_point(value: f64) -> String {
+    let rounded = (value * 100.0).round() / 100.0;
+    if (rounded.fract()).abs() < 1e-6 {
+        format!("{:.0}", rounded)
+    } else {
+        let s = format!("{rounded:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn parse_simctl_device_entry(raw: &[u8], udid: &str) -> Option<(String, Option<String>)> {
+    let runtimes = serde_json::from_slice::<Value>(raw)
+        .ok()
+        .and_then(|value| value["devices"].as_object().cloned())?;
+    runtimes
+        .iter()
+        .filter(|(runtime, _)| runtime.starts_with("com.apple.CoreSimulator.SimRuntime.iOS-"))
+        .filter_map(|(_, devices)| devices.as_array())
+        .flatten()
+        .find_map(|device| {
+            let entry_udid = device["udid"].as_str()?;
+            if !entry_udid.eq_ignore_ascii_case(udid) {
+                return None;
+            }
+            if device["isAvailable"].as_bool() == Some(false) {
+                return None;
+            }
+            let state = device["state"].as_str()?.to_string();
+            let device_type = device["deviceTypeIdentifier"].as_str().map(str::to_string);
+            Some((state, device_type))
+        })
+}
+
+fn parse_devicetype_bundle_path(raw: &[u8], device_type_id: &str) -> Option<PathBuf> {
+    let list = serde_json::from_slice::<Value>(raw)
+        .ok()
+        .and_then(|value| value["devicetypes"].as_array().cloned())?;
+    list.into_iter().find_map(|entry| {
+        (entry["identifier"].as_str() == Some(device_type_id))
+            .then(|| entry["bundlePath"].as_str().map(PathBuf::from))
+            .flatten()
+    })
+}
+
+fn parse_capabilities_scale(raw: &[u8]) -> Option<f64> {
+    let parsed = serde_json::from_slice::<Value>(raw).ok()?;
+    let caps = &parsed["capabilities"];
+    let display_scale = caps["displays"]
+        .as_array()
+        .and_then(|displays| displays.first())
+        .and_then(|display| display["scale"].as_f64());
+    let artwork_scale = caps["ArtworkTraits"]["ArtworkDeviceScaleFactor"].as_f64();
+    display_scale
+        .or(artwork_scale)
+        .filter(|scale| scale.is_finite() && *scale >= 1.0)
+}
+
+fn ios_scale_cache() -> &'static StdMutex<HashMap<PathBuf, f64>> {
+    static CACHE: OnceLock<StdMutex<HashMap<PathBuf, f64>>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+async fn ios_booted_device_scale(udid: &str) -> QaResult<f64> {
+    let raw_devices = tool("xcrun", &["simctl", "list", "devices", "-j"]).await?;
+    let Some((state, device_type)) = parse_simctl_device_entry(&raw_devices, udid) else {
+        return Err(QaError::browser("iOS simulator device not found"));
+    };
+    if !is_running_state(&state) {
+        return Err(QaError::browser("iOS simulator is not booted"));
+    }
+    let Some(device_type_id) = device_type else {
+        return Ok(1.0);
+    };
+    let Ok(raw_types) = tool("xcrun", &["simctl", "list", "devicetypes", "-j"]).await else {
+        return Ok(1.0);
+    };
+    let Some(bundle_path) = parse_devicetype_bundle_path(&raw_types, &device_type_id) else {
+        return Ok(1.0);
+    };
+    let plist_path = bundle_path.join("Contents/Resources/capabilities.plist");
+    if let Ok(guard) = ios_scale_cache().lock()
+        && let Some(&cached) = guard.get(&plist_path)
+    {
+        return Ok(cached);
+    }
+    let Some(plist_arg) = plist_path.to_str() else {
+        return Ok(1.0);
+    };
+    let Ok(json_bytes) = tool("plutil", &["-convert", "json", "-o", "-", plist_arg]).await else {
+        return Ok(1.0);
+    };
+    let scale = parse_capabilities_scale(&json_bytes).unwrap_or(1.0);
+    if let Ok(mut guard) = ios_scale_cache().lock() {
+        guard.insert(plist_path, scale);
+    }
+    Ok(scale)
+}
+
+async fn axe_tool(args: &[&str], stdin_bytes: Option<&[u8]>) -> QaResult<()> {
+    let executable = tool_path("axe");
+    if !executable.is_file() {
+        return Err(QaError::unavailable(
+            Capability::QaIosSimulatorInput,
+            Reason::MissingDependency,
+            IOS_INPUT_TOOLING_MISSING_REASON,
+        ));
+    }
+    let mut cmd = Command::new(executable);
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            QaError::unavailable(
+                Capability::QaIosSimulatorInput,
+                Reason::MissingDependency,
+                IOS_INPUT_TOOLING_MISSING_REASON,
+            )
+        } else {
+            QaError::browser("Could not run iOS simulator input command")
+        }
+    })?;
+    if let Some(bytes) = stdin_bytes
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin
+            .write_all(bytes)
+            .await
+            .map_err(|_| QaError::browser("Could not write iOS simulator text input"))?;
+    }
+    let output = tokio::time::timeout(AXE_COMMAND_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| QaError::timeout("iOS simulator input command timed out"))?
+        .map_err(|_| QaError::browser("Could not collect iOS simulator input output"))?;
+    if !output.status.success() {
+        return Err(QaError::browser("iOS simulator input command failed"));
+    }
+    Ok(())
 }
 
 fn now_ms() -> i64 {
@@ -1607,6 +1854,10 @@ pub(crate) fn device_tooling_present() -> bool {
         .any(|program| tool_path(program).is_file())
 }
 
+pub(crate) fn ios_input_tooling_present() -> bool {
+    cfg!(target_os = "macos") && tool_path("axe").is_file()
+}
+
 fn tool_path(program: &str) -> PathBuf {
     let on_path = env::var_os("PATH").and_then(|path| {
         env::split_paths(&path)
@@ -1614,6 +1865,21 @@ fn tool_path(program: &str) -> PathBuf {
             .map(|dir| dir.join(program))
             .find(|path| path.is_file())
     });
+    if program == "axe" {
+        return on_path
+            .or_else(|| {
+                let disable_host =
+                    env::var_os("AFDESK_DISABLE_HOST_AXE").as_deref() == Some(OsStr::new("1"));
+                if !cfg!(target_os = "macos") || disable_host {
+                    return None;
+                }
+                ["/opt/homebrew/bin/axe", "/usr/local/bin/axe"]
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .find(|path| path.is_file())
+            })
+            .unwrap_or_else(|| PathBuf::from(program));
+    }
     let sdk_tool = match program {
         "adb" => "platform-tools/adb",
         "emulator" => "emulator/emulator",
@@ -1671,7 +1937,7 @@ mod tests {
                 {"udid": "AD11C77F-0104-49B6-8A29-FA9B025D5AB7", "name": "TV", "state": "Shutdown"}
             ],
         }});
-        let devices = parse_simctl(&serde_json::to_vec(&input).unwrap());
+        let devices = parse_simctl_with_input(&serde_json::to_vec(&input).unwrap(), false);
         assert_eq!(
             devices.iter().map(Device::json).collect::<Vec<_>>(),
             [json!({
@@ -1680,9 +1946,74 @@ mod tests {
                 "name": "Phone",
                 "state": "Booted",
                 "canTouch": false,
-                "touchBlockedReason": IOS_TOUCH_BLOCKED_REASON,
+                "touchBlockedReason": ios_touch_blocked_reason(),
             })]
         );
+        let ready_devices = parse_simctl_with_input(&serde_json::to_vec(&input).unwrap(), true);
+        assert_eq!(
+            ready_devices.iter().map(Device::json).collect::<Vec<_>>(),
+            [json!({
+                "platform": "ios",
+                "deviceId": "8010C576-41B5-4C64-BA6C-8D3CE304109B",
+                "name": "Phone",
+                "state": "Booted",
+                "canTouch": true,
+            })]
+        );
+    }
+
+    #[test]
+    fn ios_scale_and_point_formatting_resolve_devicetype_capabilities() {
+        let devices_json = json!({"devices": {
+            "com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
+                {
+                    "udid": "19AF7BC2-8C14-4D0D-B748-EE4A40D85366",
+                    "name": "iPhone 18 Pro",
+                    "state": "Booted",
+                    "isAvailable": true,
+                    "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"
+                }
+            ]
+        }});
+        let entry = parse_simctl_device_entry(
+            &serde_json::to_vec(&devices_json).unwrap(),
+            "19af7bc2-8c14-4d0d-b748-ee4a40d85366",
+        )
+        .unwrap();
+        assert_eq!(entry.0, "Booted");
+        assert_eq!(
+            entry.1.as_deref(),
+            Some("com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro")
+        );
+
+        let types_json = json!({"devicetypes": [
+            {
+                "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro",
+                "bundlePath": "/tmp/FakePhone.simdevicetype"
+            }
+        ]});
+        assert_eq!(
+            parse_devicetype_bundle_path(
+                &serde_json::to_vec(&types_json).unwrap(),
+                "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro",
+            ),
+            Some(PathBuf::from("/tmp/FakePhone.simdevicetype"))
+        );
+
+        let caps_json = json!({
+            "capabilities": {
+                "displays": [{"scale": 3}],
+                "ArtworkTraits": {"ArtworkDeviceScaleFactor": 3}
+            }
+        });
+        assert_eq!(
+            parse_capabilities_scale(&serde_json::to_vec(&caps_json).unwrap()),
+            Some(3.0)
+        );
+        assert_eq!(format_point(510.0 / 3.0), "170");
+        assert_eq!(format_point(100.0 / 3.0), "33.33");
+        assert!(validate_ascii_input_text("hello!", "err").is_ok());
+        assert!(validate_ascii_input_text("한글", "err").is_err());
     }
 
     #[test]
@@ -1723,7 +2054,7 @@ mod tests {
                 name: "Shutdown Sim".into(),
                 state: "Shutdown".into(),
                 can_touch: false,
-                touch_blocked_reason: Some(IOS_TOUCH_BLOCKED_REASON),
+                touch_blocked_reason: Some(IOS_INPUT_TOOLING_MISSING_REASON),
             },
             Device {
                 platform: Platform::Android,
@@ -1739,7 +2070,7 @@ mod tests {
                 name: "iPhone 18 Pro".into(),
                 state: "Booted".into(),
                 can_touch: false,
-                touch_blocked_reason: Some(IOS_TOUCH_BLOCKED_REASON),
+                touch_blocked_reason: Some(IOS_INPUT_TOOLING_MISSING_REASON),
             },
         ];
         sort_devices(&mut devices);
@@ -1909,7 +2240,12 @@ Flags,IntendedVsync,Vsync,OldestInputEvent,NewestInputEvent,HandleInputStart,Ani
     fn baseline_store_evicts_least_recently_used_entry() {
         let mut store = BaselineStore::default();
         for idx in 0..MAX_MOBILE_BASELINES {
-            store.insert(format!("emulator-{idx}"), idx as i64, Vec::new(), Vec::new());
+            store.insert(
+                format!("emulator-{idx}"),
+                idx as i64,
+                Vec::new(),
+                Vec::new(),
+            );
         }
         assert!(store.get_touch("emulator-0").is_some());
         store.insert("emulator-new".into(), 999, Vec::new(), Vec::new());
@@ -1941,7 +2277,10 @@ Flags,IntendedVsync,Vsync,OldestInputEvent,NewestInputEvent,HandleInputStart,Ani
 
     #[test]
     fn swipe_coordinates_adapt_to_720p_1080p_and_scrollable_containers() {
-        assert_eq!(parse_wm_size("Physical size: 720x1280\n"), Some((720, 1280)));
+        assert_eq!(
+            parse_wm_size("Physical size: 720x1280\n"),
+            Some((720, 1280))
+        );
         assert_eq!(
             parse_wm_size("Physical size: 1080x2400\nOverride size: 720x1280\n"),
             Some((720, 1280))
@@ -1966,10 +2305,7 @@ Flags,IntendedVsync,Vsync,OldestInputEvent,NewestInputEvent,HandleInputStart,Ani
             ScrollDirection::Down.swipe_coords(fhd),
             (540, 1800, 540, 600)
         );
-        assert_eq!(
-            ScrollDirection::Up.swipe_coords(fhd),
-            (540, 600, 540, 1800)
-        );
+        assert_eq!(ScrollDirection::Up.swipe_coords(fhd), (540, 600, 540, 1800));
 
         let large = UiBounds {
             left: i32::MAX - 10,
@@ -2004,7 +2340,11 @@ Flags,IntendedVsync,Vsync,OldestInputEvent,NewestInputEvent,HandleInputStart,Ani
 
         let physical = parse_shutdown_target(Platform::Android, "R3CW123456").unwrap_err();
         assert_eq!(physical.status, hyper::StatusCode::BAD_REQUEST);
-        assert!(physical.message.contains("Only Android emulators can be shut down"));
+        assert!(
+            physical
+                .message
+                .contains("Only Android emulators can be shut down")
+        );
 
         let stopped_avd = parse_shutdown_target(Platform::Android, "avd:Medium_Phone").unwrap_err();
         assert_eq!(stopped_avd.status, hyper::StatusCode::SERVICE_UNAVAILABLE);

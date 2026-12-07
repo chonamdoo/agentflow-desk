@@ -34,6 +34,7 @@ struct LiveMobileFixture {
     data_dir: PathBuf,
     adb_log: PathBuf,
     xcrun_log: PathBuf,
+    axe_log: PathBuf,
     port: u16,
     _child: ChildGuard,
 }
@@ -46,6 +47,10 @@ impl Drop for LiveMobileFixture {
 
 impl LiveMobileFixture {
     fn start() -> Self {
+        Self::start_with_options(true)
+    }
+
+    fn start_with_options(with_axe: bool) -> Self {
         let root = std::env::temp_dir().join(format!("qa-mobile-e2e-{}", Uuid::new_v4()));
         let bin_dir = root.join("bin");
         let state_dir = root.join("mock-state");
@@ -85,6 +90,17 @@ impl LiveMobileFixture {
 
         let adb_log = state_dir.join("adb.log");
         let xcrun_log = state_dir.join("xcrun.log");
+        let axe_log = state_dir.join("axe.log");
+        let fake_sim_bundle = state_dir.join("FakePhone.simdevicetype");
+        let fake_caps_dir = fake_sim_bundle.join("Contents/Resources");
+        fs::create_dir_all(&fake_caps_dir).unwrap();
+        fs::write(
+            fake_caps_dir.join("capabilities.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>capabilities</key><dict><key>displays</key><array><dict><key>scale</key><integer>3</integer></dict></array></dict></dict></plist>"#,
+        )
+        .unwrap();
 
         write_executable(
             &bin_dir.join("adb"),
@@ -195,8 +211,14 @@ esac
                 r#"#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "{log}"
-if [ "$1" = "simctl" ] && [ "$2" = "list" ]; then
-  printf '{{"devices":{{"com.apple.CoreSimulator.SimRuntime.iOS-18-0":[{{"udid":"{udid}","name":"iPhone Test","state":"Booted","isAvailable":true}}]}}}}\n'
+if [ "$1" = "simctl" ] && [ "$2" = "list" ] && [ "${{3:-}}" = "devices" ]; then
+  printf '{{"devices":{{"com.apple.CoreSimulator.SimRuntime.iOS-18-0":[{{"udid":"{udid}","name":"iPhone Test","state":"Booted","isAvailable":true,"deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"}}]}}}}
+'
+  exit 0
+fi
+if [ "$1" = "simctl" ] && [ "$2" = "list" ] && [ "${{3:-}}" = "devicetypes" ]; then
+  printf '{{"devicetypes":[{{"identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro","bundlePath":"{bundle}"}}]}}
+'
   exit 0
 fi
 if [ "$1" = "simctl" ] && [ "$2" = "launch" ]; then
@@ -206,29 +228,56 @@ fi
 "#,
                 log = xcrun_log.display(),
                 udid = IOS_UDID,
+                bundle = fake_sim_bundle.display(),
             ),
         );
 
-        let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
-        let server_path = format!("{}:{base_path}", bin_dir.display());
+        if with_axe {
+            write_executable(
+                &bin_dir.join("axe"),
+                &format!(
+                    r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "type" ]; then
+  STDIN_VAL="$(cat)"
+  printf 'ARGS:%s|STDIN:%s\n' "$*" "$STDIN_VAL" >> "{log}"
+else
+  printf 'ARGS:%s\n' "$*" >> "{log}"
+fi
+"#,
+                    log = axe_log.display(),
+                ),
+            );
+        }
+
+        let server_path = if with_axe {
+            let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+            format!("{}:{base_path}", bin_dir.display())
+        } else {
+            format!("{}:/usr/bin:/bin", bin_dir.display())
+        };
         let bin = env!("CARGO_BIN_EXE_af-desk-server");
         let migrations = af_desk_db::test_support::migrations_dir();
 
-        let mut child = StdCommand::new(bin)
-            .args([
-                "--port",
-                "0",
-                "--token-file",
-                &token_file.display().to_string(),
-                "--lock-home",
-                &lock_home.display().to_string(),
-                "--data-dir",
-                &data_dir.display().to_string(),
-                "--migrations-dir",
-                &migrations.display().to_string(),
-            ])
-            .env("PATH", &server_path)
-            .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+        let mut cmd = StdCommand::new(bin);
+        cmd.args([
+            "--port",
+            "0",
+            "--token-file",
+            &token_file.display().to_string(),
+            "--lock-home",
+            &lock_home.display().to_string(),
+            "--data-dir",
+            &data_dir.display().to_string(),
+            "--migrations-dir",
+            &migrations.display().to_string(),
+        ])
+        .env("PATH", &server_path)
+        .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1");
+        if !with_axe {
+            cmd.env("AFDESK_DISABLE_HOST_AXE", "1");
+        }
+        let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -254,6 +303,7 @@ fi
             data_dir,
             adb_log,
             xcrun_log,
+            axe_log,
             port,
             _child: guard,
         }
@@ -405,12 +455,17 @@ async fn local_mobile_qa_endpoints_enforce_determinism_security_and_honest_ios_s
         .iter()
         .find(|d| d["platform"] == "ios")
         .expect("ios device");
-    assert_eq!(ios_dev["canTouch"], false);
-    assert!(
-        ios_dev["touchBlockedReason"]
-            .as_str()
-            .is_some_and(|s| s.contains("터치"))
-    );
+    let expect_ios_touch = cfg!(target_os = "macos");
+    assert_eq!(ios_dev["canTouch"], expect_ios_touch);
+    if expect_ios_touch {
+        assert!(ios_dev.get("touchBlockedReason").is_none());
+    } else {
+        assert!(
+            ios_dev["touchBlockedReason"]
+                .as_str()
+                .is_some_and(|s| s.contains("터치"))
+        );
+    }
 
     let (hier_status, hier) = fixture
         .request(
@@ -650,7 +705,7 @@ async fn local_mobile_qa_endpoints_enforce_determinism_security_and_honest_ios_s
         )
         .await;
     assert_eq!(ios_launch_status, StatusCode::OK);
-    assert_eq!(ios_launch["canTouch"], false);
+    assert_eq!(ios_launch["canTouch"], cfg!(target_os = "macos"));
     assert_eq!(ios_launch["isAfRunDone"], false);
 
     let (ios_bad_bundle, _) = fixture
@@ -667,19 +722,41 @@ async fn local_mobile_qa_endpoints_enforce_determinism_security_and_honest_ios_s
         .request(
             Method::POST,
             &format!("/api/qa/mobile/devices/ios/{IOS_UDID}/input"),
-            Some(json!({"kind": "tap", "x": 100.0, "y": 200.0})),
+            Some(json!({"kind": "tap", "x": 300.0, "y": 600.0})),
             true,
         )
         .await;
-    assert_eq!(ios_input_status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(ios_input["error"]["code"], "capability_unavailable");
-    assert_eq!(ios_input["error"]["capability"], "qa.ios_simulator_input");
-    assert_eq!(ios_input["error"]["reason"], "not_built");
-    assert!(
-        ios_input["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("터치"))
-    );
+    if cfg!(target_os = "macos") {
+        assert_eq!(ios_input_status, StatusCode::OK);
+        assert_eq!(ios_input["ok"], true);
+        assert_eq!(ios_input["isAfRunDone"], false);
+
+        let (ios_text_status, ios_text) = fixture
+            .request(
+                Method::POST,
+                &format!("/api/qa/mobile/devices/ios/{IOS_UDID}/input"),
+                Some(json!({"kind": "text", "text": "-hello 123"})),
+                true,
+            )
+            .await;
+        assert_eq!(ios_text_status, StatusCode::OK);
+        assert_eq!(ios_text["ok"], true);
+
+        let (ios_non_ascii_status, _) = fixture
+            .request(
+                Method::POST,
+                &format!("/api/qa/mobile/devices/ios/{IOS_UDID}/input"),
+                Some(json!({"kind": "text", "text": "안녕"})),
+                true,
+            )
+            .await;
+        assert_eq!(ios_non_ascii_status, StatusCode::BAD_REQUEST);
+    } else {
+        assert_eq!(ios_input_status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(ios_input["error"]["code"], "capability_unavailable");
+        assert_eq!(ios_input["error"]["capability"], "qa.ios_simulator_input");
+        assert_eq!(ios_input["error"]["reason"], "unsupported_platform");
+    }
 
     let (ios_blocked_status, ios_blocked) = fixture
         .request(
@@ -715,4 +792,56 @@ async fn local_mobile_qa_endpoints_enforce_determinism_security_and_honest_ios_s
     let xcrun_log = fs::read_to_string(&fixture.xcrun_log).unwrap();
     assert!(xcrun_log.contains(&format!("simctl launch {IOS_UDID} com.example.desk-app")));
     assert!(!xcrun_log.contains("whoami"));
+
+    if cfg!(target_os = "macos") {
+        let axe_log = fs::read_to_string(&fixture.axe_log).unwrap();
+        assert!(
+            axe_log.contains(&format!("ARGS:tap -x 100 -y 200 --udid {IOS_UDID}")),
+            "unexpected axe log: {axe_log}"
+        );
+        assert!(
+            axe_log.contains(&format!(
+                "ARGS:type --stdin --udid {IOS_UDID}|STDIN:-hello 123"
+            )),
+            "unexpected axe log: {axe_log}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ios_input_fails_closed_when_axe_tooling_is_missing() {
+    let fixture = LiveMobileFixture::start_with_options(false);
+    let (dev_status, devices) = fixture
+        .request(Method::GET, "/api/qa/mobile/devices", None, true)
+        .await;
+    assert_eq!(dev_status, StatusCode::OK);
+    let list = devices["devices"].as_array().expect("devices array");
+    let ios_dev = list
+        .iter()
+        .find(|d| d["platform"] == "ios")
+        .expect("ios device");
+    assert_eq!(ios_dev["canTouch"], false);
+    assert!(
+        ios_dev["touchBlockedReason"]
+            .as_str()
+            .is_some_and(|s| s.contains("터치"))
+    );
+
+    let (input_status, input_body) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/qa/mobile/devices/ios/{IOS_UDID}/input"),
+            Some(json!({"kind": "tap", "x": 100.0, "y": 200.0})),
+            true,
+        )
+        .await;
+    if cfg!(target_os = "macos") {
+        assert_eq!(input_status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(input_body["error"]["reason"], "missing_dependency");
+    } else {
+        assert_eq!(input_status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(input_body["error"]["reason"], "unsupported_platform");
+    }
+    assert_eq!(input_body["error"]["code"], "capability_unavailable");
+    assert_eq!(input_body["error"]["capability"], "qa.ios_simulator_input");
 }
