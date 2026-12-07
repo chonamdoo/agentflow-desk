@@ -240,8 +240,9 @@ pub use ops_studios::{
     FactoryWorkerStatus, GitCommitRequest, GitCommitResponse, GitPushRequest, GitPushResponse,
     GithubConnectionStatus, GithubIssueRecord, GithubPrRecord, IncidentActionResponse,
     IncidentRecordEntry, IncidentsStoreResponse, ProjectAutomationSettings, ProjectVisionResponse,
-    ScorecardParticipantRow, StartThinkSessionRequest, StudioDeliverableRecord, StudioRecipeRecord,
-    StudioRecord, UpdateAutomationRequest, UpsertGithubIssueRequest,
+    RunAutomationOutcome, ScorecardParticipantRow, StartThinkSessionRequest,
+    StudioDeliverableRecord, StudioRecipeRecord, StudioRecord, UpdateAutomationRequest,
+    UpsertGithubIssueRequest,
 };
 pub use provider_accounts::{
     AccountAuthState, AccountLoginCommandResponse, AccountQuotaSnapshot, AutoFailoverScopes,
