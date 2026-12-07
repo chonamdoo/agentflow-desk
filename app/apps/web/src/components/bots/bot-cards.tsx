@@ -177,11 +177,14 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
   const verifiedSummary = formatActionDescriptorSummary(card.descriptor);
   const isAfReadOnlyLink =
     card.isAfItem === true || card.source === "af_workflow" || card.kind === "delegation";
-  const meta = CARD_KIND_META[card.kind];
+  const resolvedKind: BotCardKind = Object.hasOwn(CARD_KIND_META, card.kind)
+    ? card.kind
+    : "approval";
+  const meta = CARD_KIND_META[resolvedKind];
   const isHighRisk =
     card.descriptor.actionClass === "financial" || card.descriptor.actionClass === "destructive";
   const needsHighlight =
-    !isAfReadOnlyLink && (card.kind === "approval" || card.kind === "takeover");
+    !isAfReadOnlyLink && (resolvedKind === "approval" || resolvedKind === "takeover");
 
   const triggerAction = (action: BotCardActionType) => {
     if (isAfReadOnlyLink) return;
@@ -300,7 +303,7 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
           <dl className="kv mt-1.5 text-[10.5px]">
             <dt className="font-semibold text-muted-foreground">payload sha256</dt>
             <dd className="font-mono break-all text-foreground">
-              {card.payloadSha256.slice(0, 12)}
+              {(card.payloadSha256 ?? "").slice(0, 12)}
             </dd>
             <dt className="font-semibold text-muted-foreground">policy_epoch</dt>
             <dd className="font-mono break-all text-foreground">
@@ -398,7 +401,7 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
             </span>
           </div>
         ) : (
-          card.actions.map((act) => (
+          (card.actions ?? []).map((act) => (
             <button
               key={act.id}
               type="button"

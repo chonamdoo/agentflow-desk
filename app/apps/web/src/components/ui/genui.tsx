@@ -1,7 +1,13 @@
 import {
   type A2UiActionPayload,
+  type A2UiCheckRule,
   type A2UiCompiledBlock,
+  asksForSecret,
   buildA2UiActionEvent,
+  evaluateA2UiChecks,
+  mimicsAuthorityTitle,
+  redactSecrets,
+  resolveBoundString,
   setJsonPointer,
   validateAndClassifyA2UiSurface,
 } from "@codeden/contracts";
@@ -58,6 +64,9 @@ export interface GenUiFormField {
   placeholder?: string;
   required?: boolean;
   bindingPath?: string;
+  checks?: readonly A2UiCheckRule[];
+  labelExpr?: unknown;
+  placeholderExpr?: unknown;
 }
 
 export interface GenUiFormBlock extends Partial<OptionClaims>, Partial<CardEvidence> {
@@ -65,6 +74,7 @@ export interface GenUiFormBlock extends Partial<OptionClaims>, Partial<CardEvide
   id?: string;
   blockId?: string;
   title?: string;
+  titleExpr?: unknown;
   subtitle?: string;
   fields: readonly GenUiFormField[];
   submitLabel?: string;
@@ -90,6 +100,7 @@ export interface GenUiChoiceListBlock extends Partial<CardEvidence> {
   id?: string;
   blockId?: string;
   title?: string;
+  titleExpr?: unknown;
   items?: readonly GenUiChoiceItem[];
   options?: readonly GenUiChoiceItem[];
   a2uiDataModel?: Readonly<Record<string, unknown>>;
@@ -160,6 +171,7 @@ export interface GenUiToggleGroupBlock {
   id?: string;
   blockId?: string;
   title?: string;
+  titleExpr?: unknown;
   items?: readonly GenUiToggleItem[];
   toggles?: readonly GenUiToggleItem[];
   a2uiDataModel?: Readonly<Record<string, unknown>>;
@@ -221,6 +233,25 @@ function resolveProgressPercent(item: GenUiProgressItem): number {
   return 0;
 }
 
+const sanitizeLiveText = (raw: string) =>
+  redactSecrets(raw)
+    .replace(/\p{Cc}/gu, " ")
+    .trim();
+const resolveLiveBoundText = (
+  expr: unknown,
+  dm: Readonly<Record<string, unknown>>,
+  fallback: string | undefined,
+  reject?: (text: string) => boolean,
+) => {
+  if (expr === undefined) return fallback;
+  const next = sanitizeLiveText(resolveBoundString(expr, dm));
+  return next && !reject?.(next) ? next : fallback;
+};
+const liveTitleOf = (e: unknown, dm: Readonly<Record<string, unknown>>, fb?: string) =>
+  resolveLiveBoundText(e, dm, fb, mimicsAuthorityTitle);
+const liveFieldOf = (e: unknown, dm: Readonly<Record<string, unknown>>, fb?: string) =>
+  resolveLiveBoundText(e, dm, fb, asksForSecret);
+
 function compiledA2UiToBlock(
   compiled: A2UiCompiledBlock,
   id: string | undefined,
@@ -232,17 +263,11 @@ function compiledA2UiToBlock(
         kind: "form",
         id,
         title: compiled.title,
+        titleExpr: compiled.titleExpr,
         subtitle: compiled.subtitle,
         submitLabel: compiled.submitLabel,
         actionName: compiled.actionName,
-        fields: compiled.fields.map((f) => ({
-          id: f.id,
-          label: f.label,
-          value: f.value,
-          placeholder: f.placeholder,
-          required: f.required,
-          bindingPath: f.bindingPath,
-        })),
+        fields: compiled.fields.map((f) => ({ ...f })),
         a2uiDataModel: dataModel,
       };
     case "choice_list":
@@ -250,6 +275,7 @@ function compiledA2UiToBlock(
         kind: "choice_list",
         id,
         title: compiled.title,
+        titleExpr: compiled.titleExpr,
         items: compiled.options.map((o) => ({
           id: o.id,
           label: o.title,
@@ -297,6 +323,7 @@ function compiledA2UiToBlock(
         kind: "toggle_group",
         id,
         title: compiled.title,
+        titleExpr: compiled.titleExpr,
         items: compiled.toggles.map((t) => ({
           id: t.id,
           label: t.label,
@@ -709,9 +736,32 @@ function GenUiFormRenderer({
   const [dataModel, setDataModel] = React.useState<Record<string, unknown>>(() => ({
     ...(block.a2uiDataModel ?? {}),
   }));
+  const [touchedFields, setTouchedFields] = React.useState<Record<string, boolean>>({});
+  const [submitAttempted, setSubmitAttempted] = React.useState(false);
+
+  const hasFieldChecks = block.fields.some((f) => f.checks && f.checks.length > 0);
+  const fieldErrorsByKey = new Map<string, readonly string[]>();
+  const requiredMsg = locale === "en" ? "This field is required." : "필수 입력 항목입니다.";
+  for (const [index, field] of block.fields.entries()) {
+    const key = resolveFieldKey(field, index);
+    const msgs: string[] = [];
+    if (field.required && (values[key] ?? "").trim().length === 0) msgs.push(requiredMsg);
+    if (field.checks?.length) {
+      const res = evaluateA2UiChecks(field.checks, dataModel, sanitizeLiveText);
+      if (!res.ok) msgs.push(res.message);
+      else if (!res.valid) msgs.push(...res.failures.map((f) => f.message));
+    }
+    if (msgs.length > 0) fieldErrorsByKey.set(key, msgs);
+  }
+  const hasValidationErrors = fieldErrorsByKey.size > 0;
+  const liveTitle = liveTitleOf(block.titleExpr, dataModel, block.title);
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (hasValidationErrors) {
+      setSubmitAttempted(true);
+      return;
+    }
     const snapshotValues = { ...values };
     onSubmitReview?.({ blockId: resolvedBlockId, values: snapshotValues });
     if (onA2UiAction) {
@@ -727,8 +777,13 @@ function GenUiFormRenderer({
   };
 
   return (
-    <form data-slot="genui-form" onSubmit={handleSubmit} className="flex flex-col gap-3">
-      {block.title && <p className="t-ui text-fg">{block.title}</p>}
+    <form
+      data-slot="genui-form"
+      noValidate={hasFieldChecks || undefined}
+      onSubmit={handleSubmit}
+      className="flex flex-col gap-3"
+    >
+      {liveTitle && <p className="t-ui text-fg">{liveTitle}</p>}
       {block.subtitle && <p className="t-2xs text-fg3">{block.subtitle}</p>}
       {hasDecisionData && (
         <div data-slot="genui-decision-evidence" className="flex flex-col gap-2">
@@ -747,17 +802,24 @@ function GenUiFormRenderer({
       )}
       {block.fields.map((field, index) => {
         const key = resolveFieldKey(field, index);
+        const liveLabel = liveFieldOf(field.labelExpr, dataModel, field.label) ?? field.label;
+        const livePlaceholder =
+          liveFieldOf(field.placeholderExpr, dataModel, field.placeholder) ?? field.placeholder;
+        const errors = fieldErrorsByKey.get(key) ?? [];
+        const showError = (touchedFields[key] || submitAttempted) && errors.length > 0;
         return (
           <label key={key} className="grid gap-1.5">
-            <span className="t-3xs text-fg4">{field.label}</span>
+            <span className="t-3xs text-fg4">{liveLabel}</span>
             <input
               type="text"
               name={key}
               required={field.required}
-              placeholder={field.placeholder}
+              placeholder={livePlaceholder}
+              aria-invalid={showError ? true : undefined}
               value={values[key] ?? ""}
               onChange={(event) => {
                 const nextValue = event.target.value;
+                setTouchedFields((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
                 setValues((prev) => ({ ...prev, [key]: nextValue }));
                 if (field.bindingPath) {
                   setDataModel((prev) =>
@@ -767,6 +829,11 @@ function GenUiFormRenderer({
               }}
               className="in"
             />
+            {showError && (
+              <span role="alert" data-slot="genui-field-error" className="t-3xs text-failed">
+                {errors[0]}
+              </span>
+            )}
           </label>
         );
       })}
@@ -814,10 +881,11 @@ function GenUiChoiceListRenderer({
   const [dataModel, setDataModel] = React.useState<Record<string, unknown>>(() => ({
     ...(block.a2uiDataModel ?? {}),
   }));
+  const liveTitle = liveTitleOf(block.titleExpr, dataModel, block.title);
 
   return (
     <div data-slot="genui-choice-list" className="flex flex-col gap-1.5">
-      {block.title && <p className="mb-1.5 t-ui text-fg">{block.title}</p>}
+      {liveTitle && <p className="mb-1.5 t-ui text-fg">{liveTitle}</p>}
       <DecisionCardHeader
         evidence={evidence}
         optionLabelsById={optionLabelsById}
@@ -1049,12 +1117,13 @@ function GenUiToggleGroupRenderer({
     ...(block.a2uiDataModel ?? {}),
   }));
   const enabledCount = items.filter((item) => states[item.id] ?? item.enabled).length;
+  const liveTitle = liveTitleOf(block.titleExpr, dataModel, block.title);
 
   return (
     <div data-slot="genui-toggle-group">
-      {block.title && (
+      {liveTitle && (
         <div className="mb-1.5 flex items-center gap-2">
-          <span className="flex-1 t-ui text-fg">{block.title}</span>
+          <span className="flex-1 t-ui text-fg">{liveTitle}</span>
           <span className="t-3xs text-fg4">
             {locale === "en" ? `${enabledCount} on` : `${enabledCount}개 켜짐`}
           </span>
