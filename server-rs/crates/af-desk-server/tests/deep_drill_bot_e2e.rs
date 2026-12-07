@@ -929,3 +929,133 @@ async fn bot_instructions_mention_does_not_auto_delegate_and_explicit_korean_men
     drop(ws);
     fixture.finish().await;
 }
+
+#[tokio::test]
+async fn bot_settings_g13_g40_g42_g68_persisted_and_exec_host_enforced() {
+    let fixture = Fixture::start().await;
+
+    let (st_acct, acct) = fixture
+        .request(
+            Method::POST,
+            "/api/provider-accounts",
+            json!({
+                "id": "acc-e2e-claude",
+                "providerKind": "claude",
+                "label": "E2E Claude",
+                "authMode": "subscription_cli"
+            }),
+        )
+        .await;
+    assert_eq!(st_acct, StatusCode::CREATED, "{acct}");
+
+    let (st_bad_host, bad_host_err) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "slug": "bad-host-bot",
+                "displayName": "Bad Host",
+                "execHostId": "nonexistent-host"
+            }),
+        )
+        .await;
+    assert_eq!(st_bad_host, StatusCode::BAD_REQUEST, "{bad_host_err}");
+    assert_eq!(bad_host_err["error"]["code"], "host_unavailable");
+
+    let (st_create, created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "slug": "g-settings-bot",
+                "displayName": "Settings Bot",
+                "approvalMode": "auto_review",
+                "avatarSeed": "preset:3",
+                "execHostId": "local",
+                "accountId": "acc-e2e-claude"
+            }),
+        )
+        .await;
+    assert_eq!(st_create, StatusCode::CREATED, "{created}");
+    let bot_id = created["bot"]["botId"].as_str().expect("botId").to_string();
+    assert_eq!(created["bot"]["autonomyLevel"], 1);
+    assert_eq!(created["bot"]["approvalMode"], "auto_review");
+    assert_eq!(created["bot"]["avatarSeed"], "preset:3");
+    assert_eq!(created["bot"]["execHostId"], "local");
+    assert_eq!(created["bot"]["providerPreference"]["harness"], "claude");
+    assert_eq!(
+        created["bot"]["providerPreference"]["accountId"],
+        "acc-e2e-claude"
+    );
+
+    let (st_patch, patched) = fixture
+        .request(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}"),
+            json!({
+                "approvalMode": "ask_dangerous_only",
+                "autonomyLevel": 3,
+                "avatarSeed": "img:edited42.png"
+            }),
+        )
+        .await;
+    assert_eq!(st_patch, StatusCode::OK, "{patched}");
+    assert_eq!(patched["bot"]["autonomyLevel"], 3);
+    assert_eq!(patched["bot"]["approvalMode"], "ask_dangerous_only");
+    assert_eq!(patched["bot"]["avatarSeed"], "img:edited42.png");
+
+    let (st_detail, detail) = fixture
+        .request(Method::GET, &format!("/api/bots/{bot_id}"), Value::Null)
+        .await;
+    assert_eq!(st_detail, StatusCode::OK, "{detail}");
+    assert_eq!(detail["bot"]["approvalMode"], "ask_dangerous_only");
+    assert_eq!(detail["bot"]["avatarSeed"], "img:edited42.png");
+    assert_eq!(detail["bot"]["execHostId"], "local");
+    assert_eq!(detail["providerPreference"]["accountId"], "acc-e2e-claude");
+
+    let (st_host, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/hosts",
+            json!({
+                "hostId": "ssh-e2e",
+                "kind": "ssh",
+                "label": "SSH E2E",
+                "address": "10.9.8.7"
+            }),
+        )
+        .await;
+    assert_eq!(st_host, StatusCode::CREATED);
+
+    let (st_move, moved) = fixture
+        .request(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}"),
+            json!({ "execHostId": "ssh-e2e" }),
+        )
+        .await;
+    assert_eq!(st_move, StatusCode::OK, "{moved}");
+    assert_eq!(moved["bot"]["execHostId"], "ssh-e2e");
+
+    let (st_run, run_err) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/runs"),
+            json!({ "domain": "custom", "prompt": "blocked remote" }),
+        )
+        .await;
+    assert_eq!(st_run, StatusCode::BAD_REQUEST, "{run_err}");
+    assert_eq!(run_err["error"]["code"], "host_unavailable");
+
+    let (st_chat, chat_err) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/messages"),
+            json!({ "content": "blocked remote chat" }),
+        )
+        .await;
+    assert_eq!(st_chat, StatusCode::BAD_REQUEST, "{chat_err}");
+    assert_eq!(chat_err["error"]["code"], "host_unavailable");
+
+    fixture.finish().await;
+}

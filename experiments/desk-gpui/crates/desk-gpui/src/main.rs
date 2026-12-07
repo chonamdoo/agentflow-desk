@@ -10527,7 +10527,9 @@ impl DeskApp {
                 &settings_doc.models,
             );
             let response_style = settings_doc.response_style.clone();
+            let snap_caps = snap.capabilities.clone();
             self.settings_pane.update(cx, |p, cx| {
+                p.set_capabilities(snap_caps, cx);
                 p.sync_from_snapshot(
                     &snap.settings,
                     &snap.runner.providers,
@@ -11024,6 +11026,10 @@ impl DeskApp {
             .snapshot
             .as_ref()
             .and_then(|snap| snap.capabilities.clone());
+        let caps_for_settings = self.capabilities.clone();
+        self.settings_pane.update(cx, |p, cx| {
+            p.set_capabilities(caps_for_settings, cx);
+        });
 
         self.projects = project_overviews;
         cap_af_compositions_cache(&mut self.af_compositions_by_project, &self.projects);
@@ -11402,6 +11408,7 @@ fn bot_summary_to_view(bot: BotSummary) -> BotListItemView {
         origin_template_id: bot.origin_template_id,
         conversation_id: bot.conversation_id,
         avatar_seed: bot.avatar_seed,
+        exec_host_id: bot.exec_host_id,
         state: bot.state,
         autonomy_level: bot.autonomy_level,
         approval_mode: bot.approval_mode,
@@ -19077,6 +19084,7 @@ mod tests {
                 origin_template_id: None,
                 conversation_id: None,
                 avatar_seed: None,
+                exec_host_id: None,
                 state: "idle".to_string(),
                 autonomy_level,
                 approval_mode: Some(approval_mode.to_string()),
@@ -19176,6 +19184,7 @@ mod tests {
                 origin_template_id: None,
                 conversation_id: None,
                 avatar_seed: None,
+                exec_host_id: None,
                 state: "idle".to_string(),
                 autonomy_level,
                 approval_mode: Some(approval_mode.to_string()),
