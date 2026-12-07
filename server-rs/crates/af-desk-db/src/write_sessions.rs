@@ -2671,6 +2671,7 @@ impl DeskDb {
                      VALUES (?1, ?2, ?3, ?4, ?5, 'assistant_message', 'completed', ?6, ?7, ?7)",
                     params![sid, item_id, tid, trid, next_pos, data_json, now],
                 )?;
+                upsert_item_search_on_conn(tx, &sid, &item_id, "assistant_message", &item_json)?;
                 tx.execute(
                     "UPDATE turns SET status = 'completed', completed_at = ?3 \
                      WHERE session_id = ?1 AND id = ?2",

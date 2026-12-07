@@ -105,7 +105,30 @@ fn write_sessions_populates_item_search_live_and_cursor_paginates_mixed_items() 
             None,
         )
         .expect("complete turn 1");
-    expected_s1_ids_newest_first.push(comp["itemId"].as_str().expect("comp itemId").to_string());
+    let comp_id = comp["itemId"].as_str().expect("comp itemId").to_string();
+    expected_s1_ids_newest_first.push(comp_id.clone());
+
+    let comp_live_count: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM item_search WHERE session_id = ?1 AND item_id = ?2",
+                [&s1.id, &comp_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("query assistant item_search live row");
+    assert_eq!(comp_live_count, 1);
+
+    let comp_fts_count: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM item_search_fts WHERE item_search_fts MATCH '\"G21\"'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("query assistant item_search_fts row");
+    assert_eq!(comp_fts_count, 2);
 
     let t2 = db
         .append_session_turn_message(

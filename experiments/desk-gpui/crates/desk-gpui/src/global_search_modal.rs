@@ -310,6 +310,7 @@ impl GlobalSearchModal {
             && !self.projects.iter().any(|p| p.id == pid)
         {
             self.project_filter = None;
+            self.next_cursor = None;
         }
         cx.notify();
     }
