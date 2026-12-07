@@ -1173,6 +1173,17 @@ impl ClaudeAdapter {
                         &wi.allowed_tool_names,
                     );
                 }
+                if request.permission.allows_skill_mcp(IsolationScope::Session)
+                    && let Some(sm) = &request.skill_mcp
+                    && let Some(config_path) = &sm.mcp_config_path
+                {
+                    append_claude_mcp_attachment(
+                        &mut args,
+                        config_path,
+                        &sm.server_name,
+                        &sm.allowed_tool_names,
+                    );
+                }
             }
             IsolationScope::Bot => {
                 args.extend(
@@ -1180,6 +1191,7 @@ impl ClaudeAdapter {
                         .iter()
                         .map(|arg| (*arg).to_string()),
                 );
+                let mut attached_bot_mcp = false;
                 if let Some(ro) = &request.readonly_mcp
                     && let Some(config_path) = &ro.mcp_config_path
                 {
@@ -1189,6 +1201,21 @@ impl ClaudeAdapter {
                         &ro.server_name,
                         &ro.allowed_tool_names,
                     );
+                    attached_bot_mcp = true;
+                }
+                if request.permission.allows_skill_mcp(IsolationScope::Bot)
+                    && let Some(sm) = &request.skill_mcp
+                    && let Some(config_path) = &sm.mcp_config_path
+                {
+                    append_claude_mcp_attachment(
+                        &mut args,
+                        config_path,
+                        &sm.server_name,
+                        &sm.allowed_tool_names,
+                    );
+                    attached_bot_mcp = true;
+                }
+                if attached_bot_mcp {
                     let has_mode = args.iter().any(|arg| {
                         arg == "--permission-mode" || arg.starts_with("--permission-mode=")
                     });
@@ -2295,6 +2322,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            skill_mcp: None,
             attachments: &[],
             extra_readable_dirs: &[],
             cwd: None,
@@ -2332,6 +2360,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            skill_mcp: None,
             attachments: &[],
             extra_readable_dirs: &[],
             cwd: None,
@@ -2384,6 +2413,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            skill_mcp: None,
             attachments: &[],
             extra_readable_dirs: std::slice::from_ref(&project_dir),
             cwd: Some(leader_dir.as_path()),
