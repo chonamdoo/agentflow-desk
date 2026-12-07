@@ -20,7 +20,12 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(LimitSwitchModal, SOURCES;
     "long-text", LongText, long_text, || sv(&[LONG_MESSAGE]), None;
 );
 
-fn sample_provider(id: &str, display_name: &str, model_id: &str, model_label: &str) -> PickerProvider {
+fn sample_provider(
+    id: &str,
+    display_name: &str,
+    model_id: &str,
+    model_label: &str,
+) -> PickerProvider {
     PickerProvider {
         id: id.to_string(),
         display_name: display_name.to_string(),
