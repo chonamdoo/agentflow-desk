@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::{
-    collect_all_repo_calls, collect_rust_repo_calls, collect_web_repo_calls, extract_rust_calls,
-    extract_web_calls, is_skipped_rust_path, is_skipped_web_path, normalize_api_path,
+    GuardViolationReason, UnavailableUiBehavior, analyze_sources_guard_inventory,
+    collect_all_repo_calls, collect_repo_guard_inventory, collect_rust_repo_calls,
+    collect_web_repo_calls, extract_rust_calls, extract_web_calls, is_skipped_rust_path,
+    is_skipped_web_path, normalize_api_path, verify_unavailable_ui_guards,
 };
 
 #[test]
@@ -655,4 +658,472 @@ export async function callers(unknownOpts: RequestInit, buildOpts: () => Request
     assert_eq!(count_of("GET", "/api/multi-a/x"), 1, "pairs={pairs:?}");
     assert_eq!(count_of("GET", "/api/multi-b/x"), 1, "pairs={pairs:?}");
     assert_eq!(count_of("POST", "/api/wrapper-ping"), 1, "pairs={pairs:?}");
+}
+
+#[test]
+fn r3_minor_eval_obj_init_preserves_state_before_param_spread() {
+    let src = r#"
+async function postFirstWrapper(path: string, init: RequestInit = {}) {
+  return await fetch(`/api/post-first${path}`, { method: "POST", ...init });
+}
+
+async function unknownFirstWrapper(
+  path: string,
+  unknownGlobal: RequestInit,
+  init: RequestInit = {},
+) {
+  return await fetch(`/api/unknown-first${path}`, { ...unknownGlobal, ...init });
+}
+
+export async function run(unknownGlobal: RequestInit) {
+  async function unknownOuterWrapper(path: string, init: RequestInit = {}) {
+    return await fetch(`/api/unknown-outer${path}`, { ...unknownGlobal, ...init });
+  }
+
+  await postFirstWrapper("/default");
+  await postFirstWrapper("/with-creds", { credentials: "include" });
+  await postFirstWrapper("/override", { method: "PATCH" });
+  await unknownFirstWrapper("/omitted", unknownGlobal);
+  await unknownFirstWrapper("/explicit-del", unknownGlobal, { method: "DELETE" });
+  await unknownOuterWrapper("/omitted");
+  await unknownOuterWrapper("/explicit-put", { method: "PUT" });
+}
+"#;
+    let calls = extract_web_calls(src, "app/apps/web/src/lib/api/r3-minor.ts").expect("extract");
+    let pairs: Vec<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    assert!(
+        pairs.contains(&("POST", "/api/post-first/default")),
+        "pairs={pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("POST", "/api/post-first/with-creds")),
+        "pairs={pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("PATCH", "/api/post-first/override")),
+        "pairs={pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("DELETE", "/api/unknown-first/explicit-del")),
+        "pairs={pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("PUT", "/api/unknown-outer/explicit-put")),
+        "pairs={pairs:?}"
+    );
+    for bad in [
+        ("GET", "/api/post-first/default"),
+        ("GET", "/api/post-first/with-creds"),
+        ("GET", "/api/unknown-first/omitted"),
+        ("GET", "/api/unknown-first/explicit-del"),
+        ("GET", "/api/unknown-outer/omitted"),
+        ("GET", "/api/unknown-outer/explicit-put"),
+    ] {
+        assert!(!pairs.contains(&bad), "unexpected {bad:?} in {pairs:?}");
+    }
+}
+
+#[test]
+fn cap_guard_gpui_multihop_hidden_and_disabled() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "experiments/desk-gpui/crates/desk-protocol/src/client.rs".into(),
+        r#"
+impl DeskClient {
+    pub async fn run_terminal(&self) -> Result<(), DeskError> {
+        let url = self.config.http_url("api/terminal/run")?;
+        let _ = self.authorized_request(Method::POST, url)?.send().await;
+        Ok(())
+    }
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/controller.rs".into(),
+        r#"
+impl BackendController {
+    pub fn start_terminal(&self) {
+        self.client.run_terminal();
+    }
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/toolbar.rs".into(),
+        r#"
+impl Toolbar {
+    pub fn render_when(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().when(is_capability_available(CapabilityId::TerminalPty), |d| {
+            d.on_click(cx.listener(Self::handle_launch))
+        })
+    }
+
+    pub fn render_disabled(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ok = self.capabilities.get(&CapabilityId::TerminalPty) == CapabilityState::Available;
+        div()
+            .disabled(!ok)
+            .on_click(cx.listener(Self::handle_launch))
+    }
+
+    pub fn render_early_return(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if capability_state(CapabilityId::TerminalPty) != CapabilityState::Available {
+            return div();
+        }
+        div().on_click(move |_, _, _| self.handle_launch())
+    }
+
+    fn handle_launch(&self) {
+        self.controller.start_terminal();
+    }
+}
+"#
+        .into(),
+    );
+
+    let audit =
+        verify_unavailable_ui_guards(&files, "gpui", "POST", "/api/terminal/run", "terminal.pty")
+            .expect("all three GPUI entry points should be guarded");
+    assert!(audit.is_guarded(), "audit={audit:?}");
+    let bindings = audit.guard_bindings();
+    assert_eq!(bindings.len(), 3, "bindings={bindings:?}");
+    assert!(bindings.iter().any(|b| {
+        b.entry_symbol == "Toolbar::render_when" && b.ui_behavior == UnavailableUiBehavior::Hidden
+    }));
+    assert!(bindings.iter().any(|b| {
+        b.entry_symbol == "Toolbar::render_disabled"
+            && b.ui_behavior == UnavailableUiBehavior::Disabled
+    }));
+    assert!(bindings.iter().any(|b| {
+        b.entry_symbol == "Toolbar::render_early_return"
+            && b.ui_behavior == UnavailableUiBehavior::Hidden
+    }));
+}
+
+#[test]
+fn cap_guard_web_multihop_jsx_hidden_and_disabled() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/apps/web/src/api/terminal-api.ts".into(),
+        r#"
+export async function runTerminal(id: string) {
+    return fetch("/api/terminal/run", { method: "POST" });
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/Toolbar.tsx".into(),
+        r#"
+import { runTerminal } from "../api/terminal-api";
+
+export function Toolbar({ caps }: Props) {
+    const avail = caps.items["terminal.pty"].state === "available";
+    const onLaunch = () => {
+        runTerminal("x");
+    };
+    return <div>{avail && <Button onClick={onLaunch} />}</div>;
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/Dialog.tsx".into(),
+        r#"
+import { runTerminal as execTerm } from "../api/terminal-api";
+
+export function Dialog({ caps }: Props) {
+    const blocked = capabilityState(caps, "terminal.pty").state !== "available";
+    return <button disabled={blocked} onClick={() => execTerm("y")} />;
+}
+"#
+        .into(),
+    );
+
+    let audit =
+        verify_unavailable_ui_guards(&files, "web", "POST", "/api/terminal/run", "terminal.pty")
+            .expect("both Web entry points should be guarded");
+    assert!(audit.is_guarded(), "audit={audit:?}");
+    let bindings = audit.guard_bindings();
+    assert_eq!(bindings.len(), 2, "bindings={bindings:?}");
+    assert!(bindings.iter().any(|b| {
+        b.entry_symbol == "Toolbar" && b.ui_behavior == UnavailableUiBehavior::Hidden
+    }));
+    assert!(bindings.iter().any(|b| {
+        b.entry_symbol == "Dialog" && b.ui_behavior == UnavailableUiBehavior::Disabled
+    }));
+}
+
+#[test]
+fn cap_guard_rejects_unrelated_unused_comment_cfg_test_wrong_cap_and_click_only() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/client.rs".into(),
+        r#"
+impl DeskClient {
+    pub async fn run_terminal(&self) -> Result<(), DeskError> {
+        let url = self.config.http_url("api/terminal/run")?;
+        let _ = self.authorized_request(Method::POST, url)?.send().await;
+        Ok(())
+    }
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/unrelated.rs".into(),
+        r#"
+pub fn somewhere_else(&self) {
+    if is_capability_available(CapabilityId::TerminalPty) {
+        render_badge();
+    }
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/view.rs".into(),
+        r#"
+impl View {
+    pub fn render_unused_and_comment(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let _unused = is_capability_available(CapabilityId::TerminalPty);
+        /* if is_capability_available(CapabilityId::TerminalPty) {} */
+        if is_capability_available(CapabilityId::SearchVector) {
+            return div().on_click(move |_, _, _| self.client.run_terminal());
+        }
+        div()
+    }
+
+    pub fn render_click_only_guard(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().on_click(move |_, _, _| {
+            if !is_capability_available(CapabilityId::TerminalPty) {
+                return;
+            }
+            self.client.run_terminal();
+        })
+    }
+
+    #[cfg(test)]
+    fn test_only_guard(&self) {
+        if is_capability_available(CapabilityId::TerminalPty) {
+            self.client.run_terminal();
+        }
+    }
+}
+"#
+        .into(),
+    );
+
+    let inv = analyze_sources_guard_inventory(&files).expect("analyze rust");
+    let audit = inv.audit_endpoint("gpui", "POST", "/api/terminal/run", "terminal.pty");
+    assert!(!audit.is_guarded(), "audit={audit:?}");
+    let r_unused = audit
+        .entry_reports
+        .iter()
+        .find(|r| r.entry.entry_symbol == "View::render_unused_and_comment")
+        .expect("render_unused_and_comment report");
+    assert_eq!(r_unused.violation, Some(GuardViolationReason::MissingGuard));
+    let r_click = audit
+        .entry_reports
+        .iter()
+        .find(|r| r.entry.entry_symbol == "View::render_click_only_guard")
+        .expect("render_click_only_guard report");
+    assert_eq!(
+        r_click.violation,
+        Some(GuardViolationReason::MissingUnavailableUiBehavior)
+    );
+    assert!(
+        audit
+            .entry_reports
+            .iter()
+            .all(|r| !r.entry.entry_symbol.contains("test_only_guard")),
+        "cfg(test) fn leaked into entry_reports: {:?}",
+        audit.entry_reports
+    );
+    assert!(
+        inv.verify_guarded("gpui", "POST", "/api/terminal/run", "terminal.pty")
+            .is_err()
+    );
+
+    let mut web = BTreeMap::new();
+    web.insert(
+        "app/apps/web/src/api/terminal-api.ts".into(),
+        r#"
+export function runTerminal() {
+    return fetch("/api/terminal/run", { method: "POST" });
+}
+"#
+        .into(),
+    );
+    web.insert(
+        "app/apps/web/src/components/BadPanel.tsx".into(),
+        r#"
+import { runTerminal } from "../api/terminal-api";
+
+export function BadClickOnly({ caps }: Props) {
+    const avail = capabilityState(caps, "terminal.pty").state === "available";
+    const onLaunch = () => {
+        if (!avail) return;
+        runTerminal();
+    };
+    return <button onClick={onLaunch} />;
+}
+
+export function BadCommentOnly({ caps }: Props) {
+    const _unused = caps.items["terminal.pty"].state === "available";
+    /* avail && <button onClick={runTerminal} /> */
+    return <button onClick={() => runTerminal()} />;
+}
+"#
+        .into(),
+    );
+    let w_inv = analyze_sources_guard_inventory(&web).expect("analyze web");
+    let w_audit = w_inv.audit_endpoint("web", "POST", "/api/terminal/run", "terminal.pty");
+    assert!(!w_audit.is_guarded(), "w_audit={w_audit:?}");
+    assert_eq!(
+        w_audit
+            .entry_reports
+            .iter()
+            .find(|r| r.entry.entry_symbol == "BadClickOnly")
+            .expect("BadClickOnly")
+            .violation,
+        Some(GuardViolationReason::MissingUnavailableUiBehavior)
+    );
+    assert_eq!(
+        w_audit
+            .entry_reports
+            .iter()
+            .find(|r| r.entry.entry_symbol == "BadCommentOnly")
+            .expect("BadCommentOnly")
+            .violation,
+        Some(GuardViolationReason::MissingGuard)
+    );
+}
+
+#[test]
+fn cap_guard_sibling_m5_fails_when_second_control_unguarded() {
+    let mut gpui = BTreeMap::new();
+    gpui.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/client.rs".into(),
+        r#"
+impl DeskClient {
+    pub async fn run_terminal(&self) -> Result<(), DeskError> {
+        let url = self.config.http_url("api/terminal/run")?;
+        let _ = self.authorized_request(Method::POST, url)?.send().await;
+        Ok(())
+    }
+}
+"#
+        .into(),
+    );
+    gpui.insert(
+        "experiments/desk-gpui/crates/desk-gpui/src/panels.rs".into(),
+        r#"
+impl PanelA {
+    pub fn render(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().when(is_capability_available(CapabilityId::TerminalPty), |d| {
+            d.on_click(move |_, _, _| self.client.run_terminal())
+        })
+    }
+}
+
+impl PanelB {
+    pub fn render(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().on_click(move |_, _, _| self.client.run_terminal())
+    }
+}
+"#
+        .into(),
+    );
+    let inv = analyze_sources_guard_inventory(&gpui).expect("analyze gpui m5");
+    let audit = inv.audit_endpoint("gpui", "POST", "/api/terminal/run", "terminal.pty");
+    assert!(
+        !audit.is_guarded(),
+        "M5 sibling unguarded control must fail"
+    );
+    assert!(
+        audit
+            .entry_reports
+            .iter()
+            .any(|r| r.entry.entry_symbol == "PanelA::render" && r.guarded)
+    );
+    let b = audit
+        .entry_reports
+        .iter()
+        .find(|r| r.entry.entry_symbol == "PanelB::render")
+        .expect("PanelB::render");
+    assert!(!b.guarded);
+    assert_eq!(b.violation, Some(GuardViolationReason::MissingGuard));
+    let err = inv
+        .verify_guarded("gpui", "POST", "/api/terminal/run", "terminal.pty")
+        .expect_err("PanelB unguarded must error");
+    assert!(err.contains("PanelB::render"), "err={err}");
+
+    let mut web = BTreeMap::new();
+    web.insert(
+        "app/apps/web/src/api/terminal-api.ts".into(),
+        r#"
+export function runTerminal() {
+    return fetch("/api/terminal/run", { method: "POST" });
+}
+"#
+        .into(),
+    );
+    web.insert(
+        "app/apps/web/src/components/PanelA.tsx".into(),
+        r#"
+import { runTerminal } from "../api/terminal-api";
+export function PanelA({ caps }: Props) {
+    const ok = capabilityState(caps, "terminal.pty").state === "available";
+    return <button disabled={!ok} onClick={() => runTerminal()} />;
+}
+"#
+        .into(),
+    );
+    web.insert(
+        "app/apps/web/src/components/PanelB.tsx".into(),
+        r#"
+import { runTerminal } from "../api/terminal-api";
+export function PanelB() {
+    return <button onClick={() => runTerminal()} />;
+}
+"#
+        .into(),
+    );
+    let w_inv = analyze_sources_guard_inventory(&web).expect("analyze web m5");
+    let w_audit = w_inv.audit_endpoint("web", "POST", "/api/terminal/run", "terminal.pty");
+    assert!(!w_audit.is_guarded(), "w_audit={w_audit:?}");
+    assert!(
+        w_audit
+            .entry_reports
+            .iter()
+            .any(|r| r.entry.entry_symbol == "PanelA" && r.guarded),
+        "PanelA should stay guarded: {w_audit:?}"
+    );
+    let w_err = w_inv
+        .verify_guarded("web", "POST", "/api/terminal/run", "terminal.pty")
+        .expect_err("Web PanelB unguarded must error");
+    assert!(w_err.contains("PanelB"), "w_err={w_err}");
+}
+
+#[test]
+fn cap_guard_live_repo_smoke_resolves_real_entry_points() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let inv = collect_repo_guard_inventory(&repo_root).expect("live repo guard scan");
+    let web_eps = inv.entry_points_for("web", "POST", "/api/connectors/{param}/test");
+    assert!(
+        !web_eps.is_empty(),
+        "expected web entry points for POST /api/connectors/{{param}}/test"
+    );
+    let audit = inv.audit_endpoint(
+        "web",
+        "POST",
+        "/api/connectors/{param}/test",
+        "connectors.test",
+    );
+    assert!(!audit.is_guarded(), "audit={audit:?}");
 }

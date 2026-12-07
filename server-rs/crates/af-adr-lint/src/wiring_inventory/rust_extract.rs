@@ -9,7 +9,7 @@ use syn::{
 
 use crate::wiring_inventory::{ClientHttpCall, normalize_api_path};
 
-fn has_test_or_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+pub(crate) fn has_test_or_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         if attr.path().is_ident("cfg") {
             return match attr.parse_args::<syn::Meta>() {
@@ -123,7 +123,17 @@ pub fn extract_rust_calls(src: &str, source_file: &str) -> Result<Vec<ClientHttp
     Ok(visitor.calls)
 }
 
-fn collect_rust_consts(items: &[Item]) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn extract_rust_block_calls(
+    source_file: &str,
+    consts: &BTreeMap<String, Vec<String>>,
+    block: &syn::Block,
+) -> Vec<ClientHttpCall> {
+    let mut fn_visitor = RustFnVisitor::new(source_file, consts);
+    fn_visitor.visit_block(block);
+    fn_visitor.calls
+}
+
+pub(crate) fn collect_rust_consts(items: &[Item]) -> BTreeMap<String, Vec<String>> {
     let mut map = BTreeMap::new();
     for item in items {
         if let Item::Const(ic) = item
@@ -1077,7 +1087,7 @@ fn is_some_call(ec: &ExprCall) -> bool {
     matches!(ec.func.as_ref(), Expr::Path(p) if p.path.is_ident("Some"))
 }
 
-fn extract_pat_ident(pat: &Pat) -> Option<String> {
+pub(crate) fn extract_pat_ident(pat: &Pat) -> Option<String> {
     match pat {
         Pat::Ident(pi) => Some(pi.ident.to_string()),
         Pat::Type(pt) => extract_pat_ident(&pt.pat),
