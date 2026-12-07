@@ -56,4 +56,12 @@ CI1_LIBONLY="${TMP_DIR}/adr-ci-libonly.sh"
 sed 's/\(cargo test.*-p af-adr-lint\)/\1 --lib/' "${ADR_SCRIPT}" > "${CI1_LIBONLY}"
 RC_CI1_LIB="$(run_fail ci1_lib "not executed by an active integration cargo test" --adr-ci-script "${CI1_LIBONLY}")"
 
-echo "ci76-s3-smoke PASS: positive=ok mutations=7/7 (missing=${RC_MISSING}, dup=${RC_DUP}, stale=${RC_STALE}, nofeat=${RC_NOFEAT}, empty=${RC_EMPTY}, ci1_drop=${RC_CI1_DROP}, ci1_lib=${RC_CI1_LIB})"
+CI1_MANIFEST="${TMP_DIR}/adr-ci-manifest.sh"
+sed '/-p af-provider-exec/s|REPO_ROOT/Cargo\.toml|REPO_ROOT/server-rs/Cargo.toml|' "${ADR_SCRIPT}" > "${CI1_MANIFEST}"
+RC_CI1_MANIFEST="$(run_fail ci1_manifest "not executed by an active integration cargo test" --adr-ci-script "${CI1_MANIFEST}")"
+
+CI1_NARROW="${TMP_DIR}/adr-ci-narrow.sh"
+sed 's/\(cargo test.*-p af-adr-lint\)/\1 --test adr_lint/' "${ADR_SCRIPT}" > "${CI1_NARROW}"
+RC_CI1_NARROW="$(run_fail ci1_narrow "not executed by an active integration cargo test" --adr-ci-script "${CI1_NARROW}")"
+
+echo "ci76-s3-smoke PASS: positive=ok mutations=9/9 (missing=${RC_MISSING}, dup=${RC_DUP}, stale=${RC_STALE}, nofeat=${RC_NOFEAT}, empty=${RC_EMPTY}, ci1_drop=${RC_CI1_DROP}, ci1_lib=${RC_CI1_LIB}, ci1_manifest=${RC_CI1_MANIFEST}, ci1_narrow=${RC_CI1_NARROW})"

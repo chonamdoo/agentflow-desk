@@ -71,14 +71,14 @@ const adrLines = fs.readFileSync(adrCiScript, "utf8")
   .replace(/\\\r?\n/g, " ")
   .split(/\r?\n/)
   .map((l) => l.trim())
-  .filter((l) => l && !l.startsWith("#") && /^cargo\s+test\b/.test(l) && !/(^|\s)(--lib|--bins|--no-run)(\s|$)/.test(l));
+  .filter((l) => l && !l.startsWith("#") && /^cargo\s+test\b/.test(l) && !/(^|\s)(--lib|--bins?|--doc|--examples?|--bench(es)?|--no-run)(\s|=|$)/.test(l));
 
 function hasCi1Command(manifest, pkg, testName) {
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const mRx = new RegExp(`--manifest-path\\s+["']?[^"']*${esc(manifest)}["']?`);
-  const pRx = new RegExp(`-p\\s+["']?${esc(pkg)}["']?(\\s|$)`);
-  const tRx = testName ? new RegExp(`--test\\s+["']?${esc(testName)}["']?(\\s|$)`) : null;
-  return adrLines.some((l) => mRx.test(l) && pRx.test(l) && (!tRx || tRx.test(l)));
+  const mRx = new RegExp(`(?:^|\\s)--manifest-path\\s+["']?(?:\\$\\{?REPO_ROOT\\}?/|\\./)?${esc(manifest)}["']?(?:\\s|$)`);
+  const pRx = new RegExp(`(?:^|\\s)-p\\s+["']?${esc(pkg)}["']?(?:\\s|$)`);
+  const tRx = testName ? new RegExp(`(?:^|\\s)--test\\s+["']?${esc(testName)}["']?(?:\\s|$)`) : null;
+  return adrLines.some((l) => mRx.test(l) && pRx.test(l) && (tRx ? tRx.test(l) : !/(^|\s)--test(\s|=|$)/.test(l)));
 }
 
 const ci1Allowed = new Map([
