@@ -3,7 +3,7 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 
 use serde::Deserialize;
-use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 
 use crate::tools::LeaderBridgeState;
@@ -134,6 +134,9 @@ pub fn serve_stdio<R: Read, W: Write>(
                         line = Vec::new();
                     }
                 }
+                if out_buf.capacity() > 64 * 1024 {
+                    out_buf = Vec::with_capacity(512);
+                }
             }
             (nl + 1, big)
         } else {
@@ -172,6 +175,27 @@ fn process_line<W: Write>(
     match serde_json::from_str::<ParsedFrame<'_>>(t) {
         Ok(ParsedFrame::NotObject) => write_raw_line(w, ERR_INVALID_REQUEST),
         Ok(ParsedFrame::Object(req)) => dispatch_parsed_object(state, req, out_buf, w),
+        Ok(ParsedFrame::Fallback) => process_line_fallback(state, t, out_buf, w),
+        Err(e) => write_rpc_err(w, out_buf, None, -32700, &format!("Parse: {e}")),
+    }
+}
+
+fn process_line_fallback<W: Write>(
+    state: &LeaderBridgeState,
+    t: &str,
+    out_buf: &mut Vec<u8>,
+    w: &mut W,
+) -> io::Result<()> {
+    match serde_json::from_str::<Value>(t) {
+        Ok(req) => {
+            if let Some(r) = dispatch_request(state, &req) {
+                out_buf.clear();
+                serde_json::to_writer(&mut *out_buf, &r).map_err(io::Error::other)?;
+                out_buf.push(b'\n');
+                write_raw_line(w, out_buf)?;
+            }
+            Ok(())
+        }
         Err(e) => write_rpc_err(w, out_buf, None, -32700, &format!("Parse: {e}")),
     }
 }
@@ -386,11 +410,90 @@ struct RpcObject<'de> {
 enum ParsedFrame<'de> {
     NotObject,
     Object(RpcObject<'de>),
+    Fallback,
 }
 
 impl<'de> Deserialize<'de> for ParsedFrame<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(ParsedFrameVisitor)
+    }
+}
+
+struct StrictSkip;
+
+impl<'de> DeserializeSeed<'de> for StrictSkip {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StrictSkip {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(StrictSkip)?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+        while map.next_key_seed(StrictSkipKey)?.is_some() {
+            map.next_value_seed(StrictSkip)?;
+        }
+        Ok(())
+    }
+}
+
+struct StrictSkipKey;
+
+impl<'de> DeserializeSeed<'de> for StrictSkipKey {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_str(StrictSkip)
+    }
+}
+
+struct CowStrSeed;
+
+impl<'de> DeserializeSeed<'de> for CowStrSeed {
+    type Value = Cow<'de, str>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for CowStrSeed {
+    type Value = Cow<'de, str>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+    fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        Ok(Cow::Borrowed(v))
+    }
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(v.to_owned()))
+    }
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(v))
     }
 }
 
@@ -422,7 +525,7 @@ impl<'de> Visitor<'de> for ParsedFrameVisitor {
         Ok(ParsedFrame::NotObject)
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        while seq.next_element_seed(StrictSkip)?.is_some() {}
         Ok(ParsedFrame::NotObject)
     }
 
@@ -431,25 +534,35 @@ impl<'de> Visitor<'de> for ParsedFrameVisitor {
         let mut method: Option<Cow<'de, str>> = None;
         let mut id: Option<RpcId<'de>> = None;
         let mut params = ParamsVal::Missing;
+        let mut params_pruned = false;
 
-        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+        while let Some(key) = map.next_key_seed(CowStrSeed)? {
             match key.as_ref() {
                 "jsonrpc" => {
                     jsonrpc_ok = map.next_value_seed(OptCowStr)?.as_deref() == Some("2.0");
                 }
                 "method" => {
+                    if params_pruned {
+                        map.next_value_seed(StrictSkip)?;
+                        while map.next_key_seed(StrictSkipKey)?.is_some() {
+                            map.next_value_seed(StrictSkip)?;
+                        }
+                        return Ok(ParsedFrame::Fallback);
+                    }
                     method = map.next_value_seed(OptCowStr)?;
                 }
                 "id" => {
                     id = Some(map.next_value_seed(RpcIdSeed)?);
                 }
                 "params" => {
-                    params = map.next_value_seed(ParamsSeed {
+                    let (parsed_params, pruned) = map.next_value_seed(ParamsSeed {
                         method: method.as_deref(),
                     })?;
+                    params = parsed_params;
+                    params_pruned = pruned;
                 }
                 _ => {
-                    map.next_value::<IgnoredAny>()?;
+                    map.next_value_seed(StrictSkip)?;
                 }
             }
         }
@@ -501,11 +614,13 @@ impl<'de> Visitor<'de> for OptCowStr {
         Ok(None)
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        while seq.next_element_seed(StrictSkip)?.is_some() {}
         Ok(None)
     }
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        while map.next_key_seed(StrictSkipKey)?.is_some() {
+            map.next_value_seed(StrictSkip)?;
+        }
         Ok(None)
     }
 }
@@ -549,11 +664,13 @@ impl<'de> Visitor<'de> for RpcIdSeed {
         Ok(RpcId::Invalid)
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        while seq.next_element_seed(StrictSkip)?.is_some() {}
         Ok(RpcId::Invalid)
     }
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        while map.next_key_seed(StrictSkipKey)?.is_some() {
+            map.next_value_seed(StrictSkip)?;
+        }
         Ok(RpcId::Invalid)
     }
 }
@@ -563,64 +680,76 @@ struct ParamsSeed<'a> {
 }
 
 impl<'de> DeserializeSeed<'de> for ParamsSeed<'_> {
-    type Value = ParamsVal;
+    type Value = (ParamsVal, bool);
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
         d.deserialize_any(self)
     }
 }
 
 impl<'de> Visitor<'de> for ParamsSeed<'_> {
-    type Value = ParamsVal;
+    type Value = (ParamsVal, bool);
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("JSON-RPC params")
     }
     fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(ParamsVal::Invalid)
+        Ok((ParamsVal::Invalid, false))
     }
     fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-        Ok(ParamsVal::Invalid)
+        Ok((ParamsVal::Invalid, false))
     }
     fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-        Ok(ParamsVal::Invalid)
+        Ok((ParamsVal::Invalid, false))
     }
     fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-        Ok(ParamsVal::Invalid)
+        Ok((ParamsVal::Invalid, false))
     }
     fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-        Ok(ParamsVal::Invalid)
+        Ok((ParamsVal::Invalid, false))
     }
     fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(ParamsVal::Invalid)
+        Ok((ParamsVal::Invalid, false))
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(ParamsVal::Invalid)
+        while seq.next_element_seed(StrictSkip)?.is_some() {}
+        Ok((ParamsVal::Invalid, false))
     }
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
         match self.method {
             Some("initialize") => {
                 let mut pv = None;
-                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                let mut pruned = false;
+                while let Some(k) = map.next_key_seed(CowStrSeed)? {
                     if k.as_ref() == "protocolVersion" {
                         pv = map
                             .next_value_seed(OptCowStr)?
                             .as_deref()
                             .and_then(|s| VERSIONS.iter().copied().find(|&ver| ver == s));
                     } else {
-                        map.next_value::<IgnoredAny>()?;
+                        pruned = true;
+                        map.next_value_seed(StrictSkip)?;
                     }
                 }
-                Ok(ParamsVal::Object {
-                    protocol_version: pv,
-                    value: None,
-                })
+                Ok((
+                    ParamsVal::Object {
+                        protocol_version: pv,
+                        value: None,
+                    },
+                    pruned,
+                ))
             }
             Some(m) if m != "tools/call" => {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(ParamsVal::Object {
-                    protocol_version: None,
-                    value: None,
-                })
+                let mut pruned = false;
+                while map.next_key_seed(StrictSkipKey)?.is_some() {
+                    pruned = true;
+                    map.next_value_seed(StrictSkip)?;
+                }
+                Ok((
+                    ParamsVal::Object {
+                        protocol_version: None,
+                        value: None,
+                    },
+                    pruned,
+                ))
             }
             _ => {
                 let mut obj = serde_json::Map::new();
@@ -631,10 +760,13 @@ impl<'de> Visitor<'de> for ParamsSeed<'_> {
                     .get("protocolVersion")
                     .and_then(Value::as_str)
                     .and_then(|s| VERSIONS.iter().copied().find(|&v| v == s));
-                Ok(ParamsVal::Object {
-                    protocol_version: pv,
-                    value: (!obj.is_empty()).then_some(Value::Object(obj)),
-                })
+                Ok((
+                    ParamsVal::Object {
+                        protocol_version: pv,
+                        value: (!obj.is_empty()).then_some(Value::Object(obj)),
+                    },
+                    false,
+                ))
             }
         }
     }

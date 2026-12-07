@@ -960,7 +960,16 @@ fn serve_stdio_flushes_each_response_line_before_reading_next_request() {
 
 #[test]
 fn serve_stdio_wire_bytes_and_error_parity_with_dispatch_request() {
+    let mut cleanup = TempCleanup::new();
+    let tag = unique_tag("wire-parity");
+    let handover_sub = format!("{tag}-handover");
+    let handover_dir = PathBuf::from("/tmp/af-handover").join(&handover_sub);
+    cleanup.track(handover_dir);
+
     let state = LeaderBridgeState::new(LeaderBridgeConfig::from_env());
+    let handover_ok_call = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":27,\"method\":\"tools/call\",\"params\":{{\"name\":\"bridge_handover_write\",\"arguments\":{{\"path\":\"{handover_sub}/ok.md\",\"content\":\"hello\"}}}}}}"
+    );
     let rpc_cases = [
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
         "{\"jsonrpc\":\"2.0\",\"id\":\"init-2\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"extra\":123}}",
@@ -980,6 +989,16 @@ fn serve_stdio_wire_bytes_and_error_parity_with_dispatch_request() {
         "{\"params\":{\"name\":\"bridge_worker_read\",\"arguments\":{\"target\":\"a\",\"bogus\":1}},\"method\":\"tools/call\",\"id\":12,\"jsonrpc\":\"2.0\"}",
         "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{}}",
         "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":28,\"method\":\"tools/call\",\"params\":{\"name\":\"bridge_worker_read\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":29,\"method\":\"tools/call\",\"params\":{\"name\":\"bridge_worker_read\",\"arguments\":null}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"bridge_worker_read\",\"arguments\":[]}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"bridge_worker_read\",\"arguments\":123}}",
+        handover_ok_call.as_str(),
+        "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"ping\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}},\"method\":\"tools/call\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"initialize\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}},\"method\":\"tools/call\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"unknown\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}},\"method\":\"tools/call\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"ping\",\"params\":{\"protocolVersion\":\"2024-11-05\"},\"method\":\"initialize\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"tools/list\",\"params\":{\"protocolVersion\":\"2024-11-05\"},\"method\":\"initialize\"}",
         "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"unknown/op\",\"params\":{}}",
         "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"bad\\\"method\\n\\\\x\"}",
         "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":[]}",
@@ -1048,16 +1067,25 @@ fn serve_stdio_wire_bytes_and_error_parity_with_dispatch_request() {
         "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"pad\":\"{}\"}}\n",
         "a".repeat(max_pad + 1)
     );
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let deep_extra =
+        format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"extra\":{deep}}}\n");
     let mut framing_in = too_big.into_bytes();
     framing_in.extend_from_slice(b"\xff\xfe\n");
     framing_in.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"} trailing\n");
+    framing_in
+        .extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"extra\":1e500}\n");
+    framing_in.extend_from_slice(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"extra\":\"\\uD800\"}\n",
+    );
+    framing_in.extend_from_slice(deep_extra.as_bytes());
     framing_in.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}");
 
     let mut framing_out = Vec::new();
     serve_stdio(&state, Cursor::new(framing_in), &mut framing_out).expect("framing errors");
     let framing_text = String::from_utf8(framing_out).unwrap();
     let framing_lines: Vec<&str> = framing_text.lines().collect();
-    assert_eq!(framing_lines.len(), 4);
+    assert_eq!(framing_lines.len(), 7);
     assert_eq!(
         framing_lines[0],
         "{\"error\":{\"code\":-32600,\"message\":\"Line too large\"},\"id\":null,\"jsonrpc\":\"2.0\"}"
@@ -1068,8 +1096,11 @@ fn serve_stdio_wire_bytes_and_error_parity_with_dispatch_request() {
     );
     assert!(framing_lines[2].contains("\"code\":-32700"));
     assert!(framing_lines[2].contains("\"Parse: "));
+    assert!(framing_lines[3].contains("\"code\":-32700"));
+    assert!(framing_lines[4].contains("\"code\":-32700"));
+    assert!(framing_lines[5].contains("\"code\":-32700"));
     assert_eq!(
-        framing_lines[3],
+        framing_lines[6],
         "{\"id\":99,\"jsonrpc\":\"2.0\",\"result\":{}}"
     );
 }
