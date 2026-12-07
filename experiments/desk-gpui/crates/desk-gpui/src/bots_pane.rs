@@ -11,7 +11,7 @@ use desk_protocol::{
     ActiveComputerSessionDto, AutomationItemRecord, BotApprovalCard, BotBrowserScreenshotEvent,
     BotBrowserStepEvent, BotBrowserWallEvent, BotCapability, BotChannelBinding,
     BotChannelBindingMode, BotIntegrationAuthKind, BotIntegrationRecord, BotProviderBinding,
-    BotProviderPreference, BotResponseStreamCleaner, BotRoutineSummary, BotToneFile,
+    BotProviderPreference, BotResponseStreamCleaner, BotRoutineSummary, BotSkillItem, BotToneFile,
     BotWorkloadScope, ComputerStatusDto, ExternalConnectorStatus, GenUiBlock, HostMode,
     McpPreviewServer, ProviderRegistry, QaJobState, QaPlatform, QaRequest, QaRequestState,
     QaVerdict, QuietRunAction, QuietRunWatcher, RecoveryDecision, RecoveryFailureKind,
@@ -2207,6 +2207,7 @@ pub struct BotsPane {
     bindings_by_bot: HashMap<String, Vec<BotChannelBinding>>,
     integrations_by_bot: HashMap<String, Vec<BotIntegrationRecord>>,
     automations_by_bot: HashMap<String, Vec<AutomationItemRecord>>,
+    skills_by_bot: HashMap<String, Vec<BotSkillItem>>,
     tone_files_by_bot: HashMap<String, Option<BotToneFile>>,
     mcp_preview_by_bot: HashMap<String, Vec<McpPreviewServer>>,
     approval_cards_by_bot: HashMap<String, Vec<BotApprovalCard>>,
@@ -2327,6 +2328,8 @@ pub struct BotsPane {
     pub on_load_room_messages_page: Option<LoadRoomMessagesPageHandler>,
     pub on_load_tool_output_blob: Option<LoadToolOutputBlobHandler>,
     pub on_upgrade_bot_instructions: Option<Arc<dyn Fn(Vec<(String, String)>) + Send + Sync>>,
+    pub on_import_bot_skill_zip: Option<Arc<dyn Fn(String, String, String) + Send + Sync>>,
+    pub on_unpin_bot_skill: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_upload_bot_tone: Option<Arc<dyn Fn(String, String, String) + Send + Sync>>,
     pub on_remove_bot_tone: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_open_room_workspace: Option<Arc<dyn Fn(String) + Send + Sync>>,
@@ -2384,6 +2387,7 @@ impl BotsPane {
             bindings_by_bot: HashMap::new(),
             integrations_by_bot: HashMap::new(),
             automations_by_bot: HashMap::new(),
+            skills_by_bot: HashMap::new(),
             tone_files_by_bot: HashMap::new(),
             mcp_preview_by_bot: HashMap::new(),
             approval_cards_by_bot: HashMap::new(),
@@ -2501,6 +2505,8 @@ impl BotsPane {
             on_load_room_messages_page: None,
             on_load_tool_output_blob: None,
             on_upgrade_bot_instructions: None,
+            on_import_bot_skill_zip: None,
+            on_unpin_bot_skill: None,
             on_upload_bot_tone: None,
             on_remove_bot_tone: None,
             on_open_room_workspace: None,
@@ -2741,6 +2747,7 @@ impl BotsPane {
         self.bindings_by_bot.remove(bot_id);
         self.integrations_by_bot.remove(bot_id);
         self.automations_by_bot.remove(bot_id);
+        self.skills_by_bot.remove(bot_id);
         self.tone_files_by_bot.remove(bot_id);
         self.mcp_preview_by_bot.remove(bot_id);
         self.approval_cards_by_bot.remove(bot_id);
@@ -5051,6 +5058,16 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub fn set_bot_skills(
+        &mut self,
+        bot_id: &str,
+        skills: Vec<BotSkillItem>,
+        cx: &mut Context<Self>,
+    ) {
+        self.skills_by_bot.insert(bot_id.to_string(), skills);
+        cx.notify();
+    }
+
     pub fn set_bot_tone_file(
         &mut self,
         bot_id: &str,
@@ -5809,6 +5826,43 @@ impl BotsPane {
                 .await;
             match loaded {
                 Ok((filename, content)) => on_upload(bot_id, filename, content),
+                Err(err) => {
+                    let _ = this.update(cx, |pane, cx| {
+                        pane.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn open_bot_skill_zip_picker(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(on_import) = self.on_import_bot_skill_zip.clone() else {
+            return;
+        };
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("스킬 ZIP 패키지 선택 (.zip)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { read_bot_skill_zip_file(&path) })
+                .await;
+            match loaded {
+                Ok((filename, zip_base64)) => on_import(bot_id, zip_base64, filename),
                 Err(err) => {
                     let _ = this.update(cx, |pane, cx| {
                         pane.error_message = Some(err);
@@ -13108,6 +13162,139 @@ impl BotsPane {
         card
     }
 
+    fn render_bot_skills_card(
+        &self,
+        bot: &BotListItemView,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let skills_entry = self.skills_by_bot.get(&bot.bot_id);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let bot_id_import = bot.bot_id.clone();
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .p(px(space::S3U))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("스킬 패키지 (Skills)"),
+                    )
+                    .child(
+                        div()
+                            .id("import-bot-skill-zip")
+                            .px(px(space::S2U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .hover(|style| style.bg(rgb(palette.s3)))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_bot_skill_zip_picker(bot_id_import.clone(), cx);
+                            }))
+                            .child("ZIP 가져오기"),
+                    ),
+            );
+
+        match skills_entry {
+            None => {
+                card = card.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child("스킬 목록 불러오는 중…"),
+                );
+            }
+            Some(skills) if skills.is_empty() => {
+                card = card.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child("등록된 스킬 없음"),
+                );
+            }
+            Some(skills) => {
+                for (idx, skill) in skills.iter().enumerate() {
+                    let bot_id_unpin = bot.bot_id.clone();
+                    let skill_id_unpin = skill.skill_id.clone();
+                    let on_unpin = self.on_unpin_bot_skill.clone();
+                    let badge = if skill.origin.trim().is_empty() {
+                        "pinned".to_string()
+                    } else {
+                        format!("{} · pinned", skill.origin)
+                    };
+                    let mut row = div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .p(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.fg))
+                                        .child(format!("{} ({})", skill.name, badge)),
+                                )
+                                .when(!skill.description.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg3))
+                                            .line_clamp(1)
+                                            .child(skill.description.clone()),
+                                    )
+                                }),
+                        );
+                    if let Some(unpin_cb) = on_unpin {
+                        row = row.child(
+                            div()
+                                .id(("unpin-bot-skill", idx))
+                                .px(px(space::S2U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::SM))
+                                .bg(danger_bg)
+                                .border_1()
+                                .border_color(danger_border)
+                                .text_size(px(type_scale::XS2))
+                                .text_color(danger_fg)
+                                .cursor_pointer()
+                                .on_click(move |_, _, _| {
+                                    unpin_cb(bot_id_unpin.clone(), skill_id_unpin.clone())
+                                })
+                                .child("해제"),
+                        );
+                    }
+                    card = card.child(row);
+                }
+            }
+        }
+        card
+    }
+
     fn render_inspector_subagent_card(
         &self,
         bot: &BotListItemView,
@@ -13958,6 +14145,7 @@ impl BotsPane {
             BotsInspectorTab::Overview => body_col
                 .child(self.render_bot_instructions_card(bot, palette, cx))
                 .child(self.render_bot_tone_card(bot, palette, cx))
+                .child(self.render_bot_skills_card(bot, palette, cx))
                 .child(self.render_inspector_subagent_card(bot, palette, cx))
                 .child(render_inspector_summary_card(
                     bot,
@@ -24147,6 +24335,7 @@ mod tests {
 }
 
 const BOT_TONE_FILE_MAX_BYTES: usize = 64 * 1024;
+const BOT_SKILL_ZIP_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 fn read_bot_tone_file(path: &Path) -> Result<(String, String), String> {
     let filename = path
@@ -24176,6 +24365,30 @@ fn read_bot_tone_file(path: &Path) -> Result<(String, String), String> {
     Ok((filename, content))
 }
 
+fn read_bot_skill_zip_file(path: &Path) -> Result<(String, String), String> {
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "스킬 ZIP 파일 이름을 확인할 수 없습니다.".to_string())?
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "zip" {
+        return Err("스킬 패키지는 .zip 파일만 가져올 수 있습니다.".to_string());
+    }
+    let bytes =
+        std::fs::read(path).map_err(|err| format!("스킬 ZIP 파일을 읽지 못했습니다: {err}"))?;
+    if bytes.is_empty() || bytes.len() > BOT_SKILL_ZIP_MAX_BYTES {
+        return Err("스킬 ZIP 파일은 1B 이상 2 MiB 이하만 지원합니다.".to_string());
+    }
+    Ok((filename, crate::composer::encode_base64(&bytes)))
+}
+
 #[cfg(test)]
 mod bot_tone_picker_tests {
     use super::*;
@@ -24202,6 +24415,16 @@ mod bot_tone_picker_tests {
         let (tone_name, tone_content) = read_bot_tone_file(&good_tone).expect("valid tone");
         assert_eq!(tone_name, "polite-tone.md");
         assert!(tone_content.contains("정중한 문체"));
+
+        let bad_zip = root.join("skill.tar");
+        std::fs::write(&bad_zip, b"PK\x05\x06").expect("write bad zip");
+        assert!(read_bot_skill_zip_file(&bad_zip).is_err());
+
+        let good_zip = root.join("my-skill.zip");
+        std::fs::write(&good_zip, b"PK\x05\x06\x00\x00").expect("write zip");
+        let (zip_name, zip_b64) = read_bot_skill_zip_file(&good_zip).expect("valid zip");
+        assert_eq!(zip_name, "my-skill.zip");
+        assert!(!zip_b64.is_empty());
 
         let _ = std::fs::remove_dir_all(root);
     }

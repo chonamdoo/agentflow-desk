@@ -3047,6 +3047,14 @@ impl DeskApp {
                     );
                 }
             }));
+            let backend_for_skill_import = backend.clone();
+            pane.on_import_bot_skill_zip = Some(Arc::new(move |bot_id, zip_base64, filename| {
+                backend_for_skill_import.import_bot_skill_zip(bot_id, zip_base64, filename);
+            }));
+            let backend_for_skill_unpin = backend.clone();
+            pane.on_unpin_bot_skill = Some(Arc::new(move |bot_id, skill_id| {
+                backend_for_skill_unpin.unpin_bot_skill(bot_id, skill_id);
+            }));
             let backend_for_tone_upload = backend.clone();
             pane.on_upload_bot_tone = Some(Arc::new(move |bot_id, filename, content| {
                 backend_for_tone_upload.upload_bot_tone_file(bot_id, filename, content);
@@ -8325,6 +8333,7 @@ impl DeskApp {
                 provider_preference,
                 provider_binding,
                 subagent_config,
+                skills,
                 tone_file,
             } => {
                 let run_views: Vec<BotRunItemView> =
@@ -8356,6 +8365,7 @@ impl DeskApp {
                         automations,
                         cx,
                     );
+                    pane.set_bot_skills(&bot_id, skills, cx);
                     pane.set_workflows(&bot_id, workflows, workflow_runs, cx);
                     if allow_model_snapshot {
                         pane.set_bot_model_preference(
@@ -8370,6 +8380,12 @@ impl DeskApp {
                 if has_verified_settings {
                     self.auto_upgrade_legacy_template_bots(&[bot_id], cx);
                 }
+                cx.notify();
+            }
+            BackendMsg::BotSkillsLoaded { bot_id, skills } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_bot_skills(&bot_id, skills, cx);
+                });
                 cx.notify();
             }
             BackendMsg::BotToneLoaded { bot_id, tone_file } => {
