@@ -26,16 +26,16 @@ fn api_err(
     ctx.err(status, code, &msg)
 }
 
-fn require_owner_for_tone_mutation(ctx: &Batch3Context<'_>) -> Result<(), Response<Full<Bytes>>> {
+fn require_owner_for_tone_mutation(ctx: &Batch3Context<'_>) -> Option<Response<Full<Bytes>>> {
     if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
-        return Err(api_err(
+        return Some(api_err(
             ctx,
             StatusCode::FORBIDDEN,
             "owner_approval_required",
             "Only a desktop owner or ssh-attach session may modify bot tone files.",
         ));
     }
-    Ok(())
+    None
 }
 
 async fn handle_tone_route(
@@ -60,7 +60,7 @@ async fn handle_tone_route(
             }
         }
         Method::POST | Method::PUT => {
-            if let Err(resp) = require_owner_for_tone_mutation(ctx) {
+            if let Some(resp) = require_owner_for_tone_mutation(ctx) {
                 return resp;
             }
             let body = match ctx.parse_json() {
@@ -134,7 +134,7 @@ async fn handle_tone_route(
             }
         }
         Method::DELETE => {
-            if let Err(resp) = require_owner_for_tone_mutation(ctx) {
+            if let Some(resp) = require_owner_for_tone_mutation(ctx) {
                 return resp;
             }
             let bid = bot_id.clone();
