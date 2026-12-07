@@ -190,13 +190,14 @@ struct RoomMessageWire {
     tool_output_blob_id: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     truncated: bool,
-    #[serde(
-        default,
-        alias = "elapsedMs",
-        alias = "duration_ms",
-        alias = "elapsed_ms"
-    )]
+    #[serde(default)]
     duration_ms: Option<u64>,
+    #[serde(default, rename = "elapsedMs")]
+    elapsed_ms: Option<u64>,
+    #[serde(default, rename = "duration_ms")]
+    duration_ms_snake: Option<u64>,
+    #[serde(default, rename = "elapsed_ms")]
+    elapsed_ms_snake: Option<u64>,
 }
 
 impl<'de> Deserialize<'de> for RoomMessage {
@@ -242,7 +243,11 @@ impl<'de> Deserialize<'de> for RoomMessage {
             created_at: raw.created_at,
             tool_output_blob_id: raw.tool_output_blob_id,
             truncated: raw.truncated,
-            duration_ms: raw.duration_ms,
+            duration_ms: raw
+                .duration_ms
+                .or(raw.elapsed_ms)
+                .or(raw.duration_ms_snake)
+                .or(raw.elapsed_ms_snake),
         })
     }
 }
@@ -2514,5 +2519,58 @@ mod tests {
         assert!(chain_resp.ok);
         assert_eq!(chain_resp.active_chain_id, "chain_new");
         assert_eq!(chain_resp.previous_chain_id.as_deref(), Some("chain_old"));
+    }
+
+    #[test]
+    fn room_message_decodes_simultaneous_duration_ms_and_elapsed_ms_fields() {
+        let envelope_json = serde_json::json!({
+            "room": {
+                "roomId": "room-dual-ms",
+                "name": "Dual Duration Test",
+                "mode": "pipeline",
+                "state": "IDLE",
+                "activeChainId": "chain-1",
+                "passCount": 0,
+                "queuedCount": 0,
+                "queuedMessages": [],
+                "messages": []
+            },
+            "messages": [
+                {
+                    "messageId": "msg-bot-1",
+                    "roomId": "room-dual-ms",
+                    "senderBotId": "bot-a",
+                    "senderRole": "assistant",
+                    "content": "FRESH_CHAIN_STARTED_OK",
+                    "durationMs": 20,
+                    "elapsedMs": 20
+                },
+                {
+                    "messageId": "msg-bot-2",
+                    "roomId": "room-dual-ms",
+                    "senderBotId": "bot-b",
+                    "senderRole": "assistant",
+                    "content": "fallback elapsedMs only",
+                    "elapsedMs": 45
+                },
+                {
+                    "messageId": "msg-bot-3",
+                    "roomId": "room-dual-ms",
+                    "senderBotId": "bot-c",
+                    "senderRole": "assistant",
+                    "content": "snake dual fields",
+                    "duration_ms": 77,
+                    "elapsed_ms": 77
+                }
+            ]
+        });
+
+        let parsed: RoomDetailOrEnvelope = serde_json::from_value(envelope_json)
+            .expect("decode envelope with both durationMs and elapsedMs");
+        let detail = parsed.into_detail();
+        assert_eq!(detail.messages.len(), 3);
+        assert_eq!(detail.messages[0].duration_ms, Some(20));
+        assert_eq!(detail.messages[1].duration_ms, Some(45));
+        assert_eq!(detail.messages[2].duration_ms, Some(77));
     }
 }
