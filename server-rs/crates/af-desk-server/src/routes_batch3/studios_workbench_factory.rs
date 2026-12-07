@@ -2367,6 +2367,7 @@ mod workbench_subpath_tests {
             port: 0,
             csp_host: None,
             skip_csp: true,
+            bearer_token: None,
             raw_query: None,
             body: payload,
         };

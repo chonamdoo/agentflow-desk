@@ -296,9 +296,9 @@ fn live_workspace_settings_effect_gate_passes() {
     assert!(report.ok, "expected pass, errors: {:?}", report.errors);
     assert_eq!(report.total_keys, 26);
     assert_eq!(report.verified_count + report.pending_count, 26);
-    assert_eq!(report.verified_count, 15);
-    assert_eq!(report.pending_count, 11);
-    assert_eq!(report.executed_rust_tests, 10);
+    assert_eq!(report.verified_count, 22);
+    assert_eq!(report.pending_count, 4);
+    assert_eq!(report.executed_rust_tests, 13);
     assert_eq!(report.executed_js_tests, 0);
 }
 
