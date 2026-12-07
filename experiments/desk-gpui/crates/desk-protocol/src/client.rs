@@ -618,6 +618,15 @@ impl DeskClient {
         &self,
         project_id: &str,
     ) -> Result<SelfImprovementProjectState, DeskError> {
+        self.refresh_self_improvement_with_mode(project_id, "auto")
+            .await
+    }
+
+    pub async fn refresh_self_improvement_with_mode(
+        &self,
+        project_id: &str,
+        mode: &str,
+    ) -> Result<SelfImprovementProjectState, DeskError> {
         let pid = validate_safe_path_segment(project_id, "project_id")?;
         let mut url = self.config.http_url("api/projects")?;
         url.path_segments_mut()
@@ -627,7 +636,7 @@ impl DeskClient {
             .push("refresh");
         let response = self
             .authorized_request(Method::POST, url)?
-            .json(&serde_json::json!({}))
+            .json(&serde_json::json!({ "mode": mode }))
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
@@ -1797,6 +1806,56 @@ mod tests {
             validate_safe_path_segment("proj-1", "project_id").expect("valid id"),
             "proj-1"
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_self_improvement_sends_explicit_auto_mode_and_decodes_state() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            assert!(
+                req_text.starts_with("POST /api/projects/proj-1/self-improvement/refresh HTTP/1.1"),
+                "unexpected refresh request: {req_text}"
+            );
+            let body_str = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+            let body_json: serde_json::Value = serde_json::from_str(body_str).unwrap();
+            assert_eq!(body_json, json!({ "mode": "auto" }));
+            let refresh_resp = json!({
+                "projectId": "proj-1",
+                "settings": {
+                    "enabled": true,
+                    "captureReviewLessons": true,
+                    "proposalMode": "draft_only"
+                },
+                "g7PromotionBlocked": true,
+                "maxAllowedStage": "proposed",
+                "proposals": [],
+                "lessons": []
+            })
+            .to_string();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                refresh_resp.len(),
+                refresh_resp
+            );
+            stream.write_all(http_resp.as_bytes()).await.unwrap();
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+        let state = client.refresh_self_improvement("proj-1").await.unwrap();
+        assert_eq!(state.project_id, "proj-1");
+        assert!(state.settings.enabled);
+        assert!(state.settings.capture_review_lessons);
+        server.await.unwrap();
     }
 
     #[tokio::test]

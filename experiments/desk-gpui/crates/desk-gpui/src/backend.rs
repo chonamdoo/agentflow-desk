@@ -2709,7 +2709,7 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
-                .refresh_self_improvement(&project_id)
+                .refresh_self_improvement_with_mode(&project_id, "auto")
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx
@@ -11625,6 +11625,93 @@ Idle: 2
         assert!(backend.accepts_self_improvement_project(conn2, p_req2));
         assert!(!backend.accepts_self_improvement_export(conn1, e_req2));
         assert!(backend.accepts_self_improvement_export(conn2, e_req2));
+    }
+
+    #[test]
+    fn refresh_self_improvement_proposals_sends_explicit_mode_and_emits_project_loaded() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let (tx, rx) = async_channel::bounded(8);
+        let backend = BackendController::new(rt.clone(), tx);
+
+        let (addr, server) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.expect("read");
+                let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                assert!(
+                    req_text.starts_with(
+                        "POST /api/projects/proj-1/self-improvement/refresh HTTP/1.1"
+                    ),
+                    "unexpected request: {req_text}"
+                );
+                let body_str = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+                let body_json: serde_json::Value =
+                    serde_json::from_str(body_str).expect("parse request body");
+                assert_eq!(body_json, serde_json::json!({ "mode": "auto" }));
+                let resp_body = serde_json::json!({
+                    "projectId": "proj-1",
+                    "settings": {
+                        "enabled": true,
+                        "captureReviewLessons": true,
+                        "proposalMode": "draft_only"
+                    },
+                    "g7PromotionBlocked": true,
+                    "maxAllowedStage": "proposed",
+                    "proposals": [],
+                    "lessons": []
+                })
+                .to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream
+                    .write_all(http_resp.as_bytes())
+                    .await
+                    .expect("write response");
+            });
+            (addr, server)
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").expect("cfg");
+        let client = DeskClient::new(cfg).expect("client");
+        *backend.client_slot.lock().expect("client slot") = Some(client);
+
+        let conn = backend.connection_generation();
+        backend.refresh_self_improvement_proposals(conn, "proj-1".to_string());
+
+        let msg = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), rx.recv()).await })
+            .expect("msg timeout")
+            .expect("msg");
+        match msg {
+            BackendMsg::SelfImprovementProjectLoaded {
+                connection,
+                project_id,
+                result,
+                ..
+            } => {
+                assert_eq!(connection, conn);
+                assert_eq!(project_id, "proj-1");
+                let state = result.expect("loaded state");
+                assert_eq!(state.project_id, "proj-1");
+                assert!(state.settings.capture_review_lessons);
+            }
+            _ => panic!("expected SelfImprovementProjectLoaded"),
+        }
+        rt.block_on(server).expect("server join");
     }
 
     #[test]
