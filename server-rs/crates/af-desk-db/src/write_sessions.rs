@@ -1155,10 +1155,28 @@ pub(crate) fn create_session_on_conn_with_data_dir(
     } else {
         raw_start_meta.filter(|v| !v.is_null()).cloned()
     };
-    if parsed_session_mode.is_some() || parsed_lens.is_some() {
+    let has_top_mode = input.get("sessionMode").is_some() || input.get("session_mode").is_some();
+    let has_top_lens = input.get("lens").is_some();
+    let raw_mode_present = raw_session_mode_value(input, raw_start_meta).is_some();
+    let raw_lens_present = raw_everyday_lens_value(input, raw_start_meta).is_some();
+    if parsed_session_mode.is_some()
+        || parsed_lens.is_some()
+        || has_top_mode
+        || has_top_lens
+        || raw_mode_present
+        || raw_lens_present
+    {
         let mut map = start_meta_val
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
+        for key in ["sessionMode", "session_mode", "lens"] {
+            map.remove(key);
+        }
+        if let Some(Value::Object(inner)) = map.get_mut("meta") {
+            for key in ["sessionMode", "session_mode", "lens"] {
+                inner.remove(key);
+            }
+        }
         if let Some(mode) = parsed_session_mode {
             map.insert(
                 "sessionMode".to_string(),
@@ -1170,10 +1188,8 @@ pub(crate) fn create_session_on_conn_with_data_dir(
                 "lens".to_string(),
                 Value::String(lens.as_wire_str().to_string()),
             );
-        } else if matches!(input.get("lens"), Some(Value::Null)) {
-            map.remove("lens");
         }
-        start_meta_val = Some(Value::Object(map));
+        start_meta_val = (!map.is_empty()).then_some(Value::Object(map));
     }
     let start_meta_json = start_meta_val
         .as_ref()
@@ -3214,6 +3230,7 @@ impl DeskDb {
             crate::settings::with_autonomy_explicit_meta(raw_body_meta, autonomy_explicit);
         if let Some(meta_obj) = start_meta.as_object_mut() {
             if !meta_obj.contains_key("sessionMode")
+                && !meta_obj.contains_key("session_mode")
                 && let Some(mode) = source.session_mode.as_ref()
             {
                 meta_obj.insert("sessionMode".to_string(), mode.clone());
@@ -5415,5 +5432,140 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn create_session_null_top_level_session_mode_or_lens_strips_poisoned_start_meta_and_nested_meta()
+     {
+        let base = std::env::temp_dir().join(format!("af-db-think-mask-{}", super::new_uuid()));
+        std::fs::create_dir_all(&base).unwrap();
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap();
+        let (proj, _) = db
+            .create_project(&json!({ "name": "p1", "path": base.to_string_lossy() }))
+            .unwrap();
+
+        let (pm_masked, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "role": "pm",
+                "provider": "claude",
+                "sessionMode": null,
+                "lens": null,
+                "startMeta": {
+                    "sessionMode": "ideation",
+                    "session_mode": "doc",
+                    "lens": "decision_2x2",
+                    "meta": {
+                        "sessionMode": "general",
+                        "session_mode": "ideation",
+                        "lens": "free_brainstorm"
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(pm_masked.session_mode, None);
+        assert_eq!(pm_masked.lens, None);
+        let pm_fetched = db.get_session(&pm_masked.id).unwrap();
+        assert_eq!(pm_fetched.session_mode, None);
+        assert_eq!(pm_fetched.lens, None);
+
+        let (agent_masked, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "agent",
+                "sessionMode": null,
+                "lens": null,
+                "startMeta": {
+                    "sessionMode": "bogus",
+                    "session_mode": "bogus2",
+                    "lens": 99
+                }
+            }))
+            .unwrap();
+        assert_eq!(agent_masked.session_mode, None);
+        assert_eq!(agent_masked.lens, None);
+
+        let (code_nested_masked, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "agent",
+                "sessionMode": "code",
+                "lens": null,
+                "startMeta": {
+                    "meta": {
+                        "sessionMode": "ideation",
+                        "lens": "decision_2x2"
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(code_nested_masked.session_mode, Some(json!("code")));
+        assert_eq!(code_nested_masked.lens, None);
+        let code_fetched = db.get_session(&code_nested_masked.id).unwrap();
+        assert_eq!(code_fetched.session_mode, Some(json!("code")));
+        assert_eq!(code_fetched.lens, None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fork_session_preserves_everyday_mode_and_lens_and_read_normalizes_or_preserves_malformed() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap();
+        let (src, _) = db
+            .create_session(&json!({
+                "projectId": null,
+                "role": "agent",
+                "provider": "claude",
+                "sessionMode": "ideation",
+                "lens": "decision_2x2"
+            }))
+            .unwrap();
+        let (forked, _) = db.fork_session(&src.id, &json!({})).unwrap();
+        assert_eq!(forked.session_mode, Some(json!("ideation")));
+        assert_eq!(forked.lens, Some(json!("decision_2x2")));
+
+        let (forked_override, _) = db
+            .fork_session(
+                &src.id,
+                &json!({
+                    "startMeta": { "session_mode": "doc" }
+                }),
+            )
+            .unwrap();
+        assert_eq!(forked_override.session_mode, Some(json!("doc")));
+        assert_eq!(forked_override.lens, Some(json!("decision_2x2")));
+
+        let (probe, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "agent" }))
+            .unwrap();
+        for (raw_meta, expected_mode, expected_lens) in [
+            (
+                r#"{"session_mode":"  IdEaTiOn  ","lens":"  DeViLs_AdVoCaTe  "}"#,
+                Some(json!("ideation")),
+                Some(json!("devils_advocate")),
+            ),
+            (
+                r#"{"sessionMode":null,"lens":null,"meta":{"session_mode":" Doc ","lens":" Writing_Planning "}}"#,
+                Some(json!("doc")),
+                Some(json!("writing_planning")),
+            ),
+            (
+                r#"{"sessionMode":"bogus","lens":99}"#,
+                Some(json!("bogus")),
+                Some(json!(99)),
+            ),
+        ] {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET start_meta = ?1 WHERE id = ?2",
+                    rusqlite::params![raw_meta, probe.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let loaded = db.get_session(&probe.id).unwrap();
+            assert_eq!(loaded.session_mode, expected_mode);
+            assert_eq!(loaded.lens, expected_lens);
+        }
     }
 }

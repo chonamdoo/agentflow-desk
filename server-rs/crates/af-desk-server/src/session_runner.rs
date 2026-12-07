@@ -584,26 +584,34 @@ fn build_orchestrator_role_prompt(clean_cwd: &str) -> String {
 }
 
 fn raw_session_mode_from_record(session: &SessionRecord) -> Option<&Value> {
-    session.session_mode.as_ref().or_else(|| {
-        session.start_meta.as_ref().and_then(|m| {
-            m.get("sessionMode")
-                .or_else(|| m.get("session_mode"))
-                .or_else(|| {
-                    m.get("meta").and_then(|inner| {
-                        inner
-                            .get("sessionMode")
-                            .or_else(|| inner.get("session_mode"))
+    session
+        .session_mode
+        .as_ref()
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            session.start_meta.as_ref().and_then(|m| {
+                m.get("sessionMode")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| m.get("session_mode").filter(|v| !v.is_null()))
+                    .or_else(|| {
+                        m.get("meta").and_then(|inner| {
+                            inner
+                                .get("sessionMode")
+                                .filter(|v| !v.is_null())
+                                .or_else(|| inner.get("session_mode").filter(|v| !v.is_null()))
+                        })
                     })
-                })
+            })
         })
-    })
 }
 
 fn raw_everyday_lens_from_record(session: &SessionRecord) -> Option<&Value> {
-    session.lens.as_ref().or_else(|| {
+    session.lens.as_ref().filter(|v| !v.is_null()).or_else(|| {
         session.start_meta.as_ref().and_then(|m| {
-            m.get("lens")
-                .or_else(|| m.get("meta").and_then(|inner| inner.get("lens")))
+            m.get("lens").filter(|v| !v.is_null()).or_else(|| {
+                m.get("meta")
+                    .and_then(|inner| inner.get("lens").filter(|v| !v.is_null()))
+            })
         })
     })
 }
@@ -679,6 +687,25 @@ fn parse_session_mode_and_lens_from_record(
         }
     }
     Ok((mode, lens))
+}
+
+fn is_everyday_session_record(session: &SessionRecord) -> bool {
+    parse_session_mode_and_lens_from_record(session)
+        .ok()
+        .is_some_and(|(mode, _)| mode.is_some_and(SessionModeKind::is_everyday))
+}
+
+fn should_attach_session_work_items_mcp(
+    session: &SessionRecord,
+    permission: ResolvedPermission,
+) -> bool {
+    match parse_session_mode_and_lens_from_record(session) {
+        Ok((mode, _)) => {
+            !mode.is_some_and(SessionModeKind::is_everyday)
+                && permission.allows_session_work_items_mcp()
+        }
+        Err(_) => false,
+    }
 }
 
 fn everyday_lens_label_and_guidance(lens: EverydayLens) -> (&'static str, &'static str) {
@@ -3655,9 +3682,7 @@ pub fn infer_session_auto_skills_policy(
             )
         });
 
-    let is_everyday_session = parse_session_mode_and_lens_from_record(session)
-        .ok()
-        .is_some_and(|(m, _)| m.is_some_and(SessionModeKind::is_everyday));
+    let is_everyday_session = is_everyday_session_record(session);
 
     let enabled = if role_lower == "orchestrator" || explicit_disable || mode_off {
         false
@@ -6043,23 +6068,19 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             env: account_env,
             env_remove: account_env_remove,
         };
-        let is_everyday_session = parse_session_mode_and_lens_from_record(&session)
-            .ok()
-            .is_some_and(|(mode, _)| mode.is_some_and(SessionModeKind::is_everyday));
-        let session_work_items_mcp =
-            if !is_everyday_session && permission.allows_session_work_items_mcp() {
-                crate::work_items::maybe_prepare_session_work_items_mcp(
-                    &db,
-                    &data_dir,
-                    state.local_mcp_endpoint(),
-                    &session.id,
-                    session.project_id.as_deref(),
-                    provider,
-                )
-                .await
-            } else {
-                None
-            };
+        let session_work_items_mcp = if should_attach_session_work_items_mcp(&session, permission) {
+            crate::work_items::maybe_prepare_session_work_items_mcp(
+                &db,
+                &data_dir,
+                state.local_mcp_endpoint(),
+                &session.id,
+                session.project_id.as_deref(),
+                provider,
+            )
+            .await
+        } else {
+            None
+        };
         let model_cache = state.model_discovery();
         let effective_session_model = crate::model_discovery::sanitize_stale_pinned_model(
             model_cache.as_deref(),
@@ -7207,7 +7228,7 @@ async fn run_session_account_failover(
             env: account_env,
             env_remove: account_env_remove,
         };
-        let mcp = if ctx.permission.allows_session_work_items_mcp() {
+        let mcp = if should_attach_session_work_items_mcp(session, ctx.permission) {
             crate::work_items::maybe_prepare_session_work_items_mcp(
                 ctx.db,
                 ctx.data_dir,
@@ -13357,6 +13378,150 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(!argv_log.exists());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn everyday_think_session_account_failover_skips_work_items_mcp_and_preserves_prompt() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-runner-think-failover-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let argv_log = dir.join("argv.log");
+        let cli = dir.join("fake-claude");
+        let script = format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{}\"; done\nprintf '%s\\n' '---' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-think-fo\",\"result\":\"backup ok\"}}'\n",
+            argv_log.display(),
+            argv_log.display()
+        );
+        std::fs::write(&cli, script).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).unwrap(),
+        );
+        for id in ["acc-c1", "acc-c2"] {
+            db.create_provider_account(&json!({
+                "id": id,
+                "providerKind": "claude",
+                "label": id,
+                "enabled": true,
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": format!("profiles/{id}")
+            }))
+            .unwrap();
+        }
+        db.patch_settings_json(
+            &dir,
+            &json!({
+                "providers": {
+                    "accountFailover": {
+                        "claude": { "autoSwitchOnLimit": true, "backupAccountIds": ["acc-c2"] }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        let (mut session, _) = db
+            .create_session(&json!({
+                "projectId": null,
+                "role": "agent",
+                "provider": "claude",
+                "accountId": "acc-c1",
+                "sessionMode": "ideation",
+                "lens": "decision_2x2"
+            }))
+            .unwrap();
+        let permission = super::ResolvedPermission::for_session(&session);
+        assert!(!super::should_attach_session_work_items_mcp(
+            &session, permission
+        ));
+
+        let (code_session, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "agent",
+                "cwd": dir.display().to_string()
+            }))
+            .unwrap();
+        let code_permission = super::ResolvedPermission::for_session(&code_session);
+        assert!(super::should_attach_session_work_items_mcp(
+            &code_session,
+            code_permission
+        ));
+
+        let turn_val = db
+            .append_session_turn_message(&session.id, "messages", &json!({ "text": "Compare?" }))
+            .unwrap();
+        let thread_id = turn_val["threadId"].as_str().unwrap().to_string();
+        let turn_id = turn_val["turnId"].as_str().unwrap().to_string();
+
+        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        state.set_local_mcp_endpoint(Some("http://127.0.0.1:19999/mcp".to_string()));
+        let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
+        let provider_cli = super::ProviderCli {
+            binary: cli,
+            path: "/usr/bin:/bin".to_string(),
+            cwd: dir.clone(),
+            test_exec_env: None,
+        };
+        let trace = InvocationTrace::root();
+        let mut resolved_account_id = Some("acc-c1".to_string());
+        let (_cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let result = super::run_session_account_failover(
+            super::SessionFailoverContext {
+                db: &db,
+                state: &state,
+                realtime: &realtime,
+                data_dir: &dir,
+                provider: crate::providers::SupportedProvider::Claude,
+                cli: &provider_cli,
+                preferred_cwd: &dir.to_string_lossy(),
+                thread_id: &thread_id,
+                turn_id: &turn_id,
+                prompt: "Compare?",
+                attachments: &[],
+                extra_readable_dirs: &[],
+                trace: &trace,
+                permission,
+                heartbeat_interval: std::time::Duration::from_secs(1),
+                cancel_timeout: std::time::Duration::from_secs(1),
+                effective_model: None,
+            },
+            &mut session,
+            &mut resolved_account_id,
+            Some("2099-01-01T00:00:00Z"),
+            &mut cancel_rx,
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            super::SessionFailoverResult::SwitchedSucceeded(_)
+        ));
+        let logged = std::fs::read_to_string(&argv_log).unwrap();
+        assert!(logged.contains("--strict-mcp-config"), "{logged}");
+        assert!(!logged.contains("--mcp-config"), "{logged}");
+        assert!(logged.contains("Everyday Thinking Studio"), "{logged}");
+        assert!(logged.contains("## Active lens: Decision 2x2"), "{logged}");
+
+        let token_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM mcp_tokens", [], |r| r.get(0))
+                    .map_err(af_desk_db::DbError::from)
+            })
+            .unwrap();
+        assert_eq!(token_count, 0);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

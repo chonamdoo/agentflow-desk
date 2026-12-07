@@ -213,6 +213,57 @@ async fn post_sessions_persists_and_round_trips_think_mode_and_lens_and_rejects_
         assert_eq!(bad_resp["error"]["code"], json!(expected_code));
     }
 
+    let (pm_masked_st, pm_masked) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj_id,
+            "role": "pm",
+            "provider": "claude",
+            "sessionMode": null,
+            "lens": null,
+            "startMeta": {
+                "sessionMode": "ideation",
+                "session_mode": "doc",
+                "lens": "decision_2x2",
+                "meta": {
+                    "sessionMode": "general",
+                    "lens": "free_brainstorm"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(pm_masked_st, StatusCode::CREATED, "body={pm_masked}");
+    assert_eq!(pm_masked["session"]["sessionMode"], Value::Null);
+    assert_eq!(pm_masked["session"]["lens"], Value::Null);
+
+    let (code_masked_st, code_masked) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": null,
+            "role": "agent",
+            "provider": "claude",
+            "sessionMode": "code",
+            "lens": null,
+            "startMeta": {
+                "meta": {
+                    "sessionMode": "ideation",
+                    "lens": "decision_2x2"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(code_masked_st, StatusCode::CREATED, "body={code_masked}");
+    assert_eq!(code_masked["session"]["sessionMode"], json!("code"));
+    assert_eq!(code_masked["session"]["lens"], Value::Null);
+
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&temp);
 }
