@@ -28,6 +28,10 @@ unicode-width = "0.2"
 signal-hook = "0.4"
 
 [[test]]
+name = "af_start_nav_real_server_journey"
+harness = false
+
+[[test]]
 name = "mention_bubble_layout"
 harness = false
 
