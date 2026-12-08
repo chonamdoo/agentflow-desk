@@ -1,4 +1,7 @@
-use desk_protocol::{ChannelActionTicket, ChannelPairingRecord};
+use desk_protocol::{
+    CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, ChannelActionTicket,
+    ChannelPairingRecord,
+};
 use gpui::{AppContext, ParentElement, ScrollHandle, Styled, div, px};
 
 use super::{centered_scroll, gallery_entries, sv};
@@ -113,6 +116,16 @@ fn tickets_failed(fx: &mut FixtureCx) -> GalleryView {
     ops_notice_view(fx, TicketsLoadState::Failed(LONG_TICKETS_ERROR.to_string()))
 }
 
+fn all_available_capabilities() -> Capabilities {
+    Capabilities {
+        schema: CAPABILITIES_SCHEMA,
+        items: CapabilityId::ALL
+            .iter()
+            .map(|id| (id.id().to_string(), CapabilityState::Available))
+            .collect(),
+    }
+}
+
 fn ops_notice_view(fx: &mut FixtureCx, tickets_state: TicketsLoadState) -> GalleryView {
     let theme = fx.theme;
     let paired = vec![pairing(
@@ -126,6 +139,7 @@ fn ops_notice_view(fx: &mut FixtureCx, tickets_state: TicketsLoadState) -> Galle
     let view = fx.app.new(|cx| {
         let mut view = ChannelsOpsView::new(cx);
         view.theme_mode = theme;
+        view.set_capabilities(Some(all_available_capabilities()), cx);
         view.set_snapshot_data(paired, Vec::new(), Vec::new(), None, cx);
         view.set_tickets_load_state(tickets_state, cx);
         view.set_active_tab(ChannelsOpsTab::Tickets, cx);
@@ -156,6 +170,7 @@ fn ops_view(
     let view = fx.app.new(|cx| {
         let mut view = ChannelsOpsView::new(cx);
         view.theme_mode = theme;
+        view.set_capabilities(Some(all_available_capabilities()), cx);
         view.set_snapshot_data(paired, pending, tickets, None, cx);
         view.set_active_tab(tab, cx);
         view

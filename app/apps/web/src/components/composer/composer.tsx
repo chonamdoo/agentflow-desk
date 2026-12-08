@@ -20,6 +20,7 @@ import { type KeyboardEvent, type ReactNode, useId, useRef, useState } from "rea
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { type SendMode, useClient } from "@/lib/api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { sendToSession } from "@/lib/send-to-session";
@@ -308,19 +309,24 @@ export function SessionComposer({
   const { t } = useI18n();
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const projects = useSnapshotData((s) => s.projects, []);
+  const capabilities = useSnapshotData((s) => s.capabilities, undefined);
+  const sideChatAvailable = isCapabilityAvailable(capabilities, "sessions.side_chat");
   const archived = useProjectArchived(session.projectId);
   const { setText, addAttachments, clear } = useComposerStore.getState();
   const openSideChat = useLayoutStore((s) => s.openSideChat);
   const hasCompletedReply = useTranscriptsStore((s) =>
     hasCompletedAssistantReply(s.byId[session.id]),
   );
+  const [sideChatPending, setSideChatPending] = useState(false);
   const provider = providers.find((p) => p.id === session.provider);
   const sideChatDisabledReason =
     allowSideChat === false || isSideChatSession(session)
       ? t("composer.sideChatNested")
       : !hasCompletedReply
         ? t("composer.sideChatNeedsReply")
-        : null;
+        : !sideChatAvailable
+          ? t("composer.sideChatNested")
+          : null;
 
   // The input is captured at submit time: `onMutate` clears the draft before `mutationFn` runs.
   const send = useMutation({
@@ -340,18 +346,6 @@ export function SessionComposer({
         addAttachments(session.id, context.snapshot.attachments);
       }
       toast.error(t("role.sendError"), { description: e.message });
-    },
-  });
-  const sideChat = useMutation({
-    mutationFn: ({ question }: { question: string; rawText: string }) =>
-      client.startSideChat(session.id, question ? { question } : {}),
-    onMutate: () => clear(session.id),
-    onSuccess: (res) => {
-      openSideChat(session.id, res.sessionId);
-    },
-    onError: (e, { rawText }) => {
-      setText(session.id, rawText);
-      toast.error(t("composer.sideChatStartError"), { description: e.message });
     },
   });
   const stop = useMutation({
@@ -395,24 +389,45 @@ export function SessionComposer({
       running={running}
       stoppable={checking}
       canSteer={provider?.capabilities.steer ?? false}
-      sending={send.isPending || sideChat.isPending}
-      onSend={(input, sendMode) => {
-        const parsed = parseSideChatDraft(input.text);
-        if (parsed) {
-          if (sideChatDisabledReason) {
-            toast.error(sideChatDisabledReason);
-            return;
-          }
-          if (input.attachments && input.attachments.length > 0) {
-            toast.error(t("composer.sideChatNoAttachments"));
-            return;
-          }
-          sideChat.mutate({ question: parsed.question, rawText: input.text });
-          return;
-        }
-        onMessageSent?.();
-        send.mutate({ sendMode, input });
-      }}
+      sending={send.isPending || sideChatPending}
+      onSend={
+        sideChatAvailable
+          ? (input, sendMode) => {
+              const parsed = parseSideChatDraft(input.text);
+              if (parsed) {
+                if (sideChatDisabledReason) {
+                  toast.error(sideChatDisabledReason);
+                  return;
+                }
+                if (input.attachments && input.attachments.length > 0) {
+                  toast.error(t("composer.sideChatNoAttachments"));
+                  return;
+                }
+                clear(session.id);
+                setSideChatPending(true);
+                void client
+                  .startSideChat(session.id, parsed.question ? { question: parsed.question } : {})
+                  .then((res) => openSideChat(session.id, res.sessionId))
+                  .catch((e: Error) => {
+                    setText(session.id, input.text);
+                    toast.error(t("composer.sideChatStartError"), { description: e.message });
+                  })
+                  .finally(() => setSideChatPending(false));
+                return;
+              }
+              onMessageSent?.();
+              send.mutate({ sendMode, input });
+            }
+          : (input, sendMode) => {
+              const parsed = parseSideChatDraft(input.text);
+              if (parsed) {
+                toast.error(sideChatDisabledReason ?? t("composer.sideChatNested"));
+                return;
+              }
+              onMessageSent?.();
+              send.mutate({ sendMode, input });
+            }
+      }
       onStop={() => stop.mutate()}
     />
   );

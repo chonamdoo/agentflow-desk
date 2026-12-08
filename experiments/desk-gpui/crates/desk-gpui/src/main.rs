@@ -3688,28 +3688,26 @@ impl DeskApp {
         let backend_sched_pause = backend.clone();
         let backend_sched_delete = backend.clone();
         let backend_hs_refresh = backend.clone();
-        let backend_hs_create = backend.clone();
-        let backend_hs_decide = backend.clone();
+        let hs_client_slot = client_slot.clone();
+        let hs_runtime = backend.runtime.clone();
         let backend_hs_hill_climb = backend.clone();
         let health_studio_pane = cx.new(|cx| {
-            HealthStudioPane::new(
+            let mut pane = HealthStudioPane::new(
                 ThemeMode::Dark,
                 HealthStudioCallbacks {
                     on_refresh: Arc::new(move |days, request_gen| {
                         backend_hs_refresh.fetch_health_studio(days, request_gen);
                     }),
-                    on_create_repro_plan: Arc::new(move |req| {
-                        backend_hs_create.create_oncall_repro_plan(req);
-                    }),
-                    on_decide_repro_plan: Arc::new(move |plan_id, decision| {
-                        backend_hs_decide.decide_oncall_repro_plan(plan_id, decision);
-                    }),
+                    on_create_repro_plan: Arc::new(|_| {}),
+                    on_decide_repro_plan: Arc::new(|_, _| {}),
                     on_start_hill_climb: Arc::new(move |req| {
                         backend_hs_hill_climb.start_hill_climb_run(req);
                     }),
                 },
                 cx,
-            )
+            );
+            pane.set_backend_context(hs_client_slot, hs_runtime);
+            pane
         });
         let sched_new_tx = backend.ui_tx.clone();
         let sched_open_bot_tx = backend.ui_tx.clone();
@@ -10810,7 +10808,7 @@ impl DeskApp {
             let response_style = settings_doc.response_style.clone();
             let snap_caps = snap.capabilities.clone();
             self.settings_pane.update(cx, |p, cx| {
-                p.set_capabilities(snap_caps, cx);
+                p.set_capabilities(snap_caps.clone(), cx);
                 p.sync_from_snapshot(
                     &snap.settings,
                     &snap.runner.providers,
@@ -10819,6 +10817,12 @@ impl DeskApp {
                     &snap.server_version,
                     cx,
                 );
+            });
+            self.health_studio_pane.update(cx, |p, cx| {
+                p.set_capabilities(snap_caps.clone(), cx);
+            });
+            self.connections_pane.update(cx, |p, cx| {
+                p.set_capabilities(snap_caps, cx);
             });
             self.agent_config_pane.update(cx, |p, cx| {
                 p.set_response_style(response_style, cx);
@@ -11346,9 +11350,15 @@ impl DeskApp {
             .snapshot
             .as_ref()
             .and_then(|snap| snap.capabilities.clone());
-        let caps_for_settings = self.capabilities.clone();
+        let caps_for_panes = self.capabilities.clone();
         self.settings_pane.update(cx, |p, cx| {
-            p.set_capabilities(caps_for_settings, cx);
+            p.set_capabilities(caps_for_panes.clone(), cx);
+        });
+        self.health_studio_pane.update(cx, |p, cx| {
+            p.set_capabilities(caps_for_panes.clone(), cx);
+        });
+        self.connections_pane.update(cx, |p, cx| {
+            p.set_capabilities(caps_for_panes, cx);
         });
 
         self.projects = project_overviews;

@@ -1,5 +1,5 @@
 import type { UpdateStatus } from "@codeden/contracts";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { create } from "zustand";
 import { useClient } from "@/lib/api";
@@ -16,18 +16,6 @@ export function useUpdates() {
     refetchInterval: 6 * 3600_000,
     retry: false,
   });
-}
-
-/** Install / restart / roll back; each answers with the new status. */
-export function useUpdateActions() {
-  const client = useClient();
-  const queryClient = useQueryClient();
-  const onSuccess = (status: UpdateStatus) => queryClient.setQueryData(updatesKey, status);
-  return {
-    install: useMutation({ mutationFn: () => client.updates.install(), onSuccess }),
-    restart: useMutation({ mutationFn: () => client.updates.restart(), onSuccess }),
-    rollback: useMutation({ mutationFn: () => client.updates.rollback(), onSuccess }),
-  };
 }
 
 type HandoverPhase = "idle" | "waiting" | "timeout";
@@ -106,8 +94,8 @@ function takeOnce(key: string): string | null {
 function remember(key: string, value: string): void {
   try {
     sessionStorage.setItem(key, value);
-  } catch {
-    // private mode: no "updated" toast after the reload
+  } catch (error) {
+    console.debug("sessionStorage unavailable", error);
   }
 }
 
@@ -125,7 +113,7 @@ export function updateDismissed(version: string): boolean {
 export function dismissUpdate(version: string): void {
   try {
     localStorage.setItem(DISMISSED_KEY, version);
-  } catch {
-    // private mode: the notice may show again next time
+  } catch (error) {
+    console.debug("localStorage unavailable", error);
   }
 }

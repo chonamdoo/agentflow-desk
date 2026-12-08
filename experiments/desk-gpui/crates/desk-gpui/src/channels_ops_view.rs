@@ -3,8 +3,9 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
-    BiometricChallengeResponse, ChannelActionTicket, ChannelIngressResponse, ChannelPairingRecord,
-    ConfirmChannelPairingBody, CreateChannelTicketRequest, DeskClient, InboundEmailPreviewRequest,
+    BiometricChallengeResponse, Capabilities, CapabilityId, CapabilityState, ChannelActionTicket,
+    ChannelIngressResponse, ChannelPairingRecord, ConfirmChannelPairingBody,
+    CreateChannelTicketRequest, DeskClient, InboundEmailPreviewRequest,
     InboundEmailPreviewResponse, InboundTestRequest, InboundTestResponse,
     RequestChannelPairingBody,
 };
@@ -465,6 +466,7 @@ pub struct ChannelsOpsView {
     caret_visible: bool,
     field_geometry: HashMap<ChannelsFieldKey, (Bounds<Pixels>, Pixels)>,
     request_generation: u64,
+    capabilities: Option<Capabilities>,
 }
 
 impl Focusable for ChannelsOpsView {
@@ -530,7 +532,25 @@ impl ChannelsOpsView {
             caret_visible: false,
             field_geometry: HashMap::new(),
             request_generation: 0,
+            capabilities: None,
         }
+    }
+
+    pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
+        if self.capabilities != capabilities {
+            self.capabilities = capabilities;
+            cx.notify();
+        }
+    }
+
+    fn is_capability_available(&self, id: CapabilityId) -> bool {
+        let Some(caps) = self.capabilities.as_ref() else {
+            return false;
+        };
+        if caps.schema != desk_protocol::CAPABILITIES_SCHEMA {
+            return false;
+        }
+        matches!(caps.items.get(id.id()), Some(CapabilityState::Available))
     }
 
     pub fn set_backend_context(
@@ -1947,39 +1967,41 @@ impl ChannelsOpsView {
             .and_then(|id| self.tickets.iter().find(|t| t.action_id == id))
             .or_else(|| self.tickets.first());
 
+        let mut queue_header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .text_size(px(type_scale::legacy::T13_5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(tickets_queue_heading(
+                        self.tickets().len(),
+                        self.tickets_load_state(),
+                    )),
+            );
+        if self.is_capability_available(CapabilityId::MobileBiometric) {
+            queue_header = queue_header.child(render_small_pill(
+                "ticket-biometric-btn",
+                "생체 인증 챌린지 발급",
+                !self.busy,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.request_biometric_challenge(cx);
+                }),
+            ));
+        }
+
         let mut queue_card = card_surface(palette)
             .w_full()
             .p(px(space::S4U))
             .flex()
             .flex_col()
             .gap(px(space::S2_5U))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
-                    .child(
-                        div()
-                            .text_size(px(type_scale::legacy::T13_5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(tickets_queue_heading(
-                                self.tickets().len(),
-                                self.tickets_load_state(),
-                            )),
-                    )
-                    .child(render_small_pill(
-                        "ticket-biometric-btn",
-                        "생체 인증 챌린지 발급",
-                        !self.busy,
-                        palette,
-                        cx.listener(|this, _, _, cx| {
-                            this.request_biometric_challenge(cx);
-                        }),
-                    )),
-            );
+            .child(queue_header);
 
         if let Some(challenge) = &self.biometric_challenge {
             queue_card = queue_card.child(

@@ -24,7 +24,14 @@ import {
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { useEnabledProviders, useRecheckSetup, useSession, useSetupStatus } from "@/lib/queries";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import {
+  useEnabledProviders,
+  useRecheckSetup,
+  useSession,
+  useSetupStatus,
+  useSnapshotData,
+} from "@/lib/queries";
 import { useHandoffBlocked, useHandoffSession } from "@/lib/session-actions";
 import { useUiStore } from "@/stores/ui";
 
@@ -84,17 +91,30 @@ export function HandoffDialog() {
   const target = useUiStore((s) => s.handoff);
   const setHandoff = useUiStore((s) => s.setHandoff);
   const session = useSession(target?.sessionId);
+  const capabilities = useSnapshotData((s) => s.capabilities, undefined);
+  const handoffAvailable = isCapabilityAvailable(capabilities, "sessions.handoff");
   const open = Boolean(target && session);
   return (
     <Dialog open={open} onOpenChange={(next) => !next && setHandoff(null)}>
-      {target && session && (
-        <HandoffForm
-          key={`${session.id}:${target.provider ?? ""}`}
-          session={session}
-          asked={target.provider}
-          onDone={() => setHandoff(null)}
-        />
-      )}
+      {target &&
+        session &&
+        (handoffAvailable ? (
+          <HandoffForm
+            key={`${session.id}:${target.provider ?? ""}`}
+            session={session}
+            asked={target.provider}
+            onDone={() => setHandoff(null)}
+          />
+        ) : (
+          <DialogContent className="sm:max-w-lg" data-testid="handoff-dialog">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                <ArrowRightLeft className="size-4 text-muted-foreground" /> Hand off this session
+              </DialogTitle>
+              <DialogDescription>Session handoff is currently unavailable.</DialogDescription>
+            </DialogHeader>
+          </DialogContent>
+        ))}
     </Dialog>
   );
 }

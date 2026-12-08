@@ -1,15 +1,20 @@
 import type { UpdateStatus } from "@codeden/contracts";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, ArrowUpCircle, CheckCircle2, Loader2, X } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { useClient } from "@/lib/api";
+import { installSelfUpdate, restartSelfUpdate } from "@/lib/api/updates-api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
+import { useSnapshotData } from "@/lib/queries";
 import {
   dismissUpdate,
   updateDismissed,
   updatedTo,
+  updatesKey,
   useHandover,
   useHandoverStore,
-  useUpdateActions,
   useUpdates,
 } from "@/lib/updates";
 import { cn } from "@/lib/utils";
@@ -95,9 +100,108 @@ const Code = ({ children }: { children: ReactNode }) => (
  * then install progress, the restart hand-over and failures with Retry. Non-blocking: it sits
  * above the page and never takes focus.
  */
+function BannerRetryButton() {
+  const { t } = useI18n();
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const install = useMutation({
+    mutationFn: () => installSelfUpdate(client.updates),
+    onSuccess: (status: UpdateStatus) => queryClient.setQueryData(updatesKey, status),
+  });
+  return (
+    <Button size="xs" onClick={() => install.mutate()} disabled={install.isPending}>
+      {t("update.retry")}
+    </Button>
+  );
+}
+
+function InstalledRestartBar({ version, onClose }: { version: string; onClose: () => void }) {
+  const { t } = useI18n();
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const restart = useMutation({
+    mutationFn: () => restartSelfUpdate(client.updates),
+    onSuccess: (status: UpdateStatus) => queryClient.setQueryData(updatesKey, status),
+  });
+  return (
+    <Bar
+      tone="done"
+      state="installed"
+      onClose={onClose}
+      actions={
+        <Button size="xs" onClick={() => restart.mutate()} disabled={restart.isPending}>
+          {t("update.restartNow")}
+        </Button>
+      }
+    >
+      {t("update.installedNextOpen", { version })}
+      {restart.error && <span className="ml-1 text-status-failed">{restart.error.message}</span>}
+    </Bar>
+  );
+}
+
+function AvailableSelfUpdateBanner({
+  data,
+  version,
+  notesOpen,
+  setNotesOpen,
+  onLater,
+}: {
+  data: UpdateStatus;
+  version: string;
+  notesOpen: boolean;
+  setNotesOpen: (open: boolean) => void;
+  onLater: () => void;
+}) {
+  const { t } = useI18n();
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const install = useMutation({
+    mutationFn: () => installSelfUpdate(client.updates),
+    onSuccess: (status: UpdateStatus) => queryClient.setQueryData(updatesKey, status),
+  });
+  return (
+    <>
+      <Bar
+        tone="info"
+        state="available"
+        onClose={onLater}
+        actions={
+          <>
+            <Button size="xs" variant="ghost" onClick={() => setNotesOpen(true)}>
+              {t("update.whatsNew")}
+            </Button>
+            <Button size="xs" onClick={() => install.mutate()} disabled={install.isPending}>
+              {t("update.updateNow")}
+            </Button>
+            <Button size="xs" variant="ghost" onClick={onLater}>
+              {t("update.later")}
+            </Button>
+          </>
+        }
+      >
+        <span className="font-medium">{t("update.available", { version })}</span>{" "}
+        <span className="text-muted-foreground">
+          {data.source === "source"
+            ? t("update.fromSource")
+            : t("update.onVersion", { current: data.current })}
+        </span>
+        {install.error && <span className="ml-1 text-status-failed">{install.error.message}</span>}
+      </Bar>
+      <WhatsNewDialog
+        version={version}
+        open={notesOpen}
+        onOpenChange={setNotesOpen}
+        onUpdate={() => install.mutate()}
+      />
+    </>
+  );
+}
+
 export function UpdateBanner() {
   const { data } = useUpdates();
-  const actions = useUpdateActions();
+  const capabilities = useSnapshotData((s) => s.capabilities, undefined);
+  const selfUpdateAvailable = isCapabilityAvailable(capabilities, "app.self_update");
   const { t } = useI18n();
   const phase = useHandoverStore((s) => s.phase);
   const handoverTarget = useHandoverStore((s) => s.target);
@@ -105,8 +209,6 @@ export function UpdateBanner() {
   const [hidden, setHidden] = useState<string | null>(null);
   useHandover(data);
   if (!data) return null;
-  const install = () => actions.install.mutate();
-  const requestError = actions.install.error ?? actions.restart.error;
 
   const view = bannerView(data, phase, handoverTarget);
   if (!view || hidden === view.key) return null;
@@ -151,37 +253,28 @@ export function UpdateBanner() {
           state="failed"
           onClose={() => setHidden(view.key)}
           actions={
-            canUpdate(data) && (
-              <Button size="xs" onClick={install} disabled={actions.install.isPending}>
-                {t("update.retry")}
-              </Button>
-            )
+            selfUpdateAvailable ? canUpdate(data) ? <BannerRetryButton /> : undefined : undefined
           }
         >
           {t("update.failed", { version: view.version, error: data.installError ?? "" })}
         </Bar>
       );
     case "installed":
-      return data.canRestart ? (
-        <Bar
-          tone="done"
-          state="installed"
-          onClose={() => setHidden(view.key)}
-          actions={
-            <Button size="xs" onClick={() => actions.restart.mutate()}>
-              {t("update.restartNow")}
-            </Button>
-          }
-        >
-          {t("update.installedNextOpen", { version: view.version })}
-        </Bar>
+      return selfUpdateAvailable ? (
+        data.canRestart ? (
+          <InstalledRestartBar version={view.version} onClose={() => setHidden(view.key)} />
+        ) : (
+          <Bar tone="done" state="installed" onClose={() => setHidden(view.key)}>
+            {t("update.restartPrompt")} <Code>{data.restartCommand}</Code>
+          </Bar>
+        )
       ) : (
         <Bar tone="done" state="installed" onClose={() => setHidden(view.key)}>
           {t("update.restartPrompt")} <Code>{data.restartCommand}</Code>
         </Bar>
       );
-    case "available":
-      return (
+    case "available": {
+      const readOnlyAvailableBanner = (
         <>
           <Bar
             tone="info"
@@ -192,11 +285,6 @@ export function UpdateBanner() {
                 <Button size="xs" variant="ghost" onClick={() => setNotesOpen(true)}>
                   {t("update.whatsNew")}
                 </Button>
-                {canUpdate(data) && (
-                  <Button size="xs" onClick={install} disabled={actions.install.isPending}>
-                    {t("update.updateNow")}
-                  </Button>
-                )}
                 <Button size="xs" variant="ghost" onClick={later}>
                   {t("update.later")}
                 </Button>
@@ -209,18 +297,31 @@ export function UpdateBanner() {
                 ? t("update.fromSource")
                 : t("update.onVersion", { current: data.current })}
             </span>
-            {requestError && (
-              <span className="ml-1 text-status-failed">{requestError.message}</span>
-            )}
           </Bar>
           <WhatsNewDialog
             version={view.version}
             open={notesOpen}
             onOpenChange={setNotesOpen}
-            onUpdate={canUpdate(data) ? install : undefined}
+            onUpdate={undefined}
           />
         </>
       );
+      return selfUpdateAvailable ? (
+        canUpdate(data) ? (
+          <AvailableSelfUpdateBanner
+            data={data}
+            version={view.version}
+            notesOpen={notesOpen}
+            setNotesOpen={setNotesOpen}
+            onLater={later}
+          />
+        ) : (
+          readOnlyAvailableBanner
+        )
+      ) : (
+        readOnlyAvailableBanner
+      );
+    }
   }
 }
 
