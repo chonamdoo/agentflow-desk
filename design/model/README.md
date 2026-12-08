@@ -318,7 +318,7 @@ L1의 공정성 가정(명시): (1) 서버는 결국 살아 있고 estop은 결�
 
 ## 스웜 보드 모델 (`src/bin/swarm_board_model.rs`, PM 스웜 WP-S1)
 
-프로젝트 PM이 코딩 슬라이스를 `af` run으로 내보내는 스웜 보드, 여러 프로젝트의 전역 슬롯 배분, 홈 메시지의 프로젝트 결속을 검증한다. Desk 쪽 조율 상태라 `abort_model`·`gates_model`과 분리하고 탐색기(`explore`, `found`, `report`)만 공유한다. 이 모델은 **설계**이고 대응 코드(`orchestration/{wake,admission,home_binding,scope_core,fair_limits}.rs`, `af-desk-db/src/pm_swarm.rs`)는 아직 없다.
+프로젝트 PM이 코딩 슬라이스를 `af` run으로 내보내는 스웜 보드, 여러 프로젝트의 전역 슬롯 배분, 홈 메시지의 프로젝트 결속을 검증한다. Desk 쪽 조율 상태라 `abort_model`·`gates_model`과 분리하고 탐색기(`explore`, `found`, `report`)만 공유한다. WP-S2에서 깨우기·결속·보드 저장소를 구현했다: `orchestration/role_wake.rs`(단일 깨우기, estop 거부, `provenance` 검사, 공유 턴 상한), `orchestration/home_binding.rs`(결속·모호 카드·트리아지 페이지), `af-desk-db/src/pm_swarm.rs`(1회 소비 CAS, 슬롯 배정 Tx, 턴 기록 Tx 안의 estop·epoch 재확인). 슬롯 입장·범위 코어·공정 상한(`admission`, `scope_core`, `fair_limits`)은 WP-S3에서 만든다.
 
 ```sh
 cargo run --release --manifest-path design/model/Cargo.toml --bin swarm_board_model > /tmp/sb.txt; echo "rc=$?"

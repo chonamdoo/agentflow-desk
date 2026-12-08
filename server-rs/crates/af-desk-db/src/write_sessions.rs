@@ -1971,6 +1971,18 @@ impl DeskDb {
         selection: Option<&ChatTurnModel>,
         effort_patch: &TurnEffortPatch,
     ) -> Result<Value, DbError> {
+        self.append_session_turn_guarded(session_id, action, body, selection, effort_patch, None)
+    }
+
+    pub fn append_session_turn_guarded(
+        &self,
+        session_id: &str,
+        action: &str,
+        body: &Value,
+        selection: Option<&ChatTurnModel>,
+        effort_patch: &TurnEffortPatch,
+        role_guard: Option<&crate::pm_swarm::RoleTurnGuard>,
+    ) -> Result<Value, DbError> {
         Self::validate_session_turn_action(action)?;
         let sid = session_id.to_string();
         let act = action.to_string();
@@ -1979,6 +1991,9 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let session = ensure_session_mutable(tx, &sid)?;
+                if !matches!(act.as_str(), "interrupt" | "stop" | "compact") {
+                    crate::pm_swarm::guard_role_turn_on_conn(tx, &session.role, role_guard)?;
+                }
                 let thread_id = payload
                     .get("threadId")
                     .and_then(Value::as_str)

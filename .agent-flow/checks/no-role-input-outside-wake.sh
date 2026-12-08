@@ -17,13 +17,24 @@ allowed = src_rel + "/orchestration/role_wake.rs"
 role_tokens = (
     "ensure_role_session_with_enabled_provider(",
     "ensure_role_session_with_archived(",
+    "ensure_role_session(",
     "active_role_session_id(",
+    "role_session_refs(",
+    "list_role_session_ids(",
+    "create_session(",
+    "RoleTarget::from_session(",
 )
 turn_tokens = (
     "dispatch_session_turn_action(",
+    "dispatch_session_turn_action_inner(",
+    "dispatch_session_turn_action_locked(",
     "dispatch_granted_role_turn(",
+    "append_session_turn_message(",
+    "append_session_turn_with_model(",
+    "append_session_turn_guarded(",
     "spawn_session_turn(",
 )
+gate_tokens = ("authorize_role_wake(",)
 deliver_token = ".deliver_wake("
 cfg_test_re = re.compile(r"#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b[^\]]*)\)\s*\]")
 fn_re = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
@@ -200,7 +211,7 @@ if os.path.isdir(base):
 
             fns = [f for f in fn_spans(code) if live(f[0])]
             hits = {}
-            for tokens, kind in ((role_tokens, "role"), (turn_tokens, "turn")):
+            for tokens, kind in ((role_tokens, "role"), (turn_tokens, "turn"), (gate_tokens, "gate")):
                 for token in tokens:
                     for pos in find_all(code, token):
                         if not live(pos):
@@ -211,9 +222,9 @@ if os.path.isdir(base):
                         f = min(inner, key=lambda s: s[1] - s[0])
                         hits.setdefault(f, {}).setdefault(kind, []).append(pos)
             for f, kinds in hits.items():
-                if "role" in kinds and "turn" in kinds:
+                if "role" in kinds and "turn" in kinds and "gate" not in kinds:
                     pos = min(kinds["turn"])
-                    violations.append((rel, line_of(pos), "fn:" + f[2], "role session and turn input in one fn body (" + f[2] + ") outside orchestration/role_wake.rs"))
+                    violations.append((rel, line_of(pos), "fn:" + f[2], "role session and turn input in one fn body (" + f[2] + ") without authorize_role_wake outside orchestration/role_wake.rs"))
 
 violations.sort()
 items = [

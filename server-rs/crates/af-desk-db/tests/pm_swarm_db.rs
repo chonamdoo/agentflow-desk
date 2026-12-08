@@ -7,10 +7,12 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use af_desk_db::write_sessions::TurnEffortPatch;
 use af_desk_db::{
-    BindingStatus, DbError, DeskDb, NewHomeTargetBinding, NewPmSwarmSlice, SliceMode,
-    SliceProvenance, SliceState,
+    BindingStatus, DbError, DeskDb, NewHomeTargetBinding, NewPmSwarmSlice, RoleTurnGuard,
+    SliceMode, SliceProvenance, SliceState,
 };
+use serde_json::json;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -250,6 +252,15 @@ fn claim_slot_enforces_estop_epoch_and_single_attempt() {
         .expect("record run");
     assert_eq!(submitted.state, SliceState::Submitted);
     assert_eq!(submitted.af_run_id.as_deref(), Some("run-9"));
+
+    db.create_pm_swarm_slice(new_slice("slice-3", "req-3", epoch))
+        .expect("create");
+    approve_slice(&db, "slice-3");
+    db.claim_pm_swarm_slice_slot("slice-3").expect("claim");
+    let err = db
+        .transition_pm_swarm_slice("slice-3", SliceState::Submitting, SliceState::Submitted)
+        .expect_err("submitted only via recorded run");
+    assert_eq!(code_of(&err), "invalid_slice_transition");
 }
 
 #[test]
@@ -554,5 +565,148 @@ fn role_scoped_project_reads_honor_allowed_set() {
         db.list_project_open_inbox_items("proj-a", 5)
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn confirm_is_refused_during_estop_and_stays_pending() {
+    let db = open_memory();
+    seed_project(&db, "proj-a", "Alpha", "2026-12-01T00:00:00Z");
+    let epoch = db.project_target_epoch("proj-a").unwrap().expect("epoch");
+    let pending = db
+        .create_home_target_binding(new_binding("msg-1", "req-1", "hash"))
+        .expect("pending");
+    db.set_estop(true).expect("estop on");
+    let err = db
+        .confirm_home_target_binding(&pending.binding_id, "proj-a", &epoch)
+        .expect_err("estop");
+    assert_eq!(code_of(&err), "estop_active");
+    let still = db
+        .get_home_target_binding(&pending.binding_id)
+        .unwrap()
+        .expect("binding");
+    assert_eq!(still.status, BindingStatus::PendingConfirmation);
+    db.set_estop(false).expect("estop off");
+    let bound = db
+        .confirm_home_target_binding(&pending.binding_id, "proj-a", &epoch)
+        .expect("confirm after release");
+    assert_eq!(bound.status, BindingStatus::Bound);
+}
+
+#[test]
+fn request_id_replay_must_keep_the_same_target() {
+    let db = open_memory();
+    seed_project(&db, "proj-a", "Alpha", "2026-12-01T00:00:00Z");
+    seed_project(&db, "proj-b", "Beta", "2026-12-02T00:00:00Z");
+    let epoch_a = db.project_target_epoch("proj-a").unwrap().expect("a");
+    let epoch_b = db.project_target_epoch("proj-b").unwrap().expect("b");
+    let first = db
+        .create_home_target_binding(NewHomeTargetBinding {
+            target: Some(("proj-a".to_string(), epoch_a.clone())),
+            ..new_binding("msg-1", "req-1", "hash")
+        })
+        .expect("bind a");
+    let err = db
+        .create_home_target_binding(NewHomeTargetBinding {
+            target: Some(("proj-b".to_string(), epoch_b)),
+            ..new_binding("msg-1", "req-1", "hash")
+        })
+        .expect_err("retarget");
+    assert_eq!(code_of(&err), "request_id_reused");
+    let replay = db
+        .create_home_target_binding(NewHomeTargetBinding {
+            target: Some(("proj-a".to_string(), epoch_a)),
+            ..new_binding("msg-1", "req-1", "hash")
+        })
+        .expect("same target replay");
+    assert_eq!(replay.binding_id, first.binding_id);
+}
+
+#[test]
+fn guarded_role_turn_append_checks_estop_epoch_and_consumes_binding_in_one_tx() {
+    let db = open_memory();
+    seed_project(&db, "proj-a", "Alpha", "2026-12-01T00:00:00Z");
+    let epoch = db.project_target_epoch("proj-a").unwrap().expect("epoch");
+    let binding = db
+        .create_home_target_binding(NewHomeTargetBinding {
+            target: Some(("proj-a".to_string(), epoch)),
+            ..new_binding("msg-1", "req-1", "hash")
+        })
+        .expect("bound");
+    let (pm, _) = db
+        .create_session(&json!({ "provider": "claude", "role": "pm", "cwd": "/tmp/ws" }))
+        .expect("pm session");
+    let (worker, _) = db
+        .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp/ws" }))
+        .expect("worker session");
+    let body = json!({ "text": "do it" });
+    let (_, _, e0) = db.get_estop_state().expect("state");
+    let stale = RoleTurnGuard {
+        estop_epoch: e0 + 1,
+        binding: Some((binding.binding_id.clone(), "hash".to_string())),
+    };
+    let err = db
+        .append_session_turn_guarded(
+            &pm.id,
+            "messages",
+            &body,
+            None,
+            &TurnEffortPatch::Unchanged,
+            Some(&stale),
+        )
+        .expect_err("stale epoch");
+    assert_eq!(code_of(&err), "estop_epoch_changed");
+    let unchanged = db
+        .get_home_target_binding(&binding.binding_id)
+        .unwrap()
+        .expect("binding");
+    assert_eq!(unchanged.status, BindingStatus::Bound);
+    assert!(db.list_turns(&pm.id).expect("turns").is_empty());
+
+    db.set_estop(true).expect("estop on");
+    let err = db
+        .append_session_turn_message(&pm.id, "respond", &body)
+        .expect_err("role turn during estop");
+    assert_eq!(code_of(&err), "estop_active");
+    db.append_session_turn_message(&pm.id, "interrupt", &json!({}))
+        .expect("control during estop");
+    db.append_session_turn_message(&worker.id, "messages", &body)
+        .expect("worker turn is not a role wake");
+    db.set_estop(false).expect("estop off");
+
+    let (_, _, e1) = db.get_estop_state().expect("state");
+    let guard = RoleTurnGuard {
+        estop_epoch: e1,
+        binding: Some((binding.binding_id.clone(), "hash".to_string())),
+    };
+    db.append_session_turn_guarded(
+        &pm.id,
+        "messages",
+        &body,
+        None,
+        &TurnEffortPatch::Unchanged,
+        Some(&guard),
+    )
+    .expect("guarded delivery");
+    let consumed = db
+        .get_home_target_binding(&binding.binding_id)
+        .unwrap()
+        .expect("binding");
+    assert_eq!(consumed.status, BindingStatus::Consumed);
+    assert_eq!(consumed.wake_estop_epoch, Some(e1));
+    let err = db
+        .append_session_turn_guarded(
+            &pm.id,
+            "messages",
+            &body,
+            None,
+            &TurnEffortPatch::Unchanged,
+            Some(&guard),
+        )
+        .expect_err("replay");
+    assert_eq!(code_of(&err), "binding_already_consumed");
+    assert_eq!(
+        db.list_role_session_ids().expect("ids"),
+        vec![pm.id.clone()]
     );
 }

@@ -51,6 +51,9 @@ for i, arg in enumerate(argv):
         record["mcp"] = {"error": str(exc)}
 with open(os.path.join(log_dir, f"call-{idx}.json"), "w") as f:
     json.dump(record, f)
+if any("SLOW_TURN" in a for a in argv):
+    import time
+    time.sleep(30)
 print(json.dumps({"type": "system", "subtype": "init", "session_id": f"claude-home-{idx}"}))
 print(json.dumps({"type": "assistant", "message": {"id": f"m{idx}", "content": [{"type": "text", "text": "pm ok"}]}}))
 print(json.dumps({"type": "result", "subtype": "success", "session_id": f"claude-home-{idx}", "result": "pm ok"}))
@@ -262,6 +265,20 @@ async fn home_request_wakes_target_pm_directly_once_with_afdesk_ro_attached() {
         "homeMessageId": "hm-direct-1",
         "requestId": "rq-direct-1",
     });
+    let mut invalid = request.clone();
+    invalid["effort"] = json!("galaxy-brain");
+    let (st, rejected) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/home/project-request",
+            Some(invalid),
+        )
+        .await;
+    assert!(
+        st.is_client_error() && st != StatusCode::CONFLICT,
+        "{st}: {rejected}"
+    );
+    assert_eq!(h.call_count(), 0);
     let (st, resp) = h
         .req(
             Method::POST,
@@ -457,10 +474,7 @@ async fn ambiguous_home_target_returns_card_without_wake_and_confirm_consumes_on
     h.finish().await;
 }
 
-#[tokio::test]
-async fn estop_refuses_role_wakes_and_binding_stays_retryable_after_release() {
-    let h = Harness::start("estop").await;
-    let (alpha, _) = h.project("Alpha").await;
+async fn set_estop_on(h: &Harness) {
     let (st, on) = h
         .req(
             Method::POST,
@@ -469,55 +483,9 @@ async fn estop_refuses_role_wakes_and_binding_stays_retryable_after_release() {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{on}");
+}
 
-    let request = json!({
-        "content": "Start the refactor",
-        "targetProjectId": alpha,
-        "homeMessageId": "hm-estop-1",
-        "requestId": "rq-estop-1",
-    });
-    let (st, refused) = h
-        .req(
-            Method::POST,
-            "/api/orchestration/home/project-request",
-            Some(request.clone()),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{refused}");
-    assert_eq!(refused["error"]["code"], "estop_active");
-    let (st, orch) = h
-        .req(
-            Method::POST,
-            "/api/orchestration/orchestrator/messages",
-            Some(json!({ "content": "status?" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{orch}");
-    assert_eq!(orch["error"]["code"], "estop_active");
-    let (st, pm) = h
-        .req(
-            Method::POST,
-            &format!("/api/orchestration/projects/{alpha}/pm/messages"),
-            Some(json!({ "content": "status?" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{pm}");
-    assert_eq!(pm["error"]["code"], "estop_active");
-    let pm_sid = h.role_sessions().await["pms"][&alpha]
-        .as_str()
-        .expect("pm session created without a turn")
-        .to_string();
-    let (st, direct) = h
-        .req(
-            Method::POST,
-            &format!("/api/sessions/{pm_sid}/messages"),
-            Some(json!({ "text": "status?" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{direct}");
-    assert_eq!(direct["error"]["code"], "estop_active");
-    assert_eq!(h.call_count(), 0);
-
+fn release_estop(h: &Harness) -> i64 {
     let db_path = ["agentflow.db", "desk.db"]
         .iter()
         .map(|name| h.data_dir.join(name))
@@ -527,8 +495,114 @@ async fn estop_refuses_role_wakes_and_binding_stays_retryable_after_release() {
         DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
     db.set_estop(false).expect("release estop");
     let (_, _, epoch) = db.get_estop_state().expect("estop state");
-    drop(db);
+    epoch
+}
 
+async fn pm_session(h: &Harness, project_id: &str) -> String {
+    let (st, pm) = h
+        .req(
+            Method::GET,
+            &format!("/api/orchestration/projects/{project_id}/pm"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{pm}");
+    pm["session"]["id"].as_str().expect("pm sid").to_string()
+}
+
+#[tokio::test]
+async fn estop_refuses_every_role_turn_path_and_bindings_stay_retryable_after_release() {
+    let h = Harness::start("estop").await;
+    let (alpha, _) = h.project("Alpha").await;
+    let (dup_a, dup_a_epoch) = h.project("Dup").await;
+    h.project("Dup").await;
+    let pm_sid = pm_session(&h, &alpha).await;
+    let (st, queued) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{pm_sid}/queue"),
+            Some(json!({ "input": { "text": "queued step" }, "sender": "human" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{queued}");
+    let qid = queued["message"]["id"].as_str().expect("qid").to_string();
+    let (st, card) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/home/project-request",
+            Some(json!({ "content": "Fix the dup", "projectName": "Dup" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{card}");
+    let confirm_path = format!(
+        "/api/orchestration/home/project-request/{}/confirm",
+        card["bindingId"].as_str().expect("binding")
+    );
+    let confirm =
+        json!({ "content": "Fix the dup", "targetProjectId": dup_a, "targetEpoch": dup_a_epoch });
+    let request = json!({
+        "content": "Start the refactor",
+        "targetProjectId": alpha,
+        "homeMessageId": "hm-estop-1",
+        "requestId": "rq-estop-1",
+    });
+
+    set_estop_on(&h).await;
+    let attempts = [
+        (
+            "/api/orchestration/home/project-request".to_string(),
+            Some(request.clone()),
+        ),
+        (confirm_path.clone(), Some(confirm.clone())),
+        (
+            "/api/orchestration/orchestrator/messages".to_string(),
+            Some(json!({ "content": "status?" })),
+        ),
+        (
+            format!("/api/orchestration/projects/{alpha}/pm/messages"),
+            Some(json!({ "content": "status?" })),
+        ),
+        (
+            format!("/api/sessions/{pm_sid}/messages"),
+            Some(json!({ "text": "status?" })),
+        ),
+        (
+            format!("/api/sessions/{pm_sid}/respond"),
+            Some(json!({ "text": "yes" })),
+        ),
+        (format!("/api/sessions/{pm_sid}/queue/{qid}/send-now"), None),
+        (
+            format!("/api/sessions/{pm_sid}/resume-recovery"),
+            Some(json!({})),
+        ),
+        (
+            "/api/sessions".to_string(),
+            Some(json!({ "projectId": alpha, "text": "new pm turn" })),
+        ),
+    ];
+    for (path, body) in attempts {
+        let (st, refused) = h.req(Method::POST, &path, body).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{path}: {refused}");
+        assert_eq!(
+            refused["error"]["code"], "estop_active",
+            "{path}: {refused}"
+        );
+    }
+    assert_eq!(h.call_count(), 0);
+    let roles = h.role_sessions().await;
+    assert!(roles["orchestrator"].is_null(), "{roles}");
+    assert!(roles["pms"].get(&dup_a).is_none(), "{roles}");
+    let (st, pm_list) = h
+        .req(
+            Method::GET,
+            &format!("/api/sessions?projectId={alpha}&role=pm"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{pm_list}");
+    assert_eq!(pm_list.as_array().map(Vec::len), Some(1), "{pm_list}");
+
+    let epoch = release_estop(&h);
     let (st, delivered) = h
         .req(
             Method::POST,
@@ -540,7 +614,57 @@ async fn estop_refuses_role_wakes_and_binding_stays_retryable_after_release() {
     assert_eq!(delivered["wake"]["estopEpoch"], epoch);
     h.wait_idle(delivered["sessionId"].as_str().expect("sid"), 1)
         .await;
-    assert_eq!(h.call_count(), 1);
+    let (st, confirmed) = h.req(Method::POST, &confirm_path, Some(confirm)).await;
+    assert_eq!(st, StatusCode::OK, "{confirmed}");
+    assert_eq!(confirmed["projectId"], dup_a);
+    h.wait_idle(confirmed["sessionId"].as_str().expect("sid"), 1)
+        .await;
+    assert_eq!(h.call_count(), 2);
+
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn estop_interrupts_running_role_turn_and_never_drains_its_queue() {
+    let h = Harness::start("drain").await;
+    let (alpha, _) = h.project("Alpha").await;
+    let pm_sid = pm_session(&h, &alpha).await;
+    let (st, first) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{pm_sid}/messages"),
+            Some(json!({ "text": "SLOW_TURN first" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{first}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while h.call_count() < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "first turn never launched"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (st, second) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{pm_sid}/messages"),
+            Some(json!({ "text": "second" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{second}");
+
+    set_estop_on(&h).await;
+    let detail = h.wait_idle(&pm_sid, 2).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(h.call_count(), 1, "{detail}");
+    let statuses: Vec<&str> = detail["turns"]
+        .as_array()
+        .expect("turns")
+        .iter()
+        .filter_map(|t| t["status"].as_str())
+        .collect();
+    assert!(statuses.iter().all(|s| *s == "interrupted"), "{statuses:?}");
 
     h.finish().await;
 }

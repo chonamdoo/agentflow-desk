@@ -31,21 +31,22 @@ fn sanitize_name(raw: &str) -> String {
 }
 
 pub fn format_home_turn_context(utc_date: NaiveDate, project_names: &[String]) -> String {
+    let cleaned: Vec<String> = project_names
+        .iter()
+        .map(|raw| sanitize_name(raw))
+        .filter(|name| !name.is_empty())
+        .collect();
     let head = format!(
         "[Turn Context]\nCurrent UTC date: {}.\nRegistered projects: {}",
         utc_date.format("%Y-%m-%d"),
-        project_names.len()
+        cleaned.len()
     );
     let tail = ". Use get_project_brief with a project name for details.";
     let mut names = String::new();
     let mut listed = 0usize;
-    for raw in project_names {
-        let name = sanitize_name(raw);
-        if name.is_empty() {
-            continue;
-        }
+    for name in &cleaned {
         let sep = if listed == 0 { " (" } else { ", " };
-        let more = project_names.len() - listed - 1;
+        let more = cleaned.len() - listed - 1;
         let reserve = if more > 0 { ", …)".len() } else { ")".len() };
         if head.len() + names.len() + sep.len() + name.len() + reserve + tail.len()
             > HOME_TURN_CONTEXT_MAX_BYTES
@@ -53,11 +54,11 @@ pub fn format_home_turn_context(utc_date: NaiveDate, project_names: &[String]) -
             break;
         }
         names.push_str(sep);
-        names.push_str(&name);
+        names.push_str(name);
         listed += 1;
     }
     if listed > 0 {
-        names.push_str(if listed < project_names.len() {
+        names.push_str(if listed < cleaned.len() {
             ", …)"
         } else {
             ")"
@@ -330,6 +331,16 @@ mod tests {
         let empty = format_home_turn_context(date(), &[]);
         assert!(empty.contains("Registered projects: 0."));
         assert!(empty.len() <= HOME_TURN_CONTEXT_MAX_BYTES);
+    }
+
+    #[test]
+    fn home_turn_context_ignores_blank_names() {
+        let names = vec!["Alpha".to_string(), "   ".to_string(), String::new()];
+        let ctx = format_home_turn_context(date(), &names);
+        assert!(ctx.contains("Registered projects: 1 (Alpha)."));
+        assert!(!ctx.contains('…'));
+        let blanks = vec![" ".to_string(), "\n".to_string()];
+        assert!(format_home_turn_context(date(), &blanks).contains("Registered projects: 0."));
     }
 
     #[test]

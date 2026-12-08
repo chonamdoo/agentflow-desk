@@ -13,6 +13,9 @@ use tokio::sync::{broadcast, watch};
 use url::Url;
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::orchestration::role_wake::{
+    RoleTarget, WakeOrigin, WakeProvenance, authorize_role_wake,
+};
 use crate::power_gate::PowerGate;
 use crate::qa_browser::policy::decode_base64;
 use crate::routes_batch3::Batch3State;
@@ -1212,11 +1215,14 @@ async fn execute_automation_run_inner(
             let skipped = db.create_automation_run_with_details(run_spec(&auto.id, eff_pid.as_deref(), &trig, "skipped", None, Some("overlap"), rendered_wk.as_deref()))?;
             return Ok(Err(skipped));
         }
-        let mut session_input = json!({ "title": format!("[자동화] {}", auto.name), "provider": resolve_automation_provider(&auto), "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised") });
+        let mut session_input = json!({ "title": format!("[자동화] {}", auto.name), "provider": resolve_automation_provider(&auto), "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised"), "role": "worker" });
         if let Some(ref pid) = eff_pid {
             session_input["projectId"] = json!(pid);
         }
         let (session, _) = db.create_session(&session_input)?;
+        if let Some(target) = RoleTarget::from_session(&session.role, session.project_id.as_deref()) {
+            authorize_role_wake(&db, target, WakeProvenance::Schedule, WakeOrigin::Direct)?;
+        }
         let run = db.create_automation_run_with_details(run_spec(&auto.id, eff_pid.as_deref(), &trig, "running", Some(&session.id), None, rendered_wk.as_deref()))?;
         let prompt = build_automation_prompt(&auto, ctx_clone.as_ref());
         let turn_val = db.append_session_turn_with_model(&session.id, "message", &json!({ "text": prompt, "clientMessageId": format!("auto-run-{}", run.id), "backgroundTrigger": trig != "manual" }), None, &TurnEffortPatch::default())?;

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use af_desk_db::pm_swarm::RoleTurnGuard;
 use af_desk_db::{DbError, DeskDb};
 use serde_json::{Value, json};
 
@@ -7,6 +8,7 @@ use crate::routes_batch1::run_db;
 
 pub const MAX_TURNS_PER_USER_MESSAGE: i64 = 3;
 pub const ESTOP_ACTIVE_CODE: &str = "estop_active";
+pub const PROVENANCE_FORBIDDEN_CODE: &str = "role_wake_provenance_forbidden";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoleTarget {
@@ -46,6 +48,7 @@ pub enum WakeProvenance {
     User,
     TransitionNotice,
     Relay,
+    Schedule,
 }
 
 impl WakeProvenance {
@@ -54,6 +57,7 @@ impl WakeProvenance {
             Self::User => "user",
             Self::TransitionNotice => "transition_notice",
             Self::Relay => "relay",
+            Self::Schedule => "schedule",
         }
     }
 }
@@ -72,15 +76,47 @@ pub enum WakeOrigin<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WakeGrant {
-    pub target: RoleTarget,
-    pub provenance: WakeProvenance,
-    pub estop_epoch: i64,
-    pub binding_id: Option<String>,
-    pub turn_index: i64,
-    pub may_start_sessions: bool,
+    target: RoleTarget,
+    provenance: WakeProvenance,
+    estop_epoch: i64,
+    binding_id: Option<String>,
+    pending_consume: Option<String>,
+    turn_index: i64,
+    may_start_sessions: bool,
 }
 
 impl WakeGrant {
+    pub fn target(&self) -> &RoleTarget {
+        &self.target
+    }
+
+    pub fn provenance(&self) -> WakeProvenance {
+        self.provenance
+    }
+
+    pub fn estop_epoch(&self) -> i64 {
+        self.estop_epoch
+    }
+
+    pub fn binding_id(&self) -> Option<&str> {
+        self.binding_id.as_deref()
+    }
+
+    pub fn turn_index(&self) -> i64 {
+        self.turn_index
+    }
+
+    pub fn may_start_sessions(&self) -> bool {
+        self.may_start_sessions
+    }
+
+    pub fn turn_guard(&self) -> RoleTurnGuard {
+        RoleTurnGuard {
+            estop_epoch: self.estop_epoch,
+            binding: self.binding_id.clone().zip(self.pending_consume.clone()),
+        }
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "role": self.target.role(),
@@ -115,18 +151,19 @@ pub fn authorize_role_wake(
     provenance: WakeProvenance,
     origin: WakeOrigin<'_>,
 ) -> Result<WakeGrant, DbError> {
-    let (estop_epoch, binding_id, turn_index) = match origin {
-        WakeOrigin::Direct => (current_estop_epoch(db)?, None, 1),
+    if provenance == WakeProvenance::Schedule {
+        return Err(DbError::Conflict {
+            code: PROVENANCE_FORBIDDEN_CODE,
+            message: "Scheduled work cannot wake a PM or Orchestrator session.".to_string(),
+        });
+    }
+    let (estop_epoch, binding_id, pending_consume, turn_index) = match origin {
+        WakeOrigin::Direct => (current_estop_epoch(db)?, None, None, 1),
         WakeOrigin::HomeBinding {
             binding_id,
             raw_sha256,
         } => {
-            let binding =
-                db.get_home_target_binding(binding_id)?
-                    .ok_or_else(|| DbError::Conflict {
-                        code: "binding_not_found",
-                        message: "Home target binding was not found.".to_string(),
-                    })?;
+            let binding = db.check_home_target_binding_deliverable(binding_id, raw_sha256)?;
             if binding.target_project_id.as_deref() != target.project_id()
                 || !matches!(target, RoleTarget::Pm(_))
             {
@@ -135,17 +172,17 @@ pub fn authorize_role_wake(
                     message: "Home target binding is bound to a different project.".to_string(),
                 });
             }
-            let consumed = db.consume_home_target_binding(binding_id, raw_sha256)?;
             (
-                consumed.estop_epoch,
+                current_estop_epoch(db)?,
                 Some(binding_id.to_string()),
-                consumed.binding.turn_count,
+                Some(raw_sha256.to_string()),
+                1,
             )
         }
         WakeOrigin::SharedTurn { binding_id } => {
             let epoch = current_estop_epoch(db)?;
             let turn = db.reserve_home_binding_turn(binding_id, MAX_TURNS_PER_USER_MESSAGE)?;
-            (epoch, Some(binding_id.to_string()), turn)
+            (epoch, Some(binding_id.to_string()), None, turn)
         }
     };
     let may_start_sessions =
@@ -155,6 +192,7 @@ pub fn authorize_role_wake(
         provenance,
         estop_epoch,
         binding_id,
+        pending_consume,
         turn_index,
         may_start_sessions,
     })
@@ -197,7 +235,6 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
     db: &Arc<DeskDb>,
     request: WakeRequest,
 ) -> Result<WakeOutcome, P::Error> {
-    let session_id = port.ensure_role_session(&request.target).await?;
     let WakeRequest {
         target,
         provenance,
@@ -218,6 +255,7 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
         authorize_role_wake(db, target, provenance, origin)
     })
     .await?;
+    let session_id = port.ensure_role_session(grant.target()).await?;
     let delivery = port.deliver_wake(session_id.clone(), &grant, body).await?;
     Ok(WakeOutcome {
         session_id,
@@ -226,15 +264,24 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
     })
 }
 
-pub async fn halt_role_turns(db: &Arc<DeskDb>, state: &crate::routes_batch3::Batch3State) -> usize {
-    let Ok((orchestrator, pms)) = run_db(db, |db| db.role_session_refs()).await else {
-        return 0;
-    };
-    let ids: Vec<String> = orchestrator.into_iter().chain(pms.into_values()).collect();
+pub async fn halt_role_turns(
+    db: &Arc<DeskDb>,
+    state: &crate::routes_batch3::Batch3State,
+    realtime: &Arc<crate::event_hub::Batch4State>,
+) -> Result<usize, DbError> {
+    let (ids, interrupted) = run_db(db, |db| {
+        let open = db.list_role_sessions_with_open_turns()?;
+        for id in &open {
+            db.append_session_turn_message(id, "interrupt", &json!({}))?;
+        }
+        Ok((db.list_role_session_ids()?, open.len()))
+    })
+    .await?;
     for id in &ids {
         crate::session_runner::cancel_active_turn(state, id);
     }
-    ids.len()
+    crate::event_hub::sync_db_events_and_notify(db, realtime).await;
+    Ok(interrupted)
 }
 
 #[cfg(test)]
@@ -302,12 +349,20 @@ mod tests {
                 WakeOrigin::Direct,
             )
             .expect("grant");
-            assert_eq!(grant.may_start_sessions, expected, "{provenance:?}");
+            assert_eq!(grant.may_start_sessions(), expected, "{provenance:?}");
         }
+        let scheduled = authorize_role_wake(
+            &db,
+            RoleTarget::Pm("p".to_string()),
+            WakeProvenance::Schedule,
+            WakeOrigin::Direct,
+        )
+        .expect_err("schedule");
+        assert_eq!(conflict_code(scheduled), PROVENANCE_FORBIDDEN_CODE);
     }
 
     #[test]
-    fn home_binding_wake_consumes_once_and_shared_turns_cap_at_three() {
+    fn home_binding_wake_defers_consume_to_delivery_and_shared_turns_cap_at_three() {
         let db = db();
         let (pid, epoch) = project(&db, "alpha");
         let sha = crate::orchestration::home_binding::raw_message_sha256("do it");
@@ -341,8 +396,23 @@ mod tests {
             },
         )
         .expect("grant");
-        assert_eq!(grant.turn_index, 1);
-        assert!(grant.may_start_sessions);
+        assert_eq!(grant.turn_index(), 1);
+        assert!(grant.may_start_sessions());
+        let guard = grant.turn_guard();
+        assert_eq!(
+            guard.binding,
+            Some((binding.binding_id.clone(), sha.clone()))
+        );
+        let still_bound = db
+            .get_home_target_binding(&binding.binding_id)
+            .expect("read")
+            .expect("binding");
+        assert_eq!(
+            still_bound.status,
+            af_desk_db::pm_swarm::BindingStatus::Bound
+        );
+        db.consume_home_target_binding(&binding.binding_id, &sha)
+            .expect("delivery consumes");
         let again = authorize_role_wake(
             &db,
             RoleTarget::Pm(pid.clone()),

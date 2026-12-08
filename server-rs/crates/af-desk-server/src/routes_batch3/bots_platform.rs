@@ -3790,7 +3790,6 @@ pub async fn handle(
             let res = run_db(ctx.db, move |db| db.set_estop(enabled)).await;
             if enabled {
                 ctx.realtime.computer_use.terminate_all_helpers().await;
-                crate::orchestration::role_wake::halt_role_turns(ctx.db, ctx.state).await;
             } else if res.is_ok() {
                 ctx.realtime.computer_use.clear_estop_state();
             }

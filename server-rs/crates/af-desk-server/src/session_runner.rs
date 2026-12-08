@@ -6129,6 +6129,23 @@ async fn persist_session_turn_usage(
 
 /// Spawns a background provider CLI task for a session turn, racing completion against cancellation and timeout.
 pub fn spawn_session_turn(mut params: SpawnTurnParams) {
+    if is_pm_or_orchestrator_role(&params.session.role)
+        && !matches!(params.db.get_estop_state(), Ok((false, _, _)))
+    {
+        if let Err(err) =
+            params
+                .db
+                .append_session_turn_message(&params.session.id, "interrupt", &json!({}))
+        {
+            eprintln!(
+                "E-STOP role turn interrupt failed for {}: {err}",
+                params.session.id
+            );
+        }
+        let (db, realtime) = (params.db, params.realtime);
+        tokio::spawn(async move { sync_db_events_and_notify(&db, &realtime).await });
+        return;
+    }
     if !params.is_queued_recovery
         && params
             .db
@@ -6814,7 +6831,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 isolation: IsolationScope::Session,
                 account_env: &runtime_account_env,
                 routing: None,
-                readonly_mcp: None,
+                readonly_mcp: session_readonly_mcp
+                    .as_ref()
+                    .map(|active| active.attachment.clone()),
                 session_work_items_mcp: session_work_items_mcp
                     .as_ref()
                     .map(|active| active.attachment.clone()),
@@ -6916,7 +6935,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 isolation: IsolationScope::Session,
                 account_env: &runtime_account_env,
                 routing: None,
-                readonly_mcp: None,
+                readonly_mcp: session_readonly_mcp
+                    .as_ref()
+                    .map(|active| active.attachment.clone()),
                 session_work_items_mcp: session_work_items_mcp
                     .as_ref()
                     .map(|active| active.attachment.clone()),
@@ -7109,7 +7130,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     isolation: IsolationScope::Session,
                     account_env: &runtime_account_env,
                     routing: None,
-                    readonly_mcp: None,
+                    readonly_mcp: session_readonly_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
                     session_work_items_mcp: session_work_items_mcp
                         .as_ref()
                         .map(|active| active.attachment.clone()),
@@ -7220,7 +7243,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     isolation: IsolationScope::Session,
                     account_env: &runtime_account_env,
                     routing: None,
-                    readonly_mcp: None,
+                    readonly_mcp: session_readonly_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
                     session_work_items_mcp: session_work_items_mcp
                         .as_ref()
                         .map(|active| active.attachment.clone()),
@@ -8440,6 +8465,19 @@ async fn execute_session_failover_attempt(
         None,
     )
     .await;
+    let backup_readonly_mcp = if is_pm_or_orchestrator_role(&attempt_session.role) {
+        crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_role_session(
+            Arc::clone(ctx.db),
+            ctx.data_dir.to_path_buf(),
+            &attempt_session.id,
+            &attempt_session.role,
+            attempt_session.project_id.as_deref(),
+            ctx.provider,
+        )
+        .await
+    } else {
+        None
+    };
     let transport = match ctx.provider.try_launch(&TurnRequest {
         prompt: &effective_prompt,
         resume_token: None,
@@ -8451,7 +8489,9 @@ async fn execute_session_failover_attempt(
         isolation: IsolationScope::Session,
         account_env: &runtime_account_env,
         routing: None,
-        readonly_mcp: None,
+        readonly_mcp: backup_readonly_mcp
+            .as_ref()
+            .map(|active| active.attachment.clone()),
         session_work_items_mcp: mcp.as_ref().map(|active| active.attachment.clone()),
         skill_mcp: backup_skill_mcp
             .as_ref()

@@ -152,6 +152,12 @@ pub struct ConsumedHomeBinding {
     pub estop_epoch: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleTurnGuard {
+    pub estop_epoch: i64,
+    pub binding: Option<(String, String)>,
+}
+
 enum Committed<T> {
     Done(T),
     Refused(DbError),
@@ -314,15 +320,122 @@ fn require_slice(conn: &Connection, slice_id: &str) -> Result<PmSwarmSlice, DbEr
 }
 
 fn slice_edge_allowed(from: SliceState, to: SliceState) -> bool {
-    use SliceState::{Approved, Draft, Scoped, Submitted, Submitting, Unknown, Withdrawn};
+    use SliceState::{Approved, Draft, Scoped, Submitting, Unknown, Withdrawn};
     matches!(
         (from, to),
         (Draft, Scoped | Withdrawn)
             | (Scoped, Approved | Withdrawn)
             | (Approved, Withdrawn)
-            | (Submitting, Submitted | Unknown)
+            | (Submitting, Unknown)
             | (Unknown, Withdrawn)
     )
+}
+
+fn is_role_session(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "pm" | "orchestrator"
+    )
+}
+
+fn check_bound_binding(
+    conn: &Connection,
+    binding_id: &str,
+    raw_sha256: &str,
+) -> Result<Committed<HomeTargetBinding>, DbError> {
+    let binding = require_binding(conn, binding_id)?;
+    match binding.status {
+        BindingStatus::Consumed => {
+            return Err(conflict(
+                "binding_already_consumed",
+                "binding was already consumed",
+            ));
+        }
+        BindingStatus::Bound => {}
+        _ => return Err(conflict("binding_not_bound", "binding is not bound")),
+    }
+    if binding.raw_sha256 != raw_sha256 {
+        return Err(conflict(
+            "raw_sha256_mismatch",
+            "message hash differs from the bound message",
+        ));
+    }
+    if is_estop_on_conn(conn)? {
+        return Err(conflict("estop_active", "Desk emergency stop is active"));
+    }
+    let epoch_ok = match (&binding.target_project_id, &binding.target_epoch) {
+        (Some(project_id), Some(epoch)) => epoch_is_current(conn, project_id, epoch)?,
+        _ => false,
+    };
+    if !epoch_ok {
+        conn.execute(
+            "UPDATE home_target_bindings SET status = 'rejected', updated_at = ?2 \
+             WHERE binding_id = ?1 AND status = 'bound'",
+            params![binding_id, now_iso()],
+        )?;
+        return Ok(Committed::Refused(conflict(
+            "target_epoch_mismatch",
+            "target project epoch is no longer valid",
+        )));
+    }
+    Ok(Committed::Done(binding))
+}
+
+fn consume_bound_binding_on_conn(
+    conn: &Connection,
+    binding_id: &str,
+    raw_sha256: &str,
+) -> Result<Committed<ConsumedHomeBinding>, DbError> {
+    if let Committed::Refused(err) = check_bound_binding(conn, binding_id, raw_sha256)? {
+        return Ok(Committed::Refused(err));
+    }
+    let estop_epoch = estop_epoch_on_conn(conn)?;
+    let now = now_iso();
+    let changed = conn.execute(
+        "UPDATE home_target_bindings SET status = 'consumed', consumed_at = ?2, \
+         turn_count = 1, wake_estop_epoch = ?3, updated_at = ?2 \
+         WHERE binding_id = ?1 AND status = 'bound'",
+        params![binding_id, now, estop_epoch],
+    )?;
+    if changed == 0 {
+        return Err(conflict(
+            "binding_already_consumed",
+            "binding was already consumed",
+        ));
+    }
+    Ok(Committed::Done(ConsumedHomeBinding {
+        binding: require_binding(conn, binding_id)?,
+        estop_epoch,
+    }))
+}
+
+pub(crate) fn guard_role_turn_on_conn(
+    conn: &Connection,
+    role: &str,
+    guard: Option<&RoleTurnGuard>,
+) -> Result<(), DbError> {
+    if guard.is_none() && !is_role_session(role) {
+        return Ok(());
+    }
+    if is_estop_on_conn(conn)? {
+        return Err(conflict("estop_active", "Desk emergency stop is active"));
+    }
+    let Some(guard) = guard else {
+        return Ok(());
+    };
+    if estop_epoch_on_conn(conn)? != guard.estop_epoch {
+        return Err(conflict(
+            "estop_epoch_changed",
+            "emergency stop epoch changed since the wake was authorized",
+        ));
+    }
+    if let Some((binding_id, raw_sha256)) = &guard.binding
+        && let Committed::Refused(err) =
+            consume_bound_binding_on_conn(conn, binding_id, raw_sha256)?
+    {
+        return Err(err);
+    }
+    Ok(())
 }
 
 impl DeskDb {
@@ -366,8 +479,13 @@ impl DeskDb {
                 )
                 .optional()?;
             if let Some(existing) = by_request {
+                let same_target = input.target.as_ref().is_none_or(|(project_id, epoch)| {
+                    existing.target_project_id.as_deref() == Some(project_id.as_str())
+                        && existing.target_epoch.as_deref() == Some(epoch.as_str())
+                });
                 if existing.home_message_id == input.home_message_id
                     && existing.raw_sha256 == input.raw_sha256
+                    && same_target
                 {
                     return Ok(existing);
                 }
@@ -448,6 +566,9 @@ impl DeskDb {
                     "binding is not awaiting confirmation",
                 ));
             }
+            if is_estop_on_conn(conn)? {
+                return Err(conflict("estop_active", "Desk emergency stop is active"));
+            }
             if !binding.candidates.is_empty() && !binding.candidates.iter().any(|c| c == project_id)
             {
                 return Err(conflict(
@@ -482,61 +603,48 @@ impl DeskDb {
         binding_id: &str,
         raw_sha256: &str,
     ) -> Result<ConsumedHomeBinding, DbError> {
-        finish(self.with_write_tx(|conn| {
-            let binding = require_binding(conn, binding_id)?;
-            match binding.status {
-                BindingStatus::Consumed => {
-                    return Err(conflict(
-                        "binding_already_consumed",
-                        "binding was already consumed",
-                    ));
-                }
-                BindingStatus::Bound => {}
-                _ => return Err(conflict("binding_not_bound", "binding is not bound")),
-            }
-            if binding.raw_sha256 != raw_sha256 {
-                return Err(conflict(
-                    "raw_sha256_mismatch",
-                    "message hash differs from the bound message",
-                ));
-            }
-            if is_estop_on_conn(conn)? {
-                return Err(conflict("estop_active", "Desk emergency stop is active"));
-            }
-            let epoch_ok = match (&binding.target_project_id, &binding.target_epoch) {
-                (Some(project_id), Some(epoch)) => epoch_is_current(conn, project_id, epoch)?,
-                _ => false,
-            };
-            let now = now_iso();
-            if !epoch_ok {
-                conn.execute(
-                    "UPDATE home_target_bindings SET status = 'rejected', updated_at = ?2 \
-                     WHERE binding_id = ?1 AND status = 'bound'",
-                    params![binding_id, now],
-                )?;
-                return Ok(Committed::Refused(conflict(
-                    "target_epoch_mismatch",
-                    "target project epoch is no longer valid",
-                )));
-            }
-            let estop_epoch = estop_epoch_on_conn(conn)?;
-            let changed = conn.execute(
-                "UPDATE home_target_bindings SET status = 'consumed', consumed_at = ?2, \
-                 turn_count = 1, wake_estop_epoch = ?3, updated_at = ?2 \
-                 WHERE binding_id = ?1 AND status = 'bound'",
-                params![binding_id, now, estop_epoch],
+        finish(
+            self.with_write_tx(|conn| consume_bound_binding_on_conn(conn, binding_id, raw_sha256)),
+        )
+    }
+
+    pub fn check_home_target_binding_deliverable(
+        &self,
+        binding_id: &str,
+        raw_sha256: &str,
+    ) -> Result<HomeTargetBinding, DbError> {
+        finish(self.with_write_tx(|conn| check_bound_binding(conn, binding_id, raw_sha256)))
+    }
+
+    pub fn list_role_session_ids(&self) -> Result<Vec<String>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM sessions WHERE lower(trim(role)) IN ('pm', 'orchestrator') \
+                 ORDER BY id ASC",
             )?;
-            if changed == 0 {
-                return Err(conflict(
-                    "binding_already_consumed",
-                    "binding was already consumed",
-                ));
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
             }
-            Ok(Committed::Done(ConsumedHomeBinding {
-                binding: require_binding(conn, binding_id)?,
-                estop_epoch,
-            }))
-        }))
+            Ok(ids)
+        })
+    }
+
+    pub fn list_role_sessions_with_open_turns(&self) -> Result<Vec<String>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT s.id FROM sessions s JOIN turns t ON t.session_id = s.id \
+                 WHERE lower(trim(s.role)) IN ('pm', 'orchestrator') AND s.archived_at IS NULL \
+                 AND t.status IN ('running', 'starting', 'queued') ORDER BY s.id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            Ok(ids)
+        })
     }
 
     pub fn reserve_home_binding_turn(
@@ -775,6 +883,15 @@ impl DeskDb {
                 return Err(conflict(
                     "slice_state_changed",
                     "slice is no longer in the expected state",
+                ));
+            }
+            if to == SliceState::Withdrawn
+                && from == SliceState::Unknown
+                && slice.af_run_id.is_some()
+            {
+                return Err(conflict(
+                    "slice_has_run",
+                    "an unknown slice with a recorded run cannot be withdrawn",
                 ));
             }
             conn.execute(

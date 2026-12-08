@@ -27,8 +27,8 @@ use crate::features::af_cli::attach_inbox::{
     AF_INBOX_READ_ONLY_CODE, af_inbox_read_only_message, is_af_inbox_id, split_af_inbox_ids,
 };
 use crate::orchestration::home_binding::{
-    TargetCandidate, TargetResolution, ambiguous_target_card, message_text, raw_message_sha256,
-    resolve_named_target,
+    AmbiguityReason, TargetCandidate, TargetResolution, ambiguous_target_card, message_text,
+    raw_message_sha256, resolve_named_target,
 };
 use crate::orchestration::role_wake::{
     RoleTarget, RoleWakePort, WakeGrant, WakeOrigin, WakeProvenance, WakeRequest,
@@ -156,7 +156,7 @@ async fn dispatch_session_turn_action(
     action: String,
     raw_body: Value,
 ) -> Result<Value, SessionTurnDispatchError> {
-    dispatch_session_turn_action_inner(ctx, sid, action, raw_body, false).await
+    dispatch_session_turn_action_inner(ctx, sid, action, raw_body, None).await
 }
 
 async fn dispatch_granted_role_turn(
@@ -166,7 +166,8 @@ async fn dispatch_granted_role_turn(
     body: Value,
 ) -> Result<Value, SessionTurnDispatchError> {
     let mut val =
-        dispatch_session_turn_action_inner(ctx, sid, "messages".to_string(), body, true).await?;
+        dispatch_session_turn_action_inner(ctx, sid, "messages".to_string(), body, Some(grant))
+            .await?;
     if let Some(obj) = val.as_object_mut() {
         obj.insert("wake".to_string(), grant.to_json());
     }
@@ -178,7 +179,7 @@ async fn dispatch_session_turn_action_inner(
     sid: String,
     action: String,
     raw_body: Value,
-    role_wake_granted: bool,
+    grant: Option<&WakeGrant>,
 ) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let selection = if action == "messages" {
@@ -190,15 +191,8 @@ async fn dispatch_session_turn_action_inner(
         let sid_check = sid.clone();
         let sel_provider = selection.as_ref().map(|s| s.provider.clone());
         let data_dir_check = ctx.data_dir.to_path_buf();
-        let gate_role_wake = !role_wake_granted && matches!(action.as_str(), "messages" | "steer");
         let blocked = run_db(ctx.db, move |db| {
             let session = db.get_session(&sid_check)?;
-            if gate_role_wake
-                && let Some(target) =
-                    RoleTarget::from_session(&session.role, session.project_id.as_deref())
-            {
-                authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct)?;
-            }
             Ok(session_violates_agy_read_only(
                 db,
                 &data_dir_check,
@@ -257,9 +251,9 @@ async fn dispatch_session_turn_action_inner(
         sid,
         action,
         body,
-        selection,
-        effort_patch,
+        (selection, effort_patch),
         saved_attachments,
+        grant,
     )
     .await
 }
@@ -269,9 +263,12 @@ async fn dispatch_session_turn_action_locked(
     sid: String,
     action: String,
     body: Value,
-    selection: Option<af_desk_db::write_sessions::ChatTurnModel>,
-    effort_patch: af_desk_db::write_sessions::TurnEffortPatch,
+    (selection, effort_patch): (
+        Option<af_desk_db::write_sessions::ChatTurnModel>,
+        af_desk_db::write_sessions::TurnEffortPatch,
+    ),
     saved_attachments: Vec<SavedChatAttachment>,
+    grant: Option<&WakeGrant>,
 ) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     ctx.state.bump_session_limit_retry_epoch(&sid);
@@ -282,8 +279,11 @@ async fn dispatch_session_turn_action_locked(
     let act = action.clone();
     let sid_c = sid.clone();
     let data_dir_for_db = ctx.data_dir.to_path_buf();
+    let granted_guard = grant.map(WakeGrant::turn_guard);
     let (val, spawn_info) = run_db(ctx.db, move |db| {
-        if !is_control {
+        let role_guard = if is_control {
+            None
+        } else {
             let current = db.get_session(&sid_c)?;
             if session_violates_agy_read_only(
                 db,
@@ -293,13 +293,23 @@ async fn dispatch_session_turn_action_locked(
             ) {
                 return Err(agy_ro_conflict_err());
             }
-        }
-        let val = db.append_session_turn_with_model(
+            match granted_guard {
+                Some(guard) => Some(guard),
+                None => RoleTarget::from_session(&current.role, current.project_id.as_deref())
+                    .map(|target| {
+                        authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct)
+                    })
+                    .transpose()?
+                    .map(|grant| grant.turn_guard()),
+            }
+        };
+        let val = db.append_session_turn_guarded(
             &sid_c,
             &act,
             &body,
             selection.as_ref(),
             &effort_patch,
+            role_guard.as_ref(),
         )?;
         let is_duplicate = val.get("duplicate").and_then(Value::as_bool) == Some(true);
         if !is_duplicate && !saved_attachments.is_empty() {
@@ -615,7 +625,11 @@ async fn handle_home_project_request(
                     request_id,
                     raw_sha256: sha,
                     target: None,
-                    candidates: candidates.iter().map(|c| c.project_id.clone()).collect(),
+                    candidates: if reason == AmbiguityReason::MultipleMatches {
+                        candidates.iter().map(|c| c.project_id.clone()).collect()
+                    } else {
+                        Vec::new()
+                    },
                 })?;
                 Ok(HomeRequestPlan::Card(ambiguous_target_card(
                     &binding,
@@ -709,7 +723,7 @@ async fn deliver_home_binding(
                 "kind": "delivered",
                 "bindingId": binding.binding_id,
                 "homeMessageId": binding.home_message_id,
-                "projectId": outcome.grant.target.project_id(),
+                "projectId": outcome.grant.target().project_id(),
                 "sessionId": outcome.session_id,
                 "wake": outcome.grant.to_json(),
                 "turn": outcome.delivery,
@@ -737,6 +751,13 @@ pub async fn handle(
         }
         let data_dir = ctx.data_dir.to_path_buf();
         let body_create = body.clone();
+        let has_initial_attachments = body
+            .get("input")
+            .and_then(|v| v.get("attachments"))
+            .or_else(|| body.get("attachments"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let has_initial_turn = extract_prompt_text(&body).is_some() || has_initial_attachments;
         let resolved_res = run_db(ctx.db, move |db| {
             let project_id = body_create
                 .get("projectId")
@@ -763,11 +784,21 @@ pub async fn handle(
             ) {
                 return Err(agy_ro_conflict_err());
             }
-            Ok(resolved)
+            let initial_guard = if has_initial_turn {
+                RoleTarget::from_session(role, project_id)
+                    .map(|target| {
+                        authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct)
+                    })
+                    .transpose()?
+                    .map(|grant| grant.turn_guard())
+            } else {
+                None
+            };
+            Ok((resolved, initial_guard))
         })
         .await;
-        let mut resolved = match resolved_res {
-            Ok(v) => v,
+        let (mut resolved, initial_guard) = match resolved_res {
+            Ok(pair) => pair,
             Err(DbError::Conflict { code, .. })
                 if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
             {
@@ -798,13 +829,7 @@ pub async fn handle(
             Ok(pair) => pair,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
-        let has_initial_attachments = body
-            .get("input")
-            .and_then(|v| v.get("attachments"))
-            .or_else(|| body.get("attachments"))
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty());
-        if extract_prompt_text(&body).is_some() || has_initial_attachments {
+        if has_initial_turn {
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let sid_att = session.id.clone();
             let raw_body = body;
@@ -832,8 +857,14 @@ pub async fn handle(
             let project_id_for_art = session.project_id.clone();
             let data_dir_for_db = ctx.data_dir.to_path_buf();
             let turn_res = run_db(ctx.db, move |db| {
-                let turn_val =
-                    db.append_session_turn_message(&sid_c, "messages", &sanitized_body)?;
+                let turn_val = db.append_session_turn_guarded(
+                    &sid_c,
+                    "messages",
+                    &sanitized_body,
+                    None,
+                    &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+                    initial_guard.as_ref(),
+                )?;
                 if turn_val.get("duplicate").and_then(Value::as_bool) != Some(true)
                     && !saved_attachments.is_empty()
                 {
@@ -1100,6 +1131,11 @@ pub async fn handle(
                     let current = db.get_session(&sid_c)?;
                     if session_violates_agy_read_only(db, &data_dir_for_rec, &current, None) {
                         return Err(agy_ro_conflict_err());
+                    }
+                    if let Some(target) =
+                        RoleTarget::from_session(&current.role, current.project_id.as_deref())
+                    {
+                        authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct)?;
                     }
                     let val = db.resume_session_recovery(&sid_c)?;
                     if has_live_runner {
@@ -1603,7 +1639,16 @@ async fn handle_session_switch_account(
     };
     let data_dir = ctx.data_dir.to_path_buf();
     let sid_db = sid.clone();
+    let gate_retry = retry_prompt.is_some();
     let outcome = match run_db(ctx.db, move |db| {
+        if gate_retry {
+            let current = db.get_session(&sid_db)?;
+            if let Some(target) =
+                RoleTarget::from_session(&current.role, current.project_id.as_deref())
+            {
+                authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct)?;
+            }
+        }
         crate::account_failover::apply_manual_session_switch_on_db(db, &data_dir, &sid_db, input)
     })
     .await
@@ -1945,9 +1990,9 @@ async fn handle_queue(
             sid.clone(),
             "steer".to_string(),
             ingested_body,
-            None,
-            effort_patch,
+            (None, effort_patch),
             saved_attachments,
+            None,
         )
         .await
         {

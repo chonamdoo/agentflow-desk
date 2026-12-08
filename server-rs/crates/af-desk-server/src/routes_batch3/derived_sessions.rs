@@ -28,6 +28,9 @@ use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, classify_project_add_refusal, invoke_af_with_options,
     parse_project_add_registration, project_add_invoke_error_payload,
 };
+use crate::orchestration::role_wake::{
+    RoleTarget, WakeOrigin, WakeProvenance, authorize_role_wake,
+};
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::sessions_inbox_orch::session_violates_agy_read_only;
@@ -1140,6 +1143,10 @@ async fn run_handoff_or_review(
     let brief_clone = brief.clone();
     let (created, turn_info) = run_db(ctx.db, move |db| {
         let (created, _) = db.create_session(&create_input)?;
+        if let Some(target) = RoleTarget::from_session(&created.role, created.project_id.as_deref())
+        {
+            authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct)?;
+        }
         let turn_info = db.append_session_turn_message(
             &created.id,
             "messages",

@@ -2040,6 +2040,18 @@ pub fn role_scope_exec_argv(
     if role == ScopeExecRole::Worker {
         return None;
     }
+    let bad_value =
+        |v: &str| v.trim().is_empty() || v.starts_with('-') || v.chars().any(char::is_control);
+    if bad_value(project) {
+        return None;
+    }
+    if status_file.is_some_and(|f| bad_value(&f.display().to_string())) {
+        return None;
+    }
+    let program = argv.first()?;
+    if program.trim().is_empty() || program.starts_with('-') {
+        return None;
+    }
     let mut out: Vec<String> = [
         "scope",
         "exec",
@@ -3022,6 +3034,32 @@ mod tests {
         );
         assert!(is_scope_exec_argv(&orch));
         assert!(role_scope_exec_argv(ScopeExecRole::Worker, "p", None, &worker).is_none());
+    }
+
+    #[test]
+    fn scope_exec_role_argv_rejects_unsafe_inputs() {
+        let ok = vec!["/bin/pm".to_string()];
+        let pm = |project: &str, status: Option<&str>, argv: &[String]| {
+            role_scope_exec_argv(
+                ScopeExecRole::Pm,
+                project,
+                status.map(std::path::Path::new),
+                argv,
+            )
+        };
+        assert!(pm("p", None, &ok).is_some());
+        assert!(pm("p", Some("/s.json"), &ok).is_some());
+        for project in ["", "  ", "a\nb", "a\0b", "-p", "--x"] {
+            assert!(pm(project, None, &ok).is_none(), "{project:?}");
+        }
+        for status in ["", " ", "/s\n.json", "/s\t.json", "-s.json"] {
+            assert!(pm("p", Some(status), &ok).is_none(), "{status:?}");
+        }
+        assert!(pm("p", None, &[]).is_none());
+        for first in ["", "  ", "-c", "--x"] {
+            let argv = vec![first.to_string(), "y".to_string()];
+            assert!(pm("p", None, &argv).is_none(), "{first:?}");
+        }
     }
 
     #[test]

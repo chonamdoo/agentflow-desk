@@ -584,6 +584,9 @@ impl ProjectBriefBackend for RoleProjectBriefBackend {
         let project_id = project_id.to_string();
         Box::pin(async move {
             run_db(&db, move |db| {
+                if db.get_estop_state()?.0 {
+                    return Ok(None);
+                }
                 resolve_role_readable(db, &allowed, &project_id)
             })
             .await
