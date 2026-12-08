@@ -2115,17 +2115,7 @@ async fn handle_room_delegate_af(
         );
     };
 
-    let members: Vec<String> = room["members"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let members = room_member_ids(&room);
 
     let requested_bot_id = match body.get("botId") {
         None | Some(Value::Null) => None,
@@ -3108,6 +3098,48 @@ fn merge_card_option_params(
     Ok(merged)
 }
 
+fn room_member_ids(room: &Value) -> Vec<String> {
+    room["members"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn refuse_non_member_bot_override(
+    ctx: &Batch3Context<'_>,
+    room: &Value,
+    room_id: &str,
+    override_bot_id: Option<String>,
+) -> Option<Response<Full<Bytes>>> {
+    let requested = override_bot_id?;
+    let members = room_member_ids(room);
+    let canonical = if members.iter().any(|m| m == &requested) {
+        requested.clone()
+    } else {
+        let lookup = requested.clone();
+        match run_db(ctx.db, move |db| db.get_bot(&lookup)).await {
+            Ok(bot) => bot["botId"].as_str().unwrap_or(&requested).to_string(),
+            Err(af_desk_db::DbError::NotFound { .. }) => requested.clone(),
+            Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
+        }
+    };
+    if members.iter().any(|m| m == &canonical) {
+        return None;
+    }
+    Some(ctx.err(
+        StatusCode::FORBIDDEN,
+        "bot_not_room_member",
+        &format!("Bot {canonical} is not an invited member of room {room_id}"),
+    ))
+}
+
 async fn handle_room_card_commit(
     room_id: &str,
     card_id: &str,
@@ -3369,6 +3401,11 @@ async fn handle_room_card_commit(
             ("committed", Some(rel_ref), exec)
         }
         "start_coding_new_branch" => {
+            if let Some(refusal) =
+                refuse_non_member_bot_override(ctx, &room, room_id, param_str("botId")).await
+            {
+                return refusal;
+            }
             let requested_project_id = param_str("projectId");
             let resolved_project = if let Some(pid) = requested_project_id.clone() {
                 match run_db(ctx.db, move |db| db.get_project(&pid)).await {
@@ -3412,40 +3449,21 @@ async fn handle_room_card_commit(
                 .as_ref()
                 .map(|p| p.id.clone())
                 .unwrap_or_else(|| format!("room:{room_id}"));
-            let room_members: Vec<String> = room["members"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
             let policy_check = run_db(ctx.db, move |db| {
                 let bot = db.get_bot(&policy_bot_id)?;
                 let canonical_bot_id = bot["botId"].as_str().unwrap_or(&policy_bot_id).to_string();
-                if !room_members.iter().any(|m| m == &canonical_bot_id) {
-                    return Ok((canonical_bot_id, None));
-                }
                 let decision = db.evaluate_af_delegation_policy(
                     &canonical_bot_id,
                     &policy_repo,
                     room_tainted,
                     None,
                 )?;
-                Ok((canonical_bot_id, Some(decision)))
+                Ok((canonical_bot_id, decision))
             })
             .await;
             let (policy_bot, decision) = match policy_check {
                 Ok(res) => res,
                 Err(err) => return db_error_response(err, &b1),
-            };
-            let Some(decision) = decision else {
-                return ctx.err(
-                    StatusCode::FORBIDDEN,
-                    "bot_not_room_member",
-                    &format!("Bot {policy_bot} is not an invited member of room {room_id}"),
-                );
             };
             if decision.effect == DecisionEffect::Deny {
                 return delegation_policy_denied(ctx, &policy_bot, &decision.reason_code);
@@ -3580,6 +3598,11 @@ async fn handle_room_card_commit(
             ("committed", Some(target_ref), exec)
         }
         "continue_with_bot" => {
+            if let Some(refusal) =
+                refuse_non_member_bot_override(ctx, &room, room_id, param_str("botId")).await
+            {
+                return refusal;
+            }
             let target_bot_id = param_str("botId")
                 .or_else(|| card["botId"].as_str().map(ToString::to_string))
                 .or_else(|| {

@@ -3135,6 +3135,14 @@ async fn room_delegate_route_hashes_the_untrimmed_task() {
 
 impl HttpRig {
     fn card(&self, room_id: &str, bot_id: Option<&str>) -> String {
+        self.card_with_options(
+            room_id,
+            bot_id,
+            r#"[{"optionId":"opt-1","actionKind":"start_coding_new_branch","label":"go"}]"#,
+        )
+    }
+
+    fn card_with_options(&self, room_id: &str, bot_id: Option<&str>, options: &str) -> String {
         let card = self
             .db
             .create_p4_room_action_proposal_card(
@@ -3144,7 +3152,7 @@ impl HttpRig {
                 &RoomActionProposalInsert {
                     reason: "card gate".to_string(),
                     prompt: Some("Implement through the card".to_string()),
-                    options_json: r#"[{"optionId":"opt-1","actionKind":"start_coding_new_branch","label":"go"}]"#.to_string(),
+                    options_json: options.to_string(),
                     evidence_json: None,
                     expires_at: Some(af_desk_db::write::now_millis() + 60_000),
                 },
@@ -3326,4 +3334,146 @@ async fn card_commit_refuses_a_target_bot_that_is_not_a_room_member() {
     );
     assert_eq!(ok["execution"]["delegated"], true, "{ok}");
     assert_eq!(read_lines(&rig.start_log).len(), 1);
+}
+
+fn create_outsider(rig: &HttpRig, level: u8) {
+    rig.db
+        .create_bot(&json!({
+            "botId": "bot-outsider",
+            "slug": "outsider-slug",
+            "displayName": "outsider",
+            "role": "coding",
+            "agentHarness": "codex",
+            "autonomyLevel": level
+        }))
+        .expect("create outsider");
+}
+
+#[tokio::test]
+async fn card_commit_override_refusal_precedes_bot_and_project_lookup() {
+    let rig = HttpRig::new().await;
+    let card = rig.card("room-http", Some("bot-ask"));
+
+    let (st, missing) = rig
+        .commit("room-http", &card, Some("bot-does-not-exist"))
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{missing}");
+    assert_eq!(missing["error"]["code"], "bot_not_room_member");
+
+    create_outsider(&rig, 3);
+    let (st, bad_project) = rig
+        .fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-http/cards/{card}/commit"),
+            json!({
+                "actionKind": "start_coding_new_branch",
+                "params": { "botId": "bot-outsider", "projectId": "proj-missing" }
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{bad_project}");
+    assert_eq!(bad_project["error"]["code"], "bot_not_room_member");
+    assert!(read_lines(&rig.start_log).is_empty());
+}
+
+#[tokio::test]
+async fn card_commit_override_refusal_precedes_the_delegation_policy() {
+    let rig = HttpRig::new().await;
+    create_outsider(&rig, 3);
+    rig.db
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_guards (bot_id, guard, mode, daily_cap, per_action_cap_minor, tz) \
+                 VALUES ('bot-outsider', 'af_delegate', 'deny', NULL, NULL, 'UTC')",
+                [],
+            )
+            .map_err(af_desk_db::DbError::from)
+        })
+        .expect("deny guard");
+    let card = rig.card("room-http", Some("bot-ask"));
+    let (st, denied) = rig.commit("room-http", &card, Some("bot-outsider")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["error"]["code"], "bot_not_room_member");
+
+    rig.db
+        .update_bot("bot-outsider", &json!({ "state": "paused" }))
+        .expect("pause");
+    let (st, paused) = rig.commit("room-http", &card, Some("bot-outsider")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{paused}");
+    assert_eq!(paused["error"]["code"], "bot_not_room_member");
+    assert!(read_lines(&rig.start_log).is_empty());
+}
+
+#[tokio::test]
+async fn card_commit_refuses_an_outsider_named_by_the_option_params() {
+    let rig = HttpRig::new().await;
+    create_outsider(&rig, 3);
+    let card = rig.card_with_options(
+        "room-http",
+        Some("bot-ask"),
+        r#"[{"optionId":"opt-x","actionKind":"start_coding_new_branch","label":"go","params":{"projectId":"proj-http","botId":"bot-outsider","task":"t","branchName":"feat/x"}}]"#,
+    );
+    let (st, refused) = rig
+        .fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-http/cards/{card}/commit"),
+            json!({ "actionKind": "start_coding_new_branch", "optionId": "opt-x" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"]["code"], "bot_not_room_member");
+    assert!(read_lines(&rig.start_log).is_empty());
+
+    let (st, member) = rig
+        .fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-http/cards/{card}/commit"),
+            json!({
+                "actionKind": "start_coding_new_branch",
+                "optionId": "opt-x",
+                "params": { "botId": "bot-ask" }
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{member}");
+}
+
+#[tokio::test]
+async fn continue_with_bot_card_refuses_an_outsider_and_stays_unsettled() {
+    let rig = HttpRig::new().await;
+    create_outsider(&rig, 3);
+    let card = rig.card_with_options(
+        "room-http",
+        Some("bot-ask"),
+        r#"[{"optionId":"opt-c","actionKind":"continue_with_bot","label":"go"}]"#,
+    );
+    let path = format!("/api/bots/rooms/room-http/cards/{card}/commit");
+    let (st, refused) = rig
+        .fixture
+        .request(
+            Method::POST,
+            &path,
+            json!({ "actionKind": "continue_with_bot", "params": { "botId": "bot-outsider" } }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"]["code"], "bot_not_room_member");
+
+    let (st, member) = rig
+        .fixture
+        .request(
+            Method::POST,
+            &path,
+            json!({ "actionKind": "continue_with_bot", "params": { "botId": "bot-allow" } }),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "a refused card must stay unsettled: {member}"
+    );
+    assert_eq!(member["execution"]["prefill"]["botId"], "bot-allow");
 }
