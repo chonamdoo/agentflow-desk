@@ -992,13 +992,9 @@ export function BotsPage({
       setDispatchError(null);
       const seq = (writeModeSeqRef.current.get(botId) ?? 0) + 1;
       writeModeSeqRef.current.set(botId, seq);
-      hydrationSeqRef.current += 1;
-      hydrationAbortRef.current?.abort();
       setBots((prev) => prev.map((b) => (b.botId === botId ? { ...b, writeMode } : b)));
       void patchBot(botId, { writeMode }).then((result) => {
         if (!mountedRef.current || writeModeSeqRef.current.get(botId) !== seq) return;
-        hydrationSeqRef.current += 1;
-        hydrationAbortRef.current?.abort();
         if (!result.ok) {
           setDispatchError(result.error);
           triggerRefresh();
@@ -1016,6 +1012,7 @@ export function BotsPage({
             b.botId === botId ? { ...b, writeMode: confirmed, effectiveWriteScope } : b,
           ),
         );
+        triggerRefresh();
       });
     },
     [triggerRefresh],

@@ -442,6 +442,10 @@ export function mergeBotDetailIntoRosterItem(
   detail: BotDetailPayload,
 ): BotRosterItem {
   const bot = detail.bot;
+  const writeMode =
+    bot.writeMode !== undefined
+      ? normalizeBotWriteMode(bot.writeMode)
+      : (base.writeMode ?? "read_only");
   return {
     ...base,
     name: bot.displayName,
@@ -450,13 +454,9 @@ export function mergeBotDetailIntoRosterItem(
     isPrimary: bot.kind === "primary",
     status: mapBotStateToStatus(bot.state),
     autonomyLevel: clampAutonomyLevel(bot.autonomyLevel),
-    writeMode:
-      bot.writeMode !== undefined
-        ? normalizeBotWriteMode(bot.writeMode)
-        : (base.writeMode ?? "read_only"),
+    writeMode,
     effectiveWriteScope:
-      readEffectiveWriteScope(bot.effectiveWriteScope, normalizeBotWriteMode(bot.writeMode)) ??
-      base.effectiveWriteScope,
+      readEffectiveWriteScope(bot.effectiveWriteScope, writeMode) ?? base.effectiveWriteScope,
     soulSha256: bot.soulSha256 ?? base.soulSha256,
     modelLabel:
       detail.providerBinding?.model ?? detail.providerPreference?.model ?? base.modelLabel,

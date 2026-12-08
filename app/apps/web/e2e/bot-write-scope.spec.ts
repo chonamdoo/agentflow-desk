@@ -108,17 +108,9 @@ test("the scope after a permission change comes from the update response", async
   await openPermissions(page, botId);
   await expect(page.getByTestId("bot-write-scope-notice")).toHaveCount(0);
 
-  const frozen = new Map<string, string>();
-  for (const path of [`/api/bots`, `/api/bots/${botId}`]) {
-    const res = await page.request.fetch(`${server.url}${path}`, { headers: auth() });
-    frozen.set(path, await res.text());
-  }
-  await page.route("**/api/bots**", async (route) => {
-    const request = route.request();
-    const body = frozen.get(new URL(request.url()).pathname);
-    if (request.method() !== "GET" || body === undefined) return route.continue();
-    return route.fulfill({ status: 200, contentType: "application/json", body });
-  });
+  await page.route("**/api/bots**", (route) =>
+    route.request().method() === "GET" ? route.abort() : route.continue(),
+  );
 
   const switched = await page.request.fetch(`${server.url}/api/bots/${botId}`, {
     method: "PATCH",

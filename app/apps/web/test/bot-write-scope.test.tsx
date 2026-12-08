@@ -57,6 +57,7 @@ function botRow(extra: Record<string, unknown>) {
 type PatchHandler = () => Promise<Response> | Response;
 
 function mockServer(row: Record<string, unknown>, onPatch?: PatchHandler) {
+  const server = { row };
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
     const method = init?.method ?? "GET";
@@ -68,13 +69,13 @@ function mockServer(row: Record<string, unknown>, onPatch?: PatchHandler) {
         classBEnabled: true,
       });
     }
-    if (path === "/api/bots") return jsonResponse({ bots: [row] });
+    if (path === "/api/bots") return jsonResponse({ bots: [server.row] });
     if (path === "/api/bots/bot-1" && method === "PATCH") {
       return onPatch ? onPatch() : jsonResponse({});
     }
     if (path === "/api/bots/bot-1") {
       return jsonResponse({
-        bot: row,
+        bot: server.row,
         routines: [],
         guards: [],
         capabilities: [],
@@ -86,6 +87,7 @@ function mockServer(row: Record<string, unknown>, onPatch?: PatchHandler) {
     }
     return jsonResponse({});
   });
+  return server;
 }
 
 async function openPermissions() {
@@ -250,6 +252,20 @@ describe("roster mapping", () => {
     });
   });
 
+  it("uses the configured mode that the detail resolves, falling back to the roster item's", () => {
+    const base = mapApiBotToRosterItem(
+      botRow({ writeMode: "workspace_write" }) as BotApiSummaryRow,
+    );
+    const withoutMode = botRow({ effectiveWriteScope: readOnlyScope });
+    withoutMode.writeMode = undefined as never;
+    const merged = mergeBotDetailIntoRosterItem(base, { bot: withoutMode } as BotDetailPayload);
+    expect(merged.writeMode).toBe("workspace_write");
+    expect(merged.effectiveWriteScope).toMatchObject({ configured: "workspace_write" });
+    expect(describeWriteScope(merged.effectiveWriteScope)?.notice).toBe(
+      WRITE_SCOPE_NOTICE_READ_ONLY_MISMATCH,
+    );
+  });
+
   it("carries the field from the bot detail", () => {
     const base = mapApiBotToRosterItem(botRow({}) as BotApiSummaryRow);
     const merged = mergeBotDetailIntoRosterItem(base, {
@@ -332,7 +348,7 @@ describe("permissions tab", () => {
 
   it("keeps the confirmed state, with no false mismatch, until the update response arrives", async () => {
     let release: (res: Response) => void = () => {};
-    mockServer(
+    const server = mockServer(
       botRow({ writeMode: "workspace_write", effectiveWriteScope: workspaceWriteScope }),
       () =>
         new Promise<Response>((resolve) => {
@@ -349,12 +365,10 @@ describe("permissions tab", () => {
     );
     expect(screen.queryByTestId("bot-write-scope-notice")).toBeNull();
     expect(screen.getByTestId("bot-write-scope-effective").textContent).toContain("작업 폴더 수정");
+    const applied = botRow({ writeMode: "read_only", effectiveWriteScope: unavailableScope });
+    server.row = applied;
     await act(async () => {
-      release(
-        jsonResponse({
-          bot: botRow({ writeMode: "read_only", effectiveWriteScope: unavailableScope }),
-        }),
-      );
+      release(jsonResponse({ bot: applied }));
     });
     expect((await screen.findByTestId("bot-write-scope-notice")).textContent).toBe(
       WRITE_SCOPE_NOTICE_UNAVAILABLE,
@@ -363,7 +377,7 @@ describe("permissions tab", () => {
 
   it("ignores a stale update response", async () => {
     const releases: Array<(res: Response) => void> = [];
-    mockServer(
+    const server = mockServer(
       botRow({ writeMode: "workspace_write", effectiveWriteScope: workspaceWriteScope }),
       () =>
         new Promise<Response>((resolve) => {
@@ -376,6 +390,10 @@ describe("permissions tab", () => {
     await waitFor(() => expect(releases.length).toBe(1));
     fireEvent.click(screen.getByTestId("bot-write-mode-workspace_write"));
     await waitFor(() => expect(releases.length).toBe(2));
+    server.row = botRow({
+      writeMode: "workspace_write",
+      effectiveWriteScope: workspaceWriteScope,
+    });
     await act(async () => {
       releases[1]?.(
         jsonResponse({
