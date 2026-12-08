@@ -23,6 +23,7 @@ use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -265,6 +266,42 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
     fs::set_permissions(script_path, fs::Permissions::from_mode(0o755)).expect("chmod provider");
 }
 
+const FAKE_HEAD_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn fake_run_done_line(run_id: &str) -> String {
+    format!(
+        r#"{{"type":"run.done","seq":9,"payload":{{"sha":"{FAKE_HEAD_SHA}","run":"{run_id}"}}}}"#
+    )
+}
+
+fn fake_done_status_sh(run_id: &str, branch: &str, worktree: &str) -> String {
+    let run_done = fake_run_done_line(run_id);
+    format!(
+        r#"proj=""
+prev=""
+mode=board
+for a in "$@"; do
+  if [ "$prev" = "--project" ]; then proj="$a"; fi
+  if [ "$a" = "--summary" ]; then mode=summary; fi
+  if [ "$a" = "--watch" ]; then mode=watch; fi
+  prev="$a"
+done
+case "$mode" in
+  summary)
+    printf '%s\n' '{{"summary":{{"sha":"{FAKE_HEAD_SHA}","verify":[]}}}}'
+    ;;
+  watch)
+    printf '%s\n' '{{"type":"run.created","seq":1,"payload":{{"run":"{run_id}"}}}}'
+    printf '%s\n' '{run_done}'
+    ;;
+  *)
+    printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"{run_id}","desired":"done","card_state":"DONE","branch":"{branch}","worktree":"{worktree}"}}]}}\n' "$proj"
+    ;;
+esac
+exit 0"#
+    )
+}
+
 fn build_fake_af_script(
     state_file: &Path,
     af_run_id: &str,
@@ -289,6 +326,7 @@ case "$cmd" in
     exit 0
     ;;
   status)
+    printf '%s\n' "$*" >> "{state}.args"
     count=0
     if [ -f "{state}" ]; then
       count=$(cat "{state}")
@@ -296,17 +334,16 @@ case "$cmd" in
     count=$((count + 1))
     printf '%s' "$count" > "{state}"
     if [ "$count" -eq 1 ]; then
-      printf '%s\n' '{{"schema":"af-board/1","runs":[{{"run":"{run_id}","desired":"live","card_state":"DONE","waiting_on":"none"}}]}}'
+      first_proj=""
+      first_prev=""
+      for a in "$@"; do
+        if [ "$first_prev" = "--project" ]; then first_proj="$a"; fi
+        first_prev="$a"
+      done
+      printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"{run_id}","desired":"live","card_state":"DONE","waiting_on":"none"}}]}}\n' "$first_proj"
       exit 0
     fi
-    for arg in "$@"; do
-      if [ "$arg" = "--summary" ]; then
-        printf '%s\n' '{{"summary":{{"sha":"0123456789abcdef0123456789abcdef01234567","run_done_event_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","branch":"{branch}","worktree":"{worktree}"}}}}'
-        exit 0
-      fi
-    done
-    printf '%s\n' '{{"schema":"af-board/1","runs":[{{"run":"{run_id}","desired":"done","card_state":"DONE","branch":"{branch}","worktree":"{worktree}","run_done_event_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","summary":{{"sha":"0123456789abcdef0123456789abcdef01234567","run_done_event_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}}]}}'
-    exit 0
+    {done_status}
     ;;
   *)
     printf '%s\n' '{{"error":"unsupported"}}' >&2
@@ -317,7 +354,8 @@ esac
         state = state_file.display(),
         run_id = af_run_id,
         branch = branch,
-        worktree = worktree
+        worktree = worktree,
+        done_status = fake_done_status_sh(af_run_id, branch, worktree)
     )
 }
 
@@ -424,6 +462,14 @@ async fn room_card_commit_delegates_to_af_core_and_posts_run_done_summary() {
             .expect("read delegation");
         if rec.status == "DONE_VERIFIED" {
             assert_eq!(rec.af_run_id.as_deref(), Some("af-run-card-101"));
+            let raw_line_sha = format!(
+                "{:x}",
+                Sha256::digest(fake_run_done_line("af-run-card-101").as_bytes())
+            );
+            assert_eq!(
+                rec.run_done_event_sha256.as_deref(),
+                Some(raw_line_sha.as_str())
+            );
             break;
         }
         assert!(
@@ -443,6 +489,35 @@ async fn room_card_commit_delegates_to_af_core_and_posts_run_done_summary() {
         poll_count >= 2,
         "poller must ignore self-declared card_state DONE while desired=live and wait for desired=done"
     );
+
+    let status_calls = fs::read_to_string(format!("{}.args", state_file.display()))
+        .expect("read status argument log");
+    let status_calls: Vec<&str> = status_calls
+        .lines()
+        .filter(|line| line.contains("--run af-run-card-101"))
+        .collect();
+    assert!(
+        status_calls
+            .iter()
+            .any(|line| line.contains("--board") && line.contains("--run af-run-card-101")),
+        "{status_calls:?}"
+    );
+    assert!(
+        status_calls.iter().any(|line| line.contains("--summary")),
+        "{status_calls:?}"
+    );
+    assert!(
+        status_calls
+            .iter()
+            .any(|line| line.contains("--watch --events")),
+        "{status_calls:?}"
+    );
+    for line in &status_calls {
+        assert!(
+            line.starts_with("status --project proj-card-git "),
+            "every af status read must carry --project <repoId>: {line}"
+        );
+    }
 
     let (st, updated_room) = fixture
         .request(Method::GET, "/api/bots/rooms/room-af-card", Value::Null)
@@ -863,8 +938,7 @@ case "$cmd" in
     ;;
   status)
     printf '1\n' >> "{status_counter}"
-    printf '%s\n' '{{"schema":"af-board/1","runs":[{{"run":"af-run-conc-1","desired":"done","card_state":"DONE","branch":"af/af-run-conc-1","run_done_event_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}]}}'
-    exit 0
+    {done_status}
     ;;
   *)
     exit 2
@@ -872,7 +946,8 @@ case "$cmd" in
 esac
 "#,
         start_counter = start_counter.display(),
-        status_counter = status_counter.display()
+        status_counter = status_counter.display(),
+        done_status = fake_done_status_sh("af-run-conc-1", "af/af-run-conc-1", "")
     );
     fixture.install_fake_af(&fake_af);
 
@@ -1412,13 +1487,15 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
     );
 }
 
-#[tokio::test]
-async fn af_done_without_run_done_event_sha256_fails_closed_not_done_verified() {
-    let fixture = TestFixture::start().await;
-    let repo_dir = fixture.create_git_repo("git-repo-unverified");
-    let fake_af = r#"#!/bin/sh
+fn finished_run_fake_af(run_id: &str, summary: &str, watch_lines: &[&str]) -> String {
+    let watch_prints: String = watch_lines
+        .iter()
+        .map(|line| format!("        printf '%s\\n' '{line}'\n"))
+        .collect();
+    format!(
+        r#"#!/bin/sh
 set -eu
-cmd="${1:-}"
+cmd="${{1:-}}"
 case "$cmd" in
   host)
     printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d'
@@ -1428,33 +1505,58 @@ case "$cmd" in
     exit 1
     ;;
   start)
-    printf '%s\n' '{"requested":"req-unv","origin":"bot:b","run":"af-run-unv-1"}'
+    printf '%s\n' '{{"requested":"req-unv","origin":"bot:b","run":"{run_id}"}}'
     exit 0
     ;;
   status)
-    for arg in "$@"; do
-      if [ "$arg" = "--summary" ]; then
-        printf '%s\n' '{"summary":{"branch":"af/af-run-unv-1"}}'
-        exit 0
-      fi
+    proj=""
+    prev=""
+    mode=board
+    for a in "$@"; do
+      if [ "$prev" = "--project" ]; then proj="$a"; fi
+      if [ "$a" = "--summary" ]; then mode=summary; fi
+      if [ "$a" = "--watch" ]; then mode=watch; fi
+      prev="$a"
     done
-    printf '%s\n' '{"schema":"af-board/1","runs":[{"run":"af-run-unv-1","desired":"done","card_state":"DONE","branch":"af/af-run-unv-1"}]}'
+    case "$mode" in
+      summary)
+        printf '%s\n' '{summary}'
+        ;;
+      watch)
+{watch_prints}        ;;
+      *)
+        printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"{run_id}","desired":"done","card_state":"DONE","branch":"af/{run_id}"}}]}}\n' "$proj"
+        ;;
+    esac
     exit 0
     ;;
   *)
     exit 2
     ;;
 esac
-"#;
-    fixture.install_fake_af(fake_af);
+"#
+    )
+}
+
+async fn settle_finished_run_delegation(
+    label: &str,
+    run_id: &str,
+    summary: &str,
+    watch_lines: &[&str],
+) -> af_desk_db::AfDelegationRecord {
+    let fixture = TestFixture::start().await;
+    let repo_dir = fixture.create_git_repo(&format!("git-repo-{label}"));
+    fixture.install_fake_af(&finished_run_fake_af(run_id, summary, watch_lines));
+    let project_id = format!("proj-{label}");
+    let bot_id = format!("bot-{label}");
 
     let (st, _) = fixture
         .request(
             Method::POST,
             "/api/projects",
             json!({
-                "id": "proj-unv",
-                "name": "Unverified Repo",
+                "id": project_id,
+                "name": "Finished Run Repo",
                 "path": repo_dir.display().to_string(),
                 "defaultBranch": "main"
             }),
@@ -1467,12 +1569,12 @@ esac
             Method::POST,
             "/api/bots",
             json!({
-                "botId": "bot-unv",
-                "slug": "bot-unv",
+                "botId": bot_id,
+                "slug": bot_id,
                 "displayName": "검증 봇",
                 "role": "coding",
                 "agentHarness": "codex",
-                "projectId": "proj-unv"
+                "projectId": project_id
             }),
         )
         .await;
@@ -1481,14 +1583,14 @@ esac
     let (st, res) = fixture
         .request(
             Method::POST,
-            "/api/bots/bot-unv/delegate-af",
+            &format!("/api/bots/{bot_id}/delegate-af"),
             approved_delegation_body!(
                 fixture,
-                "bot-unv",
-                "proj-unv",
+                &bot_id,
+                &project_id,
                 json!({
-                    "conversationId": "conv-unv-1",
-                    "task": "Verify run.done digest guard"
+                    "conversationId": format!("conv-{label}-1"),
+                    "task": "Verify finished run conditions"
                 })
             ),
         )
@@ -1506,24 +1608,72 @@ esac
         let rec = db
             .get_af_delegation(&delegation_id)
             .expect("read delegation");
-        if rec.status == "FAILED" {
-            let receipt = rec.receipt_json.clone().unwrap_or_else(|| json!({}));
-            assert_eq!(receipt["runDoneVerified"], false);
-            assert_eq!(receipt["reason"], "missing_run_done_event_sha256");
-            assert_eq!(receipt["originKind"], "bot");
-            break;
+        if rec.status == "FAILED" || rec.status == "DONE_VERIFIED" {
+            return rec;
         }
-        assert_ne!(
-            rec.status, "DONE_VERIFIED",
-            "must never mark DONE_VERIFIED without run_done_event_sha256"
-        );
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for FAILED settlement: status={}",
+            "timed out waiting for settlement: status={}",
             rec.status
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+const FINISHED_RUN_SUMMARY: &str =
+    r#"{"summary":{"sha":"0123456789abcdef0123456789abcdef01234567","verify":[]}}"#;
+const FINISHED_RUN_DONE_LINE: &str =
+    r#"{"type":"run.done","seq":9,"payload":{"z":1,"a":[2,1]},"hash":"h"}"#;
+
+#[tokio::test]
+async fn finished_run_without_summary_verify_array_fails_closed_not_done_verified() {
+    let rec = settle_finished_run_delegation(
+        "noverify",
+        "af-run-noverify-1",
+        r#"{"summary":{"sha":"0123456789abcdef0123456789abcdef01234567"}}"#,
+        &[FINISHED_RUN_DONE_LINE],
+    )
+    .await;
+    assert_eq!(rec.status, "FAILED", "{rec:?}");
+    let receipt = rec.receipt_json.clone().unwrap_or_else(|| json!({}));
+    assert_eq!(receipt["runDoneVerified"], false);
+    assert_eq!(receipt["reason"], "summary_conditions_unmet");
+    assert_eq!(receipt["originKind"], "bot");
+    assert!(rec.run_done_event_sha256.is_none());
+}
+
+#[tokio::test]
+async fn finished_run_without_run_done_line_fails_closed_not_done_verified() {
+    let rec = settle_finished_run_delegation(
+        "norundone",
+        "af-run-norundone-1",
+        FINISHED_RUN_SUMMARY,
+        &[r#"{"type":"run.created","seq":1}"#],
+    )
+    .await;
+    assert_eq!(rec.status, "FAILED", "{rec:?}");
+    let receipt = rec.receipt_json.clone().unwrap_or_else(|| json!({}));
+    assert_eq!(receipt["runDoneVerified"], false);
+    assert_eq!(receipt["reason"], "run_done_event_missing");
+    assert!(rec.run_done_event_sha256.is_none());
+}
+
+#[tokio::test]
+async fn finished_run_hash_is_taken_over_the_raw_run_done_line_bytes() {
+    let rec = settle_finished_run_delegation(
+        "rawline",
+        "af-run-rawline-1",
+        FINISHED_RUN_SUMMARY,
+        &[r#"{"type":"run.created","seq":1}"#, FINISHED_RUN_DONE_LINE],
+    )
+    .await;
+    assert_eq!(rec.status, "DONE_VERIFIED", "{rec:?}");
+    let raw_sha = format!("{:x}", Sha256::digest(FINISHED_RUN_DONE_LINE.as_bytes()));
+    let reserialized: Value =
+        serde_json::from_str(FINISHED_RUN_DONE_LINE).expect("parse run.done line");
+    let reserialized_sha = format!("{:x}", Sha256::digest(reserialized.to_string().as_bytes()));
+    assert_ne!(raw_sha, reserialized_sha);
+    assert_eq!(rec.run_done_event_sha256.as_deref(), Some(raw_sha.as_str()));
 }
 
 #[tokio::test]
@@ -1554,7 +1704,13 @@ case "$cmd" in
     exit 0
     ;;
   status)
-    printf '%s\n' '{{"schema":"af-board/1","runs":[{{"run":"af-run-comp-999","desired":"live","card_state":"LIVE"}}]}}'
+    comp_proj=""
+    comp_prev=""
+    for a in "$@"; do
+      if [ "$comp_prev" = "--project" ]; then comp_proj="$a"; fi
+      comp_prev="$a"
+    done
+    printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"af-run-comp-999","desired":"live","card_state":"LIVE"}}]}}\n' "$comp_proj"
     exit 0
     ;;
   *)
@@ -1776,10 +1932,44 @@ case "$cmd" in
     exit 0
     ;;
   status)
+    sub_proj=""
+    sub_prev=""
+    sub_mode=board
+    sub_after=""
+    for a in "$@"; do
+      if [ "$sub_prev" = "--project" ]; then sub_proj="$a"; fi
+      if [ "$sub_prev" = "--after-seq" ]; then sub_after="$a"; fi
+      if [ "$a" = "--summary" ]; then sub_mode=summary; fi
+      if [ "$a" = "--watch" ]; then sub_mode=watch; fi
+      sub_prev="$a"
+    done
+    printf '%s\n' "$*" >> "{root}/status-args.log"
+    if [ -f "{root}/status-done" ]; then
+      case "$sub_mode" in
+        summary)
+          if [ -f "{root}/summary-unavailable" ]; then
+            exit 1
+          fi
+          printf '%s\n' '{{"summary":{{"sha":"0123456789abcdef0123456789abcdef01234567","verify":[]}}}}'
+          ;;
+        watch)
+          if [ -f "{root}/watch-paged" ] && [ -z "$sub_after" ]; then
+            printf '%s\n' '{{"type":"run.created","seq":1}}'
+            printf '%s\n' 'status --watch: max events reached at seq 1000 -- resume with --after-seq 1000' >&2
+            exit 1
+          fi
+          printf '%s\n' '{run_done}'
+          ;;
+        *)
+          printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"{run}","desired":"done","card_state":"DONE"}}]}}\n' "$sub_proj"
+          ;;
+      esac
+      exit 0
+    fi
     if [ -f "{root}/status-failed" ]; then
-      printf '%s\n' '{{"schema":"af-board/1","runs":[{{"run":"{run}","desired":"failed","card_state":"FAILED","reason":"boom"}}]}}'
+      printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"{run}","desired":"failed","card_state":"FAILED","reason":"boom"}}]}}\n' "$sub_proj"
     else
-      printf '%s\n' '{{"schema":"af-board/1","runs":[{{"run":"{run}","desired":"live","card_state":"RUNNING","waiting_on":"none"}}]}}'
+      printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"{run}","desired":"live","card_state":"RUNNING","waiting_on":"none"}}]}}\n' "$sub_proj"
     fi
     exit 0
     ;;
@@ -1791,6 +1981,7 @@ esac
         cmd_log = cmd_log.display(),
         start_log = start_log.display(),
         run = SUBMIT_AF_RUN,
+        run_done = fake_run_done_line(SUBMIT_AF_RUN),
     )
 }
 
@@ -2626,6 +2817,86 @@ async fn estop_pauses_the_poller_and_never_aborts_the_af_run() {
     assert!(
         !read_lines(&rig.cmd_log).iter().any(|c| c == "abort"),
         "estop must not abort the af run"
+    );
+}
+
+async fn settle_rig_delegation_with_poller(rig: &SubmitRig, max_wait: Duration) -> String {
+    let AfDelegationOutcome::Delegated {
+        delegation_id,
+        af_run_id,
+        request_id,
+        project_id,
+        project_name,
+        project_path,
+        ..
+    } = rig.submit(rig.bot_params()).await
+    else {
+        panic!("delegation must start");
+    };
+    let (stop, rx) = watch::channel(false);
+    let poller = tokio::spawn(poll_af_delegation_until_terminal(
+        AfDelegationPollContext {
+            db: Arc::clone(&rig.db),
+            realtime: Arc::clone(&rig.realtime),
+            data_dir: rig.data_dir.clone(),
+            project_id,
+            project_name,
+            project_path,
+            delegation_id: delegation_id.clone(),
+            request_id,
+            af_run_id,
+            initial_status: "RUNNING".to_string(),
+            initial_branch: None,
+            initial_worktree: None,
+            origin: DelegationOrigin::Bot {
+                bot_id: SUBMIT_BOT.to_string(),
+                conversation_id: None,
+            },
+            shutdown_rx: Some(rx),
+        },
+        Duration::from_millis(40),
+        max_wait,
+    ));
+    let _ = poller.await;
+    let _ = stop.send(true);
+    delegation_id
+}
+
+#[tokio::test]
+async fn run_done_line_is_resumed_across_watch_pages_until_it_is_found() {
+    let rig = SubmitRig::new();
+    fs::write(rig.flag("status-done"), "").expect("write flag");
+    fs::write(rig.flag("watch-paged"), "").expect("write flag");
+    let delegation_id = settle_rig_delegation_with_poller(&rig, Duration::from_secs(60)).await;
+    let rec = rig.db.get_af_delegation(&delegation_id).expect("read");
+    assert_eq!(rec.status, "DONE_VERIFIED", "{rec:?}");
+    let expected = format!(
+        "{:x}",
+        Sha256::digest(fake_run_done_line(SUBMIT_AF_RUN).as_bytes())
+    );
+    assert_eq!(
+        rec.run_done_event_sha256.as_deref(),
+        Some(expected.as_str())
+    );
+    let calls = fs::read_to_string(rig.root.join("status-args.log")).expect("read status args");
+    let watch_calls: Vec<&str> = calls.lines().filter(|l| l.contains("--watch")).collect();
+    assert_eq!(watch_calls.len(), 2, "{calls}");
+    assert!(!watch_calls[0].contains("--after-seq"), "{calls}");
+    assert!(watch_calls[1].ends_with("--after-seq 1000"), "{calls}");
+}
+
+#[tokio::test]
+async fn unreadable_summary_after_done_still_settles_the_delegation_as_failed() {
+    let rig = SubmitRig::new();
+    fs::write(rig.flag("status-done"), "").expect("write flag");
+    fs::write(rig.flag("summary-unavailable"), "").expect("write flag");
+    let delegation_id = settle_rig_delegation_with_poller(&rig, Duration::from_millis(400)).await;
+    let rec = rig.db.get_af_delegation(&delegation_id).expect("read");
+    assert_eq!(rec.status, "FAILED", "{rec:?}");
+    assert!(rec.run_done_event_sha256.is_none());
+    assert_eq!(
+        rec.receipt_json.expect("receipt")["reason"],
+        "af_status_unavailable"
     );
 }
 

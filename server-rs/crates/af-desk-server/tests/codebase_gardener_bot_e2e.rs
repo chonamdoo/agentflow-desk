@@ -20,6 +20,7 @@ use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 
 macro_rules! approved_delegation_body {
@@ -232,6 +233,10 @@ impl Drop for GardenerFixture {
     }
 }
 
+fn gardener_run_done_line(run_id: &str) -> String {
+    format!(r#"{{"type":"run.done","seq":9,"payload":{{"run":"{run_id}"}}}}"#)
+}
+
 fn build_fake_af_script(
     state_file: &Path,
     argv_log: &Path,
@@ -265,16 +270,35 @@ case "$cmd" in
     count=$((count + 1))
     printf '%s' "$count" > "{state}"
     if [ "$count" -eq 1 ]; then
-      printf '%s\n' '{{"schema":"af-board/1","runs":[{{"run":"{run_id}","desired":"live","card_state":"WORKING","waiting_on":"none"}}]}}'
+      first_proj=""
+      first_prev=""
+      for a in "$@"; do
+        if [ "$first_prev" = "--project" ]; then first_proj="$a"; fi
+        first_prev="$a"
+      done
+      printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"{run_id}","desired":"live","card_state":"WORKING","waiting_on":"none"}}]}}\n' "$first_proj"
       exit 0
     fi
-    for arg in "$@"; do
-      if [ "$arg" = "--summary" ]; then
-        printf '%s\n' '{{"summary":{{"sha":"11223344556677889900aabbccddeeff00112233","run_done_event_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","branch":"{branch}","worktree":"{worktree}"}}}}'
-        exit 0
-      fi
+    proj=""
+    prev=""
+    mode=board
+    for a in "$@"; do
+      if [ "$prev" = "--project" ]; then proj="$a"; fi
+      if [ "$a" = "--summary" ]; then mode=summary; fi
+      if [ "$a" = "--watch" ]; then mode=watch; fi
+      prev="$a"
     done
-    printf '%s\n' '{{"schema":"af-board/1","runs":[{{"run":"{run_id}","desired":"done","card_state":"DONE","branch":"{branch}","worktree":"{worktree}","run_done_event_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","summary":{{"sha":"11223344556677889900aabbccddeeff00112233","run_done_event_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}}]}}'
+    case "$mode" in
+      summary)
+        printf '%s\n' '{{"summary":{{"sha":"11223344556677889900aabbccddeeff00112233","verify":[]}}}}'
+        ;;
+      watch)
+        printf '%s\n' '{run_done}'
+        ;;
+      *)
+        printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"{run_id}","desired":"done","card_state":"DONE","branch":"{branch}","worktree":"{worktree}"}}]}}\n' "$proj"
+        ;;
+    esac
     exit 0
     ;;
   *)
@@ -287,7 +311,8 @@ esac
         state = state_file.display(),
         run_id = af_run_id,
         branch = branch,
-        worktree = worktree
+        worktree = worktree,
+        run_done = gardener_run_done_line(af_run_id)
     )
 }
 
@@ -619,9 +644,13 @@ async fn codebase_gardener_owner_approved_delegate_af_records_delegation_and_com
         .get_af_delegation(&delegation_id)
         .expect("load final af_delegation");
     assert_eq!(final_record.status, AF_DELEGATION_STATUS_DONE_VERIFIED);
+    let expected_run_done_sha = format!(
+        "{:x}",
+        Sha256::digest(gardener_run_done_line("af-run-gardener-101").as_bytes())
+    );
     assert_eq!(
         final_record.run_done_event_sha256.as_deref(),
-        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        Some(expected_run_done_sha.as_str())
     );
 
     let invoked_log = fs::read_to_string(&argv_log).expect("read fake af argv log");

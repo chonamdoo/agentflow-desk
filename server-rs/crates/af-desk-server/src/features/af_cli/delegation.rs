@@ -15,13 +15,14 @@ use af_desk_db::{
 use af_protocol::af_delegation_request_id;
 use af_redact::redact_sensitive_text_untruncated;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::af_cli::cli::{
-    AfCallKind, AfInvokeOptions, WorkerAutonomyPreset, build_af_op_argv, desk_host_id,
-    invoke_af_with_options, resolve_af_executable_with_default_xdg, start_provider_from_argv,
-    with_exec_args, with_host_arg,
+    AfCallKind, AfInvokeOptions, AfInvokeResult, WorkerAutonomyPreset, build_af_op_argv,
+    desk_host_id, invoke_af_with_options, resolve_af_executable_with_default_xdg,
+    start_provider_from_argv, with_exec_args, with_host_arg,
 };
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::run_db;
@@ -31,6 +32,10 @@ const MIN_DELEGATION_POLL_MS: u64 = 20;
 const MAX_DELEGATION_POLL_MS: u64 = 30_000;
 const DEFAULT_DELEGATION_MAX_WAIT_MS: u64 = 4 * 60 * 60 * 1_000;
 const MAX_CONSECUTIVE_UNOBSERVABLE_POLLS: u32 = 5;
+const RUN_DONE_EVENT_TYPE: &str = "run.done";
+const RUN_DONE_PAGE_LIMIT: usize = 256;
+const RUN_DONE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const SUMMARY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub enum DelegationOrigin {
@@ -109,7 +114,6 @@ pub enum PolledAfRunStatus {
         branch: Option<String>,
         worktree: Option<String>,
         summary_sha: Option<String>,
-        run_done_event_sha256: Option<String>,
     },
     Aborted {
         reason: Option<String>,
@@ -321,40 +325,24 @@ pub fn parse_af_start_output(stdout: &str) -> Option<AfDelegationStartMetadata> 
     })
 }
 
-fn extract_optional_sha(val: &Value, keys: &[&str]) -> Option<String> {
-    non_empty_json_str(val, keys).map(ToString::to_string)
-}
-
 pub fn parse_af_status_board_for_run(
     stdout: &str,
     af_run_id: &str,
     request_id: &str,
+    repo_id: &str,
 ) -> Option<PolledAfRunStatus> {
     let root = serde_json::from_str::<Value>(stdout.trim()).ok()?;
     if !root.is_object() {
+        return None;
+    }
+    if root.pointer("/project/id").and_then(Value::as_str) != Some(repo_id) {
         return None;
     }
 
     if let Some(runs) = root.get("runs").and_then(Value::as_array) {
         let entry = runs
             .iter()
-            .find(|r| {
-                non_empty_json_str(r, &["run", "run_id", "runId", "af_run_id", "afRunId"])
-                    == Some(af_run_id)
-            })
-            .or_else(|| {
-                if runs.len() == 1
-                    && non_empty_json_str(
-                        &runs[0],
-                        &["run", "run_id", "runId", "af_run_id", "afRunId"],
-                    )
-                    .is_none()
-                {
-                    runs.first()
-                } else {
-                    None
-                }
-            });
+            .find(|r| non_empty_json_str(r, &["run"]) == Some(af_run_id));
 
         if let Some(run_obj) = entry {
             let desired = non_empty_json_str(run_obj, &["desired"])
@@ -373,24 +361,12 @@ pub fn parse_af_status_board_for_run(
                     .map(ToString::to_string);
             let reason =
                 non_empty_json_str(run_obj, &["reason", "cause", "error"]).map(ToString::to_string);
-            let summary_sha = run_obj
-                .pointer("/summary/sha")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .or_else(|| {
-                    extract_optional_sha(run_obj, &["summarySha", "summary_sha", "head_sha", "sha"])
-                });
-            let run_done_sha =
-                extract_optional_sha(run_obj, &["run_done_event_sha256", "runDoneEventSha256"]);
 
             if desired == "done" {
                 return Some(PolledAfRunStatus::Done {
                     branch,
                     worktree,
-                    summary_sha,
-                    run_done_event_sha256: run_done_sha,
+                    summary_sha: None,
                 });
             }
             if matches!(desired.as_str(), "aborted" | "cancelled" | "canceled") {
@@ -449,47 +425,150 @@ pub fn parse_af_status_board_for_run(
     None
 }
 
-fn parse_af_summary_enrichment(
-    stdout: &str,
-) -> (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-) {
-    let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) else {
-        return (None, None, None, None);
+fn is_head_commit_sha(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn parse_af_summary_conditions(stdout: &str) -> Option<String> {
+    let val = serde_json::from_str::<Value>(stdout.trim()).ok()?;
+    let summary = val.get("summary")?;
+    let sha = summary.get("sha")?.as_str()?;
+    if !is_head_commit_sha(sha) {
+        return None;
+    }
+    summary.get("verify")?.as_array()?;
+    Some(sha.to_string())
+}
+
+pub fn extract_run_done_line(stdout: &str) -> Option<&str> {
+    stdout.split('\n').find(|line| {
+        serde_json::from_str::<Value>(line)
+            .ok()
+            .and_then(|val| val.get("type").and_then(Value::as_str).map(str::to_owned))
+            .is_some_and(|kind| kind == RUN_DONE_EVENT_TYPE)
+    })
+}
+
+pub fn run_done_line_sha256(line: &str) -> String {
+    format!("{:x}", Sha256::digest(line.as_bytes()))
+}
+
+fn parse_resume_after_seq(stderr: &str) -> Option<u64> {
+    let rest = stderr.split("--after-seq").nth(1)?;
+    let digits: String = rest
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+enum DoneVerdict {
+    Verified {
+        summary_sha: String,
+        run_done_event_sha256: String,
+    },
+    Unmet(&'static str),
+    Unobservable(&'static str),
+}
+
+enum RunDoneRead {
+    Found(String),
+    Absent,
+    Unavailable,
+}
+
+async fn invoke_project_status(
+    ctx: &AfDelegationPollContext,
+    tail: Vec<String>,
+    timeout: Option<Duration>,
+) -> Option<AfInvokeResult> {
+    let mut argv = vec![
+        "status".to_string(),
+        "--project".to_string(),
+        ctx.project_id.clone(),
+    ];
+    argv.extend(tail);
+    let out = invoke_af_with_options(AfInvokeOptions {
+        home_dir: &ctx.data_dir,
+        cwd: &ctx.project_path,
+        argv: &argv,
+        kind: AfCallKind::Read,
+        human: false,
+        timeout_override: timeout,
+        kill_grace_override: None,
+        state_root_override: None,
+        publish_credential: None,
+    })
+    .await
+    .ok()?;
+    (!out.timed_out).then_some(out)
+}
+
+async fn read_run_done_line(ctx: &AfDelegationPollContext) -> RunDoneRead {
+    let mut after: Option<u64> = None;
+    for _ in 0..RUN_DONE_PAGE_LIMIT {
+        let mut tail = vec![
+            "--run".to_string(),
+            ctx.af_run_id.clone(),
+            "--watch".to_string(),
+            "--events".to_string(),
+        ];
+        if let Some(seq) = after {
+            tail.push("--after-seq".to_string());
+            tail.push(seq.to_string());
+        }
+        let Some(out) = invoke_project_status(ctx, tail, Some(RUN_DONE_READ_TIMEOUT)).await else {
+            return RunDoneRead::Unavailable;
+        };
+        if !matches!(out.code, Some(0 | 1)) {
+            return RunDoneRead::Unavailable;
+        }
+        if let Some(line) = extract_run_done_line(&out.stdout) {
+            return RunDoneRead::Found(line.to_string());
+        }
+        if out.code == Some(0) {
+            return RunDoneRead::Absent;
+        }
+        match parse_resume_after_seq(&out.stderr) {
+            Some(seq) if after.is_none_or(|prev| seq > prev) => after = Some(seq),
+            _ => return RunDoneRead::Unavailable,
+        }
+    }
+    RunDoneRead::Absent
+}
+
+async fn verify_finished_run(ctx: &AfDelegationPollContext) -> DoneVerdict {
+    let Some(summary_out) = invoke_project_status(
+        ctx,
+        vec![
+            "--run".to_string(),
+            ctx.af_run_id.clone(),
+            "--summary".to_string(),
+        ],
+        Some(SUMMARY_READ_TIMEOUT),
+    )
+    .await
+    else {
+        return DoneVerdict::Unobservable("af_status_unavailable");
     };
-    let summary_sha = val
-        .pointer("/summary/sha")
-        .or_else(|| val.get("sha"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let branch = val
-        .pointer("/summary/branch")
-        .or_else(|| val.get("branch"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let worktree = val
-        .pointer("/summary/worktree")
-        .or_else(|| val.get("worktree"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let run_done_sha = val
-        .pointer("/summary/run_done_event_sha256")
-        .or_else(|| val.get("run_done_event_sha256"))
-        .or_else(|| val.get("runDoneEventSha256"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    (branch, worktree, summary_sha, run_done_sha)
+    if summary_out.code != Some(0) {
+        return DoneVerdict::Unobservable("af_status_unavailable");
+    }
+    let Some(summary_sha) = parse_af_summary_conditions(&summary_out.stdout) else {
+        return DoneVerdict::Unmet("summary_conditions_unmet");
+    };
+    match read_run_done_line(ctx).await {
+        RunDoneRead::Found(line) => DoneVerdict::Verified {
+            summary_sha,
+            run_done_event_sha256: run_done_line_sha256(&line),
+        },
+        RunDoneRead::Absent => DoneVerdict::Unmet("run_done_event_missing"),
+        RunDoneRead::Unavailable => DoneVerdict::Unobservable("af_status_unavailable"),
+    }
 }
 
 pub fn format_korean_delegation_completion_summary(
@@ -1663,35 +1742,31 @@ pub async fn poll_af_delegation_until_terminal(
             active_wait_elapsed = active_wait_elapsed.saturating_add(tick_delta);
         }
 
-        let status_argv = vec![
-            "status".to_string(),
-            "--board".to_string(),
-            "--run".to_string(),
-            ctx.af_run_id.clone(),
-        ];
-        let status_res = invoke_af_with_options(AfInvokeOptions {
-            home_dir: &ctx.data_dir,
-            cwd: &ctx.project_path,
-            argv: &status_argv,
-            kind: AfCallKind::Read,
-            human: false,
-            timeout_override: None,
-            kill_grace_override: None,
-            state_root_override: None,
-            publish_credential: None,
-        })
+        let status_res = invoke_project_status(
+            &ctx,
+            vec![
+                "--board".to_string(),
+                "--run".to_string(),
+                ctx.af_run_id.clone(),
+            ],
+            None,
+        )
         .await;
 
         let mut observed_live_status = false;
-        if let Ok(out) = status_res
-            && !out.timed_out
+        if let Some(out) = status_res
             && out.code == Some(0)
         {
-            if let Some(polled) =
-                parse_af_status_board_for_run(&out.stdout, &ctx.af_run_id, &ctx.request_id)
-            {
-                consecutive_unobservable = 0;
-                unobservable_since = None;
+            if let Some(polled) = parse_af_status_board_for_run(
+                &out.stdout,
+                &ctx.af_run_id,
+                &ctx.request_id,
+                &ctx.project_id,
+            ) {
+                if !matches!(polled, PolledAfRunStatus::Done { .. }) {
+                    consecutive_unobservable = 0;
+                    unobservable_since = None;
+                }
                 match polled {
                     PolledAfRunStatus::Running => {
                         observed_live_status = true;
@@ -1734,8 +1809,7 @@ pub async fn poll_af_delegation_until_terminal(
                     PolledAfRunStatus::Done {
                         mut branch,
                         mut worktree,
-                        mut summary_sha,
-                        mut run_done_event_sha256,
+                        ..
                     } => {
                         if branch.is_none() {
                             branch = ctx.initial_branch.clone();
@@ -1743,105 +1817,75 @@ pub async fn poll_af_delegation_until_terminal(
                         if worktree.is_none() {
                             worktree = ctx.initial_worktree.clone();
                         }
-                        if summary_sha.is_none()
-                            || branch.is_none()
-                            || worktree.is_none()
-                            || run_done_event_sha256.is_none()
-                        {
-                            let summary_argv = vec![
-                                "status".to_string(),
-                                "--run".to_string(),
-                                ctx.af_run_id.clone(),
-                                "--summary".to_string(),
-                            ];
-                            if let Ok(sum_out) = invoke_af_with_options(AfInvokeOptions {
-                                home_dir: &ctx.data_dir,
-                                cwd: &ctx.project_path,
-                                argv: &summary_argv,
-                                kind: AfCallKind::Read,
-                                human: false,
-                                timeout_override: Some(Duration::from_secs(5)),
-                                kill_grace_override: None,
-                                state_root_override: None,
-                                publish_credential: None,
-                            })
-                            .await
-                                && !sum_out.timed_out
-                                && sum_out.code == Some(0)
-                            {
-                                let (sb, sw, ss, sd) = parse_af_summary_enrichment(&sum_out.stdout);
-                                if branch.is_none() {
-                                    branch = sb;
-                                }
-                                if worktree.is_none() {
-                                    worktree = sw;
-                                }
-                                if summary_sha.is_none() {
-                                    summary_sha = ss;
-                                }
-                                if run_done_event_sha256.is_none() {
-                                    run_done_event_sha256 = sd;
-                                }
+                        match verify_finished_run(&ctx).await {
+                            DoneVerdict::Verified {
+                                summary_sha,
+                                run_done_event_sha256,
+                            } => {
+                                let final_status = PolledAfRunStatus::Done {
+                                    branch: branch.clone(),
+                                    worktree: worktree.clone(),
+                                    summary_sha: Some(summary_sha.clone()),
+                                };
+                                let receipt = merge_origin_into_receipt(
+                                    json!({
+                                        "afRunId": ctx.af_run_id,
+                                        "terminalStatus": "done",
+                                        "runDoneVerified": true,
+                                        "projectId": ctx.project_id,
+                                        "projectName": ctx.project_name,
+                                        "branch": branch,
+                                        "worktree": worktree,
+                                        "summarySha": summary_sha,
+                                    }),
+                                    &ctx.origin,
+                                );
+                                finalize_delegation(
+                                    &ctx,
+                                    AF_DELEGATION_STATUS_DONE_VERIFIED,
+                                    Some(run_done_event_sha256),
+                                    receipt,
+                                    &final_status,
+                                )
+                                .await;
+                                return;
+                            }
+                            DoneVerdict::Unmet(reason) => {
+                                let final_status = PolledAfRunStatus::Failed {
+                                    reason: Some(reason.to_string()),
+                                    branch: branch.clone(),
+                                    worktree: worktree.clone(),
+                                };
+                                let receipt = merge_origin_into_receipt(
+                                    json!({
+                                        "afRunId": ctx.af_run_id,
+                                        "terminalStatus": "failed",
+                                        "runDoneVerified": false,
+                                        "reason": reason,
+                                        "projectId": ctx.project_id,
+                                        "projectName": ctx.project_name,
+                                        "branch": branch,
+                                        "worktree": worktree,
+                                    }),
+                                    &ctx.origin,
+                                );
+                                finalize_delegation(
+                                    &ctx,
+                                    AF_DELEGATION_STATUS_FAILED,
+                                    None,
+                                    receipt,
+                                    &final_status,
+                                )
+                                .await;
+                                return;
+                            }
+                            DoneVerdict::Unobservable(reason) => {
+                                consecutive_unobservable =
+                                    consecutive_unobservable.saturating_add(1);
+                                unobservable_since.get_or_insert_with(Instant::now);
+                                last_unobservable_reason = reason;
                             }
                         }
-                        if let Some(done_sha) = run_done_event_sha256 {
-                            let final_status = PolledAfRunStatus::Done {
-                                branch: branch.clone(),
-                                worktree: worktree.clone(),
-                                summary_sha: summary_sha.clone(),
-                                run_done_event_sha256: Some(done_sha.clone()),
-                            };
-                            let receipt = merge_origin_into_receipt(
-                                json!({
-                                    "afRunId": ctx.af_run_id,
-                                    "terminalStatus": "done",
-                                    "runDoneVerified": true,
-                                    "projectId": ctx.project_id,
-                                    "projectName": ctx.project_name,
-                                    "branch": branch,
-                                    "worktree": worktree,
-                                    "summarySha": summary_sha,
-                                }),
-                                &ctx.origin,
-                            );
-                            finalize_delegation(
-                                &ctx,
-                                AF_DELEGATION_STATUS_DONE_VERIFIED,
-                                Some(done_sha),
-                                receipt,
-                                &final_status,
-                            )
-                            .await;
-                        } else {
-                            let final_status = PolledAfRunStatus::Failed {
-                                reason: Some("missing_run_done_event_sha256".to_string()),
-                                branch: branch.clone(),
-                                worktree: worktree.clone(),
-                            };
-                            let receipt = merge_origin_into_receipt(
-                                json!({
-                                    "afRunId": ctx.af_run_id,
-                                    "terminalStatus": "failed",
-                                    "runDoneVerified": false,
-                                    "reason": "missing_run_done_event_sha256",
-                                    "projectId": ctx.project_id,
-                                    "projectName": ctx.project_name,
-                                    "branch": branch,
-                                    "worktree": worktree,
-                                    "summarySha": summary_sha,
-                                }),
-                                &ctx.origin,
-                            );
-                            finalize_delegation(
-                                &ctx,
-                                AF_DELEGATION_STATUS_FAILED,
-                                None,
-                                receipt,
-                                &final_status,
-                            )
-                            .await;
-                        }
-                        return;
                     }
                     PolledAfRunStatus::Aborted {
                         reason,
@@ -2137,47 +2181,41 @@ mod tests {
 
     #[test]
     fn parse_af_status_board_only_marks_done_when_desired_is_done() {
-        let live_json = json!({
-            "schema": "af-board/1",
-            "runs": [{
+        let live_json = board_json(
+            "repo-1",
+            json!({
                 "run": "af-run-1",
                 "desired": "live",
                 "card_state": "DONE",
                 "waiting_on": "none"
-            }]
-        })
-        .to_string();
+            }),
+        );
         assert_eq!(
-            parse_af_status_board_for_run(&live_json, "af-run-1", "req-1"),
+            parse_af_status_board_for_run(&live_json, "af-run-1", "req-1", "repo-1"),
             Some(PolledAfRunStatus::Running)
         );
 
-        let done_json = json!({
-            "schema": "af-board/1",
-            "runs": [{
+        let done_json = board_json(
+            "repo-1",
+            json!({
                 "run": "af-run-1",
                 "desired": "done",
                 "branch": "af/af-run-1",
-                "worktree": "/tmp/wt-1",
-                "run_done_event_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "summary": { "sha": "0123456789abcdef0123456789abcdef01234567" }
-            }]
-        })
-        .to_string();
+                "worktree": "/tmp/wt-1"
+            }),
+        );
         assert_eq!(
-            parse_af_status_board_for_run(&done_json, "af-run-1", "req-1"),
+            parse_af_status_board_for_run(&done_json, "af-run-1", "req-1", "repo-1"),
             Some(PolledAfRunStatus::Done {
                 branch: Some("af/af-run-1".to_string()),
                 worktree: Some("/tmp/wt-1".to_string()),
-                summary_sha: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
-                run_done_event_sha256: Some(
-                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()
-                ),
+                summary_sha: None,
             })
         );
 
         let refused_req_json = json!({
             "schema": "af-board/1",
+            "project": { "id": "repo-1" },
             "runs": [],
             "requests": [{
                 "request_id": "req-1",
@@ -2188,7 +2226,7 @@ mod tests {
         })
         .to_string();
         assert_eq!(
-            parse_af_status_board_for_run(&refused_req_json, "af-run-1", "req-1"),
+            parse_af_status_board_for_run(&refused_req_json, "af-run-1", "req-1", "repo-1"),
             Some(PolledAfRunStatus::Failed {
                 reason: Some("refused:dirty_leader".to_string()),
                 branch: None,
@@ -2196,17 +2234,16 @@ mod tests {
             })
         );
 
-        let aborted_json = json!({
-            "schema": "af-board/1",
-            "runs": [{
+        let aborted_json = board_json(
+            "repo-1",
+            json!({
                 "run": "af-run-1",
                 "desired": "aborted",
                 "reason": "user_abort"
-            }]
-        })
-        .to_string();
+            }),
+        );
         assert_eq!(
-            parse_af_status_board_for_run(&aborted_json, "af-run-1", "req-1"),
+            parse_af_status_board_for_run(&aborted_json, "af-run-1", "req-1", "repo-1"),
             Some(PolledAfRunStatus::Aborted {
                 reason: Some("user_abort".to_string()),
                 branch: None,
@@ -2224,9 +2261,6 @@ mod tests {
                 branch: Some("af/af-run-99".to_string()),
                 worktree: Some("/tmp/wt-99".to_string()),
                 summary_sha: Some("abcdef1234567890".to_string()),
-                run_done_event_sha256: Some(
-                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
-                ),
             },
         );
         assert!(msg.contains("run.done"));
@@ -2235,6 +2269,123 @@ mod tests {
         assert!(msg.contains("af/af-run-99"));
         assert!(msg.contains("/tmp/wt-99"));
         assert!(msg.contains("abcdef123456"));
+    }
+
+    fn board_json(project_id: &str, run: Value) -> String {
+        json!({
+            "schema": "af-board/1",
+            "project": { "id": project_id, "registered": true },
+            "runs": [run]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn board_status_is_only_trusted_for_the_requested_project() {
+        let run = json!({ "run": "af-run-1", "desired": "done" });
+        assert!(matches!(
+            parse_af_status_board_for_run(
+                &board_json("repo-1", run.clone()),
+                "af-run-1",
+                "req-1",
+                "repo-1"
+            ),
+            Some(PolledAfRunStatus::Done { .. })
+        ));
+        assert_eq!(
+            parse_af_status_board_for_run(
+                &board_json("repo-2", run.clone()),
+                "af-run-1",
+                "req-1",
+                "repo-1"
+            ),
+            None
+        );
+        let without_project = json!({ "schema": "af-board/1", "runs": [run] }).to_string();
+        assert_eq!(
+            parse_af_status_board_for_run(&without_project, "af-run-1", "req-1", "repo-1"),
+            None
+        );
+    }
+
+    #[test]
+    fn board_status_requires_the_run_id_to_match() {
+        let other = json!({ "run": "af-run-other", "desired": "done" });
+        assert_eq!(
+            parse_af_status_board_for_run(
+                &board_json("repo-1", other),
+                "af-run-1",
+                "req-1",
+                "repo-1"
+            ),
+            None
+        );
+        let anonymous = json!({ "desired": "done" });
+        assert_eq!(
+            parse_af_status_board_for_run(
+                &board_json("repo-1", anonymous),
+                "af-run-1",
+                "req-1",
+                "repo-1"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn summary_conditions_need_a_lowercase_head_sha_and_a_verify_array() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let ok = json!({ "summary": { "sha": sha, "verify": [] } }).to_string();
+        assert_eq!(parse_af_summary_conditions(&ok).as_deref(), Some(sha));
+        let no_verify = json!({ "summary": { "sha": sha } }).to_string();
+        assert_eq!(parse_af_summary_conditions(&no_verify), None);
+        let verify_not_array = json!({ "summary": { "sha": sha, "verify": {} } }).to_string();
+        assert_eq!(parse_af_summary_conditions(&verify_not_array), None);
+        let no_sha = json!({ "summary": { "verify": [] } }).to_string();
+        assert_eq!(parse_af_summary_conditions(&no_sha), None);
+        let upper = json!({ "summary": { "sha": sha.to_uppercase(), "verify": [] } }).to_string();
+        assert_eq!(parse_af_summary_conditions(&upper), None);
+        let short = json!({ "summary": { "sha": "abc123", "verify": [] } }).to_string();
+        assert_eq!(parse_af_summary_conditions(&short), None);
+    }
+
+    #[test]
+    fn run_done_hash_covers_the_raw_line_not_a_reserialization() {
+        let raw = r#"{"type":"run.done","seq":9,"payload":{"z":1,"a":[2,1]},"hash":"h"}"#;
+        let stdout = format!("{{\"type\":\"evidence.verify\",\"seq\":8}}\n{raw}\n");
+        let line = extract_run_done_line(&stdout).expect("run.done line");
+        assert_eq!(line, raw);
+        let raw_hash = run_done_line_sha256(line);
+        let reserialized =
+            serde_json::to_string(&serde_json::from_str::<Value>(line).expect("parse run.done"))
+                .expect("serialize run.done");
+        assert_ne!(reserialized, raw);
+        assert_ne!(raw_hash, run_done_line_sha256(&reserialized));
+        let expected = format!("{:x}", Sha256::digest(raw.as_bytes()));
+        assert_eq!(raw_hash, expected);
+    }
+
+    #[test]
+    fn run_done_line_is_found_only_by_event_type() {
+        assert_eq!(extract_run_done_line(""), None);
+        assert_eq!(
+            extract_run_done_line(
+                "{\"type\":\"run.created\"}\nnot json\n{\"note\":\"run.done\"}\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn watch_resume_cursor_is_read_from_stderr() {
+        assert_eq!(
+            parse_resume_after_seq(
+                "status --watch: max events reached at seq 1000 — resume with --after-seq 1000\n"
+            ),
+            Some(1000)
+        );
+        assert_eq!(parse_resume_after_seq("boom"), None);
+        assert_eq!(parse_resume_after_seq("--after-seq x"), None);
     }
 
     struct TempDelegationDb {
