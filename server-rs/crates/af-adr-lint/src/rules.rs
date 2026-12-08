@@ -71,6 +71,13 @@ pub fn check_file_diff(
         return;
     }
 
+    if path.ends_with(".html") || path.ends_with(".htm") {
+        check_html_external_ref_names(path, file_diff, violations);
+        return;
+    }
+
+    crate::w7b1_ratchets::check_capability_not_built_diff(file_diff, content, violations);
+
     let Some(language) = Language::from_path(path) else {
         return;
     };
@@ -1085,56 +1092,237 @@ fn check_external_ref_names(
     added_lines: &BTreeSet<usize>,
     violations: &mut Vec<Violation>,
 ) {
-    if !is_external_ref_target_path(path) {
+    if is_test_path(path) || is_external_ref_self_or_exempt_path(path) {
+        return;
+    }
+
+    let is_ui_or_contract_str_target =
+        is_external_ref_target_path(path) || path.starts_with("app/packages/contracts/src/");
+    let is_code_ident_target =
+        is_ui_or_contract_str_target || path.starts_with("server-rs/crates/");
+
+    if !is_ui_or_contract_str_target && !is_code_ident_target {
         return;
     }
 
     let mut reported_lines = BTreeSet::new();
-    for lit in &lexed.strings {
-        let Some(line_no) = first_added_in_span(lit.start_line, lit.end_line, added_lines) else {
-            continue;
-        };
-        if lexed.is_line_in_test(line_no) || reported_lines.contains(&line_no) {
-            continue;
-        }
-        if is_protocol_or_cookie_identifier(&lit.value) || is_env_lookup_line(lexed, line_no) {
-            continue;
-        }
-        if let Some(brand) = find_external_ref_name(&lit.value) {
-            reported_lines.insert(line_no);
-            violations.push(Violation {
-                rule: "ADR-0008-NO-EXTERNAL-REF-NAMES",
-                path: path.to_string(),
-                line: line_no,
-                message: format!(
-                    "external reference product name {brand:?} is forbidden in UI strings"
-                ),
-            });
-        }
-    }
-
-    if matches!(lexed.language, Language::TsJs { is_jsx: true }) {
-        for jsx in &lexed.jsx_texts {
-            let Some(line_no) = first_added_in_span(jsx.start_line, jsx.end_line, added_lines)
+    if is_ui_or_contract_str_target {
+        for lit in &lexed.strings {
+            let Some(line_no) = first_added_in_span(lit.start_line, lit.end_line, added_lines)
             else {
                 continue;
             };
-            if reported_lines.contains(&line_no) {
+            if lexed.is_line_in_test(line_no) || reported_lines.contains(&line_no) {
                 continue;
             }
-            if let Some(brand) = find_external_ref_name(&jsx.value) {
+            if is_protocol_or_cookie_identifier(&lit.value) || is_env_lookup_line(lexed, line_no) {
+                continue;
+            }
+            if let Some(brand) = find_external_ref_name(&lit.value)
+                && !is_allowed_external_ref_for_path(path, brand)
+            {
                 reported_lines.insert(line_no);
                 violations.push(Violation {
                     rule: "ADR-0008-NO-EXTERNAL-REF-NAMES",
                     path: path.to_string(),
                     line: line_no,
                     message: format!(
-                        "external reference product name {brand:?} is forbidden in UI text"
+                        "external reference product name {brand:?} is forbidden in UI strings"
+                    ),
+                });
+            }
+        }
+
+        if matches!(lexed.language, Language::TsJs { is_jsx: true }) {
+            for jsx in &lexed.jsx_texts {
+                let Some(line_no) = first_added_in_span(jsx.start_line, jsx.end_line, added_lines)
+                else {
+                    continue;
+                };
+                if reported_lines.contains(&line_no) {
+                    continue;
+                }
+                if let Some(brand) = find_external_ref_name(&jsx.value)
+                    && !is_allowed_external_ref_for_path(path, brand)
+                {
+                    reported_lines.insert(line_no);
+                    violations.push(Violation {
+                        rule: "ADR-0008-NO-EXTERNAL-REF-NAMES",
+                        path: path.to_string(),
+                        line: line_no,
+                        message: format!(
+                            "external reference product name {brand:?} is forbidden in UI text"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    if is_code_ident_target {
+        for &line_no in added_lines {
+            if lexed.is_line_in_test(line_no) || reported_lines.contains(&line_no) {
+                continue;
+            }
+            let Some(view) = lexed.line_view(line_no) else {
+                continue;
+            };
+            let cleaned = strip_legacy_ident_tokens(&view.code_no_strings);
+            if let Some(brand) = find_external_ref_name_in_code(&cleaned)
+                && !is_allowed_external_ref_for_path(path, brand)
+            {
+                reported_lines.insert(line_no);
+                violations.push(Violation {
+                    rule: "ADR-0008-NO-EXTERNAL-REF-NAMES",
+                    path: path.to_string(),
+                    line: line_no,
+                    message: format!(
+                        "external reference product name {brand:?} is forbidden in identifiers"
+                    ),
+                });
+            }
+        }
+
+        for comment in &lexed.comments {
+            let Some(line_no) =
+                first_added_in_span(comment.start_line, comment.end_line, added_lines)
+            else {
+                continue;
+            };
+            if lexed.is_line_in_test(line_no) || reported_lines.contains(&line_no) {
+                continue;
+            }
+            if let Some(brand) = find_external_ref_name(&comment.content)
+                && !is_allowed_external_ref_for_path(path, brand)
+            {
+                reported_lines.insert(line_no);
+                violations.push(Violation {
+                    rule: "ADR-0008-NO-EXTERNAL-REF-NAMES",
+                    path: path.to_string(),
+                    line: line_no,
+                    message: format!(
+                        "external reference product name {brand:?} is forbidden in comments"
                     ),
                 });
             }
         }
     }
+}
+
+fn check_html_external_ref_names(
+    path: &str,
+    file_diff: &FileDiff,
+    violations: &mut Vec<Violation>,
+) {
+    if is_test_path(path)
+        || path.contains("/node_modules/")
+        || path.contains("/dist/")
+        || path.contains("/target/")
+    {
+        return;
+    }
+    for (line_no, text) in file_diff.added_lines() {
+        if let Some(brand) = find_external_ref_name(text) {
+            violations.push(Violation {
+                rule: "ADR-0008-NO-EXTERNAL-REF-NAMES",
+                path: path.to_string(),
+                line: line_no,
+                message: format!(
+                    "external reference product name {brand:?} is forbidden in HTML artifacts"
+                ),
+            });
+        }
+    }
+}
+
+fn is_external_ref_self_or_exempt_path(path: &str) -> bool {
+    path.starts_with("server-rs/crates/af-adr-lint/")
+        || path.starts_with("server-rs/crates/af-redact/")
+        || path == "server-rs/crates/af-desk-tools/src/third_party_notices.rs"
+        || path == "app/apps/web/src/lib/i18n/messages/ko-settings.ts"
+        || path == "app/apps/web/src/lib/i18n/messages/en-settings.ts"
+}
+
+fn is_allowed_external_ref_for_path(path: &str, brand: &str) -> bool {
+    if brand == "Hermes"
+        && (path == "app/packages/contracts/src/p45-templates.ts"
+            || path.starts_with("app/apps/server/src/bots/import/")
+            || path == "server-rs/crates/af-skill-bundle/src/auto_resolve.rs")
+    {
+        return true;
+    }
+    false
+}
+
+fn strip_legacy_ident_tokens(code: &str) -> String {
+    code.replace("CodeDenClient", " ")
+        .replace("CODEDEN_", " ")
+        .replace("codeden_", " ")
+}
+
+fn find_external_ref_name_in_code(code: &str) -> Option<&'static str> {
+    let lower = code.to_ascii_lowercase();
+    for (needle, label) in [
+        ("codeden", "CodeDen"),
+        ("openbot", "OpenBot"),
+        ("opendesign", "OpenDesign"),
+        ("orca", "Orca"),
+        ("ego-browser", "ego-browser"),
+        ("t3code", "t3code"),
+        ("rakazo", "Rakazo"),
+        ("hermes", "Hermes"),
+        ("openclaw", "OpenClaw"),
+        ("nanoclaw", "NanoClaw"),
+        ("goose", "Goose"),
+        ("paseo", "Paseo"),
+    ] {
+        if contains_brand_term(&lower, needle, false) {
+            return Some(label);
+        }
+    }
+    for word in split_ident_subwords(code) {
+        let w_lower = word.to_ascii_lowercase();
+        for (needle, label) in [
+            ("codeden", "CodeDen"),
+            ("openbot", "OpenBot"),
+            ("opendesign", "OpenDesign"),
+            ("orca", "Orca"),
+            ("t3code", "t3code"),
+            ("rakazo", "Rakazo"),
+            ("hermes", "Hermes"),
+            ("openclaw", "OpenClaw"),
+            ("nanoclaw", "NanoClaw"),
+            ("goose", "Goose"),
+            ("paseo", "Paseo"),
+        ] {
+            if w_lower == needle {
+                return Some(label);
+            }
+        }
+    }
+    None
+}
+
+fn split_ident_subwords(code: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphanumeric() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                if bytes[i].is_ascii_uppercase() && bytes[i - 1].is_ascii_lowercase() {
+                    break;
+                }
+                i += 1;
+            }
+            out.push(&code[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 fn find_external_ref_name(text: &str) -> Option<&'static str> {
@@ -1147,6 +1335,12 @@ fn find_external_ref_name(text: &str) -> Option<&'static str> {
         ("ego-browser", "ego-browser"),
         ("t3 code", "T3 Code"),
         ("t3code", "t3code"),
+        ("rakazo", "Rakazo"),
+        ("hermes", "Hermes"),
+        ("openclaw", "OpenClaw"),
+        ("nanoclaw", "NanoClaw"),
+        ("goose", "Goose"),
+        ("paseo", "Paseo"),
     ] {
         if contains_brand_term(&lower, needle, false) {
             return Some(label);

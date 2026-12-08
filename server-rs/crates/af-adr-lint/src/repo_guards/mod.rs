@@ -43,10 +43,13 @@ pub enum RepoGuardRule {
     BotWallsWebDeps,
     BotWallsWebStealthScript,
     SkillCatalogParity,
+    NoCapabilityNotBuilt,
+    NoG3SettingsPending,
+    ClassABBoundary,
 }
 
 impl RepoGuardRule {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 27] = [
         Self::NoStaticExtensionImport,
         Self::NoInspirationNames,
         Self::NoPrimaryUiForbiddenTokens,
@@ -71,6 +74,9 @@ impl RepoGuardRule {
         Self::BotWallsWebDeps,
         Self::BotWallsWebStealthScript,
         Self::SkillCatalogParity,
+        Self::NoCapabilityNotBuilt,
+        Self::NoG3SettingsPending,
+        Self::ClassABBoundary,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -99,6 +105,9 @@ impl RepoGuardRule {
             Self::BotWallsWebDeps => "bot-walls-web-deps",
             Self::BotWallsWebStealthScript => "bot-walls-web-stealth-script",
             Self::SkillCatalogParity => "skill-catalog-parity",
+            Self::NoCapabilityNotBuilt => "no-capability-not-built",
+            Self::NoG3SettingsPending => "no-g3-settings-pending",
+            Self::ClassABBoundary => "class-a-b-boundary",
         }
     }
 }
@@ -264,6 +273,46 @@ pub fn check_repo_guards(
     )?;
 
     check_skill_catalog_parity(&config.repo_root, &config.rules, violations)?;
+
+    if config.rules.is_enabled(RepoGuardRule::NoCapabilityNotBuilt) {
+        crate::w7b1_ratchets::check_capability_not_built_repo(
+            &config.repo_root,
+            RepoGuardRule::NoCapabilityNotBuilt.as_str(),
+            violations,
+        )?;
+    }
+
+    if config.rules.is_enabled(RepoGuardRule::NoG3SettingsPending) {
+        crate::w7b1_ratchets::check_pending_file_zero(
+            &config.repo_root,
+            crate::w7b1_ratchets::G3_PENDING_PATH,
+            RepoGuardRule::NoG3SettingsPending.as_str(),
+            false,
+            violations,
+        );
+    }
+
+    if config.rules.is_enabled(RepoGuardRule::ClassABBoundary) {
+        crate::w7b1_ratchets::check_class_ab_repo_isolation(&config.repo_root, violations)?;
+    }
+
+    for sub in ["experiments/desk-gpui", "mobile"] {
+        let dir = config.repo_root.join(sub);
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut ui_files = Vec::new();
+        walk_dir(&dir, &config.repo_root, &mut ui_files)?;
+        for (full, rel) in ui_files {
+            if !is_checked_code_ext(&rel) || (config.staged_only && !staged_set.contains(&rel)) {
+                continue;
+            }
+            if let Some(source) = read_source_lossy(&full)? {
+                scan_anti_slop_source(&rel, &source, false, &config.rules, violations);
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -366,7 +415,7 @@ fn is_checked_code_ext(rel: &str) -> bool {
         .is_some_and(|e| {
             matches!(
                 e.to_ascii_lowercase().as_str(),
-                "ts" | "tsx" | "mts" | "cts" | "mjs" | "js" | "cjs" | "rs"
+                "ts" | "tsx" | "mts" | "cts" | "mjs" | "js" | "cjs" | "rs" | "kt" | "swift"
             )
         })
 }

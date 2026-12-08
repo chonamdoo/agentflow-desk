@@ -70,6 +70,8 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut repo_guards_base: Option<String> = None;
     let mut print_design_token_baseline = false;
     let mut allow_legacy_ts = env::var("ADR_ALLOW_LEGACY_TS").as_deref() == Ok("1");
+    let mut check_pending_zero = false;
+    let mut check_vertical_slice = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -113,6 +115,12 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             "--allow-legacy-ts" => {
                 allow_legacy_ts = true;
             }
+            "--check-pending-zero" => {
+                check_pending_zero = true;
+            }
+            "--check-vertical-slice" => {
+                check_vertical_slice = true;
+            }
             other => {
                 return Err(format!("unknown argument: {other}"));
             }
@@ -124,6 +132,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         && !check_manifests
         && !check_design_tokens
         && !check_repo_guards
+        && !check_pending_zero
         && !print_design_token_baseline
     {
         return Err("missing mode flag".to_string());
@@ -140,6 +149,8 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             || check_manifests
             || check_design_tokens
             || check_repo_guards
+            || check_pending_zero
+            || check_vertical_slice
             || repo_guards_base.is_some()
         {
             return Err(
@@ -157,6 +168,8 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         check_repo_guards,
         repo_guards_base,
         allow_legacy_ts,
+        check_pending_zero,
+        check_vertical_slice,
     }))
 }
 
@@ -180,5 +193,5 @@ fn take_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, 
 }
 
 fn usage() -> &'static str {
-    "Usage: af-adr-lint [--staged | --base <git-ref> | --diff <range> | --diff-file <path>] [--repo-root <dir>] [--check-manifests] [--check-design-tokens] [--check-repo-guards] [--repo-guards-base <git-ref>] [--allow-legacy-ts]\n       af-adr-lint --print-design-token-baseline [--repo-root <dir>]"
+    "Usage: af-adr-lint [--staged | --base <git-ref> | --diff <range> | --diff-file <path>] [--repo-root <dir>] [--check-manifests] [--check-design-tokens] [--check-repo-guards] [--repo-guards-base <git-ref>] [--check-pending-zero] [--check-vertical-slice] [--allow-legacy-ts]\n       af-adr-lint --print-design-token-baseline [--repo-root <dir>]"
 }
