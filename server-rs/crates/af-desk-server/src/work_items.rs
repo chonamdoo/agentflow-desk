@@ -97,13 +97,13 @@ impl Drop for ActiveSessionWorkItemsMcp {
     }
 }
 
-/// Removes stale `afdesk-work-items-mcp-*.json` temporary config files left in `<data_dir>/tmp`.
-pub fn cleanup_stale_session_work_items_mcp_files(data_dir: &Path) -> usize {
+/// Removes stale `<file_prefix>-*.json` temporary config files left in `<data_dir>/tmp`.
+pub fn cleanup_stale_tmp_mcp_files_with_prefix(data_dir: &Path, file_prefix: &str) -> usize {
     let tmp_dir = data_dir.join("tmp");
     let Ok(entries) = std::fs::read_dir(&tmp_dir) else {
         return 0;
     };
-    let prefix = format!("{SESSION_WORK_ITEMS_MCP_FILE_PREFIX}-");
+    let prefix = format!("{file_prefix}-");
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let file_name = entry.file_name();
@@ -124,6 +124,11 @@ pub fn cleanup_stale_session_work_items_mcp_files(data_dir: &Path) -> usize {
         }
     }
     removed
+}
+
+/// Removes stale `afdesk-work-items-mcp-*.json` temporary config files left in `<data_dir>/tmp`.
+pub fn cleanup_stale_session_work_items_mcp_files(data_dir: &Path) -> usize {
+    cleanup_stale_tmp_mcp_files_with_prefix(data_dir, SESSION_WORK_ITEMS_MCP_FILE_PREFIX)
 }
 
 fn random_session_mcp_token() -> std::io::Result<String> {
@@ -1794,6 +1799,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: Some(claude_active.attachment.clone()),
             skill_mcp: None,
+            external_mcp: None,
             attachments: &[],
             extra_readable_dirs: &[],
             cwd: None,
@@ -1838,6 +1844,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: Some(claude_active.attachment.clone()),
             skill_mcp: None,
+            external_mcp: None,
             attachments: &[],
             extra_readable_dirs: &[],
             cwd: None,
@@ -1888,6 +1895,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: Some(codex_active.attachment.clone()),
             skill_mcp: None,
+            external_mcp: None,
             attachments: &[],
             extra_readable_dirs: &[],
             cwd: None,
@@ -1950,6 +1958,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: Some(agy_active.attachment.clone()),
             skill_mcp: None,
+            external_mcp: None,
             attachments: &[],
             extra_readable_dirs: &[],
             cwd: None,

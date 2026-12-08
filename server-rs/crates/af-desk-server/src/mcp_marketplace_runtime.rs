@@ -1,9 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use af_desk_db::DeskDb;
 use af_desk_db::write::{new_uuid, sha256_lower_hex};
 use af_redact::redact_sensitive_text;
 use http::header::{ACCEPT, CONTENT_TYPE, HOST};
@@ -834,11 +836,14 @@ async fn probe_stdio_mcp(
             next_id += 1;
             let list_result = unwrap_jsonrpc_result(&list_reply).map_err(|e| ("tools_list", e))?;
             if let Some(arr) = list_result.get("tools").and_then(Value::as_array) {
-                for item in arr {
-                    if tools.len() >= MCP_MAX_TOOLS {
-                        more_pages = true;
-                        break;
-                    }
+                let remaining = MCP_MAX_TOOLS.saturating_sub(tools.len());
+                let capped: Vec<Value> = arr.iter().take(remaining).cloned().collect();
+                crate::mcp_schema_compat::validate_tool_list_schemas(&capped)
+                    .map_err(|e| ("schema_validation", e))?;
+                if arr.len() > remaining {
+                    more_pages = true;
+                }
+                for item in &capped {
                     tools.push(normalize_discovered_tool(item));
                 }
             }
@@ -1085,7 +1090,10 @@ async fn probe_http_mcp(
         let list_result = unwrap_jsonrpc_result(&list_reply).map_err(|e| ("tools_list", e))?;
         let mut tools = Vec::new();
         if let Some(arr) = list_result.get("tools").and_then(Value::as_array) {
-            for item in arr.iter().take(MCP_MAX_TOOLS) {
+            let capped: Vec<Value> = arr.iter().take(MCP_MAX_TOOLS).cloned().collect();
+            crate::mcp_schema_compat::validate_tool_list_schemas(&capped)
+                .map_err(|e| ("schema_validation", e))?;
+            for item in &capped {
                 tools.push(normalize_discovered_tool(item));
             }
         }
@@ -2574,6 +2582,449 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// Temporary `0600` Claude `--mcp-config` filename prefix for allowlisted external `mcp_installs`.
+pub const EXTERNAL_MCP_FILE_PREFIX: &str = "afdesk-external-mcp";
+
+/// Removes stale `afdesk-external-mcp-*.json` temporary config files left in `<data_dir>/tmp`.
+pub fn cleanup_stale_external_mcp_files(data_dir: &Path) -> usize {
+    crate::work_items::cleanup_stale_tmp_mcp_files_with_prefix(data_dir, EXTERNAL_MCP_FILE_PREFIX)
+}
+
+/// Active per-turn allowlisted external MCP attachment and RAII Claude config guard.
+#[derive(Debug)]
+pub struct ActiveExternalMcpSession {
+    pub attachment: crate::providers::ExternalMcpAttachment,
+    _claude_config_guard: Option<crate::readonly_brief_mcp::TempMcpConfigFile>,
+}
+
+fn is_protected_external_env_key(key: &str) -> bool {
+    if af_vault::is_scrubbed_vault_env_key(key) {
+        return true;
+    }
+    let upper = key.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "HOME"
+            | "TMPDIR"
+            | "TEMP"
+            | "TMP"
+            | "CLAUDE_CONFIG_DIR"
+            | "CODEX_HOME"
+            | "AGY_HOME"
+    ) || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("AFDESK_")
+        || upper.starts_with("AF_")
+}
+
+fn is_reserved_internal_mcp_server_name(name: &str) -> bool {
+    matches!(
+        name,
+        "afdesk" | "afdesk_ro" | "afdesk_work_items" | "af_skills"
+    )
+}
+
+fn derive_safe_external_server_name(raw_id: &str, seen: &mut BTreeSet<String>) -> Option<String> {
+    let mut base = String::with_capacity(raw_id.len().min(56));
+    for ch in raw_id.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            base.push(ch);
+        } else {
+            base.push('_');
+        }
+        if base.len() >= 56 {
+            break;
+        }
+    }
+    let trimmed = base.trim_matches('_');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if is_reserved_internal_mcp_server_name(trimmed)
+        || !trimmed.as_bytes()[0].is_ascii_alphanumeric()
+    {
+        format!("ext_{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    if seen.insert(candidate.clone()) {
+        return Some(candidate);
+    }
+    for suffix in 2..=64 {
+        let numbered = format!("{candidate}_{suffix}");
+        if seen.insert(numbered.clone()) {
+            return Some(numbered);
+        }
+    }
+    None
+}
+
+fn install_matches_target_allowlist(
+    install: &Value,
+    provider: crate::providers::SupportedProvider,
+    bot_id: Option<&str>,
+) -> bool {
+    let Some(providers) = install.get("targetProviders").and_then(Value::as_array) else {
+        return false;
+    };
+    let provider_ok = providers.iter().any(|entry| {
+        entry
+            .as_str()
+            .and_then(|s| crate::providers::SupportedProvider::from_id(s).ok())
+            == Some(provider)
+    });
+    if !provider_ok {
+        return false;
+    }
+    let target_bots: Vec<&str> = install
+        .get("targetBotIds")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    match bot_id.map(str::trim).filter(|s| !s.is_empty()) {
+        None => target_bots.is_empty(),
+        Some(bid) => target_bots.is_empty() || target_bots.contains(&bid),
+    }
+}
+
+fn resolve_install_vault_secrets(
+    install: &Value,
+    vault: Option<&ServerVault>,
+) -> Option<BTreeMap<String, String>> {
+    let mut resolved = BTreeMap::new();
+    let Some(refs) = install.get("vaultRefs").and_then(Value::as_object) else {
+        return Some(resolved);
+    };
+    for (env_or_header, vref_val) in refs {
+        let vref = vref_val.as_str()?;
+        let secret_key = vref.strip_prefix("vault:")?;
+        let secret_val = vault.and_then(|v| v.get_secret(secret_key))?;
+        resolved.insert(env_or_header.clone(), secret_val.as_str().to_string());
+    }
+    Some(resolved)
+}
+
+fn collect_spec_string_map(
+    spec: &Value,
+    field: &str,
+    raw_keys: &mut Vec<String>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(map) = spec.get(field).and_then(Value::as_object) {
+        for (k, v) in map {
+            raw_keys.push(k.clone());
+            if let Some(s) = v.as_str() {
+                out.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn build_external_server_from_install(
+    install: &Value,
+    vault: Option<&ServerVault>,
+    seen_names: &mut BTreeSet<String>,
+    class_b_off: bool,
+) -> Option<crate::providers::ExternalMcpServer> {
+    let install_id = install
+        .get("installId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let display_name = install
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&install_id)
+        .to_string();
+    let risk_tier = match install.get("riskTier").and_then(Value::as_str) {
+        Some("read_only") => "read_only".to_string(),
+        _ => "mutating_requires_approval".to_string(),
+    };
+    let spec = install.get("specWithoutSecrets")?;
+    if validate_spec_safety(spec).is_err() {
+        return None;
+    }
+    let resolved_secrets = resolve_install_vault_secrets(install, vault)?;
+    let discovered_tools = install
+        .get("discoveredTools")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let discovered_tool_names: Vec<String> = discovered_tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let spec_type = spec
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| install.get("transport").and_then(Value::as_str))
+        .unwrap_or("stdio");
+    let server_name = derive_safe_external_server_name(&install_id, seen_names)?;
+    let mut raw_keys = Vec::new();
+
+    let (command_or_url, transport) = match spec_type {
+        "stdio" => {
+            let command = spec
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let args: Vec<String> = spec
+                .get("args")
+                .and_then(Value::as_array)?
+                .iter()
+                .map(|v| v.as_str().map(ToString::to_string))
+                .collect::<Option<Vec<String>>>()?;
+            let mut env: BTreeMap<String, String> =
+                collect_spec_string_map(spec, "env", &mut raw_keys)
+                    .into_iter()
+                    .filter(|(k, _)| !is_protected_external_env_key(k))
+                    .collect();
+            let mut secret_env_keys = Vec::new();
+            for (k, v) in resolved_secrets {
+                raw_keys.push(k.clone());
+                if !is_protected_external_env_key(&k) {
+                    secret_env_keys.push(k.clone());
+                    env.insert(k, v);
+                }
+            }
+            let cwd = spec
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            (
+                command.clone(),
+                crate::providers::ExternalMcpTransport::Stdio {
+                    command,
+                    args,
+                    env,
+                    secret_env_keys,
+                    cwd,
+                },
+            )
+        }
+        "http" | "streamable-http" | "sse" => {
+            let transport_kind = if spec_type == "sse" {
+                crate::providers::ExternalMcpHttpKind::Sse
+            } else {
+                crate::providers::ExternalMcpHttpKind::StreamableHttp
+            };
+            let raw_url = spec
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let parsed = validate_mcp_http_url(&raw_url).ok()?;
+            let mut headers = collect_spec_string_map(spec, "headers", &mut raw_keys);
+            let mut secret_header_keys = Vec::new();
+            for (k, v) in resolved_secrets {
+                raw_keys.push(k.clone());
+                if k.eq_ignore_ascii_case("authorization") {
+                    let formatted = if v.contains(' ') {
+                        v
+                    } else {
+                        format!("Bearer {v}")
+                    };
+                    secret_header_keys.push("Authorization".to_string());
+                    headers.insert("Authorization".to_string(), formatted);
+                } else {
+                    secret_header_keys.push(k.clone());
+                    headers.insert(k, v);
+                }
+            }
+            let header_pairs: Vec<(String, String)> = headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if validate_http_header_inputs(&parsed, &header_pairs).is_err() {
+                return None;
+            }
+            (
+                raw_url.clone(),
+                crate::providers::ExternalMcpTransport::Http {
+                    transport_kind,
+                    url: raw_url,
+                    headers,
+                    secret_header_keys,
+                },
+            )
+        }
+        _ => return None,
+    };
+
+    let preflight = crate::mcp_schema_compat::ExternalMcpPreflightInput {
+        server_name: &server_name,
+        command_or_url: &command_or_url,
+        env_or_header_keys: &raw_keys,
+        discovered_tools: &discovered_tools,
+    };
+    crate::mcp_schema_compat::preflight_external_mcp_server_with_class_b_off(
+        &preflight,
+        class_b_off,
+    )
+    .ok()?;
+    Some(crate::providers::ExternalMcpServer {
+        install_id,
+        server_name,
+        display_name,
+        risk_tier,
+        discovered_tool_names,
+        transport,
+    })
+}
+
+/// Filters Class A allowlisted (`enabled=1 && last_test_ok=1`) external `mcp_installs` for one turn.
+pub fn build_external_mcp_servers_from_installs_with_class_b_off(
+    installs: &[Value],
+    vault: Option<&ServerVault>,
+    provider: crate::providers::SupportedProvider,
+    isolation: crate::providers::IsolationScope,
+    permission: crate::providers::ResolvedPermission,
+    bot_id: Option<&str>,
+    class_b_off: bool,
+) -> Vec<crate::providers::ExternalMcpServer> {
+    if !permission.allows_external_mcp_installs(isolation) {
+        return Vec::new();
+    }
+    let mut seen_names = BTreeSet::new();
+    let mut out = Vec::new();
+    for install in installs {
+        let enabled = install
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let tested_ok = install
+            .get("lastTestOk")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !enabled || !tested_ok {
+            continue;
+        }
+        if !install_matches_target_allowlist(install, provider, bot_id) {
+            continue;
+        }
+        if let Some(srv) =
+            build_external_server_from_install(install, vault, &mut seen_names, class_b_off)
+        {
+            out.push(srv);
+        }
+    }
+    out
+}
+
+/// Turn scoping parameters for loading allowlisted external `mcp_installs`.
+#[derive(Clone, Copy, Debug)]
+pub struct ExternalMcpScope<'a> {
+    pub provider: crate::providers::SupportedProvider,
+    pub isolation: crate::providers::IsolationScope,
+    pub permission: crate::providers::ResolvedPermission,
+    pub bot_id: Option<&'a str>,
+}
+
+/// Filters and prepares Class A allowlisted external `mcp_installs` from SQLite + `ServerVault`.
+pub async fn maybe_prepare_external_mcp_installs(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    vault: Option<Arc<ServerVault>>,
+    provider: crate::providers::SupportedProvider,
+    isolation: crate::providers::IsolationScope,
+    permission: crate::providers::ResolvedPermission,
+    bot_id: Option<&str>,
+) -> Option<ActiveExternalMcpSession> {
+    maybe_prepare_external_mcp_installs_with_class_b_off(
+        db,
+        data_dir,
+        vault,
+        ExternalMcpScope {
+            provider,
+            isolation,
+            permission,
+            bot_id,
+        },
+        crate::mcp_schema_compat::is_class_b_off(),
+    )
+    .await
+}
+
+/// Filters and prepares allowlisted external `mcp_installs` with an explicit Class B off toggle.
+pub async fn maybe_prepare_external_mcp_installs_with_class_b_off(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    vault: Option<Arc<ServerVault>>,
+    scope: ExternalMcpScope<'_>,
+    class_b_off: bool,
+) -> Option<ActiveExternalMcpSession> {
+    if !scope
+        .permission
+        .allows_external_mcp_installs(scope.isolation)
+    {
+        return None;
+    }
+    let installs = crate::routes_batch1::run_db(db, |d| d.list_mcp_installs())
+        .await
+        .ok()?;
+    let servers = build_external_mcp_servers_from_installs_with_class_b_off(
+        &installs,
+        vault.as_deref(),
+        scope.provider,
+        scope.isolation,
+        scope.permission,
+        scope.bot_id,
+        class_b_off,
+    );
+    if servers.is_empty() {
+        return None;
+    }
+    let claude_config_guard = match scope.provider {
+        crate::providers::SupportedProvider::Claude => {
+            let mut servers_obj = Map::new();
+            for srv in &servers {
+                servers_obj.insert(srv.server_name.clone(), srv.claude_config_entry());
+            }
+            let payload = json!({ "mcpServers": Value::Object(servers_obj) });
+            Some(
+                crate::readonly_brief_mcp::TempMcpConfigFile::create_json_with_prefix(
+                    &data_dir.join("tmp"),
+                    EXTERNAL_MCP_FILE_PREFIX,
+                    &payload,
+                )
+                .ok()?,
+            )
+        }
+        crate::providers::SupportedProvider::Codex | crate::providers::SupportedProvider::Agy => {
+            None
+        }
+    };
+    let mcp_config_path = claude_config_guard
+        .as_ref()
+        .map(|guard| guard.path().to_path_buf());
+    Some(ActiveExternalMcpSession {
+        attachment: crate::providers::ExternalMcpAttachment {
+            servers,
+            mcp_config_path,
+        },
+        _claude_config_guard: claude_config_guard,
+    })
 }
 
 #[cfg(test)]

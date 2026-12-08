@@ -558,9 +558,6 @@ impl TempMcpConfigFile {
         url: &str,
         token: &str,
     ) -> std::io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
-        let file_name = format!("{file_prefix}-{}.json", Uuid::new_v4());
-        let path = dir.join(file_name);
         let payload = json!({
             "mcpServers": {
                 server_name: {
@@ -572,7 +569,19 @@ impl TempMcpConfigFile {
                 },
             },
         });
-        let bytes = serde_json::to_vec(&payload)
+        Self::create_json_with_prefix(dir, file_prefix, &payload)
+    }
+
+    /// Creates a `0600` temporary MCP config JSON file from an arbitrary JSON payload.
+    pub fn create_json_with_prefix(
+        dir: &Path,
+        file_prefix: &str,
+        payload: &Value,
+    ) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let file_name = format!("{file_prefix}-{}.json", Uuid::new_v4());
+        let path = dir.join(file_name);
+        let bytes = serde_json::to_vec(payload)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
 
         let mut opts = std::fs::OpenOptions::new();

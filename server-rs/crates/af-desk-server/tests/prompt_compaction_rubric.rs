@@ -60,6 +60,7 @@ fn claude_launch_args(
         readonly_mcp: None,
         session_work_items_mcp: None,
         skill_mcp: None,
+        external_mcp: None,
         attachments: &[],
         extra_readable_dirs: &[],
         cwd: None,

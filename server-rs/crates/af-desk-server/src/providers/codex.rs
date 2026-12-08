@@ -344,6 +344,151 @@ fn append_codex_stdio_mcp_server_args(
     ));
 }
 
+fn sanitize_codex_env_suffix(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(32));
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push((b as char).to_ascii_uppercase());
+        } else {
+            out.push('_');
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        "SERVER".to_string()
+    } else {
+        out
+    }
+}
+
+fn is_safe_codex_bare_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn append_codex_external_mcp_servers(
+    args: &mut Vec<String>,
+    env: &mut std::collections::BTreeMap<String, String>,
+    ext: &crate::providers::ExternalMcpAttachment,
+) {
+    for (idx, srv) in ext.servers.iter().enumerate() {
+        let server_name = &srv.server_name;
+        if !is_safe_codex_bare_key(server_name) {
+            continue;
+        }
+        match &srv.transport {
+            crate::providers::ExternalMcpTransport::Stdio {
+                command,
+                args: srv_args,
+                env: srv_env,
+                secret_env_keys,
+                ..
+            } => {
+                let quoted_cmd =
+                    serde_json::to_string(command).unwrap_or_else(|_| "\"\"".to_string());
+                args.push("-c".to_string());
+                args.push(format!("mcp_servers.{server_name}.command={quoted_cmd}"));
+                let args_toml =
+                    serde_json::to_string(srv_args).unwrap_or_else(|_| "[]".to_string());
+                args.push("-c".to_string());
+                args.push(format!("mcp_servers.{server_name}.args={args_toml}"));
+                let mut env_vars_to_forward = Vec::new();
+                for (k, v) in srv_env {
+                    let is_secret =
+                        secret_env_keys.iter().any(|sk| sk == k) || af_redact::is_sensitive_key(k);
+                    if is_secret {
+                        env.insert(k.clone(), v.clone());
+                        env_vars_to_forward.push(k.clone());
+                    } else if is_safe_codex_bare_key(k) {
+                        let quoted_v =
+                            serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string());
+                        args.push("-c".to_string());
+                        args.push(format!("mcp_servers.{server_name}.env.{k}={quoted_v}"));
+                    } else {
+                        env.insert(k.clone(), v.clone());
+                        env_vars_to_forward.push(k.clone());
+                    }
+                }
+                if !env_vars_to_forward.is_empty() {
+                    let vars_toml = serde_json::to_string(&env_vars_to_forward)
+                        .unwrap_or_else(|_| "[]".to_string());
+                    args.push("-c".to_string());
+                    args.push(format!("mcp_servers.{server_name}.env_vars={vars_toml}"));
+                }
+            }
+            crate::providers::ExternalMcpTransport::Http {
+                transport_kind,
+                url,
+                headers,
+                secret_header_keys,
+            } => {
+                if *transport_kind != crate::providers::ExternalMcpHttpKind::StreamableHttp {
+                    continue;
+                }
+                let quoted_url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
+                args.push("-c".to_string());
+                args.push(format!("mcp_servers.{server_name}.url={quoted_url}"));
+                let mut hdr_idx = 0usize;
+                for (hk, hv) in headers {
+                    let is_auth = hk.eq_ignore_ascii_case("authorization");
+                    if is_auth
+                        && let Some(token) = hv
+                            .strip_prefix("Bearer ")
+                            .or_else(|| hv.strip_prefix("bearer "))
+                    {
+                        let env_var = format!(
+                            "AFDESK_EXT_MCP_TOKEN_{idx}_{}",
+                            sanitize_codex_env_suffix(server_name)
+                        );
+                        env.insert(env_var.clone(), token.to_string());
+                        args.push("-c".to_string());
+                        args.push(format!(
+                            "mcp_servers.{server_name}.bearer_token_env_var=\"{env_var}\""
+                        ));
+                        continue;
+                    }
+                    let is_secret = is_auth
+                        || secret_header_keys.iter().any(|sk| sk == hk)
+                        || af_redact::is_sensitive_key(hk);
+                    let quoted_hk =
+                        serde_json::to_string(hk).unwrap_or_else(|_| "\"\"".to_string());
+                    if is_secret {
+                        let env_var = format!(
+                            "AFDESK_EXT_MCP_HDR_{idx}_{hdr_idx}_{}",
+                            sanitize_codex_env_suffix(hk)
+                        );
+                        hdr_idx += 1;
+                        env.insert(env_var.clone(), hv.clone());
+                        args.push("-c".to_string());
+                        args.push(format!(
+                            "mcp_servers.{server_name}.env_http_headers.{quoted_hk}=\"{env_var}\""
+                        ));
+                    } else {
+                        let quoted_hv =
+                            serde_json::to_string(hv).unwrap_or_else(|_| "\"\"".to_string());
+                        args.push("-c".to_string());
+                        args.push(format!(
+                            "mcp_servers.{server_name}.http_headers.{quoted_hk}={quoted_hv}"
+                        ));
+                    }
+                }
+            }
+        }
+        if !srv.discovered_tool_names.is_empty() {
+            let tools_toml = serde_json::to_string(&srv.discovered_tool_names)
+                .unwrap_or_else(|_| "[]".to_string());
+            args.push("-c".to_string());
+            args.push(format!(
+                "mcp_servers.{server_name}.enabled_tools={tools_toml}"
+            ));
+        }
+    }
+}
+
 impl TurnLauncher for CodexAdapter {
     fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport {
         let mut args = Vec::new();
@@ -452,6 +597,13 @@ impl TurnLauncher for CodexAdapter {
                         &sm.allowed_tool_names,
                     );
                 }
+                if request
+                    .permission
+                    .allows_external_mcp_installs(IsolationScope::Session)
+                    && let Some(ext) = &request.external_mcp
+                {
+                    append_codex_external_mcp_servers(&mut args, &mut env, ext);
+                }
             }
             IsolationScope::Bot => {
                 let mut trailing_separator = false;
@@ -494,6 +646,13 @@ impl TurnLauncher for CodexAdapter {
                         &sm.args,
                         &sm.allowed_tool_names,
                     );
+                }
+                if request
+                    .permission
+                    .allows_external_mcp_installs(IsolationScope::Bot)
+                    && let Some(ext) = &request.external_mcp
+                {
+                    append_codex_external_mcp_servers(&mut args, &mut env, ext);
                 }
                 if trailing_separator {
                     args.push("--".to_string());
@@ -1666,6 +1825,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             skill_mcp: None,
+            external_mcp: None,
             attachments: &[],
             extra_readable_dirs: std::slice::from_ref(&skills_dir),
             cwd: Some(ws_dir.as_path()),
@@ -1696,6 +1856,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             skill_mcp: None,
+            external_mcp: None,
             attachments: &[],
             extra_readable_dirs: std::slice::from_ref(&skills_dir),
             cwd: Some(ws_dir.as_path()),

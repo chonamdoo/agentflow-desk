@@ -964,6 +964,21 @@ impl ResolvedPermission {
             }
         }
     }
+
+    /// Returns `true` when this permission and isolation scope allow attaching enabled, tested external `mcp_installs`.
+    pub const fn allows_external_mcp_installs(self, isolation: IsolationScope) -> bool {
+        match isolation {
+            IsolationScope::AfWorker => false,
+            IsolationScope::Session | IsolationScope::Bot => {
+                !matches!(self.profile, ToolProfile::NoTools)
+                    && !matches!(
+                        self.policy,
+                        TurnPermissionPolicy::UnattendedReject | TurnPermissionPolicy::ReadOnly
+                    )
+                    && !self.unattended_non_full
+            }
+        }
+    }
 }
 
 /// Shared global + project `INSTRUCTIONS.md` loaded from disk (or built-in 10+8 baseline).
@@ -1218,6 +1233,249 @@ impl SkillMcpAttachment {
     }
 }
 
+/// HTTP transport flavor for an allowlisted external MCP marketplace install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalMcpHttpKind {
+    StreamableHttp,
+    Sse,
+}
+
+/// Transport configuration and redacted secret metadata for one allowlisted external MCP server.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ExternalMcpTransport {
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        secret_env_keys: Vec<String>,
+        cwd: Option<String>,
+    },
+    Http {
+        transport_kind: ExternalMcpHttpKind,
+        url: String,
+        headers: BTreeMap<String, String>,
+        secret_header_keys: Vec<String>,
+    },
+}
+
+fn redacted_kv_debug_map<'a>(
+    entries: &'a BTreeMap<String, String>,
+    secret_keys: &[String],
+    redact_auth_header: bool,
+) -> BTreeMap<&'a str, &'static str> {
+    entries
+        .keys()
+        .map(|k| {
+            let is_secret = secret_keys.iter().any(|sk| sk == k)
+                || af_redact::is_sensitive_key(k)
+                || (redact_auth_header && k.eq_ignore_ascii_case("authorization"));
+            (k.as_str(), if is_secret { "[REDACTED]" } else { "[VALUE]" })
+        })
+        .collect()
+}
+
+impl std::fmt::Debug for ExternalMcpTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stdio {
+                command,
+                args,
+                env,
+                secret_env_keys,
+                cwd,
+            } => f
+                .debug_struct("Stdio")
+                .field("command", command)
+                .field("args", args)
+                .field("env", &redacted_kv_debug_map(env, secret_env_keys, false))
+                .field("cwd", cwd)
+                .finish(),
+            Self::Http {
+                transport_kind,
+                url,
+                headers,
+                secret_header_keys,
+            } => f
+                .debug_struct("Http")
+                .field("transport_kind", transport_kind)
+                .field("url", url)
+                .field(
+                    "headers",
+                    &redacted_kv_debug_map(headers, secret_header_keys, true),
+                )
+                .finish(),
+        }
+    }
+}
+
+/// One allowlisted external MCP install attached to a provider turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalMcpServer {
+    pub install_id: String,
+    pub server_name: String,
+    pub display_name: String,
+    pub risk_tier: String,
+    pub discovered_tool_names: Vec<String>,
+    pub transport: ExternalMcpTransport,
+}
+
+impl ExternalMcpServer {
+    /// Returns `true` when this server is marked `read_only`.
+    pub fn is_read_only(&self) -> bool {
+        self.risk_tier == "read_only"
+    }
+
+    /// Returns the Claude `--mcp-config` server JSON entry.
+    pub fn claude_config_entry(&self) -> Value {
+        match &self.transport {
+            ExternalMcpTransport::Stdio {
+                command, args, env, ..
+            } => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".to_string(), Value::String("stdio".to_string()));
+                obj.insert("command".to_string(), Value::String(command.clone()));
+                obj.insert("args".to_string(), json!(args));
+                if !env.is_empty() {
+                    obj.insert("env".to_string(), json!(env));
+                }
+                Value::Object(obj)
+            }
+            ExternalMcpTransport::Http {
+                transport_kind,
+                url,
+                headers,
+                ..
+            } => {
+                let kind = match transport_kind {
+                    ExternalMcpHttpKind::StreamableHttp => "http",
+                    ExternalMcpHttpKind::Sse => "sse",
+                };
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".to_string(), Value::String(kind.to_string()));
+                obj.insert("url".to_string(), Value::String(url.clone()));
+                if !headers.is_empty() {
+                    obj.insert("headers".to_string(), json!(headers));
+                }
+                Value::Object(obj)
+            }
+        }
+    }
+
+    /// Returns the ACP `mcpServers` entry JSON object when supported by agent capabilities.
+    pub fn acp_server_entry(&self, http_supported: bool, sse_supported: bool) -> Option<Value> {
+        match &self.transport {
+            ExternalMcpTransport::Stdio {
+                command, args, env, ..
+            } => {
+                let env_list: Vec<Value> = env
+                    .iter()
+                    .map(|(k, v)| json!({ "name": k, "value": v }))
+                    .collect();
+                Some(json!({
+                    "name": self.server_name,
+                    "command": command,
+                    "args": args,
+                    "env": env_list,
+                }))
+            }
+            ExternalMcpTransport::Http {
+                transport_kind,
+                url,
+                headers,
+                ..
+            } => {
+                let (supported, kind) = match transport_kind {
+                    ExternalMcpHttpKind::StreamableHttp => (http_supported, "http"),
+                    ExternalMcpHttpKind::Sse => (sse_supported, "sse"),
+                };
+                if !supported {
+                    return None;
+                }
+                let header_list: Vec<Value> = headers
+                    .iter()
+                    .map(|(k, v)| json!({ "name": k, "value": v }))
+                    .collect();
+                Some(json!({
+                    "type": kind,
+                    "name": self.server_name,
+                    "url": url,
+                    "headers": header_list,
+                }))
+            }
+        }
+    }
+
+    /// Returns attribution metadata used by Class B AGY `INVALID_ARGUMENT` reporting.
+    pub fn attribution_hint(&self) -> crate::mcp_schema_compat::ExternalMcpAttributionHint {
+        crate::mcp_schema_compat::ExternalMcpAttributionHint {
+            server_name: self.server_name.clone(),
+            install_id: self.install_id.clone(),
+            display_name: self.display_name.clone(),
+            discovered_tool_names: self.discovered_tool_names.clone(),
+        }
+    }
+}
+
+/// Per-turn allowlisted external MCP marketplace servers loaded from `mcp_installs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalMcpAttachment {
+    pub servers: Vec<ExternalMcpServer>,
+    pub mcp_config_path: Option<PathBuf>,
+}
+
+impl ExternalMcpAttachment {
+    /// Returns ACP `(server_name, entry)` pairs permitted by agent `mcpCapabilities`.
+    pub fn acp_server_entries(
+        &self,
+        http_supported: bool,
+        sse_supported: bool,
+    ) -> Vec<(String, Value)> {
+        self.servers
+            .iter()
+            .filter_map(|srv| {
+                srv.acp_server_entry(http_supported, sse_supported)
+                    .map(|entry| (srv.server_name.clone(), entry))
+            })
+            .collect()
+    }
+
+    /// Returns Claude `--allowedTools` entries only for `read_only` external servers under `BotWorkspaceWrite`.
+    pub fn claude_bot_allowed_tools(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for srv in &self.servers {
+            if !srv.is_read_only() {
+                continue;
+            }
+            if srv.discovered_tool_names.is_empty() {
+                out.push(format!("mcp__{}", srv.server_name));
+            } else {
+                for tool in &srv.discovered_tool_names {
+                    out.push(format!("mcp__{}__{tool}", srv.server_name));
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns true when `(server_name, tool_name)` belongs to an attached `read_only` external server.
+    pub fn matches_readonly_tool(&self, server_name: &str, tool_name: &str) -> bool {
+        self.servers.iter().any(|srv| {
+            srv.is_read_only()
+                && srv.server_name == server_name
+                && (srv.discovered_tool_names.is_empty()
+                    || srv.discovered_tool_names.iter().any(|t| t == tool_name))
+        })
+    }
+
+    /// Returns attribution hints for every attached external server.
+    pub fn attribution_hints(&self) -> Vec<crate::mcp_schema_compat::ExternalMcpAttributionHint> {
+        self.servers
+            .iter()
+            .map(ExternalMcpServer::attribution_hint)
+            .collect()
+    }
+}
+
 /// Normalized turn launch request accepted by `TurnLauncher`.
 pub struct TurnRequest<'a> {
     pub prompt: &'a str,
@@ -1233,6 +1491,7 @@ pub struct TurnRequest<'a> {
     pub readonly_mcp: Option<ReadOnlyMcpAttachment>,
     pub session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
     pub skill_mcp: Option<SkillMcpAttachment>,
+    pub external_mcp: Option<ExternalMcpAttachment>,
     pub attachments: &'a [SavedChatAttachment],
     pub extra_readable_dirs: &'a [PathBuf],
     pub cwd: Option<&'a Path>,

@@ -2002,6 +2002,7 @@ pub fn try_build_bot_pass_invocation(
             readonly_mcp: None,
             session_work_items_mcp: None,
             skill_mcp: None,
+            external_mcp: None,
             attachments: &[],
             extra_readable_dirs: &[],
             cwd: None,
@@ -2809,7 +2810,7 @@ impl BotCliTurn {
             staged_ro_attachments.as_ref(),
             &mut owned_launch_extra_dirs,
         );
-        let (exec_transport, readonly_mcp_session, _skill_mcp_session) =
+        let (exec_transport, readonly_mcp_session, _skill_mcp_session, _external_mcp_session) =
             if let Ok(provider) = SupportedProvider::from_id(&self.provider) {
                 let session =
                     crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot_with_budget(
@@ -2832,6 +2833,17 @@ impl BotCliTurn {
                     } else {
                         None
                     };
+                let external_mcp_session =
+                    crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
+                        &self.db,
+                        &cancel_ctx.runtime.data_dir,
+                        cancel_ctx.runtime.state.vault(),
+                        provider,
+                        IsolationScope::Bot,
+                        effective_permission,
+                        Some(&self.bot_id),
+                    )
+                    .await;
                 let effective_instructions = match skill_mcp_session.as_ref() {
                     Some(active) if !active.compact_index_section.is_empty() => pass
                         .instructions
@@ -2855,6 +2867,9 @@ impl BotCliTurn {
                     skill_mcp: skill_mcp_session
                         .as_ref()
                         .map(|item| item.attachment.clone()),
+                    external_mcp: external_mcp_session
+                        .as_ref()
+                        .map(|item| item.attachment.clone()),
                     attachments: launch_attachments,
                     extra_readable_dirs: launch_extra_dirs,
                     cwd: Some(self.cli.cwd.as_path()),
@@ -2874,6 +2889,7 @@ impl BotCliTurn {
                     BotPassTransport::Official(transport),
                     session,
                     skill_mcp_session,
+                    external_mcp_session,
                 )
             } else if let Some(legacy) = LegacySubagentHarness::from_id(&self.provider) {
                 let mut spawn = legacy_readonly_subagent_invocation(
@@ -2902,6 +2918,7 @@ impl BotCliTurn {
                         spawn,
                         harness: legacy,
                     },
+                    None,
                     None,
                     None,
                 )
@@ -7440,6 +7457,7 @@ mod tests {
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 skill_mcp: None,
+                external_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
@@ -8498,6 +8516,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 skill_mcp: None,
+                external_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,

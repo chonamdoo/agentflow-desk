@@ -1217,6 +1217,15 @@ impl ClaudeAdapter {
                         &sm.allowed_tool_names,
                     );
                 }
+                if request
+                    .permission
+                    .allows_external_mcp_installs(IsolationScope::Session)
+                    && let Some(ext) = &request.external_mcp
+                    && let Some(config_path) = &ext.mcp_config_path
+                {
+                    args.push("--mcp-config".to_string());
+                    args.push(config_path.display().to_string());
+                }
             }
             IsolationScope::Bot => {
                 args.extend(
@@ -1246,6 +1255,18 @@ impl ClaudeAdapter {
                         &sm.server_name,
                         &sm.allowed_tool_names,
                     );
+                    attached_bot_mcp = true;
+                }
+                if request
+                    .permission
+                    .allows_external_mcp_installs(IsolationScope::Bot)
+                    && let Some(ext) = &request.external_mcp
+                    && let Some(config_path) = &ext.mcp_config_path
+                {
+                    args.push("--mcp-config".to_string());
+                    args.push(config_path.display().to_string());
+                    let bot_tools = ext.claude_bot_allowed_tools();
+                    append_claude_allowed_tools(&mut args, &bot_tools);
                     attached_bot_mcp = true;
                 }
                 if attached_bot_mcp {
@@ -2369,6 +2390,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             skill_mcp: None,
+            external_mcp: None,
             attachments: &[],
             extra_readable_dirs: &[],
             cwd: None,
@@ -2407,6 +2429,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             skill_mcp: None,
+            external_mcp: None,
             attachments: &[],
             extra_readable_dirs: &[],
             cwd: None,
@@ -2460,6 +2483,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             skill_mcp: None,
+            external_mcp: None,
             attachments: &[],
             extra_readable_dirs: std::slice::from_ref(&project_dir),
             cwd: Some(leader_dir.as_path()),
@@ -2543,6 +2567,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             skill_mcp: None,
+            external_mcp: None,
             attachments: &[],
             extra_readable_dirs: std::slice::from_ref(&canon_skills),
             cwd: Some(ws_dir.as_path()),
@@ -2594,6 +2619,7 @@ mod tests {
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 skill_mcp: None,
+                external_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: std::slice::from_ref(&canon_skills),
                 cwd: Some(ws_dir.as_path()),

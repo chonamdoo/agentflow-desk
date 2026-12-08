@@ -1808,6 +1808,16 @@ async fn run_room_cli_pass(
             Some(params.readonly_mcp_budget.clone()),
         )
         .await;
+    let external_mcp_session = crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
+        &params.runtime.db,
+        &params.runtime.data_dir,
+        params.runtime.state.vault(),
+        params.provider,
+        IsolationScope::Bot,
+        effective_permission,
+        Some(params.bot_id),
+    )
+    .await;
     let build_transport = |model_override: Option<&str>| {
         params.provider.try_launch(&TurnRequest {
             prompt: params.prompt,
@@ -1825,6 +1835,9 @@ async fn run_room_cli_pass(
                 .map(|session| session.attachment.clone()),
             session_work_items_mcp: None,
             skill_mcp: None,
+            external_mcp: external_mcp_session
+                .as_ref()
+                .map(|session| session.attachment.clone()),
             attachments: launch_attachments,
             extra_readable_dirs: launch_extra_dirs,
             cwd: Some(params.cli.cwd.as_path()),

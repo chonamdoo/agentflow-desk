@@ -1484,6 +1484,7 @@ pub fn try_build_cli_turn_invocation(
         readonly_mcp: None,
         session_work_items_mcp: None,
         skill_mcp: None,
+        external_mcp: None,
         attachments: &[],
         extra_readable_dirs: &[],
         cwd: None,
@@ -6554,6 +6555,17 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         } else {
             None
         };
+        let session_external_mcp =
+            crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
+                &db,
+                &data_dir,
+                state.vault(),
+                provider,
+                IsolationScope::Session,
+                permission,
+                None,
+            )
+            .await;
         let model_cache = state.model_discovery();
         let effective_session_model = crate::model_discovery::sanitize_stale_pinned_model(
             model_cache.as_deref(),
@@ -6602,6 +6614,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 .as_ref()
                 .map(|active| active.attachment.clone()),
             skill_mcp: session_skill_mcp
+                .as_ref()
+                .map(|active| active.attachment.clone()),
+            external_mcp: session_external_mcp
                 .as_ref()
                 .map(|active| active.attachment.clone()),
             attachments: &attachments,
@@ -6809,6 +6824,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 skill_mcp: session_skill_mcp
                     .as_ref()
                     .map(|active| active.attachment.clone()),
+                external_mcp: session_external_mcp
+                    .as_ref()
+                    .map(|active| active.attachment.clone()),
                 attachments: &attachments,
                 extra_readable_dirs: &extra_readable_dirs,
                 cwd: Some(cli.cwd.as_path()),
@@ -6906,6 +6924,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     .as_ref()
                     .map(|active| active.attachment.clone()),
                 skill_mcp: session_skill_mcp
+                    .as_ref()
+                    .map(|active| active.attachment.clone()),
+                external_mcp: session_external_mcp
                     .as_ref()
                     .map(|active| active.attachment.clone()),
                 attachments: &attachments,
@@ -7098,6 +7119,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     skill_mcp: session_skill_mcp
                         .as_ref()
                         .map(|active| active.attachment.clone()),
+                    external_mcp: session_external_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
                     attachments: &attachments,
                     extra_readable_dirs: &extra_readable_dirs,
                     cwd: Some(cli.cwd.as_path()),
@@ -7206,6 +7230,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     skill_mcp: session_skill_mcp
                         .as_ref()
                         .map(|active| active.attachment.clone()),
+                    external_mcp: session_external_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
                     attachments: &attachments,
                     extra_readable_dirs: &extra_readable_dirs,
                     cwd: Some(cli.cwd.as_path()),
@@ -7262,6 +7289,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         if let Some(active_mcp) = session_work_items_mcp {
             active_mcp.close().await;
         }
+        drop(session_external_mcp);
         let mut files =
             std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner())).finish(false);
         let Some(mut outcome) = maybe_outcome else {
@@ -8405,6 +8433,16 @@ async fn execute_session_failover_attempt(
     } else {
         None
     };
+    let backup_external_mcp = crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
+        ctx.db,
+        ctx.data_dir,
+        ctx.state.vault(),
+        ctx.provider,
+        IsolationScope::Session,
+        ctx.permission,
+        None,
+    )
+    .await;
     let transport = match ctx.provider.try_launch(&TurnRequest {
         prompt: &effective_prompt,
         resume_token: None,
@@ -8419,6 +8457,9 @@ async fn execute_session_failover_attempt(
         readonly_mcp: None,
         session_work_items_mcp: mcp.as_ref().map(|active| active.attachment.clone()),
         skill_mcp: backup_skill_mcp
+            .as_ref()
+            .map(|active| active.attachment.clone()),
+        external_mcp: backup_external_mcp
             .as_ref()
             .map(|active| active.attachment.clone()),
         attachments: ctx.attachments,
@@ -8519,6 +8560,7 @@ async fn execute_session_failover_attempt(
     if let Some(m) = mcp {
         m.close().await;
     }
+    drop(backup_external_mcp);
     let backup_files =
         std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner())).finish(false);
     let Some(attempt_out) = maybe_out else {
@@ -9914,6 +9956,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 skill_mcp: None,
+                external_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
@@ -10002,6 +10045,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 skill_mcp: None,
+                external_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
@@ -10141,6 +10185,7 @@ done
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 skill_mcp: None,
+                external_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
@@ -10263,6 +10308,7 @@ done
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 skill_mcp: None,
+                external_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
@@ -10317,6 +10363,7 @@ done
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 skill_mcp: None,
+                external_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
@@ -11179,6 +11226,7 @@ exit 0\n",
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 skill_mcp: None,
+                external_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
@@ -12093,6 +12141,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 skill_mcp: None,
+                external_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
@@ -12122,6 +12171,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 skill_mcp: None,
+                external_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd: None,
