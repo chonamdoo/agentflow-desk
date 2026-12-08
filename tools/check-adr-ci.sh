@@ -97,6 +97,7 @@ ADR_LINT_PKG="af-adr-lint"
 DESK_PROTOCOL_PKG="desk-protocol"
 DESK_SERVER_PKG="af-desk-server"
 CONFORMANCE_TEST_TARGET="provider_conformance"
+G1_WIRING_TEST_TARGET="g1_wiring_gate"
 ARCH_LINT_PKG="af-arch-lint"
 DESK_TOOLS_PKG="af-desk-tools"
 JOURNEY_RUNNER_PKG="af-journey-runner"
@@ -128,6 +129,7 @@ CI_STAGE_INVENTORY=(
   "8|provider_conformance|run_stage_8|provider_conformance test suite|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${CONFORMANCE_TEST_TARGET}"
   "9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|${SERVER_MANIFEST_REL}:${ARCH_LINT_PKG},${ARCH_RULES_REL}"
   "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${GENERATED_CONTRACTS_REL}"
+  "11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release)|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${G1_WIRING_TEST_TARGET}+${DESK_TOOLS_PKG}"
 )
 
 TOTAL_STAGES="${#CI_STAGE_INVENTORY[@]}"
@@ -166,7 +168,7 @@ run_stage_2() {
     exit 1
   fi
   local -a lint_args
-  lint_args=(--base "$BASE_REF" --check-manifests --check-design-tokens)
+  lint_args=(--base "$BASE_REF" --check-manifests --check-design-tokens --check-pending-zero)
   if [ "$ALLOW_LEGACY_TS" -eq 1 ]; then
     lint_args+=(--allow-legacy-ts)
   fi
@@ -334,6 +336,14 @@ run_stage_10() {
     printf '%s\n' "$untracked_contracts" >&2
     exit 1
   fi
+}
+
+run_stage_11() {
+  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --test "$G1_WIRING_TEST_TARGET"
+  cargo run --locked --manifest-path "$SERVER_MANIFEST" \
+    -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- settings-effect-gate --repo-root "$REPO_ROOT"
+  cargo run --locked --manifest-path "$SERVER_MANIFEST" \
+    -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- release-audit-gate --repo-root "$REPO_ROOT" --release
 }
 
 validate_ssot_inventory() {

@@ -15,46 +15,5 @@
       "testId": "cli_self_test_subcommand_exits_zero"
     }
   ],
-  "nonWorksItems": [
-    {
-      "gId": "G5-001",
-      "featureKey": "sessions.side_chat",
-      "status": "capability_gated",
-      "capabilityId": "sessions.side_chat",
-      "capabilityGateSource": "server-rs/crates/af-desk-server/src/capability/sessions.rs",
-      "reason": "ADR-0027 not_built server capability gate"
-    },
-    {
-      "gId": "G5-002",
-      "featureKey": "sessions.review",
-      "status": "capability_gated",
-      "capabilityId": "sessions.review",
-      "capabilityGateSource": "server-rs/crates/af-desk-server/src/capability/sessions.rs",
-      "reason": "ADR-0027 not_built server capability gate"
-    },
-    {
-      "gId": "G5-003",
-      "featureKey": "sessions.handoff",
-      "status": "capability_gated",
-      "capabilityId": "sessions.handoff",
-      "capabilityGateSource": "server-rs/crates/af-desk-server/src/capability/sessions.rs",
-      "reason": "ADR-0027 not_built server capability gate"
-    },
-    {
-      "gId": "G5-004",
-      "featureKey": "sessions.promote",
-      "status": "capability_gated",
-      "capabilityId": "sessions.promote",
-      "capabilityGateSource": "server-rs/crates/af-desk-server/src/capability/sessions.rs",
-      "reason": "ADR-0027 not_built server capability gate"
-    },
-    {
-      "gId": "G5-005",
-      "featureKey": "sessions.checkpoints",
-      "status": "capability_gated",
-      "capabilityId": "sessions.checkpoints",
-      "capabilityGateSource": "server-rs/crates/af-desk-server/src/capability/sessions.rs",
-      "reason": "ADR-0027 not_built server capability gate"
-    }
-  ]
+  "nonWorksItems": []
 }
