@@ -86,20 +86,74 @@ pub const CODEX_BOT_ISOLATION_ARGS: &[&str] = &[
     "--",
 ];
 
-pub const CODEX_SESSION_NOT_FOUND_SIGNATURES: &[&str] = &[];
+/// Class B deletable string-matching fallback for Codex missing-session detection.
+///
+/// Unship Trigger: remove when Codex CLI emits structured machine-readable `session_not_found` error codes.
+pub mod session_not_found_class_b {
+    /// Environment variable that disables Class B optional harnesses when set to `"1"`.
+    pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
 
-pub fn matches_codex_session_not_found_signature(
-    stdout: &str,
-    stderr: &str,
-    signatures: &[&str],
-) -> bool {
-    let stdout_trimmed = stdout.trim();
-    let stderr_trimmed = stderr.trim();
-    signatures.iter().any(|sig| {
-        let needle = sig.trim();
-        !needle.is_empty() && (stdout_trimmed == needle || stderr_trimmed == needle)
-    })
+    /// Normalized substring signatures emitted when a Codex resume target thread is missing or expired.
+    pub const CODEX_SESSION_NOT_FOUND_SIGNATURES: &[&str] = &[
+        "no rollout found for thread id",
+        "thread not found",
+        "session not found",
+        "rollout not found",
+    ];
+
+    /// Returns `true` when `AFDESK_B_OFF=1` disables the Class B string-matching fallback.
+    pub fn is_class_b_off_value(raw: Option<&str>) -> bool {
+        raw.is_some_and(|v| v.trim() == "1")
+    }
+
+    fn is_class_b_off() -> bool {
+        is_class_b_off_value(std::env::var(CLASS_B_OFF_ENV).ok().as_deref())
+    }
+
+    fn normalize_ascii_ws_lower(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        for word in raw.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            for ch in word.chars() {
+                out.push(ch.to_ascii_lowercase());
+            }
+        }
+        out
+    }
+
+    /// Evaluates Codex missing-session string signatures with an explicit Class B disable flag.
+    pub fn matches_with_class_b_flag(
+        stdout: &str,
+        stderr: &str,
+        signatures: &[&str],
+        class_b_disabled: bool,
+    ) -> bool {
+        if class_b_disabled {
+            return false;
+        }
+        let stdout_norm = normalize_ascii_ws_lower(stdout);
+        let stderr_norm = normalize_ascii_ws_lower(stderr);
+        signatures.iter().any(|sig| {
+            let needle = normalize_ascii_ws_lower(sig);
+            !needle.is_empty() && (stdout_norm.contains(&needle) || stderr_norm.contains(&needle))
+        })
+    }
+
+    /// Matches Codex missing-session error signatures unless `AFDESK_B_OFF=1` is set.
+    pub fn matches_codex_session_not_found_signature(
+        stdout: &str,
+        stderr: &str,
+        signatures: &[&str],
+    ) -> bool {
+        matches_with_class_b_flag(stdout, stderr, signatures, is_class_b_off())
+    }
 }
+
+pub use session_not_found_class_b::{
+    CODEX_SESSION_NOT_FOUND_SIGNATURES, matches_codex_session_not_found_signature,
+};
 
 /// Codex CLI permission plan resolved from `ResolvedPermission`.
 #[derive(Debug, Clone, PartialEq, Eq)]

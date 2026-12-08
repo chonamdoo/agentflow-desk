@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use af_desk_db::project_config::{diagnose_project_config, project_config_schema_summary};
 use af_desk_db::write::{new_uuid, sha256_lower_hex};
@@ -853,12 +854,15 @@ fn empty_project_detection() -> Value {
     })
 }
 
+const REMOTE_DEFAULT_BRANCH_TIMEOUT: Duration = Duration::from_secs(2);
+
 async fn run_git_trim(dir: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new("git");
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
     let out = cmd
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -871,6 +875,85 @@ async fn run_git_trim(dir: &Path, args: &[&str]) -> Option<String> {
     }
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if text.is_empty() { None } else { Some(text) }
+}
+
+fn parse_ls_remote_symref_head(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("ref:") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let ref_name = parts.next()?;
+        let target = parts.next()?;
+        if target == "HEAD"
+            && let Some(branch) = ref_name.strip_prefix("refs/heads/")
+            && !branch.is_empty()
+        {
+            return Some(branch.to_string());
+        }
+    }
+    None
+}
+
+async fn git_ref_exists(dir: &Path, full_ref: &str) -> bool {
+    run_git_trim(dir, &["rev-parse", "--verify", "--quiet", full_ref])
+        .await
+        .is_some()
+}
+
+async fn detect_default_branch(
+    folder: &Path,
+    has_origin_remote: bool,
+    current_branch: Option<&str>,
+    remote_timeout: Duration,
+) -> Option<String> {
+    if let Some(branch) = run_git_trim(
+        folder,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    )
+    .await
+    .and_then(|s| s.strip_prefix("origin/").map(ToString::to_string))
+    {
+        return Some(branch);
+    }
+
+    if has_origin_remote
+        && let Ok(Some(raw)) = tokio::time::timeout(
+            remote_timeout,
+            run_git_trim(folder, &["ls-remote", "--symref", "origin", "HEAD"]),
+        )
+        .await
+        && let Some(branch) = parse_ls_remote_symref_head(&raw)
+    {
+        return Some(branch);
+    }
+
+    for (full_ref, branch) in [
+        ("refs/remotes/origin/main", "main"),
+        ("refs/remotes/origin/master", "master"),
+        ("refs/heads/main", "main"),
+        ("refs/heads/master", "master"),
+    ] {
+        if git_ref_exists(folder, full_ref).await {
+            return Some(branch.to_string());
+        }
+    }
+
+    if let Some(local_default) = run_git_trim(
+        folder,
+        &["config", "--local", "--get", "init.defaultBranch"],
+    )
+    .await
+    {
+        return Some(local_default);
+    }
+
+    if let Some(branch) = current_branch {
+        return Some(branch.to_string());
+    }
+
+    run_git_trim(folder, &["config", "--get", "init.defaultBranch"]).await
 }
 
 fn strip_remote_credentials(url: &str) -> String {
@@ -937,13 +1020,13 @@ async fn detect_project_folder(folder: &Path) -> Value {
         remote_url = run_git_trim(folder, &["remote", "get-url", "origin"])
             .await
             .map(|u| strip_remote_credentials(&u));
-        default_branch = run_git_trim(
+        default_branch = detect_default_branch(
             folder,
-            &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            remote_url.is_some(),
+            current_branch.as_deref(),
+            REMOTE_DEFAULT_BRANCH_TIMEOUT,
         )
-        .await
-        .and_then(|s| s.strip_prefix("origin/").map(ToString::to_string))
-        .or_else(|| current_branch.clone());
+        .await;
         if let Some(ref remote) = remote_url {
             github = parse_github_repo_from_remote(remote, default_branch.as_deref());
         }
@@ -960,4 +1043,138 @@ async fn detect_project_folder(folder: &Path) -> Value {
         "packageManager": pkg_mgr,
         "suggestedSetupCommands": setup_cmds,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{detect_default_branch, detect_project_folder, parse_ls_remote_symref_head};
+    use std::path::Path;
+    use std::process::Command as StdCommand;
+    use std::time::{Duration, Instant};
+
+    fn git_sync(dir: &Path, args: &[&str]) {
+        let out = StdCommand::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn parses_ls_remote_symref_head_output() {
+        assert_eq!(
+            parse_ls_remote_symref_head("ref: refs/heads/main\tHEAD\nabc123\tHEAD\n"),
+            Some("main".to_string())
+        );
+        assert_eq!(
+            parse_ls_remote_symref_head("ref: refs/heads/release/2026  HEAD\n"),
+            Some("release/2026".to_string())
+        );
+        assert_eq!(parse_ls_remote_symref_head("abc123\tHEAD\n"), None);
+        assert_eq!(
+            parse_ls_remote_symref_head("ref: refs/tags/v1\tHEAD\n"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn detect_default_branch_uses_bounded_remote_when_origin_head_missing_and_falls_back_offline()
+     {
+        let root = std::env::temp_dir().join(format!(
+            "af-detect-default-branch-{}-{}",
+            std::process::id(),
+            crate::routes_batch2::projects_settings::new_uuid()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let bare = root.join("origin.git");
+        let work = root.join("work");
+        let local_only = root.join("local_only");
+        std::fs::create_dir_all(&bare).expect("mkdir bare");
+        std::fs::create_dir_all(&work).expect("mkdir work");
+        std::fs::create_dir_all(&local_only).expect("mkdir local_only");
+
+        git_sync(&bare, &["init", "--bare", "-b", "trunk"]);
+        git_sync(&work, &["init", "-b", "trunk"]);
+        git_sync(&work, &["config", "user.email", "test@example.com"]);
+        git_sync(&work, &["config", "user.name", "Test"]);
+        std::fs::write(work.join("README.md"), "hi\n").expect("write readme");
+        git_sync(&work, &["add", "README.md"]);
+        git_sync(&work, &["commit", "-m", "init"]);
+        git_sync(
+            &work,
+            &["remote", "add", "origin", bare.to_str().expect("bare path")],
+        );
+        git_sync(&work, &["push", "-u", "origin", "trunk"]);
+        git_sync(&work, &["checkout", "-b", "feat/branch"]);
+
+        let detected = detect_project_folder(&work).await;
+        assert_eq!(detected["defaultBranch"], "trunk");
+        assert_eq!(detected["currentBranch"], "feat/branch");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let slow_pack = root.join("slow-upload-pack.sh");
+            std::fs::write(&slow_pack, "#!/bin/sh\nsleep 5\n").expect("write slow script");
+            let mut perms = std::fs::metadata(&slow_pack).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&slow_pack, perms).expect("chmod");
+
+            git_sync(
+                &work,
+                &[
+                    "config",
+                    "remote.origin.uploadpack",
+                    slow_pack.to_str().expect("script path"),
+                ],
+            );
+            git_sync(&work, &["update-ref", "refs/remotes/origin/master", "HEAD"]);
+
+            let start = Instant::now();
+            let fallback =
+                detect_default_branch(&work, true, Some("feat/branch"), Duration::from_millis(80))
+                    .await;
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "timeout must bound slow ls-remote"
+            );
+            assert_eq!(fallback.as_deref(), Some("master"));
+        }
+
+        git_sync(&local_only, &["init", "-b", "main"]);
+        git_sync(&local_only, &["config", "user.email", "test@example.com"]);
+        git_sync(&local_only, &["config", "user.name", "Test"]);
+        std::fs::write(local_only.join("a.txt"), "1\n").expect("write");
+        git_sync(&local_only, &["add", "a.txt"]);
+        git_sync(&local_only, &["commit", "-m", "init"]);
+        git_sync(&local_only, &["checkout", "-b", "topic/work"]);
+
+        let local_det = detect_project_folder(&local_only).await;
+        assert_eq!(local_det["defaultBranch"], "main");
+        assert_eq!(local_det["currentBranch"], "topic/work");
+
+        let custom_only = root.join("custom_only");
+        std::fs::create_dir_all(&custom_only).expect("mkdir custom");
+        git_sync(&custom_only, &["init", "-b", "develop"]);
+        git_sync(&custom_only, &["config", "user.email", "test@example.com"]);
+        git_sync(&custom_only, &["config", "user.name", "Test"]);
+        git_sync(
+            &custom_only,
+            &["config", "--local", "init.defaultBranch", "stable"],
+        );
+        std::fs::write(custom_only.join("b.txt"), "2\n").expect("write");
+        git_sync(&custom_only, &["add", "b.txt"]);
+        git_sync(&custom_only, &["commit", "-m", "init"]);
+        git_sync(&custom_only, &["checkout", "-b", "feat/x"]);
+        let custom_det = detect_project_folder(&custom_only).await;
+        assert_eq!(custom_det["defaultBranch"], "stable");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

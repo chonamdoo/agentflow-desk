@@ -1099,8 +1099,10 @@ async fn b07_concurrent_turns_execute_strictly_in_user_seq_order_and_chain_resum
 
 #[test]
 fn b08_b09_b10_b12_b14_evidence_side_effects_tokens_and_retry_gate_contract() {
+    use af_desk_server::providers::codex::session_not_found_class_b;
+
     assert!(CLAUDE_SESSION_NOT_FOUND_SIGNATURES.is_empty());
-    assert!(CODEX_SESSION_NOT_FOUND_SIGNATURES.is_empty());
+    assert!(!CODEX_SESSION_NOT_FOUND_SIGNATURES.is_empty());
 
     assert_eq!(
         classify_one_shot_session_not_found_code(
@@ -1124,6 +1126,26 @@ fn b08_b09_b10_b12_b14_evidence_side_effects_tokens_and_retry_gate_contract() {
         ),
         None
     );
+    assert!(matches!(
+        classify_one_shot_session_not_found_code(
+            SupportedProvider::Codex,
+            "cli_exit_nonzero",
+            "",
+            "Error: thread/resume: thread/resume failed: no rollout found for thread id 00000000-0000-7000-8000-000000000000 (code -32600)",
+            true,
+            CODEX_SESSION_NOT_FOUND_SIGNATURES,
+        ),
+        Some(ProviderError::SessionNotFound {
+            provider: "codex",
+            ..
+        })
+    ));
+    assert!(!session_not_found_class_b::matches_with_class_b_flag(
+        "",
+        "Error: thread/resume: thread/resume failed: no rollout found for thread id 00000000-0000-7000-8000-000000000000 (code -32600)",
+        CODEX_SESSION_NOT_FOUND_SIGNATURES,
+        true,
+    ));
 
     let exact_sig = ["EXACT_SESSION_MISSING_CODE"];
     assert_eq!(
