@@ -733,6 +733,37 @@ fn path_is_within_root(target: &Path, root: &Path, base_cwd: &Path) -> bool {
     resolved == canon_root || resolved.starts_with(&canon_root)
 }
 
+fn path_has_protected_component(target: &Path, base_cwd: &Path) -> bool {
+    let touches_protected = |path: &Path, root: &Path| {
+        path.strip_prefix(root).is_ok_and(|rel| {
+            rel.components().any(|component| match component {
+                std::path::Component::Normal(name) => {
+                    crate::workspace_isolation::BOT_PROTECTED_PATH_NAMES
+                        .iter()
+                        .any(|protected| name.eq_ignore_ascii_case(protected))
+                }
+                std::path::Component::Prefix(_)
+                | std::path::Component::RootDir
+                | std::path::Component::CurDir
+                | std::path::Component::ParentDir => false,
+            })
+        })
+    };
+    let literal = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        base_cwd.join(target)
+    };
+    if touches_protected(&literal, base_cwd) {
+        return true;
+    }
+    let Ok(canon_base) = std::fs::canonicalize(base_cwd) else {
+        return false;
+    };
+    resolve_path_for_containment(target, base_cwd)
+        .is_some_and(|resolved| touches_protected(&resolved, &canon_base))
+}
+
 fn strip_file_uri_scheme_ci(raw: &str) -> Option<&str> {
     let prefix = raw.get(..7)?;
     if !prefix.eq_ignore_ascii_case("file://") {
@@ -958,9 +989,10 @@ pub fn permission_outcome_for_policy_with_context(
         let target_paths = extract_acp_tool_call_paths(tool_call);
         if BOT_WORKSPACE_WRITE_EDIT_KINDS.contains(&kind) {
             let all_contained = !target_paths.is_empty()
-                && target_paths
-                    .iter()
-                    .all(|target| path_is_within_root(target, base_cwd, base_cwd));
+                && target_paths.iter().all(|target| {
+                    path_is_within_root(target, base_cwd, base_cwd)
+                        && !path_has_protected_component(target, base_cwd)
+                });
             let kinds: &[&str] = if all_contained {
                 &ALLOW_ONCE_OR_REJECT_ONCE
             } else {
@@ -7332,6 +7364,103 @@ done
             }
         }));
         assert!(!caps_no.can_image_prompt);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bot_workspace_write_rejects_protected_names_in_every_path_form() {
+        let root = std::env::temp_dir().join(format!("agy-bww-protected-{}", uuid::Uuid::new_v4()));
+        let workspace = root.join("workspace");
+        let worktree = root.join("worktree");
+        for dir in [
+            workspace.join(".git/hooks"),
+            workspace.join(".agent-flow/profiles"),
+            workspace.join("sub/.git"),
+            workspace.join("src"),
+            workspace.join("notes"),
+            worktree.clone(),
+        ] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        std::fs::write(workspace.join(".git/config"), "[core]\n").expect("git config");
+        std::fs::write(workspace.join("sub/.git/config"), "[core]\n").expect("nested config");
+        std::fs::write(workspace.join("src/app.rs"), "fn main() {}\n").expect("app");
+        std::fs::write(
+            worktree.join(".git"),
+            "gitdir: /elsewhere/.git/worktrees/x\n",
+        )
+        .expect("worktree git file");
+        std::os::unix::fs::symlink(workspace.join(".git"), workspace.join("gitlink"))
+            .expect("symlink to .git");
+
+        let options = json!([
+            { "optionId": "allow", "kind": "allow_once" },
+            { "optionId": "reject", "kind": "reject_once" }
+        ]);
+        let outcome = |base: &Path, kind: &str, target: &str| -> String {
+            let req = json!({
+                "toolCall": {
+                    "toolCallId": "tc-protected",
+                    "kind": kind,
+                    "rawInput": { "path": target }
+                },
+                "options": options
+            });
+            permission_outcome_for_policy_with_context(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::BotWorkspaceWrite,
+                &req,
+                Some(base),
+                &[],
+                false,
+                false,
+            )["optionId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        let forms = |base: &Path, rel: &str| {
+            [
+                ("relative", rel.to_string()),
+                ("absolute", base.join(rel).display().to_string()),
+            ]
+        };
+
+        let protected: [(&Path, &str); 5] = [
+            (&workspace, ".git/hooks/x"),
+            (&workspace, ".agent-flow/profiles/x"),
+            (&workspace, "sub/.git/config"),
+            (&workspace, "gitlink/config"),
+            (&worktree, ".git"),
+        ];
+        for (base, rel) in protected {
+            for (form, target) in forms(base, rel) {
+                assert_eq!(
+                    outcome(base, "edit", &target),
+                    "reject",
+                    "{form} path {rel} must be rejected"
+                );
+            }
+        }
+        for kind in BOT_WORKSPACE_WRITE_EDIT_KINDS {
+            assert_eq!(
+                outcome(&workspace, kind, ".git/hooks/x"),
+                "reject",
+                "{kind}"
+            );
+        }
+
+        for rel in ["src/app.rs", ".github/workflow.yml", "notes/.gitignore"] {
+            for (form, target) in forms(&workspace, rel) {
+                assert_eq!(
+                    outcome(&workspace, "edit", &target),
+                    "allow",
+                    "{form} path {rel} is an ordinary file"
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -4,6 +4,10 @@ import { type E2eServer, startE2eServer } from "./support/server";
 const UNAVAILABLE_COPY =
   "이 프로바이더는 읽기 전용 실행을 지원하지 않아 이 봇의 1:1 대화를 시작할 수 없습니다. Claude나 Codex를 고르세요.";
 const READ_ONLY_MISMATCH_COPY = "이 봇의 1:1 대화는 설정과 달리 읽기 전용으로 동작합니다.";
+const REPO_TREE_COPY =
+  "프로젝트 저장소에 연결된 봇은 1:1 대화에서 읽기 전용으로 동작합니다. 저장소를 바꾸려면 코딩 작업으로 맡기세요.";
+const UNAVAILABLE_REPO_TREE_COPY =
+  "프로젝트 저장소에 연결된 봇은 1:1 대화를 읽기 전용으로만 실행하는데, 이 프로바이더는 읽기 전용 실행을 지원하지 않아 시작할 수 없습니다. Claude나 Codex로 바꾸세요.";
 
 let server: E2eServer;
 
@@ -122,6 +126,42 @@ test("the scope after a permission change comes from the update response", async
   await page.getByTestId("bot-write-mode-read_only").click();
   await expect(page.getByTestId("bot-write-scope-notice")).toHaveText(UNAVAILABLE_COPY);
   await expect(page.getByTestId("bot-write-scope-effective")).toContainText("사용할 수 없음");
+});
+
+async function createRepoProject(page: Page): Promise<string> {
+  const res = await page.request.fetch(`${server.url}/api/projects`, {
+    method: "POST",
+    headers: auth(),
+    data: { id: "proj-scope-repo", name: "proj-scope-repo", path: server.repo },
+  });
+  expect([201, 409]).toContain(res.status());
+  return "proj-scope-repo";
+}
+
+test("a Claude workspace-write bot linked to a project repository shows the repo-tree read-only notice", async ({
+  page,
+}) => {
+  const projectId = await createRepoProject(page);
+  const botId = await createBot(page, "Scope Repo Claude", "claude", "workspace_write", {
+    projectId,
+  });
+  await openPermissions(page, botId);
+  await expect(page.getByTestId("bot-write-mode-workspace_write")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(page.getByTestId("bot-write-scope-effective")).toContainText("읽기 전용");
+  await expect(page.getByTestId("bot-write-scope-notice")).toHaveText(REPO_TREE_COPY);
+});
+
+test("an AGY workspace-write bot linked to a project repository shows the repo-tree unavailable notice", async ({
+  page,
+}) => {
+  const projectId = await createRepoProject(page);
+  const botId = await createBot(page, "Scope Repo Agy", "agy", "workspace_write", { projectId });
+  await openPermissions(page, botId);
+  await expect(page.getByTestId("bot-write-scope-effective")).toContainText("사용할 수 없음");
+  await expect(page.getByTestId("bot-write-scope-notice")).toHaveText(UNAVAILABLE_REPO_TREE_COPY);
 });
 
 for (const theme of ["dark", "light"] as const) {

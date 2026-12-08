@@ -117,6 +117,8 @@ SERVER_TEST_TARGETS=(
 SERVER_LIB_TEST_FILTERS=(
   "resolve_bot_turn_permission"
   "resolved_permission_for_bot_turn"
+  "classify_bot_cwd"
+  "ensure_provider_supports_permission"
   "bot_workspace_write"
 )
 

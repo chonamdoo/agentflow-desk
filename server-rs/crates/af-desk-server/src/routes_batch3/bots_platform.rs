@@ -1798,23 +1798,32 @@ async fn check_bot_agy_read_only(
     let bid = bot_id.to_string();
     let prov = provider_override.map(ToString::to_string);
     match run_db(ctx.db, move |db| {
-        crate::bot_chat_runner::bot_agy_read_only_violation(db, &bid, prov.as_deref(), context)
+        crate::bot_chat_runner::bot_turn_provider_rejection(
+            db,
+            &bid,
+            prov.as_deref(),
+            context,
+            None,
+        )
     })
     .await
     {
-        Ok(true) => Err(crate::providers::agy_read_only_unavailable_response(
-            ctx.csp_host,
-            ctx.skip_csp,
-        )),
-        Ok(false) => Ok(()),
+        Ok(Some(err)) => Err(
+            crate::providers::agy_read_only_unavailable_response_with_message(
+                &err.message(),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+        ),
+        Ok(None) => Ok(()),
         Err(err) => Err(db_error_response(err, b1)),
     }
 }
 
-fn agy_ro_conflict() -> af_desk_db::DbError {
+fn agy_ro_conflict(err: &crate::providers::ProviderError) -> af_desk_db::DbError {
     af_desk_db::DbError::Conflict {
         code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-        message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+        message: err.message(),
     }
 }
 
@@ -1823,14 +1832,12 @@ fn ensure_room_agy_read_only_ok(
     members: Option<&[Value]>,
     mode: Option<&str>,
     coordinator_bot_id: Option<&str>,
-    reply_bot_id: Option<&str>,
-    explicit_bot_id: Option<&str>,
+    target: Option<(&str, bool)>,
     is_deep_drill: bool,
+    room_id: Option<&str>,
 ) -> Result<(), af_desk_db::DbError> {
-    let (check_id, check_targeted_single) = if let Some(bot_id) = reply_bot_id {
-        (Some(bot_id), true)
-    } else if let Some(bot_id) = explicit_bot_id {
-        (Some(bot_id), false)
+    let (check_id, check_targeted_single) = if let Some((bot_id, targeted)) = target {
+        (Some(bot_id), targeted)
     } else {
         let first = members.and_then(|arr| {
             if arr.len() == 1 {
@@ -1844,7 +1851,7 @@ fn ensure_room_agy_read_only_ok(
         (first, false)
     };
     if let Some(target_id) = check_id
-        && crate::bot_chat_runner::bot_agy_read_only_violation(
+        && let Some(err) = crate::bot_chat_runner::bot_turn_provider_rejection(
             db,
             target_id,
             None,
@@ -1852,13 +1859,14 @@ fn ensure_room_agy_read_only_ok(
                 targeted_single: check_targeted_single,
                 is_deep_drill,
             },
+            room_id,
         )?
     {
-        return Err(agy_ro_conflict());
+        return Err(agy_ro_conflict(&err));
     }
     if mode == Some("coordinator")
         && let Some(coord_id) = coordinator_bot_id
-        && crate::bot_chat_runner::bot_agy_read_only_violation(
+        && let Some(err) = crate::bot_chat_runner::bot_turn_provider_rejection(
             db,
             coord_id,
             None,
@@ -1866,9 +1874,10 @@ fn ensure_room_agy_read_only_ok(
                 targeted_single: false,
                 is_deep_drill: true,
             },
+            room_id,
         )?
     {
-        return Err(agy_ro_conflict());
+        return Err(agy_ro_conflict(&err));
     }
     Ok(())
 }
@@ -2324,8 +2333,8 @@ async fn handle_rooms_route(
                             body.get("mode").and_then(Value::as_str),
                             body.get("coordinatorBotId").and_then(Value::as_str),
                             None,
-                            None,
                             create_deep_drill,
+                            None,
                         )?;
                     }
                     db.create_or_upsert_p4_room(&body)
@@ -2365,10 +2374,11 @@ async fn handle_rooms_route(
                         }
                         json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp)
                     }
-                    Err(af_desk_db::DbError::Conflict { code, .. })
+                    Err(af_desk_db::DbError::Conflict { code, message })
                         if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                     {
-                        crate::providers::agy_read_only_unavailable_response(
+                        crate::providers::agy_read_only_unavailable_response_with_message(
+                            &message,
                             ctx.csp_host,
                             ctx.skip_csp,
                         )
@@ -2606,9 +2616,12 @@ async fn handle_rooms_route(
                             .map(Vec::as_slice),
                         room.get("mode").and_then(Value::as_str),
                         room.get("coordinatorBotId").and_then(Value::as_str),
-                        reply_bot_id.as_deref(),
-                        explicit_for_check.as_deref(),
+                        reply_bot_id
+                            .as_deref()
+                            .map(|id| (id, true))
+                            .or(explicit_for_check.as_deref().map(|id| (id, false))),
                         room_deep_drill,
+                        Some(&rid_for_db),
                     )?;
                 }
                 db.send_p4_room_message(&rid_for_db, &body)
@@ -2651,10 +2664,14 @@ async fn handle_rooms_route(
                     }
                     json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
                 }
-                Err(af_desk_db::DbError::Conflict { code, .. })
+                Err(af_desk_db::DbError::Conflict { code, message })
                     if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                 {
-                    crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
+                    crate::providers::agy_read_only_unavailable_response_with_message(
+                        &message,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
                 }
                 Err(err) => db_error_response(err, &b1),
             })
@@ -2724,9 +2741,9 @@ async fn handle_rooms_route(
                             .map(Vec::as_slice),
                         room_val.get("mode").and_then(Value::as_str),
                         room_val.get("coordinatorBotId").and_then(Value::as_str),
-                        None,
-                        explicit_for_adv.as_deref(),
+                        explicit_for_adv.as_deref().map(|id| (id, false)),
                         false,
+                        Some(&rid_check),
                     )?;
                     Ok(Some((snap, room_val)))
                 } else {
@@ -2778,13 +2795,16 @@ async fn handle_rooms_route(
                         Err(err) => db_error_response(err, &b1),
                     })
                 }
-                Err(af_desk_db::DbError::Conflict { code, .. })
+                Err(af_desk_db::DbError::Conflict { code, message })
                     if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                 {
-                    Some(crate::providers::agy_read_only_unavailable_response(
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ))
+                    Some(
+                        crate::providers::agy_read_only_unavailable_response_with_message(
+                            &message,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ),
+                    )
                 }
                 Err(err) => Some(db_error_response(err, &b1)),
             }
@@ -4896,7 +4916,7 @@ async fn handle_bot_subroute(
             let sel_prov_check = selection.as_ref().map(|s| s.provider.clone());
             let body_check = body.clone();
             match run_db(ctx.db, move |db| {
-                crate::bot_chat_runner::bot_agy_direct_message_violation(
+                crate::bot_chat_runner::bot_direct_message_provider_rejection(
                     db,
                     &bid_check,
                     sel_prov_check.as_deref(),
@@ -4905,13 +4925,16 @@ async fn handle_bot_subroute(
             })
             .await
             {
-                Ok(true) => {
-                    return Some(crate::providers::agy_read_only_unavailable_response(
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
+                Ok(Some(err)) => {
+                    return Some(
+                        crate::providers::agy_read_only_unavailable_response_with_message(
+                            &err.message(),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ),
+                    );
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(err) => return Some(db_error_response(err, &b1)),
             }
             let effort_override = if selection.is_none()
@@ -6080,16 +6103,14 @@ async fn handle_bot_subroute(
             };
             let bid = bot_id.clone();
             let res = run_db(ctx.db, move |db| {
-                if crate::bot_chat_runner::bot_agy_read_only_violation(
+                if let Some(err) = crate::bot_chat_runner::bot_turn_provider_rejection(
                     db,
                     &bid,
                     None,
                     crate::providers::BotTurnContext::Routine,
+                    None,
                 )? {
-                    return Err(af_desk_db::DbError::Conflict {
-                        code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                        message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
-                    });
+                    return Err(agy_ro_conflict(&err));
                 }
                 db.create_bot_routine(&bid, &body)
             })
@@ -6104,10 +6125,14 @@ async fn handle_bot_subroute(
                         ctx.skip_csp,
                     )
                 }
-                Err(af_desk_db::DbError::Conflict { code, .. })
+                Err(af_desk_db::DbError::Conflict { code, message })
                     if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                 {
-                    crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
+                    crate::providers::agy_read_only_unavailable_response_with_message(
+                        &message,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
                 }
                 Err(err) => db_error_response(err, &b1),
             });

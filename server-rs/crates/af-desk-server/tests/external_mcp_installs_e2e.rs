@@ -398,6 +398,7 @@ done
             profile: ToolProfile::ReadOnlyExplorer,
             write_mode: BotWriteMode::WorkspaceWrite,
             context: BotTurnContext::Direct,
+            cwd_kind: af_desk_server::workspace_isolation::BotCwdKind::Isolated,
         },
     )
     .permission;
@@ -562,6 +563,7 @@ done
                     profile: ToolProfile::ReadOnlyExplorer,
                     write_mode: BotWriteMode::WorkspaceWrite,
                     context: BotTurnContext::Routine,
+                    cwd_kind: af_desk_server::workspace_isolation::BotCwdKind::Isolated,
                 },
             )
             .permission,
