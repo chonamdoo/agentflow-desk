@@ -1,28 +1,56 @@
 == 모델 16: 위임 종결(승인 소비, request-id, estop, 세 조건, 영수증 봉인) ==
-설계(모든 장치 켬)                                  상태     1004  전이      3288  반례 0
+설계(estop epoch 비교 포함)                        상태    19172  전이     75038  반례 0
+-- 설계 발견: 계약 문구 그대로(estop은 깃발만 재확인)는 E3 반례가 나온다(design-change 에스컬레이션)
+계약 문구 그대로(epoch 비교 없음)                       상태    30092  전이    129306  반례: E3
+    기대 성질 E3: 나옴
 -- 변이: 지정한 성질의 반례가 나와야 한다
-drop_cond_board 조건 1(board·summary) 빠짐       상태     1020  전이      3356  반례: V1
+drop_cond_board 조건 1(board·summary) 빠짐       상태    19852  전이     77702  반례: V1
     기대 성질 V1: 나옴
-drop_cond_run_done 조건 2(run.done 줄) 빠짐       상태     1036  전이      3420  반례: V1, V2
+drop_cond_run_done 조건 2(run.done 줄) 빠짐       상태    19852  전이     77974  반례: V1, V2
     기대 성질 V1: 나옴
-drop_cond_tamper 조건 3(변조 판정) 빠짐              상태      884  전이      2890  반례: T1, V1
-    기대 성질 V1,T1: 나옴
-done_without_run_done_hash 해시 없이 종결 허용       상태     1004  전이      3312  반례: V2
+drop_cond_tamper 조건 3(변조 판정) 빠짐              상태    18492  전이     72918  반례: T1
+    기대 성질 T1: 나옴
+    나오면 안 되는 성질 V1: 안 나옴
+done_without_run_done_hash 해시 없이 종결 허용       상태    19172  전이     75310  반례: V2
     기대 성질 V2: 나옴
     나오면 안 되는 성질 V1: 안 나옴
-approval_reuse 승인 CAS의 1회 소비 끔               상태     1604  전이      5868  반례: A1
+approval_reuse 승인 CAS의 1회 소비 끔               상태    29700  전이    126836  반례: A1
     기대 성질 A1: 나옴
-submit_after_estop 영속 뒤 estop 재확인 끔          상태     1796  전이      6876  반례: E1
+skip_binding_check 승인의 run·step·payload·epoch 결속 검사 끔 상태    38120  전이    168184  반례: A1
+    기대 성질 A1: 나옴
+submit_without_approval 승인 소비 없이 제출          상태    76016  전이    430268  반례: A1
+    기대 성질 A1: 나옴
+submit_after_estop 영속 뒤 estop 재확인 끔          상태    21340  전이     85852  반례: E1
     기대 성질 E1: 나옴
-fresh_request_id_on_retry 재시도마다 새 request-id 상태     2596  전이      9717  반례: S1
+submit_without_host_id 호스트 id 없이 af start    상태    37600  전이    166492  반례: H1
+    기대 성질 H1: 나옴
+fail_claims_not_called af start 뒤 재제출 실패를 '부르지 않음'으로 적음 상태    20600  전이     82314  반례: O1, O2
+    기대 성질 O2: 나옴
+no_request_id_persist request-id를 영속하지 않고 af start 상태    19172  전이     93466  반례: P1
+    기대 성질 P1: 나옴
+fresh_request_id_on_retry 재시도마다 새 request-id 상태    53104  전이    251736  반례: S1
     기대 성질 S1: 나옴
-reseal_terminal 끝 상태에서도 폴러가 다시 봉인            상태     1388  전이      4908  반례: R1
+reseal_terminal 완료된 행을 폴러가 다시 봉인             상태    19444  전이     76286  반례: R2
+    기대 성질 R2: 나옴
+    나오면 안 되는 성질 R1: 안 나옴
+overwrite_terminal 실패·취소된 행을 폴러가 덮어씀         상태    24884  전이    100110  반례: R1
     기대 성질 R1: 나옴
-estop_aborts_af estop이 af run에 중단을 보냄        상태     1076  전이      3434  반례: E2
+estop_aborts_af estop이 사용자 취소 경로로 af run을 중단 상태    18944  전이     65390  반례: E2
     기대 성질 E2: 나옴
-reconcile_unchecked 조정 때 조건 확인 끔             상태     1044  전이      3474  반례: T1, V1
-    기대 성질 V1: 나옴
-override_any_rule 소유자 예외가 모든 규칙에 통함          상태     1076  전이      3562  반례: T1, V1
+poll_ignores_estop 폴러가 estop 중에도 종결          상태    21860  전이     86686  반례: E4
+    기대 성질 E4: 나옴
+poller_ignores_condition_false 조건이 영구 거짓인데 실패로 끝내지 않음 상태    18356  전이     72350  반례: L1
+    기대 성질 L1: 나옴
+    나오면 안 되는 성질 V1: 안 나옴
+separate_cas_and_persist 승인 CAS와 위임 행 영속이 서로 다른 트랜잭션 상태    19376  전이     75690  반례: L1
+    기대 성질 L1: 나옴
+    나오면 안 되는 성질 A1: 안 나옴
+cancel_abort_unrecorded 취소 뒤 af abort 실패를 기록하지 않음 상태    16724  전이     68102  반례: O1
+    기대 성질 O1: 나옴
+override_any_rule 소유자 예외가 모든 규칙에 통함          상태    19852  전이     78110  반례: T1
     기대 성질 T1: 나옴
-변이 검출: 11 / 11
+reuse_consumed_exception 소비된 소유자 예외를 다시 소비   상태    19580  전이     76858  반례: T1
+    기대 성질 T1: 나옴
+변이 검출: 21 / 21
+성질별 반례가 나온 설정이 있는 성질: 16 / 16
 결과: 기대대로
