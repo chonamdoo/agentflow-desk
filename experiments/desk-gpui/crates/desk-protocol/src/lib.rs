@@ -87,6 +87,7 @@ pub use af_ops::{
     parse_v1_registration_refusal, project_busy_error_message_ko, validate_composition_id,
     validate_project_id,
 };
+pub use af_protocol::bots::{BotDirectWriteScope, BotEffectiveWriteScope, BotWriteScopeReason};
 pub use agent_config::{
     AgentConfigDiffResponse, AgentConfigFileContent, AgentConfigFileDescriptor,
     AgentConfigFilesResponse, AgentConfigHooksResponse, AgentConfigMcpResponse,
@@ -129,17 +130,19 @@ pub use bots::{
     BotTemplatePreviewResponse, BotTemplateTrigger, BotTemplatesResponse, BotToneFile,
     BotUsageSummary, BotVaultCredentialRef, BotsStatus, CommitPackInstallRequest,
     CommitPackInstallResponse, CreateBotRequest, CreateBotRoutineRequest,
-    CreateInstallApprovalRequest, ForcedInstallDefaults, ImportBotSkillZipRequest,
-    ImportBotSkillZipResponse, ImportBundleFile, InstallApprovalApproveResponse,
-    InstallApprovalCreateResponse, InstallApprovalRecord, InstallIntentPreview, InstallLossReport,
-    InstallPackPreviewPayload, InstallPreviewFinding, McpSlotMapping, PatchBotRoutineRequest,
-    RemoveBotToneResponse, RoutineQuietHours, SplitAgentPreview, ToolOutputBlobResponse,
-    UnpinBotSkillResponse, UploadBotToneRequest, UploadBotToneResult, is_final_phase,
-    merge_bot_chat_messages_preserving_revision, should_replace_bot_message,
+    CreateInstallApprovalRequest, EffectiveWriteScopeView, ForcedInstallDefaults,
+    ImportBotSkillZipRequest, ImportBotSkillZipResponse, ImportBundleFile,
+    InstallApprovalApproveResponse, InstallApprovalCreateResponse, InstallApprovalRecord,
+    InstallIntentPreview, InstallLossReport, InstallPackPreviewPayload, InstallPreviewFinding,
+    McpSlotMapping, PatchBotRoutineRequest, RemoveBotToneResponse, RoutineQuietHours,
+    SplitAgentPreview, ToolOutputBlobResponse, UnpinBotSkillResponse, UploadBotToneRequest,
+    UploadBotToneResult, is_final_phase, merge_bot_chat_messages_preserving_revision,
+    should_replace_bot_message,
 };
 pub use client::{
     DeskClient, FactorySettings, SelfImprovementLesson, SelfImprovementProjectState,
     SelfImprovementProposal, SelfImprovementProposalExport, SelfImprovementSettings,
+    SessionTranscriptExport,
 };
 pub use computer::{
     ActiveComputerSessionDto, BotComputerEventStream, BotComputerStreamEvent,
@@ -242,13 +245,13 @@ pub use ops_studios::{
     AutomationExportBundle, AutomationRecord, AutomationRunRecord, CreateAutomationRequest,
     FactoryAdmitRequest, FactoryAutonomyMode, FactoryDigestRecord, FactoryItemRecord,
     FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState, FactoryScorecard,
-    FactoryWorkerStatus, GitCommitRequest, GitCommitResponse, GitPushRequest, GitPushResponse,
-    GithubConnectionStatus, GithubIssueRecord, GithubIssuesResponse, GithubPrRecord,
-    GithubPrsResponse, GithubSyncStatusRecord, IncidentActionResponse, IncidentRecordEntry,
-    IncidentsStoreResponse, MergeGithubPrResponse, ProjectAutomationSettings,
-    ProjectVisionResponse, RunAutomationOutcome, ScorecardParticipantRow, StartThinkSessionRequest,
-    StudioDeliverableRecord, StudioRecipeRecord, StudioRecord, UpdateAutomationRequest,
-    UpsertGithubIssueRequest,
+    FactoryScorecardStageDuration, FactoryWorkerStatus, GitCommitRequest, GitCommitResponse,
+    GitPushRequest, GitPushResponse, GithubConnectionStatus, GithubIssueRecord,
+    GithubIssuesResponse, GithubPrRecord, GithubPrsResponse, GithubSyncStatusRecord,
+    IncidentActionResponse, IncidentRecordEntry, IncidentsStoreResponse, MergeGithubPrResponse,
+    ProjectAutomationSettings, ProjectVisionResponse, RunAutomationOutcome,
+    ScorecardParticipantRow, StartThinkSessionRequest, StudioDeliverableRecord, StudioRecipeRecord,
+    StudioRecord, UpdateAutomationRequest, UpsertGithubIssueRequest,
 };
 pub use provider_accounts::{
     AccountAuthState, AccountLoginCommandResponse, AccountQuotaSnapshot, AutoFailoverScopes,

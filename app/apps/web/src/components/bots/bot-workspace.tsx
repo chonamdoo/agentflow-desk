@@ -115,6 +115,11 @@ import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
 import type { RoutineScheduleMode, WorkflowDefinitionRecordWeb } from "./bot-templates-api";
 import { fetchWorkBoardSnapshot } from "./bot-templates-api";
 import {
+  type BotEffectiveWriteScopeView,
+  describeWriteScope,
+  WRITE_SCOPE_ROW_LABEL,
+} from "./bot-write-scope";
+import {
   type BotChatMessageRow,
   type BotGenUiBlockRow,
   type BotRoomMessageRow,
@@ -180,6 +185,7 @@ export interface BotRosterItem {
   status: "idle" | "thinking" | "browsing" | "waiting" | "delegating" | "paused";
   autonomyLevel: 0 | 1 | 2 | 3;
   writeMode?: BotWriteMode;
+  effectiveWriteScope?: BotEffectiveWriteScopeView;
   soulSha256: string;
   modelLabel: string;
   harnessLabel: string;
@@ -583,7 +589,7 @@ const BOT_WRITE_MODES: ReadonlyArray<{
   {
     mode: "workspace_write",
     title: "작업 폴더 수정",
-    description: "연결된 프로젝트나 전용 작업 폴더 안에서 파일을 만들고 수정합니다.",
+    description: "전용 작업 폴더 안에서 파일을 만들고 수정합니다. 프로젝트 저장소 안에서는 읽기 전용입니다.",
   },
 ];
 
@@ -1357,6 +1363,8 @@ export function BotWorkspace({
         ? activeBot.writeMode
         : (optimisticWriteModeByBotId[activeBot.botId] ?? activeBot.writeMode)) ?? "read_only")
     : "read_only";
+
+  const writeScopeLine = describeWriteScope(activeBot?.effectiveWriteScope);
 
   const handleSelectWriteMode = useCallback(
     (botId: string, writeMode: BotWriteMode) => {
@@ -4702,6 +4710,7 @@ export function BotWorkspace({
                           data-testid={`bot-write-mode-${option.mode}`}
                           disabled={estopActive || bootHold}
                           aria-pressed={active}
+                          aria-describedby="bot-write-scope-status"
                           onClick={() => handleSelectWriteMode(activeBot.botId, option.mode)}
                           className={`rounded-[7px] px-2 py-1.5 text-center text-[11px] font-semibold transition-colors ${
                             active
@@ -4717,6 +4726,32 @@ export function BotWorkspace({
                   <p className="text-[10.5px] leading-[1.4] text-muted-foreground">
                     {BOT_WRITE_MODES.find((item) => item.mode === activeBotWriteMode)?.description}
                   </p>
+                  <div
+                    id="bot-write-scope-status"
+                    data-testid="bot-write-scope-status"
+                    role="status"
+                    className="flex flex-col"
+                  >
+                    {writeScopeLine ? (
+                      <div
+                        data-testid="bot-write-scope-effective"
+                        className="flex items-baseline justify-between gap-2 text-[11px]"
+                      >
+                        <span className="text-muted-foreground">{WRITE_SCOPE_ROW_LABEL}</span>
+                        <span className="font-semibold text-foreground">
+                          {writeScopeLine.label}
+                        </span>
+                      </div>
+                    ) : null}
+                    {writeScopeLine?.notice ? (
+                      <p
+                        data-testid="bot-write-scope-notice"
+                        className="mt-1 text-[10.5px] leading-[1.4] text-foreground"
+                      >
+                        {writeScopeLine.notice}
+                      </p>
+                    ) : null}
+                  </div>
                 </div>
 
                 <div className={`${AF_SURFACE_WELL} flex flex-col gap-2.5 p-3`}>

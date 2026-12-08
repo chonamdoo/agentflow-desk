@@ -1558,6 +1558,30 @@ pub fn analyze_vision_markdown(markdown: &str) -> VisionSectionSummary {
     summary
 }
 
+pub fn format_factory_duration_ms(ms: i64) -> String {
+    let clamped = ms.max(0);
+    if clamped < 1000 {
+        return format!("{clamped}ms");
+    }
+    let total_secs = clamped / 1000;
+    if total_secs < 60 {
+        let tenths = (clamped % 1000) / 100;
+        return if total_secs < 10 && tenths > 0 {
+            format!("{total_secs}.{tenths}s")
+        } else {
+            format!("{total_secs}s")
+        };
+    }
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    if mins < 60 {
+        return format!("{mins}m {secs}s");
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    format!("{hours}h {rem_mins}m")
+}
+
 pub fn factory_stage_badge(stage: &str) -> (&'static str, StatusTone) {
     match stage.trim().to_ascii_lowercase().as_str() {
         "queued" => ("대기 중", StatusTone::Idle),
@@ -3449,6 +3473,108 @@ impl FactoryIncidentsPane {
         self.probe_children("fi-kpi-strip", scorecard_row)
     }
 
+    pub(crate) fn render_stage_duration_report(
+        &self,
+        palette: &'static ThemePalette,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let durations = self
+            .scorecard
+            .as_ref()
+            .map(|s| s.stage_durations.as_slice())?;
+        if durations.is_empty() {
+            return None;
+        }
+        let max_median = durations
+            .iter()
+            .map(|entry| entry.median_duration_ms.max(0))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let mut rows = div().w_full().flex().flex_col().gap(px(space::S2U));
+        for entry in durations {
+            let (stage_label, tone) = factory_stage_badge(&entry.stage);
+            let ratio =
+                ((entry.median_duration_ms.max(0) as f32) / (max_median as f32)).clamp(0.06, 1.0);
+            let (fg_color, _, _) = palette.badge_colors(tone);
+            rows = rows.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1U))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S2U))
+                                    .child(status_pill(palette, "•", stage_label, tone))
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg3))
+                                            .child(format!("{}건", entry.item_count)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg2))
+                                    .child(format!(
+                                        "중앙 {} · 평균 {} · 최대 {}",
+                                        format_factory_duration_ms(entry.median_duration_ms),
+                                        format_factory_duration_ms(entry.avg_duration_ms),
+                                        format_factory_duration_ms(entry.max_duration_ms),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(space::S1U))
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.s2))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(ratio))
+                                    .rounded(px(radius::PILL))
+                                    .bg(fg_color),
+                            ),
+                    ),
+            );
+        }
+        Some(
+            div()
+                .id("fi-stage-duration-report")
+                .w_full()
+                .p(px(space::S3_5U))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.surface_card))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .flex()
+                .flex_col()
+                .gap(px(space::S2_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child("단계별 소요 시간 리포트"),
+                )
+                .child(rows),
+        )
+    }
+
     pub(crate) fn render_vision_checklist_card_header(
         title: &'static str,
         ok: bool,
@@ -4155,6 +4281,9 @@ impl FactoryIncidentsPane {
         );
 
         col = col.child(self.render_kpi_strip(palette));
+        if let Some(report) = self.render_stage_duration_report(palette) {
+            col = col.child(report);
+        }
 
         col = col.child(
             div()
@@ -7073,5 +7202,34 @@ mod tests {
         assert!(summary.summary_text.contains("완료 1건"));
         assert!(summary.summary_text.contains("진행·대기 1건"));
         assert!(summary.summary_text.contains("제외·실패 1건"));
+    }
+
+    #[test]
+    fn stage_duration_formatter_and_scorecard_deserialization() {
+        assert_eq!(super::format_factory_duration_ms(450), "450ms");
+        assert_eq!(super::format_factory_duration_ms(4200), "4.2s");
+        assert_eq!(super::format_factory_duration_ms(95_000), "1m 35s");
+        assert_eq!(super::format_factory_duration_ms(3_900_000), "1h 5m");
+
+        let parsed: desk_protocol::FactoryScorecard = serde_json::from_value(serde_json::json!({
+            "projectId": "p1",
+            "days": 30,
+            "finished": 2,
+            "merged": 2,
+            "stageDurations": [
+                {
+                    "stage": "building",
+                    "itemCount": 2,
+                    "totalDurationMs": 120000,
+                    "avgDurationMs": 60000,
+                    "medianDurationMs": 60000,
+                    "maxDurationMs": 90000
+                }
+            ]
+        }))
+        .expect("parse scorecard");
+        assert_eq!(parsed.stage_durations.len(), 1);
+        assert_eq!(parsed.stage_durations[0].stage, "building");
+        assert_eq!(parsed.stage_durations[0].median_duration_ms, 60_000);
     }
 }

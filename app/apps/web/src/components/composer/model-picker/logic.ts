@@ -1,6 +1,7 @@
 import type {
   ModelInfo,
   ModelRef,
+  ProviderAccountWithStatus,
   ProviderInfo,
   ReasoningEffort,
   SetupCheck,
@@ -199,6 +200,95 @@ export function providerAvailability(
         ? TOO_OLD
         : "Not ready";
   return { ready: false, reason, detail: check.message, command: check.fix?.command ?? null };
+}
+
+export type ProviderConnectionTarget = "setup" | "providers";
+
+export interface ProviderConnectionNotice {
+  reason: string;
+  detail: string | null;
+  command: string | null;
+  primaryAction: { label: string; target: ProviderConnectionTarget };
+  secondaryAction?: { label: string; target: ProviderConnectionTarget };
+}
+
+function accountAuthIssueReason(
+  authState: ProviderAccountWithStatus["status"]["authState"],
+): string {
+  switch (authState) {
+    case "needs_login":
+      return "Not signed in";
+    case "missing_key":
+      return "API key missing";
+    case "expiring":
+      return "Session expiring";
+    case "error":
+      return "Connection error";
+    case "not_connected":
+      return "Not connected";
+    default:
+      return "Authentication required";
+  }
+}
+
+export function providerConnectionNotice(
+  provider: ProviderInfo,
+  availability: Availability,
+  accounts?: readonly ProviderAccountWithStatus[],
+): ProviderConnectionNotice | null {
+  const matchingAccounts = (accounts ?? []).filter(
+    (entry) =>
+      entry.account.enabled &&
+      entry.account.archivedAt === null &&
+      entry.account.providerKind === provider.id,
+  );
+  const firstUnreadyAccount =
+    matchingAccounts.length > 0 &&
+    matchingAccounts.every((entry) => entry.status.authState !== "ready")
+      ? matchingAccounts[0]
+      : undefined;
+
+  if (!availability.ready) {
+    const needsAuth = availability.reason === "Not signed in" || Boolean(firstUnreadyAccount);
+    return {
+      reason: availability.reason ?? "Not ready",
+      detail: availability.detail,
+      command: availability.command,
+      primaryAction: { label: "Open setup", target: "setup" },
+      ...(needsAuth ? { secondaryAction: { label: "Connect account", target: "providers" } } : {}),
+    };
+  }
+
+  if (firstUnreadyAccount) {
+    return {
+      reason: accountAuthIssueReason(firstUnreadyAccount.status.authState),
+      detail:
+        firstUnreadyAccount.status.errorMessage?.trim() ||
+        "Connect or re-authenticate an account to use this provider.",
+      command: null,
+      primaryAction: {
+        label:
+          firstUnreadyAccount.status.authState === "not_connected" ||
+          firstUnreadyAccount.status.authState === "missing_key"
+            ? "Connect account"
+            : "Reconnect account",
+        target: "providers",
+      },
+      secondaryAction: { label: "Open setup", target: "setup" },
+    };
+  }
+
+  if (provider.models.length === 0) {
+    return {
+      reason: "No connected models",
+      detail: "Connect an account or run setup to load available models.",
+      command: null,
+      primaryAction: { label: `Connect ${provider.displayName}`, target: "providers" },
+      secondaryAction: { label: "Open setup", target: "setup" },
+    };
+  }
+
+  return null;
 }
 
 /** "Not signed in" → "not signed in", to follow a colon or sit in brackets. */

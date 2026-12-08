@@ -37,8 +37,7 @@ use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn};
 use crate::providers::{
     AccountRuntimeEnv, BotRouting, BotTurnContext, BotWriteMode, EffectiveInstructions,
-    IsolationScope, ProfileDirEnv, ResolvedPermission, SupportedProvider, TurnInstructions,
-    TurnRequest,
+    IsolationScope, ProfileDirEnv, SupportedProvider, TurnInstructions, TurnRequest,
 };
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::{ActiveRoomRunHandle, Batch3State};
@@ -1600,6 +1599,7 @@ struct RoomCliRunParams<'a> {
     readonly_mcp_budget: &'a crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
     attachments: &'a [SavedChatAttachment],
     extra_readable_dirs: &'a [PathBuf],
+    cwd_kind: crate::workspace_isolation::BotCwdKind,
 }
 
 async fn persist_room_pass_usage(
@@ -1733,14 +1733,15 @@ async fn run_room_cli_pass(
     params: &RoomCliRunParams<'_>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> TurnExecutionResult {
-    let effective_permission = ResolvedPermission::for_bot_turn(
-        params.tool_profile,
-        params.write_mode,
-        params.turn_context,
-    );
-    if let Err(err) =
-        crate::providers::ensure_provider_supports_permission(params.provider, effective_permission)
-    {
+    let turn =
+        crate::providers::resolve_bot_turn_permission(crate::providers::BotTurnPermissionInput {
+            profile: params.tool_profile,
+            write_mode: params.write_mode,
+            context: params.turn_context,
+            cwd_kind: params.cwd_kind,
+        });
+    let effective_permission = turn.permission;
+    if let Err(err) = crate::providers::ensure_provider_supports_bot_turn(params.provider, &turn) {
         return TurnExecutionResult::Failed(BotTurnFailure {
             error: CliTurnError::new(err.code(), err.message()),
             provider: Some(params.provider.id().to_string()),
@@ -2291,6 +2292,7 @@ async fn execute_single_room_bot_cli(
             });
         }
     };
+    let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(&room_cwd);
     let cli = match ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, &room_cwd) {
         Ok(cli) => cli,
         Err(err) => {
@@ -2379,14 +2381,18 @@ async fn execute_single_room_bot_cli(
                 mode_contract,
                 tools_guidance: tools_guidance.as_deref(),
             });
-            let single_perm = ResolvedPermission::for_bot_turn(
-                tool_profile,
-                write_mode,
-                BotTurnContext::Room {
-                    targeted_single: effective_targeted_single,
-                    is_deep_drill: false,
+            let single_perm = crate::providers::resolve_bot_turn_permission(
+                crate::providers::BotTurnPermissionInput {
+                    profile: tool_profile,
+                    write_mode,
+                    context: BotTurnContext::Room {
+                        targeted_single: effective_targeted_single,
+                        is_deep_drill: false,
+                    },
+                    cwd_kind: room_cwd_kind,
                 },
-            );
+            )
+            .permission;
             if single_perm.policy()
                 == crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
             {
@@ -2429,6 +2435,7 @@ async fn execute_single_room_bot_cli(
                     readonly_mcp_budget: &readonly_mcp_budget,
                     attachments,
                     extra_readable_dirs: &extra_readable_dirs,
+                    cwd_kind: room_cwd_kind,
                 },
                 cancel_rx,
             )
@@ -2491,6 +2498,7 @@ async fn execute_single_room_bot_cli(
                 readonly_mcp_budget: &readonly_mcp_budget,
                 attachments,
                 extra_readable_dirs: &extra_readable_dirs,
+                cwd_kind: room_cwd_kind,
             },
             cancel_rx,
         )
@@ -2578,6 +2586,7 @@ async fn execute_single_room_bot_cli(
                 readonly_mcp_budget: &readonly_mcp_budget,
                 attachments,
                 extra_readable_dirs: &extra_readable_dirs,
+                cwd_kind: room_cwd_kind,
             },
             cancel_rx,
         )
@@ -2925,6 +2934,7 @@ async fn run_room_deep_drill_entry_pass1(
             tokens_used: 0,
         };
     };
+    let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(&room_cwd);
     let Ok(cli) = ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, &room_cwd)
     else {
         return DeepDrillEntryOutcome::Completed {
@@ -2986,6 +2996,7 @@ async fn run_room_deep_drill_entry_pass1(
             readonly_mcp_budget: &readonly_mcp_budget,
             attachments: &[],
             extra_readable_dirs: &extra_readable_dirs,
+            cwd_kind: room_cwd_kind,
         },
         cancel_rx,
     )
@@ -4620,6 +4631,7 @@ mod tests {
             readonly_mcp_budget: &budget,
             attachments: &[],
             extra_readable_dirs: &[],
+            cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
         };
         let before_ms = chrono::Utc::now().timestamp_millis();
         let (_cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -4649,6 +4661,105 @@ mod tests {
             "started_at {recorded_started} outside [{before_ms}, {after_ms}]"
         );
         assert_eq!(stored.3, 18_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn repo_cwd_room_pass_refuses_read_only_unsupported_provider() {
+        let dir = std::env::temp_dir().join(format!("room-repo-cwd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let runtime = RoomRunnerRuntime {
+            db,
+            state: Arc::new(Batch3State::default()),
+            realtime: Arc::new(Batch4State::default()),
+            data_dir: dir.clone(),
+        };
+        let snapshot = RoomExecutionSnapshot {
+            room_id: "room-repo".to_string(),
+            name: "Repo Room".to_string(),
+            mode: "pipeline".to_string(),
+            coordinator_bot_id: None,
+            state: "TURN_ACTIVE".to_string(),
+            turn_owner: Some("bot-a".to_string()),
+            turn_seq: 1,
+            hops: 0,
+            max_hops: 6,
+            standup_next_index: 0,
+            pending_pipeline_index: 0,
+            active_chain_id: None,
+            taint: 0,
+            active_chain_tokens_used: 0,
+            active_chain_token_budget: 50_000,
+            members: vec!["bot-a".to_string()],
+            messages: Vec::new(),
+            chain_visits: BTreeMap::new(),
+        };
+        let turn_instructions = TurnInstructions::compose(
+            Some("role".to_string()),
+            EffectiveInstructions::empty_for_compat(),
+        );
+        let never_run = dir.join("never-run.sh");
+        let cli = ProviderCli {
+            binary: never_run.clone(),
+            path: String::new(),
+            cwd: dir.clone(),
+            test_exec_env: None,
+        };
+        let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
+        let account_env = AccountRuntimeEnv::default();
+        for cwd_kind in [
+            crate::workspace_isolation::BotCwdKind::RepoTree,
+            crate::workspace_isolation::BotCwdKind::Unverified,
+        ] {
+            let params = RoomCliRunParams {
+                runtime: &runtime,
+                snapshot: &snapshot,
+                run_id: "run-repo",
+                cli: &cli,
+                provider: SupportedProvider::Agy,
+                account_id: None,
+                model: None,
+                account_env: &account_env,
+                bot_id: "bot-a",
+                display_name: "Alpha",
+                prompt: "edit the repo",
+                instructions: &turn_instructions,
+                transcript_context: None,
+                tool_profile: ToolProfile::ReadOnlyExplorer,
+                write_mode: BotWriteMode::WorkspaceWrite,
+                turn_context: BotTurnContext::Room {
+                    targeted_single: true,
+                    is_deep_drill: false,
+                },
+                routing: None,
+                hop_number: 1,
+                effective_max_hops: 6,
+                phase: "running",
+                label: "Alpha",
+                estop_epoch: 0,
+                readonly_mcp_budget: &budget,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd_kind,
+            };
+            let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+            let TurnExecutionResult::Failed(failure) =
+                run_room_cli_pass(&params, &mut cancel_rx).await
+            else {
+                panic!(
+                    "{cwd_kind:?}: a read-only-unsupported provider must not run in a repository cwd"
+                );
+            };
+            assert_eq!(failure.error.code, "capability_unavailable", "{cwd_kind:?}");
+            assert!(
+                failure.error.message.contains("project repository"),
+                "{cwd_kind:?}: {}",
+                failure.error.message
+            );
+            assert!(!never_run.exists());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

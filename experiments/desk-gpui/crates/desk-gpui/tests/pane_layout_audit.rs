@@ -1339,6 +1339,7 @@ fn measure_bots_pane(
             autonomy_level: 2,
             approval_mode: Some("ask_dangerous".to_string()),
             write_mode: None,
+            effective_write_scope: None,
             exec_tier: 2,
             policy_epoch: 1,
             soul_sha256: Some("abcdef1234567890".to_string()),
@@ -1359,6 +1360,7 @@ fn measure_bots_pane(
             autonomy_level: 1,
             approval_mode: None,
             write_mode: None,
+            effective_write_scope: None,
             exec_tier: 1,
             policy_epoch: 1,
             soul_sha256: None,
@@ -2141,6 +2143,7 @@ fn sample_audit_thread_messages(count: usize) -> Vec<ThreadItemView> {
                 "작업 목록 바가 펼쳐져도 하단 대화 본문과 컴포저가 가시 영역 안에 유지되는지 실측하는 메시지 {ix}"
             ),
             meta: None,
+            error_summary: None,
             file_evidence: None,
         })
         .collect()
@@ -2434,6 +2437,7 @@ fn measure_thread_continuity(
         role_kind: ThreadRoleKind::Assistant,
         body: format!("줄바꿈과 대화 위치를 확인하는 메시지 {ix}"),
         meta: None,
+        error_summary: None,
         file_evidence: None,
     };
     let mut rows: Vec<_> = (0..30).map(message).collect();
@@ -2632,6 +2636,7 @@ fn measure_turn_diff(window: &mut Window, cx: &mut App, failures: &mut Vec<Strin
                         role_kind: ThreadRoleKind::Assistant,
                         body: message.text,
                         meta: None,
+                        error_summary: None,
                         file_evidence: message.file_evidence,
                     }],
                 );
@@ -6488,6 +6493,7 @@ fn measure_all_secondary_screens(
                     failed: 1,
                 }],
                 reviewers: Vec::new(),
+                stage_durations: Vec::new(),
             }),
             "# Goals\n- Keep GPUI layouts crisp",
             Some(IncidentsStoreResponse {
@@ -6928,6 +6934,7 @@ fn measure_w7c_thread_memory_soak(window: &mut Window, cx: &mut App, failures: &
                     },
                     body: format!("Paragraph {idx}/{turn}\n\n```rust\nlet v = {idx};\n```\n"),
                     meta: None,
+                    error_summary: None,
                     file_evidence: None,
                 })
                 .collect::<Vec<_>>();

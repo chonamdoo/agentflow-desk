@@ -7,8 +7,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use af_desk_db::read_bots::{
-    BotSubagentSpec, REWRITE_AND_EXECUTE, SINGLE_PASS, SUBAGENT_MAX_SLOTS, SUBAGENT_MODE_AUTO,
-    SUBAGENT_MODE_MANUAL, SUBAGENT_MODE_OFF,
+    BotProviderPreference, BotSubagentSpec, REWRITE_AND_EXECUTE, SINGLE_PASS, SUBAGENT_MAX_SLOTS,
+    SUBAGENT_MODE_AUTO, SUBAGENT_MODE_MANUAL, SUBAGENT_MODE_OFF,
 };
 use af_desk_db::write_sessions::ChatTurnModel;
 use af_desk_db::{
@@ -51,6 +51,7 @@ use crate::session_runner::{
     persist_usage_snapshot, push_activity_event, resolve_agy_env_for_session,
 };
 use crate::turn_files::FileEvidence;
+use crate::workspace_isolation::{BotCwdKind, classify_bot_cwd, classify_executed_cwd};
 
 #[path = "turn_order.rs"]
 pub mod turn_order;
@@ -861,6 +862,14 @@ pub fn resolve_bot_provider(
         .data_dir()
         .map(read_disabled_providers)
         .unwrap_or_default();
+    resolve_bot_provider_with(db, pref, &disabled)
+}
+
+pub fn resolve_bot_provider_with(
+    db: &DeskDb,
+    pref: BotProviderPreference,
+    disabled: &[String],
+) -> Result<(String, Option<String>, Option<String>), DbError> {
     let requested = pref
         .harness
         .as_deref()
@@ -870,7 +879,7 @@ pub fn resolve_bot_provider(
     if let Some(provider) = requested
         .as_deref()
         .and_then(|raw| SupportedProvider::from_id(raw).ok())
-        && !is_provider_disabled(provider.id(), &disabled)
+        && !is_provider_disabled(provider.id(), disabled)
     {
         return Ok((provider.id().to_owned(), pref.model, pref.account_id));
     }
@@ -880,12 +889,12 @@ pub fn resolve_bot_provider(
         && let Some(kind) = acct.get("providerKind").and_then(Value::as_str)
         && let Ok(provider) =
             SupportedProvider::from_id(normalize_provider_id(&kind.trim().to_ascii_lowercase()))
-        && !is_provider_disabled(provider.id(), &disabled)
+        && !is_provider_disabled(provider.id(), disabled)
     {
         return Ok((provider.id().to_owned(), pref.model, Some(aid.clone())));
     }
     let fallback_order = SupportedProvider::auto_fallback_ids();
-    let fallback = resolve_enabled_provider(None, &disabled, &fallback_order)?;
+    let fallback = resolve_enabled_provider(None, disabled, &fallback_order)?;
     let model = if requested.is_none() {
         pref.model
     } else {
@@ -907,47 +916,95 @@ pub fn bot_turn_context_for_direct_body(bot: &Value, body: &Value) -> BotTurnCon
     }
 }
 
-fn bot_agy_read_only_violation_for_bot(
+pub struct BotTurnGate {
+    pub turn: crate::providers::BotTurnPermission,
+    pub blocked_by: Option<af_protocol::capabilities::CapabilityId>,
+    pub rejection: Option<ProviderError>,
+}
+
+pub fn gate_bot_turn(
+    bot: &Value,
+    provider_id: Option<&str>,
+    context: BotTurnContext,
+    cwd_kind: BotCwdKind,
+) -> BotTurnGate {
+    let turn =
+        crate::providers::resolve_bot_turn_permission(crate::providers::BotTurnPermissionInput {
+            profile: tool_profile_for_bot(bot),
+            write_mode: BotWriteMode::from_bot(bot),
+            context,
+            cwd_kind,
+        });
+    let rejection = provider_id
+        .and_then(|id| SupportedProvider::from_id(id).ok())
+        .and_then(|provider| crate::providers::bot_turn_rejection(provider, &turn));
+    let blocked_by = rejection.as_ref().and_then(ProviderError::capability);
+    BotTurnGate {
+        turn,
+        blocked_by,
+        rejection,
+    }
+}
+
+pub(crate) fn precheck_cwd_kind(
+    db: &DeskDb,
+    bot_id: &str,
+    context: BotTurnContext,
+    room_id: Option<&str>,
+) -> Result<BotCwdKind, DbError> {
+    let Some(data_dir) = db.data_dir() else {
+        return Ok(BotCwdKind::Unverified);
+    };
+    let cwd = if matches!(context, BotTurnContext::Room { .. }) {
+        crate::workspace_isolation::planned_room_workspace_dir(data_dir, room_id)
+    } else {
+        planned_turn_cwd(
+            data_dir,
+            &BotChatOrigin::Direct,
+            db.resolve_bot_project_dir(bot_id)?,
+            bot_id,
+        )
+        .0
+    };
+    Ok(classify_bot_cwd(&cwd))
+}
+
+fn bot_provider_rejection_for_bot(
     db: &DeskDb,
     bot: &Value,
     provider_override: Option<&str>,
     context: BotTurnContext,
-) -> Result<bool, DbError> {
+    room_id: Option<&str>,
+) -> Result<Option<ProviderError>, DbError> {
     let bid = bot.get("botId").and_then(Value::as_str).unwrap_or_default();
     let provider_id = match provider_override.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => p.to_string(),
         None => resolve_bot_provider(db, bid)?.0,
     };
-    let Ok(provider) = SupportedProvider::from_id(&provider_id) else {
-        return Ok(false);
-    };
-    let permission = ResolvedPermission::for_bot_turn(
-        tool_profile_for_bot(bot),
-        BotWriteMode::from_bot(bot),
-        context,
-    );
-    Ok(crate::providers::ensure_provider_supports_permission(provider, permission).is_err())
+    let cwd_kind = precheck_cwd_kind(db, bid, context, room_id)?;
+    Ok(gate_bot_turn(bot, Some(&provider_id), context, cwd_kind).rejection)
 }
 
-pub fn bot_agy_read_only_violation(
+pub fn bot_turn_provider_rejection(
     db: &DeskDb,
     bot_id: &str,
     provider_override: Option<&str>,
     context: BotTurnContext,
-) -> Result<bool, DbError> {
+    room_id: Option<&str>,
+) -> Result<Option<ProviderError>, DbError> {
     let bot = db.get_bot(bot_id)?;
-    bot_agy_read_only_violation_for_bot(db, &bot, provider_override, context)
+    bot_provider_rejection_for_bot(db, &bot, provider_override, context, room_id)
 }
 
-pub fn bot_agy_direct_message_violation(
+pub fn bot_direct_message_provider_rejection(
     db: &DeskDb,
     bot_id: &str,
     provider_override: Option<&str>,
     body: &Value,
-) -> Result<bool, DbError> {
+) -> Result<Option<ProviderError>, DbError> {
     let bot = db.get_bot(bot_id)?;
     let context = bot_turn_context_for_direct_body(&bot, body);
-    bot_agy_read_only_violation_for_bot(db, &bot, provider_override, context)
+    bot_provider_rejection_for_bot(db, &bot, provider_override, context, None)
 }
 
 #[derive(Clone)]
@@ -968,6 +1025,7 @@ pub enum BotChatOrigin {
         thread_id: String,
         turn_id: String,
         cwd: PathBuf,
+        cwd_kind: BotCwdKind,
         project_read_dir: Option<PathBuf>,
         is_bound_project: bool,
         session_permission: ResolvedPermission,
@@ -978,6 +1036,14 @@ pub enum BotChatOrigin {
 }
 
 impl BotChatOrigin {
+    pub(crate) fn executed_cwd_kind(&self, cwd: &Path) -> BotCwdKind {
+        match self {
+            Self::Session { cwd_kind, .. } if cwd.is_dir() => *cwd_kind,
+            Self::Session { .. } => BotCwdKind::Unverified,
+            Self::Direct | Self::Routine => classify_executed_cwd(cwd),
+        }
+    }
+
     pub(crate) fn project_read_dir(&self) -> Option<&Path> {
         match self {
             Self::Direct | Self::Routine => None,
@@ -1940,6 +2006,7 @@ struct BotCliTurn {
     readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
     attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     extra_readable_dirs: Vec<PathBuf>,
+    cwd_kind: BotCwdKind,
     project_read_dir: Option<PathBuf>,
     file_sink: Option<FileEvidenceSink>,
 }
@@ -2271,6 +2338,7 @@ pub(crate) async fn resolve_account_runtime_env(
 struct BotCliSpec<'a> {
     bot: &'a Value,
     cwd: &'a Path,
+    cwd_kind: BotCwdKind,
     project_read_dir: Option<&'a Path>,
     is_bound_project: bool,
     provider: String,
@@ -2296,18 +2364,19 @@ impl BotCliTurn {
         runtime: &BotChatRuntime,
         spec: BotCliSpec<'_>,
     ) -> Result<Self, CliTurnError> {
+        let cwd_kind = spec.cwd_kind;
         let cli = match SupportedProvider::from_id(&spec.provider) {
             Ok(provider) => {
-                let effective_permission = ResolvedPermission::for_bot_turn(
-                    tool_profile_for_bot(spec.bot),
-                    BotWriteMode::from_bot(spec.bot),
-                    spec.bot_turn_context,
+                let turn = crate::providers::resolve_bot_turn_permission(
+                    crate::providers::BotTurnPermissionInput {
+                        profile: tool_profile_for_bot(spec.bot),
+                        write_mode: BotWriteMode::from_bot(spec.bot),
+                        context: spec.bot_turn_context,
+                        cwd_kind,
+                    },
                 );
-                crate::providers::ensure_provider_supports_permission(
-                    provider,
-                    effective_permission,
-                )
-                .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
+                crate::providers::ensure_provider_supports_bot_turn(provider, &turn)
+                    .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
                 ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, spec.cwd)?
             }
             Err(_) => {
@@ -2389,6 +2458,7 @@ impl BotCliTurn {
             extra_readable_dirs: spec.extra_readable_dirs,
             project_read_dir,
             file_sink: spec.file_sink,
+            cwd_kind,
         })
     }
 
@@ -2476,6 +2546,7 @@ impl BotCliTurn {
             BotCliSpec {
                 bot,
                 cwd,
+                cwd_kind: origin.executed_cwd_kind(cwd),
                 project_read_dir: origin.project_read_dir(),
                 is_bound_project,
                 provider,
@@ -2755,13 +2826,17 @@ impl BotCliTurn {
                 }
             }
         }
-        let effective_permission =
-            ResolvedPermission::for_bot_turn(tool_profile, self.write_mode, pass.pass_context);
+        let turn = crate::providers::resolve_bot_turn_permission(
+            crate::providers::BotTurnPermissionInput {
+                profile: tool_profile,
+                write_mode: self.write_mode,
+                context: pass.pass_context,
+                cwd_kind: self.cwd_kind,
+            },
+        );
+        let effective_permission = turn.permission;
         if let Ok(provider) = SupportedProvider::from_id(&self.provider)
-            && let Err(err) = crate::providers::ensure_provider_supports_permission(
-                provider,
-                effective_permission,
-            )
+            && let Err(err) = crate::providers::ensure_provider_supports_bot_turn(provider, &turn)
         {
             return Err((
                 CliTurnError::new(err.code(), err.message()),
@@ -3793,17 +3868,21 @@ impl SubagentPoolResolution {
     fn candidate_supports_turn_context(
         bot: &Value,
         pass_context: BotTurnContext,
+        cwd_kind: BotCwdKind,
         candidate: &ResolvedSubagentSlot,
     ) -> bool {
         let Ok(provider) = SupportedProvider::from_id(&candidate.harness) else {
             return true;
         };
-        let permission = ResolvedPermission::for_bot_turn(
-            tool_profile_for_bot(bot),
-            BotWriteMode::from_bot(bot),
-            pass_context,
+        let turn = crate::providers::resolve_bot_turn_permission(
+            crate::providers::BotTurnPermissionInput {
+                profile: tool_profile_for_bot(bot),
+                write_mode: BotWriteMode::from_bot(bot),
+                context: pass_context,
+                cwd_kind,
+            },
         );
-        crate::providers::ensure_provider_supports_permission(provider, permission).is_ok()
+        crate::providers::ensure_provider_supports_bot_turn(provider, &turn).is_ok()
     }
 
     fn eligible_candidates_for_turn(
@@ -3811,9 +3890,10 @@ impl SubagentPoolResolution {
         cursor: &FailoverCursor,
         bot: &Value,
         pass_context: BotTurnContext,
+        cwd_kind: BotCwdKind,
     ) -> Vec<ResolvedSubagentSlot> {
         let mut out = self.eligible_candidates(cursor);
-        out.retain(|cand| Self::candidate_supports_turn_context(bot, pass_context, cand));
+        out.retain(|cand| Self::candidate_supports_turn_context(bot, pass_context, cwd_kind, cand));
         out
     }
 
@@ -4858,31 +4938,47 @@ fn turn_extra_readable_dirs(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Vec
     dirs
 }
 
-fn turn_cwd(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Result<(PathBuf, bool), CliTurnError> {
-    match &turn.origin {
-        BotChatOrigin::Direct | BotChatOrigin::Routine => {
-            if let Some(cwd) = turn.direct_cwd.clone() {
-                Ok((cwd, true))
-            } else {
-                let isolated = crate::workspace_isolation::ensure_bot_workspace_dir(
-                    &runtime.data_dir,
-                    turn.bot_id(),
-                )
-                .map_err(|err| {
-                    CliTurnError::new(
-                        "bot_workspace_unavailable",
-                        format!("봇 작업 디렉터리를 준비하지 못했습니다: {err}"),
-                    )
-                })?;
-                Ok((isolated, false))
-            }
-        }
+fn planned_turn_cwd(
+    data_dir: &Path,
+    origin: &BotChatOrigin,
+    direct_cwd: Option<PathBuf>,
+    bot_id: &str,
+) -> (PathBuf, bool) {
+    match origin {
+        BotChatOrigin::Direct | BotChatOrigin::Routine => match direct_cwd {
+            Some(cwd) => (cwd, true),
+            None => (
+                crate::workspace_isolation::planned_bot_workspace_dir(data_dir, bot_id),
+                false,
+            ),
+        },
         BotChatOrigin::Session {
             cwd,
             is_bound_project,
             ..
-        } => Ok((cwd.clone(), *is_bound_project)),
+        } => (cwd.clone(), *is_bound_project),
     }
+}
+
+fn turn_cwd(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Result<(PathBuf, bool), CliTurnError> {
+    let planned = planned_turn_cwd(
+        &runtime.data_dir,
+        &turn.origin,
+        turn.direct_cwd.clone(),
+        turn.bot_id(),
+    );
+    if matches!(turn.origin, BotChatOrigin::Session { .. }) || planned.1 {
+        return Ok(planned);
+    }
+    let isolated =
+        crate::workspace_isolation::ensure_bot_workspace_dir(&runtime.data_dir, turn.bot_id())
+            .map_err(|err| {
+                CliTurnError::new(
+                    "bot_workspace_unavailable",
+                    format!("봇 작업 디렉터리를 준비하지 못했습니다: {err}"),
+                )
+            })?;
+    Ok((isolated, false))
 }
 
 struct SlotCliContext {
@@ -4907,6 +5003,7 @@ async fn resolve_cli_for_slot(
         BotCliSpec {
             bot: &turn.bot,
             cwd: &cwd,
+            cwd_kind: turn.origin.executed_cwd_kind(&cwd),
             project_read_dir: turn.origin.project_read_dir(),
             is_bound_project,
             provider: slot.harness.clone(),
@@ -5268,7 +5365,12 @@ async fn run_pass_with_failover_and_evidence(
         .proactive_from
         .and_then(|o| o.resets_at.as_deref())
         .or(primary_resets_at.as_deref());
-    let candidates = pool.eligible_candidates_for_turn(&cursor, &turn.bot, req.pass_context);
+    let candidates = pool.eligible_candidates_for_turn(
+        &cursor,
+        &turn.bot,
+        req.pass_context,
+        primary_cli.cwd_kind,
+    );
     let mut earliest_resets_at = crate::account_failover::earliest_rfc3339(
         req.proactive_from.and_then(|o| o.resets_at.as_deref()),
         primary_resets_at.as_deref(),
@@ -5583,9 +5685,13 @@ async fn run_single_subagent_task(
                 let mut cursor =
                     pool.begin_failover(&used_provider, used_account.as_deref(), eff.as_deref());
                 let mut attempt_idx = 0usize;
-                for candidate in
-                    pool.eligible_candidates_for_turn(&cursor, &turn.bot, BotTurnContext::Subagent)
-                {
+                let sub_cwd_kind = turn.origin.executed_cwd_kind(&cwd);
+                for candidate in pool.eligible_candidates_for_turn(
+                    &cursor,
+                    &turn.bot,
+                    BotTurnContext::Subagent,
+                    sub_cwd_kind,
+                ) {
                     if !pool.claim_candidate(&mut cursor, &candidate) {
                         continue;
                     }
@@ -5995,7 +6101,13 @@ fn build_binding_hash_for_cli(
     let provider = SupportedProvider::from_id(&cli.provider).ok()?;
     let isolation_args = provider.isolation_binding_args(IsolationScope::Bot);
     let effective_permission =
-        ResolvedPermission::for_bot_turn(cli.tool_profile, cli.write_mode, cli.bot_turn_context);
+        crate::providers::resolve_bot_turn_permission(crate::providers::BotTurnPermissionInput {
+            profile: cli.tool_profile,
+            write_mode: cli.write_mode,
+            context: cli.bot_turn_context,
+            cwd_kind: cli.cwd_kind,
+        })
+        .permission;
     Some(compute_bot_resume_binding_hash(&BotResumeBindingInput {
         provider: provider.id(),
         account: cli.account_id.as_deref(),
@@ -6089,9 +6201,12 @@ async fn run_bot_passes(
         } else {
             turn.origin.turn_context()
         };
-        for candidate in
-            pool.eligible_candidates_for_turn(&cursor, &turn.bot, proactive_pass_context)
-        {
+        for candidate in pool.eligible_candidates_for_turn(
+            &cursor,
+            &turn.bot,
+            proactive_pass_context,
+            cli.cwd_kind,
+        ) {
             if !pool.claim_candidate(&mut cursor, &candidate) {
                 continue;
             }
@@ -6919,6 +7034,29 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn session_origin_executed_cwd_kind_closes_when_the_carried_cwd_vanished() {
+        let dir = std::env::temp_dir().join(format!("af-session-kind-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let origin = BotChatOrigin::Session {
+            session_id: "s".to_string(),
+            project_id: None,
+            thread_id: "t".to_string(),
+            turn_id: "tr".to_string(),
+            cwd: dir.clone(),
+            cwd_kind: BotCwdKind::Isolated,
+            project_read_dir: None,
+            is_bound_project: false,
+            session_permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
+            plan_mode: false,
+            context: None,
+            parent_invocation_id: "p".to_string(),
+        };
+        assert_eq!(origin.executed_cwd_kind(&dir), BotCwdKind::Isolated);
+        std::fs::remove_dir_all(&dir).expect("remove");
+        assert_eq!(origin.executed_cwd_kind(&dir), BotCwdKind::Unverified);
+    }
 
     #[test]
     fn rewritten_prompt_prioritizes_nonempty_tags_then_the_last_complete_fence() {
@@ -8098,7 +8236,12 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         let cursor = agy_pool.begin_failover("claude", Some("acc-c1"), Some("acc-c1"));
         assert_eq!(
             agy_pool
-                .eligible_candidates_for_turn(&cursor, &ww_bot, BotTurnContext::Direct)
+                .eligible_candidates_for_turn(
+                    &cursor,
+                    &ww_bot,
+                    BotTurnContext::Direct,
+                    BotCwdKind::Isolated,
+                )
                 .iter()
                 .map(|c| c.harness.as_str())
                 .collect::<Vec<_>>(),
@@ -8109,7 +8252,8 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             BotTurnContext::DeepDrillPass2,
             BotTurnContext::Subagent,
         ] {
-            let filtered = agy_pool.eligible_candidates_for_turn(&cursor, &ww_bot, ctx);
+            let filtered =
+                agy_pool.eligible_candidates_for_turn(&cursor, &ww_bot, ctx, BotCwdKind::Isolated);
             assert_eq!(
                 filtered
                     .iter()
@@ -8121,15 +8265,35 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         }
         assert_eq!(
             agy_pool
-                .eligible_candidates_for_turn(&cursor, &ro_bot, BotTurnContext::Direct)
+                .eligible_candidates_for_turn(
+                    &cursor,
+                    &ro_bot,
+                    BotTurnContext::Direct,
+                    BotCwdKind::Isolated,
+                )
                 .iter()
                 .map(|c| c.harness.as_str())
                 .collect::<Vec<_>>(),
             vec!["codex"]
         );
+        for kind in [BotCwdKind::RepoTree, BotCwdKind::Unverified] {
+            assert_eq!(
+                agy_pool
+                    .eligible_candidates_for_turn(&cursor, &ww_bot, BotTurnContext::Direct, kind)
+                    .iter()
+                    .map(|c| c.harness.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["codex"],
+                "{kind:?}: a write-enabled bot in a repository must drop the agy failover candidate"
+            );
+        }
         let mut sub_cursor = agy_pool.begin_failover("claude", Some("acc-c1"), Some("acc-c1"));
-        let eligible_sub =
-            agy_pool.eligible_candidates_for_turn(&sub_cursor, &ww_bot, BotTurnContext::Subagent);
+        let eligible_sub = agy_pool.eligible_candidates_for_turn(
+            &sub_cursor,
+            &ww_bot,
+            BotTurnContext::Subagent,
+            BotCwdKind::Isolated,
+        );
         assert!(agy_pool.claim_candidate(&mut sub_cursor, &eligible_sub[0]));
         assert!(
             !agy_pool
@@ -8505,11 +8669,15 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 effort: Some("medium"),
                 instructions: &empty_instructions,
                 handoff_context: None,
-                permission: ResolvedPermission::for_bot_turn(
-                    ToolProfile::NoTools,
-                    BotWriteMode::WorkspaceWrite,
-                    BotTurnContext::Direct,
-                ),
+                permission: crate::providers::resolve_bot_turn_permission(
+                    crate::providers::BotTurnPermissionInput {
+                        profile: ToolProfile::NoTools,
+                        write_mode: BotWriteMode::WorkspaceWrite,
+                        cwd_kind: BotCwdKind::Isolated,
+                        context: BotTurnContext::Direct,
+                    },
+                )
+                .permission,
                 isolation: IsolationScope::Bot,
                 account_env: &empty_env,
                 routing: None,
@@ -9272,6 +9440,175 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn repo_cwd_agy_write_bot_is_refused_at_resolve_and_at_pass_entry_without_spawning() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("bot-repo-cwd-{}", uuid::Uuid::new_v4()));
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join(".git/objects")).expect("repo");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(Batch3State::default());
+        let spawned_marker = dir.join("spawned.marker");
+        let cli = dir.join("agy-probe");
+        fs::write(
+            &cli,
+            format!("#!/bin/sh\n: > '{}'\nexit 1\n", spawned_marker.display()),
+        )
+        .expect("write probe");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod probe");
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::new(Batch4State::default()),
+            data_dir: dir.clone(),
+        };
+        let (project, _) = db
+            .create_project(&json!({ "name": "Repo", "path": repo.to_string_lossy() }))
+            .expect("project");
+
+        for (bot_id, project_id) in [
+            ("bot-agy-in-repo", Some(project.id.as_str())),
+            ("bot-agy-isolated", None),
+        ] {
+            let mut body = json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": bot_id,
+                "agentHarness": "agy",
+                "writeMode": "workspace_write",
+            });
+            if let Some(pid) = project_id {
+                body["projectId"] = json!(pid);
+            }
+            db.create_bot(&body).expect("create bot");
+        }
+
+        let prepare = |bot_id: &'static str| {
+            let (_, turn) = prepare_bot_chat_turn(
+                &db,
+                bot_id,
+                &json!({"content": "edit"}),
+                BotChatOrigin::Direct,
+            )
+            .expect("prepare turn");
+            turn.expect("turn")
+        };
+
+        let repo_turn = prepare("bot-agy-in-repo");
+        assert_eq!(repo_turn.direct_cwd.as_deref(), Some(repo.as_path()));
+        let Err(resolve_err) = BotCliTurn::resolve(&runtime, &repo_turn, None).await else {
+            panic!("an agy write bot bound to a repository must not resolve");
+        };
+        assert_eq!(resolve_err.code, "capability_unavailable");
+        assert!(
+            resolve_err.message.contains("project repository"),
+            "{}",
+            resolve_err.message
+        );
+
+        let isolated_turn = prepare("bot-agy-isolated");
+        let mut bot_cli = BotCliTurn::resolve(&runtime, &isolated_turn, None)
+            .await
+            .expect("isolated agy write bot resolves");
+        assert_eq!(bot_cli.cwd_kind, BotCwdKind::Isolated);
+        bot_cli.cwd_kind = BotCwdKind::RepoTree;
+        let helper_instructions = TurnInstructions::for_test(Some("helper"));
+        let Err(pass_err) = bot_cli
+            .run_cancellable_pass(
+                BotPassCancel::for_turn(&runtime, &isolated_turn, None),
+                BotPassParams {
+                    thread_id: &isolated_turn.conversation_id,
+                    turn_id: isolated_turn.base_turn_id(),
+                    prompt: &isolated_turn.prompt,
+                    resume_token: None,
+                    instructions: &helper_instructions,
+                    heartbeat_interval: Duration::from_secs(5),
+                    pass_context: BotTurnContext::Direct,
+                },
+                |_| {},
+            )
+            .await
+        else {
+            panic!("the pass entry must re-check the recorded cwd kind");
+        };
+        assert_eq!(pass_err.code, "capability_unavailable");
+        assert!(
+            pass_err.message.contains("project repository"),
+            "{}",
+            pass_err.message
+        );
+        assert!(!spawned_marker.exists(), "refused turns must not spawn agy");
+
+        drop(bot_cli);
+        drop(runtime);
+        drop(db);
+        let _ = fs::remove_dir_all(crate::workspace_isolation::sibling_workspace_root(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repo_cwd_changes_the_resume_binding_hash_of_a_write_enabled_cli_bot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("bot-repo-hash-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(Batch3State::default());
+        let cli = dir.join("claude-probe");
+        fs::write(&cli, "#!/bin/sh\nexit 1\n").expect("write probe");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod probe");
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state,
+            realtime: Arc::new(Batch4State::default()),
+            data_dir: dir.clone(),
+        };
+        db.create_bot(&json!({
+            "botId": "bot-claude-hash",
+            "slug": "bot-claude-hash",
+            "displayName": "bot-claude-hash",
+            "agentHarness": "claude",
+            "writeMode": "workspace_write",
+        }))
+        .expect("create bot");
+        let (_, turn) = prepare_bot_chat_turn(
+            &db,
+            "bot-claude-hash",
+            &json!({"content": "edit"}),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare turn");
+        let turn = turn.expect("turn");
+        let mut bot_cli = BotCliTurn::resolve(&runtime, &turn, None)
+            .await
+            .expect("claude write bot resolves");
+        assert_eq!(bot_cli.cwd_kind, BotCwdKind::Isolated);
+        let instructions = TurnInstructions::for_test(Some("same instructions"));
+        let isolated_hash =
+            build_binding_hash_for_cli(&bot_cli, &instructions, "single_pass", 2, false)
+                .expect("isolated binding hash");
+        bot_cli.cwd_kind = BotCwdKind::RepoTree;
+        let repo_hash =
+            build_binding_hash_for_cli(&bot_cli, &instructions, "single_pass", 2, false)
+                .expect("repo binding hash");
+        assert_ne!(
+            isolated_hash, repo_hash,
+            "the permission line of the binding hash must follow the demotion"
+        );
+
+        drop(runtime);
+        drop(db);
+        let _ = fs::remove_dir_all(crate::workspace_isolation::sibling_workspace_root(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn pre_cancelled_bot_turn_exits_without_spawning_acp_process() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -9500,6 +9837,7 @@ done
                 thread_id: "t1".to_string(),
                 turn_id: "tr1".to_string(),
                 cwd: project_dir.clone(),
+                cwd_kind: classify_executed_cwd(&project_dir),
                 project_read_dir: Some(project_dir.clone()),
                 is_bound_project: true,
                 session_permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
@@ -9939,6 +10277,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                 thread_id: "t-1".to_string(),
                 turn_id: "tr-1".to_string(),
                 cwd: wt_sub.clone(),
+                cwd_kind: classify_executed_cwd(&wt_sub),
                 project_read_dir: Some(wt_dir.clone()),
                 is_bound_project: true,
                 session_permission: ResolvedPermission::from_parts(
@@ -9976,6 +10315,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                 thread_id: "t-2".to_string(),
                 turn_id: "tr-2".to_string(),
                 cwd: leader_dir.clone(),
+                cwd_kind: classify_executed_cwd(&leader_dir),
                 project_read_dir: Some(wt_dir.clone()),
                 is_bound_project: true,
                 session_permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
@@ -10004,11 +10344,15 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         assert_eq!(ro_launch_dirs, std::slice::from_ref(&wt_dir));
         let mut owned_ws_dirs = Vec::new();
         let (_, ws_launch_dirs) = pm_cli.resolve_launch_inputs(
-            ResolvedPermission::for_bot_turn(
-                ToolProfile::WriteWorker,
-                BotWriteMode::WorkspaceWrite,
-                BotTurnContext::Direct,
-            ),
+            crate::providers::resolve_bot_turn_permission(
+                crate::providers::BotTurnPermissionInput {
+                    profile: ToolProfile::WriteWorker,
+                    write_mode: BotWriteMode::WorkspaceWrite,
+                    cwd_kind: BotCwdKind::Isolated,
+                    context: BotTurnContext::Direct,
+                },
+            )
+            .permission,
             None,
             &mut owned_ws_dirs,
         );

@@ -36,3 +36,48 @@ panic = "unwind"
 
 [profile.release.package.af-desk-server]
 opt-level = "z"
+strip = "symbols"
+
+[profile.release.package.af-desk-db]
+opt-level = "z"
+strip = "symbols"
+
+[profile.release.package.af-factory-core]
+opt-level = "z"
+strip = "symbols"
+
+[profile.release.package.af-skills-mcp]
+opt-level = "z"
+strip = "symbols"
+
+[profile.release.package.af-skills-sync]
+opt-level = "z"
+strip = "symbols"
+
+[profile.release.package.af-vault]
+opt-level = "z"
+strip = "symbols"
+
+[profile.release.package.af-shadow-verifier]
+opt-level = "z"
+strip = "symbols"
+
+[profile.release.package.af-adr-lint]
+opt-level = "z"
+strip = "symbols"
+
+[profile.release.package.af-arch-lint]
+opt-level = "z"
+strip = "symbols"
+
+[profile.release.package.af-review-gate]
+opt-level = "z"
+strip = "symbols"
+
+[profile.release.package.zbus]
+opt-level = "z"
+strip = "symbols"
+
+[profile.release.package.zvariant]
+opt-level = "z"
+strip = "symbols"

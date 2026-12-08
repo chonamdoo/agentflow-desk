@@ -1129,14 +1129,11 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": f"claude
         !argv1.iter().any(|arg| arg.contains("afdesk-turn-att-")),
         "worktree-subdir worker @bot must not stage /tmp/afdesk-turn-att-*: {argv1:?}"
     );
-    let allowed_tools = argv1
-        .windows(2)
-        .find(|w| w[0] == "--allowedTools")
-        .map(|w| w[1].as_str())
-        .expect("workspace_write @bot must emit --allowedTools");
     assert!(
-        allowed_tools.contains("Edit(") && allowed_tools.contains("packages/sub"),
-        "expected BotWorkspaceWrite Edit rule scoped to packages/sub: {allowed_tools}"
+        !argv1
+            .iter()
+            .any(|arg| arg.contains("Edit") || arg.contains("Write")),
+        "workspace_write @bot inside a git worktree must run read-only: {argv1:?}"
     );
     let sys1 = argv1
         .windows(2)

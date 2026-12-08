@@ -96,12 +96,34 @@ GENERATED_CONTRACTS_DIR="$REPO_ROOT/$GENERATED_CONTRACTS_REL"
 ADR_LINT_PKG="af-adr-lint"
 DESK_PROTOCOL_PKG="desk-protocol"
 DESK_SERVER_PKG="af-desk-server"
-CONFORMANCE_TEST_TARGET="provider_conformance"
 G1_WIRING_TEST_TARGET="g1_wiring_gate"
 ARCH_LINT_PKG="af-arch-lint"
 DESK_TOOLS_PKG="af-desk-tools"
 JOURNEY_RUNNER_PKG="af-journey-runner"
 LEADER_MCP_PKG="af-leader-mcp"
+PROTOCOL_PKG="af-protocol"
+DESK_PROTOCOL_E2E_TEST_TARGET="bots_write_scope_real_server_e2e"
+MODEL_MANIFEST_REL="design/model/Cargo.toml"
+MODEL_MANIFEST="$REPO_ROOT/$MODEL_MANIFEST_REL"
+
+SERVER_TEST_TARGETS=(
+  "provider_conformance"
+  "agy_ro_failclosed_e2e"
+  "bot_resume_reseed_e2e"
+  "bot_write_scope_e2e"
+  "af_delegation_and_room_reply_target_e2e"
+)
+
+SERVER_LIB_TEST_FILTERS=(
+  "resolve_bot_turn_permission"
+  "resolved_permission_for_bot_turn"
+  "classify_bot_cwd"
+  "classify_executed_cwd"
+  "repo_cwd"
+  "turn_failover_history"
+  "ensure_provider_supports_permission"
+  "bot_workspace_write"
+)
 
 G1_SERVER_PKGS=(
   "$DESK_SERVER_PKG"
@@ -113,9 +135,12 @@ G1_SERVER_PKGS=(
 STAGE10_CARGO_TEST_SPECS=(
   "$DESK_TOOLS_PKG|"
   "$JOURNEY_RUNNER_PKG|--lib --bins"
+  "$PROTOCOL_PKG|"
 )
 
 G1_SERVER_PKGS_SUMMARY="$(join_by '+' ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"})"
+SERVER_TEST_TARGETS_SUMMARY="$(join_by '+' ${SERVER_TEST_TARGETS[@]+"${SERVER_TEST_TARGETS[@]}"})"
+SERVER_LIB_TEST_FILTERS_SUMMARY="$(join_by '+' ${SERVER_LIB_TEST_FILTERS[@]+"${SERVER_LIB_TEST_FILTERS[@]}"})"
 STAGE10_PKGS_SUMMARY="$(join_stage10_pkgs ${STAGE10_CARGO_TEST_SPECS[@]+"${STAGE10_CARGO_TEST_SPECS[@]}"})"
 
 CI_STAGE_INVENTORY=(
@@ -126,10 +151,10 @@ CI_STAGE_INVENTORY=(
   "5|clippy_desk_protocol|run_stage_5|cargo clippy (desk-protocol)|${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}"
   "6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, and server/MCP budgets|${SERVER_MANIFEST_REL}:${G1_SERVER_PKGS_SUMMARY}"
   "7|repo_guards|run_stage_7|Rust repo guards|${LINT_DIFF_REL}"
-  "8|provider_conformance|run_stage_8|provider_conformance test suite|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${CONFORMANCE_TEST_TARGET}"
+  "8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${SERVER_TEST_TARGETS_SUMMARY}::${SERVER_LIB_TEST_FILTERS_SUMMARY}"
   "9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|${SERVER_MANIFEST_REL}:${ARCH_LINT_PKG},${ARCH_RULES_REL}"
-  "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${GENERATED_CONTRACTS_REL}"
-  "11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release)|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${G1_WIRING_TEST_TARGET}+${DESK_TOOLS_PKG}"
+  "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${GENERATED_CONTRACTS_REL},${MODEL_MANIFEST_REL}:check_model_drift"
+  "11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + bots write-scope real-server e2e|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${G1_WIRING_TEST_TARGET}+${DESK_TOOLS_PKG},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::${DESK_PROTOCOL_E2E_TEST_TARGET}"
 )
 
 TOTAL_STAGES="${#CI_STAGE_INVENTORY[@]}"
@@ -156,6 +181,14 @@ require_nonempty_unique_list() {
     esac
     seen="${seen}${item}"$'\n'
   done
+}
+
+resolve_server_target_dir() {
+  if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+    printf '%s' "$CARGO_TARGET_DIR"
+  else
+    printf '%s' "$REPO_ROOT/server-rs/target"
+  fi
 }
 
 run_stage_1() {
@@ -238,11 +271,7 @@ run_stage_6() {
   cargo build --locked --manifest-path "$SERVER_MANIFEST" "${server_pkg_args[@]}" --release
 
   local server_target_dir
-  if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-    server_target_dir="$CARGO_TARGET_DIR"
-  else
-    server_target_dir="$REPO_ROOT/server-rs/target"
-  fi
+  server_target_dir="$(resolve_server_target_dir)"
   local desk_tools_bin="$server_target_dir/release/$DESK_TOOLS_PKG"
 
   local -a gate_args=(size-speed-gate --repo-root "$REPO_ROOT" --server-target-dir "$server_target_dir")
@@ -274,7 +303,23 @@ run_stage_7() {
 }
 
 run_stage_8() {
-  cargo test --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --test "$CONFORMANCE_TEST_TARGET"
+  local -a test_args=()
+  local target filter listed
+  for target in "${SERVER_TEST_TARGETS[@]}"; do
+    test_args+=(--test "$target")
+  done
+  for filter in "${SERVER_LIB_TEST_FILTERS[@]}"; do
+    listed="$(cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --lib -- "$filter" --list)"
+    case "$listed" in
+      *": test"*) ;;
+      *)
+        echo "check-adr-ci.sh: Stage 8 failed (lib test filter matches no test: $filter)" >&2
+        exit 1
+        ;;
+    esac
+  done
+  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${test_args[@]}"
+  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --lib -- "${SERVER_LIB_TEST_FILTERS[@]}"
 }
 
 run_stage_9() {
@@ -329,6 +374,10 @@ run_stage_10() {
     exit 1
   fi
 
+  cargo run --locked --manifest-path "$SERVER_MANIFEST" \
+    -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- contract-parity-gate --repo-root "$REPO_ROOT" --base "$BASE_REF"
+  cargo run --locked --manifest-path "$MODEL_MANIFEST" --bin check_model_drift -- --repo-root "$REPO_ROOT" --strict
+
   local untracked_contracts
   untracked_contracts="$(git -C "$REPO_ROOT" ls-files --others --exclude-standard -- "$GENERATED_CONTRACTS_REL")"
   if [ -n "$untracked_contracts" ]; then
@@ -344,6 +393,15 @@ run_stage_11() {
     -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- settings-effect-gate --repo-root "$REPO_ROOT"
   cargo run --locked --manifest-path "$SERVER_MANIFEST" \
     -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- release-audit-gate --repo-root "$REPO_ROOT" --release
+
+  local desk_server_bin
+  desk_server_bin="$(resolve_server_target_dir)/release/$DESK_SERVER_PKG"
+  if [ ! -x "$desk_server_bin" ]; then
+    echo "check-adr-ci.sh: Stage 11 failed (missing executable $desk_server_bin; Stage 6 builds it)" >&2
+    exit 1
+  fi
+  AF_DESK_SERVER_BIN="$desk_server_bin" \
+    cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" --test "$DESK_PROTOCOL_E2E_TEST_TARGET"
 }
 
 validate_ssot_inventory() {
@@ -352,6 +410,8 @@ validate_ssot_inventory() {
     exit 1
   fi
   require_nonempty_unique_list "G1_SERVER_PKGS" ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"}
+  require_nonempty_unique_list "SERVER_TEST_TARGETS" ${SERVER_TEST_TARGETS[@]+"${SERVER_TEST_TARGETS[@]}"}
+  require_nonempty_unique_list "SERVER_LIB_TEST_FILTERS" ${SERVER_LIB_TEST_FILTERS[@]+"${SERVER_LIB_TEST_FILTERS[@]}"}
   require_nonempty_unique_list "STAGE10_CARGO_TEST_SPECS" ${STAGE10_CARGO_TEST_SPECS[@]+"${STAGE10_CARGO_TEST_SPECS[@]}"}
 
   local seen_stage10_pkgs=" "

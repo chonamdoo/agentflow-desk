@@ -78,7 +78,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Result, bail};
 use clap::Parser;
 use desk_protocol::{
-    AbortTarget, AccountAuthState, BotChatMessage, BotRunSummary, BotSummary, ConnectionState,
+    AbortTarget, AccountAuthState, BotChatMessage, BotRunSummary, ConnectionState,
     ConnectorGateState, DeskState, DiffScope, ExternalConnectorKind, ExternalConnectorStatus,
     HostMode, InboxItemStatus, ProjectRemoveBlocker, ProviderAccountWithStatus,
     ResumableSessionEntry, StartSessionOutcome, TokenCountsSummary, UsageReportResponse,
@@ -2471,6 +2471,7 @@ impl DeskApp {
         let backend_for_recovery = backend.clone();
         let backend_for_side_chat = backend.clone();
         let backend_for_compact = backend.clone();
+        let backend_for_export = backend.clone();
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
                 cx,
@@ -2561,6 +2562,9 @@ impl DeskApp {
             pane.set_on_compact_session(Arc::new(move |sid| {
                 backend_for_compact.compact_session(sid);
             }));
+            pane.set_on_export_thread(Arc::new(move |sid, format| {
+                backend_for_export.export_session(sid, format);
+            }));
             pane.set_on_transition_work_item(Arc::new(
                 move |sid, item_id, status, evidence_ref| {
                     backend_for_work_items.transition_work_item(sid, item_id, status, evidence_ref);
@@ -2643,6 +2647,10 @@ impl DeskApp {
             let backend_for_thread_refresh_models = backend.clone();
             pane.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_thread_refresh_models.refresh_provider_models(pid);
+            }));
+            let thread_connect_tx = backend.ui_tx.clone();
+            pane.on_connect_provider = Some(Arc::new(move |pid| {
+                let _ = thread_connect_tx.try_send(BackendMsg::OpenProviderConnect(pid));
             }));
             let thread_open_image_tx = backend.ui_tx.clone();
             pane.on_open_image_preview = Some(Arc::new(move |items, active_index| {
@@ -2998,8 +3006,12 @@ impl DeskApp {
             let backend_for_bot_instructions_upgrade = backend.clone();
             let backend_for_room_summarize_chain = backend.clone();
             let backend_for_room_delete_queue = backend.clone();
+            let bots_connect_tx = backend.ui_tx.clone();
             pane.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_bots_refresh_models.refresh_provider_models(pid);
+            }));
+            pane.on_connect_provider = Some(Arc::new(move |pid| {
+                let _ = bots_connect_tx.try_send(BackendMsg::OpenProviderConnect(pid));
             }));
             pane.on_summarize_room_chain = Some(Arc::new(move |rid, stop_active| {
                 backend_for_room_summarize_chain.summarize_room_chain(rid, stop_active);
@@ -3295,8 +3307,12 @@ impl DeskApp {
                         .try_send(BackendMsg::SessionStarted(Ok(StartSessionOutcome::Skipped)));
                 }),
             );
+            let modal_connect_tx = backend.ui_tx.clone();
             modal.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_modal_refresh_models.refresh_provider_models(pid);
+            }));
+            modal.on_connect_provider = Some(Arc::new(move |pid| {
+                let _ = modal_connect_tx.try_send(BackendMsg::OpenProviderConnect(pid));
             }));
             modal
         });
@@ -4942,10 +4958,64 @@ impl DeskApp {
         if !is_active_session {
             *self.draft_model_slot.lock().expect("draft_model") = selection.clone();
         }
+        let auth_needed = self.auth_needed_picker_providers();
         let thread_registry = self.provider_registry.clone();
         self.thread_pane.update(cx, |pane, cx| {
             pane.set_provider_registry(thread_registry, cx);
             pane.set_model_picker_state(enabled_providers, selection, false, cx);
+            pane.set_auth_needed_providers(auth_needed, cx);
+        });
+    }
+
+    fn provider_reauth_info(&self, provider_id: &str) -> (bool, Option<String>) {
+        let norm = self.provider_registry.normalize_or_raw(provider_id);
+        self.provider_accounts_state
+            .provider_toggle_rows()
+            .into_iter()
+            .find(|row| {
+                row.id.eq_ignore_ascii_case(provider_id)
+                    || (!norm.is_empty() && row.id.eq_ignore_ascii_case(&norm))
+            })
+            .map(|row| (row.needs_login, row.reauth_account_id))
+            .unwrap_or((false, None))
+    }
+
+    fn setup_unready_for_provider(&self, provider_id: &str) -> bool {
+        let norm = self.provider_registry.normalize_or_raw(provider_id);
+        self.setup_state.status.as_ref().is_some_and(|status| {
+            status.checks.iter().any(|check| {
+                let check_norm = self.provider_registry.normalize_or_raw(&check.id);
+                (check.id.eq_ignore_ascii_case(provider_id)
+                    || (!norm.is_empty() && check_norm.eq_ignore_ascii_case(&norm)))
+                    && (!matches!(
+                        check.state,
+                        desk_protocol::SetupCheckState::Ok
+                            | desk_protocol::SetupCheckState::Warning
+                    ) || check.logged_in == Some(false))
+            })
+        })
+    }
+
+    fn auth_needed_picker_providers(&self) -> HashSet<String> {
+        self.picker_providers
+            .iter()
+            .filter(|p| {
+                self.provider_reauth_info(&p.id).0 || self.setup_unready_for_provider(&p.id)
+            })
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
+    fn sync_picker_auth_needed(&mut self, cx: &mut Context<Self>) {
+        let auth_needed = self.auth_needed_picker_providers();
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.set_auth_needed_providers(auth_needed.clone(), cx);
+        });
+        self.bots_pane.update(cx, |pane, cx| {
+            pane.set_auth_needed_providers(auth_needed.clone(), cx);
+        });
+        self.new_session_modal.update(cx, |modal, cx| {
+            modal.set_auth_needed_providers(auth_needed, cx);
         });
     }
 
@@ -6431,6 +6501,18 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::SessionExported {
+                session_id,
+                format,
+                result,
+            } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.apply_session_export_result(format, result, cx);
+                    });
+                }
+                cx.notify();
+            }
             BackendMsg::JumpToSearchHit {
                 session_id,
                 thread_id,
@@ -7436,7 +7518,7 @@ impl DeskApp {
                     self.last_workspace_mode = CenterMode::Bots;
                     self.pending_bot_focus = true;
                     let subagent_config = created.subagent_config.clone();
-                    let view = bot_summary_to_view(*created);
+                    let view = BotListItemView::from_summary(*created);
                     let candidate = bot_mention_candidate(&view);
                     self.thread_pane.update(cx, |pane, cx| {
                         pane.upsert_mention_candidate(candidate.clone(), cx);
@@ -8374,8 +8456,10 @@ impl DeskApp {
                     .filter(|b| b.instructions_md.is_some())
                     .map(|b| b.bot_id.clone())
                     .collect();
-                let incoming_views: Vec<BotListItemView> =
-                    bots.into_iter().map(bot_summary_to_view).collect();
+                let incoming_views: Vec<BotListItemView> = bots
+                    .into_iter()
+                    .map(BotListItemView::from_summary)
+                    .collect();
                 let existing_views = self.bots_pane.read(cx).bots().to_vec();
                 let views = merge_bot_views_preserving_recent_patches(
                     incoming_views,
@@ -9696,6 +9780,7 @@ impl DeskApp {
                     self.add_bot_modal.update(cx, |modal, _| {
                         modal.state.sync_accounts(list.accounts);
                     });
+                    self.sync_picker_auth_needed(cx);
                     cx.notify();
                 }
                 Err(err) => {
@@ -9952,6 +10037,32 @@ impl DeskApp {
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
+            BackendMsg::OpenProviderConnect(provider_id) => {
+                self.show_new_session_modal = false;
+                let (needs_login, reauth_account_id) = self.provider_reauth_info(&provider_id);
+                if needs_login && let Some(acct_id) = reauth_account_id {
+                    self.navigate_to_settings(Some(crate::settings_pane::SettingsTab::General), cx);
+                    let view_gen = self.quota_connection_generation.load(Ordering::Acquire);
+                    self.backend.fetch_account_login_command(view_gen, acct_id);
+                } else {
+                    let setup_unready = provider_id.trim().is_empty()
+                        || self.setup_unready_for_provider(&provider_id);
+                    if setup_unready {
+                        self.center_mode = CenterMode::Setup;
+                        self.setup_state.loading = true;
+                        self.setup_state.error_message = None;
+                        self.setup_state.notice_message = None;
+                        self.backend.fetch_setup_status(generation, true);
+                        self.sync_sidebar_selection(cx);
+                    } else {
+                        self.navigate_to_settings(
+                            Some(crate::settings_pane::SettingsTab::General),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            }
             BackendMsg::SetupStatusLoaded(_, _, res) => {
                 self.setup_state.loading = false;
                 match res {
@@ -9974,6 +10085,7 @@ impl DeskApp {
                             self.center_mode = CenterMode::Setup;
                             self.sync_sidebar_selection(cx);
                         }
+                        self.sync_picker_auth_needed(cx);
                     }
                     Err(err) => {
                         self.setup_state.auto_entry_evaluated = true;
@@ -11721,37 +11833,6 @@ fn room_summary_to_sidebar_item(room: &desk_protocol::RoomSummary) -> RoomSideba
         member_count: member_ids.len(),
         standup_next_index: room.standup_next_index,
         member_avatars: member_ids.into_iter().map(|id| (id, None)).collect(),
-    }
-}
-
-fn bot_summary_to_view(bot: BotSummary) -> BotListItemView {
-    let is_primary = bot.is_primary();
-    let name = if !bot.display_name.trim().is_empty() {
-        bot.display_name
-    } else if !bot.slug.trim().is_empty() {
-        bot.slug.clone()
-    } else {
-        bot.bot_id.clone()
-    };
-    BotListItemView {
-        bot_id: bot.bot_id,
-        slug: bot.slug,
-        execution_mode: bot.execution_mode,
-        name,
-        role: bot.role,
-        origin_template_id: bot.origin_template_id,
-        conversation_id: bot.conversation_id,
-        avatar_seed: bot.avatar_seed,
-        exec_host_id: bot.exec_host_id,
-        state: bot.state,
-        autonomy_level: bot.autonomy_level,
-        approval_mode: bot.approval_mode,
-        write_mode: bot.write_mode,
-        exec_tier: bot.exec_tier,
-        policy_epoch: bot.policy_epoch,
-        soul_sha256: bot.soul_sha256,
-        instructions_md: bot.instructions_md.filter(|s| !s.trim().is_empty()),
-        is_primary,
     }
 }
 
@@ -19468,6 +19549,7 @@ mod tests {
                 autonomy_level,
                 approval_mode: Some(approval_mode.to_string()),
                 write_mode: None,
+                effective_write_scope: None,
                 exec_tier: 1,
                 policy_epoch: 1,
                 soul_sha256: None,
@@ -19568,6 +19650,7 @@ mod tests {
                 autonomy_level,
                 approval_mode: Some(approval_mode.to_string()),
                 write_mode: None,
+                effective_write_scope: None,
                 exec_tier: 1,
                 policy_epoch: 1,
                 soul_sha256: None,

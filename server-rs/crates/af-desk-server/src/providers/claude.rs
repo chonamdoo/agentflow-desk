@@ -828,6 +828,7 @@ impl ProviderAdapter for ClaudeAdapter {
             text_only_one_shot: true,
             supports_isolated_bot_resume: false,
             read_only: true,
+            read_only_lock: None,
             usage_mode: UsageMode::PerTurnDelta,
         },
     };
@@ -2379,11 +2380,15 @@ mod tests {
             effort: None,
             instructions: &instructions,
             handoff_context: None,
-            permission: ResolvedPermission::for_bot_turn(
-                ToolProfile::NoTools,
-                BotWriteMode::ReadOnly,
-                BotTurnContext::DeepDrillPass1,
-            ),
+            permission: crate::providers::resolve_bot_turn_permission(
+                crate::providers::BotTurnPermissionInput {
+                    profile: ToolProfile::NoTools,
+                    write_mode: BotWriteMode::ReadOnly,
+                    context: BotTurnContext::DeepDrillPass1,
+                    cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
+                },
+            )
+            .permission,
             isolation: IsolationScope::Bot,
             account_env: &account_env,
             routing: None,

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast, watch};
 
 use crate::bot_chat_runner::{
-    BotChatOrigin, BotChatRuntime, BotTurnOutcome, bot_agy_read_only_violation,
+    BotChatOrigin, BotChatRuntime, BotTurnOutcome, bot_turn_provider_rejection,
     execute_bot_turn_with_gate, prepare_bot_chat_turn,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
@@ -2909,15 +2909,16 @@ async fn execute_dispatched_routine_run(spec: DispatchedRoutineRun) {
         "workflowRunId": workflow_run_id,
     });
     let prepared = run_db(&runtime.db, move |db| {
-        if bot_agy_read_only_violation(
+        if let Some(err) = bot_turn_provider_rejection(
             db,
             &prep_bot_id,
             None,
             crate::providers::BotTurnContext::Routine,
+            None,
         )? {
             return Err(DbError::Conflict {
                 code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+                message: err.message(),
             });
         }
         prepare_bot_chat_turn(db, &prep_bot_id, &prep_body, BotChatOrigin::Routine)

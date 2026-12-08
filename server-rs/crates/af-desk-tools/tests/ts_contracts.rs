@@ -68,6 +68,7 @@ fn render_is_deterministic_comment_free_and_matches_pilot_contracts() {
     assert_eq!(
         keys,
         [
+            "bots.ts",
             "capabilities.ts",
             "constants.ts",
             "host-mode.ts",
@@ -97,6 +98,17 @@ fn render_is_deterministic_comment_free_and_matches_pilot_contracts() {
         "export type HostResumeResponse = { ok: true, mode: \"normal\", restarting: true, };"
     ));
 
+    let bots = &files["bots.ts"];
+    assert!(bots.contains(
+        "export type BotDirectWriteScope = { \"mode\": \"read_only\", reason: BotWriteScopeReason, } | { \"mode\": \"workspace_write\" } | { \"mode\": \"unavailable\", reason: BotWriteScopeReason, blockedBy: string, };"
+    ));
+    assert!(
+        bots.contains("export type BotEffectiveWriteScope = { direct: BotDirectWriteScope, };")
+    );
+    assert!(bots.contains(
+        "export type BotWriteScopeReason = \"as_configured\" | \"repo_tree\" | \"workspace_unverified\";"
+    ));
+
     let caps = &files["capabilities.ts"];
     for cap in CapabilityId::ALL {
         assert!(caps.contains(&format!("\"{}\"", cap.id())), "{}", cap.id());
@@ -123,6 +135,7 @@ fn render_is_deterministic_comment_free_and_matches_pilot_contracts() {
     let idx = &files["index.ts"];
     for sub in [
         "export type { ",
+        "./bots",
         "./host-mode",
         "./capabilities",
         "./settings",

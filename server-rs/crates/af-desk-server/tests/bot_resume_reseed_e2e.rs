@@ -2008,3 +2008,48 @@ fn assert_no_resume_leak(surface: &str, sentinel: &str) {
         "leaked resumeEpoch key: {surface}"
     );
 }
+
+#[test]
+fn repo_tree_demotion_changes_the_binding_hash_input() {
+    use af_desk_server::providers::{BotTurnContext, BotTurnPermissionInput, BotWriteMode};
+    use af_desk_server::workspace_isolation::BotCwdKind;
+
+    let project_dir = Path::new("/tmp/af-binding-repo-kind");
+    let hash_for = |cwd_kind| {
+        let permission =
+            af_desk_server::providers::resolve_bot_turn_permission(BotTurnPermissionInput {
+                profile: ToolProfile::ReadOnlyExplorer,
+                write_mode: BotWriteMode::WorkspaceWrite,
+                context: BotTurnContext::Direct,
+                cwd_kind,
+            })
+            .permission;
+        compute_bot_resume_binding_hash(&BotResumeBindingInput {
+            provider: "claude",
+            account: None,
+            model: Some("claude-sonnet-4-6"),
+            effort: None,
+            project_dir,
+            isolation: IsolationScope::Bot,
+            isolation_args: &["--flag-a"],
+            permission,
+            write_mode: BotWriteMode::WorkspaceWrite,
+            attachments_dir: None,
+            afdesk_ro_enabled: false,
+            instructions: Some("You are a concise engineer."),
+            execution_mode: "single_pass",
+            through_seq: 2,
+        })
+    };
+    let isolated = hash_for(BotCwdKind::Isolated);
+    let repo = hash_for(BotCwdKind::RepoTree);
+    assert_ne!(
+        isolated, repo,
+        "a write-enabled bot must rebind when its cwd turns out to be a repository"
+    );
+    assert_eq!(
+        repo,
+        hash_for(BotCwdKind::Unverified),
+        "both closed kinds demote to the same read-only permission"
+    );
+}

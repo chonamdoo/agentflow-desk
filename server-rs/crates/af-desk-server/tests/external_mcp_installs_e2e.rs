@@ -393,11 +393,15 @@ done
     drop(claude_session_mcp);
     assert!(!cfg_path.exists(), "RAII drop must delete 0600 file");
 
-    let bot_write_perm = ResolvedPermission::for_bot_turn(
-        ToolProfile::ReadOnlyExplorer,
-        BotWriteMode::WorkspaceWrite,
-        BotTurnContext::Direct,
-    );
+    let bot_write_perm = af_desk_server::providers::resolve_bot_turn_permission(
+        af_desk_server::providers::BotTurnPermissionInput {
+            profile: ToolProfile::ReadOnlyExplorer,
+            write_mode: BotWriteMode::WorkspaceWrite,
+            context: BotTurnContext::Direct,
+            cwd_kind: af_desk_server::workspace_isolation::BotCwdKind::Isolated,
+        },
+    )
+    .permission;
     let codex_bot_a = maybe_prepare_external_mcp_installs_with_class_b_off(
         &db,
         &srv.data_dir,
@@ -554,11 +558,15 @@ done
             None,
         ),
         (
-            ResolvedPermission::for_bot_turn(
-                ToolProfile::ReadOnlyExplorer,
-                BotWriteMode::WorkspaceWrite,
-                BotTurnContext::Routine,
-            ),
+            af_desk_server::providers::resolve_bot_turn_permission(
+                af_desk_server::providers::BotTurnPermissionInput {
+                    profile: ToolProfile::ReadOnlyExplorer,
+                    write_mode: BotWriteMode::WorkspaceWrite,
+                    context: BotTurnContext::Routine,
+                    cwd_kind: af_desk_server::workspace_isolation::BotCwdKind::Isolated,
+                },
+            )
+            .permission,
             IsolationScope::Bot,
             Some("bot-alpha"),
         ),

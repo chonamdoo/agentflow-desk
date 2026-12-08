@@ -10,7 +10,7 @@ use std::{
 use af_desk_db::DeskDb;
 use af_desk_server::{
     config::{Config, HostMode},
-    server::{RunningServer, spawn_server},
+    server::{RunningServer, spawn_server_with_isolated_discovery},
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -33,8 +33,16 @@ impl Fx {
         let data = root.join("data");
         let lock = root.join("lock");
         let repo = root.join("repo");
-        for dir in [&data, &lock, &repo] {
+        let home = root.join("home");
+        let discovery_bin = root.join("discovery-bin");
+        for dir in [&data, &lock, &repo, &home, &discovery_bin] {
             fs::create_dir_all(dir).expect("mkdir");
+        }
+        for name in ["agy", "claude", "codex"] {
+            write_escape_trap(
+                &discovery_bin.join(name),
+                &root.join(format!("escape-{name}")),
+            );
         }
         fs::write(repo.join("README.md"), "# Test Repo\n").expect("write readme");
         let cfg = Config {
@@ -55,7 +63,9 @@ impl Fx {
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
-        let srv = spawn_server(cfg, None).await.expect("spawn server");
+        let srv = spawn_server_with_isolated_discovery(cfg, home, discovery_bin, true)
+            .await
+            .expect("spawn server");
         let cli = root.join("fake-agy-acp.sh");
         write_fake_acp_cli(&cli, &root);
         srv.set_test_provider_bin(Some(cli));
@@ -118,10 +128,29 @@ impl Fx {
         (status, json)
     }
 
+    fn assert_no_real_provider_ran(&self) {
+        for name in ["claude", "codex", "agy"] {
+            assert!(
+                !self.root.join(format!("escape-{name}")).exists(),
+                "{name} was resolved from the isolated PATH instead of the test provider override"
+            );
+        }
+    }
+
     async fn finish(self) {
+        self.assert_no_real_provider_ran();
         self.srv.shutdown().await;
         let _ = fs::remove_dir_all(self.root);
     }
+}
+
+fn write_escape_trap(path: &Path, marker: &Path) {
+    fs::write(
+        path,
+        format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display()),
+    )
+    .expect("write escape trap");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod escape trap");
 }
 
 fn write_fake_acp_cli(path: &Path, root: &Path) {
@@ -718,5 +747,88 @@ async fn agy_write_worker_session_and_workspace_write_bot_succeed() {
     .unwrap_or_else(|_| panic!("agy workspace_write bot completed; last={last_thread}"));
     assert_eq!(done_bot["content"], "AGY_WRITE_OK");
     assert!(fx.calls() >= 2);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn agy_write_bot_bound_to_a_repository_is_refused_with_repo_copy_and_zero_spawn() {
+    let fx = Fx::start().await;
+    let git_repo = fx.root.join("git-repo");
+    fs::create_dir_all(git_repo.join(".git/objects")).expect("git repo");
+    let (st, proj) = fx
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "id": "proj-git",
+                "name": "GitProj",
+                "path": git_repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+
+    let (st, bot) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-agy-git",
+                "slug": "bot-agy-git",
+                "displayName": "AGY Git Bot",
+                "role": "engineer",
+                "agentHarness": "agy",
+                "model": "gemini-4-neon",
+                "writeMode": "workspace_write",
+                "projectId": "proj-git"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+    assert_eq!(
+        bot["bot"]["effectiveWriteScope"],
+        json!({
+            "direct": {
+                "mode": "unavailable",
+                "reason": "repo_tree",
+                "blockedBy": "providers.agy_read_only"
+            }
+        })
+    );
+
+    for (label, path, body) in [
+        (
+            "direct message",
+            "/api/bots/bot-agy-git/messages",
+            json!({ "content": "edit a file" }),
+        ),
+        (
+            "direct run",
+            "/api/bots/bot-agy-git/runs",
+            json!({ "prompt": "edit a file" }),
+        ),
+    ] {
+        let (st, resp) = fx.req(Method::POST, path, Some(body)).await;
+        assert_agy_ro_refused(st, &resp, label);
+        let message = resp["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("Bot turns inside a project repository run read-only"),
+            "{label}: {message}"
+        );
+        assert!(
+            !message.contains("ACP permission locks"),
+            "{label}: the repository copy replaces the generic copy: {message}"
+        );
+    }
+    let (st, thread) = fx
+        .req(Method::GET, "/api/bots/bot-agy-git/messages", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{thread}");
+    assert_eq!(
+        thread["messages"].as_array().expect("messages").len(),
+        0,
+        "refused turns must not write to the thread: {thread}"
+    );
+    assert_eq!(fx.calls(), 0, "refused turns must spawn no process");
     fx.finish().await;
 }

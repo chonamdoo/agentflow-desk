@@ -40,20 +40,20 @@ use desk_protocol::{
     RoomProgressEvent, RoomSummary, RuntimeResponse, ScheduleCalendarResponse, SecretsListResponse,
     SelfImprovementProjectState, SelfImprovementProposalExport, SelfImprovementSettings,
     SendExecuteRequest, SendRoomMessageRequest, ServerTranscriptSearchQuery,
-    ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus, SessionWorkItem,
-    SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse,
-    SetupLoginCommandResponse, SetupStatusResponse, SlashCommand, StartSessionOutcome,
-    StartSessionRequest, StartSideChatRequest, TailscalePairRequest, TailscalePairResponse,
-    TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields, ToolOutputBlobResponse, TurnStatus,
-    UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
-    UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UploadBotToneRequest,
-    UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse,
-    UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
-    UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
-    VoiceInventoryResponse, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
-    WorkflowRunStepsResponse, classify_project_remove_blocker, classify_project_remove_op,
-    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
-    parse_project_remove_http_blocker,
+    ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus, SessionTranscriptExport,
+    SessionWorkItem, SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument,
+    SetupCompleteResponse, SetupLoginCommandResponse, SetupStatusResponse, SlashCommand,
+    StartSessionOutcome, StartSessionRequest, StartSideChatRequest, TailscalePairRequest,
+    TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields,
+    ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse, UpdateNotesResponse,
+    UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse,
+    UploadBotToneRequest, UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest,
+    UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary,
+    UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
+    UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
+    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
+    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -73,7 +73,7 @@ use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::NewSessionSubmit;
 use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote_desk};
 use crate::server_host::{ManagedDeskServer, ServerLaunchOptions, ensure_local_desk_running};
-use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
+use crate::thread_pane::{ThreadExportFormat, ThreadItemView, ThreadRoleKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionMode {
@@ -224,6 +224,11 @@ pub enum BackendMsg {
     SessionCompacted {
         session_id: String,
         result: Result<(), String>,
+    },
+    SessionExported {
+        session_id: String,
+        format: ThreadExportFormat,
+        result: Result<SessionTranscriptExport, String>,
     },
     SelectSession(String),
     JumpToSearchHit {
@@ -626,6 +631,7 @@ pub enum BackendMsg {
         result: Result<SetupLoginCommandResponse, String>,
     },
     OpenSetupView,
+    OpenProviderConnect(String),
     SetupUiAction(crate::setup_view::SetupAction),
     CopyProviderLoginCommand(String),
     OpenProviderLoginCommandInTerminal(AccountLoginCommandResponse),
@@ -2357,6 +2363,31 @@ impl BackendController {
             };
             let _ = tx
                 .send(BackendMsg::SessionCompacted { session_id, result })
+                .await;
+        });
+    }
+
+    pub fn export_session(&self, session_id: String, format: ThreadExportFormat) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionExported {
+                session_id,
+                format,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .export_session(&session_id)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::SessionExported {
+                    session_id,
+                    format,
+                    result,
+                })
                 .await;
         });
     }
@@ -9729,6 +9760,7 @@ impl PendingHookBatch {
             role_kind: ThreadRoleKind::HookSummary,
             body,
             meta,
+            error_summary: None,
             file_evidence: None,
         });
         *self = Self::default();
@@ -9848,6 +9880,7 @@ fn format_failed_hook_item(
         role_kind: ThreadRoleKind::Error,
         body,
         meta,
+        error_summary: None,
         file_evidence: None,
     }
 }
@@ -9887,6 +9920,7 @@ fn item_to_view(
                 role_kind: ThreadRoleKind::User,
                 body,
                 meta: thread_timestamp(&rec.created_at, Some(dated_user_days)),
+                error_summary: None,
                 file_evidence: None,
             })
         }
@@ -9911,6 +9945,7 @@ fn item_to_view(
                 role_kind: ThreadRoleKind::Assistant,
                 body: trimmed.to_string(),
                 meta,
+                error_summary: None,
                 file_evidence,
             })
         }
@@ -9930,6 +9965,7 @@ fn item_to_view(
                 role_kind: ThreadRoleKind::Other,
                 body: text.to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             })
         }
@@ -9945,6 +9981,7 @@ fn item_to_view(
                 role_kind: ThreadRoleKind::Other,
                 body: trimmed.to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             })
         }
@@ -9954,6 +9991,7 @@ fn item_to_view(
             role_kind: ThreadRoleKind::Error,
             body: e.error.message.trim().to_string(),
             meta: e.error.code.clone(),
+            error_summary: None,
             file_evidence: turn
                 .filter(|t| !t.id.is_empty() && !t.thread_id.is_empty() && !t.session_id.is_empty())
                 .and(e.file_evidence.as_ref())
@@ -9975,6 +10013,7 @@ fn item_to_view(
                 role_kind: ThreadRoleKind::Other,
                 body: trimmed.to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             })
         }
@@ -10068,6 +10107,7 @@ fn format_tool_call_item(id: String, t: &ToolCallItemFields) -> ThreadItemView {
         })
         .unwrap_or_else(|| badge.clone());
 
+    let error_summary = extract_tool_call_error_summary(t);
     let meta = match t.status {
         ItemStatus::InProgress => Some("실행 중".to_string()),
         ItemStatus::Failed => match t.exit_code {
@@ -10075,7 +10115,11 @@ fn format_tool_call_item(id: String, t: &ToolCallItemFields) -> ThreadItemView {
             _ => Some("실패".to_string()),
         },
         ItemStatus::Declined | ItemStatus::Cancelled => Some("취소됨".to_string()),
-        _ => t.duration_ms.map(|ms| format!("{ms}ms")),
+        _ if t.error.is_some() => Some("실패".to_string()),
+        _ => match t.exit_code {
+            Some(code) if code != 0 => Some(format!("실패 (exit {code})")),
+            _ => t.duration_ms.map(|ms| format!("{ms}ms")),
+        },
     };
 
     ThreadItemView {
@@ -10084,8 +10128,131 @@ fn format_tool_call_item(id: String, t: &ToolCallItemFields) -> ThreadItemView {
         role_kind: ThreadRoleKind::Tool,
         body: truncate_inline(&summary, MAX_INLINE_SUMMARY_CHARS),
         meta,
+        error_summary,
         file_evidence: None,
     }
+}
+
+fn extract_tool_call_error_summary(t: &ToolCallItemFields) -> Option<String> {
+    let non_zero_exit = t.exit_code.is_some_and(|code| code != 0);
+    let is_failed = matches!(t.status, ItemStatus::Failed | ItemStatus::Declined)
+        || t.error.is_some()
+        || non_zero_exit;
+    if !is_failed {
+        return None;
+    }
+    if let Some(err) = t.error.as_ref()
+        && let Some(msg) = clean_non_json_inline(&err.message)
+    {
+        let combined = match err.code.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+            Some(code)
+                if !msg
+                    .to_ascii_lowercase()
+                    .contains(&code.to_ascii_lowercase()) =>
+            {
+                format!("{code}: {msg}")
+            }
+            _ => msg,
+        };
+        return Some(truncate_inline(&combined, MAX_INLINE_SUMMARY_CHARS));
+    }
+    if let Some(output) = t.output.as_ref()
+        && let Some(summary) = summarize_error_output_text(&output.text)
+    {
+        return Some(truncate_inline(&summary, MAX_INLINE_SUMMARY_CHARS));
+    }
+    None
+}
+
+fn summarize_error_json_value(val: &serde_json::Value, depth: usize) -> Option<String> {
+    if depth >= 5 {
+        return None;
+    }
+    match val {
+        serde_json::Value::String(s) => first_error_line(s),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .find_map(|item| summarize_error_json_value(item, depth + 1)),
+        serde_json::Value::Object(map) => {
+            for key in [
+                "error",
+                "message",
+                "detail",
+                "reason",
+                "stderr",
+                "summary",
+                "text",
+                "description",
+                "content",
+            ] {
+                if let Some(field) = map.get(key)
+                    && let Some(found) = summarize_error_json_value(field, depth + 1)
+                {
+                    return Some(found);
+                }
+            }
+            if map.len() == 1
+                && let Some((_, inner)) = map.iter().next()
+            {
+                return summarize_error_json_value(inner, depth + 1);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn first_error_line(raw: &str) -> Option<String> {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let preferred = lines
+        .iter()
+        .copied()
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.starts_with("error")
+                || lower.starts_with("fatal")
+                || lower.starts_with("panic")
+                || lower.starts_with("exception")
+                || lower.starts_with("failed")
+                || lower.starts_with("fail:")
+                || lower.contains("error:")
+                || lower.contains("error[")
+                || lower.contains("command not found")
+                || lower.contains("permission denied")
+                || lower.contains("no such file")
+                || lower.contains("timed out")
+                || lower.contains("enoent")
+                || lower.contains("eacces")
+                || lower.contains("unauthorized")
+                || lower.contains("forbidden")
+        })
+        .unwrap_or(lines[0]);
+    let collapsed: String = preferred.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+fn summarize_error_output_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if looks_like_json_blob(trimmed) {
+        return serde_json::from_str::<serde_json::Value>(trimmed)
+            .ok()
+            .and_then(|val| summarize_error_json_value(&val, 0));
+    }
+    first_error_line(trimmed)
 }
 
 fn format_other_item(
@@ -10124,17 +10291,65 @@ fn format_other_item(
                     .and_then(summarize_output_text)
             })
             .unwrap_or_else(|| "결과 수신 완료".to_string());
-        let meta = v
-            .get("durationMs")
-            .or_else(|| v.get("duration_ms"))
-            .and_then(serde_json::Value::as_u64)
-            .map(|ms| format!("{ms}ms"));
+        let is_error = v
+            .get("isError")
+            .or_else(|| v.get("is_error"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+            || v.get("status")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| {
+                    matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "failed" | "error" | "declined"
+                    )
+                })
+            || v.get("error").is_some_and(|e| !e.is_null());
+        let error_summary = if is_error {
+            v.get("error")
+                .and_then(|e| summarize_error_json_value(e, 0))
+                .or_else(|| {
+                    v.get("message")
+                        .or_else(|| v.get("summary"))
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(first_error_line)
+                })
+                .or_else(|| {
+                    v.get("output")
+                        .and_then(|o| {
+                            o.as_str()
+                                .or_else(|| o.get("text").and_then(serde_json::Value::as_str))
+                        })
+                        .and_then(summarize_error_output_text)
+                })
+                .or_else(|| {
+                    v.get("content")
+                        .and_then(|c| summarize_error_json_value(c, 0))
+                        .or_else(|| {
+                            v.get("text")
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(summarize_error_output_text)
+                        })
+                })
+                .map(|s| truncate_inline(&s, MAX_INLINE_SUMMARY_CHARS))
+        } else {
+            None
+        };
+        let meta = if is_error {
+            Some("실패".to_string())
+        } else {
+            v.get("durationMs")
+                .or_else(|| v.get("duration_ms"))
+                .and_then(serde_json::Value::as_u64)
+                .map(|ms| format!("{ms}ms"))
+        };
         return Some(ThreadItemView {
             id,
             badge: name.to_string(),
             role_kind: ThreadRoleKind::Tool,
             body: truncate_inline(&summary, MAX_INLINE_SUMMARY_CHARS),
             meta,
+            error_summary,
             file_evidence: None,
         });
     }
@@ -10149,6 +10364,7 @@ fn format_other_item(
             role_kind: ThreadRoleKind::Other,
             body: truncate_inline(&todo_summary, MAX_INLINE_SUMMARY_CHARS),
             meta: None,
+            error_summary: None,
             file_evidence: None,
         });
     }
@@ -10161,6 +10377,7 @@ fn format_other_item(
             role_kind: ThreadRoleKind::Other,
             body: truncate_inline(&plan_summary, MAX_INLINE_SUMMARY_CHARS),
             meta: None,
+            error_summary: None,
             file_evidence: None,
         });
     }
@@ -10197,6 +10414,7 @@ fn format_other_item(
         role_kind: ThreadRoleKind::Other,
         body: truncate_inline(&readable, MAX_INLINE_SUMMARY_CHARS),
         meta: None,
+        error_summary: None,
         file_evidence: None,
     })
 }
@@ -15035,5 +15253,180 @@ Idle: 2
         }
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), sup_task).await;
+    }
+
+    #[test]
+    fn format_tool_call_item_extracts_inline_error_summary_from_error_and_output() {
+        let mk_record = |item: Item| ItemRecord {
+            session_id: "s1".to_string(),
+            thread_id: "th1".to_string(),
+            turn_id: "t1".to_string(),
+            position: 0,
+            created_at: "2026-12-08T01:00:00Z".to_string(),
+            updated_at: "2026-12-08T01:00:00Z".to_string(),
+            item,
+        };
+        let mut days = HashSet::new();
+
+        let with_error = item_to_view(
+            &mk_record(Item::ToolCall(Box::new(ToolCallItemFields {
+                id: "err-1".to_string(),
+                status: ItemStatus::Failed,
+                tool_name: "mcp_tool_call".to_string(),
+                tool_kind: ToolKind::Mcp,
+                title: None,
+                input: None,
+                output: None,
+                error: Some(desk_protocol::ServerErrorInfo {
+                    code: Some("unauthorized".to_string()),
+                    message: "Token expired\nplease re-login".to_string(),
+                    retryable: None,
+                }),
+                duration_ms: Some(15),
+                command: None,
+                cwd: None,
+                exit_code: None,
+                path: None,
+                query: None,
+                url: None,
+                server: Some("docs".to_string()),
+                tool: Some("fetch".to_string()),
+                action: None,
+                changes: None,
+            }))),
+            None,
+            &mut days,
+        )
+        .expect("tool view with error");
+        assert_eq!(with_error.meta.as_deref(), Some("실패"));
+        assert_eq!(
+            with_error.error_summary.as_deref(),
+            Some("unauthorized: Token expired")
+        );
+
+        let with_cmd_output = item_to_view(
+            &mk_record(Item::ToolCall(Box::new(ToolCallItemFields {
+                id: "err-2".to_string(),
+                status: ItemStatus::Failed,
+                tool_name: "Bash".to_string(),
+                tool_kind: ToolKind::Command,
+                title: None,
+                input: None,
+                output: Some(ToolOutput {
+                    text: "> app@1.0 test\nzsh:1: command not found: foobar\nexit 127".to_string(),
+                    truncated: false,
+                    total_bytes: None,
+                    artifact_id: None,
+                }),
+                error: None,
+                duration_ms: Some(42),
+                command: Some("foobar".to_string()),
+                cwd: None,
+                exit_code: Some(127),
+                path: None,
+                query: None,
+                url: None,
+                server: None,
+                tool: None,
+                action: None,
+                changes: None,
+            }))),
+            None,
+            &mut days,
+        )
+        .expect("command failure view");
+        assert_eq!(with_cmd_output.body, "foobar");
+        assert_eq!(with_cmd_output.meta.as_deref(), Some("실패 (exit 127)"));
+        assert_eq!(
+            with_cmd_output.error_summary.as_deref(),
+            Some("zsh:1: command not found: foobar")
+        );
+
+        let with_mcp_json = item_to_view(
+            &mk_record(Item::ToolCall(Box::new(ToolCallItemFields {
+                id: "err-3".to_string(),
+                status: ItemStatus::Failed,
+                tool_name: "mcp_tool_call".to_string(),
+                tool_kind: ToolKind::Mcp,
+                title: Some("docs: search".to_string()),
+                input: None,
+                output: Some(ToolOutput {
+                    text: r#"{"isError":true,"content":[{"type":"text","text":"Missing required parameter: id"}]}"#.to_string(),
+                    truncated: false,
+                    total_bytes: None,
+                    artifact_id: None,
+                }),
+                error: None,
+                duration_ms: None,
+                command: None,
+                cwd: None,
+                exit_code: None,
+                path: None,
+                query: None,
+                url: None,
+                server: Some("docs".to_string()),
+                tool: Some("search".to_string()),
+                action: None,
+                changes: None,
+            }))),
+            None,
+            &mut days,
+        )
+        .expect("mcp json error view");
+        assert_eq!(
+            with_mcp_json.error_summary.as_deref(),
+            Some("Missing required parameter: id")
+        );
+
+        let tool_result_err = item_to_view(
+            &mk_record(Item::Other(serde_json::json!({
+                "id": "tr-err",
+                "type": "tool_result",
+                "toolName": "Read",
+                "isError": true,
+                "output": "ENOENT: no such file or directory"
+            }))),
+            None,
+            &mut days,
+        )
+        .expect("tool_result error view");
+        assert_eq!(tool_result_err.meta.as_deref(), Some("실패"));
+        assert_eq!(
+            tool_result_err.error_summary.as_deref(),
+            Some("ENOENT: no such file or directory")
+        );
+
+        let ok_cmd = item_to_view(
+            &mk_record(Item::ToolCall(Box::new(ToolCallItemFields {
+                id: "ok-1".to_string(),
+                status: ItemStatus::Completed,
+                tool_name: "Bash".to_string(),
+                tool_kind: ToolKind::Command,
+                title: None,
+                input: None,
+                output: Some(ToolOutput {
+                    text: "all passed".to_string(),
+                    truncated: false,
+                    total_bytes: None,
+                    artifact_id: None,
+                }),
+                error: None,
+                duration_ms: Some(12),
+                command: Some("cargo test".to_string()),
+                cwd: None,
+                exit_code: Some(0),
+                path: None,
+                query: None,
+                url: None,
+                server: None,
+                tool: None,
+                action: None,
+                changes: None,
+            }))),
+            None,
+            &mut days,
+        )
+        .expect("ok cmd view");
+        assert_eq!(ok_cmd.error_summary, None);
     }
 }

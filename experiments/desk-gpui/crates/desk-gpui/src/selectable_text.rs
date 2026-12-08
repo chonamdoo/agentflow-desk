@@ -743,8 +743,10 @@ pub fn context_menu_disabled_item(
         )
 }
 
-pub fn render_copy_chip(
+pub fn render_labeled_copy_chip(
     id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    copied_label: impl Into<SharedString>,
     copied: bool,
     palette: &'static ThemePalette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
@@ -782,7 +784,20 @@ pub fn render_copy_chip(
             cx.stop_propagation();
             on_click(window, cx);
         })
-        .child(if copied { "✓ 복사됨" } else { "복사" })
+        .child(if copied {
+            copied_label.into()
+        } else {
+            label.into()
+        })
+}
+
+pub fn render_copy_chip(
+    id: impl Into<ElementId>,
+    copied: bool,
+    palette: &'static ThemePalette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    render_labeled_copy_chip(id, "복사", "✓ 복사됨", copied, palette, on_click)
 }
 
 pub type SelectableLinkClickHandler = Arc<dyn Fn(&str, &mut Window, &mut App) + Send + Sync>;

@@ -16,6 +16,7 @@ import type {
   RoomReplyTarget,
   ScenarioPackV1,
 } from "@codeden/contracts/bots";
+import type { BotEffectiveWriteScope } from "@/generated/contracts";
 import { serverOrigin } from "@/lib/api";
 import { parseRoomOwnerCardsBoundary, RoomOwnerCardWireSchema } from "@/lib/decision-queries";
 import type { BotCardItem, CardTicketDispatch } from "./bot-cards";
@@ -29,6 +30,7 @@ import type {
   RoomOwnerCard,
   WorkspaceLinkItem,
 } from "./bot-workspace";
+import { readEffectiveWriteScope } from "./bot-write-scope";
 
 export type { RoomActionKind, RoomReplyTarget };
 
@@ -158,6 +160,7 @@ export interface BotApiSummaryRow {
   readonly soulSha256?: string;
   readonly autonomyLevel: number;
   readonly writeMode?: BotWriteMode;
+  readonly effectiveWriteScope?: BotEffectiveWriteScope;
   readonly execTier: number;
   readonly bindingId?: string | null;
   readonly policyEpoch: number;
@@ -414,6 +417,10 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
     status: mapBotStateToStatus(row.state),
     autonomyLevel: clampAutonomyLevel(row.autonomyLevel),
     writeMode: normalizeBotWriteMode(row.writeMode),
+    effectiveWriteScope: readEffectiveWriteScope(
+      row.effectiveWriteScope,
+      normalizeBotWriteMode(row.writeMode),
+    ),
     soulSha256: row.soulSha256 ?? "",
     modelLabel: "default",
     harnessLabel: `tier-${row.execTier}`,
@@ -435,6 +442,10 @@ export function mergeBotDetailIntoRosterItem(
   detail: BotDetailPayload,
 ): BotRosterItem {
   const bot = detail.bot;
+  const writeMode =
+    bot.writeMode !== undefined
+      ? normalizeBotWriteMode(bot.writeMode)
+      : (base.writeMode ?? "read_only");
   return {
     ...base,
     name: bot.displayName,
@@ -443,10 +454,9 @@ export function mergeBotDetailIntoRosterItem(
     isPrimary: bot.kind === "primary",
     status: mapBotStateToStatus(bot.state),
     autonomyLevel: clampAutonomyLevel(bot.autonomyLevel),
-    writeMode:
-      bot.writeMode !== undefined
-        ? normalizeBotWriteMode(bot.writeMode)
-        : (base.writeMode ?? "read_only"),
+    writeMode,
+    effectiveWriteScope:
+      readEffectiveWriteScope(bot.effectiveWriteScope, writeMode) ?? base.effectiveWriteScope,
     soulSha256: bot.soulSha256 ?? base.soulSha256,
     modelLabel:
       detail.providerBinding?.model ?? detail.providerPreference?.model ?? base.modelLabel,
