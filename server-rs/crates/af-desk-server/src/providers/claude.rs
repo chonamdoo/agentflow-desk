@@ -827,7 +827,6 @@ impl ProviderAdapter for ClaudeAdapter {
             af_coding_delegation: true,
             text_only_one_shot: true,
             supports_isolated_bot_resume: false,
-            read_only: true,
             read_only_lock: None,
             usage_mode: UsageMode::PerTurnDelta,
         },
@@ -870,6 +869,23 @@ fn claude_abs_dir_glob_rule(tool: &str, dir: &Path) -> Option<String> {
         format!("//{trimmed}")
     };
     Some(format!("{tool}({prefixed}/**)"))
+}
+
+fn claude_protected_name_deny_rules(dir: &Path) -> Vec<String> {
+    let mut rules = Vec::new();
+    for tool in ["Edit", "Write"] {
+        let Some(root_glob) = claude_abs_dir_glob_rule(tool, dir) else {
+            continue;
+        };
+        let Some(base) = root_glob.strip_suffix("/**)") else {
+            continue;
+        };
+        for name in crate::workspace_isolation::BOT_PROTECTED_PATH_NAMES {
+            rules.push(format!("{base}/**/{name})"));
+            rules.push(format!("{base}/**/{name}/**)"));
+        }
+    }
+    rules
 }
 
 impl ClaudeAdapter {
@@ -1116,6 +1132,13 @@ impl ClaudeAdapter {
             scoped_rules.push("WebSearch".to_string());
             scoped_rules.push("WebFetch".to_string());
             append_claude_allowed_tools(&mut args, &scoped_rules);
+            if let Some(cwd) = effective_cwd {
+                let deny_rules = claude_protected_name_deny_rules(cwd);
+                if !deny_rules.is_empty() {
+                    args.push("--disallowedTools".to_string());
+                    args.push(deny_rules.join(","));
+                }
+            }
         } else if request.permission.profile() == ToolProfile::ReadOnlyExplorer
             && matches!(
                 request.isolation,
@@ -2446,6 +2469,85 @@ mod tests {
                 .any(|a| a == "--include-partial-messages"),
             "expected --include-partial-messages on Claude session turns: {session_args:?}"
         );
+    }
+
+    fn claude_args_for_cwd_turn(
+        policy: crate::session_runner::TurnPermissionPolicy,
+        profile: crate::session_runner::ToolProfile,
+        cwd: &std::path::Path,
+    ) -> Vec<String> {
+        use crate::providers::{
+            AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
+            SupportedProvider, TurnInstructions, TurnRequest,
+        };
+        let instructions =
+            TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
+        let account_env = AccountRuntimeEnv::default();
+        SupportedProvider::Claude
+            .launch(&TurnRequest {
+                prompt: "edit repo",
+                resume_token: None,
+                model: Some("claude-opus-5-5"),
+                effort: None,
+                instructions: &instructions,
+                handoff_context: None,
+                permission: ResolvedPermission::from_parts(profile, policy, false),
+                isolation: IsolationScope::Session,
+                account_env: &account_env,
+                routing: None,
+                readonly_mcp: None,
+                session_work_items_mcp: None,
+                skill_mcp: None,
+                external_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: Some(cwd),
+            })
+            .spawn_spec()
+            .args
+            .clone()
+    }
+
+    #[test]
+    fn claude_bot_workspace_write_denies_nested_git_and_agent_flow_writes() {
+        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+        let root =
+            std::env::temp_dir().join(format!("af-claude-deny-{}", af_desk_db::write::new_uuid()));
+        std::fs::create_dir_all(&root).expect("cwd");
+        let canon = std::fs::canonicalize(&root).expect("canon");
+
+        let write_args = claude_args_for_cwd_turn(
+            TurnPermissionPolicy::BotWorkspaceWrite,
+            ToolProfile::WriteWorker,
+            &root,
+        );
+        let denied = write_args
+            .windows(2)
+            .find(|w| w[0] == "--disallowedTools")
+            .map(|w| w[1].clone())
+            .expect("write turn must emit --disallowedTools");
+        for tool in ["Edit", "Write"] {
+            for name in [".git", ".agent-flow"] {
+                for suffix in ["", "/**"] {
+                    let expected = format!("{tool}(/{}/**/{name}{suffix})", canon.display());
+                    assert!(
+                        denied.split(',').any(|r| r == expected),
+                        "missing {expected} in {denied}"
+                    );
+                }
+            }
+        }
+
+        let ro_args = claude_args_for_cwd_turn(
+            TurnPermissionPolicy::ReadOnly,
+            ToolProfile::ReadOnlyExplorer,
+            &root,
+        );
+        assert!(
+            !ro_args.iter().any(|a| a == "--disallowedTools"),
+            "read-only turn must not emit deny rules: {ro_args:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

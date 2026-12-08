@@ -147,11 +147,23 @@ pub struct ReadOnlyLockSpec {
 pub type ReadOnlyLockState = (ReadOnlyLockSpec, crate::capability::State);
 
 pub fn read_only_lock_state(provider: SupportedProvider) -> Option<ReadOnlyLockState> {
-    let spec = provider.descriptor().capabilities.read_only_lock?;
+    lock_state_for_spec(provider.descriptor().capabilities.read_only_lock)
+}
+
+pub fn lock_state_for_spec(spec: Option<ReadOnlyLockSpec>) -> Option<ReadOnlyLockState> {
+    let spec = spec?;
     let row_state = crate::capability::rows()
         .find(|row| row.capability == spec.capability)
         .map(|row| (row.state)(&crate::capability::ProbeCtx::default()));
     Some((spec, lock_state_for_row(row_state)))
+}
+
+pub fn read_only_supported_for_lock(lock: Option<ReadOnlyLockState>) -> bool {
+    !matches!(lock, Some((_, crate::capability::State::Unavailable(_))))
+}
+
+pub fn read_only_supported(provider: SupportedProvider) -> bool {
+    read_only_supported_for_lock(read_only_lock_state(provider))
 }
 
 pub fn lock_state_for_row(row_state: Option<crate::capability::State>) -> crate::capability::State {
@@ -627,6 +639,17 @@ impl ProviderDescriptor {
 
     /// Converts this static descriptor and live enabled flag into the `/api/snapshot` wire DTO.
     pub fn to_dto(&self, enabled: bool) -> ProviderDescriptorDto {
+        self.to_dto_with_lock(
+            enabled,
+            lock_state_for_spec(self.capabilities.read_only_lock),
+        )
+    }
+
+    fn to_dto_with_lock(
+        &self,
+        enabled: bool,
+        lock: Option<ReadOnlyLockState>,
+    ) -> ProviderDescriptorDto {
         ProviderDescriptorDto {
             id: self.id.to_string(),
             display_name: self.display_name.to_string(),
@@ -655,7 +678,7 @@ impl ProviderDescriptor {
                 },
                 auto_fallback: self.capabilities.auto_fallback,
                 af_coding_delegation: self.capabilities.af_coding_delegation,
-                read_only: self.capabilities.read_only,
+                read_only: read_only_supported_for_lock(lock),
             },
             cli_sync_supported: self.cli_sync.is_some(),
             cli_sync_path: self
@@ -850,7 +873,6 @@ pub struct Capabilities {
     pub af_coding_delegation: bool,
     pub text_only_one_shot: bool,
     pub supports_isolated_bot_resume: bool,
-    pub read_only: bool,
     pub read_only_lock: Option<ReadOnlyLockSpec>,
     pub usage_mode: UsageMode,
 }
@@ -2235,6 +2257,19 @@ mod tests {
     }
 
     #[test]
+    fn provider_dto_read_only_follows_lock_row_state() {
+        use crate::capability::{Reason, State};
+        let agy = SupportedProvider::Agy.descriptor();
+        let spec = agy.capabilities.read_only_lock.expect("agy lock");
+        let disabled = Some((spec, State::Unavailable(Reason::Disabled)));
+        let available = Some((spec, State::Available));
+        assert!(!agy.to_dto_with_lock(true, disabled).capabilities.read_only);
+        assert!(agy.to_dto_with_lock(true, available).capabilities.read_only);
+        let claude = SupportedProvider::Claude.descriptor();
+        assert!(claude.to_dto_with_lock(true, None).capabilities.read_only);
+    }
+
+    #[test]
     fn provider_dtos_expose_read_only_capability() {
         let dtos = all_provider_dtos(&[]);
         let claude = dtos.iter().find(|d| d.id == "claude").expect("claude");
@@ -2243,6 +2278,8 @@ mod tests {
         assert!(claude.capabilities.read_only);
         assert!(codex.capabilities.read_only);
         assert!(!agy.capabilities.read_only);
+        assert!(read_only_supported(SupportedProvider::Claude));
+        assert!(!read_only_supported(SupportedProvider::Agy));
         let agy_json = serde_json::to_value(agy).expect("serialize agy dto");
         assert_eq!(agy_json["capabilities"]["readOnly"], false);
         let claude_json = serde_json::to_value(claude).expect("serialize claude dto");

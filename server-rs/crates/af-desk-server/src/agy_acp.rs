@@ -785,6 +785,63 @@ fn path_has_protected_component(target: &Path, base_cwd: &Path) -> bool {
         .is_some_and(|resolved| touches_protected(&resolved, &canon_base))
 }
 
+const BOT_PROTECTED_WALK_MAX_DEPTH: usize = 32;
+const BOT_PROTECTED_WALK_MAX_ENTRIES: usize = 10_000;
+
+fn directory_holds_protected_entry_within(
+    dir: &Path,
+    max_depth: usize,
+    max_entries: usize,
+) -> bool {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    let mut seen = 0usize;
+    while let Some((current, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            seen += 1;
+            if seen > max_entries {
+                return true;
+            }
+            let name = entry.file_name();
+            if crate::workspace_isolation::BOT_PROTECTED_PATH_NAMES
+                .iter()
+                .any(|protected| name.eq_ignore_ascii_case(protected))
+            {
+                return true;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                return true;
+            };
+            if file_type.is_dir() {
+                if depth + 1 > max_depth {
+                    return true;
+                }
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    false
+}
+
+fn removal_target_holds_protected_entry(target: &Path, base_cwd: &Path) -> bool {
+    let Some(resolved) = resolve_path_for_containment(target, base_cwd) else {
+        return true;
+    };
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(meta) if meta.file_type().is_dir() => directory_holds_protected_entry_within(
+            &resolved,
+            BOT_PROTECTED_WALK_MAX_DEPTH,
+            BOT_PROTECTED_WALK_MAX_ENTRIES,
+        ),
+        _ => false,
+    }
+}
+
 fn strip_file_uri_scheme_ci(raw: &str) -> Option<&str> {
     let prefix = raw.get(..7)?;
     if !prefix.eq_ignore_ascii_case("file://") {
@@ -1013,6 +1070,8 @@ pub fn permission_outcome_for_policy_with_context(
                 && target_paths.iter().all(|target| {
                     path_is_within_root(target, base_cwd, base_cwd)
                         && !path_has_protected_component(target, base_cwd)
+                        && !(matches!(kind, "delete" | "move")
+                            && removal_target_holds_protected_entry(target, base_cwd))
                 });
             let kinds: &[&str] = if all_contained {
                 &ALLOW_ONCE_OR_REJECT_ONCE
@@ -7446,6 +7505,67 @@ done
             "reject",
             "dot-dot detour must not hide a protected name behind a .git symlink"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bot_workspace_write_delete_and_move_of_directory_holding_protected_entry_rejected() {
+        let root = std::env::temp_dir().join(format!("agy-bww-dirwalk-{}", uuid::Uuid::new_v4()));
+        let workspace = root.join("workspace");
+        for dir in [
+            workspace.join("vendor/pkg/.GIT"),
+            workspace.join("plain/inner"),
+            workspace.join("agentdir/deep/.agent-flow"),
+        ] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        std::fs::write(workspace.join("plain/inner/a.txt"), "x").expect("file");
+        let options = json!([
+            { "optionId": "allow", "kind": "allow_once" },
+            { "optionId": "reject", "kind": "reject_once" }
+        ]);
+        let outcome = |kind: &str, target: &str| -> String {
+            let req = json!({
+                "toolCall": {
+                    "toolCallId": "tc-dirwalk",
+                    "kind": kind,
+                    "rawInput": { "path": target }
+                },
+                "options": options
+            });
+            permission_outcome_for_policy_with_context(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::BotWorkspaceWrite,
+                &req,
+                Some(&workspace),
+                &[],
+                false,
+                false,
+            )["optionId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        for kind in ["delete", "move"] {
+            assert_eq!(outcome(kind, "vendor"), "reject", "{kind} vendor");
+            assert_eq!(outcome(kind, "agentdir"), "reject", "{kind} agentdir");
+            assert_eq!(outcome(kind, "plain"), "allow", "{kind} plain");
+        }
+        assert_eq!(outcome("edit", "vendor/pkg/file.txt"), "allow");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn protected_entry_walk_fails_closed_beyond_bounds() {
+        let root = std::env::temp_dir().join(format!("agy-bww-walkbound-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("a/b/c")).expect("mkdir");
+        for i in 0..5 {
+            std::fs::write(root.join(format!("f{i}.txt")), "x").expect("file");
+        }
+        assert!(!directory_holds_protected_entry_within(&root, 8, 100));
+        assert!(directory_holds_protected_entry_within(&root, 8, 4));
+        assert!(directory_holds_protected_entry_within(&root, 1, 100));
         let _ = std::fs::remove_dir_all(&root);
     }
 

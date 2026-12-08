@@ -1404,7 +1404,7 @@ gates:
 ### 26.5 Opaque Fill 및 샌드박스 격리 경계 (`F-09`, `F-17`, `M-12`, `M-13`)
 
 - **Vault 키 보관·AAD 분리·단일 신뢰 경계(`F-09`).** (보류, 2026-12-05: 아래의 Electron 신뢰 경계는 Electron 셸이 `c23a631e8`에서 제거된 뒤에도 문구를 바꾸지 않았다. 봇 브라우저와 Opaque Fill은 1차에 기능 표지로 닫고 `credential_fill`은 계속 거절하며, 경계는 옮길 때 설계 변경 절차로 다시 정한다. `design/SPEC/notes/ts-retirement-gap-closure.md` U6.) AES-256-GCM 암호·복호 순수 라이브러리(`vault-crypto.ts`; 초기 P3-2 위치는 `apps/server/src/security/vault-crypto.ts`이며 Wave 7 배선 시 `lint-electron-boundaries` 준수를 위해 `apps/desktop`과 `apps/server`가 공유하는 워크스페이스 패키지 `packages/security/src/vault-crypto.ts`로 승격한다)의 저장 시점 복호화 AAD는 정적 `VaultAadBinding`(`[VAULT_MAGIC, hostId, ownerId, vaultId, origin, purpose]`)만 사용한다. 1회성 `(botId, botRunId, origin, urlSha256, elementSha256, policyEpoch, useId)` 결속은 `bot_approvals` CAS와 `VaultUses.claim`에서 원자적으로 검증한다. Vault 마스터 키 보관(OS 키체인 언래핑)·암호화/복호화·CDP `Input.insertText` 및 직후 `Buffer` 0-초기화는 Electron Main 단일 신뢰 실행기가 전담하며, Server는 암호문과 `VaultAadBinding` 메타데이터만 전달한다(IPC 평문·키 직렬화 0; Electron Main이 없는 헤드리스 모드에서는 `credential_fill`을 fail-closed 거부).
-- **Fail-closed 입력·스크린샷·중첩 저장소 보호(`F-17`, `M-12`, `M-13`).** `InputArbiter` 부팅 기본 소유자는 `"none"`이다. 민감 필드가 활성화된 페이지의 스크린샷 마스킹은 프레임별 `liveBoxes`와 `dpr`을 필수 요구한다(누락 시 전송 거부). 중첩된 `.git`·`.agent-flow` 쓰기 차단은 macOS Seatbelt(정규식 재귀 차단), Linux `bwrap`(재귀 탐색 마스킹, 안전 마운트 불가 시 fail-closed 거부), Windows(AppContainer 거부 ACL 또는 `D5` Tier 2 전용) 전 플랫폼에서 동등하게 집행한다.
+- **Fail-closed 입력·스크린샷·중첩 저장소 보호(`F-17`, `M-12`, `M-13`).** `InputArbiter` 부팅 기본 소유자는 `"none"`이다. 민감 필드가 활성화된 페이지의 스크린샷 마스킹은 프레임별 `liveBoxes`와 `dpr`을 필수 요구한다(누락 시 전송 거부). 중첩된 `.git`·`.agent-flow` 쓰기 차단은 macOS Seatbelt(정규식 재귀 차단), Linux `bwrap`(재귀 탐색 마스킹, 안전 마운트 불가 시 fail-closed 거부), Windows(AppContainer 거부 ACL 또는 `D5` Tier 2 전용) 전 플랫폼에서 동등하게 집행한다. 봇 턴 쓰기 권한(`BotWorkspaceWrite`)에서 프로바이더별 집행은 다음과 같다: Claude는 인자에 `--disallowedTools`로 cwd 아래 임의 깊이의 `.git`·`.agent-flow` 항목과 그 하위에 대한 `Edit`·`Write` 거부 규칙을 추가하고(대소문자 구분 글롭), AGY는 권한 요청 시점에 대상 경로의 `.git`·`.agent-flow` 구성 요소(ASCII 대소문자 무시)를 거절하며 삭제·이동 대상이 디렉터리이면 심볼릭 링크를 따르지 않고 깊이·항목 수 상한 안에서 훑어 보호 이름이 있거나 상한을 넘으면 거절한다. **Codex는 이 요청 시점 거부 수단이 없어 잔여 위험이 남는다**: Codex 샌드박스의 쓰기 가능 루트 안에서 중첩 `.git`·`.agent-flow` 쓰기는 프로바이더 수준에서 막지 못하고 OS 샌드박스 계층에 의존한다(위 "전 플랫폼 동등" 문장은 Codex 봇 턴에는 적용되지 않는다).
 - **호스트 읽기 전용 프로젝트 발견 도구 경계(`ADR-0005` `DC3`).** 호스트는 인증된 대화에 최소 등록 카탈로그(`list_registered_projects`)와 별도 열람권 범위 안의 읽기 전용 상태·파일 조회(`inspect_project_status`, `read_project_file`)를 제공할 수 있다. `read_project_file`은 열람권이 부여된 등록 프로젝트 루트 내부만 허용하며 절대경로·상위 디렉터리 탈출(`..`)·심볼릭 링크 탈출·`.git`·`.agent-flow`·시크릿 파일을 차단하고, 읽은 파일 내용은 출처가 있는 데이터(`I4`·`I5`)로 취급한다. 목록 조회·파일 열람·코딩 위임(`af_delegate`)은 독립된 권한이며, 카탈로그 조회나 `PolicySnapshot.allowedRepos`는 설치 capability·파일 열람권·위임권을 부여하지 않는다.
 
 ### 26.6 원격 HTTPS API 키 프로바이더 및 비동기 미디어 실행 경계 (소유자 승인 #1–#5)
@@ -1564,6 +1564,12 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-08, 설계 결정 (§26.5 중첩 저장소 보호의 프로바이더별 집행과 Codex 잔여 위험, ADR-0033 WP-6 후속)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `C:1407`의 중첩 `.git`·`.agent-flow` 쓰기 차단 문장에 프로바이더별 집행(Claude `--disallowedTools` 거부 규칙, AGY 권한 요청 거절과 디렉터리 삭제·이동 시 보호 항목 탐색)을 적고, Codex에는 요청 시점 거부 수단이 없어 잔여 위험이 남는다고 명시했다 | 문장이 모든 프로바이더에 동등 집행을 약속했으나 Codex에는 해당 수단이 없고 Claude·AGY는 중첩 경로와 디렉터리 삭제를 막지 않았다 | `claude.rs`, `agy_acp.rs` |
 
 ### 2026-12-08, 설계 결정 (§26.2 위임 제출 E3와 시험 변조 판정 규칙 명세 이전, ADR-0033 WP-10)
 
