@@ -300,7 +300,7 @@ async fn p0_1_poller_pauses_clock_during_needs_you_and_keeps_tracking_live_run_p
     }))
     .expect("create bot");
 
-    let run_done_line = r#"{"type":"run.done","seq":9,"payload":{"run":"af-run-live"}}"#;
+    let run_done_line = r#"{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"run.done","time":"2026-12-01T00:00:06Z","attributes":{"agent_flow.run_id":"af-run-live","agent_flow.seq":6,"agent_flow.record.hash":"ad2898a21d861217333ec21ef4e8c074a281534d0f83ee3d8ff7e45ece0ae65b","agent_flow.actor.kind":"controller","agent_flow.span.kind":"run"}}"#;
     let done_sha = format!("{:x}", Sha256::digest(run_done_line.as_bytes()));
     let count_file = root.join("poll-count.txt");
     let fake_af = root.join("fake-af-poller.sh");
@@ -540,7 +540,7 @@ async fn p0_1_poller_survives_brief_transient_outage_after_max_wait_and_complete
     }))
     .expect("create bot");
 
-    let run_done_line = r#"{"type":"run.done","seq":9,"payload":{"run":"af-run-blip"}}"#;
+    let run_done_line = r#"{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"run.done","time":"2026-12-01T00:00:06Z","attributes":{"agent_flow.run_id":"af-run-blip","agent_flow.seq":6,"agent_flow.record.hash":"ad2898a21d861217333ec21ef4e8c074a281534d0f83ee3d8ff7e45ece0ae65b","agent_flow.actor.kind":"controller","agent_flow.span.kind":"run"}}"#;
     let done_sha = format!("{:x}", Sha256::digest(run_done_line.as_bytes()));
     let count_file = root.join("blip-count.txt");
     let fake_af = root.join("fake-af-blip.sh");

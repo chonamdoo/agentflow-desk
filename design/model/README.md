@@ -296,7 +296,7 @@ L1의 공정성 가정(명시): (1) 서버는 결국 살아 있고 estop은 결�
 **현재 코드와 다른 점.** request-id 결정적 UUIDv5, 승인 CAS·위임 행·request-id 한 트랜잭션, estop 깃발·epoch 재확인(호스트 id 조회 전과 `af start` 직전), start-attempted 표지, 폴러·부팅 재개의 estop 대기는 WP-11에서 구현됐다.
 - `NEEDS_YOU`는 코드에서 `af` 쪽 `waiting_on`이고, 모델에서는 소유자 예외 대기다.
 - 폴링 기한 실패와 `af_delegations.rs:86-100`의 조정 경로는 모델에 없다. 이 경로를 쓰는 서버 코드는 없다.
-- 조건 1·2·3, 영수증 8필드, `tamper_verdict_sha256`, `af_run` 봉인은 구현되지 않았다. `af start`의 시간 초과·거절·`af_run_id_missing`·`PolledAfRunStatus::Failed`는 코드가 실패로 끝내지만 사유 문구와 orphan 기록은 모델(O1, O2)과 다를 수 있다.
+- 조건 3, 영수증 8필드, `tamper_verdict_sha256`, `af_run` 봉인은 구현되지 않았다(조건 1·2는 WP-12가 구현했다). `af start`의 시간 초과·거절·`af_run_id_missing`·`PolledAfRunStatus::Failed`는 코드가 실패로 끝내지만 사유 문구와 orphan 기록은 모델(O1, O2)과 다를 수 있다.
 
 **모델이 말하지 않는 것과 담당.**
 - 해시의 바이트 정의: WP-12·WP-13의 해시 시험.
@@ -306,7 +306,7 @@ L1의 공정성 가정(명시): (1) 서버는 결국 살아 있고 estop은 결�
 - estop 재확인과 `af start` 호출 사이의 시간 창(둘을 한 걸음으로 봄): OS 프로세스 경계의 TOCTOU이고 현재 배정 없음.
 - 승인 만료(`expires_at`), `bot_runs` 상태 전이, `SUBMITTED`: 배정 없음.
 - `af start`의 `busy`·`on_hold`·`queued`는 "거절"과 "시간 초과" 둘로 묶었다. 구분은 WP-11의 가짜 `af` 사례(`busy`·`on_hold`·`queued`)가 본다.
-- 조건 1·2가 "영구 거짓"인지 "아직 아님"인지 가르는 규칙: 모델은 완료 걸음에서 둘을 고른다. 실제 판별 규칙(재시도 횟수·기한·읽기 오류 구분)은 WP-12가 정하고 시험한다.
+- 조건 1·2가 "영구 거짓"인지 "아직 아님"인지 가르는 규칙: 모델은 완료 걸음에서 둘을 고른다. WP-12가 정한 규칙: 요약 읽기가 비정상 종료·시간 초과이거나 `--watch --events`가 종료 코드 0·1 밖이거나 이어 받을 커서가 전진하지 않거나 쪽 상한(256쪽)·읽기 예산(120초)을 다 쓰면 "아직 아님"으로 보고 `max_wait`와 연속 5회 규칙으로 끝낸다(`af_status_unavailable`). 요약 형식 위반(`summary_conditions_unmet`)과 종료 코드 0인데 `run.done` 줄이 없음(`run_done_event_missing`)은 영구 거짓이다. estop·종료 신호는 쪽 사이와 확정 직전에 다시 보고 이 경우 확정하지 않는다. Desk의 project id와 `af`의 project id가 같다는 가정은 계약(`C:1364`)에 따른 것이다.
 - 같은 승인을 둘 이상의 소비자가 동시에 소비하는 경쟁: 모델은 두 번째 소비자를 설계에도 두고 CAS의 1회 소비 가드를 통과시켜 본다(설계는 거절, 변이 `approval_reuse`는 가드를 꺼서 A1). 실제 동시 실행의 직렬화는 SQLite 단일 쓰기 트랜잭션에 맡기고 WP-11의 동시 이중 소비 시험이 본다.
 
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)

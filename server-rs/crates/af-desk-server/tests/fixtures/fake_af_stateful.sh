@@ -222,9 +222,9 @@ case "$cmd" in
       exit 0
     fi
     if [ "$watch" -eq 1 ]; then
-      printf '{"type":"run.created","seq":1,"payload":{"run":"%s"}}\n' "$run"
+      printf '{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"run.created","time":"2026-12-01T00:00:01Z","attributes":{"agent_flow.run_id":"%s","agent_flow.seq":1,"agent_flow.record.hash":"3ae8c66ad0605c0c743fe32c32ffcce2ac4dc45ec2ef3b812e265447012d9152","agent_flow.actor.kind":"controller","agent_flow.span.kind":"run"}}\n' "$run"
       if [ "$(read_file "$st/runs/$run/desired" live)" = done ]; then
-        printf '{"type":"run.done","seq":7,"payload":{"sha":"%s","run":"%s"}}\n' "$HEAD_SHA" "$run"
+        printf '{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"run.done","time":"2026-12-01T00:00:06Z","attributes":{"agent_flow.run_id":"%s","agent_flow.seq":6,"agent_flow.record.hash":"ad2898a21d861217333ec21ef4e8c074a281534d0f83ee3d8ff7e45ece0ae65b","agent_flow.actor.kind":"controller","agent_flow.span.kind":"run"}}\n' "$run"
       fi
       exit 0
     fi

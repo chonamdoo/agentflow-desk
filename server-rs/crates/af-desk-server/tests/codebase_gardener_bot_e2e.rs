@@ -234,7 +234,9 @@ impl Drop for GardenerFixture {
 }
 
 fn gardener_run_done_line(run_id: &str) -> String {
-    format!(r#"{{"type":"run.done","seq":9,"payload":{{"run":"{run_id}"}}}}"#)
+    format!(
+        r#"{{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"run.done","time":"2026-12-01T00:00:06Z","attributes":{{"agent_flow.run_id":"{run_id}","agent_flow.seq":6,"agent_flow.record.hash":"ad2898a21d861217333ec21ef4e8c074a281534d0f83ee3d8ff7e45ece0ae65b","agent_flow.actor.kind":"controller","agent_flow.span.kind":"run"}}}}"#
+    )
 }
 
 fn build_fake_af_script(

@@ -32,7 +32,9 @@ const MIN_DELEGATION_POLL_MS: u64 = 20;
 const MAX_DELEGATION_POLL_MS: u64 = 30_000;
 const DEFAULT_DELEGATION_MAX_WAIT_MS: u64 = 4 * 60 * 60 * 1_000;
 const MAX_CONSECUTIVE_UNOBSERVABLE_POLLS: u32 = 5;
-const RUN_DONE_EVENT_TYPE: &str = "run.done";
+const RUN_DONE_EVENT_NAME: &str = "run.done";
+const EVENTS_SCHEMA: &str = "af-events/1";
+const RUN_DONE_TOTAL_BUDGET: Duration = Duration::from_secs(120);
 const RUN_DONE_PAGE_LIMIT: usize = 256;
 const RUN_DONE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const SUMMARY_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -341,12 +343,13 @@ pub fn parse_af_status_board_for_run(
 
     if let Some(runs) = root.get("runs").and_then(Value::as_array) {
         let entry = runs
-            .iter()
-            .find(|r| non_empty_json_str(r, &["run"]) == Some(af_run_id));
+            .first()
+            .filter(|r| r.get("run").and_then(Value::as_str) == Some(af_run_id));
 
         if let Some(run_obj) = entry {
-            let desired = non_empty_json_str(run_obj, &["desired"])
-                .map(str::to_ascii_lowercase)
+            let desired = run_obj
+                .get("desired")
+                .and_then(Value::as_str)
                 .unwrap_or_default();
             let card_state = non_empty_json_str(run_obj, &["card_state", "cardState"])
                 .map(str::to_ascii_uppercase)
@@ -369,7 +372,7 @@ pub fn parse_af_status_board_for_run(
                     summary_sha: None,
                 });
             }
-            if matches!(desired.as_str(), "aborted" | "cancelled" | "canceled") {
+            if matches!(desired, "aborted" | "cancelled" | "canceled") {
                 return Some(PolledAfRunStatus::Aborted {
                     reason,
                     branch,
@@ -443,13 +446,21 @@ pub fn parse_af_summary_conditions(stdout: &str) -> Option<String> {
     Some(sha.to_string())
 }
 
-pub fn extract_run_done_line(stdout: &str) -> Option<&str> {
-    stdout.split('\n').find(|line| {
-        serde_json::from_str::<Value>(line)
-            .ok()
-            .and_then(|val| val.get("type").and_then(Value::as_str).map(str::to_owned))
-            .is_some_and(|kind| kind == RUN_DONE_EVENT_TYPE)
-    })
+pub fn extract_run_done_line<'a>(stdout: &'a str, af_run_id: &str) -> Option<&'a str> {
+    stdout
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .find(|line| {
+            let Ok(val) = serde_json::from_str::<Value>(line) else {
+                return false;
+            };
+            val.get("schema").and_then(Value::as_str) == Some(EVENTS_SCHEMA)
+                && val.get("name").and_then(Value::as_str) == Some(RUN_DONE_EVENT_NAME)
+                && val
+                    .pointer("/attributes/agent_flow.run_id")
+                    .and_then(Value::as_str)
+                    == Some(af_run_id)
+        })
 }
 
 pub fn run_done_line_sha256(line: &str) -> String {
@@ -457,13 +468,13 @@ pub fn run_done_line_sha256(line: &str) -> String {
 }
 
 fn parse_resume_after_seq(stderr: &str) -> Option<u64> {
-    let rest = stderr.split("--after-seq").nth(1)?;
-    let digits: String = rest
-        .trim_start()
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.parse().ok()
+    let mut tokens = stderr.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token == "--after-seq" {
+            return tokens.next()?.parse().ok();
+        }
+    }
+    None
 }
 
 enum DoneVerdict {
@@ -473,12 +484,14 @@ enum DoneVerdict {
     },
     Unmet(&'static str),
     Unobservable(&'static str),
+    Interrupted,
 }
 
 enum RunDoneRead {
     Found(String),
     Absent,
     Unavailable,
+    Interrupted,
 }
 
 async fn invoke_project_status(
@@ -508,9 +521,23 @@ async fn invoke_project_status(
     (!out.timed_out).then_some(out)
 }
 
+async fn poll_interrupted(ctx: &AfDelegationPollContext) -> bool {
+    ctx.shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
+        || run_db(&ctx.db, |d| d.is_estop_active())
+            .await
+            .unwrap_or(true)
+}
+
 async fn read_run_done_line(ctx: &AfDelegationPollContext) -> RunDoneRead {
+    let started = Instant::now();
     let mut after: Option<u64> = None;
     for _ in 0..RUN_DONE_PAGE_LIMIT {
+        if poll_interrupted(ctx).await {
+            return RunDoneRead::Interrupted;
+        }
+        if started.elapsed() >= RUN_DONE_TOTAL_BUDGET {
+            return RunDoneRead::Unavailable;
+        }
         let mut tail = vec![
             "--run".to_string(),
             ctx.af_run_id.clone(),
@@ -527,21 +554,24 @@ async fn read_run_done_line(ctx: &AfDelegationPollContext) -> RunDoneRead {
         if !matches!(out.code, Some(0 | 1)) {
             return RunDoneRead::Unavailable;
         }
-        if let Some(line) = extract_run_done_line(&out.stdout) {
+        if let Some(line) = extract_run_done_line(&out.stdout, &ctx.af_run_id) {
             return RunDoneRead::Found(line.to_string());
         }
         if out.code == Some(0) {
             return RunDoneRead::Absent;
         }
         match parse_resume_after_seq(&out.stderr) {
-            Some(seq) if after.is_none_or(|prev| seq > prev) => after = Some(seq),
+            Some(seq) if seq > after.unwrap_or(0) => after = Some(seq),
             _ => return RunDoneRead::Unavailable,
         }
     }
-    RunDoneRead::Absent
+    RunDoneRead::Unavailable
 }
 
 async fn verify_finished_run(ctx: &AfDelegationPollContext) -> DoneVerdict {
+    if poll_interrupted(ctx).await {
+        return DoneVerdict::Interrupted;
+    }
     let Some(summary_out) = invoke_project_status(
         ctx,
         vec![
@@ -561,14 +591,23 @@ async fn verify_finished_run(ctx: &AfDelegationPollContext) -> DoneVerdict {
     let Some(summary_sha) = parse_af_summary_conditions(&summary_out.stdout) else {
         return DoneVerdict::Unmet("summary_conditions_unmet");
     };
-    match read_run_done_line(ctx).await {
+    let verdict = match read_run_done_line(ctx).await {
         RunDoneRead::Found(line) => DoneVerdict::Verified {
             summary_sha,
             run_done_event_sha256: run_done_line_sha256(&line),
         },
         RunDoneRead::Absent => DoneVerdict::Unmet("run_done_event_missing"),
         RunDoneRead::Unavailable => DoneVerdict::Unobservable("af_status_unavailable"),
+        RunDoneRead::Interrupted => DoneVerdict::Interrupted,
+    };
+    if matches!(
+        verdict,
+        DoneVerdict::Verified { .. } | DoneVerdict::Unmet(_)
+    ) && poll_interrupted(ctx).await
+    {
+        return DoneVerdict::Interrupted;
     }
+    verdict
 }
 
 pub fn format_korean_delegation_completion_summary(
@@ -1885,6 +1924,7 @@ pub async fn poll_af_delegation_until_terminal(
                                 unobservable_since.get_or_insert_with(Instant::now);
                                 last_unobservable_reason = reason;
                             }
+                            DoneVerdict::Interrupted => {}
                         }
                     }
                     PolledAfRunStatus::Aborted {
@@ -2333,6 +2373,43 @@ mod tests {
     }
 
     #[test]
+    fn board_status_compares_run_and_desired_exactly_on_the_first_run() {
+        let padded = json!({ "run": " af-run-1 ", "desired": "done" });
+        assert_eq!(
+            parse_af_status_board_for_run(
+                &board_json("repo-1", padded),
+                "af-run-1",
+                "req-1",
+                "repo-1"
+            ),
+            None
+        );
+        let upper = json!({ "run": "af-run-1", "desired": "DONE" });
+        assert_eq!(
+            parse_af_status_board_for_run(
+                &board_json("repo-1", upper),
+                "af-run-1",
+                "req-1",
+                "repo-1"
+            ),
+            Some(PolledAfRunStatus::Running)
+        );
+        let second = json!({
+            "schema": "af-board/1",
+            "project": { "id": "repo-1" },
+            "runs": [
+                { "run": "af-run-other", "desired": "live" },
+                { "run": "af-run-1", "desired": "done" }
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            parse_af_status_board_for_run(&second, "af-run-1", "req-1", "repo-1"),
+            None
+        );
+    }
+
+    #[test]
     fn summary_conditions_need_a_lowercase_head_sha_and_a_verify_array() {
         let sha = "0123456789abcdef0123456789abcdef01234567";
         let ok = json!({ "summary": { "sha": sha, "verify": [] } }).to_string();
@@ -2349,30 +2426,45 @@ mod tests {
         assert_eq!(parse_af_summary_conditions(&short), None);
     }
 
+    const REAL_RUN_ID: &str = "0192f3a4-5b6c-7000-8000-000000000001";
+    const REAL_REVIEW_LINE: &str = r#"{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"evidence.review","time":"2026-12-01T00:00:05Z","attributes":{"agent_flow.run_id":"0192f3a4-5b6c-7000-8000-000000000001","agent_flow.seq":5,"agent_flow.record.hash":"4cd9e3810f88b9cf3f0f314fba15efe94d906bf314fb19f71b68299a3d7bd5fb","agent_flow.actor.kind":"reviewer","agent_flow.span.kind":"run"}}"#;
+    const REAL_DONE_LINE: &str = r#"{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"run.done","time":"2026-12-01T00:00:06Z","attributes":{"agent_flow.run_id":"0192f3a4-5b6c-7000-8000-000000000001","agent_flow.seq":6,"agent_flow.record.hash":"ad2898a21d861217333ec21ef4e8c074a281534d0f83ee3d8ff7e45ece0ae65b","agent_flow.actor.kind":"controller","agent_flow.span.kind":"run"}}"#;
+
     #[test]
     fn run_done_hash_covers_the_raw_line_not_a_reserialization() {
-        let raw = r#"{"type":"run.done","seq":9,"payload":{"z":1,"a":[2,1]},"hash":"h"}"#;
-        let stdout = format!("{{\"type\":\"evidence.verify\",\"seq\":8}}\n{raw}\n");
-        let line = extract_run_done_line(&stdout).expect("run.done line");
-        assert_eq!(line, raw);
+        let stdout = format!("{REAL_REVIEW_LINE}\n{REAL_DONE_LINE}\n");
+        let line = extract_run_done_line(&stdout, REAL_RUN_ID).expect("run.done line");
+        assert_eq!(line, REAL_DONE_LINE);
         let raw_hash = run_done_line_sha256(line);
         let reserialized =
             serde_json::to_string(&serde_json::from_str::<Value>(line).expect("parse run.done"))
                 .expect("serialize run.done");
-        assert_ne!(reserialized, raw);
+        assert_ne!(reserialized, REAL_DONE_LINE);
         assert_ne!(raw_hash, run_done_line_sha256(&reserialized));
-        let expected = format!("{:x}", Sha256::digest(raw.as_bytes()));
+        let expected = format!("{:x}", Sha256::digest(REAL_DONE_LINE.as_bytes()));
         assert_eq!(raw_hash, expected);
     }
 
     #[test]
-    fn run_done_line_is_found_only_by_event_type() {
-        assert_eq!(extract_run_done_line(""), None);
+    fn run_done_line_is_found_only_by_schema_name_and_run_id() {
+        assert_eq!(extract_run_done_line("", REAL_RUN_ID), None);
+        let ledger_shape = r#"{"type":"run.done","seq":9,"payload":{}}"#;
+        let other_schema = REAL_DONE_LINE.replace("af-events/1", "af-events/2");
+        let other_run = REAL_DONE_LINE.replace(REAL_RUN_ID, "0192f3a4-5b6c-7000-8000-000000000002");
+        let stdout =
+            format!("{REAL_REVIEW_LINE}\nnot json\n{ledger_shape}\n{other_schema}\n{other_run}\n");
+        assert_eq!(extract_run_done_line(&stdout, REAL_RUN_ID), None);
+    }
+
+    #[test]
+    fn run_done_line_hash_ignores_the_line_terminator_style() {
+        let lf = format!("{REAL_REVIEW_LINE}\n{REAL_DONE_LINE}\n");
+        let crlf = format!("{REAL_REVIEW_LINE}\r\n{REAL_DONE_LINE}\r\n");
+        let from_lf = extract_run_done_line(&lf, REAL_RUN_ID).expect("lf line");
+        let from_crlf = extract_run_done_line(&crlf, REAL_RUN_ID).expect("crlf line");
         assert_eq!(
-            extract_run_done_line(
-                "{\"type\":\"run.created\"}\nnot json\n{\"note\":\"run.done\"}\n"
-            ),
-            None
+            run_done_line_sha256(from_lf),
+            run_done_line_sha256(from_crlf)
         );
     }
 
@@ -2386,6 +2478,9 @@ mod tests {
         );
         assert_eq!(parse_resume_after_seq("boom"), None);
         assert_eq!(parse_resume_after_seq("--after-seq x"), None);
+        assert_eq!(parse_resume_after_seq("resume --after-seq1000"), None);
+        assert_eq!(parse_resume_after_seq("--after-seq 1000abc"), None);
+        assert_eq!(parse_resume_after_seq("--after-seq1000 7"), None);
     }
 
     struct TempDelegationDb {

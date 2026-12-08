@@ -268,14 +268,23 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
 
 const FAKE_HEAD_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
-fn fake_run_done_line(run_id: &str) -> String {
+fn fake_events_line(name: &str, run_id: &str, seq: u64) -> String {
     format!(
-        r#"{{"type":"run.done","seq":9,"payload":{{"sha":"{FAKE_HEAD_SHA}","run":"{run_id}"}}}}"#
+        r#"{{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"{name}","time":"2026-12-01T00:00:0{seq}Z","attributes":{{"agent_flow.run_id":"{run_id}","agent_flow.seq":{seq},"agent_flow.record.hash":"ad2898a21d861217333ec21ef4e8c074a281534d0f83ee3d8ff7e45ece0ae65b","agent_flow.actor.kind":"controller","agent_flow.span.kind":"run"}}}}"#
     )
+}
+
+fn fake_run_created_line(run_id: &str) -> String {
+    fake_events_line("run.created", run_id, 1)
+}
+
+fn fake_run_done_line(run_id: &str) -> String {
+    fake_events_line("run.done", run_id, 6)
 }
 
 fn fake_done_status_sh(run_id: &str, branch: &str, worktree: &str) -> String {
     let run_done = fake_run_done_line(run_id);
+    let run_created = fake_run_created_line(run_id);
     format!(
         r#"proj=""
 prev=""
@@ -291,7 +300,7 @@ case "$mode" in
     printf '%s\n' '{{"summary":{{"sha":"{FAKE_HEAD_SHA}","verify":[]}}}}'
     ;;
   watch)
-    printf '%s\n' '{{"type":"run.created","seq":1,"payload":{{"run":"{run_id}"}}}}'
+    printf '%s\n' '{run_created}'
     printf '%s\n' '{run_done}'
     ;;
   *)
@@ -1487,7 +1496,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
     );
 }
 
-fn finished_run_fake_af(run_id: &str, summary: &str, watch_lines: &[&str]) -> String {
+fn finished_run_fake_af(run_id: &str, summary: &str, watch_lines: &[String]) -> String {
     let watch_prints: String = watch_lines
         .iter()
         .map(|line| format!("        printf '%s\\n' '{line}'\n"))
@@ -1542,7 +1551,7 @@ async fn settle_finished_run_delegation(
     label: &str,
     run_id: &str,
     summary: &str,
-    watch_lines: &[&str],
+    watch_lines: &[String],
 ) -> af_desk_db::AfDelegationRecord {
     let fixture = TestFixture::start().await;
     let repo_dir = fixture.create_git_repo(&format!("git-repo-{label}"));
@@ -1622,8 +1631,14 @@ async fn settle_finished_run_delegation(
 
 const FINISHED_RUN_SUMMARY: &str =
     r#"{"summary":{"sha":"0123456789abcdef0123456789abcdef01234567","verify":[]}}"#;
-const FINISHED_RUN_DONE_LINE: &str =
-    r#"{"type":"run.done","seq":9,"payload":{"z":1,"a":[2,1]},"hash":"h"}"#;
+
+fn finished_run_lines(run_id: &str, with_done: bool) -> Vec<String> {
+    let mut lines = vec![fake_run_created_line(run_id)];
+    if with_done {
+        lines.push(fake_run_done_line(run_id));
+    }
+    lines
+}
 
 #[tokio::test]
 async fn finished_run_without_summary_verify_array_fails_closed_not_done_verified() {
@@ -1631,7 +1646,7 @@ async fn finished_run_without_summary_verify_array_fails_closed_not_done_verifie
         "noverify",
         "af-run-noverify-1",
         r#"{"summary":{"sha":"0123456789abcdef0123456789abcdef01234567"}}"#,
-        &[FINISHED_RUN_DONE_LINE],
+        &finished_run_lines("af-run-noverify-1", true),
     )
     .await;
     assert_eq!(rec.status, "FAILED", "{rec:?}");
@@ -1648,7 +1663,7 @@ async fn finished_run_without_run_done_line_fails_closed_not_done_verified() {
         "norundone",
         "af-run-norundone-1",
         FINISHED_RUN_SUMMARY,
-        &[r#"{"type":"run.created","seq":1}"#],
+        &finished_run_lines("af-run-norundone-1", false),
     )
     .await;
     assert_eq!(rec.status, "FAILED", "{rec:?}");
@@ -1664,13 +1679,13 @@ async fn finished_run_hash_is_taken_over_the_raw_run_done_line_bytes() {
         "rawline",
         "af-run-rawline-1",
         FINISHED_RUN_SUMMARY,
-        &[r#"{"type":"run.created","seq":1}"#, FINISHED_RUN_DONE_LINE],
+        &finished_run_lines("af-run-rawline-1", true),
     )
     .await;
     assert_eq!(rec.status, "DONE_VERIFIED", "{rec:?}");
-    let raw_sha = format!("{:x}", Sha256::digest(FINISHED_RUN_DONE_LINE.as_bytes()));
-    let reserialized: Value =
-        serde_json::from_str(FINISHED_RUN_DONE_LINE).expect("parse run.done line");
+    let done_line = fake_run_done_line("af-run-rawline-1");
+    let raw_sha = format!("{:x}", Sha256::digest(done_line.as_bytes()));
+    let reserialized: Value = serde_json::from_str(&done_line).expect("parse run.done line");
     let reserialized_sha = format!("{:x}", Sha256::digest(reserialized.to_string().as_bytes()));
     assert_ne!(raw_sha, reserialized_sha);
     assert_eq!(rec.run_done_event_sha256.as_deref(), Some(raw_sha.as_str()));
@@ -1953,8 +1968,31 @@ case "$cmd" in
           printf '%s\n' '{{"summary":{{"sha":"0123456789abcdef0123456789abcdef01234567","verify":[]}}}}'
           ;;
         watch)
+          if [ -f "{root}/watch-mode" ]; then
+            wm=$(cat "{root}/watch-mode")
+            case "$wm" in
+              stuck)
+                printf '%s\n' '{run_created}'
+                printf '%s\n' 'status --watch: max events reached at seq 1000 -- resume with --after-seq 1000' >&2
+                exit 1
+                ;;
+              endless)
+                wn=0
+                if [ -f "{root}/watch-count" ]; then wn=$(cat "{root}/watch-count"); fi
+                wn=$((wn + 1))
+                printf '%s' "$wn" > "{root}/watch-count"
+                printf '%s\n' '{run_created}'
+                printf 'status --watch: max events reached at seq %s -- resume with --after-seq %s\n' "$((wn * 10))" "$((wn * 10))" >&2
+                exit 1
+                ;;
+              rc2)
+                printf '%s\n' 'boom' >&2
+                exit 2
+                ;;
+            esac
+          fi
           if [ -f "{root}/watch-paged" ] && [ -z "$sub_after" ]; then
-            printf '%s\n' '{{"type":"run.created","seq":1}}'
+            printf '%s\n' '{run_created}'
             printf '%s\n' 'status --watch: max events reached at seq 1000 -- resume with --after-seq 1000' >&2
             exit 1
           fi
@@ -1982,6 +2020,7 @@ esac
         start_log = start_log.display(),
         run = SUBMIT_AF_RUN,
         run_done = fake_run_done_line(SUBMIT_AF_RUN),
+        run_created = fake_run_created_line(SUBMIT_AF_RUN),
     )
 }
 
@@ -2820,7 +2859,10 @@ async fn estop_pauses_the_poller_and_never_aborts_the_af_run() {
     );
 }
 
-async fn settle_rig_delegation_with_poller(rig: &SubmitRig, max_wait: Duration) -> String {
+async fn spawn_rig_poller(
+    rig: &SubmitRig,
+    max_wait: Duration,
+) -> (String, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
     let AfDelegationOutcome::Delegated {
         delegation_id,
         af_run_id,
@@ -2857,9 +2899,121 @@ async fn settle_rig_delegation_with_poller(rig: &SubmitRig, max_wait: Duration) 
         Duration::from_millis(40),
         max_wait,
     ));
-    let _ = poller.await;
+    (delegation_id, stop, poller)
+}
+
+async fn settle_rig_delegation_with_poller(rig: &SubmitRig, max_wait: Duration) -> String {
+    let (delegation_id, stop, poller) = spawn_rig_poller(rig, max_wait).await;
+    let settled = tokio::time::timeout(Duration::from_secs(30), poller).await;
     let _ = stop.send(true);
+    assert!(settled.is_ok(), "the poller must settle the delegation");
     delegation_id
+}
+
+fn status_arg_lines(rig: &SubmitRig) -> Vec<String> {
+    fs::read_to_string(rig.root.join("status-args.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn watch_calls_before_second_summary(rig: &SubmitRig) -> Option<usize> {
+    let lines = status_arg_lines(rig);
+    let mut summaries = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.contains("--summary"))
+        .map(|(i, _)| i);
+    let first = summaries.next()?;
+    let second = summaries.next()?;
+    Some(
+        lines[first..second]
+            .iter()
+            .filter(|l| l.contains("--watch"))
+            .count(),
+    )
+}
+
+async fn wait_for_second_verification(rig: &SubmitRig) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        if let Some(count) = watch_calls_before_second_summary(rig) {
+            return count;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "poller never retried verification"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn assert_unreadable_watch_is_retried_not_failed(mode: &str, expected_watch_calls: usize) {
+    let rig = SubmitRig::new();
+    fs::write(rig.flag("status-done"), "").expect("write flag");
+    fs::write(rig.flag("watch-mode"), mode).expect("write flag");
+    let (delegation_id, stop, poller) = spawn_rig_poller(&rig, Duration::from_secs(600)).await;
+    let calls = wait_for_second_verification(&rig).await;
+    let status = rig
+        .db
+        .get_af_delegation(&delegation_id)
+        .expect("read")
+        .status;
+    let _ = stop.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(30), poller).await;
+    assert_eq!(calls, expected_watch_calls);
+    assert_ne!(status, "FAILED");
+    assert_ne!(status, "DONE_VERIFIED");
+}
+
+#[tokio::test]
+async fn watch_cursor_that_does_not_advance_is_retried_not_failed() {
+    assert_unreadable_watch_is_retried_not_failed("stuck", 2).await;
+}
+
+#[tokio::test]
+async fn watch_read_error_is_retried_not_failed() {
+    assert_unreadable_watch_is_retried_not_failed("rc2", 1).await;
+}
+
+#[tokio::test]
+async fn exhausting_the_watch_page_cap_is_retried_not_failed() {
+    assert_unreadable_watch_is_retried_not_failed("endless", 256).await;
+}
+
+#[tokio::test]
+async fn estop_raised_between_watch_pages_stops_the_page_loop() {
+    let rig = SubmitRig::new();
+    fs::write(rig.flag("status-done"), "").expect("write flag");
+    fs::write(rig.flag("watch-mode"), "endless").expect("write flag");
+    let (delegation_id, stop, poller) = spawn_rig_poller(&rig, Duration::from_secs(600)).await;
+    let watch_calls = |rig: &SubmitRig| {
+        status_arg_lines(rig)
+            .iter()
+            .filter(|l| l.contains("--watch"))
+            .count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while watch_calls(&rig) < 5 {
+        assert!(Instant::now() < deadline, "watch pages never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    rig.db.set_estop(true).expect("estop on");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let settled = watch_calls(&rig);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(watch_calls(&rig), settled);
+    assert!(settled < 256, "{settled}");
+    let status = rig
+        .db
+        .get_af_delegation(&delegation_id)
+        .expect("read")
+        .status;
+    let _ = stop.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(30), poller).await;
+    assert_ne!(status, "FAILED");
+    assert_ne!(status, "DONE_VERIFIED");
 }
 
 #[tokio::test]
