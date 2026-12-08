@@ -66,6 +66,7 @@ fn setup_minimal_audit_repo(root: &Path, test_attr: &str, assert_body: &str, inc
     let target_name = format!("journey_{seq}");
     let ws = workspace_root();
     for rel in [
+        "app/apps/web/src/generated/contracts/bots.ts",
         "app/apps/web/src/generated/contracts/capabilities.ts",
         "app/apps/web/src/generated/contracts/constants.ts",
         "app/apps/web/src/generated/contracts/host-mode.ts",
