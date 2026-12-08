@@ -163,6 +163,19 @@ fn applies_all_drizzle_migrations_idempotently_and_reads_core_tables() {
 
     let mem = DeskDb::open_in_memory(Some(&mig_dir)).expect("in-memory migrate");
     assert_eq!(mem.head_seq().expect("empty seq"), 0);
+    mem.with_conn(|conn| {
+        let shim_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'shim_firings'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            shim_count, 0,
+            "shim_firings must be dropped by forward migration"
+        );
+        Ok(())
+    })
+    .expect("verify shim_firings dropped");
     let _ = params![1];
 
     db.close().expect("close");

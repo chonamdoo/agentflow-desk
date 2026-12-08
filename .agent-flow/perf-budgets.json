@@ -1,10 +1,6 @@
 {
   "schema_version": 1,
   "binaries": {
-    "af_provider_exec": {
-      "limit_bytes": 524288,
-      "strict_lt": true
-    },
     "af_desk_server": {
       "limit_bytes": 33554432,
       "strict_lt": false

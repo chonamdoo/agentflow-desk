@@ -109,7 +109,7 @@ fn has(v: &[Violation], rule: R) -> bool {
 fn rejects_static_extension_imports_in_ts_and_rust_crates() {
     let ts = "import { runTasks } from \"../../../../extensions/ext-mcp-tasks/index.js\";\n";
     let p_ts = "app/apps/server/src/mcp/endpoint.ts";
-    let p_rs = "crates/af-provider-exec/src/lib.rs";
+    let p_rs = "server-rs/crates/af-desk-db/src/lib.rs";
     let p_srv = "server-rs/crates/af-desk-server/src/lib.rs";
     assert!(has(&scan_all(p_ts, ts), R::NoStaticExtensionImport));
     assert!(has(
@@ -160,7 +160,7 @@ fn rejects_inspiration_names_slop_comments_silent_catches_and_stub_returns() {
     assert!(has(&fsm, R::NoSilentCatch));
 
     let rs = scan(
-        "crates/af-provider-exec/src/lib.rs",
+        "server-rs/crates/af-desk-server/src/lib.rs",
         "#[allow(dead_code)]\npub fn f() {}\n",
         true,
         &RepoGuardRules::all(),
@@ -225,7 +225,7 @@ fn disabling_each_rule_causes_detection_to_drop_to_zero() {
 
     check_disable(
         R::NoStaticExtensionImport,
-        "crates/af-provider-exec/src/lib.rs",
+        "server-rs/crates/af-desk-server/src/lib.rs",
         "mod ext_mcp_tasks;\n",
     );
     check_disable(

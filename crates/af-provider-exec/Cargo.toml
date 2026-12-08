@@ -1,9 +1,0 @@
-[package]
-name = "af-provider-exec"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-default-run = "af-provider-exec"
-
-[lints]
-workspace = true

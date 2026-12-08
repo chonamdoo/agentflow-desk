@@ -27,7 +27,7 @@ STAGE|2|adr_diff_lint|run_stage_2|ADR diff + manifest lint|tools/lint-diff.sh
 STAGE|3|rustfmt_changed|run_stage_3|rustfmt --edition 2024 --check on changed .rs files|rustfmt
 STAGE|4|clippy_server_rs|run_stage_4|cargo clippy (server-rs workspace)|server-rs/Cargo.toml:--workspace
 STAGE|5|clippy_desk_protocol|run_stage_5|cargo clippy (desk-protocol)|experiments/desk-gpui/Cargo.toml:desk-protocol
-STAGE|6|gate_g1|run_stage_6|Gate G1: Rust release sizes, zero-deps, Rust < Bun/Node bench, and server/MCP budgets|Cargo.toml:af-provider-exec+af-provider-exec-bench,server-rs/Cargo.toml:af-desk-server+af-leader-mcp+af-desk-tools+af-journey-runner
+STAGE|6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, and server/MCP budgets|server-rs/Cargo.toml:af-desk-server+af-leader-mcp+af-desk-tools+af-journey-runner
 STAGE|7|repo_guards_and_node_lints|run_stage_7|Rust repo guards & Node af boundary/single-core lints|tools/lint-diff.sh,app/scripts/lint-af-boundaries.mjs,app/scripts/lint-single-core.mjs
 STAGE|8|provider_conformance|run_stage_8|provider_conformance test suite|server-rs/Cargo.toml:af-desk-server::provider_conformance
 STAGE|9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|server-rs/Cargo.toml:af-arch-lint,.agent-flow/arch-rules.toml
@@ -45,7 +45,6 @@ EOF
 done
 
 for req_file in \
-  "Cargo.toml" \
   "server-rs/Cargo.toml" \
   "experiments/desk-gpui/Cargo.toml" \
   "tools/lint-diff.sh" \
@@ -73,18 +72,15 @@ if ! command -v node >/dev/null 2>&1; then
   exit 1
 fi
 
-ROOT_META="$(cargo metadata --no-deps --locked --format-version 1 --manifest-path "$REPO_ROOT/Cargo.toml")"
 SERVER_META="$(cargo metadata --no-deps --locked --format-version 1 --manifest-path "$REPO_ROOT/server-rs/Cargo.toml")"
 GPUI_META="$(cargo metadata --no-deps --locked --format-version 1 --manifest-path "$REPO_ROOT/experiments/desk-gpui/Cargo.toml")"
-printf '%s\n' "$ROOT_META" > "$TMP_DIR/root-meta.json"
 printf '%s\n' "$SERVER_META" > "$TMP_DIR/server-meta.json"
 printf '%s\n' "$GPUI_META" > "$TMP_DIR/gpui-meta.json"
 
 node -e '
   const fs = require("node:fs");
-  const rootMeta = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-  const serverMeta = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-  const gpuiMeta = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+  const serverMeta = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  const gpuiMeta = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 
   const hasPkg = (meta, name) => meta.packages.some((p) => p.name === name);
   const hasTarget = (meta, pkgName, targetName, kind) => {
@@ -94,8 +90,6 @@ node -e '
   };
 
   const checks = [
-    [hasPkg(rootMeta, "af-provider-exec"), "Cargo.toml package af-provider-exec"],
-    [hasTarget(rootMeta, "af-provider-exec", "af-provider-exec-bench", "bin"), "af-provider-exec-bench bin"],
     [hasPkg(serverMeta, "af-adr-lint"), "server-rs package af-adr-lint"],
     [hasPkg(serverMeta, "af-desk-server"), "server-rs package af-desk-server"],
     [hasTarget(serverMeta, "af-desk-server", "provider_conformance", "test"), "af-desk-server::provider_conformance test"],
@@ -114,7 +108,7 @@ node -e '
       process.exit(1);
     }
   }
-' "$TMP_DIR/root-meta.json" "$TMP_DIR/server-meta.json" "$TMP_DIR/gpui-meta.json"
+' "$TMP_DIR/server-meta.json" "$TMP_DIR/gpui-meta.json"
 
 build_sandbox() {
   local box="$1"
@@ -123,7 +117,6 @@ build_sandbox() {
     "$box/tools" \
     "$box/bin" \
     "$box/src" \
-    "$box/target/release" \
     "$box/server-rs/target/release" \
     "$box/.agent-flow" \
     "$box/app/node_modules/vitest" \
@@ -135,7 +128,6 @@ build_sandbox() {
   printf '# rules\n' > "$box/.agent-flow/arch-rules.toml"
   printf '// boundaries\n' > "$box/app/scripts/lint-af-boundaries.mjs"
   printf '// single-core\n' > "$box/app/scripts/lint-single-core.mjs"
-  printf 'placeholder\n' > "$box/target/release/af-provider-exec"
   printf 'placeholder\n' > "$box/app/node_modules/vitest/index.js"
 
   cat > "$box/tools/lint-diff.sh" <<'EOF'
@@ -163,16 +155,6 @@ fi
 exit 0
 EOF
 
-  cat > "$box/target/release/af-provider-exec-bench" <<'EOF'
-#!/bin/sh
-set -eu
-echo "bench:$*" >> "${MOCK_LOG:?}"
-if [ "${MOCK_FAIL_STAGE:-}" = "6_bench" ]; then
-  exit 42
-fi
-exit 0
-EOF
-
   cat > "$box/server-rs/target/release/af-desk-tools" <<'EOF'
 #!/bin/sh
 set -eu
@@ -190,23 +172,10 @@ log="${MOCK_LOG:?}"
 cmd="$1"
 echo "cargo:$*" >> "$log"
 case "$cmd" in
-  tree)
-    if [ "${MOCK_FAIL_STAGE:-}" = "6_deptree" ]; then
-      printf 'af-provider-exec v0.1.0\n`-- bogus-dep v1.0.0\n'
-    elif [ "${MOCK_FAIL_STAGE:-}" = "6_empty_deptree" ]; then
-      true
-    else
-      printf 'af-provider-exec v0.1.0\n'
-    fi
-    exit 0
-    ;;
   test)
     case " $* " in
       *" -p af-adr-lint "*)
         [ "${MOCK_FAIL_STAGE:-}" = "1" ] && exit 42
-        ;;
-      *" -p af-provider-exec "*)
-        [ "${MOCK_FAIL_STAGE:-}" = "6_test" ] && exit 42
         ;;
       *" --test provider_conformance "*)
         [ "${MOCK_FAIL_STAGE:-}" = "8" ] && exit 42
@@ -322,7 +291,6 @@ EOF
   chmod +x \
     "$box/tools/check-adr-ci.sh" \
     "$box/tools/lint-diff.sh" \
-    "$box/target/release/af-provider-exec-bench" \
     "$box/server-rs/target/release/af-desk-tools" \
     "$box/bin/cargo" \
     "$box/bin/rustfmt" \
@@ -373,12 +341,8 @@ for shell_bin in bash /bin/bash; do
     "rustfmt:--edition 2024 --check" \
     "cargo:clippy --manifest-path $POS_BOX/server-rs/Cargo.toml --workspace --tests -- -D warnings" \
     "cargo:clippy --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --tests -- -D warnings" \
-    "cargo:tree --manifest-path $POS_BOX/Cargo.toml -p af-provider-exec --edges normal,build" \
-    "cargo:build --locked --manifest-path $POS_BOX/Cargo.toml -p af-provider-exec --bins --release" \
     "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server -p af-leader-mcp -p af-desk-tools -p af-journey-runner --release" \
-    "cargo:test --locked --manifest-path $POS_BOX/Cargo.toml -p af-provider-exec" \
-    "bench:--iterations 1000 --strict-vs-js --repo-root $POS_BOX" \
-    "gate:size-speed-gate --repo-root $POS_BOX --root-target-dir $POS_BOX/target --server-target-dir $POS_BOX/server-rs/target --strict" \
+    "gate:size-speed-gate --repo-root $POS_BOX --server-target-dir $POS_BOX/server-rs/target --strict" \
     "lint-diff-stage7:--repo-root $POS_BOX --check-repo-guards --repo-guards-base main" \
     "node:$POS_BOX/app/scripts/lint-af-boundaries.mjs" \
     "node:$POS_BOX/app/scripts/lint-single-core.mjs" \
@@ -557,10 +521,6 @@ assert_fails "neg_stage_3" "$MUT_BOX" "3" "3" "4" "Diff in sample.rs at line 1:"
 assert_fails "neg_stage_4" "$MUT_BOX" "4" "4" "5" "[stage 4/10]" --base main
 assert_fails "neg_stage_5" "$MUT_BOX" "5" "5" "6" "[stage 5/10]" --base main
 assert_fails "neg_stage_6_gate" "$MUT_BOX" "6" "6" "7" "[stage 6/10]" --base main
-assert_fails "neg_stage_6_bench" "$MUT_BOX" "6_bench" "6" "7" "[stage 6/10]" --base main
-assert_fails "neg_stage_6_test" "$MUT_BOX" "6_test" "6" "7" "[stage 6/10]" --base main
-assert_fails "neg_stage_6_deptree" "$MUT_BOX" "6_deptree" "6" "7" "must have 0 external dependencies" --base main
-assert_fails "neg_stage_6_empty_deptree" "$MUT_BOX" "6_empty_deptree" "6" "7" "empty cargo tree output" --base main
 assert_fails "neg_stage_7_node" "$MUT_BOX" "7" "7" "8" "[stage 7/10]" --base main
 assert_fails "neg_stage_7_guards" "$MUT_BOX" "7_guards" "7" "8" "[stage 7/10]" --base main
 assert_fails "neg_stage_8" "$MUT_BOX" "8" "8" "9" "[stage 8/10]" --base main
@@ -572,4 +532,4 @@ assert_fails "neg_stage_10_journey" "$MUT_BOX" "10_journey" "10" "" "[stage 10/1
 assert_fails "neg_stage_10_python" "$MUT_BOX" "10_py" "10" "" "tracked Python files found" --base main
 assert_fails "neg_stage_10_untracked" "$MUT_BOX" "10_untracked" "10" "" "untracked generated contract files detected" --base main
 
-echo "check-adr-ci-ssot-test PASS: parity=10/10 positive=ok negative_controls=${NEG_COUNT}/34"
+echo "check-adr-ci-ssot-test PASS: parity=10/10 positive=ok negative_controls=${NEG_COUNT}/30"

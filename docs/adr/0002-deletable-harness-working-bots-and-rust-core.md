@@ -1,12 +1,12 @@
 ---
 status: accepted
 date: 2026-11-25
-scope: agentflow-desk, crates/af-provider-exec, extensions
+scope: agentflow-desk, server-rs, desk-gpui
 ---
 
 # ADR-0002: 삭제 가능한 하네스, 동작하는 봇, 순수 Rust 코어 및 계약 정합 결정
 
-> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. 현재 위치는 `af` 호출기 `server-rs/crates/af-desk-server/src/features/af_cli/cli.rs`(`invoke_af_with_env`), DB 파일명 `af-desk-server/src/host_adopt.rs:17`(`agentflow.db`), 서버 잠금 `af-desk-server/src/host_cli.rs:37`(`desk.server.lock`)이다. Electron 셸(`app/apps/desktop`)은 `c23a631e8`에서 걷어냈고 데스크톱은 `experiments/desk-gpui/`다. `progress-loop.ts`·`run-driver.ts`·`copy-assets.mjs`의 Rust 대응은 [미확인]. 아래 본문의 경로는 결정 당시 근거로 둔다.
+> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. 현재 위치는 `af` 호출기 `server-rs/crates/af-desk-server/src/features/af_cli/cli.rs`(`invoke_af_with_env`), DB 파일명 `af-desk-server/src/host_adopt.rs:17`(`agentflow.db`), 서버 잠금 `af-desk-server/src/host_cli.rs:37`(`desk.server.lock`)이다. Electron 셸(`app/apps/desktop`)은 `c23a631e8`에서 걷어냈고 데스크톱은 `experiments/desk-gpui/`다. `progress-loop.ts`·`run-driver.ts`·`copy-assets.mjs`의 Rust 대응은 [미확인]. `#360` Stage 2(`360-unship-s2`, 2026-12-08)에서 런타임 호출자 0건이 확인된 `crates/af-provider-exec/`, 루트 `Cargo.toml`·`Cargo.lock`, 및 `shim_firings` 테이블(`20261208020000_drop_shim_firings/migration.sql`)을 Unship했고, Gate G1 크기·지연·SHA-256 검증은 [`ADR-0023`](./0023-large-codebase-context-scoping-and-harness-boundaries.md) §2.6에 따라 `af-desk-tools size-speed-gate`로 일원화했으며 `NoStaticExtensionImport` 영구 가드는 유지한다. 아래 본문의 경로는 결정 당시 근거로 둔다.
 
 Phase 5(`design/SPEC/P5-DELETABLE-HARNESS-RUST.md`) 구현에 앞서 Fable 5.2 통합 설계(`design/SPEC/notes/p5-full-design-fable52.md`)와 GPT-6.2-Astra xhigh 갭 리뷰(`design/SPEC/notes/p5-gap-review-astra62.md`)에서 도출된 소유자 승인 아키텍처·계약 결정을 본 ADR로 고정한다. 기존 절대 규칙(`AGENTS.md`), 코드 품질·`no-comments` 원칙(`docs/adr/0001-coding-and-design-principles.md`), 코딩 계약(`design/SPEC/CONTRACTS.md`), 비코딩 봇 불변식(`design/SPEC/P4-BOT-PLATFORM.md`)과 함께 적용한다.
 
@@ -29,9 +29,9 @@ Phase 5(`design/SPEC/P5-DELETABLE-HARNESS-RUST.md`) 구현에 앞서 Fable 5.2 �
 
 ### 2.2 소유권 경계: `af` 코어 vs Rust 실행 코어 vs TypeScript 서버 vs 내장 확장
 - **코딩 상태 단일 소유자 (`af`):** `.agent-flow/` 원장, 워크트리, 게이트, `run.done`은 오직 Rust `af` CLI(`app/apps/server/src/af/invoke.ts` 단일 진입점)가 소유한다. 비코딩 봇 산출물은 `deliverable.sealed`, MCP task `completed`는 입력 증거일 뿐이며 세 신호를 절대 혼합하지 않는다.
-- **순수 Rust 실행 코어 (`crates/af-provider-exec` 단일 크레이트):** `#![forbid(unsafe_code)]`, 외부 크레이트 0개, 릴리스 바이너리 `< 1 MiB`를 유지한다. 상태·시계·SQLite를 갖지 않는 결정적 프리미티브(`sha256`, `verify-lock`, `check-scope`, `sanitize-env`, `resolve-harness`, `frame-rpc`, `verify-skill-manifest`, `redact-mcp-target`, `shim-report`, `validate-envelope`)와 순수 **`Subscription` 수명 FSM(`open → push → abort/settle → closed`)**을 소유한다.
-- **TypeScript 서버 (Class A 코어 I/O·영속 상태):** SQLite 단일 Drizzle 마이그레이션(`bot_mcp_tasks` 복합 PK `(server_id, task_id)`, `shim_firings`, `bot_skill_staging`, `bot_mcp_file_hosts`, `bot_exec_hosts`), `AbortSignal` 배선, 로컬 승인 CAS + `send_intent` / 외부 송신 / ACK / 재조정 FSM, `CredentialBroker`/`SafeEgressGuard` 단일 판정 코어를 소유한다.
-- **신뢰된 내장 확장 호스트 (Class B):** `extensions/ext-mcp-{tasks,skills,files}/`는 서버 프로세스 내부에서 동적 로드하는 신뢰된 내장 ESM 모듈로 한정한다. **외부 에이전트 CLI를 확장 런타임으로 실행하거나 설치에 의존하지 않는다(외부 CLI 프로세스 0개).** `From a link` 및 가져온 스킬은 절대 실행 코드로 로드하지 않고 데이터로만 처리한다. native와 shim 경로는 동일한 Class A 승인·감사·오류 계약을 따른다.
+- **순수 Rust 실행 코어 (`crates/af-provider-exec` 단일 크레이트 — `#360` Stage 2 Unship 완료):** 결정 당시 `#![forbid(unsafe_code)]`, 외부 크레이트 0개, 릴리스 바이너리 `< 1 MiB` 제약 아래 결정적 프리미티브와 `Subscription` FSM을 소유했다. Wave 4 Rust 단독 이관 완료 후 런타임 호출자가 0건이 되어 `#360` Stage 2(`360-unship-s2`)에서 루트 `Cargo.toml`·`Cargo.lock`과 함께 삭제(Unship)했다.
+- **SQLite 영속 상태 (Class A 코어):** SQLite 마이그레이션은 `server-rs/crates/af-desk-db/migrations/`에서 단일 관리하며(`bot_mcp_tasks` 복합 PK `(server_id, task_id)`, `bot_skill_staging`, `bot_mcp_file_hosts`, `bot_exec_hosts`), 미사용 `shim_firings` 테이블은 순방향 마이그레이션 `20261208020000_drop_shim_firings`(`DROP TABLE IF EXISTS shim_firings;`)으로 제거했다.
+- **신뢰된 내장 확장 경계 (Class B → `NoStaticExtensionImport` 영구 가드 유지):** `extensions/ext-mcp-{tasks,skills,files}/` 폴더 삭제 후에도 코어(`app/`, `server-rs/`)가 `ext-mcp-*`를 정적 import/require/`mod` 하지 못하도록 `NoStaticExtensionImport` 영구 가드는 `af-adr-lint`에 그대로 유지한다. `From a link` 및 가져온 스킬은 절대 실행 코드로 로드하지 않고 데이터로만 처리한다.
 
 ### 2.3 Ship & Unship 적합성 (삭제를 전제한 설계)
 - CLI(`app/apps/cli/scripts/copy-assets.mjs`)와 Desktop(`app/apps/desktop/scripts/copy-assets.mjs`) 패키징 모두에 `af-provider-exec`와 `extensions/ext-mcp-*`를 포함한다.
@@ -51,8 +51,8 @@ Phase 5(`design/SPEC/P5-DELETABLE-HARNESS-RUST.md`) 구현에 앞서 Fable 5.2 �
 - 모든 QA 보고서·봇 산출물·PR 검증 기록은 `verifiedScope`(실제 실행 명령·SHA·관측 수치)와 `unverifiedScope`(미실행·미관측 범위)를 명시적으로 분리한다.
 
 ### 2.6 순수 Rust 크기·성능 기준(vs Bun/TSRS) 및 Electron 메인·백그라운드 스레드 분리·메모리 규율
-- **목표 ① 실행 파일 절반으로 (Size Budget):** `crates/af-provider-exec`는 `#![forbid(unsafe_code)]`, 외부 크레이트 0개(`std` 전용), `[profile.release]`(`opt-level="z"`, `lto="fat"`, `codegen-units=1`, `strip="symbols"`, `panic="abort"`)를 유지한다. 절대 상한 **`< 1 MiB` (`< 1,048,576` B)**, 목표 **`<= 512 KiB`**(현재 베이스라인 `471,056` B / `460.0 KiB` — 일반 바이너리 대비 50% 이상 경량이며 Bun/Node 단일 실행 런타임보다 압도적으로 작음)를 릴리스 게이트로 강제한다.
-- **목표 ② `bun` · `tsrs`보다 빠르게 (Latency Gate):** 모든 결정적 핫패스(`sha256`, `sanitize-env`, `frame-rpc`, `verify-lock`, `verify-skill-manifest`, `redact-mcp-target`, `Subscription` FSM)는 `./target/release/af-provider-exec-bench --iterations 1000`을 릴리스 게이트로 실행해 Bun 및 Node/TSRS wall-time 대비 엄격히 빠른 지연 시간과 핫패스 불필요 할당·회귀 0건을 유지한다.
+- **목표 ① 실행 파일 크기 예산 (Size Budget, `.agent-flow/perf-budgets.json`):** `crates/af-provider-exec`의 `< 1 MiB` / `<= 512 KiB` 게이트는 `#360` Stage 2 Unship으로 종료했고, 현재 Gate G1(`af-desk-tools size-speed-gate`)은 `af-desk-server`·`af-leader-mcp`·`desk-gpui` 바이너리 크기 상한과 `af-desk-server`/`af-leader-mcp` 시작 지연·RSS 예산을 강제한다.
+- **목표 ② `bun` · `node`보다 빠르게 (Latency Gate):** Stage 1(`360-unship-s1`) 이관에 따라 `app/packages/contracts/src/evidence-sha256.ts` SHA-256 및 `af-leader-mcp initialize` 시작 지연의 Rust < Bun/Node 엄격 `<` 검증은 `af-desk-tools size-speed-gate`가 단독 수행한다.
 - **Renderer(UI 스레드) 격리:** 렌더러에서 Electron·Node 내장 모듈·server/runner import를 전면 금지하고(`lint-electron-boundaries.mjs`: `renderer-no-electron-import`, `renderer-no-node-builtin`, `renderer-no-server-or-runner-import`), 렌더러 폴링 타이머·리스너 누수를 0건으로 유지한다(`lint-renderer-memory.mjs`).
 - **Electron Main 스레드 비블로킹 규율:** Main 프로세스는 UI·창·트레이·IPC 라우팅만 전담하며, 기동 허용 목록 6개 파일 밖의 동기 파일·프로세스 I/O와 크로스 계층 import를 금지한다(`main-no-blocking-sync-io`, `main-no-renderer-import`, `preload-no-node-io`, `preload-no-app-cross-import`).
 - **백그라운드 프로세스/스레드 분리:** SQLite I/O, MCP task 폴링(`run-driver.ts` 단일 타이머), 프로바이더 서브프로세스, 확장 호스트, 암호화 백업·복원, Rust 핫패스 검증은 반드시 백그라운드 프로세스(`apps/server`, `apps/runner`, 네이티브 `af-provider-exec`, 필요 시 `utilityProcess`/worker thread)에서만 실행하며 Main·Renderer 스레드에서 수행하지 않는다.

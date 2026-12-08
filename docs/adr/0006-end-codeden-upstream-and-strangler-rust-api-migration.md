@@ -6,7 +6,7 @@ scope: agentflow-desk, server-rs, desk-gpui, docs/adr
 
 # ADR-0006: CodeDen 업스트림 동기화 종료 및 Strangler Fig 기반 격리 Rust API(`server-rs/`) 단계적 이관
 
-> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. 현재 위치는 `af` 호출기 `server-rs/crates/af-desk-server/src/features/af_cli/cli.rs`(`invoke_af_with_env`)와 `server-rs/crates/af-desk-server/src/` 아래 라우트 모듈(`routes_batch1`~`routes_batch4`, `features/`)이다. `security.ts`와 CLI `commands.ts`의 Rust 대응은 [미확인]. 레거시 TS 서버 은퇴(Wave 4)는 끝났다(아래 1.4 끝 문장, 2절 표). 아래 본문의 경로는 결정 당시 근거로 둔다.
+> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. 현재 위치는 `af` 호출기 `server-rs/crates/af-desk-server/src/features/af_cli/cli.rs`(`invoke_af_with_env`)와 `server-rs/crates/af-desk-server/src/` 아래 라우트 모듈(`routes_batch1`~`routes_batch4`, `features/`)이다. `security.ts`와 CLI `commands.ts`의 Rust 대응은 [미확인]. 레거시 TS 서버 은퇴(Wave 4)는 끝났다(아래 1.4 끝 문장, 2절 표). 또한 `#360` Stage 1–2(`ADR-0023 §2.6`)에 따라 루트 `Cargo.toml`·`Cargo.lock`과 `crates/af-provider-exec/`는 `360-unship-s2`에서 삭제(Unship)되었으며, 현재 저장소의 Cargo 워크스페이스는 `server-rs/`와 `experiments/desk-gpui/` 2개다. 아래 본문의 경로는 결정 당시 근거로 둔다.
 
 본 ADR은 `leonvanzyl/codeden` 업스트림 추적·동기화를 공식 종료하고, TypeScript/Hono 서버(`app/apps/server`)를 Strangler Fig 패턴과 차등 재생 검증(Shadow Differential Replay)으로 격리된 Rust 워크스페이스(`server-rs/`)에 단계적으로 이관하기 위한 아키텍처 결정을 고정한다. 기존 절대 규칙(`AGENTS.md`), 코드 품질·`no-comments` 원칙(`docs/adr/0001-coding-and-design-principles.md`), 삭제 가능 하네스·순수 Rust 코어(`docs/adr/0002-deletable-harness-working-bots-and-rust-core.md`), UI 문구 기준(`docs/adr/0003-ui-copy-and-naming.md`), 봇 플랫폼·위임 경화(`docs/adr/0004-bot-templates-routing-coding-delegation-and-channels.md`), 단일 제품 IA·한글 UI 용어 정본(`docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md`), 인터페이스 계약(`design/SPEC/CONTRACTS.md`)과 함께 적용한다.
 
@@ -25,8 +25,9 @@ scope: agentflow-desk, server-rs, desk-gpui, docs/adr
 
 Anthropic `migrating-api-to-rust` 방법론에 따라 Strangler Fig + Shadow Differential Replay 기반 Rust API 이관을 승인하되, 기존 순수 Rust 핫패스 코어와 코딩 상태 코어를 엄격히 분리한다.
 
-- **루트 `Cargo.toml` 및 `crates/af-provider-exec` 절대 불변:**
-  - 루트 `Cargo.toml`(`members = ["crates/af-provider-exec"]`)과 `crates/af-provider-exec`는 수정하지 않으며, `#![forbid(unsafe_code)]`, 외부 크레이트 0개(`std` 전용), 릴리스 바이너리 `< 1 MiB` 상한 / `<= 512 KiB` 목표, `bench --iterations 1000` 지연 게이트(`ADR-0002` §2.6)를 그대로 유지한다.
+- **루트 `Cargo.toml` 및 `crates/af-provider-exec` 격리 후 Stage 2 Unship 완료 (`#360`):**
+  - Wave 0–4 이관 기간 동안 루트 `Cargo.toml`(`members = ["crates/af-provider-exec"]`)과 `crates/af-provider-exec`의 외부 크레이트 0개·`< 1 MiB` 불변식을 유지해 `server-rs/` 비대화를 격리했고, Wave 4 완료 및 Gate G1 벤치 이관(`360-unship-s1`) 뒤 `#360` Stage 2(`360-unship-s2`, 2026-12-08)에서 루트 `Cargo.toml`·`Cargo.lock`·`crates/af-provider-exec/`와 `ADR-0006-PROVIDER-EXEC-ZERO-DEPS` 린트 규칙을 제거했다.
+  - 현재 Gate G1 크기·지연·SHA-256 벤치(`af-desk-server`, `af-leader-mcp`, `desk-gpui`)는 `server-rs/crates/af-desk-tools`(`size-speed-gate`)가 전담한다.
 - **독립 워크스페이스 `server-rs/`:**
   - HTTP/WS/SQLite/비동기 런타임·URL/비식별화 의존성(`tokio`, `hyper`, `hyper-util`, `http`, `http-body-util`, `bytes`, `tokio-tungstenite`, `futures-util`, `serde`, `serde_json`, `sha2`, `thiserror`, `url`, `idna` 등)은 전부 별도 Cargo 워크스페이스 `server-rs/`(`server-rs/Cargo.toml`, `server-rs/crates/af-redact`, `server-rs/crates/af-shadow-verifier`, `server-rs/crates/af-desk-server` 등)에만 격리한다.
   - `server-rs/`의 모든 크레이트도 Rust `edition = "2024"`, `#![forbid(unsafe_code)]`, `cargo clippy --all-targets -- -D warnings` 통과, `ADR-0001`의 `no-comments`·8가지 설계 원칙을 준수한다.
@@ -36,7 +37,7 @@ Anthropic `migrating-api-to-rust` 방법론에 따라 Strangler Fig + Shadow Dif
 - **표준 `hyper` HTTP/1.1 + `url`/`idna` 서버 아키텍처:**
   - `af-desk-server`는 수제 TCP HTTP/1.1 파서 대신 표준 `hyper::server::conn::http1`과 `url`/`idna` 크레이트를 사용해 HTTP/1.1 프레이밍과 URL/도메인 파싱을 처리한다. 비표준·비정상 와이어 입력(예: 잘못된 HTTP/1.1 프레이밍, 비-ASCII `Host`, 미지원 `Upgrade` hang)은 Node `llhttp`/`@hono/node-server`의 비문서화 내부 특이 동작을 흉내 내지 않고 RFC 준수 `400`/`431` 응답 또는 연결 종료로 정리한다.
 - **`ADR-0002 §3` 부분 대체:**
-  - `docs/adr/0002-deletable-harness-working-bots-and-rust-core.md` §3의 "두 번째 Rust 크레이트 신설 또는 Rust 내 SQLite 상태 기계 폐기" 결정은 **격리된 `server-rs/` 워크스페이스에 한해 부분 대체**한다. 루트 `Cargo.toml`과 `crates/af-provider-exec`에 대해서는 기존 금지 결정이 그대로 유효하다.
+  - `docs/adr/0002-deletable-harness-working-bots-and-rust-core.md` §3의 "두 번째 Rust 크레이트 신설 또는 Rust 내 SQLite 상태 기계 폐기" 결정은 **격리된 `server-rs/` 워크스페이스에 한해 부분 대체**한다(당시 루트 `Cargo.toml`/`crates/af-provider-exec` 보존 경계는 `#360` Stage 2에서 Unship 완료).
 - **`../agentFlow` (`af`) 단일 코딩 코어 불변:**
   - `AGENTS.md` §3 및 `IMPLEMENTER-GUIDE.md` §3의 절대 규칙에 따라 `.agent-flow/` 원장(`ledger.jsonl`, `control.jsonl`, `abort.intent`, claim/scope 파일), 워크트리, 게이트, `run.done` 완료 판정은 계속 `../agentFlow`(`af`) CLI 프로세스만 소유한다.
   - `server-rs/`는 `app/apps/server/src/af/invoke.ts`와 동일하게 `af` 서브프로세스 호출로만 코딩 상태를 전이하며 원장 파일을 직접 쓰지 않는다.
@@ -86,7 +87,7 @@ Anthropic `migrating-api-to-rust` 방법론에 따라 Strangler Fig + Shadow Dif
 ## 3. 버린 대안 (Rejected Alternatives)
 
 1. **빅뱅 일괄 재작성 (Big-Bang Rewrite):** 전 엔드포인트를 한 번에 Rust로 교체하는 안은 장기간 회귀 블라인드 스팟과 계약 이탈을 유발하므로 폐기하고 Wave 0–4 Strangler Fig를 채택한다.
-2. **`crates/af-provider-exec` 또는 루트 `Cargo.toml` 비대화:** `tokio`/`hyper`/`serde`/`tungstenite`를 루트 워크스페이스에 넣으면 `ADR-0002` §2.6의 외부 크레이트 0개·`< 1 MiB`(`<= 512 KiB` 목표) 불변식을 파괴하므로 폐기하고 `server-rs/`로 물리 격리한다.
+2. **`crates/af-provider-exec` 또는 루트 `Cargo.toml` 비대화:** `tokio`/`hyper`/`serde`/`tungstenite`를 루트 워크스페이스에 넣으면 `ADR-0002` §2.6의 외부 크레이트 0개·`< 1 MiB` 불변식을 파괴하므로 당시 `server-rs/`로 물리 격리했고, 이후 `#360` Stage 2에서 루트 워크스페이스 자체를 Unship했다.
 3. **동일 SQLite 테이블 이중 쓰기 (Dual-Write):** 이관 중 TS와 Rust가 같은 테이블에 동시 기록하면 스플릿 브레인, CAS 경합, WAL 잠금 오류를 일으키므로 폐기하고 Single-Writer-Per-Table을 강제한다.
 4. **차등 검증 단언 약화 또는 단순 필드 무시:** 휘발성 필드를 타입 검증 없이 통째로 제외하거나 실패 테스트를 `skip`해 통과시키는 안은 `AGENTS.md` §3 위반이자 거짓 양성(false pass)을 만들므로 영구 폐기한다.
 5. **Rust 이관 중 CodeDen 업스트림 동기화 병행:** 두 런타임에 업스트림 변경을 중복 추적하면 이동 표적이 되어 수렴을 막으므로 본 ADR로 업스트림 동기화를 종료한다.

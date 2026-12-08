@@ -540,10 +540,6 @@ fn check_workspace_manifest(
                 message: "crate manifest must enforce unsafe_code = \"forbid\" directly or via [lints] workspace = true with workspace unsafe_code = \"forbid\"".to_string(),
             });
         }
-
-        if member_rel == "crates/af-provider-exec/Cargo.toml" {
-            check_zero_external_deps(&member_rel, &member_parsed, violations);
-        }
     }
 
     if any_inherits_ws && !ws_forbids {
@@ -553,29 +549,6 @@ fn check_workspace_manifest(
             line: 1,
             message: "workspace manifest must set [workspace.lints.rust] unsafe_code = \"forbid\" for members inheriting workspace lints".to_string(),
         });
-    }
-}
-
-fn check_zero_external_deps(rel_path: &str, parsed: &ParsedToml, violations: &mut Vec<Violation>) {
-    for entry in &parsed.entries {
-        let is_dep = entry.path.first().map(String::as_str) == Some("dependencies")
-            || entry.path.first().map(String::as_str) == Some("build-dependencies")
-            || (entry.path.first().map(String::as_str) == Some("target")
-                && entry
-                    .path
-                    .get(2)
-                    .is_some_and(|s| s == "dependencies" || s == "build-dependencies"));
-        if is_dep {
-            violations.push(Violation {
-                rule: "ADR-0006-PROVIDER-EXEC-ZERO-DEPS",
-                path: rel_path.to_string(),
-                line: entry.start_line,
-                message: format!(
-                    "af-provider-exec must have zero external dependencies (found {})",
-                    entry.path.join(".")
-                ),
-            });
-        }
     }
 }
 

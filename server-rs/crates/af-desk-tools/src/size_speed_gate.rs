@@ -43,7 +43,6 @@ pub struct PerfBudgets {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BinaryBudgets {
-    pub af_provider_exec: BinarySizeBudget,
     pub af_desk_server: BinarySizeBudget,
     pub af_leader_mcp: BinarySizeBudget,
     pub desk_gpui: BinarySizeBudget,
@@ -81,7 +80,6 @@ pub struct LeaderMcpBudgets {
 pub struct GateArgs {
     pub repo_root: Option<PathBuf>,
     pub budget_file: Option<PathBuf>,
-    pub root_target_dir: Option<PathBuf>,
     pub server_target_dir: Option<PathBuf>,
     pub gpui_target_dir: Option<PathBuf>,
     pub include_gpui: bool,
@@ -126,7 +124,6 @@ pub fn parse_gate_args(args: &[String]) -> Result<GateArgs, String> {
         match f {
             "--repo-root" => p.repo_root = Some(next_path(&mut i)?),
             "--budget-file" => p.budget_file = Some(next_path(&mut i)?),
-            "--root-target-dir" => p.root_target_dir = Some(next_path(&mut i)?),
             "--server-target-dir" => p.server_target_dir = Some(next_path(&mut i)?),
             "--gpui-target-dir" => p.gpui_target_dir = Some(next_path(&mut i)?),
             "--include-gpui" => p.include_gpui = true,
@@ -143,12 +140,10 @@ pub fn parse_gate_args(args: &[String]) -> Result<GateArgs, String> {
                 let raw = next_arg_value(args, &mut i, f)?;
                 p.hotpath_iterations = Some(parse_positive_usize_arg(&raw, f)?);
             }
-            "--max-af-provider-exec-bytes"
-            | "--max-af-desk-server-bytes"
+            "--max-af-desk-server-bytes"
             | "--max-af-leader-mcp-bytes"
             | "--max-desk-gpui-bytes" => {
                 let bin = match f {
-                    "--max-af-provider-exec-bytes" => "af-provider-exec",
                     "--max-af-desk-server-bytes" => "af-desk-server",
                     "--max-af-leader-mcp-bytes" => "af-leader-mcp",
                     _ => "desk-gpui",
@@ -183,7 +178,6 @@ pub fn load_budgets(path: &Path) -> Result<PerfBudgets, String> {
 pub fn apply_cli_overrides(budgets: &mut PerfBudgets, args: &GateArgs) {
     for &(name, limit) in &args.max_bytes_overrides {
         match name {
-            "af-provider-exec" => budgets.binaries.af_provider_exec.limit_bytes = limit,
             "af-desk-server" => budgets.binaries.af_desk_server.limit_bytes = limit,
             "af-leader-mcp" => budgets.binaries.af_leader_mcp.limit_bytes = limit,
             "desk-gpui" => budgets.binaries.desk_gpui.limit_bytes = limit,
@@ -984,7 +978,6 @@ fn check_sizes(
     budgets: &BinaryBudgets,
     stdout: &mut dyn Write,
 ) -> Result<(), String> {
-    let root_dir = resolve_target_dir(args.root_target_dir.as_deref(), repo_root.join("target"));
     let srv_dir = resolve_target_dir(
         args.server_target_dir.as_deref(),
         repo_root.join("server-rs/target"),
@@ -994,7 +987,6 @@ fn check_sizes(
         repo_root.join("experiments/desk-gpui/target"),
     );
     for (name, dir, budget) in [
-        ("af-provider-exec", &root_dir, budgets.af_provider_exec),
         ("af-desk-server", &srv_dir, budgets.af_desk_server),
         ("af-leader-mcp", &srv_dir, budgets.af_leader_mcp),
     ] {
@@ -1125,7 +1117,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
         let _ = writeln!(
             stdout,
-            "Usage: af-desk-tools size-speed-gate [--repo-root <dir>] [--budget-file <path>] [--root-target-dir <dir>] [--server-target-dir <dir>] [--gpui-target-dir <dir>] [--include-gpui] [--size-only] [--bench-only] [--strict] [--allow-missing-bun] [--allow-missing-node] [--sha256-iterations <N>] [--hotpath-iterations <N>] [--max-af-provider-exec-bytes <N>] [--max-af-desk-server-bytes <N>] [--max-af-leader-mcp-bytes <N>] [--max-desk-gpui-bytes <N>]"
+            "Usage: af-desk-tools size-speed-gate [--repo-root <dir>] [--budget-file <path>] [--server-target-dir <dir>] [--gpui-target-dir <dir>] [--include-gpui] [--size-only] [--bench-only] [--strict] [--allow-missing-bun] [--allow-missing-node] [--sha256-iterations <N>] [--hotpath-iterations <N>] [--max-af-desk-server-bytes <N>] [--max-af-leader-mcp-bytes <N>] [--max-desk-gpui-bytes <N>]"
         );
         return 0;
     }
@@ -1151,10 +1143,6 @@ mod tests {
         PerfBudgets {
             schema_version: 1,
             binaries: BinaryBudgets {
-                af_provider_exec: BinarySizeBudget {
-                    limit_bytes: 524_288,
-                    strict_lt: true,
-                },
                 af_desk_server: BinarySizeBudget {
                     limit_bytes: 33_554_432,
                     strict_lt: false,
@@ -1220,8 +1208,8 @@ mod tests {
             limit_bytes: 524_288,
             strict_lt: true,
         };
-        assert!(check_binary_size_limit("af-provider-exec", 524_287, strict).is_ok());
-        assert!(check_binary_size_limit("af-provider-exec", 524_288, strict).is_err());
+        assert!(check_binary_size_limit("af-desk-server", 524_287, strict).is_ok());
+        assert!(check_binary_size_limit("af-desk-server", 524_288, strict).is_err());
 
         let inclusive = BinarySizeBudget {
             limit_bytes: 802_816,
@@ -1252,12 +1240,7 @@ mod tests {
     fn size_only_gate_checks_real_temp_files_and_fails_when_ceiling_lowered() {
         let dir = TempTestDir::create("unit-size").expect("temp dir");
         let root = &dir.0;
-        for sub in [
-            "server-rs",
-            ".agent-flow",
-            "target/release",
-            "server-rs/target/release",
-        ] {
+        for sub in ["server-rs", ".agent-flow", "server-rs/target/release"] {
             fs::create_dir_all(root.join(sub)).expect("mkdir");
         }
         fs::write(root.join("server-rs/Cargo.toml"), "[workspace]\n").expect("write cargo");
@@ -1265,7 +1248,6 @@ mod tests {
         let budget_json = serde_json::json!({
             "schema_version": 1,
             "binaries": {
-                "af_provider_exec": { "limit_bytes": 100, "strict_lt": true },
                 "af_desk_server": { "limit_bytes": 200, "strict_lt": false },
                 "af_leader_mcp": { "limit_bytes": 50, "strict_lt": false },
                 "desk_gpui": { "limit_bytes": 300, "strict_lt": false }
@@ -1287,7 +1269,6 @@ mod tests {
 
         let suffix = env::consts::EXE_SUFFIX;
         for (rel, len) in [
-            ("target/release/af-provider-exec", 64),
             ("server-rs/target/release/af-desk-server", 128),
             ("server-rs/target/release/af-leader-mcp", 40),
         ] {
@@ -1299,8 +1280,6 @@ mod tests {
             root.display().to_string(),
             "--budget-file".to_string(),
             budget_file.display().to_string(),
-            "--root-target-dir".to_string(),
-            root.join("target").display().to_string(),
             "--server-target-dir".to_string(),
             root.join("server-rs/target").display().to_string(),
             "--gpui-target-dir".to_string(),
@@ -1412,8 +1391,6 @@ mod tests {
             .expect("repo root");
         let path = repo_root.join(".agent-flow/perf-budgets.json");
         let loaded = load_budgets(&path).expect("load committed perf-budgets.json");
-        assert_eq!(loaded.binaries.af_provider_exec.limit_bytes, 524_288);
-        assert!(loaded.binaries.af_provider_exec.strict_lt);
         assert_eq!(loaded.binaries.af_desk_server.limit_bytes, 33_554_432);
         assert_eq!(loaded.binaries.af_leader_mcp.limit_bytes, 802_816);
         assert_eq!(loaded.binaries.desk_gpui.limit_bytes, 41_943_040);
@@ -1437,7 +1414,6 @@ mod tests {
         let mut bad_json = serde_json::json!({
             "schema_version": 1,
             "binaries": {
-                "af_provider_exec": { "limit_bytes": 100, "strict_lt": true },
                 "af_desk_server": { "limit_bytes": 200, "strict_lt": false },
                 "af_leader_mcp": { "limit_bytes": 50, "strict_lt": false },
                 "desk_gpui": { "limit_bytes": 300, "strict_lt": false }
