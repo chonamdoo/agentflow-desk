@@ -65,12 +65,14 @@ fn setup_minimal_audit_repo(root: &Path, test_attr: &str, assert_body: &str, inc
     let pkg_name = format!("af-journey-fixture-{seq}");
     let target_name = format!("journey_{seq}");
     let ws = workspace_root();
+    let generated = "app/apps/web/src/generated/contracts";
+    for entry in fs::read_dir(ws.join(generated)).expect("read generated contracts") {
+        let name = entry.expect("generated contract entry").file_name();
+        let rel = format!("{generated}/{}", name.to_string_lossy());
+        let body = fs::read_to_string(ws.join(&rel)).expect("read g2 fixture");
+        write_file(root, &rel, &body);
+    }
     for rel in [
-        "app/apps/web/src/generated/contracts/capabilities.ts",
-        "app/apps/web/src/generated/contracts/constants.ts",
-        "app/apps/web/src/generated/contracts/host-mode.ts",
-        "app/apps/web/src/generated/contracts/index.ts",
-        "app/apps/web/src/generated/contracts/settings.ts",
         "app/packages/contracts/src/checks.ts",
         "app/packages/contracts/src/input.ts",
         "app/packages/contracts/src/settings.ts",
