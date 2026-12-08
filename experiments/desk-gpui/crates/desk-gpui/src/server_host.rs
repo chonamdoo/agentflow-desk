@@ -96,6 +96,11 @@ impl fmt::Debug for ManagedDeskServer {
 
 impl ManagedDeskServer {
     #[cfg(test)]
+    pub(crate) fn from_child_for_test(child: Child) -> Self {
+        Self::from_child_with_grace(child, Duration::from_millis(200))
+    }
+
+    #[cfg(test)]
     fn from_child_with_grace(child: Child, grace_period: Duration) -> Self {
         Self::from_child_with_options(child, grace_period, false, None)
     }
@@ -158,7 +163,8 @@ impl ManagedDeskServer {
         }
     }
 
-    fn try_wait_exit(&mut self) -> Result<Option<ExitStatus>> {
+    /// Polls whether the managed server child process has exited without blocking.
+    pub fn try_wait_exit(&mut self) -> Result<Option<ExitStatus>> {
         let Some(child) = self.child.as_mut() else {
             return Ok(None);
         };
@@ -172,6 +178,11 @@ impl ManagedDeskServer {
             }
         }
         Ok(status)
+    }
+
+    /// Returns true while a managed child handle is still held.
+    pub fn has_child(&self) -> bool {
+        self.child.is_some()
     }
 }
 
