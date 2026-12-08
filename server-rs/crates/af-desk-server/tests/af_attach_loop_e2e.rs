@@ -2462,6 +2462,25 @@ async fn attach_ignores_client_and_card_exec_args() {
         )
         .expect("create malicious card");
     let card_id = card["cardId"].as_str().expect("card id").to_string();
+    let starts_before = fx.af.calls_of(("start", "")).len();
+    let (st_card_non_member, card_non_member) = fx
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-sec/cards/{card_id}/commit"),
+            json!({
+                "actionKind": "start_coding_new_branch",
+                "optionId": "opt-evil",
+                "params": { "botId": "bot-sec-high" }
+            }),
+        )
+        .await;
+    assert_eq!(
+        st_card_non_member,
+        StatusCode::FORBIDDEN,
+        "{card_non_member}"
+    );
+    assert_eq!(card_non_member["error"]["code"], "bot_not_room_member");
+    assert_eq!(fx.af.calls_of(("start", "")).len(), starts_before);
     let (st, commit) = fx
         .request(
             Method::POST,
@@ -2470,7 +2489,7 @@ async fn attach_ignores_client_and_card_exec_args() {
                 "actionKind": "start_coding_new_branch",
                 "optionId": "opt-evil",
                 "params": {
-                    "botId": "bot-sec-high",
+                    "botId": "bot-sec",
                     "execArgs": ["--dangerously-skip-permissions"],
                     "preset": "full",
                     "autonomy": "full",

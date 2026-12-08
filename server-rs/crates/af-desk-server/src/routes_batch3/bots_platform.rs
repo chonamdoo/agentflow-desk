@@ -3412,21 +3412,40 @@ async fn handle_room_card_commit(
                 .as_ref()
                 .map(|p| p.id.clone())
                 .unwrap_or_else(|| format!("room:{room_id}"));
+            let room_members: Vec<String> = room["members"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
             let policy_check = run_db(ctx.db, move |db| {
                 let bot = db.get_bot(&policy_bot_id)?;
                 let canonical_bot_id = bot["botId"].as_str().unwrap_or(&policy_bot_id).to_string();
+                if !room_members.iter().any(|m| m == &canonical_bot_id) {
+                    return Ok((canonical_bot_id, None));
+                }
                 let decision = db.evaluate_af_delegation_policy(
                     &canonical_bot_id,
                     &policy_repo,
                     room_tainted,
                     None,
                 )?;
-                Ok((canonical_bot_id, decision))
+                Ok((canonical_bot_id, Some(decision)))
             })
             .await;
             let (policy_bot, decision) = match policy_check {
                 Ok(res) => res,
                 Err(err) => return db_error_response(err, &b1),
+            };
+            let Some(decision) = decision else {
+                return ctx.err(
+                    StatusCode::FORBIDDEN,
+                    "bot_not_room_member",
+                    &format!("Bot {policy_bot} is not an invited member of room {room_id}"),
+                );
             };
             if decision.effect == DecisionEffect::Deny {
                 return delegation_policy_denied(ctx, &policy_bot, &decision.reason_code);

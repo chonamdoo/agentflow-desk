@@ -3257,8 +3257,19 @@ async fn card_commit_stores_the_canonical_bot_id_when_a_slug_is_sent() {
             "autonomyLevel": 0
         }))
         .expect("create bot");
-    let card = rig.card("room-http", Some("bot-canon"));
-    let (st, ok) = rig.commit("room-http", &card, Some("canon-slug")).await;
+    rig.db
+        .create_or_upsert_p4_room(&json!({
+            "roomId": "room-http-canon",
+            "name": "canon",
+            "mode": "coordinator",
+            "members": ["bot-canon"],
+            "autoRun": false
+        }))
+        .expect("create room");
+    let card = rig.card("room-http-canon", Some("bot-canon"));
+    let (st, ok) = rig
+        .commit("room-http-canon", &card, Some("canon-slug"))
+        .await;
     assert_eq!(st, StatusCode::OK, "{ok}");
     assert_eq!(ok["execution"]["delegated"], true, "{ok}");
     let rows = rig
@@ -3267,4 +3278,52 @@ async fn card_commit_stores_the_canonical_bot_id_when_a_slug_is_sent() {
         .expect("list delegations");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].bot_id, "bot-canon");
+}
+
+#[tokio::test]
+async fn card_commit_refuses_a_target_bot_that_is_not_a_room_member() {
+    let rig = HttpRig::new().await;
+    rig.db
+        .create_bot(&json!({
+            "botId": "bot-outsider",
+            "slug": "outsider-slug",
+            "displayName": "outsider",
+            "role": "coding",
+            "agentHarness": "codex",
+            "autonomyLevel": 3
+        }))
+        .expect("create bot");
+    let card = rig.card("room-http", Some("bot-ask"));
+
+    for outsider in ["bot-outsider", "outsider-slug"] {
+        let (st, refused) = rig.commit("room-http", &card, Some(outsider)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["error"]["code"], "bot_not_room_member");
+        assert!(read_lines(&rig.start_log).is_empty());
+    }
+
+    let (room_st, room_route) = rig
+        .fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-http/delegate-af",
+            json!({
+                "botId": "bot-outsider",
+                "projectId": "proj-http",
+                "task": "Implement through the card",
+                "branchName": "feat/card-gate"
+            }),
+        )
+        .await;
+    assert_eq!(room_st, StatusCode::FORBIDDEN);
+    assert_eq!(room_route["error"]["code"], "bot_not_room_member");
+
+    let (st, ok) = rig.commit("room-http", &card, Some("bot-allow")).await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "a refused card must stay uncommitted: {ok}"
+    );
+    assert_eq!(ok["execution"]["delegated"], true, "{ok}");
+    assert_eq!(read_lines(&rig.start_log).len(), 1);
 }
