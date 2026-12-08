@@ -1,18 +1,28 @@
 {
   "summary": {
+    "schema": 1,
+    "run": "0192f3a4-5b6c-7000-8000-000000000001",
+    "outcome": "done",
     "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "verify": []
-  },
-  "observed": [
-    {
-      "gate": "g0",
-      "outcome": "pass",
-      "flaky": false
-    },
-    {
-      "gate": "g1",
-      "outcome": "pass",
-      "flaky": false
-    }
-  ]
+    "verify": [
+      {
+        "stack": "default",
+        "result": "pass",
+        "flaky": false,
+        "receipt": null
+      }
+    ],
+    "observed": [
+      {
+        "gate": "g0",
+        "outcome": "pass",
+        "flaky": false
+      },
+      {
+        "gate": "g1",
+        "outcome": "pass",
+        "flaky": false
+      }
+    ]
+  }
 }

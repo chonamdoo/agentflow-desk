@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 pub const HEADER: &str = "ts,sessionId,turnId,projectId,provider,model,role,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,reasoningTokens,reportedCostUsd,costUsd,costSource,source,threadId,turnKind,apiRequestCount,lastContextTokens,cacheWrite5mTokens,cacheWrite1hTokens,idleGapMs,prefixSha256,peakContextTokens,startedAt";
 
-pub const DROP_PERCENT: i128 = 35;
+pub const DROP_MIN_PREV_TOKENS: i64 = 10_000;
+pub const DROP_CEILING_PERCENT: i64 = 65;
 pub const IDLE_BUCKET_LABELS: [&str; 3] = ["<5m", "5m-<1h", ">=1h"];
 
 const IDLE_5M_MS: i64 = 300_000;
@@ -99,13 +100,15 @@ pub fn analyze(text: &str) -> UsageOutcome {
         if row[c_kind] == COMPACTION_KIND {
             acc.compactions += 1;
         }
-        if let Some(prev) = acc.prev_context
-            && prev > 0
-            && i128::from(prev - last) * 100 > i128::from(prev) * DROP_PERCENT
-        {
-            acc.context_drops += 1;
+        if last > 0 {
+            if let Some(prev) = acc.prev_context
+                && prev >= DROP_MIN_PREV_TOKENS
+                && last.saturating_mul(100) <= prev.saturating_mul(DROP_CEILING_PERCENT)
+            {
+                acc.context_drops += 1;
+            }
+            acc.prev_context = Some(last);
         }
-        acc.prev_context = Some(last);
         let prefix = &row[c_prefix];
         if let Some(prev) = &acc.prev_prefix
             && !prefix.is_empty()

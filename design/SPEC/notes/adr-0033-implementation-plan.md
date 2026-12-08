@@ -118,7 +118,7 @@ G1·G2가 덮지 못해 이 계획이 맡는 틈:
 - **분류.** Class A. G2 관문의 일부다(`A29:94`). 삭제 조건 없음.
 - **모델 의무.** 없다. 타입 선언이다.
 - **수락 명령.** 표의 `gen-ts-contracts --check`, `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-protocol`, `cargo run --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- contract-parity-gate --repo-root .`.
-- **끄면 실패.** Rust 타입의 값 하나의 이름을 바꾸고 생성 파일을 그대로 두면 `--check`가 실패한다(G2의 변이 증명, `A29:114`). 생성 파일을 손으로 고쳐도 같다.
+- **끄면 실패.** `A33:477`의 여섯(분류 순서, `intent_pending` 검사, seq 연속 검사, `requests[]` 분리, `prs[]` 읽기)과 다음을 더한다: 규칙 위반(4)과 미검증 병합(5)의 순서, 규칙 위반의 "하나라도 fail", `merged`이면서 `aborted`인 run, 첫 `seq`가 1이 아닌 입력, 쪽 경계의 `seq` 빈틈, 빈 이벤트 파일, `run.done` 없는 끝 상태 run, 급감 기준 65%의 경계(정확히 35% 감소는 세고 그보다 조금 덜 줄면 세지 않음)와 직전 10,000 미만, 0 토큰 줄, 캐시 비율의 분모에서 `cacheWriteTokens`를 빼는 경우, 스레드를 섞어 이웃을 잡는 경우, 머리줄이 다른 CSV를 통과시키는 경우. 그리고 "관찰 게이트가 전부 `pass`인데 `desired`가 `done`이 아닌 run은 완료로 세지 않는다"(이전 판 §9의 1a).
 - **화면.** GPUI, Web, iOS, Android 모두 변화 없음. 이 조각은 서버 응답을 바꾸지 않는다.
 
 ### WP-2 권한 단일 입구와 응답 필드(동작 불변)
@@ -287,22 +287,23 @@ sh tools/gallery-gate.sh
 
 | 입력 파일 | 어디서 얻는가 | 내는 것 |
 |---|---|---|
-| `af status --all --board`, run별 `--summary`, run별 `--watch --events`의 출력 | 사람이 `af` 읽기 동사로 저장 | ADR-0033 §4.1의 분류 여섯과 지표 다섯(`A33:115-126,151-158`). 바꾸지 않는다 |
+| `af status --all --board`(`--board`), run별 `af status --project <id> --run <run> --summary`(`--summary <project>/<run>=<파일>`), run별 `--watch --events`(`--events <project>/<run>=<파일>`, 1,000건을 넘으면 같은 키로 이어 받은 쪽을 순서대로 반복, 첫 쪽이 1이 아닌 `--after-seq <n>`에서 시작하면 `--after-seq <project>/<run>=<n>`), run별 `af cost --run <run>`(`--cost <project>/<run>=<파일>`) | 사람이 `af` 읽기 동사로 저장 | ADR-0033 §4.1의 분류 여섯과 지표. 입력 모양은 af 원본(`af-board/1`, `af-events/1`, `af status --summary`의 `{"summary":{…}}`, `af-cost/1`)을 그대로 읽는다 |
 | 사용량 CSV | 사람이 `GET /api/usage/export.csv`의 응답을 저장(N19) | 아래 문맥 효율 지표 |
 
   문맥 효율 지표. 단위는 CSV의 `threadId` 하나다.
 
 | 지표 | 정의(CSV 열) |
 |---|---|
-| 턴당 입력 토큰 | `inputTokens + cacheReadTokens + cacheWriteTokens`의 중앙값과 90분위 |
+| 턴당 입력 토큰 | `inputTokens + cacheReadTokens + cacheWriteTokens`의 중앙값과 90분위 (백분위는 정렬한 값의 nearest-rank, 순위는 올림(`n×p/100`)이라 짝수 개의 중앙값은 아래쪽 값이다) |
 | 캐시 적중 비율 | `cacheReadTokens`의 합 ÷ 위 세 열의 합 |
 | 컴팩션 횟수 | `turnKind`가 `compaction`인 줄의 수(기본값은 `normal`, `DB/write_usage.rs:484-485`) |
-| 문맥 급감 횟수 | 같은 `threadId`의 이웃한 두 줄에서 `lastContextTokens`가 35% 넘게 줄어든 횟수. 기준은 ADR-0022가 CLI 자동 컴팩션을 알아채는 데 쓰는 값이다(`docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md:122`) |
-| 프리픽스 교체 횟수 | 이웃한 두 줄에서 `prefixSha256`이 바뀐 횟수 |
+| 문맥 급감 횟수 | 같은 `threadId`의 이웃한 두 줄에서 직전 값이 10,000 이상이고 현재 값이 0보다 크며 현재 값이 직전의 65% 이하인 횟수. ADR-0022가 CLI 자동 컴팩션을 알아채는 감지기(`af-desk-server/src/work_items.rs`의 `detect_context_token_drop`, `AUTO_COMPACT_MIN_PREV_TOKENS`, `AUTO_COMPACT_DROP_PERCENT_CEILING`)와 같은 규칙이다. `lastContextTokens`가 0인 줄은 미측정(`DB/write_usage.rs:487`)이라 건너뛰고 직전 값을 덮어쓰지 않는다 |
+| 프리픽스 교체 횟수 | 이웃한 두 줄에서 `prefixSha256`이 바뀐 횟수 둘 다 비어 있지 않은 이웃 값만 비교하고 빈 값은 건너뛴다 |
 | 문맥 정점 | `peakContextTokens`의 최댓값 |
-| 유휴 뒤 캐시 재기록 | `idleGapMs`가 있는 줄에서, 유휴 간격 구간별 `cacheWriteTokens`의 합. 캐시가 식은 뒤 다시 쓰는 비용을 본다(§11의 4번이 이 값을 쓴다) |
+| 유휴 뒤 캐시 재기록 | `idleGapMs`가 있는 줄에서, 유휴 간격 구간별 `cacheWriteTokens`의 합. 캐시가 식은 뒤 다시 쓰는 비용을 본다(§11의 4번이 이 값을 쓴다) 구간은 `<5m`, `5m-<1h`, `>=1h`이고 경계는 아래 구간에 넣지 않는다(5분은 둘째 구간, 1시간은 셋째 구간) |
 
   재시드를 직접 세는 열은 CSV에 없다(`turnKind`의 값은 코드에서 `normal`과 `compaction` 둘만 찾았다). 그래서 "재시드 횟수"를 따로 내지 않고 문맥 급감 횟수와 프리픽스 교체 횟수로 대신 본다. 사용량 CSV에는 run id가 없다. H2 (가)라 결합 키를 더하지 않으므로(`A33:441-444`) 문맥 지표는 run별이 아니라 스레드별 표로 따로 낸다.
+- **입력 모양과 대리값(사람 결정, 2026-12-08).** 이벤트는 `af-events/1`(`schema`, `name`, `attributes["agent_flow.seq"]`, `attributes["agent_flow.actor.kind"]`)만 읽고 원장은 읽지 않는다. 이 출력에는 `run.aborted`의 `cause`·`via`, `run.blocked.reason`, `attempt.reserved.cause`가 없으므로 `cause` 기본값을 두지 않고, 사람 중단 비율은 `run.aborted`의 `actor.kind`가 `human`인 비율로 낸다(대리값이며 보고서에 "actor.kind 기준"이라 적는다). `run.blocked.reason`과 `attempt.reserved.cause` 분포는 내지 않는다. Desk 밖 워커 비율은 `af cost --run`의 `calls[].kind`가 전부 `host`인 run의 비율이고, 비용 파일이 없는 끝 상태 run은 0이 아니라 `-`로 두고 분모에서 뺀다. 규칙 위반 잔존은 `summary.observed[]`에 `fail`인 게이트가 하나라도 있는 경우다(스택별 최신 verify를 펼친 배열이라 마지막 원소만 보지 않는다). `prs[].merged`가 참인데 `desired`가 `done`이 아닌 run(`aborted` 포함)은 끝 상태 분류보다 먼저 분류 1에 두고 따로 센다. 이벤트의 첫 `seq`는 1(또는 `--after-seq`의 다음 값)이어야 하고 쪽 사이에 빈틈이 없어야 하며, 이벤트가 0줄이거나 `desired`가 `done`인데 `run.done`이 없으면 입력 불완전이다.
 - **계약·ADR.** 계약 변경 없음. H3 (가): 서버 DB에 표나 열을 더하지 않는다(`A33:446-449`). 사용량 CSV의 열 이름에 기대므로, 머리줄이 기대와 다르면 그 표를 "입력 불완전"으로 내고 종료 코드를 0이 아니게 한다.
 - **분류.** Class B. 런타임에 연결되지 않아 `AFDESK_B_OFF=1` 분기는 필요 없다(`A33:145`). **삭제 조건**: `af`가 끝 상태 분포를 읽기 동사로 직접 내면 run 쪽을 지운다. 사용량 화면이나 라우트가 같은 문맥 지표를 직접 내면 문맥 쪽을 지운다.
 - **모델 의무.** 없다(`A33:149`).

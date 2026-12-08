@@ -16,7 +16,7 @@
             "run": "gate-done",
             "desired": "done",
             "intent_pending": false,
-            "card_state": "DONE"
+            "card_state": "READY_TO_MERGE"
           }
         ],
         "requests": [],

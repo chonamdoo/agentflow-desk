@@ -6,17 +6,21 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 
-use classify::{Board, Class, Events, Outcome};
+use classify::{Board, Class, Inputs, Outcome};
 use serde_json::Value;
-use usage::{DROP_PERCENT, IDLE_BUCKET_LABELS, ThreadStats, UsageOutcome};
+use usage::{
+    DROP_CEILING_PERCENT, DROP_MIN_PREV_TOKENS, IDLE_BUCKET_LABELS, ThreadStats, UsageOutcome,
+};
 
-const USAGE: &str = "Usage: af-desk-tools run-outcomes [--board <file>] [--summary <project>/<run>=<file>]... [--events <project>/<run>=<file>]... [--usage <file>]";
+const USAGE: &str = "Usage: af-desk-tools run-outcomes [--board <file>] [--summary <project>/<run>=<file>] [--events <project>/<run>=<file>]... [--after-seq <project>/<run>=<n>] [--cost <project>/<run>=<file>] [--usage <file>]";
 
 #[derive(Default)]
 struct Options {
     board: Option<String>,
     summaries: BTreeMap<String, String>,
     events: BTreeMap<String, Vec<String>>,
+    after_seq: BTreeMap<String, u64>,
+    costs: BTreeMap<String, String>,
     usage: Option<String>,
 }
 
@@ -65,20 +69,12 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
         match flag {
             "--board" => options.board = Some(value.clone()),
             "--usage" => options.usage = Some(value.clone()),
-            "--summary" | "--events" => {
-                let (key, path) = value
+            "--summary" | "--events" | "--cost" | "--after-seq" => {
+                let (key, rest) = value
                     .split_once('=')
                     .filter(|(k, p)| k.contains('/') && !p.is_empty())
-                    .ok_or_else(|| format!("{flag}는 <project>/<run>=<file> 형식이다"))?;
-                if flag == "--summary" {
-                    options.summaries.insert(key.to_string(), path.to_string());
-                } else {
-                    options
-                        .events
-                        .entry(key.to_string())
-                        .or_default()
-                        .push(path.to_string());
-                }
+                    .ok_or_else(|| format!("{flag}는 <project>/<run>=<값> 형식이다"))?;
+                insert_keyed(&mut options, flag, key, rest)?;
             }
             other => return Err(format!("알 수 없는 인자: {other}")),
         }
@@ -87,7 +83,59 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
     if options.board.is_none() && options.usage.is_none() {
         return Err("--board와 --usage 가운데 하나는 필요하다".to_string());
     }
+    let per_run = !options.summaries.is_empty()
+        || !options.events.is_empty()
+        || !options.costs.is_empty()
+        || !options.after_seq.is_empty();
+    if per_run && options.board.is_none() {
+        return Err("--summary, --events, --cost, --after-seq는 --board와 함께 쓴다".to_string());
+    }
+    if let Some(key) = options
+        .after_seq
+        .keys()
+        .find(|k| !options.events.contains_key(*k))
+    {
+        return Err(format!("--after-seq {key}에 맞는 --events가 없다"));
+    }
     Ok(Some(options))
+}
+
+fn insert_keyed(options: &mut Options, flag: &str, key: &str, rest: &str) -> Result<(), String> {
+    let duplicate = || format!("{flag} 키가 겹친다: {key}");
+    match flag {
+        "--events" => options
+            .events
+            .entry(key.to_string())
+            .or_default()
+            .push(rest.to_string()),
+        "--summary" => {
+            if options
+                .summaries
+                .insert(key.to_string(), rest.to_string())
+                .is_some()
+            {
+                return Err(duplicate());
+            }
+        }
+        "--cost" => {
+            if options
+                .costs
+                .insert(key.to_string(), rest.to_string())
+                .is_some()
+            {
+                return Err(duplicate());
+            }
+        }
+        _ => {
+            let n = rest
+                .parse::<u64>()
+                .map_err(|_| format!("--after-seq 값은 정수다: {rest}"))?;
+            if options.after_seq.insert(key.to_string(), n).is_some() {
+                return Err(duplicate());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_file(path: &str) -> Result<String, String> {
@@ -99,7 +147,12 @@ fn build_report(options: &Options) -> Result<(String, bool), String> {
     let mut complete = true;
     if let Some(path) = &options.board {
         let board = classify::parse_board(&read_file(path)?)?;
-        for key in options.summaries.keys().chain(options.events.keys()) {
+        let keys = options
+            .summaries
+            .keys()
+            .chain(options.events.keys())
+            .chain(options.costs.keys());
+        for key in keys {
             if !board.runs.contains_key(key) {
                 return Err(format!("board에 없는 run: {key}"));
             }
@@ -121,15 +174,15 @@ fn build_report(options: &Options) -> Result<(String, bool), String> {
 
 fn write_runs(out: &mut String, board: &Board, options: &Options) -> Result<(), String> {
     let mut outcomes: Vec<(&String, Outcome)> = Vec::new();
-    let mut events_by_run: BTreeMap<&String, Events> = BTreeMap::new();
     for (key, run) in &board.runs {
         let events = match options.events.get(key) {
             Some(paths) => {
-                let texts = paths
+                let pages = paths
                     .iter()
-                    .map(|p| read_file(p))
+                    .map(|p| read_file(p).map(|text| (p.clone(), text)))
                     .collect::<Result<Vec<_>, _>>()?;
-                Some(classify::parse_events(&texts))
+                let after = options.after_seq.get(key).copied().unwrap_or(0);
+                Some(classify::parse_events(&pages, after))
             }
             None => None,
         };
@@ -137,18 +190,24 @@ fn write_runs(out: &mut String, board: &Board, options: &Options) -> Result<(), 
             Some(path) => {
                 let summary: Value = serde_json::from_str(&read_file(path)?)
                     .map_err(|e| format!("{path}: summary JSON: {e}"))?;
-                classify::last_observed_failed(&summary)
+                classify::any_observed_failed(&summary).map_err(|e| format!("{path}: {e}"))?
             }
             None => false,
         };
-        let merged = board.merged.get(key).copied().unwrap_or(false);
-        let outcome = classify::classify(run, merged, events.as_ref(), observed_fail);
-        if outcome.class.is_terminal()
-            && let Some(events) = events
-        {
-            events_by_run.insert(key, events);
-        }
-        outcomes.push((key, outcome));
+        let host_only = match options.costs.get(key) {
+            Some(path) => Some(
+                classify::parse_cost_host_only(&read_file(path)?)
+                    .map_err(|e| format!("{path}: {e}"))?,
+            ),
+            None => None,
+        };
+        let inputs = Inputs {
+            merged: board.merged.get(key).copied().unwrap_or(false),
+            events: events.as_ref(),
+            observed_fail,
+            host_only,
+        };
+        outcomes.push((key, classify::classify(run, &inputs)));
     }
 
     let terminal = outcomes
@@ -176,17 +235,19 @@ fn write_runs(out: &mut String, board: &Board, options: &Options) -> Result<(), 
             let _ = writeln!(out, "| {} | ↳ {sub} | {n} |", class.number());
         }
     }
-    let mismatched = outcomes
-        .iter()
-        .filter(|(_, o)| o.class == Class::InProgress && o.detail != "-")
-        .count();
+    let mismatched = outcomes.iter().filter(|(_, o)| o.merged_mismatch).count();
     let _ = writeln!(out, "pr.merged 어긋남: {mismatched}건");
 
-    let _ = writeln!(out, "\n| run | 분류 | 세부 |\n|---|---|---|");
+    let _ = writeln!(out, "\n| run | 분류 | 세부 | 워커 |\n|---|---|---|---|");
     for (key, o) in &outcomes {
+        let worker = match o.host_only {
+            Some(true) => "host",
+            Some(false) => "desk",
+            None => "-",
+        };
         let _ = writeln!(
             out,
-            "| {key} | {} {} | {} |",
+            "| {key} | {} {} | {} | {worker} |",
             o.class.number(),
             o.class.label(),
             o.detail
@@ -194,13 +255,18 @@ fn write_runs(out: &mut String, board: &Board, options: &Options) -> Result<(), 
     }
 
     let count_class = |c: Class| outcomes.iter().filter(|(_, o)| o.class == c).count();
-    let user_aborts = outcomes
+    let human_aborts = outcomes
         .iter()
-        .filter(|(_, o)| o.class == Class::Aborted && o.sub == "user")
+        .filter(|(_, o)| o.class == Class::Aborted && o.sub == "actor.kind=human")
         .count();
-    let outside = outcomes
+    let with_cost: Vec<&Outcome> = outcomes
         .iter()
-        .filter(|(_, o)| o.class.is_terminal() && o.desk_outside_worker)
+        .map(|(_, o)| o)
+        .filter(|o| o.class.is_terminal() && o.host_only.is_some())
+        .collect();
+    let outside = with_cost
+        .iter()
+        .filter(|o| o.host_only == Some(true))
         .count();
     let _ = writeln!(out, "\n== 지표 ==");
     let _ = writeln!(
@@ -208,8 +274,17 @@ fn write_runs(out: &mut String, board: &Board, options: &Options) -> Result<(), 
         "완료 비율: {}",
         ratio(count_class(Class::Completed), terminal)
     );
-    let _ = writeln!(out, "사람 중단 비율: {}", ratio(user_aborts, terminal));
-    let _ = writeln!(out, "Desk 밖 워커 비율: {}", ratio(outside, terminal));
+    let _ = writeln!(
+        out,
+        "사람 중단 비율(run.aborted의 actor.kind가 human인 비율, cause 대리값): {}",
+        ratio(human_aborts, terminal)
+    );
+    let _ = writeln!(
+        out,
+        "Desk 밖 워커 비율(cost.call kind가 전부 host, 비용 파일이 있는 끝 상태 run 기준): {} (비용 파일 없음 {}건)",
+        ratio(outside, with_cost.len()),
+        terminal - with_cost.len()
+    );
     let _ = writeln!(
         out,
         "미검증 병합 수: {}",
@@ -227,18 +302,6 @@ fn write_runs(out: &mut String, board: &Board, options: &Options) -> Result<(), 
         board.requests.len()
     );
 
-    write_distribution(
-        out,
-        "run.blocked.reason",
-        events_by_run
-            .values()
-            .flat_map(|e| e.blocked_reasons.iter()),
-    );
-    write_distribution(
-        out,
-        "attempt.reserved.cause",
-        events_by_run.values().flat_map(|e| e.attempt_causes.iter()),
-    );
     write_distribution(
         out,
         "requests[].state",
@@ -288,7 +351,7 @@ fn write_context(out: &mut String, threads: &[ThreadStats]) {
     let _ = writeln!(out, "\n== 문맥 효율 (스레드별) ==");
     let _ = writeln!(
         out,
-        "턴당 입력 = inputTokens+cacheReadTokens+cacheWriteTokens, 백분위는 nearest-rank. 문맥 급감 기준 {DROP_PERCENT}% 초과. 프리픽스는 비어 있지 않은 이웃 값만 비교."
+        "턴당 입력 = inputTokens+cacheReadTokens+cacheWriteTokens, 백분위는 nearest-rank. 문맥 급감: 직전 {DROP_MIN_PREV_TOKENS} 이상이고 현재가 0 초과이며 직전의 {DROP_CEILING_PERCENT}% 이하(ADR-0022 감지기와 같은 규칙, 0은 미측정이라 건너뜀). 프리픽스는 비어 있지 않은 이웃 값만 비교."
     );
     let _ = write!(
         out,
@@ -306,15 +369,16 @@ fn write_context(out: &mut String, threads: &[ThreadStats]) {
             percent(t.cache_read, t.cache_total)
         };
         let peak = t.peak_context.map_or("-".to_string(), |p| p.to_string());
-        let id = if t.thread_id.is_empty() {
-            "(빈 값)"
-        } else {
-            &t.thread_id
-        };
         let _ = write!(
             out,
-            "| {id} | {} | {} | {} | {hit} | {} | {} | {} | {peak}",
-            t.turns, t.input_median, t.input_p90, t.compactions, t.context_drops, t.prefix_changes
+            "| {} | {} | {} | {} | {hit} | {} | {} | {} | {peak}",
+            t.thread_id,
+            t.turns,
+            t.input_median,
+            t.input_p90,
+            t.compactions,
+            t.context_drops,
+            t.prefix_changes
         );
         for v in t.idle_cache_write {
             let _ = write!(out, " | {v}");

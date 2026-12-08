@@ -10,25 +10,25 @@
             "run": "done-ok",
             "desired": "done",
             "intent_pending": false,
-            "card_state": "DONE"
+            "card_state": "READY_TO_MERGE"
           },
           {
             "run": "user-abort",
             "desired": "aborted",
             "intent_pending": false,
-            "card_state": "ABORTED"
+            "card_state": "CANCELLED"
           },
           {
             "run": "hold-abort",
             "desired": "aborted",
             "intent_pending": false,
-            "card_state": "ABORTED"
+            "card_state": "CANCELLED"
           },
           {
-            "run": "legacy-abort",
+            "run": "agent-abort",
             "desired": "aborted",
             "intent_pending": false,
-            "card_state": "ABORTED"
+            "card_state": "CANCELLED"
           },
           {
             "run": "abort-pending",
@@ -40,37 +40,37 @@
             "run": "blocked-takeover",
             "desired": "done",
             "intent_pending": false,
-            "card_state": "DONE"
+            "card_state": "READY_TO_MERGE"
           },
           {
             "run": "host-run",
             "desired": "done",
             "intent_pending": false,
-            "card_state": "DONE"
+            "card_state": "READY_TO_MERGE"
           },
           {
             "run": "paged",
             "desired": "done",
             "intent_pending": false,
-            "card_state": "DONE"
+            "card_state": "READY_TO_MERGE"
           },
           {
             "run": "seq-gap",
             "desired": "done",
             "intent_pending": false,
-            "card_state": "DONE"
+            "card_state": "READY_TO_MERGE"
           },
           {
             "run": "no-events",
             "desired": "aborted",
             "intent_pending": false,
-            "card_state": "ABORTED"
+            "card_state": "CANCELLED"
           },
           {
             "run": "merged-unreviewed",
             "desired": "done",
             "intent_pending": false,
-            "card_state": "DONE"
+            "card_state": "MERGED"
           },
           {
             "run": "blocked-live",
@@ -88,17 +88,55 @@
             "run": "rule-violation",
             "desired": "done",
             "intent_pending": false,
-            "card_state": "DONE"
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "fail-unreviewed",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "MERGED"
+          },
+          {
+            "run": "merged-aborted",
+            "desired": "aborted",
+            "intent_pending": false,
+            "card_state": "CANCELLED"
+          },
+          {
+            "run": "first-seq-4",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "empty-events",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "page-gap",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "no-run-done",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
           }
         ],
         "requests": [
           {
             "request_id": "r1",
+            "origin": "card:x",
             "state": "cancelled",
-            "refused": "refused:dirty_leader"
+            "refused": "dirty_leader"
           },
           {
             "request_id": "r2",
+            "origin": "card:y",
             "state": "queued",
             "refused": null
           }
@@ -106,21 +144,33 @@
         "prs": [
           {
             "run": "merged-unreviewed",
-            "sha": "a",
-            "url": "u",
+            "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "url": "https://example.invalid/pr",
             "merged": true
           },
           {
             "run": "done-ok",
-            "sha": "b",
-            "url": "u",
+            "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "url": "https://example.invalid/pr",
             "merged": true
           },
           {
             "run": "paged",
-            "sha": "c",
-            "url": "u",
+            "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "url": "https://example.invalid/pr",
             "merged": false
+          },
+          {
+            "run": "fail-unreviewed",
+            "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "url": "https://example.invalid/pr",
+            "merged": true
+          },
+          {
+            "run": "merged-aborted",
+            "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "url": "https://example.invalid/pr",
+            "merged": true
           }
         ]
       }
@@ -134,7 +184,7 @@
             "run": "no-abort-record",
             "desired": "aborted",
             "intent_pending": false,
-            "card_state": "ABORTED"
+            "card_state": "CANCELLED"
           },
           {
             "run": "merged-live",
@@ -146,6 +196,7 @@
         "requests": [
           {
             "request_id": "r3",
+            "origin": "card:z",
             "state": "cancelled",
             "refused": null
           }
@@ -153,8 +204,8 @@
         "prs": [
           {
             "run": "merged-live",
-            "sha": "d",
-            "url": "u",
+            "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "url": "https://example.invalid/pr",
             "merged": true
           }
         ]
@@ -168,7 +219,7 @@
   "state_root": "/s",
   "self": {
     "exe": "af",
-    "sha256": "0",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
     "version": "1"
   }
 }

@@ -24,30 +24,58 @@ fn flag(name: &str, value: String) -> [String; 2] {
 fn runs_args() -> Vec<String> {
     let mut args = Vec::new();
     args.extend(flag("--board", path("runs/board.json")));
-    let events = [
-        ("p1/done-ok", "p1_done-ok.jsonl"),
-        ("p1/user-abort", "p1_user-abort.jsonl"),
-        ("p1/hold-abort", "p1_hold-abort.jsonl"),
-        ("p1/legacy-abort", "p1_legacy-abort.jsonl"),
-        ("p1/blocked-takeover", "p1_blocked-takeover.jsonl"),
-        ("p1/host-run", "p1_host-run.jsonl"),
-        ("p1/paged", "p1_paged.1.jsonl"),
-        ("p1/paged", "p1_paged.2.jsonl"),
-        ("p1/seq-gap", "p1_seq-gap.jsonl"),
-        ("p1/merged-unreviewed", "p1_merged-unreviewed.jsonl"),
-        ("p1/rule-violation", "p1_rule-violation.jsonl"),
-        ("p2/no-abort-record", "p2_no-abort-record.jsonl"),
+    let single = [
+        "done-ok",
+        "user-abort",
+        "hold-abort",
+        "agent-abort",
+        "blocked-takeover",
+        "host-run",
+        "seq-gap",
+        "merged-unreviewed",
+        "rule-violation",
+        "fail-unreviewed",
+        "merged-aborted",
+        "first-seq-4",
+        "empty-events",
+        "no-run-done",
     ];
-    for (key, file) in events {
+    for name in single {
         args.extend(flag(
             "--events",
-            format!("{key}={}", path(&format!("runs/events/{file}"))),
+            format!(
+                "p1/{name}={}",
+                path(&format!("runs/events/p1_{name}.jsonl"))
+            ),
         ));
     }
-    for name in ["done-ok", "observe-pass-live", "rule-violation"] {
+    for (key, file) in [
+        ("p1/paged", "p1_paged.1"),
+        ("p1/paged", "p1_paged.2"),
+        ("p1/page-gap", "p1_page-gap.1"),
+        ("p1/page-gap", "p1_page-gap.2"),
+        ("p2/no-abort-record", "p2_no-abort-record"),
+    ] {
+        args.extend(flag(
+            "--events",
+            format!("{key}={}", path(&format!("runs/events/{file}.jsonl"))),
+        ));
+    }
+    for name in [
+        "done-ok",
+        "rule-violation",
+        "fail-unreviewed",
+        "observe-pass-live",
+    ] {
         args.extend(flag(
             "--summary",
             format!("p1/{name}={}", path(&format!("runs/summary_{name}.json"))),
+        ));
+    }
+    for name in ["done-ok", "host-run", "blocked-takeover", "user-abort"] {
+        args.extend(flag(
+            "--cost",
+            format!("p1/{name}={}", path(&format!("runs/cost/p1_{name}.json"))),
         ));
     }
     args
@@ -117,7 +145,16 @@ fn mismatched_usage_header_reports_input_incomplete_and_fails() {
 }
 
 #[test]
-fn usage_errors_exit_two() {
+fn after_seq_accepts_a_continuation_page_that_starts_late() {
+    let mut args = runs_args();
+    args.extend(flag("--after-seq", "p1/first-seq-4=3".to_string()));
+    let out = run(&args);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).contains("| p1/first-seq-4 | 6 완료 | - | - |"));
+}
+
+#[test]
+fn bad_arguments_and_inputs_exit_two() {
     assert_eq!(run(&[]).status.code(), Some(2));
     assert_eq!(
         run(&flag("--events", "p1/x=missing".to_string()))
@@ -125,11 +162,39 @@ fn usage_errors_exit_two() {
             .code(),
         Some(2)
     );
-    let mut args = Vec::new();
-    args.extend(flag("--board", path("gate_pass/board.json")));
-    args.extend(flag(
-        "--summary",
-        format!("p1/unknown={}", path("gate_pass/summary_gate-live.json")),
-    ));
-    assert_eq!(run(&args).status.code(), Some(2));
+    let usage = path("context/usage.csv");
+    for orphan in [
+        flag("--events", format!("p1/x={usage}")),
+        flag("--summary", format!("p1/x={usage}")),
+        flag("--cost", format!("p1/x={usage}")),
+    ] {
+        let mut args: Vec<String> = flag("--usage", usage.clone()).to_vec();
+        args.extend(orphan);
+        assert_eq!(run(&args).status.code(), Some(2), "{args:?}");
+    }
+    let board = path("gate_pass/board.json");
+    let live = path("gate_pass/summary_gate-live.json");
+    let with_board = |extra: Vec<String>| {
+        let mut args: Vec<String> = flag("--board", board.clone()).to_vec();
+        args.extend(extra);
+        run(&args).status.code()
+    };
+    assert_eq!(
+        with_board(flag("--summary", format!("p1/unknown={live}")).to_vec()),
+        Some(2)
+    );
+    let duplicate = [
+        flag("--summary", format!("p1/gate-live={live}")),
+        flag("--summary", format!("p1/gate-live={live}")),
+    ]
+    .concat();
+    assert_eq!(with_board(duplicate), Some(2));
+    assert_eq!(
+        with_board(flag("--cost", format!("p1/gate-live={live}")).to_vec()),
+        Some(2)
+    );
+    assert_eq!(
+        with_board(flag("--summary", format!("p1/gate-live={board}")).to_vec()),
+        Some(2)
+    );
 }

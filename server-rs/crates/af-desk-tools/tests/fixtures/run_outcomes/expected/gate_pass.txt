@@ -13,23 +13,17 @@ run 2건 (끝 상태 분모 1건, 분모 밖 1건)
 | 6 | 완료 | 1 |
 pr.merged 어긋남: 0건
 
-| run | 분류 | 세부 |
-|---|---|---|
-| p1/gate-done | 6 완료 | - |
-| p1/gate-live | 1 진행 중 | - |
+| run | 분류 | 세부 | 워커 |
+|---|---|---|---|
+| p1/gate-done | 6 완료 | - | - |
+| p1/gate-live | 1 진행 중 | - | - |
 
 == 지표 ==
 완료 비율: 1/1 (100.0%)
-사람 중단 비율: 0/1 (0.0%)
-Desk 밖 워커 비율: 0/1 (0.0%)
+사람 중단 비율(run.aborted의 actor.kind가 human인 비율, cause 대리값): 0/1 (0.0%)
+Desk 밖 워커 비율(cost.call kind가 전부 host, 비용 파일이 있는 끝 상태 run 기준): 0/0 (비용 파일 없음 1건)
 미검증 병합 수: 0
 시작 거부 수: 0 (요청 0건, run 분모와 분리)
-
-run.blocked.reason 분포
-(없음)
-
-attempt.reserved.cause 분포
-(없음)
 
 requests[].state 분포
 (없음)

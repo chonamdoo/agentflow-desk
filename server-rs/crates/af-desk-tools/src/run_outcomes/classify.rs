@@ -130,126 +130,171 @@ fn str_field(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
+pub const EVENTS_SCHEMA: &str = "af-events/1";
+pub const COST_FORMAT: &str = "af-cost/1";
+const HUMAN_ACTOR: &str = "human";
+
 #[derive(Default)]
 pub struct Events {
     pub problem: Option<String>,
-    pub aborted: Option<(String, String)>,
-    pub blocked_reasons: Vec<String>,
-    pub attempt_causes: Vec<String>,
-    pub cost_kinds: Vec<String>,
+    pub abort_actor: Option<String>,
     pub has_review: bool,
+    pub has_done: bool,
 }
 
-pub fn parse_events(texts: &[String]) -> Events {
+pub fn parse_events(pages: &[(String, String)], after_seq: u64) -> Events {
     let mut events = Events::default();
-    let mut prev_seq: Option<u64> = None;
-    for text in texts {
+    let mut expected = after_seq + 1;
+    let mut seen = 0usize;
+    for (path, text) in pages {
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
         for (index, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
+            let at = format!("{name}:{}", index + 1);
             let Ok(value) = serde_json::from_str::<Value>(line) else {
-                events
-                    .problem
-                    .get_or_insert(format!("줄 해석 실패 ({})", index + 1));
+                events.problem.get_or_insert(format!("{at} 줄 해석 실패"));
                 continue;
             };
-            let Some(seq) = value.get("seq").and_then(Value::as_u64) else {
+            if value.get("schema").and_then(Value::as_str) != Some(EVENTS_SCHEMA) {
                 events
                     .problem
-                    .get_or_insert(format!("seq 없음 ({})", index + 1));
+                    .get_or_insert(format!("{at} schema가 {EVENTS_SCHEMA}가 아님"));
                 continue;
-            };
-            if let Some(prev) = prev_seq
-                && seq != prev + 1
-            {
-                events
-                    .problem
-                    .get_or_insert(format!("seq 불연속 {prev}->{seq}"));
             }
-            prev_seq = Some(seq);
-            match value.get("type").and_then(Value::as_str) {
+            let attributes = value.get("attributes");
+            let Some(seq) = attributes
+                .and_then(|a| a.get("agent_flow.seq"))
+                .and_then(Value::as_u64)
+            else {
+                events
+                    .problem
+                    .get_or_insert(format!("{at} agent_flow.seq 없음"));
+                continue;
+            };
+            seen += 1;
+            if seq != expected {
+                events
+                    .problem
+                    .get_or_insert(format!("{at} seq 불연속 {expected}->{seq}"));
+            }
+            expected = seq + 1;
+            match value.get("name").and_then(Value::as_str) {
                 Some("run.aborted") => {
-                    let cause = str_field(&value, "cause").unwrap_or_else(|| "user".to_string());
-                    let via = str_field(&value, "via").unwrap_or_else(|| "command".to_string());
-                    events.aborted = Some((cause, via));
+                    events.abort_actor = Some(
+                        attributes
+                            .and_then(|a| a.get("agent_flow.actor.kind"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("-")
+                            .to_string(),
+                    );
                 }
-                Some("run.blocked") => events
-                    .blocked_reasons
-                    .push(str_field(&value, "reason").unwrap_or_else(|| "-".to_string())),
-                Some("attempt.reserved") => events
-                    .attempt_causes
-                    .push(str_field(&value, "cause").unwrap_or_else(|| "-".to_string())),
-                Some("cost.call") => events
-                    .cost_kinds
-                    .push(str_field(&value, "kind").unwrap_or_else(|| "-".to_string())),
                 Some("evidence.review") => events.has_review = true,
+                Some("run.done") => events.has_done = true,
                 _ => {}
             }
         }
     }
+    if seen == 0 && events.problem.is_none() {
+        events.problem = Some("이벤트 0줄".to_string());
+    }
     events
 }
 
-pub fn last_observed_failed(summary: &Value) -> bool {
-    summary
+pub fn parse_cost_host_only(text: &str) -> Result<bool, String> {
+    let root: Value = serde_json::from_str(text).map_err(|e| format!("cost JSON: {e}"))?;
+    if root.get("format").and_then(Value::as_str) != Some(COST_FORMAT) {
+        return Err(format!("cost format은 {COST_FORMAT}여야 한다"));
+    }
+    let calls = root
+        .get("calls")
+        .and_then(Value::as_array)
+        .ok_or("cost에 calls[]가 없다")?;
+    Ok(!calls.is_empty()
+        && calls
+            .iter()
+            .all(|c| c.get("kind").and_then(Value::as_str) == Some("host")))
+}
+
+pub fn any_observed_failed(summary: &Value) -> Result<bool, String> {
+    let observed = summary
+        .get("summary")
+        .ok_or("summary 파일에 summary 객체가 없다(af status --summary 출력만 받는다)")?
         .get("observed")
         .and_then(Value::as_array)
-        .and_then(|list| list.last())
-        .and_then(|last| last.get("outcome"))
-        .and_then(Value::as_str)
-        == Some("fail")
+        .ok_or("summary.observed[]가 없다")?;
+    Ok(observed
+        .iter()
+        .any(|gate| gate.get("outcome").and_then(Value::as_str) == Some("fail")))
+}
+
+pub struct Inputs<'a> {
+    pub merged: bool,
+    pub events: Option<&'a Events>,
+    pub observed_fail: bool,
+    pub host_only: Option<bool>,
 }
 
 pub struct Outcome {
     pub class: Class,
     pub sub: String,
     pub detail: String,
-    pub desk_outside_worker: bool,
+    pub merged_mismatch: bool,
+    pub host_only: Option<bool>,
 }
 
-pub fn classify(
-    run: &BoardRun,
-    merged: bool,
-    events: Option<&Events>,
-    observed_fail: bool,
-) -> Outcome {
+pub fn classify(run: &BoardRun, inputs: &Inputs) -> Outcome {
     let outcome = |class: Class, sub: &str, detail: &str| Outcome {
         class,
         sub: sub.to_string(),
         detail: detail.to_string(),
-        desk_outside_worker: false,
+        merged_mismatch: false,
+        host_only: None,
     };
+    if inputs.merged && run.desired != "done" {
+        let mut result = outcome(
+            Class::InProgress,
+            &run.card_state,
+            "pr.merged인데 desired가 done이 아님",
+        );
+        result.merged_mismatch = true;
+        return result;
+    }
     let terminal = run.desired == "aborted" || run.desired == "done";
     if !terminal || run.intent_pending {
-        let detail = if merged && run.desired != "done" {
-            "pr.merged인데 desired가 done이 아님"
-        } else {
-            "-"
-        };
-        return outcome(Class::InProgress, &run.card_state, detail);
+        return outcome(Class::InProgress, &run.card_state, "-");
     }
-    let Some(events) = events else {
+    let Some(events) = inputs.events else {
         return outcome(Class::Incomplete, "-", "이벤트 파일 없음");
     };
     if let Some(problem) = &events.problem {
         return outcome(Class::Incomplete, "-", problem);
     }
-    let host_only = !events.cost_kinds.is_empty() && events.cost_kinds.iter().all(|k| k == "host");
+    if run.desired == "done" && !events.has_done {
+        return outcome(Class::Incomplete, "-", "run.done 이벤트 없음");
+    }
     let mut result = if run.desired == "aborted" {
-        match &events.aborted {
-            Some((cause, via)) => {
-                outcome(Class::Aborted, cause, &format!("cause={cause} via={via}"))
+        match &events.abort_actor {
+            Some(kind) if kind == HUMAN_ACTOR => {
+                outcome(Class::Aborted, "actor.kind=human", "actor.kind=human")
             }
+            Some(kind) => outcome(
+                Class::Aborted,
+                "actor.kind!=human",
+                &format!("actor.kind={kind}"),
+            ),
             None => outcome(Class::Aborted, "레코드 없음", "run.aborted 레코드 없음"),
         }
-    } else if observed_fail {
-        outcome(Class::RuleViolation, "-", "마지막 observed 결과 fail")
-    } else if merged && !events.has_review {
+    } else if inputs.observed_fail {
+        outcome(Class::RuleViolation, "-", "observed 게이트 fail")
+    } else if inputs.merged && !events.has_review {
         outcome(Class::UnreviewedMerge, "-", "evidence.review 없음")
     } else {
         outcome(Class::Completed, "-", "-")
     };
-    result.desk_outside_worker = host_only;
+    result.host_only = inputs.host_only;
     result
 }

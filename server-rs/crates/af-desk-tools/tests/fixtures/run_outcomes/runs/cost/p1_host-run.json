@@ -1,0 +1,30 @@
+{
+  "format": "af-cost/1",
+  "run": "0192f3a4-5b6c-7000-8000-000000000007",
+  "since": null,
+  "by": "kind",
+  "runs": [
+    "0192f3a4-5b6c-7000-8000-000000000007"
+  ],
+  "summary": {
+    "calls": 2
+  },
+  "calls": [
+    {
+      "run": "0192f3a4-5b6c-7000-8000-000000000007",
+      "seq": 1,
+      "kind": "host",
+      "usd": null
+    },
+    {
+      "run": "0192f3a4-5b6c-7000-8000-000000000007",
+      "seq": 2,
+      "kind": "host",
+      "usd": null
+    }
+  ],
+  "groups": [],
+  "coverage": "controller_spawned_only_plus_observed_host_transcripts",
+  "currency": "USD",
+  "valuation": "recorded_estimate_not_billing"
+}
