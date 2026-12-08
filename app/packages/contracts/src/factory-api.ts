@@ -1016,10 +1016,22 @@ export const FactoryStatus = z.object({
 export type FactoryStatus = z.infer<typeof FactoryStatus>;
 
 /** `GET /api/projects/:id/factory/items/:itemId`. */
+export const FactoryStageDuration = z.object({
+  stage: z.string().min(1),
+  enteredAt: Timestamp,
+  exitedAt: Timestamp.nullable().default(null),
+  durationMs: z.number().nonnegative(),
+  visits: z.int().positive().default(1),
+  active: z.boolean().default(false),
+});
+export type FactoryStageDuration = z.infer<typeof FactoryStageDuration>;
+
 export const FactoryItemResponse = z.object({
   item: FactoryItem,
   /** What the item cost so far (all its sessions, all time); null when not computed. */
   cost: FactoryItemCost.nullable().default(null),
+  stageDurations: z.array(FactoryStageDuration).optional(),
+  totalDurationMs: z.number().nonnegative().nullable().optional(),
 });
 export type FactoryItemResponse = z.infer<typeof FactoryItemResponse>;
 

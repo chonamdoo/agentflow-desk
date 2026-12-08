@@ -21,6 +21,7 @@ import {
   spotChecksTitle,
 } from "@/components/factory/scorecard";
 import { ScorecardCard } from "@/components/factory/scorecard-card";
+import { ItemStageDurationsSection } from "@/components/factory/stage-durations";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { invalidateFactory, SCORECARD_REFRESH_MS, useFactoryScorecard } from "@/lib/factory";
@@ -156,6 +157,80 @@ describe("the Scorecard card (#361)", () => {
     expect(total(demo.reviewers)).toBe(demo.finished);
     expect(total(demo.pairs)).toBe(demo.finished);
     expect((await client.factory.scorecard("p-nope", 30)).finished).toBe(0);
+  });
+
+  it("renders stage-by-stage duration breakdown in scorecard and item detail", async () => {
+    const client = createMockClient();
+    client.factory.scorecard = vi.fn(async (_id: string, days: ScorecardDays) => ({
+      projectId: "p-app",
+      days,
+      since: "2026-10-15T12:00:00.000Z",
+      finished: 2,
+      builders: [row()],
+      reviewers: [row()],
+      pairs: [row()],
+      stageDurations: [
+        {
+          stage: "queued",
+          itemCount: 2,
+          totalDurationMs: 120_000,
+          avgDurationMs: 60_000,
+          medianDurationMs: 60_000,
+          maxDurationMs: 90_000,
+        },
+        {
+          stage: "building",
+          itemCount: 2,
+          totalDurationMs: 600_000,
+          avgDurationMs: 300_000,
+          medianDurationMs: 300_000,
+          maxDurationMs: 420_000,
+        },
+      ],
+    }));
+
+    renderWithClient(<ScorecardCard projectId="p-app" />, client);
+    const details = screen.getByTestId("factory-scorecard") as HTMLDetailsElement;
+    details.open = true;
+    fireEvent(details, new Event("toggle"));
+
+    const report = await screen.findByTestId("factory-scorecard-stage-durations");
+    expect(within(report).getByTestId("scorecard-stage-row-queued")).toBeTruthy();
+    expect(within(report).getByTestId("scorecard-stage-row-building")).toBeTruthy();
+    expect(within(report).getAllByText("1m 0s").length).toBeGreaterThan(0);
+    expect(within(report).getByText("1m 30s")).toBeTruthy();
+    expect(within(report).getAllByText("5m 0s").length).toBeGreaterThan(0);
+    expect(within(report).getByText("7m 0s")).toBeTruthy();
+
+    renderWithClient(
+      <ItemStageDurationsSection
+        stageDurations={[
+          {
+            stage: "queued",
+            enteredAt: "2026-12-08T00:00:00.000Z",
+            exitedAt: "2026-12-08T00:01:00.000Z",
+            durationMs: 60_000,
+            visits: 1,
+            active: false,
+          },
+          {
+            stage: "building",
+            enteredAt: "2026-12-08T00:01:00.000Z",
+            exitedAt: null,
+            durationMs: 180_000,
+            visits: 2,
+            active: true,
+          },
+        ]}
+        totalDurationMs={240_000}
+      />,
+      client,
+    );
+
+    const itemSection = screen.getByTestId("factory-item-stage-durations");
+    expect(within(itemSection).getByText("Total 4m 0s")).toBeTruthy();
+    expect(within(itemSection).getByText("2x")).toBeTruthy();
+    expect(within(itemSection).getByText("current")).toBeTruthy();
   });
 });
 

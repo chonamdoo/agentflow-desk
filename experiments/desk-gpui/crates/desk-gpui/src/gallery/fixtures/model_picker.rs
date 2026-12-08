@@ -6,7 +6,7 @@ use super::{gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::model_picker::{
     ModelSelection, PickerModelOption, PickerProvider, format_picker_trigger_label,
-    render_model_picker_popover, render_model_picker_trigger,
+    render_model_picker_popover_with_connect, render_model_picker_trigger,
 };
 use crate::theme::{ThemePalette, space};
 
@@ -71,7 +71,7 @@ fn render_picker(
                 trigger_bounds.clone(),
                 |_, _, _| {},
             ))
-            .child(render_model_picker_popover(
+            .child(render_model_picker_popover_with_connect(
                 "gallery-model-popover",
                 &providers,
                 selection.as_ref(),
@@ -84,6 +84,8 @@ fn render_picker(
                 Arc::new(|_, _, _| {}),
                 Arc::new(|_, _| {}),
                 on_refresh,
+                Some(Arc::new(|_, _, _| {})),
+                None,
             ))
             .into_any_element()
     })

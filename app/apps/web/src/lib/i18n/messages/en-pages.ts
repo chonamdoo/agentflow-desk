@@ -263,6 +263,8 @@ export const enPages = {
   "thread.branchCopied": "Branch copied",
   "thread.copyMarkdown": "Copy as Markdown",
   "thread.downloadMarkdown": "Download as Markdown",
+  "thread.copyJson": "Copy as JSON",
+  "thread.downloadJson": "Download as JSON",
   "thread.sessionDetails": "Session details",
   "thread.forkSession": "Fork session",
   "thread.forkHint": "Try another approach in a new worktree",

@@ -1,0 +1,249 @@
+{
+  "schema": "af-board/1",
+  "projects": [
+    {
+      "id": "p1",
+      "path": "/p1",
+      "board": {
+        "runs": [
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000001",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "MERGED"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000002",
+            "desired": "aborted",
+            "intent_pending": false,
+            "card_state": "CANCELLED"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000003",
+            "desired": "aborted",
+            "intent_pending": true,
+            "card_state": "ABORTING"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000004",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000005",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000006",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "PR_OPEN"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000007",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000008",
+            "desired": "aborted",
+            "intent_pending": false,
+            "card_state": "CANCELLED"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000009",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "MERGED"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000010",
+            "desired": "live",
+            "intent_pending": false,
+            "card_state": "BLOCKED"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000011",
+            "desired": "live",
+            "intent_pending": false,
+            "card_state": "WORKING"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000012",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000013",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "MERGED"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000014",
+            "desired": "aborted",
+            "intent_pending": false,
+            "card_state": "CANCELLED"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000015",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000016",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000017",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000018",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000019",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000020",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000021",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000022",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000023",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000024",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          }
+        ],
+        "requests": [
+          {
+            "request_id": "r1",
+            "origin": "card:a",
+            "state": "cancelled",
+            "refused": "dirty_leader"
+          },
+          {
+            "request_id": "r2",
+            "origin": "card:b",
+            "state": "queued",
+            "refused": null
+          }
+        ],
+        "prs": [
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000009",
+            "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "url": "https://example.invalid/pr/1",
+            "merged": true
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000001",
+            "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "url": "https://example.invalid/pr/1",
+            "merged": true
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000006",
+            "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "url": "https://example.invalid/pr/1",
+            "merged": false
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000013",
+            "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "url": "https://example.invalid/pr/1",
+            "merged": true
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000014",
+            "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "url": "https://example.invalid/pr/1",
+            "merged": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "p2",
+      "path": "/p2",
+      "board": {
+        "runs": [
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000025",
+            "desired": "aborted",
+            "intent_pending": false,
+            "card_state": "CANCELLED"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000026",
+            "desired": "live",
+            "intent_pending": false,
+            "card_state": "MERGED"
+          }
+        ],
+        "requests": [
+          {
+            "request_id": "r3",
+            "origin": "card:c",
+            "state": "cancelled",
+            "refused": null
+          }
+        ],
+        "prs": [
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000026",
+            "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "url": "https://example.invalid/pr/1",
+            "merged": true
+          }
+        ]
+      }
+    }
+  ],
+  "global": {
+    "hold": null,
+    "roles": []
+  },
+  "state_root": "/s",
+  "self": {
+    "exe": "af",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "version": "1"
+  }
+}

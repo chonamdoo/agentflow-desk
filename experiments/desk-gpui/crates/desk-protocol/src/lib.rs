@@ -142,6 +142,7 @@ pub use bots::{
 pub use client::{
     DeskClient, FactorySettings, SelfImprovementLesson, SelfImprovementProjectState,
     SelfImprovementProposal, SelfImprovementProposalExport, SelfImprovementSettings,
+    SessionTranscriptExport,
 };
 pub use computer::{
     ActiveComputerSessionDto, BotComputerEventStream, BotComputerStreamEvent,
@@ -244,13 +245,13 @@ pub use ops_studios::{
     AutomationExportBundle, AutomationRecord, AutomationRunRecord, CreateAutomationRequest,
     FactoryAdmitRequest, FactoryAutonomyMode, FactoryDigestRecord, FactoryItemRecord,
     FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState, FactoryScorecard,
-    FactoryWorkerStatus, GitCommitRequest, GitCommitResponse, GitPushRequest, GitPushResponse,
-    GithubConnectionStatus, GithubIssueRecord, GithubIssuesResponse, GithubPrRecord,
-    GithubPrsResponse, GithubSyncStatusRecord, IncidentActionResponse, IncidentRecordEntry,
-    IncidentsStoreResponse, MergeGithubPrResponse, ProjectAutomationSettings,
-    ProjectVisionResponse, RunAutomationOutcome, ScorecardParticipantRow, StartThinkSessionRequest,
-    StudioDeliverableRecord, StudioRecipeRecord, StudioRecord, UpdateAutomationRequest,
-    UpsertGithubIssueRequest,
+    FactoryScorecardStageDuration, FactoryWorkerStatus, GitCommitRequest, GitCommitResponse,
+    GitPushRequest, GitPushResponse, GithubConnectionStatus, GithubIssueRecord,
+    GithubIssuesResponse, GithubPrRecord, GithubPrsResponse, GithubSyncStatusRecord,
+    IncidentActionResponse, IncidentRecordEntry, IncidentsStoreResponse, MergeGithubPrResponse,
+    ProjectAutomationSettings, ProjectVisionResponse, RunAutomationOutcome,
+    ScorecardParticipantRow, StartThinkSessionRequest, StudioDeliverableRecord, StudioRecipeRecord,
+    StudioRecord, UpdateAutomationRequest, UpsertGithubIssueRequest,
 };
 pub use provider_accounts::{
     AccountAuthState, AccountLoginCommandResponse, AccountQuotaSnapshot, AutoFailoverScopes,

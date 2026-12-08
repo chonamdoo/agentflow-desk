@@ -310,6 +310,19 @@ impl Default for SelfImprovementProjectState {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTranscriptExport {
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub markdown: String,
+    #[serde(default)]
+    pub json_file_name: Option<String>,
+    #[serde(default)]
+    pub json: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelfImprovementProposalExport {
@@ -894,6 +907,21 @@ impl DeskClient {
             url.query_pairs_mut()
                 .append_pair("turns", &count.to_string());
         }
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        decode_json_response(response).await
+    }
+
+    /// Calls `GET /api/sessions/:id/export` to export the full thread as Markdown and JSON.
+    pub async fn export_session(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionTranscriptExport, DeskError> {
+        let url = self.session_url(session_id, "export")?;
         let response = self
             .authorized_request(Method::GET, url)?
             .send()

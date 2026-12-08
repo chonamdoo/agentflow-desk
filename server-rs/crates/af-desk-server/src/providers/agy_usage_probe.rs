@@ -17,7 +17,11 @@ use crate::providers::drivers::{json_f64, non_empty_trimmed};
 use crate::session_runner::CliRateLimitWindow;
 use crate::setup_status::{SetupCheck, fix_cmd, parse_version};
 
-pub const AGY_USAGE_PROBE_ENABLED: bool = false;
+/// Enables live `agy --version` and `agy usage --json` Class B probing by default.
+/// Backed by PR #575 (`docs/evidence/w7c-tier2-live/`: `agy usage --json` 5148.1ms / 3987.1ms < 15s).
+pub const AGY_USAGE_PROBE_ENABLED: bool = true;
+/// Explicit Unship Trigger under ADR-0002 §2.3 and ADR-0023 for removing this Class B usage probe.
+pub const UNSHIP_TRIGGER: &str = "remove when agy CLI exposes an official machine-readable auth/quota status API without spawning usage --json";
 pub const AGY_USAGE_PROBE_ALLOW_ISOLATED_ACCOUNTS: bool = false;
 pub const AGY_USAGE_PROBE_MIN_VERSION: (u64, u64, u64) = (1, 5, 22);
 pub const AGY_USAGE_PROBE_CACHE_TTL: Duration = Duration::from_secs(300);

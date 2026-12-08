@@ -10,6 +10,7 @@ import {
   favoriteRows,
   modelName,
   providerAvailability,
+  providerConnectionNotice,
   providerOptionLabel,
   providerTabs,
   ROLE_PROVIDER_SETTING,
@@ -358,5 +359,93 @@ describe("favourites", () => {
       "gpt-6.1-sol-mini",
       "gpt-6-astra-mini",
     ]);
+  });
+});
+
+describe("providerConnectionNotice", () => {
+  it("returns null when provider is ready, has models, and has no auth blocker", () => {
+    const notice = providerConnectionNotice(claude, {
+      ready: true,
+      reason: null,
+      detail: null,
+      command: null,
+    });
+    expect(notice).toBeNull();
+  });
+
+  it("offers setup and account connect shortcuts when not signed in", () => {
+    const notice = providerConnectionNotice(
+      codex,
+      providerAvailability("codex", [
+        check({ id: "codex", state: "error", loggedIn: false, message: "Not logged in" }),
+      ]),
+    );
+    expect(notice?.primaryAction).toEqual({ label: "Open setup", target: "setup" });
+    expect(notice?.secondaryAction).toEqual({ label: "Connect account", target: "providers" });
+  });
+
+  it("offers reconnect shortcut when all enabled accounts need authentication", () => {
+    const notice = providerConnectionNotice(
+      claude,
+      { ready: true, reason: null, detail: null, command: null },
+      [
+        {
+          account: {
+            id: "acct-claude-1",
+            providerKind: "claude",
+            label: "Claude Work",
+            authMode: "subscription_cli",
+            profileIsolation: "isolated_dir",
+            profileDir: null,
+            vaultSecretRef: null,
+            endpointUrl: null,
+            enabled: true,
+            priority: 0,
+            defaultModel: null,
+            defaultEffort: null,
+            createdAt: "2026-12-08T00:00:00Z",
+            updatedAt: "2026-12-08T00:00:00Z",
+            archivedAt: null,
+          },
+          status: {
+            accountId: "acct-claude-1",
+            authState: "needs_login",
+            accountEmail: null,
+            loginExpiresAt: null,
+            quotaSnapshot: {
+              windows: [],
+              worstRemainingPercent: null,
+              status: "ok",
+              resetsAt: null,
+            },
+            cooldownUntil: null,
+            lastCheckedAt: null,
+            hostCompatibility: "local_only",
+            errorMessage: "OAuth token expired",
+          },
+        },
+      ],
+    );
+    expect(notice).toMatchObject({
+      reason: "Not signed in",
+      detail: "OAuth token expired",
+      primaryAction: { label: "Reconnect account", target: "providers" },
+      secondaryAction: { label: "Open setup", target: "setup" },
+    });
+  });
+
+  it("offers connect shortcut when a provider reports no models", () => {
+    const emptyProvider: ProviderInfo = { ...codex, models: [] };
+    const notice = providerConnectionNotice(emptyProvider, {
+      ready: true,
+      reason: null,
+      detail: null,
+      command: null,
+    });
+    expect(notice).toMatchObject({
+      reason: "No connected models",
+      primaryAction: { label: "Connect Codex", target: "providers" },
+      secondaryAction: { label: "Open setup", target: "setup" },
+    });
   });
 });

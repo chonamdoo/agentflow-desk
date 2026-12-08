@@ -1,0 +1,28 @@
+{
+  "summary": {
+    "schema": 1,
+    "run": "0192f3a4-5b6c-7000-8000-000000000012",
+    "outcome": "done",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "verify": [
+      {
+        "stack": "default",
+        "result": "green",
+        "flaky": false,
+        "receipt": null
+      }
+    ],
+    "observed": [
+      {
+        "gate": "g0",
+        "outcome": "fail",
+        "flaky": false
+      },
+      {
+        "gate": "g1",
+        "outcome": "green",
+        "flaky": false
+      }
+    ]
+  }
+}

@@ -1,5 +1,6 @@
 import type { ProviderAccountWithStatus, ProviderInfo, ReasoningEffort } from "@codeden/contracts";
 import { useNavigate } from "@tanstack/react-router";
+import { ArrowRight } from "lucide-react";
 import {
   type KeyboardEvent,
   type ReactNode,
@@ -9,6 +10,7 @@ import {
   useState,
 } from "react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
 import { useSetupStatus } from "@/lib/queries";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { isCustom, withCustomModels } from "./custom";
@@ -26,7 +28,9 @@ import {
   modelName,
   openProviderTabs,
   type PickerTab,
+  type ProviderConnectionTarget,
   providerAvailability,
+  providerConnectionNotice,
   providerTabs,
   resolvedEfforts,
   resolveModel,
@@ -95,6 +99,8 @@ export function ModelPicker({
 }: ModelPickerProps) {
   const navigate = useNavigate();
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
+  const accountsQuery = useProviderAccountsList({ enabled: accounts === undefined });
+  const effectiveAccounts = accounts ?? accountsQuery.data?.accounts;
   const [open, setOpen] = useState(false);
   const [tabId, setTabId] = useState("");
   const [query, setQuery] = useState("");
@@ -165,15 +171,24 @@ export function ModelPicker({
   const list = listFor(query, tab, showHidden);
   const rows = list.rows;
   const starred = new Set(favorites.map((f) => rowKey(f.provider, f.model)));
+  const navigateToConnection = (target: ProviderConnectionTarget) => {
+    setOpen(false);
+    if (target === "providers") {
+      void navigate({ to: "/settings/$section", params: { section: "providers" } });
+    } else {
+      void navigate({ to: "/setup" });
+    }
+  };
+  const connectionNotice =
+    !searching && tab?.kind === "provider"
+      ? providerConnectionNotice(tab.provider, tab.availability, effectiveAccounts)
+      : null;
   const notice =
-    !searching && tab?.kind === "provider" && !tab.availability.ready ? (
+    tab?.kind === "provider" && connectionNotice ? (
       <SetupNotice
         name={tab.provider.displayName}
-        availability={tab.availability}
-        onOpenSetup={() => {
-          setOpen(false);
-          void navigate({ to: "/setup" });
-        }}
+        notice={connectionNotice}
+        onNavigate={navigateToConnection}
       />
     ) : undefined;
 
@@ -261,13 +276,20 @@ export function ModelPicker({
     return () => window.removeEventListener("keydown", onKey);
   }, [listen, disabled]);
 
-  const providerAccounts = (accounts ?? []).filter(
+  const providerAccounts = (effectiveAccounts ?? []).filter(
     (entry) =>
       entry.account.enabled &&
       entry.account.archivedAt === null &&
       entry.account.providerKind === (tab?.kind === "provider" ? tab.id : shown?.provider),
   );
-  const selectedAccount = accounts?.find((entry) => entry.account.id === shown?.accountId);
+  const selectedAccount = effectiveAccounts?.find((entry) => entry.account.id === shown?.accountId);
+  const triggerReady =
+    !provider ||
+    providerConnectionNotice(
+      provider,
+      providerAvailability(provider.id, checks),
+      effectiveAccounts,
+    ) === null;
 
   return (
     <Popover open={open} onOpenChange={openPicker}>
@@ -281,7 +303,7 @@ export function ModelPicker({
           effort={offerEffort ? effort : null}
           levels={offerEffort ? levels : []}
           placeholder={placeholder}
-          ready={!provider || providerAvailability(provider.id, checks).ready}
+          ready={triggerReady}
         />
       </PopoverTrigger>
       <PopoverContent
@@ -296,10 +318,18 @@ export function ModelPicker({
         onKeyDownCapture={onContentKeyDown}
         data-testid="model-picker"
       >
-        {tabs.length === 0 ? (
-          <p className="w-72 px-4 py-6 text-center text-xs text-muted-foreground">
-            No providers are connected. Check that the runner is running.
-          </p>
+        {openTabs.length === 0 ? (
+          <div className="flex w-72 flex-col items-center gap-2 px-4 py-6 text-center text-xs text-muted-foreground">
+            <p>No providers are connected. Check that the runner is running.</p>
+            <button
+              type="button"
+              data-testid="model-picker-connect-shortcut"
+              onClick={() => navigateToConnection("setup")}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium text-primary outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/50"
+            >
+              Connect provider <ArrowRight className="size-3" aria-hidden />
+            </button>
+          </div>
         ) : (
           <div className="flex h-80 max-sm:h-auto max-sm:flex-col">
             <div className="flex min-h-0 max-sm:h-64">
@@ -336,7 +366,9 @@ export function ModelPicker({
                   empty={
                     tab?.kind === "favorites"
                       ? "No favourites yet. Star a model to pin it here."
-                      : undefined
+                      : notice
+                        ? ""
+                        : undefined
                   }
                   isFavorite={(row) => starred.has(row.key)}
                   isHidden={(row) => isHidden(hidden, row.provider.id, row.model.id)}

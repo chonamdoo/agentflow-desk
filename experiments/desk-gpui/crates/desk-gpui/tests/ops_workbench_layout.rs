@@ -258,6 +258,7 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                     failed: 1,
                 }],
                 reviewers: Vec::new(),
+                stage_durations: Vec::new(),
             }),
             "# Goals\n- Reliable desktop ops\n# Protected areas\n- `server-rs/**`",
             Some(IncidentsStoreResponse {
