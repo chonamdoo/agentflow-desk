@@ -82,7 +82,7 @@ describe("Everyday / Think Studio UI", () => {
     expect((await screen.findByTestId("everyday-lens-badge")).textContent).toContain(
       "Devil's Advocate",
     );
-    const trigger = screen.getByTestId("everyday-promote-trigger");
+    const trigger = await screen.findByTestId("everyday-promote-trigger");
     fireEvent.pointerDown(trigger);
     fireEvent.click(trigger);
 

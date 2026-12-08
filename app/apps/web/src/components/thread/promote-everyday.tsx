@@ -17,21 +17,25 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useClient } from "@/lib/api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import { copyWithFeedback } from "@/lib/copy";
 import { everydayLensLabel } from "@/lib/everyday";
 import { useSnapshot } from "@/lib/queries";
 
-export function EverydayPromoteMenu({ session }: { session: Session }) {
+function EverydayPromoteDropdown({
+  session,
+  projects,
+  onResult,
+}: {
+  session: Session;
+  projects: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+  onResult: (result: PromoteSessionResponse) => void;
+}) {
   const client = useClient();
-  const { data } = useSnapshot();
-  const [lastResult, setLastResult] = useState<PromoteSessionResponse | null>(null);
-  const lensLabel = everydayLensLabel(session.lens);
-  const projects = (data?.projects ?? []).filter((project) => !project.archivedAt);
-
   const promote = useMutation({
     mutationFn: (req: PromoteSessionRequestInit) => client.promoteSession(session.id, req),
     onSuccess: (result) => {
-      setLastResult(result);
+      onResult(result);
       if (result.target === "note") {
         toast.success(`Saved note: ${result.fileName}`, { description: result.path });
       } else if (result.target === "prd") {
@@ -54,6 +58,61 @@ export function EverydayPromoteMenu({ session }: { session: Session }) {
   });
 
   return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={promote.isPending}
+          data-testid="everyday-promote-trigger"
+        >
+          Promote
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-60">
+        <DropdownMenuLabel>Promote thread</DropdownMenuLabel>
+        <DropdownMenuItem
+          data-testid="promote-to-note"
+          onSelect={() => promote.mutate({ target: "note" })}
+        >
+          <NotebookPen /> Promote to Note
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          data-testid="promote-to-prd"
+          onSelect={() => promote.mutate({ target: "prd" })}
+        >
+          <FileText /> Promote to PRD
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem
+          data-testid="promote-to-project-draft"
+          onSelect={() => promote.mutate({ target: "project" })}
+        >
+          <FolderPlus /> Create Project PRD Draft
+        </DropdownMenuItem>
+        {projects.slice(0, 5).map((project) => (
+          <DropdownMenuItem
+            key={project.id}
+            data-testid={`promote-to-project-${project.id}`}
+            onSelect={() => promote.mutate({ target: "project", projectId: project.id })}
+          >
+            <FolderPlus /> Draft card in {project.name}
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+export function EverydayPromoteMenu({ session }: { session: Session }) {
+  const { data } = useSnapshot();
+  const capabilities = data?.capabilities;
+  const promoteAvailable = isCapabilityAvailable(capabilities, "sessions.promote");
+  const [lastResult, setLastResult] = useState<PromoteSessionResponse | null>(null);
+  const lensLabel = everydayLensLabel(session.lens);
+  const projects = (data?.projects ?? []).filter((project) => !project.archivedAt);
+
+  return (
     <div className="flex items-center gap-1.5" data-testid="everyday-promote-controls">
       {lensLabel && (
         <span
@@ -64,49 +123,9 @@ export function EverydayPromoteMenu({ session }: { session: Session }) {
           <span>{lensLabel}</span>
         </span>
       )}
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            size="xs"
-            variant="outline"
-            disabled={promote.isPending}
-            data-testid="everyday-promote-trigger"
-          >
-            Promote
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-60">
-          <DropdownMenuLabel>Promote thread</DropdownMenuLabel>
-          <DropdownMenuItem
-            data-testid="promote-to-note"
-            onSelect={() => promote.mutate({ target: "note" })}
-          >
-            <NotebookPen /> Promote to Note
-          </DropdownMenuItem>
-          <DropdownMenuItem
-            data-testid="promote-to-prd"
-            onSelect={() => promote.mutate({ target: "prd" })}
-          >
-            <FileText /> Promote to PRD
-          </DropdownMenuItem>
-          <DropdownMenuSeparator />
-          <DropdownMenuItem
-            data-testid="promote-to-project-draft"
-            onSelect={() => promote.mutate({ target: "project" })}
-          >
-            <FolderPlus /> Create Project PRD Draft
-          </DropdownMenuItem>
-          {projects.slice(0, 5).map((project) => (
-            <DropdownMenuItem
-              key={project.id}
-              data-testid={`promote-to-project-${project.id}`}
-              onSelect={() => promote.mutate({ target: "project", projectId: project.id })}
-            >
-              <FolderPlus /> Draft card in {project.name}
-            </DropdownMenuItem>
-          ))}
-        </DropdownMenuContent>
-      </DropdownMenu>
+      {promoteAvailable && (
+        <EverydayPromoteDropdown session={session} projects={projects} onResult={setLastResult} />
+      )}
       {lastResult && (
         <span className="sr-only" data-testid="everyday-promote-result">
           {lastResult.target === "project" ? lastResult.prdPath : lastResult.path}

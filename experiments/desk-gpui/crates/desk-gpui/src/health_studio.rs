@@ -1,17 +1,19 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
-    BotHealthEntryDto, BotHealthStatusDto, BotSkillHealthSummaryDto, CreateOncallReproPlanRequest,
+    BotHealthEntryDto, BotHealthStatusDto, BotSkillHealthSummaryDto, CAPABILITIES_SCHEMA,
+    Capabilities, CapabilityId, CapabilityState, CreateOncallReproPlanRequest, DeskClient,
     HEALTH_STUDIO_DEFAULT_WINDOW_DAYS, HEALTH_STUDIO_MAX_HILL_ROUNDS, HealthStudioSnapshot,
-    HillClimbRunSummaryDto, IncidentSeverityDto, OncallReproPlanDto, ReproApprovalStatusDto,
-    ReproSurfaceDto, SkillHealthEntryDto, StartHillClimbRequest, StartHillClimbResponse,
-    is_oncall_repro_disabled,
+    HillClimbRunSummaryDto, IncidentSeverityDto, OncallReproPlanDto, OncallReproRunsResponseDto,
+    ReproApprovalStatusDto, ReproSurfaceDto, SkillHealthEntryDto, StartHillClimbRequest,
+    StartHillClimbResponse, is_oncall_repro_disabled,
 };
 use gpui::{
     App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
     MouseButton, ParentElement, ScrollHandle, SharedString, Stateful, Styled, Subscription, Window,
     div, prelude::*, px, rgb, rgba,
 };
+use tokio::runtime::Runtime;
 
 use crate::features::qa::browser_field::{BrowserField, FieldSubmitted};
 use crate::icons::{IconName, icon_svg};
@@ -138,6 +140,10 @@ pub struct HealthStudioPane {
     action_notice: Option<String>,
     snapshot: HealthStudioSnapshot,
     scroll_handle: ScrollHandle,
+    capabilities: Option<Capabilities>,
+    client_slot: Option<Arc<Mutex<Option<DeskClient>>>>,
+    runtime: Option<Arc<Runtime>>,
+    repro_loaded_for_gen: Option<u64>,
     callbacks: HealthStudioCallbacks,
     pub(crate) layout_probe: Option<ChildLayoutProbe>,
 }
@@ -532,9 +538,71 @@ impl HealthStudioPane {
             action_notice: None,
             snapshot: HealthStudioSnapshot::default(),
             scroll_handle: ScrollHandle::new(),
+            capabilities: None,
+            client_slot: None,
+            runtime: None,
+            repro_loaded_for_gen: None,
             callbacks,
             layout_probe: None,
         }
+    }
+
+    pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
+        if self.capabilities != capabilities {
+            self.capabilities = capabilities;
+            self.repro_loaded_for_gen = None;
+            cx.notify();
+        }
+    }
+
+    pub fn set_backend_context(
+        &mut self,
+        client_slot: Arc<Mutex<Option<DeskClient>>>,
+        runtime: Arc<Runtime>,
+    ) {
+        self.client_slot = Some(client_slot);
+        self.runtime = Some(runtime);
+    }
+
+    fn backend_client_and_runtime(&self) -> Option<(DeskClient, Arc<Runtime>)> {
+        let slot = self.client_slot.as_ref()?;
+        let runtime = self.runtime.clone()?;
+        let client = slot.lock().ok().and_then(|g| g.clone())?;
+        Some((client, runtime))
+    }
+
+    fn spawn_repro_task<T, F, A>(&self, cx: &mut Context<Self>, work: F, apply: A)
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = Result<T, String>> + Send + 'static,
+        A: FnOnce(&mut Self, Result<T, String>, &mut Context<Self>) + 'static,
+    {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        let (tx, rx) = async_channel::bounded::<Result<T, String>>(1);
+        runtime.spawn(async move {
+            let outcome = work.await;
+            let _ = tx.send(outcome).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    apply(view, result, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn is_capability_available(&self, id: CapabilityId) -> bool {
+        let Some(caps) = self.capabilities.as_ref() else {
+            return false;
+        };
+        if caps.schema != CAPABILITIES_SCHEMA {
+            return false;
+        }
+        matches!(caps.items.get(id.id()), Some(CapabilityState::Available))
     }
 
     pub fn set_tab(&mut self, tab: HealthStudioTab, cx: &mut Context<Self>) {
@@ -584,7 +652,13 @@ impl HealthStudioPane {
             return;
         }
         self.loading = false;
+        let prev_repro_runs = self.snapshot.repro_runs.clone();
+        let prev_repro_error = self.snapshot.repro_error.clone();
         self.snapshot = snapshot;
+        if self.snapshot.repro_runs.is_none() && self.snapshot.repro_error.is_none() {
+            self.snapshot.repro_runs = prev_repro_runs;
+            self.snapshot.repro_error = prev_repro_error;
+        }
         if let Some(repro) = &self.snapshot.repro_runs {
             let keep_selected = self
                 .selected_plan_id
@@ -592,6 +666,35 @@ impl HealthStudioPane {
                 .is_some_and(|id| repro.runs.iter().any(|r| r.plan_id == id));
             if !keep_selected {
                 self.selected_plan_id = repro.runs.first().map(|r| r.plan_id.clone());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn apply_repro_runs(
+        &mut self,
+        request_gen: u64,
+        result: Result<OncallReproRunsResponseDto, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if request_gen != self.latest_request_gen {
+            return;
+        }
+        match result {
+            Ok(runs) => {
+                let keep_selected = self
+                    .selected_plan_id
+                    .as_deref()
+                    .is_some_and(|id| runs.runs.iter().any(|r| r.plan_id == id));
+                if !keep_selected {
+                    self.selected_plan_id = runs.runs.first().map(|r| r.plan_id.clone());
+                }
+                self.snapshot.repro_runs = Some(runs);
+                self.snapshot.repro_error = None;
+            }
+            Err(err) => {
+                self.snapshot.repro_runs = None;
+                self.snapshot.repro_error = Some(err);
             }
         }
         cx.notify();
@@ -1176,12 +1279,13 @@ impl HealthStudioPane {
 
     fn render_repro_tab(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> Div {
         let mut col = div().w_full().flex().flex_col().gap(px(space::S3_5U));
+        let repro_avail = self.is_capability_available(CapabilityId::OncallRepro);
         let server_b_off = self
             .snapshot
             .repro_error
             .as_deref()
             .is_some_and(|e| e.contains("capability_unavailable"));
-        let disabled_b_off = server_b_off || is_oncall_repro_disabled();
+        let disabled_b_off = !repro_avail || server_b_off || is_oncall_repro_disabled();
 
         let (needs_fg, needs_bg, needs_border) = palette.badge_colors(StatusTone::Needs);
         col = col.child(
@@ -1344,7 +1448,25 @@ impl HealthStudioPane {
                                         affected_route: None,
                                     };
                                     let on_create = this.callbacks.on_create_repro_plan.clone();
-                                    on_create(req);
+                                    if let Some((client, _)) = this.backend_client_and_runtime() {
+                                        this.spawn_repro_task(
+                                            cx,
+                                            async move {
+                                                client
+                                                    .create_oncall_repro_plan(&req)
+                                                    .await
+                                                    .map_err(|e| e.to_string())
+                                            },
+                                            |view, result, cx| view.apply_plan_created(result, cx),
+                                        );
+                                    } else if this.client_slot.is_some() {
+                                        this.apply_plan_created(
+                                            Err("Desk 서버에 연결되지 않았습니다".to_string()),
+                                            cx,
+                                        );
+                                    } else {
+                                        on_create(req);
+                                    }
                                     cx.notify();
                                 }),
                             )
@@ -1584,7 +1706,36 @@ impl HealthStudioPane {
                                             this.deciding_plan_id = Some(approve_id.clone());
                                             let on_decide =
                                                 this.callbacks.on_decide_repro_plan.clone();
-                                            on_decide(approve_id.clone(), "approve".to_string());
+                                            if let Some((client, _)) =
+                                                this.backend_client_and_runtime()
+                                            {
+                                                let plan_id = approve_id.clone();
+                                                this.spawn_repro_task(
+                                                    cx,
+                                                    async move {
+                                                        client
+                                                            .decide_oncall_repro_run(
+                                                                &plan_id, "approve", None,
+                                                            )
+                                                            .await
+                                                            .map_err(|e| e.to_string())
+                                                    },
+                                                    |view, result, cx| {
+                                                        view.apply_plan_decided(result, cx);
+                                                    },
+                                                );
+                                            } else if this.client_slot.is_some() {
+                                                this.apply_plan_decided(
+                                                    Err("Desk 서버에 연결되지 않았습니다"
+                                                        .to_string()),
+                                                    cx,
+                                                );
+                                            } else {
+                                                on_decide(
+                                                    approve_id.clone(),
+                                                    "approve".to_string(),
+                                                );
+                                            }
                                             cx.notify();
                                         }),
                                     )
@@ -1614,7 +1765,33 @@ impl HealthStudioPane {
                                             this.deciding_plan_id = Some(reject_id.clone());
                                             let on_decide =
                                                 this.callbacks.on_decide_repro_plan.clone();
-                                            on_decide(reject_id.clone(), "reject".to_string());
+                                            if let Some((client, _)) =
+                                                this.backend_client_and_runtime()
+                                            {
+                                                let plan_id = reject_id.clone();
+                                                this.spawn_repro_task(
+                                                    cx,
+                                                    async move {
+                                                        client
+                                                            .decide_oncall_repro_run(
+                                                                &plan_id, "reject", None,
+                                                            )
+                                                            .await
+                                                            .map_err(|e| e.to_string())
+                                                    },
+                                                    |view, result, cx| {
+                                                        view.apply_plan_decided(result, cx);
+                                                    },
+                                                );
+                                            } else if this.client_slot.is_some() {
+                                                this.apply_plan_decided(
+                                                    Err("Desk 서버에 연결되지 않았습니다"
+                                                        .to_string()),
+                                                    cx,
+                                                );
+                                            } else {
+                                                on_decide(reject_id.clone(), "reject".to_string());
+                                            }
                                             cx.notify();
                                         }),
                                     )
@@ -2468,6 +2645,24 @@ impl Focusable for HealthStudioPane {
 
 impl Render for HealthStudioPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.is_capability_available(CapabilityId::OncallRepro) {
+            let req_gen = self.latest_request_gen;
+            if self.repro_loaded_for_gen != Some(req_gen) {
+                if let Some((client, _)) = self.backend_client_and_runtime() {
+                    self.repro_loaded_for_gen = Some(req_gen);
+                    self.spawn_repro_task(
+                        cx,
+                        async move {
+                            client
+                                .get_oncall_repro_runs(50)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        move |view, result, cx| view.apply_repro_runs(req_gen, result, cx),
+                    );
+                }
+            }
+        }
         let palette = ThemePalette::for_mode(self.theme_mode);
         let awaiting_repro = self
             .snapshot

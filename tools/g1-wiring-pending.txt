@@ -1,5 +1,4 @@
 gpui DELETE /api/qa/browser/sessions/{param} | unguarded_capability:qa.headless_browser
-gpui GET /api/oncall/repro-runs | unguarded_capability:oncall.repro
 gpui GET /api/qa/browser/sessions | unguarded_capability:qa.headless_browser
 gpui GET /api/qa/browser/sessions/{param}/diagnostics | unguarded_capability:qa.headless_browser
 gpui GET /api/qa/browser/sessions/{param}/screenshot | unguarded_capability:qa.headless_browser
@@ -7,8 +6,6 @@ gpui GET /api/qa/mobile/devices | unguarded_capability:qa.mobile_tooling
 gpui GET /api/qa/mobile/devices/{param}/{param}/screenshot | unguarded_capability:qa.mobile_tooling
 gpui POST /api/computer/permissions/open | unguarded_capability:bots.computer_control
 gpui POST /api/computer/permissions/reset | unguarded_capability:bots.computer_control
-gpui POST /api/oncall/repro-plan | unguarded_capability:oncall.repro
-gpui POST /api/oncall/repro-runs/{param}/decision | unguarded_capability:oncall.repro
 gpui POST /api/qa/browser/sessions | unguarded_capability:qa.headless_browser
 gpui POST /api/qa/browser/sessions/{param}/assert | unguarded_capability:qa.headless_browser
 gpui POST /api/qa/browser/sessions/{param}/input | unguarded_capability:qa.headless_browser
@@ -20,9 +17,3 @@ gpui POST /api/qa/mobile/devices/{param}/{param}/shutdown | unguarded_capability
 gpui POST /api/updates/install | unguarded_capability:app.self_update
 gpui POST /api/updates/restart | unguarded_capability:app.self_update
 gpui POST /api/updates/rollback | unguarded_capability:app.self_update
-web GET /api/oncall/repro-runs | unguarded_capability:oncall.repro
-web POST /api/oncall/repro-plan | unguarded_capability:oncall.repro
-web POST /api/oncall/repro-runs/{param}/decision | unguarded_capability:oncall.repro
-web POST /api/updates/install | unguarded_capability:app.self_update
-web POST /api/updates/restart | unguarded_capability:app.self_update
-web POST /api/updates/rollback | unguarded_capability:app.self_update

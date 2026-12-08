@@ -29,6 +29,7 @@ import {
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import {
   useEnabledProviders,
   useRecheckSetup,
@@ -108,17 +109,30 @@ export function ReviewDialog() {
   const target = useUiStore((s) => s.review);
   const setReview = useUiStore((s) => s.setReview);
   const session = useSession(target?.sessionId);
+  const capabilities = useSnapshotData((s) => s.capabilities, undefined);
+  const reviewAvailable = isCapabilityAvailable(capabilities, "sessions.review");
   const open = Boolean(target && session);
   return (
     <Dialog open={open} onOpenChange={(next) => !next && setReview(null)}>
-      {target && session && (
-        <ReviewForm
-          key={`${session.id}:${target.provider ?? ""}`}
-          session={session}
-          asked={target.provider}
-          onDone={() => setReview(null)}
-        />
-      )}
+      {target &&
+        session &&
+        (reviewAvailable ? (
+          <ReviewForm
+            key={`${session.id}:${target.provider ?? ""}`}
+            session={session}
+            asked={target.provider}
+            onDone={() => setReview(null)}
+          />
+        ) : (
+          <DialogContent className="sm:max-w-lg" data-testid="review-dialog">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                <ScanSearch className="size-4 text-muted-foreground" /> Review with another agent
+              </DialogTitle>
+              <DialogDescription>Session review is currently unavailable.</DialogDescription>
+            </DialogHeader>
+          </DialogContent>
+        ))}
     </Dialog>
   );
 }

@@ -4634,6 +4634,21 @@ fn measure_qa_marketplace_media_accounts_banners(
     }
 }
 
+fn all_available_caps() -> desk_protocol::Capabilities {
+    desk_protocol::Capabilities {
+        schema: desk_protocol::CAPABILITIES_SCHEMA,
+        items: desk_protocol::CapabilityId::ALL
+            .iter()
+            .map(|id| {
+                (
+                    id.id().to_string(),
+                    desk_protocol::CapabilityState::Available,
+                )
+            })
+            .collect(),
+    }
+}
+
 fn measure_settings_computer_control(
     window: &mut Window,
     cx: &mut App,
@@ -6079,6 +6094,7 @@ fn measure_all_secondary_screens(
             },
             cx,
         );
+        p.set_capabilities(Some(all_available_caps()), cx);
         let req_gen = p.begin_loading(cx);
         p.apply_snapshot(
             req_gen,

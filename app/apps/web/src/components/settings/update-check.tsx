@@ -1,9 +1,49 @@
+import type { UpdateStatus } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw, RotateCcw } from "lucide-react";
 import { canUpdate } from "@/components/shell/update-banner";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
-import { updatesKey, useUpdateActions, useUpdates } from "@/lib/updates";
+import { installSelfUpdate, rollbackSelfUpdate } from "@/lib/api/updates-api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useSnapshotData } from "@/lib/queries";
+import { updatesKey, useUpdates } from "@/lib/updates";
+
+function UpdateInstallButton({ busy }: { busy: boolean }) {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const install = useMutation({
+    mutationFn: () => installSelfUpdate(client.updates),
+    onSuccess: (status: UpdateStatus) => queryClient.setQueryData(updatesKey, status),
+  });
+  return (
+    <Button size="xs" onClick={() => install.mutate()} disabled={busy}>
+      Update now
+    </Button>
+  );
+}
+
+function UpdateRollbackAction({ busy, rollbackLabel }: { busy: boolean; rollbackLabel: string }) {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const rollback = useMutation({
+    mutationFn: () => rollbackSelfUpdate(client.updates),
+    onSuccess: (status: UpdateStatus) => queryClient.setQueryData(updatesKey, status),
+  });
+  return (
+    <>
+      <Button
+        size="xs"
+        variant="outline"
+        disabled={busy || rollback.isPending}
+        onClick={() => rollback.mutate()}
+      >
+        <RotateCcw /> {rollbackLabel}
+      </Button>
+      {rollback.error && <p className="text-status-failed">{rollback.error.message}</p>}
+    </>
+  );
+}
 
 /**
  * About (§16): the running version against the latest on npm with "Check now" and "Update
@@ -13,7 +53,8 @@ export function UpdateCheck() {
   const client = useClient();
   const queryClient = useQueryClient();
   const { data } = useUpdates();
-  const actions = useUpdateActions();
+  const capabilities = useSnapshotData((s) => s.capabilities, undefined);
+  const selfUpdateAvailable = isCapabilityAvailable(capabilities, "app.self_update");
   const refresh = useMutation({
     mutationFn: () => client.getUpdates({ refresh: true }),
     onSuccess: (status) => queryClient.setQueryData(updatesKey, status),
@@ -41,13 +82,9 @@ export function UpdateCheck() {
           {text}
         </span>
         {/* One group, so on a narrow card the buttons wrap together under the text. */}
-        {(showInstall || data.enabled) && (
+        {((selfUpdateAvailable && showInstall) || data.enabled) && (
           <div className="flex flex-wrap items-center gap-2">
-            {showInstall && (
-              <Button size="xs" onClick={() => actions.install.mutate()} disabled={busy}>
-                Update now
-              </Button>
-            )}
+            {selfUpdateAvailable ? showInstall ? <UpdateInstallButton busy={busy} /> : null : null}
             {data.enabled && (
               <Button
                 size="xs"
@@ -82,19 +119,11 @@ export function UpdateCheck() {
         <p className="text-status-failed">Last update failed: {data.installError}</p>
       )}
       {data.warning && <p className="text-status-failed">{data.warning}</p>}
-      {data.canRollback && (
-        <Button
-          size="xs"
-          variant="outline"
-          disabled={busy || actions.rollback.isPending}
-          onClick={() => actions.rollback.mutate()}
-        >
-          <RotateCcw /> {rollbackLabel}
-        </Button>
-      )}
-      {actions.rollback.error && (
-        <p className="text-status-failed">{actions.rollback.error.message}</p>
-      )}
+      {selfUpdateAvailable ? (
+        data.canRollback ? (
+          <UpdateRollbackAction busy={busy} rollbackLabel={rollbackLabel} />
+        ) : null
+      ) : null}
     </div>
   );
 }

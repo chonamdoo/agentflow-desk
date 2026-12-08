@@ -57,7 +57,8 @@ afterEach(() => vi.restoreAllMocks());
 describe("update banner on a phone (#296)", () => {
   it("puts the message above the actions instead of beside them", async () => {
     renderWithClient(<UpdateBanner />, clientWithUpdate());
-    const banner = await screen.findByTestId("update-banner");
+    await screen.findByRole("button", { name: "Update now" });
+    const banner = screen.getByTestId("update-banner");
     // In one row, the four actions left the message a 37 px column at 390 px: one word per line.
     expect(stacksOnPhones(banner)).toBe(true);
     // The icon and the message share the top row; the actions are not in it.
@@ -68,8 +69,8 @@ describe("update banner on a phone (#296)", () => {
 
   it("keeps Update now primary, the other actions text buttons and × in the corner", async () => {
     renderWithClient(<UpdateBanner />, clientWithUpdate());
-    await screen.findByTestId("update-banner");
-    expect(screen.getByRole("button", { name: "Update now" }).dataset.variant).toBe("default");
+    const updateNow = await screen.findByRole("button", { name: "Update now" });
+    expect(updateNow.dataset.variant).toBe("default");
     for (const name of ["What's new", "Later"]) {
       expect(screen.getByRole("button", { name }).dataset.variant).toBe("ghost");
     }

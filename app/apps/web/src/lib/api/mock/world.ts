@@ -1,15 +1,18 @@
-import type {
-  AgentEvent,
-  ConflictRecord,
-  EventEnvelope,
-  FactoryStatus,
-  Item,
-  ItemRecord,
-  Project,
-  ServerToClientMessage,
-  Session,
-  SessionSnapshot,
-  Snapshot,
+import {
+  type AgentEvent,
+  CAPABILITIES_SCHEMA,
+  CapabilityId,
+  type CapabilityState,
+  type ConflictRecord,
+  type EventEnvelope,
+  type FactoryStatus,
+  type Item,
+  type ItemRecord,
+  type Project,
+  type ServerToClientMessage,
+  type Session,
+  type SessionSnapshot,
+  type Snapshot,
 } from "@codeden/contracts";
 import { applyDomainEvent } from "@/lib/snapshot-reducer";
 import { applyAgentEvent, type TranscriptState } from "@/lib/transcript/reducer";
@@ -64,6 +67,12 @@ export class MockWorld {
       scheduled: structuredClone(scheduled),
       runner,
       runners: structuredClone(runners),
+      capabilities: {
+        schema: CAPABILITIES_SCHEMA,
+        items: Object.fromEntries(
+          CapabilityId.options.map((id) => [id, { state: "available" } satisfies CapabilityState]),
+        ),
+      },
     };
     const fixtures = [
       orchestratorTranscript,

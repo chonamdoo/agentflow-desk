@@ -247,7 +247,9 @@ describe("SessionComposer /btw locked & unlocked UX", () => {
     fireEvent.change(box, { target: { value: "/" } });
     const listbox = await screen.findByRole("listbox", { name: "Commands & skills" });
     const btwOpt = await within(listbox).findByRole("option", { name: "/btw, command" });
-    expect(btwOpt.getAttribute("aria-disabled")).toBeNull();
+    await waitFor(() => {
+      expect(btwOpt.getAttribute("aria-disabled")).toBeNull();
+    });
 
     fireEvent.change(box, { target: { value: "/btw Why is this slow?" } });
     fireEvent.keyDown(box, { key: "Enter" });

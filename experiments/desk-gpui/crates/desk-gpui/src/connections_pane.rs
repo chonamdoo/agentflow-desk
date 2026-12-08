@@ -202,6 +202,16 @@ impl ConnectionsPane {
         }
     }
 
+    pub fn set_capabilities(
+        &mut self,
+        capabilities: Option<desk_protocol::Capabilities>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ops_view.update(cx, |ops, cx| {
+            ops.set_capabilities(capabilities, cx);
+        });
+    }
+
     pub fn set_backend_context(
         &mut self,
         client_slot: Arc<Mutex<Option<DeskClient>>>,

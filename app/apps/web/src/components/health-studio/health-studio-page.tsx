@@ -2,6 +2,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 import { useCallback, useState } from "react";
 import { Button, DsIcon, FilterChip } from "@/components/ui/design-system";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useSnapshotData } from "@/lib/queries";
 import { PageHeader } from "@/routes/page-header";
 import { BotHealthPanel } from "./bot-health-panel";
 import {
@@ -15,6 +17,7 @@ import {
   HEALTH_WINDOW_OPTIONS,
   type HealthWindowDays,
   type OncallReproPlan,
+  type OncallReproRunsResponse,
   type StartHillClimbInput,
   type StartHillClimbResponse,
   startHillClimbRun,
@@ -38,26 +41,142 @@ function errorMessage(err: unknown): string | null {
   return err instanceof Error ? err.message : String(err);
 }
 
+interface ReproControllerData {
+  readonly runs: OncallReproRunsResponse | null;
+  readonly loading: boolean;
+  readonly fetching: boolean;
+  readonly createError: string | null;
+  readonly loadError: string | null;
+  readonly decisionError: string | null;
+  readonly submitting: boolean;
+  readonly decidingPlanId: string | null;
+}
+
+const DISABLED_REPRO_UNAVAILABLE_TEXT = "현재 온콜 자동 재현 기능이 비활성화되어 있습니다.";
+
+function HealthStudioWithRepro({ initialTab }: { readonly initialTab: HealthStudioTab }) {
+  const queryClient = useQueryClient();
+  const [reproCreateError, setReproCreateError] = useState<string | null>(null);
+  const [reproDecisionError, setReproDecisionError] = useState<string | null>(null);
+  const [submittingPlan, setSubmittingPlan] = useState(false);
+  const [decidingPlanId, setDecidingPlanId] = useState<string | null>(null);
+
+  const reproQuery = useQuery({
+    queryKey: REPRO_RUNS_KEY,
+    queryFn: () => fetchOncallReproRuns(),
+    retry: false,
+  });
+
+  const handleRefresh = async () => {
+    setReproCreateError(null);
+    setReproDecisionError(null);
+    await reproQuery.refetch();
+  };
+
+  const handleCreatePlan = async (input: CreateReproPlanInput): Promise<OncallReproPlan | null> => {
+    setSubmittingPlan(true);
+    setReproCreateError(null);
+    try {
+      const created = await createOncallReproPlan(input);
+      await queryClient.invalidateQueries({ queryKey: REPRO_RUNS_KEY });
+      return created;
+    } catch (err) {
+      setReproCreateError(errorMessage(err));
+      return null;
+    } finally {
+      setSubmittingPlan(false);
+    }
+  };
+
+  const handleDecidePlan = async (
+    planId: string,
+    decision: "approve" | "reject",
+    reason?: string,
+  ): Promise<boolean> => {
+    setDecidingPlanId(planId);
+    setReproDecisionError(null);
+    try {
+      await decideOncallReproRun(planId, decision, reason);
+      await queryClient.invalidateQueries({ queryKey: REPRO_RUNS_KEY });
+      return true;
+    } catch (err) {
+      setReproDecisionError(errorMessage(err));
+      return false;
+    } finally {
+      setDecidingPlanId(null);
+    }
+  };
+
+  return (
+    <HealthStudioPageView
+      initialTab={initialTab}
+      repro={{
+        runs: reproQuery.data ?? null,
+        loading: reproQuery.isPending,
+        fetching: reproQuery.isFetching,
+        createError: reproCreateError,
+        loadError: errorMessage(reproQuery.error),
+        decisionError: reproDecisionError,
+        submitting: submittingPlan,
+        decidingPlanId,
+      }}
+      reproUnavailableReason={null}
+      onRefreshRepro={handleRefresh}
+      onCreateReproPlan={handleCreatePlan}
+      onDecideReproPlan={handleDecidePlan}
+    />
+  );
+}
+
+const noopRefreshRepro = async () => {};
+const noopCreateReproPlan = async () => null;
+const noopDecideReproPlan = async () => false;
+
 export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProps) {
+  const capabilities = useSnapshotData((s) => s.capabilities, undefined);
+  const reproAvailable = isCapabilityAvailable(capabilities, "oncall.repro");
+  return reproAvailable ? (
+    <HealthStudioWithRepro initialTab={initialTab} />
+  ) : (
+    <HealthStudioPageView
+      initialTab={initialTab}
+      repro={null}
+      reproUnavailableReason={capabilities ? DISABLED_REPRO_UNAVAILABLE_TEXT : null}
+      onRefreshRepro={noopRefreshRepro}
+      onCreateReproPlan={noopCreateReproPlan}
+      onDecideReproPlan={noopDecideReproPlan}
+    />
+  );
+}
+
+function HealthStudioPageView({
+  initialTab,
+  repro,
+  reproUnavailableReason,
+  onRefreshRepro,
+  onCreateReproPlan,
+  onDecideReproPlan,
+}: {
+  readonly initialTab: HealthStudioTab;
+  readonly repro: ReproControllerData | null;
+  readonly reproUnavailableReason: string | null;
+  readonly onRefreshRepro: () => Promise<unknown>;
+  readonly onCreateReproPlan: (input: CreateReproPlanInput) => Promise<OncallReproPlan | null>;
+  readonly onDecideReproPlan: (
+    planId: string,
+    decision: "approve" | "reject",
+    reason?: string,
+  ) => Promise<boolean>;
+}) {
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<HealthStudioTab>(initialTab);
   const [windowDays, setWindowDays] = useState<HealthWindowDays>(DEFAULT_HEALTH_WINDOW_DAYS);
-  const [reproCreateError, setReproCreateError] = useState<string | null>(null);
-  const [reproDecisionError, setReproDecisionError] = useState<string | null>(null);
   const [hillClimbStartError, setHillClimbStartError] = useState<string | null>(null);
-  const [submittingPlan, setSubmittingPlan] = useState(false);
-  const [decidingPlanId, setDecidingPlanId] = useState<string | null>(null);
   const [startingHillClimb, setStartingHillClimb] = useState(false);
 
   const healthQuery = useQuery({
     queryKey: HEALTH_SUMMARY_KEY(windowDays),
     queryFn: () => fetchBotSkillHealthSummary(windowDays),
-    retry: false,
-  });
-
-  const reproQuery = useQuery({
-    queryKey: REPRO_RUNS_KEY,
-    queryFn: () => fetchOncallReproRuns(),
     retry: false,
   });
 
@@ -68,15 +187,9 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
   });
 
   const handleRefreshAll = useCallback(async () => {
-    setReproCreateError(null);
-    setReproDecisionError(null);
     setHillClimbStartError(null);
-    await Promise.allSettled([
-      healthQuery.refetch(),
-      reproQuery.refetch(),
-      hillClimbQuery.refetch(),
-    ]);
-  }, [healthQuery, hillClimbQuery, reproQuery]);
+    await Promise.allSettled([healthQuery.refetch(), onRefreshRepro(), hillClimbQuery.refetch()]);
+  }, [healthQuery, hillClimbQuery, onRefreshRepro]);
 
   const handleStartHillClimb = useCallback(
     async (input: StartHillClimbInput): Promise<StartHillClimbResponse | null> => {
@@ -96,47 +209,11 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
     [queryClient],
   );
 
-  const handleCreatePlan = useCallback(
-    async (input: CreateReproPlanInput): Promise<OncallReproPlan | null> => {
-      setSubmittingPlan(true);
-      setReproCreateError(null);
-      try {
-        const created = await createOncallReproPlan(input);
-        await queryClient.invalidateQueries({ queryKey: REPRO_RUNS_KEY });
-        return created;
-      } catch (err) {
-        setReproCreateError(errorMessage(err));
-        return null;
-      } finally {
-        setSubmittingPlan(false);
-      }
-    },
-    [queryClient],
-  );
-
-  const handleDecidePlan = useCallback(
-    async (planId: string, decision: "approve" | "reject", reason?: string): Promise<boolean> => {
-      setDecidingPlanId(planId);
-      setReproDecisionError(null);
-      try {
-        await decideOncallReproRun(planId, decision, reason);
-        await queryClient.invalidateQueries({ queryKey: REPRO_RUNS_KEY });
-        return true;
-      } catch (err) {
-        setReproDecisionError(errorMessage(err));
-        return false;
-      } finally {
-        setDecidingPlanId(null);
-      }
-    },
-    [queryClient],
-  );
-
   const healthSummary = healthQuery.data ?? null;
-  const reproRuns = reproQuery.data ?? null;
+  const reproRuns = repro?.runs ?? null;
   const hillClimbRuns = hillClimbQuery.data ?? null;
   const isFetchingAny =
-    healthQuery.isFetching || reproQuery.isFetching || hillClimbQuery.isFetching;
+    healthQuery.isFetching || (repro?.fetching ?? false) || hillClimbQuery.isFetching;
 
   const metaParts: string[] = [];
   if (healthSummary) {
@@ -234,14 +311,14 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
           {activeTab === "repro" && (
             <OncallReproPanel
               data={reproRuns}
-              loading={reproQuery.isPending}
-              error={reproCreateError}
-              loadError={errorMessage(reproQuery.error)}
-              decisionError={reproDecisionError}
-              submitting={submittingPlan}
-              decidingPlanId={decidingPlanId}
-              onCreatePlan={handleCreatePlan}
-              onDecidePlan={handleDecidePlan}
+              loading={repro ? repro.loading : reproUnavailableReason === null}
+              error={repro?.createError ?? null}
+              loadError={repro ? repro.loadError : reproUnavailableReason}
+              decisionError={repro?.decisionError ?? null}
+              submitting={repro?.submitting ?? false}
+              decidingPlanId={repro?.decidingPlanId ?? null}
+              onCreatePlan={onCreateReproPlan}
+              onDecidePlan={onDecideReproPlan}
             />
           )}
           {activeTab === "hill-climb" && (
