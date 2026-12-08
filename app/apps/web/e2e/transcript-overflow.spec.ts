@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, type Page, test } from "@playwright/test";
 
 const env = (name: string) => {
@@ -82,12 +83,128 @@ test("a very long MCP tool result never makes the transcript scroll sideways", a
   });
   const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
     projectId: project.id,
-    provider: "fake",
+    role: "agent",
+    provider: "claude",
     purpose: "Transcript overflow e2e",
     workKey: `task:e2e-overflow-${Date.now()}`,
-    input: { text: `Triage issue 3 [mcp] ${LONG_URL}` },
+    text: `Triage issue 3 [mcp] ${LONG_URL}`,
   });
   expect(started.status).toBe("started");
+
+  interface SessionItemsResponse {
+    session: { status: string };
+    items: Array<{
+      id?: string;
+      threadId: string;
+      turnId: string;
+      position: number;
+      item: { id: string; kind: string; text?: string };
+    }>;
+  }
+
+  let snap!: SessionItemsResponse;
+  await expect
+    .poll(async () => {
+      snap = await api<SessionItemsResponse>(page, "GET", `/sessions/${started.sessionId}`);
+      return (
+        snap.session.status === "idle" &&
+        snap.items.some((r) => r.item.kind === "assistant_message")
+      );
+    })
+    .toBe(true);
+
+  const userRec = snap.items.find((r) => r.item.kind === "user_message");
+  const assistantRec = snap.items.find((r) => r.item.kind === "assistant_message");
+  if (!userRec || !assistantRec) {
+    throw new Error("expected completed user_message and assistant_message records");
+  }
+
+  const now = new Date().toISOString();
+  const mcpOutput = JSON.stringify({
+    issue: {
+      projectId: "a72f9074",
+      title: "Discover the real model list without running a session first",
+      trace: "c0dec0de".repeat(120),
+    },
+  });
+  const db = new DatabaseSync(join(env("CODEDEN_E2E_HOME"), "agentflow.db"));
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.prepare("UPDATE items SET position = 3, data = ? WHERE session_id = ? AND id = ?").run(
+      JSON.stringify({
+        ...assistantRec.item,
+        text: `Echo: Triage issue 3 [mcp] ${LONG_URL}`,
+      }),
+      started.sessionId,
+      assistantRec.item.id,
+    );
+    const insertItem = db.prepare(
+      `INSERT INTO items (
+        session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?)`,
+    );
+    insertItem.run(
+      started.sessionId,
+      "overflow-cmd-1",
+      userRec.threadId,
+      userRec.turnId,
+      1,
+      "tool_call",
+      JSON.stringify({
+        id: "overflow-cmd-1",
+        kind: "tool_call",
+        status: "completed",
+        toolKind: "command",
+        toolName: "Bash",
+        command: "pnpm test",
+        output: { text: "ok", truncated: false },
+        exitCode: 0,
+      }),
+      now,
+      now,
+    );
+    insertItem.run(
+      started.sessionId,
+      "overflow-mcp-1",
+      userRec.threadId,
+      userRec.turnId,
+      2,
+      "tool_call",
+      JSON.stringify({
+        id: "overflow-mcp-1",
+        kind: "tool_call",
+        status: "completed",
+        toolKind: "mcp",
+        toolName: "mcp__codeden__triage_issue",
+        server: "codeden",
+        tool: "triage_issue",
+        title: "codeden: triage_issue",
+        output: { text: mcpOutput, truncated: false },
+        durationMs: 12,
+      }),
+      now,
+      now,
+    );
+    insertItem.run(
+      started.sessionId,
+      "overflow-followups-1",
+      userRec.threadId,
+      userRec.turnId,
+      4,
+      "followups",
+      JSON.stringify({
+        id: "overflow-followups-1",
+        kind: "followups",
+        status: "completed",
+        source: "agent",
+        suggestions: [{ label: "Add tests", prompt: "Add tests for this fix" }],
+      }),
+      now,
+      now,
+    );
+  } finally {
+    db.close();
+  }
 
   await page.goto(`${new URL(env("CODEDEN_E2E_URL")).origin}/sessions/${started.sessionId}`);
   await expect(page.getByText("Echo: Triage issue 3 [mcp]")).toBeVisible();
