@@ -1597,3 +1597,64 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
     let _ = fs::remove_dir_all(&no_af_root);
     let _ = fs::remove_dir_all(&fail_af_root);
 }
+
+#[tokio::test]
+async fn retro_proposals_sc7_disqualifies_sandbox_failure_arm_over_http() {
+    let data_dir = unique_temp_dir("sc7-data");
+    let lock_dir = unique_temp_dir("sc7-lock");
+    let handle = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = handle.port();
+
+    let mut report = sample_retro_report();
+    report["observations"] = json!({
+        "confirmed_started_runs": 2,
+        "comparability": { "status": "comparable", "reason": "matched_arm" },
+        "cohorts": [
+            { "treatment_digest": "td-control", "runs_started": 1, "done": 1, "aborted": 0, "active": 0 },
+            {
+                "treatment_digest": "td-arm-unisolated",
+                "environment": { "sandbox_failure": true },
+                "runs_started": 1,
+                "done": 1,
+                "aborted": 0,
+                "active": 0
+            }
+        ]
+    });
+
+    let (st, resp) = http_req(
+        port,
+        Method::POST,
+        "/api/af/retro/proposals",
+        Some(json!({
+            "projectId": "proj-sc7",
+            "report": report,
+            "modelObserved": "model-a"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(resp["judgmentHeld"], true);
+    assert_eq!(resp["observationsSummary"]["sandboxFailureCohorts"], 1);
+    assert_eq!(
+        resp["observationsSummary"]["sandboxFailureDisqualified"],
+        true
+    );
+    assert!(
+        resp["holdReasons"]
+            .as_array()
+            .expect("holdReasons")
+            .iter()
+            .any(|r| r
+                .as_str()
+                .is_some_and(|s| s.contains("sandbox_failure_disqualified")
+                    && s.contains("td-arm-unisolated")))
+    );
+    assert_eq!(resp["proposals"].as_array().expect("proposals").len(), 0);
+
+    handle.shutdown().await;
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&lock_dir);
+}

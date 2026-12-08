@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createElement } from "react";
 import { cleanup, render } from "@testing-library/react";
+import { createElement } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DecisionRoomCardEvidence,
@@ -415,9 +415,12 @@ describe("Shared hostile decision-card fixtures (Web)", () => {
     for (const c of fx.cases) {
       const block = normalizeServerGenUiBlock(c.input) as GenUiFormBlock;
       const ev = block.decisionEvidence;
-      const itemsLen = (block as unknown as { readonly items?: readonly unknown[] }).items?.length ?? 0;
+      const itemsLen =
+        (block as unknown as { readonly items?: readonly unknown[] }).items?.length ?? 0;
       if (itemsLen !== c.expected.optionsCount) {
-        failures.push(`${c.id}: optionsCount expected=${c.expected.optionsCount} actual=${itemsLen}`);
+        failures.push(
+          `${c.id}: optionsCount expected=${c.expected.optionsCount} actual=${itemsLen}`,
+        );
       }
       const impactTexts = (block.blockClaims?.impact ?? []).map((x) => x.text);
       if (JSON.stringify(impactTexts) !== JSON.stringify(c.expected.blockImpactTexts)) {

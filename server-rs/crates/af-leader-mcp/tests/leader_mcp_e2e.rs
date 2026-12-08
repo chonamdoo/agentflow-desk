@@ -848,6 +848,188 @@ fn transport_negative_cases_and_bounded_stdio_line() {
     assert!(lines[11].get("result").unwrap().is_object());
 }
 
+#[test]
+fn bridge_repo_path_guards_and_worktree_create_handover_deny() {
+    let mut cleanup = TempCleanup::new();
+    let tag = unique_tag("a32-guards");
+    let harness_dir = PathBuf::from("/tmp").join(format!("af-{tag}-harness"));
+    let main_repo = PathBuf::from("/tmp").join(format!("af-{tag}-main"));
+    let regular_file = PathBuf::from("/tmp").join(format!("af-{tag}-regular.txt"));
+    let handover_sub = format!("{tag}-ho");
+    let handover_sub_dir = PathBuf::from("/tmp/af-handover").join(&handover_sub);
+
+    cleanup.track(harness_dir.clone());
+    cleanup.track(main_repo.clone());
+    cleanup.track(regular_file.clone());
+    cleanup.track(handover_sub_dir.clone());
+
+    fs::create_dir_all(&harness_dir).unwrap();
+    init_temp_git_repo(&main_repo);
+    fs::write(&regular_file, "not a directory\n").unwrap();
+
+    let herdr_log = harness_dir.join("herdr.log");
+    let herdr_cwd = harness_dir.join("herdr-cwd.txt");
+    let herdr_fg = harness_dir.join("herdr-fg.txt");
+    let herdr_fail_pane = harness_dir.join("herdr-fail-pane");
+    let herdr_bad_split = harness_dir.join("herdr-bad-split");
+    let gh_log = harness_dir.join("gh.log");
+    let gh_state = harness_dir.join("pr-state.txt");
+    let gh_sha = harness_dir.join("pr-sha.txt");
+    let gh_body = harness_dir.join("pr-body.txt");
+
+    let sha_good = "1111111111222222222233333333334444444444";
+    fs::write(&gh_state, "OPEN").unwrap();
+    fs::write(&gh_sha, sha_good).unwrap();
+
+    let fake_herdr = harness_dir.join("fake-herdr.sh");
+    let fake_gh = harness_dir.join("fake-gh.sh");
+    write_exec_script(
+        &fake_herdr,
+        &fake_herdr_script(
+            &herdr_log,
+            &herdr_cwd,
+            &herdr_fg,
+            &herdr_fail_pane,
+            &herdr_bad_split,
+            "ghp_unused",
+            "sk-unused",
+        ),
+    );
+    write_exec_script(
+        &fake_gh,
+        &fake_gh_script(
+            &gh_log,
+            &gh_state,
+            &gh_sha,
+            &gh_body,
+            "ghp_unused",
+            "Bearer unused",
+        ),
+    );
+
+    let mut client = McpClient::spawn(&fake_herdr, &fake_gh, &[]);
+    let _ = client.rpc(
+        "initialize",
+        json!({ "protocolVersion": "2025-11-25", "clientInfo": { "name": "test", "version": "1.0" } }),
+    );
+    client.send_notification("notifications/initialized", json!({}));
+
+    let blocked_wt = PathBuf::from("/tmp/af-handover").join(format!("{tag}-wt"));
+    cleanup.track(blocked_wt.clone());
+    let (is_err, wt_deny) = client.call_tool(
+        "bridge_worktree_create",
+        json!({
+            "repo_path": main_repo.to_string_lossy(),
+            "worktree_path": blocked_wt.to_string_lossy(),
+            "branch": format!("feat/{tag}-blocked"),
+        }),
+    );
+    assert!(is_err, "worktree inside /tmp/af-handover must be denied");
+    assert_eq!(
+        wt_deny.pointer("/error/code").unwrap(),
+        "outside_tmp_af_boundary"
+    );
+    assert!(!blocked_wt.exists());
+
+    let (is_err, ho_ok) = client.call_tool(
+        "bridge_handover_write",
+        json!({ "path": format!("{handover_sub}/note.md"), "content": "ok\n" }),
+    );
+    assert!(!is_err, "handover setup failed: {ho_ok}");
+    let nested_wt = handover_sub_dir.join("wt");
+    let (is_err, wt_nested_deny) = client.call_tool(
+        "bridge_worktree_create",
+        json!({
+            "repo_path": main_repo.to_string_lossy(),
+            "worktree_path": nested_wt.to_string_lossy(),
+            "branch": format!("feat/{tag}-nested"),
+        }),
+    );
+    assert!(is_err);
+    assert_eq!(
+        wt_nested_deny.pointer("/error/code").unwrap(),
+        "outside_tmp_af_boundary"
+    );
+    assert!(!nested_wt.exists());
+
+    let missing_repo = PathBuf::from("/tmp").join(format!("af-{tag}-missing"));
+    let bad_repo_cases: Vec<(Value, &str)> = vec![
+        (json!("relative/repo"), "invalid_path"),
+        (json!("/tmp/../etc"), "path_traversal_rejected"),
+        (json!(missing_repo.to_string_lossy()), "invalid_repo_path"),
+        (json!(regular_file.to_string_lossy()), "invalid_repo_path"),
+    ];
+
+    for (bad_repo_path, expected_code) in &bad_repo_cases {
+        let (is_err, read_err) = client.call_tool(
+            "bridge_pr_read",
+            json!({ "pr": 42, "repo_path": bad_repo_path, "mode": "view" }),
+        );
+        assert!(
+            is_err,
+            "bridge_pr_read must reject repo_path={bad_repo_path}"
+        );
+        assert_eq!(
+            read_err.pointer("/error/code").unwrap(),
+            expected_code,
+            "bridge_pr_read mismatch for {bad_repo_path}: {read_err}"
+        );
+
+        let (is_err, merge_err) = client.call_tool(
+            "bridge_pr_merge",
+            json!({
+                "pr": 42,
+                "repo_path": bad_repo_path,
+                "approved_head_sha": sha_good,
+            }),
+        );
+        assert!(
+            is_err,
+            "bridge_pr_merge must reject repo_path={bad_repo_path}"
+        );
+        assert_eq!(
+            merge_err.pointer("/error/code").unwrap(),
+            expected_code,
+            "bridge_pr_merge mismatch for {bad_repo_path}: {merge_err}"
+        );
+    }
+
+    for tool_name in ["bridge_pr_read", "bridge_pr_merge"] {
+        let args = if tool_name == "bridge_pr_read" {
+            json!({ "pr": 42, "repo_path": 123 })
+        } else {
+            json!({ "pr": 42, "repo_path": 123, "approved_head_sha": sha_good })
+        };
+        let rpc_err = client.rpc(
+            "tools/call",
+            json!({ "name": tool_name, "arguments": args }),
+        );
+        assert_eq!(
+            rpc_err.pointer("/error/code").unwrap(),
+            -32602,
+            "{tool_name} must return -32602 for non-string repo_path: {rpc_err}"
+        );
+    }
+
+    let (is_err, read_ok) = client.call_tool(
+        "bridge_pr_read",
+        json!({ "pr": 42, "repo_path": main_repo.to_string_lossy(), "mode": "view" }),
+    );
+    assert!(!is_err, "valid repo_path pr_read failed: {read_ok}");
+    assert_eq!(read_ok.pointer("/pr/number").unwrap(), 42);
+
+    let (is_err, merge_ok) = client.call_tool(
+        "bridge_pr_merge",
+        json!({
+            "pr": 42,
+            "repo_path": main_repo.to_string_lossy(),
+            "approved_head_sha": sha_good,
+        }),
+    );
+    assert!(!is_err, "valid repo_path pr_merge failed: {merge_ok}");
+    assert_eq!(merge_ok.get("merged").unwrap(), true);
+}
+
 #[derive(Default)]
 struct FlushSpyLog {
     pending: Vec<u8>,

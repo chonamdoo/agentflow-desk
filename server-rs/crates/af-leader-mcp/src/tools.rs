@@ -370,16 +370,7 @@ impl LeaderBridgeState {
             let (mut red, mut trunc) = (redact_json_value(raw), pre_t);
             if serde_json::to_string(&red).map_or(0, |st| st.len()) > max_b {
                 trunc = true;
-                if let Some(obj) = red.as_object_mut() {
-                    let b: String = obj
-                        .get("body")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .chars()
-                        .take(max_b / 2)
-                        .collect();
-                    obj.insert("body".into(), Value::String(b));
-                }
+                truncate_pr_view_body(&mut red, max_b);
             }
             return Ok(json!({ "mode": "view", "pr": red, "truncated": trunc }));
         }
@@ -567,4 +558,90 @@ fn parse_pr_scope(args: &JsonMap) -> Result<PrScope, BridgeError> {
         dir = Some(c);
     }
     Ok(PrScope { pr, repo, dir })
+}
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    &raw[..end]
+}
+
+fn truncate_pr_view_body(pr_val: &mut Value, max_b: usize) {
+    let Some(obj) = pr_val.as_object_mut() else {
+        return;
+    };
+    let original_body = obj
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    obj.insert("body".into(), Value::String(String::new()));
+    let overhead = serde_json::to_string(obj).map_or(max_b, |s| s.len());
+    let mut limit = (max_b / 2).min(max_b.saturating_sub(overhead));
+    loop {
+        let sliced = truncate_utf8_bytes(&original_body, limit);
+        obj.insert("body".into(), Value::String(sliced.to_string()));
+        if limit == 0 || serde_json::to_string(obj).map_or(0, |s| s.len()) <= max_b {
+            break;
+        }
+        limit /= 2;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_utf8_bytes_preserves_multibyte_char_boundaries() {
+        assert_eq!(truncate_utf8_bytes("hello", 10), "hello");
+        assert_eq!(truncate_utf8_bytes("hello", 3), "hel");
+        let text = "a🦀한b";
+        assert_eq!(truncate_utf8_bytes(text, 0), "");
+        assert_eq!(truncate_utf8_bytes(text, 1), "a");
+        assert_eq!(truncate_utf8_bytes(text, 4), "a");
+        assert_eq!(truncate_utf8_bytes(text, 5), "a🦀");
+        assert_eq!(truncate_utf8_bytes(text, 7), "a🦀");
+        assert_eq!(truncate_utf8_bytes(text, 8), "a🦀한");
+        assert_eq!(truncate_utf8_bytes(text, 9), "a🦀한b");
+    }
+
+    #[test]
+    fn truncate_pr_view_body_caps_multibyte_body_within_byte_budget() {
+        let max_b = 1024;
+        let multibyte_body = "🦀한".repeat(400);
+        assert!(multibyte_body.len() > max_b);
+        let mut pr = json!({
+            "number": 42,
+            "url": "https://example.invalid/org/repo/pull/42",
+            "title": "UTF-8 truncation test",
+            "state": "OPEN",
+            "body": multibyte_body,
+        });
+
+        truncate_pr_view_body(&mut pr, max_b);
+
+        let body = pr["body"].as_str().expect("body string");
+        assert!(std::str::from_utf8(body.as_bytes()).is_ok());
+        assert!(body.len() <= max_b / 2);
+        assert!(body.len() <= max_b);
+        assert!(body.ends_with('🦀') || body.ends_with('한'));
+        let serialized = serde_json::to_string(&pr).expect("serialize pr");
+        assert!(serialized.len() <= max_b);
+
+        let mut quote_heavy = json!({
+            "number": 43,
+            "title": "Escape heavy body",
+            "body": "\"".repeat(800),
+        });
+        truncate_pr_view_body(&mut quote_heavy, max_b);
+        let qbody = quote_heavy["body"].as_str().expect("quote body");
+        assert!(qbody.len() <= max_b / 2);
+        assert!(serde_json::to_string(&quote_heavy).unwrap().len() <= max_b);
+    }
 }
