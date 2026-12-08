@@ -230,6 +230,22 @@ pub enum BackendMsg {
         format: ThreadExportFormat,
         result: Result<SessionTranscriptExport, String>,
     },
+    HomeProjectRequestStarted {
+        target_label: String,
+        content: String,
+    },
+    HomeProjectRequestFinished {
+        target_label: String,
+        content: String,
+        result: Result<desk_protocol::HomeProjectRequestResponse, String>,
+    },
+    HomeProjectConfirmFinished {
+        binding_id: String,
+        result: Result<desk_protocol::HomeProjectRequestResponse, String>,
+    },
+    SelectHomeProjectTarget(Option<crate::ui_components::home_project_request::HomeProjectTarget>),
+    ConfirmHomeProjectCandidate(String),
+    DismissHomeProjectRequest,
     SelectSession(String),
     JumpToSearchHit {
         session_id: String,
@@ -2721,6 +2737,94 @@ impl BackendController {
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx.send(BackendMsg::OrchestratorStartedFresh(result)).await;
+        });
+    }
+
+    pub fn send_home_project_request(
+        &self,
+        chat_request_id: Option<u64>,
+        target_label: String,
+        req: desk_protocol::HomeProjectRequestBody,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let err_msg = "Desk 서버에 연결되지 않았습니다.".to_string();
+            if let Some(request) = chat_request_id {
+                let _ = self.ui_tx.try_send(BackendMsg::ChatSendFinished {
+                    request,
+                    result: Err(crate::thread_pane::chat_send::SendFailure::ConnectionChanged),
+                });
+            }
+            let _ = self.ui_tx.try_send(BackendMsg::HomeProjectRequestFinished {
+                target_label,
+                content: req.content,
+                result: Err(err_msg),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let content = req.content.clone();
+            let result = match client.send_home_project_request(&req).await {
+                Ok(resp) => {
+                    if matches!(resp, desk_protocol::HomeProjectRequestResponse::DirectRouted { .. }) {
+                        refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    }
+                    Ok(resp)
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            if let Some(request) = chat_request_id {
+                let send_result = match &result {
+                    Ok(_) => Ok(None),
+                    Err(msg) => Err(crate::thread_pane::chat_send::SendFailure::Rejected(
+                        msg.clone(),
+                    )),
+                };
+                let _ = tx
+                    .send(BackendMsg::ChatSendFinished {
+                        request,
+                        result: send_result,
+                    })
+                    .await;
+            }
+            let _ = tx
+                .send(BackendMsg::HomeProjectRequestFinished {
+                    target_label,
+                    content,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn confirm_home_project_request(
+        &self,
+        binding_id: String,
+        req: desk_protocol::ConfirmHomeProjectRequestBody,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::HomeProjectConfirmFinished {
+                binding_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let result = match client.confirm_home_project_request(&binding_id, &req).await {
+                Ok(resp) => {
+                    if matches!(resp, desk_protocol::HomeProjectRequestResponse::DirectRouted { .. }) {
+                        refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    }
+                    Ok(resp)
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::HomeProjectConfirmFinished { binding_id, result })
+                .await;
         });
     }
 

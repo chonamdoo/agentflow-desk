@@ -173,6 +173,72 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
         await deps.sendMessage(session.id, input, whenBusy === "steer" ? "steer" : "queue");
         return { sessionId: session.id, status: "sent" };
       },
+      async sendHomeProjectRequest(req) {
+        const activeProjects = world.snapshot.projects.filter((p) => !p.archivedAt);
+        const homeMessageId = req.homeMessageId ?? uid("hm");
+        const bindingId = uid("hb");
+        if (req.targetProjectId) {
+          const project = activeProjects.find((p) => p.id === req.targetProjectId);
+          if (!project) throw new Error("Target project is not registered or has been released.");
+          if (req.targetEpoch && project.createdAt !== req.targetEpoch) {
+            throw new Error("target_epoch_mismatch");
+          }
+          const session = ensure("pm", project.id);
+          await deps.sendMessage(session.id, { text: req.content }, "queue");
+          return delay({
+            kind: "delivered" as const,
+            bindingId,
+            homeMessageId,
+            projectId: project.id,
+            sessionId: session.id,
+          });
+        }
+        const wanted = (req.projectName ?? "").trim().toLowerCase();
+        const matches = activeProjects.filter(
+          (p) => p.name.trim().toLowerCase() === wanted || p.id.toLowerCase() === wanted,
+        );
+        if (matches.length === 1 && matches[0]) {
+          const session = ensure("pm", matches[0].id);
+          await deps.sendMessage(session.id, { text: req.content }, "queue");
+          return delay({
+            kind: "delivered" as const,
+            bindingId,
+            homeMessageId,
+            projectId: matches[0].id,
+            sessionId: session.id,
+          });
+        }
+        const candidatePool = matches.length > 1 ? matches : activeProjects;
+        return delay({
+          kind: "ambiguous_project_target" as const,
+          bindingId,
+          homeMessageId,
+          reason: matches.length > 1 ? "multiple_matches" : "no_match",
+          candidates: candidatePool.map((p) => ({
+            projectId: p.id,
+            projectName: p.name,
+            targetEpoch: p.createdAt,
+          })),
+          wakes: 0,
+        });
+      },
+      async confirmHomeProjectRequest(bindingId, req) {
+        const project = world.snapshot.projects.find(
+          (p) => !p.archivedAt && p.id === req.targetProjectId,
+        );
+        if (!project) throw new Error("Target project is not registered or has been released.");
+        const session = ensure("pm", project.id);
+        if (req.content?.trim()) {
+          await deps.sendMessage(session.id, { text: req.content }, "queue");
+        }
+        return delay({
+          kind: "delivered" as const,
+          bindingId,
+          homeMessageId: uid("hm"),
+          projectId: project.id,
+          sessionId: session.id,
+        });
+      },
       // Like the server: archive the current role session and start an empty one.
       async startFresh(role, projectId, sessionId) {
         const current = roleSession(role, projectId);

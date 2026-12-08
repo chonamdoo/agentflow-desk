@@ -1,4 +1,4 @@
-import type { FollowupSuggestion, ItemOf } from "@codeden/contracts";
+import type { FollowupSuggestion, ItemOf, UserInputInit } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { MessageCircleQuestion, Sparkles, X } from "lucide-react";
@@ -91,10 +91,20 @@ export function ThreadView({
   sessionId,
   empty,
   focusItemId,
+  aboveComposer,
+  composerExtraOptions,
+  shouldInterceptSend,
+  onInterceptSend,
+  interceptSending,
 }: {
   sessionId: string;
   empty?: React.ReactNode;
   focusItemId?: string;
+  aboveComposer?: React.ReactNode;
+  composerExtraOptions?: React.ReactNode;
+  shouldInterceptSend?: (input: UserInputInit) => boolean;
+  onInterceptSend?: (input: UserInputInit) => Promise<unknown>;
+  interceptSending?: boolean;
 }) {
   const navigate = useNavigate();
   // An older archived session isn't in the snapshot: it is fetched by id.
@@ -262,10 +272,15 @@ export function ThreadView({
             )}
             <QueuedMessages session={session} running={running} />
             <div className="shrink-0 pt-4 pb-2">
+              {aboveComposer}
               <SessionComposer
                 session={session}
                 running={running}
                 checking={checking}
+                extraOptions={composerExtraOptions}
+                shouldInterceptSend={shouldInterceptSend}
+                onInterceptSend={onInterceptSend}
+                interceptSending={interceptSending}
                 onMessageSent={() => setScrollSignal((n) => n + 1)}
                 pinnedBanner={
                   pinnedQuestion ? (

@@ -19,6 +19,9 @@ use crate::mcp_marketplace::{
     McpMarketplacePreviewTestRequest, McpMarketplaceTestInstallResponse,
     McpMarketplaceToggleRequest, McpServerTestResult,
 };
+use crate::orchestration::{
+    ConfirmHomeProjectRequestBody, HomeProjectRequestBody, HomeProjectRequestResponse,
+};
 use crate::provider_accounts::ProviderAccountsListResponse;
 use crate::search::{TranscriptSearchQuery, TranscriptSearchResponse};
 use crate::sessions::{
@@ -106,6 +109,22 @@ fn validate_orchestration_project_id(project_id: &str) -> Result<&str, DeskError
     {
         return Err(DeskError::InvalidConfig(
             "project_id must be a valid non-empty identifier".to_string(),
+        ));
+    }
+    Ok(clean_id)
+}
+
+fn validate_home_binding_id(binding_id: &str) -> Result<&str, DeskError> {
+    let clean_id = binding_id.trim();
+    if clean_id.is_empty()
+        || clean_id.contains('\0')
+        || clean_id.contains('/')
+        || clean_id.contains('\\')
+        || clean_id.contains("..")
+        || clean_id.chars().any(char::is_whitespace)
+    {
+        return Err(DeskError::InvalidConfig(
+            "binding_id must be a valid single path segment".to_string(),
         ));
     }
     Ok(clean_id)
@@ -1407,6 +1426,62 @@ impl DeskClient {
             .map_err(|err| DeskError::Transport(err.to_string()))?;
         let envelope: RoleSessionIdEnvelope = decode_json_response(response).await?;
         Ok(envelope.session.map(|s| s.id))
+    }
+
+    /// Calls `POST /api/orchestration/home/project-request` to deliver a Home project request or receive an ambiguity card.
+    pub async fn send_home_project_request(
+        &self,
+        req: &HomeProjectRequestBody,
+    ) -> Result<HomeProjectRequestResponse, DeskError> {
+        if req.content.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "content must not be empty".to_string(),
+            ));
+        }
+        let has_target_id = req
+            .target_project_id
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty());
+        let has_project_name = req
+            .project_name
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty());
+        if !has_target_id && !has_project_name {
+            return Err(DeskError::InvalidConfig(
+                "target_project_id or project_name is required".to_string(),
+            ));
+        }
+        self.post_json("api/orchestration/home/project-request", req)
+            .await
+    }
+
+    /// Calls `POST /api/orchestration/home/project-request/{binding_id}/confirm` to confirm an ambiguous target candidate.
+    pub async fn confirm_home_project_request(
+        &self,
+        binding_id: &str,
+        req: &ConfirmHomeProjectRequestBody,
+    ) -> Result<HomeProjectRequestResponse, DeskError> {
+        let clean_binding_id = validate_home_binding_id(binding_id)?;
+        let _ = validate_orchestration_project_id(&req.target_project_id)?;
+        if req.target_epoch.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "target_epoch must not be empty".to_string(),
+            ));
+        }
+        let mut url = self
+            .config
+            .http_url("api/orchestration/home/project-request")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(clean_binding_id)
+            .push("confirm");
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
     }
 
     /// Calls `POST /api/orchestration/projects/:projectId/pm` to ensure the project's PM session.
@@ -3552,6 +3627,192 @@ mod tests {
         assert_eq!(transitioned.work_items.len(), 1);
         assert_eq!(transitioned.work_items[0].status, "verified_done");
         assert_eq!(transitioned.seq, Some(13));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn home_project_request_and_confirm_round_trip_and_validate_inputs() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for step in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed: serde_json::Value = serde_json::from_str(body_part).unwrap();
+
+                let resp_body = match step {
+                    0 => {
+                        assert!(
+                            req.starts_with("POST /api/orchestration/home/project-request HTTP/1.1"),
+                            "unexpected direct request: {req}"
+                        );
+                        assert_eq!(parsed["content"], "Ship login fix");
+                        assert_eq!(parsed["targetProjectId"], "proj-alpha");
+                        assert_eq!(parsed["targetEpoch"], "ep-alpha");
+                        assert_eq!(parsed["requestId"], "rq-1");
+                        json!({
+                            "kind": "delivered",
+                            "bindingId": "hb-1",
+                            "homeMessageId": "hm-1",
+                            "projectId": "proj-alpha",
+                            "sessionId": "sess-pm-alpha",
+                            "wake": { "provenance": "user", "turnIndex": 1 }
+                        })
+                        .to_string()
+                    }
+                    1 => {
+                        assert!(
+                            req.starts_with("POST /api/orchestration/home/project-request HTTP/1.1"),
+                            "unexpected ambiguous request: {req}"
+                        );
+                        assert_eq!(parsed["projectName"], "dup");
+                        json!({
+                            "kind": "ambiguous_project_target",
+                            "bindingId": "hb-ambig",
+                            "homeMessageId": "hm-ambig",
+                            "reason": "multiple_matches",
+                            "candidates": [
+                                { "projectId": "p-a", "name": "Dup A", "targetEpoch": "ep-a" },
+                                { "projectId": "p-b", "name": "Dup B", "targetEpoch": "ep-b" }
+                            ],
+                            "wakes": 0
+                        })
+                        .to_string()
+                    }
+                    _ => {
+                        assert!(
+                            req.starts_with(
+                                "POST /api/orchestration/home/project-request/hb-ambig/confirm HTTP/1.1"
+                            ),
+                            "unexpected confirm request: {req}"
+                        );
+                        assert_eq!(parsed["content"], "Fix flaky test");
+                        assert_eq!(parsed["targetProjectId"], "p-a");
+                        assert_eq!(parsed["targetEpoch"], "ep-a");
+                        json!({
+                            "kind": "delivered",
+                            "bindingId": "hb-ambig",
+                            "homeMessageId": "hm-ambig",
+                            "projectId": "p-a",
+                            "sessionId": "sess-pm-a"
+                        })
+                        .to_string()
+                    }
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        assert!(matches!(
+            client
+                .send_home_project_request(&HomeProjectRequestBody {
+                    content: "   ".into(),
+                    target_project_id: Some("proj-alpha".into()),
+                    ..Default::default()
+                })
+                .await,
+            Err(DeskError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            client
+                .send_home_project_request(&HomeProjectRequestBody {
+                    content: "hello".into(),
+                    ..Default::default()
+                })
+                .await,
+            Err(DeskError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            client
+                .confirm_home_project_request(
+                    "../bad",
+                    &ConfirmHomeProjectRequestBody {
+                        content: Some("hello".into()),
+                        target_project_id: "p-a".into(),
+                        target_epoch: "ep-a".into(),
+                    },
+                )
+                .await,
+            Err(DeskError::InvalidConfig(_))
+        ));
+
+        let direct = client
+            .send_home_project_request(&HomeProjectRequestBody {
+                content: "Ship login fix".into(),
+                target_project_id: Some("proj-alpha".into()),
+                target_epoch: Some("ep-alpha".into()),
+                request_id: Some("rq-1".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            direct,
+            HomeProjectRequestResponse::DirectRouted {
+                ref project_id,
+                ref session_id,
+                ..
+            } if project_id == "proj-alpha" && session_id == "sess-pm-alpha"
+        ));
+
+        let ambig = client
+            .send_home_project_request(&HomeProjectRequestBody {
+                content: "Fix flaky test".into(),
+                project_name: Some("dup".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let binding_id = match ambig {
+            HomeProjectRequestResponse::AmbiguousProjectTarget {
+                binding_id,
+                candidates,
+                wakes,
+                ..
+            } => {
+                assert_eq!(wakes, 0);
+                assert_eq!(candidates.len(), 2);
+                assert_eq!(candidates[0].project_name, "Dup A");
+                binding_id
+            }
+            other => panic!("expected AmbiguousProjectTarget, got {other:?}"),
+        };
+
+        let confirmed = client
+            .confirm_home_project_request(
+                &binding_id,
+                &ConfirmHomeProjectRequestBody {
+                    content: Some("Fix flaky test".into()),
+                    target_project_id: "p-a".into(),
+                    target_epoch: "ep-a".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            confirmed,
+            HomeProjectRequestResponse::DirectRouted {
+                ref project_id,
+                ref session_id,
+                ..
+            } if project_id == "p-a" && session_id == "sess-pm-a"
+        ));
 
         server.await.unwrap();
     }
