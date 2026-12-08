@@ -1592,7 +1592,9 @@ async fn handle_tool_call(
         })
         .await
         .map(McpToolOutput::structured),
-        "desk.bots.list" => run_db(ctx.db, |db| Ok(json!({ "bots": db.list_bots()? })))
+        "desk.bots.list" => run_db(ctx.db, |db| {
+            Ok(json!({ "bots": crate::routes_batch3::bots_platform::with_effective_write_scopes(db, db.list_bots()?)? }))
+        })
             .await
             .map(McpToolOutput::structured),
         "desk.bots.estop" => match parse_optional_estop_flag(&args) {

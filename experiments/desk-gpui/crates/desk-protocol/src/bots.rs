@@ -40,13 +40,13 @@ fn deserialize_effective_write_scope<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    let raw = Option::<Value>::deserialize(deserializer)?;
-    Ok(raw.map(|value| {
-        match serde_json::from_value::<af_protocol::bots::BotEffectiveWriteScope>(value.clone()) {
+    let value = Value::deserialize(deserializer)?;
+    Ok(Some(
+        match af_protocol::bots::BotEffectiveWriteScope::deserialize(&value) {
             Ok(known) => EffectiveWriteScopeView::Known(known),
             Err(_) => EffectiveWriteScopeView::Unrecognized(value),
-        }
-    }))
+        },
+    ))
 }
 
 /// Global Bot Workspace runtime status from `GET /api/bots/status` and `POST /api/bots/estop`.
@@ -3756,7 +3756,10 @@ mod tests {
             })))
         );
         assert_eq!(by_id("missing").effective_write_scope, None);
-        assert_eq!(by_id("null-scope").effective_write_scope, None);
+        assert_eq!(
+            by_id("null-scope").effective_write_scope,
+            Some(EffectiveWriteScopeView::Unrecognized(Value::Null))
+        );
 
         let detail: BotDetail = serde_json::from_value(serde_json::json!({
             "bot": { "botId": "d" },

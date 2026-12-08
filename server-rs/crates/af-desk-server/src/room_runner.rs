@@ -1732,16 +1732,14 @@ async fn run_room_cli_pass(
     params: &RoomCliRunParams<'_>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> TurnExecutionResult {
-    let effective_permission =
+    let turn =
         crate::providers::resolve_bot_turn_permission(crate::providers::BotTurnPermissionInput {
             profile: params.tool_profile,
             write_mode: params.write_mode,
             context: params.turn_context,
-        })
-        .permission;
-    if let Err(err) =
-        crate::providers::ensure_provider_supports_permission(params.provider, effective_permission)
-    {
+        });
+    let effective_permission = turn.permission;
+    if let Err(err) = crate::providers::ensure_provider_supports_bot_turn(params.provider, &turn) {
         return TurnExecutionResult::Failed(BotTurnFailure {
             error: CliTurnError::new(err.code(), err.message()),
             provider: Some(params.provider.id().to_string()),
@@ -2380,10 +2378,17 @@ async fn execute_single_room_bot_cli(
                 mode_contract,
                 tools_guidance: tools_guidance.as_deref(),
             });
-            let single_perm = crate::providers::resolve_bot_turn_permission(crate::providers::BotTurnPermissionInput { profile: tool_profile, write_mode, context: BotTurnContext::Room {
-                    targeted_single: effective_targeted_single,
-                    is_deep_drill: false,
-                } }).permission;
+            let single_perm = crate::providers::resolve_bot_turn_permission(
+                crate::providers::BotTurnPermissionInput {
+                    profile: tool_profile,
+                    write_mode,
+                    context: BotTurnContext::Room {
+                        targeted_single: effective_targeted_single,
+                        is_deep_drill: false,
+                    },
+                },
+            )
+            .permission;
             if single_perm.policy()
                 == crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
             {

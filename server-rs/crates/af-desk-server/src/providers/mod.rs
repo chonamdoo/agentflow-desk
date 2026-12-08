@@ -1857,86 +1857,88 @@ mod tests {
     }
 
     #[test]
-    fn resolve_bot_turn_permission_keeps_table_and_derives_write_scope() {
+    fn resolve_bot_turn_permission_direct_context_scope_table() {
         use af_protocol::bots::{BotDirectWriteScope, BotWriteScopeReason};
+        let read_only = BotDirectWriteScope::ReadOnly {
+            reason: BotWriteScopeReason::AsConfigured,
+        };
+        for profile in [
+            ToolProfile::NoTools,
+            ToolProfile::ReadOnlyExplorer,
+            ToolProfile::WriteWorker,
+        ] {
+            let ro = resolve_bot_turn_permission(BotTurnPermissionInput {
+                profile,
+                write_mode: BotWriteMode::ReadOnly,
+                context: BotTurnContext::Direct,
+            });
+            assert_eq!(ro.permission.policy(), TurnPermissionPolicy::ReadOnly);
+            assert_eq!(ro.write_scope, read_only, "{profile:?}");
+
+            let ww = resolve_bot_turn_permission(BotTurnPermissionInput {
+                profile,
+                write_mode: BotWriteMode::WorkspaceWrite,
+                context: BotTurnContext::Direct,
+            });
+            assert_eq!(
+                ww.permission.policy(),
+                TurnPermissionPolicy::BotWorkspaceWrite
+            );
+            assert_eq!(ww.permission.profile(), ToolProfile::WriteWorker);
+            assert_eq!(ww.write_scope, BotDirectWriteScope::WorkspaceWrite);
+        }
+    }
+
+    #[test]
+    fn resolve_bot_turn_permission_keeps_non_direct_contexts_fail_closed() {
         let writable_session = ResolvedPermission::from_parts(
             ToolProfile::WriteWorker,
             TurnPermissionPolicy::WorkspaceAutoEdit,
             false,
         );
-        let contexts = [
-            BotTurnContext::Direct,
-            BotTurnContext::Session {
+        let writable = |context| {
+            resolve_bot_turn_permission(BotTurnPermissionInput {
+                profile: ToolProfile::ReadOnlyExplorer,
+                write_mode: BotWriteMode::WorkspaceWrite,
+                context,
+            })
+            .permission
+            .policy()
+        };
+        assert_eq!(
+            writable(BotTurnContext::Session {
                 session_permission: writable_session,
-                plan_mode: false,
-            },
+                plan_mode: false
+            }),
+            TurnPermissionPolicy::BotWorkspaceWrite
+        );
+        assert_eq!(
+            writable(BotTurnContext::Room {
+                targeted_single: true,
+                is_deep_drill: false
+            }),
+            TurnPermissionPolicy::BotWorkspaceWrite
+        );
+        for context in [
+            BotTurnContext::Routine,
+            BotTurnContext::DeepDrillPass1,
+            BotTurnContext::DeepDrillPass2,
+            BotTurnContext::Subagent,
             BotTurnContext::Session {
                 session_permission: writable_session,
                 plan_mode: true,
             },
             BotTurnContext::Room {
                 targeted_single: true,
-                is_deep_drill: false,
+                is_deep_drill: true,
             },
-            BotTurnContext::Room {
-                targeted_single: false,
-                is_deep_drill: false,
-            },
-            BotTurnContext::Routine,
-            BotTurnContext::DeepDrillPass1,
-            BotTurnContext::DeepDrillPass2,
-            BotTurnContext::Subagent,
-        ];
-        for profile in [
-            ToolProfile::NoTools,
-            ToolProfile::ReadOnlyExplorer,
-            ToolProfile::WriteWorker,
         ] {
-            for write_mode in [BotWriteMode::ReadOnly, BotWriteMode::WorkspaceWrite] {
-                for context in contexts {
-                    let resolved = resolve_bot_turn_permission(BotTurnPermissionInput {
-                        profile,
-                        write_mode,
-                        context,
-                    });
-                    assert_eq!(
-                        resolved.permission,
-                        ResolvedPermission::for_bot_turn(profile, write_mode, context),
-                        "{profile:?} {write_mode:?} {context:?}"
-                    );
-                    let expected = if resolved.permission.policy()
-                        == TurnPermissionPolicy::BotWorkspaceWrite
-                    {
-                        BotDirectWriteScope::WorkspaceWrite
-                    } else {
-                        BotDirectWriteScope::ReadOnly {
-                            reason: BotWriteScopeReason::AsConfigured,
-                        }
-                    };
-                    assert_eq!(resolved.write_scope, expected);
-                }
-            }
+            assert_eq!(
+                writable(context),
+                TurnPermissionPolicy::ReadOnly,
+                "{context:?}"
+            );
         }
-        let direct_write = resolve_bot_turn_permission(BotTurnPermissionInput {
-            profile: ToolProfile::NoTools,
-            write_mode: BotWriteMode::WorkspaceWrite,
-            context: BotTurnContext::Direct,
-        });
-        assert_eq!(
-            direct_write.write_scope,
-            BotDirectWriteScope::WorkspaceWrite
-        );
-        let routine_write = resolve_bot_turn_permission(BotTurnPermissionInput {
-            profile: ToolProfile::WriteWorker,
-            write_mode: BotWriteMode::WorkspaceWrite,
-            context: BotTurnContext::Routine,
-        });
-        assert_eq!(
-            routine_write.write_scope,
-            BotDirectWriteScope::ReadOnly {
-                reason: BotWriteScopeReason::AsConfigured
-            }
-        );
     }
 
     #[test]

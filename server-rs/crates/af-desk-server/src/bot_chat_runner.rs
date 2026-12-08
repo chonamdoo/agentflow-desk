@@ -7,8 +7,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use af_desk_db::read_bots::{
-    BotSubagentSpec, REWRITE_AND_EXECUTE, SINGLE_PASS, SUBAGENT_MAX_SLOTS, SUBAGENT_MODE_AUTO,
-    SUBAGENT_MODE_MANUAL, SUBAGENT_MODE_OFF,
+    BotProviderPreference, BotSubagentSpec, REWRITE_AND_EXECUTE, SINGLE_PASS, SUBAGENT_MAX_SLOTS,
+    SUBAGENT_MODE_AUTO, SUBAGENT_MODE_MANUAL, SUBAGENT_MODE_OFF,
 };
 use af_desk_db::write_sessions::ChatTurnModel;
 use af_desk_db::{
@@ -861,6 +861,14 @@ pub fn resolve_bot_provider(
         .data_dir()
         .map(read_disabled_providers)
         .unwrap_or_default();
+    resolve_bot_provider_with(db, pref, &disabled)
+}
+
+pub fn resolve_bot_provider_with(
+    db: &DeskDb,
+    pref: BotProviderPreference,
+    disabled: &[String],
+) -> Result<(String, Option<String>, Option<String>), DbError> {
     let requested = pref
         .harness
         .as_deref()
@@ -870,7 +878,7 @@ pub fn resolve_bot_provider(
     if let Some(provider) = requested
         .as_deref()
         .and_then(|raw| SupportedProvider::from_id(raw).ok())
-        && !is_provider_disabled(provider.id(), &disabled)
+        && !is_provider_disabled(provider.id(), disabled)
     {
         return Ok((provider.id().to_owned(), pref.model, pref.account_id));
     }
@@ -880,12 +888,12 @@ pub fn resolve_bot_provider(
         && let Some(kind) = acct.get("providerKind").and_then(Value::as_str)
         && let Ok(provider) =
             SupportedProvider::from_id(normalize_provider_id(&kind.trim().to_ascii_lowercase()))
-        && !is_provider_disabled(provider.id(), &disabled)
+        && !is_provider_disabled(provider.id(), disabled)
     {
         return Ok((provider.id().to_owned(), pref.model, Some(aid.clone())));
     }
     let fallback_order = SupportedProvider::auto_fallback_ids();
-    let fallback = resolve_enabled_provider(None, &disabled, &fallback_order)?;
+    let fallback = resolve_enabled_provider(None, disabled, &fallback_order)?;
     let model = if requested.is_none() {
         pref.model
     } else {
@@ -907,6 +915,47 @@ pub fn bot_turn_context_for_direct_body(bot: &Value, body: &Value) -> BotTurnCon
     }
 }
 
+pub struct BotTurnGate {
+    pub turn: crate::providers::BotTurnPermission,
+    pub blocked_by: Option<af_protocol::capabilities::CapabilityId>,
+}
+
+pub fn gate_bot_turn(
+    bot: &Value,
+    provider_id: Option<&str>,
+    context: BotTurnContext,
+) -> Result<BotTurnGate, DbError> {
+    let turn =
+        crate::providers::resolve_bot_turn_permission(crate::providers::BotTurnPermissionInput {
+            profile: tool_profile_for_bot(bot),
+            write_mode: BotWriteMode::from_bot(bot),
+            context,
+        });
+    let Some(Ok(provider)) = provider_id.map(SupportedProvider::from_id) else {
+        return Ok(BotTurnGate {
+            turn,
+            blocked_by: None,
+        });
+    };
+    let blocked_by = match crate::providers::ensure_provider_supports_bot_turn(provider, &turn) {
+        Ok(()) => None,
+        Err(crate::providers::ProviderError::CapabilityUnavailable { capability, .. }) => {
+            Some(capability)
+        }
+        Err(
+            err @ (crate::providers::ProviderError::Unsupported { .. }
+            | crate::providers::ProviderError::SessionNotFound { .. }
+            | crate::providers::ProviderError::IsolationRejected { .. }),
+        ) => {
+            return Err(DbError::Conflict {
+                code: err.code(),
+                message: err.message(),
+            });
+        }
+    };
+    Ok(BotTurnGate { turn, blocked_by })
+}
+
 fn bot_agy_read_only_violation_for_bot(
     db: &DeskDb,
     bot: &Value,
@@ -918,17 +967,9 @@ fn bot_agy_read_only_violation_for_bot(
         Some(p) => p.to_string(),
         None => resolve_bot_provider(db, bid)?.0,
     };
-    let Ok(provider) = SupportedProvider::from_id(&provider_id) else {
-        return Ok(false);
-    };
-    let permission =
-        crate::providers::resolve_bot_turn_permission(crate::providers::BotTurnPermissionInput {
-            profile: tool_profile_for_bot(bot),
-            write_mode: BotWriteMode::from_bot(bot),
-            context,
-        })
-        .permission;
-    Ok(crate::providers::ensure_provider_supports_permission(provider, permission).is_err())
+    Ok(gate_bot_turn(bot, Some(&provider_id), context)?
+        .blocked_by
+        .is_some())
 }
 
 pub fn bot_agy_read_only_violation(
@@ -2300,19 +2341,15 @@ impl BotCliTurn {
     ) -> Result<Self, CliTurnError> {
         let cli = match SupportedProvider::from_id(&spec.provider) {
             Ok(provider) => {
-                let effective_permission = crate::providers::resolve_bot_turn_permission(
+                let turn = crate::providers::resolve_bot_turn_permission(
                     crate::providers::BotTurnPermissionInput {
                         profile: tool_profile_for_bot(spec.bot),
                         write_mode: BotWriteMode::from_bot(spec.bot),
                         context: spec.bot_turn_context,
                     },
-                )
-                .permission;
-                crate::providers::ensure_provider_supports_permission(
-                    provider,
-                    effective_permission,
-                )
-                .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
+                );
+                crate::providers::ensure_provider_supports_bot_turn(provider, &turn)
+                    .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
                 ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, spec.cwd)?
             }
             Err(_) => {
@@ -2760,19 +2797,16 @@ impl BotCliTurn {
                 }
             }
         }
-        let effective_permission = crate::providers::resolve_bot_turn_permission(
+        let turn = crate::providers::resolve_bot_turn_permission(
             crate::providers::BotTurnPermissionInput {
                 profile: tool_profile,
                 write_mode: self.write_mode,
                 context: pass.pass_context,
             },
-        )
-        .permission;
+        );
+        let effective_permission = turn.permission;
         if let Ok(provider) = SupportedProvider::from_id(&self.provider)
-            && let Err(err) = crate::providers::ensure_provider_supports_permission(
-                provider,
-                effective_permission,
-            )
+            && let Err(err) = crate::providers::ensure_provider_supports_bot_turn(provider, &turn)
         {
             return Err((
                 CliTurnError::new(err.code(), err.message()),
@@ -3809,15 +3843,14 @@ impl SubagentPoolResolution {
         let Ok(provider) = SupportedProvider::from_id(&candidate.harness) else {
             return true;
         };
-        let permission = crate::providers::resolve_bot_turn_permission(
+        let turn = crate::providers::resolve_bot_turn_permission(
             crate::providers::BotTurnPermissionInput {
                 profile: tool_profile_for_bot(bot),
                 write_mode: BotWriteMode::from_bot(bot),
                 context: pass_context,
             },
-        )
-        .permission;
-        crate::providers::ensure_provider_supports_permission(provider, permission).is_ok()
+        );
+        crate::providers::ensure_provider_supports_bot_turn(provider, &turn).is_ok()
     }
 
     fn eligible_candidates_for_turn(

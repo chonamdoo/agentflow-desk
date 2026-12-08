@@ -1790,48 +1790,77 @@ pub(crate) fn room_runner_runtime(ctx: &Batch3Context<'_>) -> RoomRunnerRuntime 
 
 fn effective_write_scope_for_bot(
     db: &af_desk_db::DeskDb,
+    disabled: &[String],
     bot: &Value,
-) -> af_protocol::bots::BotEffectiveWriteScope {
-    use crate::providers::{
-        BotTurnContext, BotTurnPermissionInput, BotWriteMode, ProviderError, SupportedProvider,
-        ensure_provider_supports_bot_turn, resolve_bot_turn_permission,
+) -> Result<af_protocol::bots::BotEffectiveWriteScope, af_desk_db::DbError> {
+    let context = crate::bot_chat_runner::bot_turn_context_for_direct_body(bot, &Value::Null);
+    let preference = bot
+        .get("providerPreference")
+        .and_then(|raw| {
+            <Option<af_desk_db::read_bots::BotProviderPreference> as Deserialize>::deserialize(raw)
+                .ok()
+        })
+        .flatten()
+        .unwrap_or_default();
+    let provider_id =
+        match crate::bot_chat_runner::resolve_bot_provider_with(db, preference, disabled) {
+            Ok((id, _, _)) => Some(id),
+            Err(af_desk_db::DbError::Conflict {
+                code: "provider_disabled",
+                ..
+            }) => None,
+            Err(err) => return Err(err),
+        };
+    let gate = crate::bot_chat_runner::gate_bot_turn(bot, provider_id.as_deref(), context)?;
+    let direct = match gate.blocked_by {
+        Some(capability) => af_protocol::bots::BotDirectWriteScope::unavailable(
+            af_protocol::bots::BotWriteScopeReason::AsConfigured,
+            capability,
+        ),
+        None => gate.turn.write_scope,
     };
-    let turn = resolve_bot_turn_permission(BotTurnPermissionInput {
-        profile: crate::bot_chat_runner::tool_profile_for_bot(bot),
-        write_mode: BotWriteMode::from_bot(bot),
-        context: BotTurnContext::Direct,
-    });
-    let bot_id = bot.get("botId").and_then(Value::as_str).unwrap_or_default();
-    let provider = crate::bot_chat_runner::resolve_bot_provider(db, bot_id)
-        .ok()
-        .and_then(|(id, _, _)| SupportedProvider::from_id(&id).ok());
-    let direct = match provider.map(|p| ensure_provider_supports_bot_turn(p, &turn)) {
-        Some(Err(ProviderError::CapabilityUnavailable { capability, .. })) => {
-            af_protocol::bots::BotDirectWriteScope::unavailable(
-                af_protocol::bots::BotWriteScopeReason::AsConfigured,
-                capability,
-            )
-        }
-        _ => turn.write_scope,
-    };
-    af_protocol::bots::BotEffectiveWriteScope { direct }
+    Ok(af_protocol::bots::BotEffectiveWriteScope { direct })
 }
 
-fn with_effective_write_scope(db: &af_desk_db::DeskDb, mut bot: Value) -> Value {
-    let scope = effective_write_scope_for_bot(db, &bot);
+fn disabled_providers_for(db: &af_desk_db::DeskDb) -> Vec<String> {
+    db.data_dir()
+        .map(af_desk_db::settings::read_disabled_providers)
+        .unwrap_or_default()
+}
+
+fn attach_effective_write_scope_with(
+    db: &af_desk_db::DeskDb,
+    disabled: &[String],
+    bot: &mut Value,
+) -> Result<(), af_desk_db::DbError> {
+    let scope = effective_write_scope_for_bot(db, disabled, bot)?;
+    let value = serde_json::to_value(scope).map_err(|err| af_desk_db::DbError::InvalidInput {
+        code: "internal_error",
+        message: format!("effectiveWriteScope serialization failed: {err}"),
+    })?;
     if let Some(obj) = bot.as_object_mut() {
-        obj.insert(
-            "effectiveWriteScope".to_string(),
-            serde_json::to_value(scope).unwrap_or(Value::Null),
-        );
+        obj.insert("effectiveWriteScope".to_string(), value);
     }
-    bot
+    Ok(())
 }
 
-fn with_effective_write_scopes(db: &af_desk_db::DeskDb, bots: Vec<Value>) -> Vec<Value> {
-    bots.into_iter()
-        .map(|bot| with_effective_write_scope(db, bot))
-        .collect()
+pub(crate) fn with_effective_write_scope(
+    db: &af_desk_db::DeskDb,
+    mut bot: Value,
+) -> Result<Value, af_desk_db::DbError> {
+    attach_effective_write_scope_with(db, &disabled_providers_for(db), &mut bot)?;
+    Ok(bot)
+}
+
+pub(crate) fn with_effective_write_scopes(
+    db: &af_desk_db::DeskDb,
+    mut bots: Vec<Value>,
+) -> Result<Vec<Value>, af_desk_db::DbError> {
+    let disabled = disabled_providers_for(db);
+    for bot in &mut bots {
+        attach_effective_write_scope_with(db, &disabled, bot)?;
+    }
+    Ok(bots)
 }
 
 async fn check_bot_agy_read_only(
@@ -3708,7 +3737,7 @@ pub async fn handle(
     if sub.is_empty() || sub == "/" {
         if *method == Method::GET {
             let res = run_db(ctx.db, |db| {
-                Ok(with_effective_write_scopes(db, db.list_bots()?))
+                with_effective_write_scopes(db, db.list_bots()?)
             })
             .await;
             return Some(match res {
@@ -3744,7 +3773,7 @@ pub async fn handle(
                         eprintln!("Default skill auto-equip warning for bot {bot_id}: {err}");
                     }
                 }
-                Ok(with_effective_write_scope(db, bot))
+                with_effective_write_scope(db, bot)
             })
             .await;
             return Some(match res {
@@ -3878,7 +3907,7 @@ pub async fn handle(
         }
         (&Method::GET, "/board") => {
             let res = run_db(ctx.db, |db| {
-                let bots = with_effective_write_scopes(db, db.list_bots()?);
+                let bots = with_effective_write_scopes(db, db.list_bots()?)?;
                 let approvals = db.list_bot_approvals(None)?;
                 Ok(json!({ "items": bots, "bots": bots, "approvals": approvals }))
             })
@@ -4220,7 +4249,7 @@ pub async fn handle(
                 if let Some(obj) = payload.as_object_mut()
                     && let Some(bot) = obj.remove("bot")
                 {
-                    let bot = with_effective_write_scope(db, bot);
+                    let bot = with_effective_write_scope(db, bot)?;
                     obj.insert(
                         "effectiveWriteScope".to_string(),
                         bot["effectiveWriteScope"].clone(),
@@ -4271,10 +4300,7 @@ pub async fn handle(
                 Err(r) => return Some(*r),
             };
             let res = run_db(ctx.db, move |db| {
-                Ok(with_effective_write_scope(
-                    db,
-                    db.update_bot(&bot_id, &body)?,
-                ))
+                with_effective_write_scope(db, db.update_bot(&bot_id, &body)?)
             })
             .await;
             return Some(match res {
@@ -4289,7 +4315,7 @@ pub async fn handle(
         }
         if *method == Method::DELETE {
             let res = run_db(ctx.db, move |db| {
-                Ok(with_effective_write_scope(db, db.archive_bot(&bot_id)?))
+                with_effective_write_scope(db, db.archive_bot(&bot_id)?)
             })
             .await;
             return Some(match res {
@@ -5264,7 +5290,7 @@ async fn handle_bot_subroute(
         }
         let res = run_db(ctx.db, move |db| {
             let bot = db.switch_bot_binding(&bot_id, &binding_id, expected_gen)?;
-            Ok(with_effective_write_scope(db, bot))
+            with_effective_write_scope(db, bot)
         })
         .await;
         return Some(match res {
