@@ -754,10 +754,15 @@ fn path_has_protected_component(target: &Path, base_cwd: &Path) -> bool {
     } else {
         base_cwd.join(target)
     };
-    if touches_protected(&literal, base_cwd) {
+    let canon_base = std::fs::canonicalize(base_cwd).ok();
+    if touches_protected(&literal, base_cwd)
+        || canon_base
+            .as_deref()
+            .is_some_and(|root| touches_protected(&literal, root))
+    {
         return true;
     }
-    let Ok(canon_base) = std::fs::canonicalize(base_cwd) else {
+    let Some(canon_base) = canon_base else {
         return false;
     };
     resolve_path_for_containment(target, base_cwd)
@@ -7365,6 +7370,60 @@ done
         }));
         assert!(!caps_no.can_image_prompt);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bot_workspace_write_protected_names_hold_for_canonical_absolute_targets() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .expect("temp")
+            .join(format!("agy-bww-literal-{}", uuid::Uuid::new_v4()));
+        let real = root.join("real_ws");
+        let meta = real.join("gitmeta");
+        std::fs::create_dir_all(real.join("src")).expect("real ws");
+        std::fs::create_dir_all(meta.join("hooks")).expect("meta");
+        std::os::unix::fs::symlink(&meta, real.join(".git")).expect(".git symlink");
+        let link = root.join("link_ws");
+        std::os::unix::fs::symlink(&real, &link).expect("workspace symlink");
+
+        let options = json!([
+            { "optionId": "allow", "kind": "allow_once" },
+            { "optionId": "reject", "kind": "reject_once" }
+        ]);
+        let outcome = |base: &Path, target: &Path| -> String {
+            let req = json!({
+                "toolCall": {
+                    "toolCallId": "tc-literal",
+                    "kind": "edit",
+                    "rawInput": { "path": target.display().to_string() }
+                },
+                "options": options
+            });
+            permission_outcome_for_policy_with_context(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::BotWorkspaceWrite,
+                &req,
+                Some(base),
+                &[],
+                false,
+                false,
+            )["optionId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+
+        assert_eq!(
+            outcome(&link, &real.join(".git/hooks/x")),
+            "reject",
+            "canonical-absolute target whose .git entry resolves to another name"
+        );
+        assert_eq!(
+            outcome(&real, &real.join("src/app.rs")),
+            "allow",
+            "ordinary file stays writable"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

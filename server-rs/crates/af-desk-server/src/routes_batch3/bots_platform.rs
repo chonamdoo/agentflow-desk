@@ -1808,13 +1808,11 @@ async fn check_bot_agy_read_only(
     })
     .await
     {
-        Ok(Some(err)) => Err(
-            crate::providers::agy_read_only_unavailable_response_with_message(
-                &err.message(),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
-        ),
+        Ok(Some(err)) => Err(crate::providers::capability_error_response(
+            &err,
+            ctx.csp_host,
+            ctx.skip_csp,
+        )),
         Ok(None) => Ok(()),
         Err(err) => Err(db_error_response(err, b1)),
     }
@@ -4926,13 +4924,11 @@ async fn handle_bot_subroute(
             .await
             {
                 Ok(Some(err)) => {
-                    return Some(
-                        crate::providers::agy_read_only_unavailable_response_with_message(
-                            &err.message(),
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ),
-                    );
+                    return Some(crate::providers::capability_error_response(
+                        &err,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
                 }
                 Ok(None) => {}
                 Err(err) => return Some(db_error_response(err, &b1)),

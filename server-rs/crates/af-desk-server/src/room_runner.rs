@@ -2292,7 +2292,7 @@ async fn execute_single_room_bot_cli(
             });
         }
     };
-    let room_cwd_kind = crate::workspace_isolation::classify_bot_cwd(&room_cwd);
+    let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(&room_cwd);
     let cli = match ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, &room_cwd) {
         Ok(cli) => cli,
         Err(err) => {
@@ -2934,7 +2934,7 @@ async fn run_room_deep_drill_entry_pass1(
             tokens_used: 0,
         };
     };
-    let room_cwd_kind = crate::workspace_isolation::classify_bot_cwd(&room_cwd);
+    let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(&room_cwd);
     let Ok(cli) = ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, &room_cwd)
     else {
         return DeepDrillEntryOutcome::Completed {
@@ -4665,7 +4665,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_room_cli_pass_refuses_read_only_unsupported_provider_in_a_repository_cwd() {
+    async fn repo_cwd_room_pass_refuses_read_only_unsupported_provider() {
         let dir = std::env::temp_dir().join(format!("room-repo-cwd-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();

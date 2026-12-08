@@ -5519,7 +5519,7 @@ async fn run_session_bot_handoff(
         .await
         .map_err(|(code, message)| CliTurnError::new(code, message))?;
     let cwd = PathBuf::from(&cwd_str);
-    let cwd_kind = crate::workspace_isolation::classify_bot_cwd(&cwd);
+    let cwd_kind = crate::workspace_isolation::classify_executed_cwd(&cwd);
     let bot_effective_permission =
         crate::providers::resolve_bot_turn_permission(crate::providers::BotTurnPermissionInput {
             profile: crate::bot_chat_runner::tool_profile_for_bot(bot),

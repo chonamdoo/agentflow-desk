@@ -342,19 +342,47 @@ fn classify_cwd_path(cwd: &Path) -> BotCwdKind {
     kind
 }
 
+fn canonicalize_existing_prefix(path: &Path) -> std::io::Result<PathBuf> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path;
+    loop {
+        match fs::canonicalize(current) {
+            Ok(mut resolved) => {
+                resolved.extend(tail.iter().rev());
+                return Ok(resolved);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(parent), Some(name)) = (current.parent(), current.file_name()) else {
+                    return Err(err);
+                };
+                tail.push(name.to_os_string());
+                current = parent;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 pub fn classify_bot_cwd(cwd: &Path) -> BotCwdKind {
     let literal = classify_cwd_path(cwd);
     if literal == BotCwdKind::RepoTree {
         return literal;
     }
-    let Ok(canonical) = fs::canonicalize(cwd) else {
-        return literal;
+    let Ok(canonical) = canonicalize_existing_prefix(cwd) else {
+        return BotCwdKind::Unverified;
     };
     match classify_cwd_path(&canonical) {
         BotCwdKind::RepoTree => BotCwdKind::RepoTree,
         BotCwdKind::Isolated => literal,
         BotCwdKind::Unverified => BotCwdKind::Unverified,
     }
+}
+
+pub fn classify_executed_cwd(cwd: &Path) -> BotCwdKind {
+    if !cwd.is_dir() {
+        return BotCwdKind::Unverified;
+    }
+    classify_bot_cwd(cwd)
 }
 
 fn get_or_insert_workspace_lock(cwd: &Path) -> Arc<AsyncMutex<()>> {
@@ -1058,11 +1086,51 @@ mod tests {
         let base = kind_fixture("plain");
         let plain = base.join("bots/bot-1");
         fs::create_dir_all(&plain).expect("plain");
-        assert_eq!(classify_bot_cwd(&plain), BotCwdKind::Isolated);
+        assert_eq!(
+            classify_bot_cwd(&plain),
+            BotCwdKind::Isolated,
+            "precondition failed: the temp dir sits inside a git work tree or carries .agent-flow; run with TMPDIR outside any repository"
+        );
         assert_eq!(
             classify_bot_cwd(&base.join("not-created-yet/bots/bot-2")),
             BotCwdKind::Isolated
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classify_bot_cwd_follows_a_missing_leaf_under_a_symlinked_repository_subdirectory() {
+        let base = kind_fixture("missing-leaf");
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join(".git/objects")).expect("repo");
+        fs::create_dir_all(repo.join("sub")).expect("sub");
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).expect("outside");
+        std::os::unix::fs::symlink(repo.join("sub"), outside.join("link")).expect("symlink");
+        assert_eq!(
+            classify_bot_cwd(&outside.join("link/not-created-yet")),
+            BotCwdKind::RepoTree
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn classify_executed_cwd_closes_on_missing_or_non_directory_cwd() {
+        let base = kind_fixture("executed");
+        assert_eq!(
+            classify_bot_cwd(&base),
+            BotCwdKind::Isolated,
+            "precondition failed: the temp dir sits inside a git work tree or carries .agent-flow; run with TMPDIR outside any repository"
+        );
+        assert_eq!(classify_executed_cwd(&base), BotCwdKind::Isolated);
+        assert_eq!(
+            classify_executed_cwd(&base.join("deleted-session-cwd")),
+            BotCwdKind::Unverified
+        );
+        let file = base.join("file");
+        fs::write(&file, "x").expect("file");
+        assert_eq!(classify_executed_cwd(&file), BotCwdKind::Unverified);
         let _ = fs::remove_dir_all(&base);
     }
 

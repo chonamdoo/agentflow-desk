@@ -148,8 +148,41 @@ pub type ReadOnlyLockState = (ReadOnlyLockSpec, crate::capability::State);
 
 pub fn read_only_lock_state(provider: SupportedProvider) -> Option<ReadOnlyLockState> {
     let spec = provider.descriptor().capabilities.read_only_lock?;
-    let row = crate::capability::rows().find(|row| row.capability == spec.capability)?;
-    Some((spec, (row.state)(&crate::capability::ProbeCtx::default())))
+    let row_state = crate::capability::rows()
+        .find(|row| row.capability == spec.capability)
+        .map(|row| (row.state)(&crate::capability::ProbeCtx::default()));
+    Some((spec, lock_state_for_row(row_state)))
+}
+
+pub fn lock_state_for_row(row_state: Option<crate::capability::State>) -> crate::capability::State {
+    row_state.unwrap_or(crate::capability::State::Unavailable(
+        crate::capability::Reason::Disabled,
+    ))
+}
+
+pub fn capability_error_response(
+    err: &ProviderError,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
+    match err {
+        ProviderError::CapabilityUnavailable {
+            capability,
+            reason,
+            message,
+        } => crate::capability::unavailable_response_with_message(
+            *capability,
+            *reason,
+            message,
+            csp_host,
+            skip_csp,
+        ),
+        ProviderError::Unsupported { .. }
+        | ProviderError::SessionNotFound { .. }
+        | ProviderError::IsolationRejected { .. } => {
+            agy_read_only_unavailable_response_with_message(&err.message(), csp_host, skip_csp)
+        }
+    }
 }
 
 pub fn read_only_lock_rejection(
@@ -2189,6 +2222,12 @@ mod tests {
             Some((spec, State::Unavailable(Reason::Disabled)))
         );
         assert_eq!(read_only_lock_state(SupportedProvider::Claude), None);
+        assert_eq!(
+            lock_state_for_row(None),
+            State::Unavailable(Reason::Disabled),
+            "a declared lock whose capability row is missing must reject"
+        );
+        assert_eq!(lock_state_for_row(Some(State::Available)), State::Available);
         assert_eq!(read_only_lock_state(SupportedProvider::Codex), None);
         assert!(ensure_provider_supports_permission(SupportedProvider::Agy, read_only).is_err());
         assert!(ensure_provider_supports_permission(SupportedProvider::Claude, read_only).is_ok());

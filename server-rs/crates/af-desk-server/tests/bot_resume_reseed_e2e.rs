@@ -2010,7 +2010,7 @@ fn assert_no_resume_leak(surface: &str, sentinel: &str) {
 }
 
 #[test]
-fn repo_tree_demotion_changes_the_binding_hash_so_a_write_bot_reseeds_once() {
+fn repo_tree_demotion_changes_the_binding_hash_input() {
     use af_desk_server::providers::{BotTurnContext, BotTurnPermissionInput, BotWriteMode};
     use af_desk_server::workspace_isolation::BotCwdKind;
 

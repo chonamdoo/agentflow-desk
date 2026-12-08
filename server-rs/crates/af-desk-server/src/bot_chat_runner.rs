@@ -51,7 +51,7 @@ use crate::session_runner::{
     persist_usage_snapshot, push_activity_event, resolve_agy_env_for_session,
 };
 use crate::turn_files::FileEvidence;
-use crate::workspace_isolation::{BotCwdKind, classify_bot_cwd};
+use crate::workspace_isolation::{BotCwdKind, classify_bot_cwd, classify_executed_cwd};
 
 #[path = "turn_order.rs"]
 pub mod turn_order;
@@ -2351,7 +2351,7 @@ impl BotCliTurn {
         runtime: &BotChatRuntime,
         spec: BotCliSpec<'_>,
     ) -> Result<Self, CliTurnError> {
-        let cwd_kind = classify_bot_cwd(spec.cwd);
+        let cwd_kind = classify_executed_cwd(spec.cwd);
         let cli = match SupportedProvider::from_id(&spec.provider) {
             Ok(provider) => {
                 let turn = crate::providers::resolve_bot_turn_permission(
@@ -5654,7 +5654,7 @@ async fn run_single_subagent_task(
                 let mut cursor =
                     pool.begin_failover(&used_provider, used_account.as_deref(), eff.as_deref());
                 let mut attempt_idx = 0usize;
-                let sub_cwd_kind = classify_bot_cwd(&cwd);
+                let sub_cwd_kind = classify_executed_cwd(&cwd);
                 for candidate in pool.eligible_candidates_for_turn(
                     &cursor,
                     &turn.bot,
