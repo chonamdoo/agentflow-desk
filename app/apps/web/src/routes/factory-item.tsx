@@ -33,6 +33,7 @@ import {
 } from "@/components/factory/meta";
 import { SpecApprovalCard } from "@/components/factory/spec-approval";
 import { SpotCheckSection } from "@/components/factory/spot-check-section";
+import { ItemStageDurationsSection } from "@/components/factory/stage-durations";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useFactoryItem } from "@/lib/factory";
 import { ago } from "@/lib/format";
@@ -340,6 +341,10 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
               )}
             </dl>
             <EarlierSessions item={item} />
+            <ItemStageDurationsSection
+              stageDurations={data.stageDurations ?? []}
+              totalDurationMs={data.totalDurationMs ?? null}
+            />
             <div className="space-y-1 border-t border-[var(--line)] pt-3 text-3xs text-fg4">
               <p>Found {ago(item.createdAt)}</p>
               {item.mergedAt && <p>Merged {ago(item.mergedAt)}</p>}

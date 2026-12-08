@@ -382,6 +382,23 @@ pub struct ScorecardParticipantRow {
 }
 
 /// Factory scorecard returned by `GET /api/projects/:id/factory/scorecard`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryScorecardStageDuration {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub stage: String,
+    #[serde(default)]
+    pub item_count: i64,
+    #[serde(default)]
+    pub total_duration_ms: i64,
+    #[serde(default)]
+    pub avg_duration_ms: i64,
+    #[serde(default)]
+    pub median_duration_ms: i64,
+    #[serde(default)]
+    pub max_duration_ms: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FactoryScorecard {
@@ -413,6 +430,8 @@ pub struct FactoryScorecard {
     pub builders: Vec<ScorecardParticipantRow>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub reviewers: Vec<ScorecardParticipantRow>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub stage_durations: Vec<FactoryScorecardStageDuration>,
 }
 
 /// Project vision document payload returned by `GET/PUT /api/projects/:id/vision`.

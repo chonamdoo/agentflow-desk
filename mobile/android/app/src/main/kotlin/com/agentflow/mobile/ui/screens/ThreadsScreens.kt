@@ -787,6 +787,7 @@ private fun BotThreadMessageList(
     var showCreateRoutineSheet by remember { mutableStateOf(false) }
     var editingRoutine by remember { mutableStateOf<BotRoutineSummary?>(null) }
     var deletingRoutine by remember { mutableStateOf<BotRoutineSummary?>(null) }
+    var pendingRunRoutine by remember { mutableStateOf<BotRoutineSummary?>(null) }
     ChatScreenList(
         conversationKey = bot?.botId,
         hasMessages = workingCard != null || timelineRows.isNotEmpty(),
@@ -1051,7 +1052,7 @@ private fun BotThreadMessageList(
                     canRunNow = canRunRoutineNow,
                     isBusy = routine.routineId in busyRoutineIds,
                     onToggle = { onToggleRoutinePaused(routine.routineId, !routine.paused) },
-                    onRunNow = { onRunRoutineNow(routine.routineId) },
+                    onRunNow = { pendingRunRoutine = routine },
                     onEdit = { editingRoutine = routine },
                     onDelete = { deletingRoutine = routine },
                 )
@@ -1208,6 +1209,16 @@ private fun BotThreadMessageList(
                     Text("취소", color = tokens.fg2)
                 }
             },
+        )
+    }
+    pendingRunRoutine?.let { target ->
+        RoutinePreRunNoticeDialog(
+            routine = target,
+            onConfirm = {
+                onRunRoutineNow(target.routineId)
+                pendingRunRoutine = null
+            },
+            onDismiss = { pendingRunRoutine = null },
         )
     }
 }

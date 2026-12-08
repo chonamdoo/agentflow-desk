@@ -6488,6 +6488,7 @@ fn measure_all_secondary_screens(
                     failed: 1,
                 }],
                 reviewers: Vec::new(),
+                stage_durations: Vec::new(),
             }),
             "# Goals\n- Keep GPUI layouts crisp",
             Some(IncidentsStoreResponse {
