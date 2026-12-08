@@ -450,6 +450,108 @@ fn vertical_slice_dod_blocks_unpaired_ui_and_route_prs_and_allows_exempt_or_jour
     );
 }
 
+const GPUI_UI_FILE: &str = "experiments/desk-gpui/crates/desk-gpui/src/composer_panel.rs";
+const GPUI_TESTS: &str = "experiments/desk-gpui/crates/desk-gpui/tests/";
+const GPUI_SPAWN_BODY: &str = "#[test]\nfn flow() {\n    let bin = std::env::var(\"AF_DESK_SERVER_BIN\").expect(\"bin\");\n    let mut child = std::process::Command::new(bin).spawn().expect(\"spawn\");\n    child.kill().expect(\"kill\");\n}\n";
+
+fn gpui_journey_passes(prefix: &str, base_files: &[(&str, &str)], files: &[(&str, &str)]) -> bool {
+    let repo = setup_base_repo(prefix);
+    let root = repo.path().to_str().expect("utf8");
+    if !base_files.is_empty() {
+        for (rel, body) in base_files {
+            repo.write(rel, body);
+        }
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "base journey files"]);
+    }
+    repo.git(&["checkout", "-b", "feat/gpui-case"]);
+    repo.write(
+        GPUI_UI_FILE,
+        "pub fn render_composer() -> &'static str { \"composer\" }\n",
+    );
+    for (rel, body) in files {
+        repo.write(rel, body);
+    }
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "case"]);
+    let out = run_cli(&["--repo-root", root, "--base", "main"]);
+    if out.status.success() {
+        return true;
+    }
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains(VERTICAL_SLICE_DOD_RULE));
+    false
+}
+
+#[test]
+fn gpui_ui_journey_requires_direct_child_named_file_with_server_token_and_spawn() {
+    let tests = |name: &str| format!("{GPUI_TESTS}{name}");
+
+    for (prefix, name, body) in [
+        (
+            "gpui-ok-rs",
+            "composer_real_server_journey.rs",
+            GPUI_SPAWN_BODY,
+        ),
+        (
+            "gpui-ok-token",
+            "composer_real_server_journey.rs",
+            "#[test]\nfn flow() {\n    let mut child = std::process::Command::new(\"af-desk-server\").spawn().expect(\"spawn\");\n    child.kill().expect(\"kill\");\n}\n",
+        ),
+        ("gpui-ok-journey", "composer_journey.rs", GPUI_SPAWN_BODY),
+        ("gpui-ok-e2e", "composer_e2e.rs", GPUI_SPAWN_BODY),
+    ] {
+        let path = tests(name);
+        assert!(
+            gpui_journey_passes(prefix, &[], &[(path.as_str(), body)]),
+            "{name} should qualify"
+        );
+    }
+
+    let layout = tests("settings_pane_layout.rs");
+    assert!(!gpui_journey_passes(
+        "gpui-bad-name",
+        &[],
+        &[(layout.as_str(), GPUI_SPAWN_BODY)]
+    ));
+
+    let nested = tests("support/real_server_helpers.rs");
+    assert!(!gpui_journey_passes(
+        "gpui-bad-nested",
+        &[],
+        &[(nested.as_str(), GPUI_SPAWN_BODY)]
+    ));
+
+    let no_spawn = tests("composer_real_server_journey.rs");
+    assert!(!gpui_journey_passes(
+        "gpui-bad-nospawn",
+        &[],
+        &[(
+            no_spawn.as_str(),
+            "#[test]\nfn flow() {\n    let bin = std::env::var(\"AF_DESK_SERVER_BIN\").expect(\"bin\");\n    let out = std::process::Command::new(bin).output().expect(\"run\");\n    assert!(out.status.success());\n}\n"
+        )]
+    ));
+
+    assert!(!gpui_journey_passes(
+        "gpui-bad-comment-token",
+        &[],
+        &[(
+            no_spawn.as_str(),
+            "// AF_DESK_SERVER_BIN af-desk-server\n#[test]\nfn flow() {\n    let mut child = std::process::Command::new(\"other\").spawn().expect(\"spawn\");\n    child.kill().expect(\"kill\");\n}\n"
+        )]
+    ));
+
+    let premocked = "#[test]\nfn flow() {\n    let _state = MockServerState::default();\n    let bin = std::env::var(\"AF_DESK_SERVER_BIN\").expect(\"bin\");\n    let mut child = std::process::Command::new(bin).spawn().expect(\"spawn\");\n    child.kill().expect(\"kill\");\n}\n";
+    assert!(!gpui_journey_passes(
+        "gpui-bad-premocked",
+        &[(no_spawn.as_str(), premocked)],
+        &[(
+            no_spawn.as_str(),
+            &format!("{premocked}fn extra() {{ assert_eq!(1, 1); }}\n")
+        )]
+    ));
+}
+
 #[test]
 fn class_ab_boundary_and_unship_trigger_on_class_b_additions() {
     let missing_trigger_diff = make_added_file_diff(

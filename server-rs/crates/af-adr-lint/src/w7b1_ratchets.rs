@@ -488,11 +488,7 @@ fn is_qualifying_journey_or_e2e(
     let is_gpui_real_e2e = path.starts_with("experiments/desk-gpui/crates/desk-protocol/tests/")
         && path.ends_with(".rs")
         && (path.contains("real_server_e2e") || path.contains("journey"));
-    let is_gpui_ui_real_server = path.starts_with("experiments/desk-gpui/crates/desk-gpui/tests/")
-        && path.ends_with(".rs")
-        && path.contains("real_server")
-        && content
-            .is_some_and(|c| c.contains("AF_DESK_SERVER_BIN") || c.contains("af-desk-server"));
+    let is_gpui_ui_real_server = is_gpui_ui_real_server_journey(path, content);
     let is_web_e2e =
         path.starts_with("app/apps/web/e2e/") && (path.ends_with(".ts") || path.ends_with(".tsx"));
     let is_mobile_e2e = (path.starts_with("mobile/android/") && path.contains("/e2e/"))
@@ -523,6 +519,26 @@ fn is_qualifying_journey_or_e2e(
         has_non_comment_code = true;
     }
     has_non_comment_code
+}
+
+fn is_gpui_ui_real_server_journey(path: &str, content: Option<&str>) -> bool {
+    let Some(name) = path.strip_prefix("experiments/desk-gpui/crates/desk-gpui/tests/") else {
+        return false;
+    };
+    if name.contains('/')
+        || !name.ends_with(".rs")
+        || !(name.contains("real_server") || name.contains("journey") || name.contains("e2e"))
+    {
+        return false;
+    }
+    let Some(src) = content else {
+        return false;
+    };
+    let code = lex_source(Language::Rust, src).code_only;
+    (code.contains("AF_DESK_SERVER_BIN") || code.contains("af-desk-server"))
+        && code.contains("Command::new")
+        && code.contains(".spawn(")
+        && !contains_mocked_own_server_marker(&code)
 }
 
 fn contains_mocked_own_server_marker(line: &str) -> bool {
