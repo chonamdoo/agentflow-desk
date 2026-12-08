@@ -1,7 +1,36 @@
-use super::{
-    Capability, Row, Verb, automations_power_gate, available, disabled, missing_dependency,
-    oncall_repro, qa_headless_browser, qa_ios_simulator_input, qa_mobile_tooling, route,
+use crate::providers::agy_sandbox_profile::{
+    AgyPmSandboxSupport, AgyPmSandboxUnsupportedReason, agy_pm_sandbox_effective_support,
 };
+
+use super::{
+    Capability, ProbeCtx, Reason, Row, State, Verb, automations_power_gate, available, disabled,
+    missing_dependency, oncall_repro, qa_headless_browser, qa_ios_simulator_input,
+    qa_mobile_tooling, route,
+};
+
+pub fn agy_pm_sandbox_capability_state_for(support: AgyPmSandboxSupport) -> State {
+    match support {
+        AgyPmSandboxSupport::Supported => State::Available,
+        AgyPmSandboxSupport::Unsupported(
+            AgyPmSandboxUnsupportedReason::OptInDisabled
+            | AgyPmSandboxUnsupportedReason::ClassBDisabled,
+        ) => State::Unavailable(Reason::Disabled),
+        AgyPmSandboxSupport::Unsupported(AgyPmSandboxUnsupportedReason::UnsupportedPlatform) => {
+            State::Unavailable(Reason::UnsupportedPlatform)
+        }
+        AgyPmSandboxSupport::Unsupported(AgyPmSandboxUnsupportedReason::SandboxExecMissing) => {
+            State::Unavailable(Reason::MissingDependency)
+        }
+    }
+}
+
+pub fn agy_pm_sandbox_capability_state() -> State {
+    agy_pm_sandbox_capability_state_for(agy_pm_sandbox_effective_support())
+}
+
+fn providers_agy_read_only(_: &ProbeCtx<'_>) -> State {
+    agy_pm_sandbox_capability_state()
+}
 
 pub(super) const ROWS: &[Row] = &[
     Row {
@@ -136,6 +165,97 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::ProvidersAgyReadOnly,
         routes: &[],
-        state: disabled,
+        state: providers_agy_read_only,
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agy_pm_sandbox_capability_state_maps_all_support_variants() {
+        assert_eq!(
+            agy_pm_sandbox_capability_state_for(AgyPmSandboxSupport::Supported),
+            State::Available
+        );
+        assert_eq!(
+            agy_pm_sandbox_capability_state_for(AgyPmSandboxSupport::Unsupported(
+                AgyPmSandboxUnsupportedReason::OptInDisabled
+            )),
+            State::Unavailable(Reason::Disabled)
+        );
+        assert_eq!(
+            agy_pm_sandbox_capability_state_for(AgyPmSandboxSupport::Unsupported(
+                AgyPmSandboxUnsupportedReason::ClassBDisabled
+            )),
+            State::Unavailable(Reason::Disabled)
+        );
+        assert_eq!(
+            agy_pm_sandbox_capability_state_for(AgyPmSandboxSupport::Unsupported(
+                AgyPmSandboxUnsupportedReason::UnsupportedPlatform
+            )),
+            State::Unavailable(Reason::UnsupportedPlatform)
+        );
+        assert_eq!(
+            agy_pm_sandbox_capability_state_for(AgyPmSandboxSupport::Unsupported(
+                AgyPmSandboxUnsupportedReason::SandboxExecMissing
+            )),
+            State::Unavailable(Reason::MissingDependency)
+        );
+        assert_eq!(
+            agy_pm_sandbox_capability_state(),
+            agy_pm_sandbox_capability_state_for(agy_pm_sandbox_effective_support())
+        );
+    }
+
+    #[test]
+    fn providers_agy_read_only_stays_fail_closed_without_opt_in_and_under_class_b_off() {
+        use crate::providers::agy_sandbox_profile::agy_pm_sandbox_effective_support_with;
+
+        assert_eq!(
+            agy_pm_sandbox_capability_state_for(agy_pm_sandbox_effective_support_with(
+                None,
+                AgyPmSandboxSupport::Supported
+            )),
+            State::Unavailable(Reason::Disabled)
+        );
+        assert_eq!(
+            agy_pm_sandbox_capability_state_for(agy_pm_sandbox_effective_support_with(
+                Some("0"),
+                AgyPmSandboxSupport::Supported
+            )),
+            State::Unavailable(Reason::Disabled)
+        );
+        assert_eq!(
+            agy_pm_sandbox_capability_state_for(agy_pm_sandbox_effective_support_with(
+                Some("1"),
+                AgyPmSandboxSupport::Supported
+            )),
+            State::Available
+        );
+        assert_eq!(
+            agy_pm_sandbox_capability_state_for(agy_pm_sandbox_effective_support_with(
+                Some("1"),
+                AgyPmSandboxSupport::Unsupported(AgyPmSandboxUnsupportedReason::ClassBDisabled)
+            )),
+            State::Unavailable(Reason::Disabled)
+        );
+        assert_eq!(
+            agy_pm_sandbox_capability_state_for(agy_pm_sandbox_effective_support_with(
+                Some("1"),
+                AgyPmSandboxSupport::Unsupported(
+                    AgyPmSandboxUnsupportedReason::UnsupportedPlatform
+                )
+            )),
+            State::Unavailable(Reason::UnsupportedPlatform)
+        );
+        assert_eq!(
+            agy_pm_sandbox_capability_state_for(agy_pm_sandbox_effective_support_with(
+                Some("1"),
+                AgyPmSandboxSupport::Unsupported(AgyPmSandboxUnsupportedReason::SandboxExecMissing)
+            )),
+            State::Unavailable(Reason::MissingDependency)
+        );
+    }
+}
