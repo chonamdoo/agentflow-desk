@@ -550,6 +550,32 @@ fn gpui_ui_journey_requires_direct_child_named_file_with_server_token_and_spawn(
             &format!("{premocked}fn extra() {{ assert_eq!(1, 1); }}\n")
         )]
     ));
+
+    let ignored = format!("#[ignore]\n{GPUI_SPAWN_BODY}");
+    assert!(!gpui_journey_passes(
+        "gpui-bad-preignored",
+        &[(no_spawn.as_str(), ignored.as_str())],
+        &[(
+            no_spawn.as_str(),
+            &format!("{ignored}fn extra() {{ assert_eq!(1, 1); }}\n")
+        )]
+    ));
+
+    assert!(!gpui_journey_passes(
+        "gpui-bad-thread-spawn",
+        &[],
+        &[(
+            no_spawn.as_str(),
+            "#[test]\nfn flow() {\n    let _bin = std::env::var(\"AF_DESK_SERVER_BIN\");\n    let h = std::thread::Builder::new().spawn(|| 1).expect(\"spawn\");\n    h.join().expect(\"join\");\n}\n"
+        )]
+    ));
+
+    let bare = tests("x_real_server.rs");
+    assert!(gpui_journey_passes(
+        "gpui-ok-bare-real-server",
+        &[],
+        &[(bare.as_str(), GPUI_SPAWN_BODY)]
+    ));
 }
 
 #[test]

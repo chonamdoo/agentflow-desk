@@ -366,7 +366,7 @@ pub fn check_vertical_slice_dod(
                 rule: VERTICAL_SLICE_DOD_RULE,
                 path: path.to_string(),
                 line,
-                message: "user-facing UI or route PR must include non-mocked af-journey-runner or e2e/ test coverage (ADR-0029 G4 / REVIEW.md §8)".to_string(),
+                message: "user-facing UI or route PR must include non-mocked af-journey-runner, e2e/, or desk-gpui/tests real-server journey (spawns af-desk-server) coverage (ADR-0029 G4 / REVIEW.md §8)".to_string(),
             });
         }
     }
@@ -539,6 +539,7 @@ fn is_gpui_ui_real_server_journey(path: &str, content: Option<&str>) -> bool {
         && code.contains("Command::new")
         && code.contains(".spawn(")
         && !contains_mocked_own_server_marker(&code)
+        && !is_skipped_test_marker(&code)
 }
 
 fn contains_mocked_own_server_marker(line: &str) -> bool {
