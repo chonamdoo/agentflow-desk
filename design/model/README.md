@@ -280,7 +280,7 @@ diff /tmp/dm.txt design/model/delegation_output.txt && echo SAME
 
 L1의 공정성 가정(명시): (1) 서버는 결국 살아 있고 estop은 결국 꺼진다. (2) `af` run은 결국 `LIVE`를 벗어난다. (3) `af` run이 끝나면 조건 1·2의 읽기는 결국 참 또는 영구 거짓으로 정해진다(모델은 완료 걸음에서 둘을 함께 고른다). (4) 소유자와 사용자의 조작은 모델이 기다림으로 보고 수렴 요구에서 뺀다.
 
-변이 23개(모두 지정한 성질의 반례를 낸다): `drop_cond_board`(V1), `drop_cond_run_done`(V1), `drop_cond_tamper`(T1), `done_without_run_done_hash`(V2), `approval_reuse`(A1, 같은 승인을 다른 소비자가 다시 소비), `skip_binding_check`(A1), `mismatch_unrecorded`(L1만), `mark_after_start`(P2·O2), `submit_without_approval`(A1), `submit_after_estop`(E1), `submit_without_host_id`(H1), `fail_claims_not_called`(O2), `no_request_id_persist`(P1), `fresh_request_id_on_retry`(S1), `reseal_terminal`(R2), `overwrite_terminal`(R1), `estop_aborts_af`(E2), `poll_ignores_estop`(E4), `poller_ignores_condition_false`(L1만), `separate_cas_and_persist`(L1만), `cancel_abort_unrecorded`(O1), `override_any_rule`(T1), `reuse_consumed_exception`(T1). E3은 변이가 아니라 계약 문구 그대로의 설정(estop 이력 비교 없음)이 반례를 낸다(아래). 출력 끝의 "성질별 반례가 나온 설정이 있는 성질: 16 / 16"이 모든 성질에 반례를 내는 설정이 하나 이상 있음을 검사한다.
+변이 23개(모두 지정한 성질의 반례를 낸다): `drop_cond_board`(V1), `drop_cond_run_done`(V1), `drop_cond_tamper`(T1), `done_without_run_done_hash`(V2), `approval_reuse`(A1, 두 번째 소비자가 통과하도록 CAS의 1회 소비 가드를 끔), `skip_binding_check`(A1), `mismatch_unrecorded`(L1만), `mark_after_start`(P2·O2), `submit_without_approval`(A1), `submit_after_estop`(E1), `submit_without_host_id`(H1), `fail_claims_not_called`(O2), `no_request_id_persist`(P1), `fresh_request_id_on_retry`(S1), `reseal_terminal`(R2), `overwrite_terminal`(R1), `estop_aborts_af`(E2), `poll_ignores_estop`(E4), `poller_ignores_condition_false`(L1만), `separate_cas_and_persist`(L1만), `cancel_abort_unrecorded`(O1), `override_any_rule`(T1), `reuse_consumed_exception`(T1). E3은 변이가 아니라 계약 문구 그대로의 설정(estop 이력 비교 없음)이 반례를 낸다(아래). 출력 끝의 "성질별 반례가 나온 설정이 있는 성질: 17 / 17"이 모든 성질에 반례를 내는 설정이 하나 이상 있음을 검사한다.
 
 **설계 발견(E3, design-change 에스컬레이션).** 계약 문구 그대로(`C:1362`는 "estop 깃발을 다시 확인", `C:1377`은 estop이 비종결 봇 run을 `ESTOPPED`로 보냄)의 설정에서 반례가 나온다: 승인 소비·영속 → estop 켬 → estop 끔 → `af start`. 깃발만 보면 이미 `ESTOPPED`가 된 봇 run의 위임이 estop이 풀린 뒤 제출된다. 모델의 설계 설정은 "승인 소비 뒤 estop이 켜진 적이 있으면(`estop_epoch`가 바뀌었으면) `af start`를 내지 않는다"를 더한 제안이고 반례 0이다. 계약은 바꾸지 않았다. 사람 결정 대기(2026-12-08).
 
@@ -308,9 +308,9 @@ L1의 공정성 가정(명시): (1) 서버는 결국 살아 있고 estop은 결�
 - 두 서버 프로세스의 동시 실행: `<home>/desk.server.lock`(`C:1388`)이 막는다. 이 모델의 범위 밖이다.
 - estop 재확인과 `af start` 호출 사이의 시간 창(둘을 한 걸음으로 봄): OS 프로세스 경계의 TOCTOU이고 현재 배정 없음.
 - 승인 만료(`expires_at`), `bot_runs` 상태 전이, `SUBMITTED`: 배정 없음.
-- `af start`의 `busy`·`on_hold`·`queued`는 "거절"과 "시간 초과" 둘로 묶었다. 구분은 WP-11의 가짜 `af` 사례가 본다.
+- `af start`의 `busy`·`on_hold`·`queued`는 "거절"과 "시간 초과" 둘로 묶었다. 구분은 WP-11의 가짜 `af` 사례(`busy`·`on_hold`·`queued`)가 본다.
 - 조건 1·2가 "영구 거짓"인지 "아직 아님"인지 가르는 규칙: 모델은 완료 걸음에서 둘을 고른다. 실제 판별 규칙(재시도 횟수·기한·읽기 오류 구분)은 WP-12가 정하고 시험한다.
-- 같은 승인을 둘 이상의 소비자가 동시에 소비하는 경쟁: 변이 `approval_reuse`는 다른 소비자의 두 번째 소비를 모델링한다. 실제 동시 실행의 직렬화는 SQLite 단일 쓰기 트랜잭션에 맡기고 WP-11의 시험이 본다.
+- 같은 승인을 둘 이상의 소비자가 동시에 소비하는 경쟁: 모델은 두 번째 소비자를 설계에도 두고 CAS의 1회 소비 가드를 통과시켜 본다(설계는 거절, 변이 `approval_reuse`는 가드를 꺼서 A1). 실제 동시 실행의 직렬화는 SQLite 단일 쓰기 트랜잭션에 맡기고 WP-11의 동시 이중 소비 시험이 본다.
 
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 

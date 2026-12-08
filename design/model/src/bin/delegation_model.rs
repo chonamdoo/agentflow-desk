@@ -398,14 +398,15 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
         }
     }
 
+    let once_guard = |ap: i32| ap == AP_APPROVED || (c.approval_reuse && ap == AP_CONSUMED);
     let cas_usable = if c.submit_without_approval {
         true
     } else {
-        s[AP] == AP_APPROVED && (s[BND] == 1 || c.skip_binding_check)
+        once_guard(s[AP]) && (s[BND] == 1 || c.skip_binding_check)
     };
     let split = c.separate_cas_and_persist;
 
-    if c.approval_reuse && up && s[ES] == 0 && s[AP] == AP_CONSUMED && s[AC] == 1 {
+    if up && s[ES] == 0 && s[AC] == 1 && s[DL] != D_NONE && once_guard(s[AP]) {
         let mut t = *s;
         t[AC] = 2;
         push(
@@ -806,7 +807,7 @@ fn main() -> ExitCode {
                 approval_reuse: true,
                 ..d()
             },
-            "approval_reuse 승인 CAS의 1회 소비 끔",
+            "approval_reuse 승인 CAS의 1회 소비 가드 끔(두 번째 소비자가 통과)",
             &["A1"],
             &[],
         ),

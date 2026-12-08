@@ -14,7 +14,7 @@ drop_cond_tamper 조건 3(변조 판정) 빠짐              상태     5300  �
 done_without_run_done_hash 해시 없이 종결 허용       상태     5480  전이     21758  반례: V2
     기대 성질 V2: 나옴
     나오면 안 되는 성질 V1: 안 나옴
-approval_reuse 승인 CAS의 1회 소비 끔               상태    10896  전이     50344  반례: A1
+approval_reuse 승인 CAS의 1회 소비 가드 끔(두 번째 소비자가 통과) 상태    10896  전이     50344  반례: A1
     기대 성질 A1: 나옴
 mismatch_unrecorded 결속 불일치 승인을 거절로 기록하지 않음   상태     5480  전이     21682  반례: L1
     기대 성질 L1: 나옴
