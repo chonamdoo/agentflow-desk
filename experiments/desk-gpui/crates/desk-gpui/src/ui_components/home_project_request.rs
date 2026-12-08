@@ -1072,6 +1072,26 @@ mod tests {
         assert!(visible_with_tail.iter().any(|t| t.project_id == "p-49"));
 
         let long_name = "매우긴프로젝트이름테스트용문자열".repeat(4);
+        let ambiguous = HomeProjectRequestUiState::Ambiguous {
+            binding_id: "hb-ambig-long".into(),
+            reason: "multiple_matches".into(),
+            content: "상태를 확인해 주세요".into(),
+            model_selection: None,
+            candidates: vec![
+                HomeProjectCandidate {
+                    project_id: "p-48".into(),
+                    project_name: long_name.clone(),
+                    target_epoch: "ep-48".into(),
+                },
+                HomeProjectCandidate {
+                    project_id: "p-49".into(),
+                    project_name: format!("long-ascii-project-{}", "x".repeat(60)),
+                    target_epoch: "ep-49".into(),
+                },
+            ],
+            confirming_project_id: Some("p-48".into()),
+            error: Some("임시 오류".into()),
+        };
         let delivered = HomeProjectRequestUiState::Delivered {
             binding_id: "hb-long".into(),
             project_id: "p-49".into(),
@@ -1087,6 +1107,16 @@ mod tests {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let palette = ThemePalette::for_mode(mode);
             let _bar = render_home_target_bar(&targets, Some("p-49"), palette, Arc::new(|_| {}));
+            assert!(
+                render_home_project_request_card(
+                    &ambiguous,
+                    palette,
+                    Arc::new(|_| {}),
+                    Arc::new(|| {}),
+                    Arc::new(|_| {}),
+                )
+                .is_some()
+            );
             assert!(
                 render_home_project_request_card(
                     &delivered,

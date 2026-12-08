@@ -533,7 +533,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     expect(keptDraft.attachments).toHaveLength(1);
   });
 
-  it("prevents stale confirm resolution from overwriting a newer ambiguity card", async () => {
+  it("disables project target selector while confirm is in flight and re-enables for subsequent requests", async () => {
     const baseClient = createMockClient();
     const confirmDeferred = Promise.withResolvers<HomeProjectRequestResult>();
     const sendHomeProjectRequest = vi
@@ -734,14 +734,19 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     fireEvent.click(screen.getByTestId("send-b"));
     await waitFor(() => expect(screen.getByTestId("phase").textContent).toBe("hb-new"));
 
-    confirmDeferred.resolve({
-      kind: "delivered",
-      bindingId: "hb-old",
-      homeMessageId: "hm-old",
-      projectId: "p-a",
-      sessionId: "sess-old",
+    await act(async () => {
+      confirmDeferred.resolve({
+        kind: "delivered",
+        bindingId: "hb-old",
+        homeMessageId: "hm-old",
+        projectId: "p-a",
+        sessionId: "sess-old",
+      });
+      await confirmDeferred.promise;
+      await Promise.resolve();
+      await Promise.resolve();
     });
 
-    await waitFor(() => expect(screen.getByTestId("phase").textContent).toBe("hb-new"));
+    expect(screen.getByTestId("phase").textContent).toBe("hb-new");
   });
 });

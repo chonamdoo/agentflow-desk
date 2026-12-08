@@ -5729,6 +5729,12 @@ impl DeskApp {
                 .clear();
             self.pending_archiving_session_ids.clear();
             self.pending_archiving_session_snapshots.clear();
+            self.home_project_request_state.dismiss();
+            *self
+                .home_project_target_slot
+                .lock()
+                .expect("home_project_target") = None;
+            self.project_target_epochs.clear();
             self.factory_settings = None;
             self.factory_settings_busy = false;
             self.factory_settings_error = None;
@@ -6018,6 +6024,7 @@ impl DeskApp {
                         self.ensured_orchestrator = false;
                         self.surface_state
                             .on_transport_closed("realtime disconnected");
+                        self.home_project_request_state.dismiss();
                         self.factory_stop
                             .update(cx, |control, cx| control.lost_transport(cx));
                         self.bots_pane
