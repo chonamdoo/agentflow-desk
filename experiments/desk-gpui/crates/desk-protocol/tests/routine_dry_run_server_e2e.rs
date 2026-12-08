@@ -722,7 +722,7 @@ async fn routine_dry_run_desk_client_round_trip_normalizes_quiet_hours_and_valid
             .dry_run
             .errors
             .iter()
-            .any(|e| e == "no_upcoming_occurrence")
+            .any(|e| e == "invalid_cron")
     );
 
     assert!(

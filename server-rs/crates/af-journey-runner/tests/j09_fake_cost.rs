@@ -266,9 +266,11 @@ async fn factory_tick_throttles_cost_unknown_and_allows_start_when_cost_known() 
         .await
         .expect("tick with known cost");
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(tick_resp["action"], "tick");
+    assert!(tick_resp["loop"]["lastPassAt"].is_string());
     let tick_at = tick_resp["updatedAt"].as_str().unwrap_or("");
     let known_snap = sb
-        .wait_for_factory_tick(&pid, tick_at)
+        .wait_for_factory_tick_settled(&pid, tick_at)
         .await
         .expect("wait known tick");
     assert!(
@@ -398,8 +400,10 @@ async fn factory_tick_enforces_daily_budget_pause_and_clears_on_budget_increase(
         .await
         .expect("tick unknown");
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(tick_unk["action"], "tick");
+    assert!(tick_unk["loop"]["lastPassAt"].is_string());
     let snap_unk = sb
-        .wait_for_factory_tick(&pid, tick_unk["updatedAt"].as_str().unwrap_or(""))
+        .wait_for_factory_tick_settled(&pid, tick_unk["updatedAt"].as_str().unwrap_or(""))
         .await
         .expect("wait unknown paused");
     assert_eq!(snap_unk["loop"]["state"], "paused");
@@ -426,8 +430,10 @@ async fn factory_tick_enforces_daily_budget_pause_and_clears_on_budget_increase(
         .await
         .expect("tick higher cost");
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(tick_hi["action"], "tick");
+    assert!(tick_hi["loop"]["lastPassAt"].is_string());
     let snap_hi = sb
-        .wait_for_factory_tick(&pid, tick_hi["updatedAt"].as_str().unwrap_or(""))
+        .wait_for_factory_tick_settled(&pid, tick_hi["updatedAt"].as_str().unwrap_or(""))
         .await
         .expect("wait higher cost paused");
     assert_eq!(snap_hi["loop"]["state"], "paused");

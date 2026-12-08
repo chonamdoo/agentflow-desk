@@ -903,7 +903,15 @@ pub async fn run_journey_t0(
                             .or_else(|| vars.get("VAR_PID").map(String::as_str))
                             .ok_or("missing projectId")?;
                         let min_at = resp["updatedAt"].as_str().unwrap_or("");
-                        sb.wait_for_factory_tick(pid, min_at).await?;
+                        let synchronous_pass_done = resp["action"]
+                            .as_str()
+                            .is_some_and(|a| matches!(a, "tick" | "scout"))
+                            && resp["loop"]["lastPassAt"].is_string();
+                        if synchronous_pass_done {
+                            sb.wait_for_factory_tick_settled(pid, min_at).await?;
+                        } else {
+                            sb.wait_for_factory_tick(pid, min_at).await?;
+                        }
                     }
                     Some("botRun") => {
                         let bid = resp["botId"]

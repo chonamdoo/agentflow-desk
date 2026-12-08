@@ -960,6 +960,25 @@ impl OutOfProcessSandbox {
         project_id: &str,
         min_updated_at: &str,
     ) -> Result<Value, String> {
+        self.wait_for_factory_tick_with_mode(project_id, min_updated_at, false)
+            .await
+    }
+
+    pub async fn wait_for_factory_tick_settled(
+        &self,
+        project_id: &str,
+        min_updated_at: &str,
+    ) -> Result<Value, String> {
+        self.wait_for_factory_tick_with_mode(project_id, min_updated_at, true)
+            .await
+    }
+
+    async fn wait_for_factory_tick_with_mode(
+        &self,
+        project_id: &str,
+        min_updated_at: &str,
+        allow_equal_updated_at: bool,
+    ) -> Result<Value, String> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let path = format!("/api/projects/{project_id}/factory");
         loop {
@@ -969,9 +988,13 @@ impl OutOfProcessSandbox {
             }
             let done = snap["loop"]["loop"]["lastPassAt"].is_string()
                 && (min_updated_at.is_empty()
-                    || snap["loop"]["updatedAt"]
-                        .as_str()
-                        .is_some_and(|u| u > min_updated_at));
+                    || snap["loop"]["updatedAt"].as_str().is_some_and(|u| {
+                        if allow_equal_updated_at {
+                            u >= min_updated_at
+                        } else {
+                            u > min_updated_at
+                        }
+                    }));
             if done {
                 return Ok(snap);
             }

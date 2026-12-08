@@ -105,6 +105,10 @@ pub struct AfRetroRunSummary {
     pub skill_reads: u64,
     pub duplicate_skill_reads: u64,
     pub budget_over_renders: u64,
+    #[serde(default, alias = "sandboxFailure")]
+    pub sandbox_failure: bool,
+    #[serde(default, alias = "sandboxStatus")]
+    pub sandbox_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -121,6 +125,10 @@ pub struct AfRetroCohort {
     pub treatment_digest: String,
     #[serde(default)]
     pub environment: Option<Value>,
+    #[serde(default, alias = "sandboxFailure")]
+    pub sandbox_failure: bool,
+    #[serde(default, alias = "sandboxFailures")]
+    pub sandbox_failures: u64,
     pub runs_started: u64,
     pub done: u64,
     pub aborted: u64,
@@ -132,6 +140,10 @@ pub struct AfRetroObservations {
     pub confirmed_started_runs: u64,
     #[serde(default)]
     pub unreadable_runs: Option<u64>,
+    #[serde(default, alias = "sandboxFailure")]
+    pub sandbox_failure: bool,
+    #[serde(default, alias = "sandboxFailures")]
+    pub sandbox_failures: u64,
     pub comparability: AfRetroComparability,
     pub cohorts: Vec<AfRetroCohort>,
 }
@@ -781,12 +793,75 @@ fn merge_reinforcement(
     )
 }
 
+fn is_sandbox_failure_status(raw: &str) -> bool {
+    matches!(
+        sanitize_line(raw).to_ascii_lowercase().as_str(),
+        "sandbox_failure" | "failed" | "fail" | "unisolated" | "error"
+    )
+}
+
+fn value_has_sandbox_failure(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    for key in ["sandbox_failure", "sandboxFailure"] {
+        if let Some(v) = obj.get(key)
+            && (v.as_bool() == Some(true)
+                || v.as_str().map(sanitize_line).is_some_and(|s| {
+                    !s.is_empty()
+                        && !matches!(s.to_ascii_lowercase().as_str(), "false" | "none" | "ok")
+                }))
+        {
+            return true;
+        }
+    }
+    for key in ["sandbox_failures", "sandboxFailures"] {
+        if obj.get(key).and_then(Value::as_u64).is_some_and(|n| n > 0) {
+            return true;
+        }
+    }
+    for key in ["sandbox_status", "sandboxStatus", "sandbox"] {
+        if obj
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(is_sandbox_failure_status)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn run_has_sandbox_failure(run: &AfRetroRunSummary) -> bool {
+    run.sandbox_failure
+        || run
+            .sandbox_status
+            .as_deref()
+            .is_some_and(is_sandbox_failure_status)
+}
+
+fn cohort_has_sandbox_failure(cohort: &AfRetroCohort) -> bool {
+    cohort.sandbox_failure
+        || cohort.sandbox_failures > 0
+        || cohort
+            .environment
+            .as_ref()
+            .is_some_and(value_has_sandbox_failure)
+}
+
 fn is_clean_post_upgrade_green_streak(
     report: &AfRetroReport,
     model_observed: &str,
     verified_run_models: &HashMap<String, Option<String>>,
     min_sustained_done_runs: u64,
 ) -> bool {
+    if report.observations.as_ref().is_some_and(|obs| {
+        obs.sandbox_failure
+            || obs.sandbox_failures > 0
+            || obs.cohorts.iter().any(cohort_has_sandbox_failure)
+    }) {
+        return false;
+    }
     if report.outcomes.done < min_sustained_done_runs
         || report.outcomes.aborted > 0
         || report.outcomes.active > 0
@@ -823,6 +898,7 @@ fn is_clean_post_upgrade_green_streak(
     let target_lower = model_observed.to_ascii_lowercase();
     for run in &report.runs {
         if run.status != "done"
+            || run_has_sandbox_failure(run)
             || run.verify_total == 0
             || run.verify_failed > 0
             || run.verify_error > 0
@@ -1002,12 +1078,43 @@ pub fn project_retro_proposals(
         None
     };
     let harness_version = normalize_model_id(ctx.harness_version.as_deref());
-    let comparable_runs = report.outcomes.done + report.outcomes.aborted;
+    let sandbox_failure_runs: Vec<String> = report
+        .runs
+        .iter()
+        .filter(|r| run_has_sandbox_failure(r))
+        .map(|r| sanitize_line(&r.run))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let sandbox_failure_cohorts: Vec<String> = report
+        .observations
+        .as_ref()
+        .map(|obs| {
+            obs.cohorts
+                .iter()
+                .filter(|c| cohort_has_sandbox_failure(c))
+                .map(|c| sanitize_line(&c.treatment_digest))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let obs_sandbox_failure = report
+        .observations
+        .as_ref()
+        .is_some_and(|obs| obs.sandbox_failure || obs.sandbox_failures > 0);
+    let has_sandbox_failure = !sandbox_failure_runs.is_empty()
+        || !sandbox_failure_cohorts.is_empty()
+        || obs_sandbox_failure;
+    let comparable_runs = report
+        .runs
+        .iter()
+        .filter(|r| matches!(r.status.as_str(), "done" | "aborted") && !run_has_sandbox_failure(r))
+        .count() as u64;
     let human_interventions = report.outcomes.blocked_events + report.review.limit_reached;
     let cost_complete = report.cost.usd_missing == 0 && report.cost.usd.is_some();
 
     let metrics_summary = json!({
         "comparableRuns": comparable_runs,
+        "disqualifiedSandboxFailureRuns": sandbox_failure_runs.len(),
         "doneRuns": report.outcomes.done,
         "abortedRuns": report.outcomes.aborted,
         "activeRuns": report.outcomes.active,
@@ -1040,6 +1147,8 @@ pub fn project_retro_proposals(
             "confirmedStartedRuns": obs.confirmed_started_runs,
             "unreadableRuns": obs.unreadable_runs.unwrap_or(0),
             "cohortCount": obs.cohorts.len(),
+            "sandboxFailureCohorts": sandbox_failure_cohorts.len(),
+            "sandboxFailureDisqualified": has_sandbox_failure,
             "comparabilityStatus": obs.comparability.status,
             "comparabilityReason": obs.comparability.reason.as_deref().map(sanitize_line),
         })
@@ -1057,6 +1166,13 @@ pub fn project_retro_proposals(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "observational_p0_only".to_string());
         hold_reasons.push(format!("core_comparability_withheld: {reason}"));
+    }
+    if has_sandbox_failure {
+        hold_reasons.push(format!(
+            "sandbox_failure_disqualified: sandbox isolation failed (runs=[{}], cohorts=[{}])",
+            sandbox_failure_runs.join(","),
+            sandbox_failure_cohorts.join(",")
+        ));
     }
     if comparable_runs < min_comparable {
         hold_reasons.push(format!(
@@ -2082,5 +2198,126 @@ mod tests {
         assert_eq!(proposals[0]["provenance"], "client");
         assert_eq!(proposals[0]["reviewStatus"], "inconclusive");
         assert_eq!(proposals[0]["modelObserved"], Value::Null);
+    }
+
+    #[test]
+    fn sc7_sandbox_failure_disqualifies_arm_and_run_even_with_green_verdict() {
+        let base_recs = json!([
+            {
+                "code": "skill_budget_trim",
+                "severity": "low",
+                "category": "skills",
+                "targetSurface": "skills",
+                "evidence": "Repeated reads",
+                "action": "Trim instructions"
+            }
+        ]);
+        let ctx = RetroProposalContext {
+            project_id: "proj-alpha".to_string(),
+            provenance: "ledger",
+            model_observed: Some("model-a".to_string()),
+            min_comparable_runs: Some(1),
+            ..Default::default()
+        };
+
+        let mut run_failed_val = sample_retro_json(base_recs.clone());
+        run_failed_val["runs"][0]["sandbox_failure"] = json!(true);
+        run_failed_val["observations"] = json!({
+            "confirmed_started_runs": 2,
+            "comparability": { "status": "comparable", "reason": "matched_arm" },
+            "cohorts": [
+                { "treatment_digest": "td-control", "runs_started": 1, "done": 1, "aborted": 0, "active": 0 },
+                { "treatment_digest": "td-treatment", "runs_started": 1, "done": 1, "aborted": 0, "active": 0 }
+            ]
+        });
+        let run_failed_report = parse_af_retro_value(&run_failed_val).expect("parse run failed");
+        let run_failed_proj =
+            project_retro_proposals(&run_failed_report, &ctx).expect("project run failed");
+        assert_eq!(run_failed_proj["judgmentHeld"], true);
+        assert_eq!(
+            run_failed_proj["metricsSummary"]["disqualifiedSandboxFailureRuns"],
+            1
+        );
+        assert_eq!(run_failed_proj["metricsSummary"]["comparableRuns"], 1);
+        assert!(
+            run_failed_proj["holdReasons"]
+                .as_array()
+                .expect("holdReasons")
+                .iter()
+                .any(|r| r
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("sandbox_failure_disqualified:")))
+        );
+        assert_eq!(
+            run_failed_proj["proposals"]
+                .as_array()
+                .expect("proposals")
+                .len(),
+            0
+        );
+
+        let mut cohort_failed_val = sample_retro_json(base_recs.clone());
+        cohort_failed_val["observations"] = json!({
+            "confirmed_started_runs": 2,
+            "comparability": { "status": "comparable", "reason": "matched_arm" },
+            "cohorts": [
+                { "treatment_digest": "td-control", "runs_started": 1, "done": 1, "aborted": 0, "active": 0 },
+                {
+                    "treatment_digest": "td-treatment",
+                    "environment": { "sandbox_failure": true },
+                    "runs_started": 1,
+                    "done": 1,
+                    "aborted": 0,
+                    "active": 0
+                }
+            ]
+        });
+        let cohort_failed_report =
+            parse_af_retro_value(&cohort_failed_val).expect("parse cohort failed");
+        let cohort_failed_proj =
+            project_retro_proposals(&cohort_failed_report, &ctx).expect("project cohort failed");
+        assert_eq!(cohort_failed_proj["judgmentHeld"], true);
+        assert_eq!(
+            cohort_failed_proj["observationsSummary"]["sandboxFailureCohorts"],
+            1
+        );
+        assert_eq!(
+            cohort_failed_proj["observationsSummary"]["sandboxFailureDisqualified"],
+            true
+        );
+        assert!(
+            cohort_failed_proj["holdReasons"]
+                .as_array()
+                .expect("holdReasons")
+                .iter()
+                .any(|r| r
+                    .as_str()
+                    .is_some_and(|s| s.contains("sandbox_failure_disqualified")
+                        && s.contains("td-treatment")))
+        );
+        assert_eq!(
+            cohort_failed_proj["proposals"]
+                .as_array()
+                .expect("proposals")
+                .len(),
+            0
+        );
+
+        let mut clean_val = sample_retro_json(base_recs);
+        clean_val["observations"] = json!({
+            "confirmed_started_runs": 2,
+            "comparability": { "status": "comparable", "reason": "matched_arm" },
+            "cohorts": [
+                { "treatment_digest": "td-control", "runs_started": 1, "done": 1, "aborted": 0, "active": 0 },
+                { "treatment_digest": "td-treatment", "runs_started": 1, "done": 1, "aborted": 0, "active": 0 }
+            ]
+        });
+        let clean_report = parse_af_retro_value(&clean_val).expect("parse clean");
+        let clean_proj = project_retro_proposals(&clean_report, &ctx).expect("project clean");
+        assert_eq!(clean_proj["judgmentHeld"], false);
+        assert_eq!(
+            clean_proj["proposals"].as_array().expect("proposals").len(),
+            1
+        );
     }
 }
