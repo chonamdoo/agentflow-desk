@@ -28,7 +28,7 @@ STAGE|3|rustfmt_changed|run_stage_3|rustfmt --edition 2024 --check on changed .r
 STAGE|4|clippy_server_rs|run_stage_4|cargo clippy (server-rs workspace)|server-rs/Cargo.toml:--workspace
 STAGE|5|clippy_desk_protocol|run_stage_5|cargo clippy (desk-protocol)|experiments/desk-gpui/Cargo.toml:desk-protocol
 STAGE|6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, and server/MCP budgets|server-rs/Cargo.toml:af-desk-server+af-leader-mcp+af-desk-tools+af-journey-runner
-STAGE|7|repo_guards_and_node_lints|run_stage_7|Rust repo guards & Node af boundary/single-core lints|tools/lint-diff.sh,app/scripts/lint-af-boundaries.mjs,app/scripts/lint-single-core.mjs
+STAGE|7|repo_guards|run_stage_7|Rust repo guards|tools/lint-diff.sh
 STAGE|8|provider_conformance|run_stage_8|provider_conformance test suite|server-rs/Cargo.toml:af-desk-server::provider_conformance
 STAGE|9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|server-rs/Cargo.toml:af-arch-lint,.agent-flow/arch-rules.toml
 STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner,app/apps/web/src/generated/contracts
@@ -48,9 +48,7 @@ for req_file in \
   "server-rs/Cargo.toml" \
   "experiments/desk-gpui/Cargo.toml" \
   "tools/lint-diff.sh" \
-  ".agent-flow/arch-rules.toml" \
-  "app/scripts/lint-af-boundaries.mjs" \
-  "app/scripts/lint-single-core.mjs"; do
+  ".agent-flow/arch-rules.toml"; do
   if [ ! -f "$REPO_ROOT/$req_file" ]; then
     echo "FAIL: live repo missing declared target file: $req_file" >&2
     exit 1
@@ -119,16 +117,11 @@ build_sandbox() {
     "$box/src" \
     "$box/server-rs/target/release" \
     "$box/.agent-flow" \
-    "$box/app/node_modules/vitest" \
-    "$box/app/scripts" \
     "$box/app/apps/web/src/generated/contracts"
 
   cp "$CI_SCRIPT" "$box/tools/check-adr-ci.sh"
   printf '// sample\n' > "$box/src/sample.rs"
   printf '# rules\n' > "$box/.agent-flow/arch-rules.toml"
-  printf '// boundaries\n' > "$box/app/scripts/lint-af-boundaries.mjs"
-  printf '// single-core\n' > "$box/app/scripts/lint-single-core.mjs"
-  printf 'placeholder\n' > "$box/app/node_modules/vitest/index.js"
 
   cat > "$box/tools/lint-diff.sh" <<'EOF'
 #!/bin/sh
@@ -230,11 +223,6 @@ EOF
 #!/bin/sh
 set -eu
 echo "node:$*" >> "${MOCK_LOG:?}"
-case " $* " in
-  *"lint-single-core.mjs"*)
-    [ "${MOCK_FAIL_STAGE:-}" = "7" ] && exit 42
-    ;;
-esac
 exit 0
 EOF
 
@@ -344,8 +332,6 @@ for shell_bin in bash /bin/bash; do
     "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server -p af-leader-mcp -p af-desk-tools -p af-journey-runner --release" \
     "gate:size-speed-gate --repo-root $POS_BOX --server-target-dir $POS_BOX/server-rs/target --strict" \
     "lint-diff-stage7:--repo-root $POS_BOX --check-repo-guards --repo-guards-base main" \
-    "node:$POS_BOX/app/scripts/lint-af-boundaries.mjs" \
-    "node:$POS_BOX/app/scripts/lint-single-core.mjs" \
     "cargo:test --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test provider_conformance" \
     "cargo:run --quiet --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-arch-lint --bin af-arch-lint -- check --repo-root $POS_BOX --config $POS_BOX/.agent-flow/arch-rules.toml --base main" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools" \
@@ -357,6 +343,11 @@ for shell_bin in bash /bin/bash; do
       exit 1
     fi
   done
+  if grep -q '^node:' "$POS_LOG"; then
+    echo "FAIL ($shell_bin): Stage 7 unexpectedly invoked node:" >&2
+    cat "$POS_LOG" >&2
+    exit 1
+  fi
 done
 
 echo "==> [3/4] Negative controls: SSOT mutations & missing targets"
@@ -505,14 +496,6 @@ build_sandbox "$MUT_BOX"
 rm -f "$MUT_BOX/server-rs/target/release/af-desk-tools"
 assert_fails "neg_missing_gate_bin" "$MUT_BOX" "" "6" "7" "Stage 6 failed (missing executable" --base main
 
-build_sandbox "$MUT_BOX"
-rm -f "$MUT_BOX/app/scripts/lint-single-core.mjs"
-assert_fails "neg_missing_node_script" "$MUT_BOX" "" "7" "8" "Stage 7 failed (missing" --base main
-
-build_sandbox "$MUT_BOX"
-rm -rf "$MUT_BOX/app/node_modules/vitest"
-assert_fails "neg_missing_vitest_strict" "$MUT_BOX" "" "7" "8" "app/node_modules/vitest missing" --base main
-
 echo "==> [4/4] Negative controls: per-stage failure propagation (stages 1..10)"
 build_sandbox "$MUT_BOX"
 assert_fails "neg_stage_1" "$MUT_BOX" "1" "1" "2" "[stage 1/10]" --base main
@@ -521,7 +504,6 @@ assert_fails "neg_stage_3" "$MUT_BOX" "3" "3" "4" "Diff in sample.rs at line 1:"
 assert_fails "neg_stage_4" "$MUT_BOX" "4" "4" "5" "[stage 4/10]" --base main
 assert_fails "neg_stage_5" "$MUT_BOX" "5" "5" "6" "[stage 5/10]" --base main
 assert_fails "neg_stage_6_gate" "$MUT_BOX" "6" "6" "7" "[stage 6/10]" --base main
-assert_fails "neg_stage_7_node" "$MUT_BOX" "7" "7" "8" "[stage 7/10]" --base main
 assert_fails "neg_stage_7_guards" "$MUT_BOX" "7_guards" "7" "8" "[stage 7/10]" --base main
 assert_fails "neg_stage_8" "$MUT_BOX" "8" "8" "9" "[stage 8/10]" --base main
 assert_fails "neg_stage_9" "$MUT_BOX" "9" "9" "10" "[stage 9/10]" --base main
@@ -532,4 +514,4 @@ assert_fails "neg_stage_10_journey" "$MUT_BOX" "10_journey" "10" "" "[stage 10/1
 assert_fails "neg_stage_10_python" "$MUT_BOX" "10_py" "10" "" "tracked Python files found" --base main
 assert_fails "neg_stage_10_untracked" "$MUT_BOX" "10_untracked" "10" "" "untracked generated contract files detected" --base main
 
-echo "check-adr-ci-ssot-test PASS: parity=10/10 positive=ok negative_controls=${NEG_COUNT}/30"
+echo "check-adr-ci-ssot-test PASS: parity=10/10 positive=ok negative_controls=${NEG_COUNT}/27"

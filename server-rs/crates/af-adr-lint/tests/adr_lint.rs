@@ -1531,7 +1531,7 @@ fn minors_short_hex_ts_refs_swift_setter_kotlin_multi_annot_net_use_effect_and_t
 }
 
 #[test]
-fn b1_check_adr_ci_fails_closed_under_ci_true_and_strict_when_vitest_missing() {
+fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let script_src = manifest_dir
         .parent()
@@ -1543,15 +1543,16 @@ fn b1_check_adr_ci_fails_closed_under_ci_true_and_strict_when_vitest_missing() {
 
     let sandbox = TempDir::new("ci-stage7");
     sandbox.write("tools/check-adr-ci.sh", &script_body);
-    sandbox.write("tools/lint-diff.sh", "#!/bin/sh\nexit 0\n");
+    sandbox.write(
+        "tools/lint-diff.sh",
+        "#!/bin/sh\nif [ \"${MOCK_FAIL_REPO_GUARDS:-0}\" = \"1\" ]; then\n  for a in \"$@\"; do\n    if [ \"$a\" = \"--check-repo-guards\" ]; then\n      echo \"mock repo guards failure\" >&2\n      exit 1\n    fi\n  done\nfi\nexit 0\n",
+    );
     sandbox.write(
         "server-rs/target/release/af-desk-tools",
         "#!/bin/sh\nexit 0\n",
     );
     sandbox.write("bin/cargo", "#!/bin/sh\nexit 0\n");
     sandbox.write("bin/rustfmt", "#!/bin/sh\nexit 0\n");
-    sandbox.write("bin/node", "#!/bin/sh\nexit 0\n");
-    sandbox.write("bin/pnpm", "#!/bin/sh\nexit 0\n");
     sandbox.write(
         "bin/git",
         "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"merge-base\" ]; then echo deadbeef; exit 0; fi\n  if [ \"$a\" = \"diff\" ]; then exit 0; fi\ndone\nexit 0\n",
@@ -1566,8 +1567,6 @@ fn b1_check_adr_ci_fails_closed_under_ci_true_and_strict_when_vitest_missing() {
             "server-rs/target/release/af-desk-tools",
             "bin/cargo",
             "bin/rustfmt",
-            "bin/node",
-            "bin/pnpm",
             "bin/git",
         ] {
             let p = sandbox.path().join(rel);
@@ -1578,39 +1577,31 @@ fn b1_check_adr_ci_fails_closed_under_ci_true_and_strict_when_vitest_missing() {
     let path_env = format!("{}:/usr/bin:/bin", sandbox.path().join("bin").display());
     let script_path = sandbox.path().join("tools/check-adr-ci.sh");
 
-    let ci_fail = Command::new("bash")
+    let ci_ok = Command::new("bash")
         .arg(&script_path)
         .args(["--base", "main"])
         .env("PATH", &path_env)
         .env("CI", "true")
         .env_remove("CARGO_TARGET_DIR")
         .output()
-        .expect("run check-adr-ci with CI=true");
-    assert_eq!(ci_fail.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&ci_fail.stderr).contains("app/node_modules/vitest missing"));
+        .expect("run check-adr-ci with CI=true without vitest");
+    assert_eq!(ci_ok.status.code(), Some(0));
+    let ci_stdout = String::from_utf8_lossy(&ci_ok.stdout);
+    assert!(ci_stdout.contains("[stage 7/10] Rust repo guards"));
+    assert!(ci_stdout.contains("all 10 stages passed"));
 
-    let strict_fail = Command::new("bash")
+    let guards_fail = Command::new("bash")
         .arg(&script_path)
         .args(["--base", "main", "--strict"])
         .env("PATH", &path_env)
+        .env("MOCK_FAIL_REPO_GUARDS", "1")
         .env_remove("CI")
         .env_remove("CARGO_TARGET_DIR")
         .output()
-        .expect("run check-adr-ci with --strict");
-    assert_eq!(strict_fail.status.code(), Some(1));
-
-    let local_ok = Command::new("bash")
-        .arg(&script_path)
-        .args(["--base", "main"])
-        .env("PATH", &path_env)
-        .env_remove("CI")
-        .env_remove("CARGO_TARGET_DIR")
-        .output()
-        .expect("run check-adr-ci locally");
-    assert_eq!(local_ok.status.code(), Some(0));
-    let local_stdout = String::from_utf8_lossy(&local_ok.stdout);
-    assert!(local_stdout.contains("PASS (local): 9/10 stages ran; Stage 7 skipped"));
-    assert!(!local_stdout.contains("all 10 stages passed"));
+        .expect("run check-adr-ci when Stage 7 repo guards fail");
+    assert_eq!(guards_fail.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&guards_fail.stdout).contains("[stage 7/10]"));
+    assert!(String::from_utf8_lossy(&guards_fail.stderr).contains("mock repo guards failure"));
 }
 
 #[test]
