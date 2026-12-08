@@ -3,6 +3,7 @@
 pub mod comments;
 pub mod design_values;
 pub mod diff;
+pub mod json;
 pub mod lexer;
 pub mod manifests;
 pub mod rejection_pairing;
@@ -84,6 +85,7 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
     let rule_ctx = RuleContext {
         allow_legacy_ts: config.allow_legacy_ts,
     };
+    let mut unrun_tests_checked = false;
 
     if let Some(source) = &config.diff_source {
         let diff_text = load_diff_text(&config.repo_root, source)?;
@@ -96,7 +98,10 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
         }
         check_gallery_pending_list(&file_diffs, &mut violations);
         check_unrun_tests_list_diff(&file_diffs, &mut violations);
-        check_unrun_tests_repo(&config.repo_root, &mut violations);
+        if matches!(source, DiffSource::Staged | DiffSource::Base(_)) {
+            check_unrun_tests_repo(&config.repo_root, &mut violations);
+            unrun_tests_checked = true;
+        }
         check_g1_pending_list(&file_diffs, &mut violations);
         check_g3_pending_diff(&file_diffs, &mut violations);
         let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs
@@ -141,6 +146,10 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
     }
 
     if config.check_pending_zero {
+        if !unrun_tests_checked {
+            check_unrun_tests_repo(&config.repo_root, &mut violations);
+            unrun_tests_checked = true;
+        }
         check_capability_not_built_repo(&config.repo_root, NOT_BUILT_ZERO_RULE, &mut violations)?;
         check_pending_file_zero(
             &config.repo_root,
@@ -167,6 +176,9 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
     }
 
     if config.check_repo_guards {
+        if !unrun_tests_checked {
+            check_unrun_tests_repo(&config.repo_root, &mut violations);
+        }
         let (base_ref, staged_only) = if let Some(base) = &config.repo_guards_base {
             (base.clone(), false)
         } else if matches!(config.diff_source, Some(DiffSource::Staged)) {

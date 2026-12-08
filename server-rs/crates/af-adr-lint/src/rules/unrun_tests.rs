@@ -1,26 +1,27 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::Violation;
 use crate::diff::{FileDiff, FileStatus};
+use crate::json::{Json, parse_json};
+use crate::lexer::{Language, lex_source};
 
 pub const UNRUN_TESTS_RULE: &str = "unrun-tests-shrink-only";
 pub const UNRUN_TESTS_LIST: &str = "tools/ci-unrun-tests-pending.txt";
 pub const CI_SCRIPT: &str = "tools/check-adr-ci.sh";
 pub const UNRUN_TESTS_RULE_SOURCE: &str = "server-rs/crates/af-adr-lint/src/rules/unrun_tests.rs";
-pub const UNRUN_TESTS_BOOTSTRAP_LINES: usize = 215;
 
-const SERVER_MANIFEST: &str = "server-rs/Cargo.toml";
-const SERVER_CRATES_DIR: &str = "server-rs/crates";
-const GPUI_MANIFEST: &str = "experiments/desk-gpui/Cargo.toml";
-const GPUI_CRATE_DIRS: [&str; 1] = ["experiments/desk-gpui/crates/desk-protocol"];
+pub const SERVER_MANIFEST: &str = "server-rs/Cargo.toml";
+pub const GPUI_MANIFEST: &str = "experiments/desk-gpui/Cargo.toml";
+const GPUI_PACKAGES: [&str; 1] = ["desk-protocol"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetKind {
     Integration(String),
-    Unit,
+    Lib,
+    Bin(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,68 +29,120 @@ pub struct TestTarget {
     pub manifest: String,
     pub package: String,
     pub kind: TargetKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RunScope {
-    All,
-    Flags(Vec<String>),
-    LibFiltered,
-    Test(String),
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CiRun {
     pub manifest: String,
     pub package: String,
-    pub scope: RunScope,
+    pub tokens: Vec<String>,
 }
 
-pub fn parse_ci_runs(ssot: &str) -> Vec<CiRun> {
-    ssot.lines()
-        .filter_map(|line| line.strip_prefix("TEST|"))
-        .filter_map(|rest| {
-            let mut parts = rest.splitn(3, '|');
-            let manifest = parts.next()?;
-            let package = parts.next()?;
-            let scope = parts.next()?;
-            let scope = match scope {
-                "all" => RunScope::All,
-                "lib-filtered" => RunScope::LibFiltered,
-                other => {
-                    if let Some(name) = other.strip_prefix("test:") {
-                        RunScope::Test(name.to_string())
-                    } else if let Some(flags) = other.strip_prefix("flags:") {
-                        RunScope::Flags(flags.split('+').map(str::to_string).collect())
-                    } else {
-                        return None;
-                    }
+#[derive(Default)]
+struct Cover {
+    lib: bool,
+    all_bins: bool,
+    bins: Vec<String>,
+    all_tests: bool,
+    tests: Vec<String>,
+}
+
+fn cover_of(tokens: &[String]) -> Cover {
+    let mut cover = Cover::default();
+    let (head, filtered) = match tokens.iter().position(|t| t == "--") {
+        Some(pos) => (&tokens[..pos], pos + 1 < tokens.len()),
+        None => (tokens, false),
+    };
+    if filtered {
+        return cover;
+    }
+    let mut targeted = false;
+    let mut iter = head.iter();
+    while let Some(token) = iter.next() {
+        match token.as_str() {
+            "--lib" => {
+                cover.lib = true;
+                targeted = true;
+            }
+            "--bins" => {
+                cover.all_bins = true;
+                targeted = true;
+            }
+            "--bin" => {
+                if let Some(name) = iter.next() {
+                    cover.bins.push(name.clone());
                 }
-            };
-            Some(CiRun {
-                manifest: manifest.to_string(),
-                package: package.to_string(),
-                scope,
-            })
-        })
-        .collect()
+                targeted = true;
+            }
+            "--test" => {
+                if let Some(name) = iter.next() {
+                    cover.tests.push(name.clone());
+                }
+                targeted = true;
+            }
+            "--tests" | "--all-targets" => {
+                cover.lib = true;
+                cover.all_bins = true;
+                cover.all_tests = true;
+                targeted = true;
+            }
+            _ => {}
+        }
+    }
+    if !targeted {
+        cover.lib = true;
+        cover.all_bins = true;
+        cover.all_tests = true;
+    }
+    cover
+}
+
+pub fn parse_ci_runs(ssot: &str) -> (Vec<CiRun>, Vec<String>) {
+    let mut runs = Vec::new();
+    let mut malformed = Vec::new();
+    for line in ssot.lines().filter(|l| l.starts_with("TEST|")) {
+        let mut parts = line["TEST|".len()..].splitn(3, '|');
+        let (Some(manifest), Some(package), Some(scope)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            malformed.push(line.to_string());
+            continue;
+        };
+        let Some(flags) = scope.strip_prefix("flags:") else {
+            malformed.push(line.to_string());
+            continue;
+        };
+        if manifest.is_empty() || package.is_empty() {
+            malformed.push(line.to_string());
+            continue;
+        }
+        runs.push(CiRun {
+            manifest: manifest.to_string(),
+            package: package.to_string(),
+            tokens: flags
+                .split('+')
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect(),
+        });
+    }
+    (runs, malformed)
 }
 
 pub fn target_is_run(runs: &[CiRun], target: &TestTarget) -> bool {
-    runs.iter()
-        .filter(|run| run.manifest == target.manifest && run.package == target.package)
-        .any(|run| match (&run.scope, &target.kind) {
-            (RunScope::All, _) => true,
-            (RunScope::LibFiltered, _) => false,
-            (RunScope::Test(name), TargetKind::Integration(target_name)) => name == target_name,
-            (RunScope::Test(_), TargetKind::Unit) => false,
-            (RunScope::Flags(flags), TargetKind::Unit) => {
-                flags.iter().any(|f| f == "--lib" || f == "--bins")
-            }
-            (RunScope::Flags(flags), TargetKind::Integration(_)) => {
-                flags.iter().any(|f| f == "--tests")
-            }
-        })
+    target.enabled
+        && runs
+            .iter()
+            .filter(|run| run.manifest == target.manifest && run.package == target.package)
+            .any(|run| {
+                let cover = cover_of(&run.tokens);
+                match &target.kind {
+                    TargetKind::Lib => cover.lib,
+                    TargetKind::Bin(name) => cover.all_bins || cover.bins.contains(name),
+                    TargetKind::Integration(name) => cover.all_tests || cover.tests.contains(name),
+                }
+            })
 }
 
 fn touches_pending_list(file_diff: &FileDiff) -> bool {
@@ -114,59 +167,98 @@ fn list_violation(line: usize, message: String) -> Violation {
     }
 }
 
+fn script_violation(message: String) -> Violation {
+    Violation {
+        rule: UNRUN_TESTS_RULE,
+        path: CI_SCRIPT.to_string(),
+        line: 1,
+        message,
+    }
+}
+
+struct NewTargets {
+    files: BTreeSet<String>,
+    prefixes: Vec<String>,
+}
+
+impl NewTargets {
+    fn from_diffs(file_diffs: &[FileDiff]) -> Self {
+        let mut files = BTreeSet::new();
+        let mut prefixes = Vec::new();
+        for file_diff in file_diffs {
+            let Some(path) = file_diff.new_path.as_deref() else {
+                continue;
+            };
+            if file_diff.status == FileStatus::Added {
+                files.insert(path.to_string());
+            }
+            let Some(crate_dir) = path.strip_suffix("/Cargo.toml") else {
+                continue;
+            };
+            if file_diff.status == FileStatus::Added {
+                prefixes.push(format!("{crate_dir}#"));
+                prefixes.push(format!("{crate_dir}/"));
+            } else if file_diff
+                .added_lines()
+                .iter()
+                .any(|(_, text)| text.trim() == "[[test]]")
+            {
+                prefixes.push(format!("{crate_dir}/"));
+            }
+        }
+        Self { files, prefixes }
+    }
+
+    fn admits(&self, id: &str) -> bool {
+        self.files.contains(id)
+            || self
+                .prefixes
+                .iter()
+                .any(|prefix| id.starts_with(prefix.as_str()))
+    }
+}
+
 pub fn check_unrun_tests_list_diff(file_diffs: &[FileDiff], violations: &mut Vec<Violation>) {
     let bootstrap = introduces_rule(file_diffs);
+    let new_targets = NewTargets::from_diffs(file_diffs);
     for file_diff in file_diffs.iter().filter(|diff| touches_pending_list(diff)) {
         if file_diff.is_binary {
             violations.push(list_violation(
                 1,
-                "the unrun-tests pending list changed as a binary diff; it must stay a reviewable text file that only shrinks (ADR-0029 §3)".to_string(),
+                "the unrun-tests pending list changed as a binary diff; it must stay a reviewable text file that only shrinks (ADR-0029 §3.1)".to_string(),
             ));
             continue;
         }
         match file_diff.status {
             FileStatus::Deleted => violations.push(list_violation(
                 1,
-                "the unrun-tests pending list may not be deleted; remove only the lines of test targets a CI stage now runs (ADR-0029 §3)".to_string(),
+                "the unrun-tests pending list may not be deleted; remove only the lines of test targets a CI stage now runs (ADR-0029 §3.1)".to_string(),
             )),
             FileStatus::Renamed => violations.push(list_violation(
                 1,
-                "the unrun-tests pending list may not be renamed or replaced by a rename (ADR-0029 §3)".to_string(),
+                "the unrun-tests pending list may not be renamed or replaced by a rename (ADR-0029 §3.1)".to_string(),
             )),
             FileStatus::Added if !bootstrap => violations.push(list_violation(
                 1,
                 format!(
-                    "the unrun-tests pending list may be created only together with {UNRUN_TESTS_RULE_SOURCE}; recreating it later would let it grow (ADR-0029 §3)"
+                    "the unrun-tests pending list may be created only together with {UNRUN_TESTS_RULE_SOURCE}; recreating it later would let it grow (ADR-0029 §3.1)"
                 ),
             )),
-            FileStatus::Added => {
-                if let Some((line, _)) = file_diff.added_lines().get(UNRUN_TESTS_BOOTSTRAP_LINES) {
-                    violations.push(list_violation(
-                        *line,
-                        format!(
-                            "the unrun-tests pending list may be created with at most {UNRUN_TESTS_BOOTSTRAP_LINES} lines; wire the test target into a CI stage in {CI_SCRIPT} instead (ADR-0029 §3)"
-                        ),
-                    ));
-                }
-            }
+            FileStatus::Added => {}
             FileStatus::Modified => {
                 for (line, text) in file_diff.added_lines() {
+                    if new_targets.admits(text.trim()) {
+                        continue;
+                    }
                     violations.push(list_violation(
                         line,
                         format!(
-                            "added line `{text}` grows the unrun-tests pending list; it may only shrink, so wire the test target into a CI stage in {CI_SCRIPT} instead (ADR-0029 §3)"
+                            "added line `{text}` grows the unrun-tests pending list; only a test target this diff newly adds may be listed, so wire the test target into a CI stage in {CI_SCRIPT} instead (ADR-0029 §3.1)"
                         ),
                     ));
                 }
             }
         }
-    }
-}
-
-pub fn target_id(crate_dir: &str, kind: &TargetKind, entry: &str) -> String {
-    match kind {
-        TargetKind::Unit => format!("{crate_dir}#unit"),
-        TargetKind::Integration(_) => format!("{crate_dir}/tests/{entry}"),
     }
 }
 
@@ -179,7 +271,7 @@ pub fn check_unrun_tests_state(
     let Some(list) = list else {
         violations.push(list_violation(
             1,
-            "the unrun-tests pending list is missing; it may not be deleted, only emptied line by line as CI stages run the targets (ADR-0029 §3)".to_string(),
+            "the unrun-tests pending list is missing; it may not be deleted, only emptied line by line as CI stages run the targets (ADR-0029 §3.1)".to_string(),
         ));
         return;
     };
@@ -195,13 +287,13 @@ pub fn check_unrun_tests_state(
             None => violations.push(list_violation(
                 index + 1,
                 format!(
-                    "listed test target `{id}` no longer exists; remove its line from the unrun-tests pending list (ADR-0029 §3)"
+                    "listed test target `{id}` no longer exists; remove its line from the unrun-tests pending list (ADR-0029 §3.1)"
                 ),
             )),
             Some(target) if target_is_run(runs, target) => violations.push(list_violation(
                 index + 1,
                 format!(
-                    "listed test target `{id}` is now run by a CI stage in {CI_SCRIPT}; remove its line from the unrun-tests pending list (ADR-0029 §3)"
+                    "listed test target `{id}` is now run by a CI stage in {CI_SCRIPT}; remove its line from the unrun-tests pending list (ADR-0029 §3.1)"
                 ),
             )),
             Some(_) => {}
@@ -212,187 +304,455 @@ pub fn check_unrun_tests_state(
         if !listed.contains(id.as_str()) && !target_is_run(runs, target) {
             violations.push(Violation {
                 rule: UNRUN_TESTS_RULE,
-                path: id.clone(),
+                path: id.split('#').next().unwrap_or(id).to_string(),
                 line: 1,
                 message: format!(
-                    "test target `{id}` is neither run by a CI stage in {CI_SCRIPT} nor listed in {UNRUN_TESTS_LIST}; wire it into a CI stage (the list may only shrink) (ADR-0029 §3)"
+                    "test target `{id}` is neither run by a CI stage in {CI_SCRIPT} nor listed in {UNRUN_TESTS_LIST}; wire it into a CI stage (a list line is allowed only in the diff that adds the target) (ADR-0029 §3.1)"
                 ),
             });
         }
     }
 }
 
-fn file_has_test_marker(path: &Path) -> bool {
-    fs::read_to_string(path)
-        .map(|src| src.contains("#[cfg(test)]") || src.contains("#[test]"))
-        .unwrap_or(false)
-}
-
-fn tree_has_test_marker(dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
+fn attribute_marks_test(inner: &str) -> bool {
+    let inner = inner.trim();
+    let path_end = inner.find(['(', '=']).unwrap_or(inner.len());
+    let path = inner[..path_end].trim();
+    if path == "test" || path.ends_with("::test") {
+        return true;
+    }
+    if path != "cfg" {
         return false;
-    };
-    entries.flatten().any(|entry| {
-        let path = entry.path();
-        if path.is_dir() {
-            tree_has_test_marker(&path)
-        } else {
-            path.extension().is_some_and(|ext| ext == "rs") && file_has_test_marker(&path)
+    }
+    let mut stack: Vec<String> = Vec::new();
+    let mut ident = String::new();
+    let mut last_ident = String::new();
+    let flush = |ident: &mut String, last: &mut String, stack: &[String]| -> bool {
+        let hit = ident == "test" && !stack.iter().any(|name| name == "not");
+        if !ident.is_empty() {
+            *last = std::mem::take(ident);
         }
-    })
+        hit
+    };
+    for ch in inner[path_end..].chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            ident.push(ch);
+            continue;
+        }
+        if flush(&mut ident, &mut last_ident, &stack) {
+            return true;
+        }
+        match ch {
+            '(' => stack.push(std::mem::take(&mut last_ident)),
+            ')' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    flush(&mut ident, &mut last_ident, &stack)
 }
 
-fn collect_crate_targets(
-    repo_root: &Path,
-    manifest: &str,
-    crate_dir: &str,
-    targets: &mut BTreeMap<String, TestTarget>,
-) {
-    let Some(package) = crate_dir.rsplit('/').next() else {
-        return;
-    };
-    let crate_path = repo_root.join(crate_dir);
-    if !crate_path.join("Cargo.toml").is_file() {
-        return;
+pub fn has_test_marker(src: &str) -> bool {
+    let lexed = lex_source(Language::Rust, src);
+    let code = lexed.code_no_strings.as_str();
+    let bytes = code.as_bytes();
+    let mut pos = 0;
+    while let Some(offset) = code[pos..].find('#') {
+        let hash = pos + offset;
+        let mut cursor = hash + 1;
+        if bytes.get(cursor) == Some(&b'!') {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'[') {
+            pos = hash + 1;
+            continue;
+        }
+        let start = cursor + 1;
+        let mut depth = 1usize;
+        let mut end = start;
+        while end < bytes.len() && depth > 0 {
+            match bytes[end] {
+                b'[' => depth += 1,
+                b']' => depth -= 1,
+                _ => {}
+            }
+            end += 1;
+        }
+        if depth == 0 && attribute_marks_test(&code[start..end - 1]) {
+            return true;
+        }
+        pos = end.max(hash + 1);
     }
-    if tree_has_test_marker(&crate_path.join("src")) {
-        let kind = TargetKind::Unit;
-        targets.insert(
-            target_id(crate_dir, &kind, ""),
-            TestTarget {
-                manifest: manifest.to_string(),
-                package: package.to_string(),
-                kind,
-            },
-        );
-    }
-    let Ok(entries) = fs::read_dir(crate_path.join("tests")) else {
+    false
+}
+
+fn collect_rs_files(dir: &Path, skip: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Some(name) = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_string)
-        else {
+        let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        let (stem, entry_name) = if path.is_file() && name.ends_with(".rs") {
-            (name.trim_end_matches(".rs").to_string(), name.clone())
-        } else if path.is_dir() && path.join("main.rs").is_file() {
-            (name.clone(), format!("{name}/main.rs"))
+        if file_type.is_symlink() || skip(&path) {
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_rs_files(&path, skip, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn any_file_has_test_marker(files: &[PathBuf]) -> bool {
+    files.iter().any(|path| {
+        fs::read_to_string(path)
+            .map(|src| has_test_marker(&src))
+            .unwrap_or(false)
+    })
+}
+
+struct MetaTarget {
+    name: String,
+    kinds: Vec<String>,
+    src_path: PathBuf,
+    required_features: Vec<String>,
+}
+
+fn enabled_default_features(package: &Json) -> BTreeSet<String> {
+    let features = package.get("features");
+    let mut enabled = BTreeSet::new();
+    let mut pending = vec!["default".to_string()];
+    while let Some(name) = pending.pop() {
+        if !enabled.insert(name.clone()) {
+            continue;
+        }
+        let Some(entries) = features.and_then(|f| f.get(&name)) else {
+            continue;
+        };
+        for entry in entries.as_array().iter().filter_map(Json::as_str) {
+            if !entry.contains('/') && !entry.starts_with("dep:") {
+                pending.push(entry.to_string());
+            }
+        }
+    }
+    enabled
+}
+
+fn relative_id(repo_root: &Path, path: &Path) -> String {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical
+        .strip_prefix(repo_root)
+        .unwrap_or(&canonical)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn collect_package_targets(
+    repo_root: &Path,
+    manifest: &str,
+    package: &Json,
+    targets: &mut BTreeMap<String, TestTarget>,
+) {
+    let Some(package_name) = package.get("name").and_then(Json::as_str) else {
+        return;
+    };
+    let Some(manifest_path) = package.get("manifest_path").and_then(Json::as_str) else {
+        return;
+    };
+    let crate_dir_path = Path::new(manifest_path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let crate_dir = relative_id(repo_root, &crate_dir_path);
+    let default_features = enabled_default_features(package);
+    let meta: Vec<MetaTarget> = package
+        .get("targets")
+        .map(|t| t.as_array())
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|target| {
+            Some(MetaTarget {
+                name: target.get("name")?.as_str()?.to_string(),
+                kinds: target
+                    .get("kind")?
+                    .as_array()
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .map(str::to_string)
+                    .collect(),
+                src_path: PathBuf::from(target.get("src_path")?.as_str()?),
+                required_features: target
+                    .get("required-features")
+                    .map(|f| {
+                        f.as_array()
+                            .iter()
+                            .filter_map(Json::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+        })
+        .collect();
+
+    let bin_roots: Vec<&Path> = meta
+        .iter()
+        .filter(|t| t.kinds.iter().any(|k| k == "bin"))
+        .map(|t| t.src_path.as_path())
+        .collect();
+    let has_lib = meta.iter().any(|t| {
+        t.kinds.iter().any(|k| {
+            matches!(
+                k.as_str(),
+                "lib" | "rlib" | "dylib" | "cdylib" | "staticlib"
+            )
+        })
+    });
+
+    for target in &meta {
+        let enabled = target
+            .required_features
+            .iter()
+            .all(|feature| default_features.contains(feature));
+        let is_bin = target.kinds.iter().any(|k| k == "bin");
+        let is_lib = target.kinds.iter().any(|k| {
+            matches!(
+                k.as_str(),
+                "lib" | "rlib" | "dylib" | "cdylib" | "staticlib"
+            )
+        });
+        let is_test = target.kinds.iter().any(|k| k == "test");
+        let src_dir = target.src_path.parent().map(Path::to_path_buf);
+        let (id, kind) = if is_test {
+            (
+                relative_id(repo_root, &target.src_path),
+                TargetKind::Integration(target.name.clone()),
+            )
+        } else if is_lib {
+            let Some(dir) = src_dir else { continue };
+            let mut files = Vec::new();
+            collect_rs_files(
+                &dir,
+                &|path| bin_roots.contains(&path) || path == dir.join("bin"),
+                &mut files,
+            );
+            if !any_file_has_test_marker(&files) {
+                continue;
+            }
+            (format!("{crate_dir}#lib"), TargetKind::Lib)
+        } else if is_bin {
+            let Some(dir) = src_dir else { continue };
+            let is_main = target.src_path.file_name().is_some_and(|n| n == "main.rs");
+            let mut files = Vec::new();
+            if is_main && !has_lib {
+                collect_rs_files(
+                    &dir,
+                    &|path| {
+                        bin_roots.contains(&path) && path != target.src_path
+                            || path == dir.join("bin")
+                    },
+                    &mut files,
+                );
+                files.push(target.src_path.clone());
+            } else {
+                files.push(target.src_path.clone());
+            }
+            if !any_file_has_test_marker(&files) {
+                continue;
+            }
+            (
+                format!("{crate_dir}#bin:{}", target.name),
+                TargetKind::Bin(target.name.clone()),
+            )
         } else {
             continue;
         };
-        let kind = TargetKind::Integration(stem);
         targets.insert(
-            target_id(crate_dir, &kind, &entry_name),
+            id,
             TestTarget {
                 manifest: manifest.to_string(),
-                package: package.to_string(),
+                package: package_name.to_string(),
                 kind,
+                enabled,
             },
         );
     }
 }
 
-pub fn enumerate_test_targets(repo_root: &Path) -> BTreeMap<String, TestTarget> {
+fn cargo_metadata(repo_root: &Path, manifest: &str) -> Result<Json, String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--offline",
+        ])
+        .arg("--manifest-path")
+        .arg(repo_root.join(manifest))
+        .current_dir(repo_root)
+        .output()
+        .map_err(|err| format!("could not run cargo metadata for {manifest}: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo metadata failed for {manifest} ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    parse_json(&String::from_utf8_lossy(&output.stdout))
+        .map_err(|err| format!("cargo metadata output for {manifest} is not valid JSON: {err}"))
+}
+
+pub fn enumerate_test_targets(repo_root: &Path) -> Result<BTreeMap<String, TestTarget>, String> {
     let mut targets = BTreeMap::new();
-    if let Ok(entries) = fs::read_dir(repo_root.join(SERVER_CRATES_DIR)) {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                let crate_dir = format!("{SERVER_CRATES_DIR}/{name}");
-                collect_crate_targets(repo_root, SERVER_MANIFEST, &crate_dir, &mut targets);
+    let manifests: [(&str, Option<&[&str]>); 2] = [
+        (SERVER_MANIFEST, None),
+        (GPUI_MANIFEST, Some(&GPUI_PACKAGES)),
+    ];
+    for (manifest, only) in manifests {
+        if !repo_root.join(manifest).is_file() {
+            if manifest == SERVER_MANIFEST {
+                return Err(format!("{SERVER_MANIFEST} is missing"));
             }
+            continue;
+        }
+        let metadata = cargo_metadata(repo_root, manifest)?;
+        for package in metadata
+            .get("packages")
+            .map(|p| p.as_array())
+            .unwrap_or(&[])
+        {
+            let name = package.get("name").and_then(Json::as_str).unwrap_or("");
+            if only.is_some_and(|names| !names.contains(&name)) {
+                continue;
+            }
+            collect_package_targets(repo_root, manifest, package, &mut targets);
         }
     }
-    for crate_dir in GPUI_CRATE_DIRS {
-        collect_crate_targets(repo_root, GPUI_MANIFEST, crate_dir, &mut targets);
-    }
-    targets
+    Ok(targets)
 }
 
 pub fn check_unrun_tests_repo(repo_root: &Path, violations: &mut Vec<Violation>) {
-    let script = repo_root.join(CI_SCRIPT);
-    if !script.is_file() || !repo_root.join(SERVER_MANIFEST).is_file() {
+    let script_present = repo_root.join(CI_SCRIPT).exists();
+    let list_present = repo_root.join(UNRUN_TESTS_LIST).exists();
+    if !script_present && !list_present {
+        return;
+    }
+    let root = match fs::canonicalize(repo_root) {
+        Ok(root) => root,
+        Err(err) => {
+            violations.push(script_violation(format!(
+                "could not resolve repo root {}: {err}",
+                repo_root.display()
+            )));
+            return;
+        }
+    };
+    if !script_present {
+        violations.push(script_violation(format!(
+            "{CI_SCRIPT} is missing; the CI-run test set cannot be derived"
+        )));
+        return;
+    }
+    if !repo_root.join(SERVER_MANIFEST).exists() {
+        violations.push(script_violation(format!(
+            "{SERVER_MANIFEST} is missing; the test targets cannot be enumerated"
+        )));
         return;
     }
     let output = Command::new("bash")
-        .arg(&script)
+        .arg(root.join(CI_SCRIPT))
         .arg("--print-ssot")
-        .current_dir(repo_root)
+        .current_dir(&root)
         .output();
     let ssot = match output {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         Ok(out) => {
-            violations.push(list_violation(
-                1,
-                format!(
-                    "{CI_SCRIPT} --print-ssot failed ({}); the CI-run test set cannot be derived: {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
-            ));
+            violations.push(script_violation(format!(
+                "{CI_SCRIPT} --print-ssot failed ({}); the CI-run test set cannot be derived: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
             return;
         }
         Err(err) => {
-            violations.push(list_violation(
-                1,
-                format!("could not run bash {CI_SCRIPT} --print-ssot: {err}"),
-            ));
+            violations.push(script_violation(format!(
+                "could not run bash {CI_SCRIPT} --print-ssot: {err}"
+            )));
             return;
         }
     };
-    let runs = parse_ci_runs(&ssot);
-    let list = fs::read_to_string(repo_root.join(UNRUN_TESTS_LIST)).ok();
-    check_unrun_tests_state(
-        &enumerate_test_targets(repo_root),
-        &runs,
-        list.as_deref(),
-        violations,
-    );
+    let (runs, malformed) = parse_ci_runs(&ssot);
+    for line in &malformed {
+        violations.push(script_violation(format!(
+            "malformed TEST declaration in {CI_SCRIPT} --print-ssot: `{line}`"
+        )));
+    }
+    if runs.is_empty() {
+        violations.push(script_violation(format!(
+            "{CI_SCRIPT} --print-ssot declared no TEST runs; the CI-run test set is empty"
+        )));
+        return;
+    }
+    let targets = match enumerate_test_targets(&root) {
+        Ok(targets) => targets,
+        Err(err) => {
+            violations.push(script_violation(err));
+            return;
+        }
+    };
+    if targets.is_empty() {
+        violations.push(script_violation(
+            "no test targets were enumerated; the workspace scan found nothing".to_string(),
+        ));
+        return;
+    }
+    let list = fs::read_to_string(root.join(UNRUN_TESTS_LIST)).ok();
+    check_unrun_tests_state(&targets, &runs, list.as_deref(), violations);
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CiRun, RunScope, TargetKind, TestTarget, UNRUN_TESTS_BOOTSTRAP_LINES, UNRUN_TESTS_LIST,
-        UNRUN_TESTS_RULE, UNRUN_TESTS_RULE_SOURCE, check_unrun_tests_state, parse_ci_runs,
-        target_is_run,
+        CiRun, TargetKind, TestTarget, UNRUN_TESTS_LIST, UNRUN_TESTS_RULE, UNRUN_TESTS_RULE_SOURCE,
+        check_unrun_tests_state, has_test_marker, parse_ci_runs, target_is_run,
     };
     use crate::{Violation, lint_diff_text};
     use std::collections::BTreeMap;
 
     const CRATE: &str = "server-rs/crates/af-x";
 
+    fn target(kind: TargetKind) -> TestTarget {
+        TestTarget {
+            manifest: "server-rs/Cargo.toml".to_string(),
+            package: "af-x".to_string(),
+            kind,
+            enabled: true,
+        }
+    }
+
     fn integration(name: &str) -> (String, TestTarget) {
         (
             format!("{CRATE}/tests/{name}.rs"),
-            TestTarget {
-                manifest: "server-rs/Cargo.toml".to_string(),
-                package: "af-x".to_string(),
-                kind: TargetKind::Integration(name.to_string()),
-            },
+            target(TargetKind::Integration(name.to_string())),
         )
     }
 
-    fn unit() -> (String, TestTarget) {
-        (
-            format!("{CRATE}#unit"),
-            TestTarget {
-                manifest: "server-rs/Cargo.toml".to_string(),
-                package: "af-x".to_string(),
-                kind: TargetKind::Unit,
-            },
-        )
+    fn lib() -> (String, TestTarget) {
+        (format!("{CRATE}#lib"), target(TargetKind::Lib))
     }
 
-    fn run(scope: RunScope) -> CiRun {
+    fn run(tokens: &[&str]) -> CiRun {
         CiRun {
             manifest: "server-rs/Cargo.toml".to_string(),
             package: "af-x".to_string(),
-            scope,
+            tokens: tokens.iter().map(|t| t.to_string()).collect(),
         }
     }
 
@@ -421,11 +781,17 @@ mod tests {
         )
     }
 
+    fn added_file_diff(path: &str) -> String {
+        format!(
+            "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,1 @@\n+fn x() {{}}\n"
+        )
+    }
+
     #[test]
     fn a_target_neither_run_nor_listed_is_a_violation() {
         let hits = state_hits(
             vec![integration("alpha"), integration("beta")],
-            &[run(RunScope::Test("alpha".to_string()))],
+            &[run(&["--test", "alpha"])],
             Some(""),
         );
         assert_eq!(hits.len(), 1);
@@ -439,7 +805,7 @@ mod tests {
         let (id, _) = integration("alpha");
         let hits = state_hits(
             vec![integration("alpha")],
-            &[run(RunScope::Test("alpha".to_string()))],
+            &[run(&["--test", "alpha"])],
             Some(&format!("{id}\n")),
         );
         assert_eq!(hits.len(), 1);
@@ -465,20 +831,132 @@ mod tests {
     fn listed_unrun_targets_and_ci_run_targets_pass() {
         let (listed, _) = integration("beta");
         let hits = state_hits(
-            vec![integration("alpha"), integration("beta"), unit()],
-            &[
-                run(RunScope::Test("alpha".to_string())),
-                run(RunScope::Flags(vec!["--lib".to_string()])),
-            ],
+            vec![integration("alpha"), integration("beta"), lib()],
+            &[run(&["--test", "alpha"]), run(&["--lib"])],
             Some(&format!("{listed}\n")),
         );
         assert!(hits.is_empty());
     }
 
     #[test]
-    fn growing_the_list_is_a_violation() {
+    fn a_target_whose_required_features_are_off_is_not_run() {
+        let (id, mut gated) = integration("alpha");
+        gated.enabled = false;
+        let hits = state_hits(vec![(id, gated)], &[run(&[])], Some(""));
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].message.contains("neither run by a CI stage"));
+    }
+
+    #[test]
+    fn flags_decide_which_targets_ci_runs() {
+        let alpha = target(TargetKind::Integration("alpha".to_string()));
+        let beta = target(TargetKind::Integration("beta".to_string()));
+        let unit_lib = target(TargetKind::Lib);
+        let unit_bin = target(TargetKind::Bin("tool".to_string()));
+
+        let lib_bins = [run(&["--lib", "--bins"])];
+        assert!(target_is_run(&lib_bins, &unit_lib));
+        assert!(target_is_run(&lib_bins, &unit_bin));
+        assert!(!target_is_run(&lib_bins, &alpha));
+
+        let tests = [run(&["--tests"])];
+        assert!(target_is_run(&tests, &unit_lib));
+        assert!(target_is_run(&tests, &unit_bin));
+        assert!(target_is_run(&tests, &alpha));
+
+        let one = [run(&["--test", "alpha"])];
+        assert!(target_is_run(&one, &alpha));
+        assert!(!target_is_run(&one, &beta));
+        assert!(!target_is_run(&one, &unit_lib));
+
+        let only_lib = [run(&["--lib"])];
+        assert!(target_is_run(&only_lib, &unit_lib));
+        assert!(!target_is_run(&only_lib, &unit_bin));
+
+        assert!(target_is_run(&[run(&[])], &alpha));
+        assert!(target_is_run(&[run(&[])], &unit_lib));
+    }
+
+    #[test]
+    fn a_filter_after_double_dash_is_not_full_coverage() {
+        let unit_lib = target(TargetKind::Lib);
+        let filtered = [run(&["--lib", "--", "some_filter"])];
+        assert!(!target_is_run(&filtered, &unit_lib));
+        let bare_separator = [run(&["--lib", "--"])];
+        assert!(target_is_run(&bare_separator, &unit_lib));
+    }
+
+    #[test]
+    fn runs_of_other_packages_do_not_cover_a_target() {
+        let alpha = target(TargetKind::Integration("alpha".to_string()));
+        let other = CiRun {
+            manifest: "server-rs/Cargo.toml".to_string(),
+            package: "af-y".to_string(),
+            tokens: vec![],
+        };
+        assert!(!target_is_run(&[other], &alpha));
+    }
+
+    #[test]
+    fn parses_test_declarations_and_reports_malformed_lines() {
+        let ssot = "STAGE|1|x|run_stage_1|t|m\nTEST|server-rs/Cargo.toml|af-x|flags:\nTEST|server-rs/Cargo.toml|af-x|flags:--test+alpha\nTEST|server-rs/Cargo.toml|af-x|flags:--lib+--+f\nTEST|bad\nTEST|server-rs/Cargo.toml|af-x|all\n";
+        let (runs, malformed) = parse_ci_runs(ssot);
+        assert_eq!(runs.len(), 3);
+        assert!(runs[0].tokens.is_empty());
+        assert_eq!(runs[1].tokens, vec!["--test", "alpha"]);
+        assert_eq!(runs[2].tokens, vec!["--lib", "--", "f"]);
+        assert_eq!(malformed.len(), 2);
+    }
+
+    #[test]
+    fn test_markers_come_from_code_not_strings_or_comments() {
+        assert!(has_test_marker("#[test]\nfn a() {}\n"));
+        assert!(has_test_marker("#[tokio::test]\nasync fn a() {}\n"));
+        assert!(has_test_marker(
+            "#[tokio::test(flavor = \"multi_thread\")]\nasync fn a() {}\n"
+        ));
+        assert!(has_test_marker("#[cfg(test)]\nmod tests {}\n"));
+        assert!(has_test_marker("#[cfg(all(unix, test))]\nmod tests {}\n"));
+        assert!(has_test_marker("#![cfg(test)]\n"));
+        assert!(!has_test_marker("const S: &str = \"#[cfg(test)]\";\n"));
+        assert!(!has_test_marker("// #[test]\nfn a() {}\n"));
+        assert!(!has_test_marker("#[cfg(not(test))]\nfn a() {}\n"));
+        assert!(!has_test_marker(
+            "#[cfg_attr(test, derive(Debug))]\nstruct A;\n"
+        ));
+        assert!(!has_test_marker("#[derive(Debug)]\nstruct A;\n"));
+    }
+
+    #[test]
+    fn growing_the_list_without_a_new_target_is_a_violation() {
         let diff = modified_diff("@@ -1,1 +1,2 @@\n a.rs\n+b.rs\n");
         assert_eq!(diff_hits(&diff), vec![2]);
+    }
+
+    #[test]
+    fn replacing_a_listed_line_is_a_violation() {
+        let diff = modified_diff("@@ -1,2 +1,2 @@\n a.rs\n-b.rs\n+z.rs\n");
+        assert_eq!(diff_hits(&diff), vec![2]);
+    }
+
+    #[test]
+    fn listing_a_target_the_same_diff_adds_is_allowed() {
+        let new_test = format!("{CRATE}/tests/fresh.rs");
+        let diff = added_file_diff(&new_test)
+            + &modified_diff(&format!("@@ -1,1 +1,2 @@\n a.rs\n+{new_test}\n"));
+        assert!(diff_hits(&diff).is_empty());
+        let other = modified_diff("@@ -1,1 +1,2 @@\n a.rs\n+server-rs/crates/af-x/tests/old.rs\n");
+        assert_eq!(diff_hits(&(added_file_diff(&new_test) + &other)), vec![2]);
+    }
+
+    #[test]
+    fn listing_a_target_of_a_new_test_section_is_allowed() {
+        let manifest = format!("{CRATE}/Cargo.toml");
+        let section = format!(
+            "diff --git a/{manifest} b/{manifest}\nindex 1111111..2222222 100644\n--- a/{manifest}\n+++ b/{manifest}\n@@ -1,1 +1,3 @@\n a\n+[[test]]\n+name = \"old\"\n"
+        );
+        let list = modified_diff("@@ -1,1 +1,2 @@\n a.rs\n+server-rs/crates/af-x/tests/old.rs\n");
+        assert!(diff_hits(&(section + &list)).is_empty());
     }
 
     #[test]
@@ -490,70 +968,38 @@ mod tests {
     }
 
     #[test]
+    fn renaming_the_list_away_or_onto_its_path_is_a_violation() {
+        let away = format!(
+            "diff --git a/{UNRUN_TESTS_LIST} b/tools/old.txt\nrename from {UNRUN_TESTS_LIST}\nrename to tools/old.txt\n"
+        );
+        assert_eq!(diff_hits(&away), vec![1]);
+        let onto = format!(
+            "diff --git a/tools/old.txt b/{UNRUN_TESTS_LIST}\nrename from tools/old.txt\nrename to {UNRUN_TESTS_LIST}\n"
+        );
+        assert_eq!(diff_hits(&onto), vec![1]);
+    }
+
+    #[test]
+    fn a_binary_replacement_of_the_list_is_a_violation() {
+        let diff = format!(
+            "diff --git a/{UNRUN_TESTS_LIST} b/{UNRUN_TESTS_LIST}\nindex 1111111..2222222 100644\nBinary files a/{UNRUN_TESTS_LIST} and b/{UNRUN_TESTS_LIST} differ\n"
+        );
+        assert_eq!(diff_hits(&diff), vec![1]);
+    }
+
+    #[test]
     fn recreating_the_list_without_the_rule_is_a_violation() {
         let diff = format!(
             "diff --git a/{UNRUN_TESTS_LIST} b/{UNRUN_TESTS_LIST}\nnew file mode 100644\n--- /dev/null\n+++ b/{UNRUN_TESTS_LIST}\n@@ -0,0 +1,1 @@\n+a.rs\n"
         );
         assert_eq!(diff_hits(&diff), vec![1]);
-        let with_rule = format!(
-            "diff --git a/{UNRUN_TESTS_RULE_SOURCE} b/{UNRUN_TESTS_RULE_SOURCE}\nnew file mode 100644\n--- /dev/null\n+++ b/{UNRUN_TESTS_RULE_SOURCE}\n@@ -0,0 +1,1 @@\n+x\n{diff}"
-        );
+        let with_rule = added_file_diff(UNRUN_TESTS_RULE_SOURCE) + &diff;
         assert!(diff_hits(&with_rule).is_empty());
-    }
-
-    #[test]
-    fn creating_the_list_with_the_rule_is_capped_at_the_bootstrap_size() {
-        let create = |lines: usize| {
-            let mut diff = format!(
-                "diff --git a/{UNRUN_TESTS_RULE_SOURCE} b/{UNRUN_TESTS_RULE_SOURCE}\nnew file mode 100644\n--- /dev/null\n+++ b/{UNRUN_TESTS_RULE_SOURCE}\n@@ -0,0 +1,1 @@\n+x\ndiff --git a/{UNRUN_TESTS_LIST} b/{UNRUN_TESTS_LIST}\nnew file mode 100644\n--- /dev/null\n+++ b/{UNRUN_TESTS_LIST}\n@@ -0,0 +1,{lines} @@\n"
-            );
-            for index in 0..lines {
-                diff.push_str(&format!("+t{index}.rs\n"));
-            }
-            diff
-        };
-        assert!(diff_hits(&create(UNRUN_TESTS_BOOTSTRAP_LINES)).is_empty());
-        assert_eq!(
-            diff_hits(&create(UNRUN_TESTS_BOOTSTRAP_LINES + 1)),
-            vec![UNRUN_TESTS_BOOTSTRAP_LINES + 1]
-        );
     }
 
     #[test]
     fn shrinking_the_list_is_allowed() {
         let diff = modified_diff("@@ -1,3 +1,1 @@\n a.rs\n-b.rs\n-c.rs\n");
         assert!(diff_hits(&diff).is_empty());
-    }
-
-    #[test]
-    fn scope_decides_which_targets_ci_runs() {
-        let (_, alpha) = integration("alpha");
-        let (_, unit_target) = unit();
-        let lib_bins = [run(RunScope::Flags(vec![
-            "--lib".to_string(),
-            "--bins".to_string(),
-        ]))];
-        assert!(target_is_run(&lib_bins, &unit_target));
-        assert!(!target_is_run(&lib_bins, &alpha));
-        let filtered = [run(RunScope::LibFiltered)];
-        assert!(!target_is_run(&filtered, &unit_target));
-        assert!(target_is_run(&[run(RunScope::All)], &alpha));
-        assert!(!target_is_run(
-            &[run(RunScope::Test("beta".to_string()))],
-            &alpha
-        ));
-    }
-
-    #[test]
-    fn parses_test_declarations_from_the_ssot() {
-        let ssot = "STAGE|1|x|run_stage_1|t|m\nTEST|server-rs/Cargo.toml|af-x|all\nTEST|server-rs/Cargo.toml|af-x|test:alpha\nTEST|server-rs/Cargo.toml|af-x|flags:--lib+--bins\nTEST|server-rs/Cargo.toml|af-x|lib-filtered\nTEST|bad\n";
-        let runs = parse_ci_runs(ssot);
-        assert_eq!(runs.len(), 4);
-        assert_eq!(runs[1].scope, RunScope::Test("alpha".to_string()));
-        assert_eq!(
-            runs[2].scope,
-            RunScope::Flags(vec!["--lib".to_string(), "--bins".to_string()])
-        );
-        assert_eq!(runs[3].scope, RunScope::LibFiltered);
     }
 }
