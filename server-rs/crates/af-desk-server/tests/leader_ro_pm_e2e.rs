@@ -605,6 +605,7 @@ sys.exit(1)
         prompt: "Inspect repo safely".to_string(),
         attachments: Vec::new(),
         is_queued_recovery: false,
+        turn_wake: None,
     });
 
     let detail = h.wait_idle(&legacy_pm.id, 1).await;

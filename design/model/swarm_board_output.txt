@@ -1,0 +1,110 @@
+== 17a: 보드·소유권·입장 (프로젝트 1, 슬라이스 2, 경로 원자 x·y·보호) ==
+설계(Claude·Codex PM)                          상태  1167539  전이   7097011  반례 0
+설계(AGY PM, 읽기 잠금 게이트)                        상태  2012204  전이  12368398  반례 0
+-- 변이: 지정한 성질만 반례가 나와야 한다
+no_lease_admission 선언·임대 교집합 검사 끔            상태  1147015  전이   6986503  반례: B1
+    기대 성질 B1: 나옴  그 밖의 성질·순환: 안 나옴
+allow_protected_decl 보호 경로 선언 허용             상태  1159838  전이   7052251  반례: B1
+    기대 성질 B1: 나옴  그 밖의 성질·순환: 안 나옴
+lease_release_on_done 미병합 run.done에서 임대 반납   상태  1169987  전이   7101507  반례: B1
+    기대 성질 B1: 나옴  그 밖의 성질·순환: 안 나옴
+commit_only_diff base_oid..HEAD만 보고 미커밋 변경 무시 상태  1064339  전이   6336163  반례: B2
+    기대 성질 B2: 나옴  그 밖의 성질·순환: 안 나옴
+conflict_freezes_run conflict에서 재부착 영구 동결    상태  1134899  전이   6743779  반례: B2
+    기대 성질 B2: 나옴  그 밖의 성질·순환: 안 나옴
+no_conflict_signal sterile git 감시가 conflict를 내지 않음 상태  1036979  전이   6195955  반례: B2
+    기대 성질 B2: 나옴  그 밖의 성질·순환: 안 나옴
+done_from_report 워커 자기 보고로 완료 표시             상태  1348147  전이   7458227  반례: B3
+    기대 성질 B3: 나옴  그 밖의 성질·순환: 안 나옴
+done_ignores_conflict 미해소 conflict를 두고 완료 표시 상태  1267891  전이   7297715  반례: B3
+    기대 성질 B3: 나옴  그 밖의 성질·순환: 안 나옴
+start_any_provenance 단계 ③ 비-user 출처 시작       상태  1166618  전이   7080092  반례: B4
+    기대 성질 B4: 나옴  그 밖의 성질·순환: 안 나옴
+stage4_no_approval 단계 ④ 승인 CAS 없이 입장         상태   476063  전이   2799341  반례: B4
+    기대 성질 B4: 나옴  그 밖의 성질·순환: 안 나옴
+approval_reusable 승인 CAS 1회 소비 가드 끔          상태  1772759  전이   8307451  반례: B4
+    기대 성질 B4: 나옴  그 밖의 성질·순환: 안 나옴
+approval_not_bound 승인을 plan_sha에 결속하지 않음     상태  1167755  전이   7097515  반례: B4
+    기대 성질 B4: 나옴  그 밖의 성질·순환: 안 나옴
+stage3_requires_approval 단계 ③에도 승인 CAS 요구    상태   697783  전이   4315394  반례: B4
+    기대 성질 B4: 나옴  그 밖의 성질·순환: 안 나옴
+stage4_requires_user_wake 승인 뒤 user 출처 PM 턴을 다시 요구 상태   884024  전이   5334592  반례: B4
+    기대 성질 B4: 나옴  그 밖의 성질·순환: 안 나옴
+mark_at_enqueue 대기 큐 입장 때 start_attempted 기록 상태  1066050  전이   6400796  반례: B5
+    기대 성질 B5: 나옴  그 밖의 성질·순환: 안 나옴
+estop_flag_only estop_epoch 비교 없이 깃발만 재확인    상태  1163987  전이   7067607  반례: B5
+    기대 성질 B5: 나옴  그 밖의 성질·순환: 안 나옴
+no_estop_recheck 입장·슬롯 배정 때 estop 깃발 재확인 끔   상태  1172127  전이   7122803  반례: B5
+    기대 성질 B5: 나옴  그 밖의 성질·순환: 안 나옴
+approval_epoch_from_admit 사람 승인이 아니라 입장 시점 epoch에 결속 상태  1167733  전이   7097297  반례: B5
+    기대 성질 B5: 나옴  그 밖의 성질·순환: 안 나옴
+stage3_epoch_from_call estop에 PM 턴을 끊지 않고 start_session 호출 시점 epoch 기록 상태  1556373  전이   9813312  반례: B5
+    기대 성질 B5: 나옴  그 밖의 성질·순환: 안 나옴
+pm_crash_drops_cards PM 크래시가 미제출 카드를 지움      상태  1183563  전이   7113035  반례: B6
+    기대 성질 B6: 나옴  그 밖의 성질·순환: 안 나옴
+restart_resubmits 재기동 때 새 request_id로 다시 af start 상태   961115  전이   5231469  반례: B7
+    기대 성질 B7: 나옴  그 밖의 성질·순환: 안 나옴
+release_unknown_unconfirmed af start 부재 확정 전 unknown 임대 해제 상태  1200495  전이   7229500  반례: B7
+    기대 성질 B7: 나옴  그 밖의 성질·순환: 안 나옴
+skip_lock_check AGY 읽기 잠금 판정 끔               상태  2210852  전이  12804264  반례: B8
+    기대 성질 B8: 나옴  그 밖의 성질·순환: 안 나옴
+pm_model_override PM이 고른 모델로 제출              상태   220167  전이   1217599  반례: B9
+    기대 성질 B9: 나옴  그 밖의 성질·순환: 안 나옴
+mismatch_unflagged 관측 모델 불일치를 예외로 올리지 않음     상태   883357  전이   5224321  반례: B9
+    기대 성질 B9: 나옴  그 밖의 성질·순환: 안 나옴
+== 17b: 전역 스케줄러 (프로젝트 3, G=2, 프로젝트 상한 2, Burst Cap 1) ==
+설계(정체 없음)                                    상태     9345  전이     49261  반례 0
+설계(프로젝트0 lock 정체·해소, live_children 셈)        상태    53630  전이    287172  반례 0
+-- 겹침 확인: 꺼도 반례가 없어야 한다
+no_burst_cap Burst Cap만 끔((counted, last_seq) 정렬이 덮음) 상태    53630  전이    287172  반례 0
+-- 변이: 지정한 성질만 반례가 나와야 한다
+no_global_cap 전역 정원 검사 끔                     상태    10027  전이     52072  반례: G1
+    기대 성질 G1: 나옴  그 밖의 성질·순환: 안 나옴
+attach_unchecked 붙이기 지점 전역 정원 검사 끔           상태    10027  전이     51441  반례: G1
+    기대 성질 G1: 나옴  그 밖의 성질·순환: 안 나옴
+stale_counts_as_zero stale 프로젝트를 0으로 셈       상태    54408  전이    289132  반례: G1
+    기대 성질 G1: 나옴  그 밖의 성질·순환: 안 나옴
+fifo_global 요청 순서대로 배정(counted 정렬·Burst Cap 끔) 상태     2549  전이     12664  반례: FL-L1, G2
+    기대 성질 G2,FL-L1: 나옴  그 밖의 성질·순환: 안 나옴
+fifo_keeps_burst counted 정렬만 끄고 Burst Cap 유지 상태     8535  전이     43523  반례: FL-L1
+    기대 성질 FL-L1: 나옴  그 밖의 성질·순환: 안 나옴
+no_last_seq_tiebreak 동률에서 last_seq 대신 고정 순서  상태     8535  전이     43523  반례: FL-L1
+    기대 성질 FL-L1: 나옴  그 밖의 성질·순환: 안 나옴
+waiting_human_holds_slot waiting human run이 슬롯 점유 상태     2118  전이      8271  반례: G3
+    기대 성질 G3: 나옴  그 밖의 성질·순환: 안 나옴
+stale_snapshot_counted stale 프로젝트를 멈춘 스냅숏 counted로 셈 상태    53630  전이    286648  반례: G4
+    기대 성질 G4: 나옴  그 밖의 성질·순환: 안 나옴
+stuck_blocks_all 단일 순차 읽기가 정체 저장소에서 전체를 막음   상태    51440  전이    265427  반례: G4
+    기대 성질 G4: 나옴  그 밖의 성질·순환: 안 나옴
+admit_ignores_hold 입장 관문이 보류를 보지 않음          상태    10478  전이     51569  반례: G5
+    기대 성질 G5: 나옴  그 밖의 성질·순환: 안 나옴
+clear_before_drain hold.drained 전 --clear 수락 상태    73210  전이    340692  반례: G5
+    기대 성질 G5: 나옴  그 밖의 성질·순환: 안 나옴
+== 17c: 홈 1:1 결속 (메시지 1, 프로젝트 X·Y, X 재등록) ==
+설계(1메시지 = 1프로젝트 결속)                          상태      370  전이       690  반례 0
+-- 변이: 지정한 성질만 반례가 나와야 한다
+unbound_wakes 결속 없이 Orchestrator가 PM을 user로 깨움 상태      286  전이       550  반례: R1
+    기대 성질 R1: 나옴  그 밖의 성질·순환: 안 나옴
+binding_reusable 결속 재소비 허용                   상태      446  전이       944  반례: R1
+    기대 성질 R1: 나옴  그 밖의 성질·순환: 안 나옴
+rewrite_grants_user 고쳐 쓴 글에 user 출처 부여       상태      230  전이       490  반례: R1
+    기대 성질 R1: 나옴  그 밖의 성질·순환: 안 나옴
+bound_never_delivered 결속한 메시지를 전달하지 않음       상태      192  전이       395  반례: R1
+    기대 성질 R1: 나옴  그 밖의 성질·순환: 안 나옴
+ambiguous_first_match 모호한 이름을 첫 후보로 결속       상태      238  전이       446  반례: R2
+    기대 성질 R2: 나옴  그 밖의 성질·순환: 안 나옴
+orch_stalls Orchestrator가 결속·카드·안내 없이 멈춤     상태       76  전이       138  반례: R2
+    기대 성질 R2: 나옴  그 밖의 성질·순환: 안 나옴
+message_pm_spawns 비-user message_pm 턴에 시작 허용 상태      463  전이       876  반례: R3
+    기대 성질 R3: 나옴  그 밖의 성질·순환: 안 나옴
+message_pm_unbound_user 결속 없는 user 출처 message_pm에 시작 허용 상태      470  전이       890  반례: R3
+    기대 성질 R3: 나옴  그 밖의 성질·순환: 안 나옴
+multi_target_relay 한 메시지를 여러 PM에 LLM 릴레이     상태      528  전이       984  반례: R4
+    기대 성질 R4: 나옴  그 밖의 성질·순환: 안 나옴
+pm_never_ends 깨어난 PM 턴이 끝나지 않음               상태      140  전이       204  반례: R4
+    기대 성질 R4: 나옴  그 밖의 성질·순환: 안 나옴
+no_target_epoch 전달 때 target_epoch 비교 끔       상태      363  전이       684  반례: R5
+    기대 성질 R5: 나옴  그 밖의 성질·순환: 안 나옴
+변이 검출: 47 / 47
+성질별 반례가 나온 설정이 있는 성질: 20 / 20
+결과: 기대대로

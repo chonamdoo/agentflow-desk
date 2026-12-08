@@ -121,7 +121,6 @@ name = "af-desk-tools"
 version = "0.1.0"
 dependencies = [
  "af-journey-runner",
- "af-leader-mcp",
  "af-protocol",
  "af-redact",
  "af-review-gate",
@@ -170,16 +169,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "url",
-]
-
-[[package]]
-name = "af-leader-mcp"
-version = "0.1.0"
-dependencies = [
- "af-redact",
- "libc",
- "serde",
- "serde_json",
 ]
 
 [[package]]

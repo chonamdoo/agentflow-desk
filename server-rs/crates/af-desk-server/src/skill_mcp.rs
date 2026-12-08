@@ -22,7 +22,7 @@ use crate::routes_batch1::run_db;
 
 pub const SKILL_MCP_SERVER_NAME: &str = "af_skills";
 
-pub const SKILL_MCP_TOOLS: [&str; 3] = ["skills_list", "skills_get", "skill_resources_read"];
+pub const SKILL_MCP_TOOLS: [&str; 2] = ["skills_list", "skills_get"];
 
 pub const SKILL_MCP_INDEX_RULE: &str = "Attached skills (pinned on-demand MCP catalog for `<<<skill-mcp …>>>` entries; mandatory skills remain inline below). Call `skills_get` (or SEP-2640 `skills/get` + `resources/read`) only when the task matches a `<<<skill-mcp …>>>` skill's description.\n";
 

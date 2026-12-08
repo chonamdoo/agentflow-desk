@@ -27,18 +27,20 @@ STAGE|2|adr_diff_lint|run_stage_2|ADR diff + manifest lint|tools/lint-diff.sh
 STAGE|3|rustfmt_changed|run_stage_3|rustfmt --edition 2024 --check on changed .rs files|rustfmt
 STAGE|4|clippy_server_rs|run_stage_4|cargo clippy (server-rs workspace)|server-rs/Cargo.toml:--workspace
 STAGE|5|clippy_desk_protocol|run_stage_5|cargo clippy (desk-protocol)|experiments/desk-gpui/Cargo.toml:desk-protocol
-STAGE|6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, and server/MCP budgets|server-rs/Cargo.toml:af-desk-server+af-leader-mcp+af-desk-tools+af-journey-runner
+STAGE|6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, and server budgets|server-rs/Cargo.toml:af-desk-server+af-desk-tools+af-journey-runner
 STAGE|7|repo_guards|run_stage_7|Rust repo guards|tools/lint-diff.sh
-STAGE|8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|server-rs/Cargo.toml:af-desk-server::provider_conformance+agy_ro_failclosed_e2e+bot_resume_reseed_e2e+bot_write_scope_e2e+af_delegation_and_room_reply_target_e2e::resolve_bot_turn_permission+resolved_permission_for_bot_turn+classify_bot_cwd+classify_executed_cwd+repo_cwd+turn_failover_history+ensure_provider_supports_permission+bot_workspace_write
+STAGE|8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|server-rs/Cargo.toml:af-desk-server::provider_conformance+agy_ro_failclosed_e2e+bot_resume_reseed_e2e+bot_write_scope_e2e+af_delegation_and_room_reply_target_e2e+mcp_codemode_contract_e2e+pm_swarm_home_routing_e2e+pm_swarm_mcp_e2e+room_skill_mcp_e2e::resolve_bot_turn_permission+resolved_permission_for_bot_turn+classify_bot_cwd+classify_executed_cwd+repo_cwd+turn_failover_history+ensure_provider_supports_permission+bot_workspace_write
 STAGE|9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|server-rs/Cargo.toml:af-arch-lint,.agent-flow/arch-rules.toml
-STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner+af-protocol+af-tamper-verdict,app/apps/web/src/generated/contracts,design/model/Cargo.toml:check_model_drift
+STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner+af-protocol+af-desk-db+af-tamper-verdict,app/apps/web/src/generated/contracts,design/model/Cargo.toml:check_model_drift
 STAGE|11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + bots write-scope real-server e2e|server-rs/Cargo.toml:af-desk-server::g1_wiring_gate+af-desk-tools,experiments/desk-gpui/Cargo.toml:desk-protocol::bots_write_scope_real_server_e2e
 TEST|server-rs/Cargo.toml|af-adr-lint|flags:
-TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+provider_conformance+--test+agy_ro_failclosed_e2e+--test+bot_resume_reseed_e2e+--test+bot_write_scope_e2e+--test+af_delegation_and_room_reply_target_e2e
+TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+provider_conformance+--test+agy_ro_failclosed_e2e+--test+bot_resume_reseed_e2e+--test+bot_write_scope_e2e+--test+af_delegation_and_room_reply_target_e2e+--test+mcp_codemode_contract_e2e+--test+pm_swarm_home_routing_e2e+--test+pm_swarm_mcp_e2e+--test+room_skill_mcp_e2e
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--lib+--+resolve_bot_turn_permission+resolved_permission_for_bot_turn+classify_bot_cwd+classify_executed_cwd+repo_cwd+turn_failover_history+ensure_provider_supports_permission+bot_workspace_write
 TEST|server-rs/Cargo.toml|af-desk-tools|flags:
 TEST|server-rs/Cargo.toml|af-journey-runner|flags:--lib+--bins
 TEST|server-rs/Cargo.toml|af-protocol|flags:
+TEST|server-rs/Cargo.toml|af-desk-db|flags:--test+pm_swarm_db+--test+af_delegate_tool_gate
+TEST|server-rs/Cargo.toml|af-tamper-verdict|flags:
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+g1_wiring_gate
 TEST|experiments/desk-gpui/Cargo.toml|desk-protocol|flags:--test+bots_write_scope_real_server_e2e
 EOF
@@ -113,9 +115,15 @@ node -e '
     [hasTarget(serverMeta, "af-desk-server", "bot_resume_reseed_e2e", "test"), "af-desk-server::bot_resume_reseed_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "bot_write_scope_e2e", "test"), "af-desk-server::bot_write_scope_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "af_delegation_and_room_reply_target_e2e", "test"), "af-desk-server::af_delegation_and_room_reply_target_e2e test"],
+    [hasTarget(serverMeta, "af-desk-server", "mcp_codemode_contract_e2e", "test"), "af-desk-server::mcp_codemode_contract_e2e test"],
+    [hasTarget(serverMeta, "af-desk-server", "pm_swarm_home_routing_e2e", "test"), "af-desk-server::pm_swarm_home_routing_e2e test"],
+    [hasTarget(serverMeta, "af-desk-server", "pm_swarm_mcp_e2e", "test"), "af-desk-server::pm_swarm_mcp_e2e test"],
+    [hasTarget(serverMeta, "af-desk-server", "room_skill_mcp_e2e", "test"), "af-desk-server::room_skill_mcp_e2e test"],
+    [hasPkg(serverMeta, "af-desk-db"), "server-rs package af-desk-db"],
+    [hasTarget(serverMeta, "af-desk-db", "pm_swarm_db", "test"), "af-desk-db::pm_swarm_db test"],
+    [hasTarget(serverMeta, "af-desk-db", "af_delegate_tool_gate", "test"), "af-desk-db::af_delegate_tool_gate test"],
     [hasPkg(serverMeta, "af-protocol"), "server-rs package af-protocol"],
     [hasPkg(serverMeta, "af-tamper-verdict"), "server-rs package af-tamper-verdict"],
-    [hasPkg(serverMeta, "af-leader-mcp"), "server-rs package af-leader-mcp"],
     [hasPkg(serverMeta, "af-desk-tools"), "server-rs package af-desk-tools"],
     [hasTarget(serverMeta, "af-desk-tools", "af-desk-tools", "bin"), "af-desk-tools bin"],
     [hasPkg(serverMeta, "af-journey-runner"), "server-rs package af-journey-runner"],
@@ -204,7 +212,7 @@ case "$cmd" in
         exit 0
         ;;
     esac
-    for mock_target in provider_conformance agy_ro_failclosed_e2e bot_resume_reseed_e2e bot_write_scope_e2e af_delegation_and_room_reply_target_e2e; do
+    for mock_target in provider_conformance agy_ro_failclosed_e2e bot_resume_reseed_e2e bot_write_scope_e2e af_delegation_and_room_reply_target_e2e mcp_codemode_contract_e2e pm_swarm_home_routing_e2e pm_swarm_mcp_e2e room_skill_mcp_e2e; do
       case " $* " in
         *" --test $mock_target "*)
           [ "${MOCK_FAIL_STAGE:-}" = "8_$mock_target" ] && exit 42
@@ -223,6 +231,9 @@ case "$cmd" in
         ;;
       *" -p af-protocol "*)
         [ "${MOCK_FAIL_STAGE:-}" = "10_protocol" ] && exit 42
+        ;;
+      *" -p af-desk-db "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_desk_db" ] && exit 42
         ;;
       *" -p af-tamper-verdict "*)
         [ "${MOCK_FAIL_STAGE:-}" = "10_tamper" ] && exit 42
@@ -398,7 +409,7 @@ for shell_bin in bash /bin/bash; do
     "rustfmt:--edition 2024 --check" \
     "cargo:clippy --manifest-path $POS_BOX/server-rs/Cargo.toml --workspace --tests -- -D warnings" \
     "cargo:clippy --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --tests -- -D warnings" \
-    "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server -p af-leader-mcp -p af-desk-tools -p af-journey-runner --release" \
+    "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server -p af-desk-tools -p af-journey-runner --release" \
     "gate:size-speed-gate --repo-root $POS_BOX --server-target-dir $POS_BOX/server-rs/target --strict" \
     "lint-diff-stage7:--repo-root $POS_BOX --check-repo-guards --repo-guards-base main" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --lib -- resolve_bot_turn_permission --list" \
@@ -409,12 +420,13 @@ for shell_bin in bash /bin/bash; do
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --lib -- turn_failover_history --list" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --lib -- ensure_provider_supports_permission --list" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --lib -- bot_workspace_write --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test provider_conformance --test agy_ro_failclosed_e2e --test bot_resume_reseed_e2e --test bot_write_scope_e2e --test af_delegation_and_room_reply_target_e2e" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test provider_conformance --test agy_ro_failclosed_e2e --test bot_resume_reseed_e2e --test bot_write_scope_e2e --test af_delegation_and_room_reply_target_e2e --test mcp_codemode_contract_e2e --test pm_swarm_home_routing_e2e --test pm_swarm_mcp_e2e --test room_skill_mcp_e2e" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --lib -- resolve_bot_turn_permission resolved_permission_for_bot_turn classify_bot_cwd classify_executed_cwd repo_cwd turn_failover_history ensure_provider_supports_permission bot_workspace_write" \
     "cargo:run --quiet --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-arch-lint --bin af-arch-lint -- check --repo-root $POS_BOX --config $POS_BOX/.agent-flow/arch-rules.toml --base main" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-journey-runner --lib --bins" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-protocol" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-db --test pm_swarm_db --test af_delegate_tool_gate" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-tamper-verdict" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- contract-parity-gate --repo-root $POS_BOX --base main" \
     "cargo:run --locked --manifest-path $POS_BOX/design/model/Cargo.toml --bin check_model_drift -- --repo-root $POS_BOX --strict" \
@@ -607,7 +619,7 @@ assert_fails "neg_stage_4" "$MUT_BOX" "4" "4" "5" "[stage 4/11]" --base main
 assert_fails "neg_stage_5" "$MUT_BOX" "5" "5" "6" "[stage 5/11]" --base main
 assert_fails "neg_stage_6_gate" "$MUT_BOX" "6" "6" "7" "[stage 6/11]" --base main
 assert_fails "neg_stage_7_guards" "$MUT_BOX" "7_guards" "7" "8" "[stage 7/11]" --base main
-for t in provider_conformance agy_ro_failclosed_e2e bot_resume_reseed_e2e bot_write_scope_e2e af_delegation_and_room_reply_target_e2e; do
+for t in provider_conformance agy_ro_failclosed_e2e bot_resume_reseed_e2e bot_write_scope_e2e af_delegation_and_room_reply_target_e2e mcp_codemode_contract_e2e pm_swarm_home_routing_e2e pm_swarm_mcp_e2e room_skill_mcp_e2e; do
   assert_fails "neg_stage_8_$t" "$MUT_BOX" "8_$t" "8" "9" "[stage 8/11]" --base main
 done
 assert_fails "neg_stage_8_lib" "$MUT_BOX" "8_lib" "8" "9" "[stage 8/11]" --base main
@@ -618,6 +630,7 @@ assert_fails "neg_stage_10_contracts" "$MUT_BOX" "10" "10" "11" "generated TS co
 assert_fails "neg_stage_10_desk_tools" "$MUT_BOX" "10_desk_tools" "10" "11" "[stage 10/11]" --base main
 assert_fails "neg_stage_10_journey" "$MUT_BOX" "10_journey" "10" "11" "[stage 10/11]" --base main
 assert_fails "neg_stage_10_protocol" "$MUT_BOX" "10_protocol" "10" "11" "[stage 10/11]" --base main
+assert_fails "neg_stage_10_desk_db" "$MUT_BOX" "10_desk_db" "10" "11" "[stage 10/11]" --base main
 assert_fails "neg_stage_10_tamper" "$MUT_BOX" "10_tamper" "10" "11" "[stage 10/11]" --base main
 assert_fails "neg_stage_10_parity" "$MUT_BOX" "10_parity" "10" "11" "[stage 10/11]" --base main
 assert_fails "neg_stage_10_drift" "$MUT_BOX" "10_drift" "10" "11" "[stage 10/11]" --base main
@@ -628,4 +641,4 @@ assert_fails "neg_stage_11_g3" "$MUT_BOX" "11_g3" "11" "" "[stage 11/11]" --base
 assert_fails "neg_stage_11_g5" "$MUT_BOX" "11_g5" "11" "" "[stage 11/11]" --base main
 assert_fails "neg_stage_11_e2e" "$MUT_BOX" "11_e2e" "11" "" "[stage 11/11]" --base main
 
-echo "check-adr-ci-ssot-test PASS: parity=11/11 positive=ok negative_controls=${NEG_COUNT}/44"
+echo "check-adr-ci-ssot-test PASS: parity=11/11 positive=ok negative_controls=${NEG_COUNT}/49"

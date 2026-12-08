@@ -18,6 +18,10 @@ import {
 } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
 import { toast } from "sonner";
+import {
+  formatHomeProjectRequestError,
+  type HomeProjectInterceptDecision,
+} from "@/components/orchestration/home-project-request-controller";
 import { Button } from "@/components/ui/button";
 import { type SendMode, useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
@@ -293,17 +297,27 @@ export function SessionComposer({
   running,
   checking = false,
   pinnedBanner,
+  extraOptions,
   allowSideChat,
   compact = false,
   onMessageSent,
+  checkInterceptSend,
+  onInterceptBlocked,
+  onInterceptSend,
+  interceptSending = false,
 }: {
   session: Session;
   running: boolean;
   checking?: boolean;
   pinnedBanner?: ReactNode;
+  extraOptions?: ReactNode;
   allowSideChat?: boolean;
   compact?: boolean;
   onMessageSent?: () => void;
+  checkInterceptSend?: (input: UserInputInit) => HomeProjectInterceptDecision;
+  onInterceptBlocked?: (targetLabel: string, content: string, message: string) => void;
+  onInterceptSend?: (input: UserInputInit) => Promise<unknown>;
+  interceptSending?: boolean;
 }) {
   const client = useClient();
   const { t } = useI18n();
@@ -348,6 +362,22 @@ export function SessionComposer({
       toast.error(t("role.sendError"), { description: e.message });
     },
   });
+  const interceptedSend = useMutation({
+    mutationFn: (input: UserInputInit) =>
+      onInterceptSend ? onInterceptSend(input) : Promise.resolve(),
+    onMutate: () => {
+      const snapshot = getDraft(useComposerStore.getState(), session.id);
+      clear(session.id);
+      return { snapshot };
+    },
+    onError: (e, input, context) => {
+      setText(session.id, context?.snapshot.text ?? input.text);
+      if (context?.snapshot.attachments.length) {
+        addAttachments(session.id, context.snapshot.attachments);
+      }
+      toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
+    },
+  });
   const stop = useMutation({
     mutationFn: () => client.interrupt(session.id),
     onError: (e) => toast.error(t("composer.stopError"), { description: e.message }),
@@ -383,13 +413,20 @@ export function SessionComposer({
                   : composerPlaceholderKeys[session.role],
               )
       }
-      options={compact ? null : <SessionOptions session={session} running={running} />}
+      options={
+        compact ? null : (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {extraOptions}
+            <SessionOptions session={session} running={running} />
+          </div>
+        )
+      }
       pinnedBanner={pinnedBanner}
       footer={compact ? undefined : <ExecutionLocationBar session={session} />}
       running={running}
       stoppable={checking}
       canSteer={provider?.capabilities.steer ?? false}
-      sending={send.isPending || sideChatPending}
+      sending={send.isPending || sideChatPending || interceptedSend.isPending || interceptSending}
       onSend={
         sideChatAvailable
           ? (input, sendMode) => {
@@ -415,6 +452,20 @@ export function SessionComposer({
                   .finally(() => setSideChatPending(false));
                 return;
               }
+              const interceptDecision = checkInterceptSend?.(input);
+              if (interceptDecision?.kind === "blocked") {
+                onInterceptBlocked?.(
+                  interceptDecision.targetLabel,
+                  interceptDecision.content,
+                  interceptDecision.message,
+                );
+                toast.error(interceptDecision.message);
+                return;
+              }
+              if (onInterceptSend && interceptDecision?.kind === "send") {
+                interceptedSend.mutate(input);
+                return;
+              }
               onMessageSent?.();
               send.mutate({ sendMode, input });
             }
@@ -422,6 +473,20 @@ export function SessionComposer({
               const parsed = parseSideChatDraft(input.text);
               if (parsed) {
                 toast.error(sideChatDisabledReason ?? t("composer.sideChatNested"));
+                return;
+              }
+              const interceptDecision = checkInterceptSend?.(input);
+              if (interceptDecision?.kind === "blocked") {
+                onInterceptBlocked?.(
+                  interceptDecision.targetLabel,
+                  interceptDecision.content,
+                  interceptDecision.message,
+                );
+                toast.error(interceptDecision.message);
+                return;
+              }
+              if (onInterceptSend && interceptDecision?.kind === "send") {
+                interceptedSend.mutate(input);
                 return;
               }
               onMessageSent?.();

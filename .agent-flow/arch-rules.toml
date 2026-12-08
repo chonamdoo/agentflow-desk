@@ -406,3 +406,48 @@ origin = "issue-447"
 [rules.fixtures]
 positive = ".agent-flow/checks/fixtures/gardener-wiring-parity/positive"
 negative = ".agent-flow/checks/fixtures/gardener-wiring-parity/negative"
+
+[[rules]]
+id = "no-role-input-outside-wake"
+kind = "check_adapter"
+mode = "blocking"
+enabled = true
+description = "역할 세션 확보와 턴 입력 전달은 orchestration/role_wake.rs 한 곳에서만 한다"
+scope_globs = ["server-rs/crates/af-desk-server/src/**/*.rs"]
+command = [".agent-flow/checks/no-role-input-outside-wake.sh"]
+timeout_sec = 30
+origin = "WP-S2"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/no-role-input-outside-wake/positive"
+negative = ".agent-flow/checks/fixtures/no-role-input-outside-wake/negative"
+
+[[rules]]
+id = "board-no-ledger-read"
+kind = "check_adapter"
+mode = "blocking"
+enabled = true
+description = "보드·오케스트레이션 계층은 af 원장 파일을 직접 읽지 않는다"
+scope_globs = ["server-rs/crates/af-desk-server/src/orchestration/**/*.rs", "server-rs/crates/af-desk-db/src/pm_swarm.rs"]
+command = [".agent-flow/checks/board-no-ledger-read.sh"]
+timeout_sec = 30
+origin = "WP-S2"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/board-no-ledger-read/positive"
+negative = ".agent-flow/checks/fixtures/board-no-ledger-read/negative"
+
+[[rules]]
+id = "no-fallback-model-flag"
+kind = "check_adapter"
+mode = "blocking"
+enabled = true
+description = "fallback-model 플래그 토큰을 코드에 두지 않는다"
+scope_globs = ["server-rs/crates/**/*.rs", "experiments/desk-gpui/crates/**/*.rs", "app/apps/**/*.ts", "app/apps/**/*.tsx"]
+command = [".agent-flow/checks/no-fallback-model-flag.sh"]
+timeout_sec = 30
+origin = "WP-S2"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/no-fallback-model-flag/positive"
+negative = ".agent-flow/checks/fixtures/no-fallback-model-flag/negative"

@@ -2,6 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use af_desk_db::pm_swarm::{HomeTargetBinding, NewHomeTargetBinding, RoleTurnGuard};
+use af_desk_db::write::new_uuid;
 use af_desk_db::write_sessions::normalize_session_provider_id;
 use af_desk_db::{
     DbError, DeskDb, SessionRecord, is_provider_disabled, read_disabled_providers,
@@ -20,12 +22,21 @@ use crate::chat_attachments::{
     register_saved_attachments_as_artifacts_on_db, rehydrate_saved_attachments,
     rehydrate_saved_attachments_from_body, validate_chat_attachments,
 };
+use crate::event_hub::Batch4State;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::attach_inbox::{
     AF_INBOX_READ_ONLY_CODE, af_inbox_read_only_message, is_af_inbox_id, split_af_inbox_ids,
 };
+use crate::orchestration::home_binding::{
+    AmbiguityReason, TargetCandidate, TargetResolution, ambiguous_target_card, message_text,
+    raw_message_sha256, resolve_named_target,
+};
+use crate::orchestration::role_wake::{
+    RoleTarget, RoleWakePort, TurnWake, WakeGrant, WakeOrigin, WakeProvenance, WakeRequest,
+    authorize_role_wake, authorize_session_turn, wake_role,
+};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
-use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn, spawn_session_turn};
 
@@ -71,7 +82,8 @@ fn extract_prompt_text(body: &Value) -> Option<String> {
     }
 }
 
-enum SessionTurnDispatchError {
+#[derive(Debug)]
+pub(crate) enum SessionTurnDispatchError {
     Db(DbError),
     Attachment(AttachmentError),
     CapabilityUnavailable,
@@ -146,6 +158,38 @@ async fn dispatch_session_turn_action(
     action: String,
     raw_body: Value,
 ) -> Result<Value, SessionTurnDispatchError> {
+    dispatch_session_turn_action_inner(ctx, sid, action, raw_body, None, true).await
+}
+
+async fn dispatch_granted_role_turn(
+    ctx: &Batch3Context<'_>,
+    sid: String,
+    grant: &WakeGrant,
+    body: Value,
+) -> Result<Value, SessionTurnDispatchError> {
+    let mut val = dispatch_session_turn_action_inner(
+        ctx,
+        sid,
+        "messages".to_string(),
+        body,
+        Some(grant),
+        false,
+    )
+    .await?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("wake".to_string(), grant.to_json());
+    }
+    Ok(val)
+}
+
+async fn dispatch_session_turn_action_inner(
+    ctx: &Batch3Context<'_>,
+    sid: String,
+    action: String,
+    raw_body: Value,
+    grant: Option<&WakeGrant>,
+    mint_user_grant: bool,
+) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let selection = if action == "messages" {
         ctx.chat_model_selection(&raw_body).await?
@@ -211,38 +255,128 @@ async fn dispatch_session_turn_action(
     };
     let lock = ctx.state.session_lock(&sid);
     let _guard = lock.lock().await;
+    let env = TurnDispatchEnv::from_ctx(ctx);
     dispatch_session_turn_action_locked(
-        ctx,
+        &env,
         sid,
         action,
         body,
-        selection,
-        effort_patch,
+        (selection, effort_patch),
         saved_attachments,
+        (grant, mint_user_grant),
     )
     .await
 }
 
+struct TurnDispatchEnv<'a> {
+    db: &'a Arc<DeskDb>,
+    state: &'a Arc<Batch3State>,
+    realtime: &'a Arc<Batch4State>,
+    data_dir: &'a Path,
+}
+
+impl<'a> TurnDispatchEnv<'a> {
+    fn from_ctx(ctx: &Batch3Context<'a>) -> Self {
+        Self {
+            db: ctx.db,
+            state: ctx.state,
+            realtime: ctx.realtime,
+            data_dir: ctx.data_dir,
+        }
+    }
+}
+
+pub(crate) async fn deliver_user_message_to_session(
+    db: &Arc<DeskDb>,
+    state: &Arc<Batch3State>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    session_id: &str,
+    message: &str,
+) -> Result<Value, (String, String)> {
+    let env = TurnDispatchEnv {
+        db,
+        state,
+        realtime,
+        data_dir,
+    };
+    let sid = session_id.to_string();
+    let lookup = sid.clone();
+    let data_dir_check = data_dir.to_path_buf();
+    let blocked = run_db(db, move |db| {
+        let session = db.get_session(&lookup)?;
+        Ok(session_violates_agy_read_only(
+            db,
+            &data_dir_check,
+            &session,
+            None,
+        ))
+    })
+    .await
+    .map_err(|err| dispatch_error_pair(err.into()))?;
+    if blocked {
+        return Err(dispatch_error_pair(
+            SessionTurnDispatchError::CapabilityUnavailable,
+        ));
+    }
+    let lock = state.session_lock(&sid);
+    let _guard = lock.lock().await;
+    dispatch_session_turn_action_locked(
+        &env,
+        sid,
+        "messages".to_string(),
+        json!({ "input": { "text": message } }),
+        (None, af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
+        Vec::new(),
+        (None, false),
+    )
+    .await
+    .map_err(dispatch_error_pair)
+}
+
+fn dispatch_error_pair(err: SessionTurnDispatchError) -> (String, String) {
+    match err {
+        SessionTurnDispatchError::Db(DbError::Conflict { code, message })
+        | SessionTurnDispatchError::Db(DbError::NotFound { code, message })
+        | SessionTurnDispatchError::Db(DbError::InvalidInput { code, message })
+        | SessionTurnDispatchError::Db(DbError::Forbidden { code, message }) => {
+            (code.to_string(), message)
+        }
+        SessionTurnDispatchError::Db(other) => ("db_error".to_string(), other.to_string()),
+        SessionTurnDispatchError::Attachment(att) => (att.code.to_string(), att.message),
+        SessionTurnDispatchError::CapabilityUnavailable => (
+            crate::providers::CAPABILITY_UNAVAILABLE_CODE.to_string(),
+            crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+        ),
+    }
+}
+
 async fn dispatch_session_turn_action_locked(
-    ctx: &Batch3Context<'_>,
+    env: &TurnDispatchEnv<'_>,
     sid: String,
     action: String,
     body: Value,
-    selection: Option<af_desk_db::write_sessions::ChatTurnModel>,
-    effort_patch: af_desk_db::write_sessions::TurnEffortPatch,
+    (selection, effort_patch): (
+        Option<af_desk_db::write_sessions::ChatTurnModel>,
+        af_desk_db::write_sessions::TurnEffortPatch,
+    ),
     saved_attachments: Vec<SavedChatAttachment>,
+    (grant, mint_user_grant): (Option<&WakeGrant>, bool),
 ) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
-    ctx.state.bump_session_limit_retry_epoch(&sid);
+    env.state.bump_session_limit_retry_epoch(&sid);
 
     if is_control {
-        cancel_active_turn(ctx.state, &sid);
+        cancel_active_turn(env.state, &sid);
     }
     let act = action.clone();
     let sid_c = sid.clone();
-    let data_dir_for_db = ctx.data_dir.to_path_buf();
-    let (val, spawn_info) = run_db(ctx.db, move |db| {
-        if !is_control {
+    let data_dir_for_db = env.data_dir.to_path_buf();
+    let granted = grant.cloned();
+    let (val, spawn_info) = run_db(env.db, move |db| {
+        let (role_guard, turn_grant) = if is_control {
+            (None, None)
+        } else {
             let current = db.get_session(&sid_c)?;
             if session_violates_agy_read_only(
                 db,
@@ -252,13 +386,23 @@ async fn dispatch_session_turn_action_locked(
             ) {
                 return Err(agy_ro_conflict_err());
             }
-        }
-        let val = db.append_session_turn_with_model(
+            match granted {
+                Some(grant) => (Some(grant.turn_guard()), Some(grant)),
+                None => ungranted_role_turn(
+                    db,
+                    &current.role,
+                    current.project_id.as_deref(),
+                    mint_user_grant,
+                )?,
+            }
+        };
+        let val = db.append_session_turn_guarded(
             &sid_c,
             &act,
             &body,
             selection.as_ref(),
             &effort_patch,
+            role_guard.as_ref(),
         )?;
         let is_duplicate = val.get("duplicate").and_then(Value::as_bool) == Some(true);
         if !is_duplicate && !saved_attachments.is_empty() {
@@ -291,9 +435,13 @@ async fn dispatch_session_turn_action_locked(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            let turn_wake = turn_grant.map(|grant| TurnWake {
+                grant,
+                user_turn_id: turn_id.clone(),
+            });
             Ok((
                 val,
-                Some((session, thread_id, turn_id, prompt, attachments)),
+                Some((session, thread_id, turn_id, prompt, attachments, turn_wake)),
             ))
         } else {
             Ok((val, None))
@@ -304,7 +452,7 @@ async fn dispatch_session_turn_action_locked(
     if val.get("duplicate").and_then(Value::as_bool) != Some(true) {
         if action == "compact" {
             crate::session_runner::invalidate_session_turn_context(&sid);
-            let receipt_dir = ctx.data_dir.to_path_buf();
+            let receipt_dir = env.data_dir.to_path_buf();
             let receipt_sid = sid.clone();
             let reset_res = tokio::task::spawn_blocking(move || {
                 crate::agent_instructions::reset_session_skill_receipts(
@@ -327,30 +475,44 @@ async fn dispatch_session_turn_action_locked(
             }
             if !crate::work_items::is_class_b_work_items_disabled() {
                 let sid_compact = sid.clone();
-                let _ = run_db(ctx.db, move |db| {
+                let _ = run_db(env.db, move |db| {
                     crate::work_items::mark_session_compacted(db, &sid_compact, "manual_compact");
                     Ok(())
                 })
                 .await;
             }
         }
-        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+        sync_db_events_and_notify(env.db, env.realtime).await;
     }
-    if let Some((session, thread_id, turn_id, prompt, attachments)) = spawn_info {
+    if let Some((session, thread_id, turn_id, prompt, attachments, turn_wake)) = spawn_info {
         spawn_session_turn(SpawnTurnParams {
-            db: Arc::clone(ctx.db),
-            state: Arc::clone(ctx.state),
-            realtime: Arc::clone(ctx.realtime),
-            data_dir: ctx.data_dir.to_path_buf(),
+            db: Arc::clone(env.db),
+            state: Arc::clone(env.state),
+            realtime: Arc::clone(env.realtime),
+            data_dir: env.data_dir.to_path_buf(),
             session,
             thread_id,
             turn_id,
             prompt,
             attachments,
             is_queued_recovery: false,
+            turn_wake,
         });
     }
     Ok(val)
+}
+
+fn ungranted_role_turn(
+    db: &DeskDb,
+    role: &str,
+    project_id: Option<&str>,
+    mint_user_grant: bool,
+) -> Result<(Option<RoleTurnGuard>, Option<WakeGrant>), DbError> {
+    if mint_user_grant && let Some(target) = RoleTarget::from_session(role, project_id) {
+        let grant = authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct)?;
+        return Ok((Some(grant.turn_guard()), Some(grant)));
+    }
+    Ok((authorize_session_turn(db, role, project_id)?, None))
 }
 
 fn find_last_user_prompt(
@@ -400,6 +562,375 @@ fn ensure_role_session_with_enabled_provider(
     db.ensure_role_session_with_archived(role, project_id, force_new, &resolved)
 }
 
+struct RouteRoleWakePort<'a, 'b> {
+    ctx: &'a Batch3Context<'b>,
+}
+
+impl RoleWakePort for RouteRoleWakePort<'_, '_> {
+    type Error = SessionTurnDispatchError;
+
+    fn ensure_role_session(
+        &self,
+        target: &RoleTarget,
+    ) -> impl Future<Output = Result<String, Self::Error>> + Send {
+        let db = self.ctx.db;
+        let data_dir = self.ctx.data_dir.to_path_buf();
+        let role = target.role();
+        let project_id = target.project_id().map(str::to_string);
+        async move {
+            let (session, _, _) = run_db(db, move |db| {
+                ensure_role_session_with_enabled_provider(
+                    db,
+                    &data_dir,
+                    role,
+                    project_id.as_deref(),
+                    false,
+                    &json!({}),
+                    true,
+                )
+            })
+            .await?;
+            Ok(session.id)
+        }
+    }
+
+    fn deliver_wake(
+        &self,
+        session_id: String,
+        grant: &WakeGrant,
+        body: Value,
+    ) -> impl Future<Output = Result<Value, Self::Error>> + Send {
+        let ctx = self.ctx;
+        let grant = grant.clone();
+        async move { dispatch_granted_role_turn(ctx, session_id, &grant, body).await }
+    }
+}
+
+pub(crate) struct EnvRoleWakePort {
+    pub db: Arc<DeskDb>,
+    pub state: Arc<Batch3State>,
+    pub realtime: Arc<Batch4State>,
+    pub data_dir: PathBuf,
+}
+
+impl RoleWakePort for EnvRoleWakePort {
+    type Error = SessionTurnDispatchError;
+
+    fn ensure_role_session(
+        &self,
+        target: &RoleTarget,
+    ) -> impl Future<Output = Result<String, Self::Error>> + Send {
+        let db = Arc::clone(&self.db);
+        let data_dir = self.data_dir.clone();
+        let role = target.role();
+        let project_id = target.project_id().map(str::to_string);
+        async move {
+            let (session, _, _) = run_db(&db, move |db| {
+                ensure_role_session_with_enabled_provider(
+                    db,
+                    &data_dir,
+                    role,
+                    project_id.as_deref(),
+                    false,
+                    &json!({}),
+                    true,
+                )
+            })
+            .await?;
+            Ok(session.id)
+        }
+    }
+
+    fn deliver_wake(
+        &self,
+        session_id: String,
+        grant: &WakeGrant,
+        body: Value,
+    ) -> impl Future<Output = Result<Value, Self::Error>> + Send {
+        let db = Arc::clone(&self.db);
+        let state = Arc::clone(&self.state);
+        let realtime = Arc::clone(&self.realtime);
+        let data_dir = self.data_dir.clone();
+        let grant = grant.clone();
+        async move {
+            let lookup = session_id.clone();
+            let check_dir = data_dir.clone();
+            let blocked = run_db(&db, move |db| {
+                let session = db.get_session(&lookup)?;
+                Ok(session_violates_agy_read_only(
+                    db, &check_dir, &session, None,
+                ))
+            })
+            .await?;
+            if blocked {
+                return Err(SessionTurnDispatchError::CapabilityUnavailable);
+            }
+            let lock = state.session_lock(&session_id);
+            let _guard = lock.lock().await;
+            let env = TurnDispatchEnv {
+                db: &db,
+                state: &state,
+                realtime: &realtime,
+                data_dir: &data_dir,
+            };
+            let mut val = dispatch_session_turn_action_locked(
+                &env,
+                session_id,
+                "messages".to_string(),
+                body,
+                (None, af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
+                Vec::new(),
+                (Some(&grant), false),
+            )
+            .await?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("wake".to_string(), grant.to_json());
+            }
+            Ok(val)
+        }
+    }
+}
+
+fn user_wake(target: RoleTarget, body: Value) -> WakeRequest {
+    WakeRequest {
+        target,
+        provenance: WakeProvenance::User,
+        binding_id: None,
+        raw_sha256: None,
+        shared_turn: false,
+        body,
+    }
+}
+
+async fn wake_response(
+    ctx: &Batch3Context<'_>,
+    b1: &crate::routes_batch1::Batch1Context<'_>,
+    request: WakeRequest,
+) -> Response<Full<Bytes>> {
+    match wake_role(&RouteRoleWakePort { ctx }, ctx.db, request).await {
+        Ok(outcome) => json_response_opts(
+            StatusCode::OK,
+            &outcome.delivery,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(err) => session_turn_error_response(ctx, err, b1),
+    }
+}
+
+const HOME_ROUTING_KEYS: [&str; 4] = [
+    "targetProjectId",
+    "targetEpoch",
+    "projectName",
+    "homeMessageId",
+];
+
+fn body_str<'v>(body: &'v Value, key: &str) -> Option<&'v str> {
+    body.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn forwarded_home_body(body: &Value) -> Value {
+    let mut out = body.clone();
+    if let Some(obj) = out.as_object_mut() {
+        for key in HOME_ROUTING_KEYS {
+            obj.remove(key);
+        }
+    }
+    out
+}
+
+fn resolve_target_epoch(
+    db: &DeskDb,
+    project_id: &str,
+    supplied: Option<String>,
+) -> Result<String, DbError> {
+    if let Some(epoch) = supplied {
+        return Ok(epoch);
+    }
+    db.project_target_epoch(project_id)?
+        .ok_or_else(|| DbError::NotFound {
+            code: "project_not_found",
+            message: "Target project is not registered or has been released.".to_string(),
+        })
+}
+
+enum HomeRequestPlan {
+    Deliver(Box<HomeTargetBinding>, String),
+    Card(Value),
+}
+
+async fn handle_home_project_request(
+    ctx: &Batch3Context<'_>,
+    b1: &crate::routes_batch1::Batch1Context<'_>,
+) -> Response<Full<Bytes>> {
+    let body = match ctx.parse_json_or_empty() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let Some(text) = message_text(&body) else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Message content is required",
+        );
+    };
+    let raw_sha256 = raw_message_sha256(text);
+    let target_project_id = body_str(&body, "targetProjectId").map(str::to_string);
+    let project_name = body_str(&body, "projectName").map(str::to_string);
+    if target_project_id.is_none() && project_name.is_none() {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "target_required",
+            "targetProjectId or projectName is required",
+        );
+    }
+    let target_epoch = body_str(&body, "targetEpoch").map(str::to_string);
+    let home_message_id = body_str(&body, "homeMessageId").map_or_else(new_uuid, str::to_string);
+    let request_id = body_str(&body, "requestId").map_or_else(new_uuid, str::to_string);
+    let sha = raw_sha256.clone();
+    let planned = run_db(ctx.db, move |db| {
+        let resolution = match target_project_id {
+            Some(project_id) => {
+                let epoch = resolve_target_epoch(db, &project_id, target_epoch)?;
+                TargetResolution::Exact(TargetCandidate {
+                    project_id,
+                    name: String::new(),
+                    target_epoch: epoch,
+                })
+            }
+            None => resolve_named_target(db, project_name.as_deref().unwrap_or_default())?,
+        };
+        match resolution {
+            TargetResolution::Exact(target) => {
+                let project_id = target.project_id.clone();
+                db.create_home_target_binding(NewHomeTargetBinding {
+                    home_message_id,
+                    request_id,
+                    raw_sha256: sha,
+                    target: Some((target.project_id, target.target_epoch)),
+                    candidates: Vec::new(),
+                })
+                .map(|binding| HomeRequestPlan::Deliver(Box::new(binding), project_id))
+            }
+            TargetResolution::Ambiguous { reason, candidates } => {
+                let binding = db.create_home_target_binding(NewHomeTargetBinding {
+                    home_message_id,
+                    request_id,
+                    raw_sha256: sha,
+                    target: None,
+                    candidates: if reason == AmbiguityReason::MultipleMatches {
+                        candidates.iter().map(|c| c.project_id.clone()).collect()
+                    } else {
+                        Vec::new()
+                    },
+                })?;
+                Ok(HomeRequestPlan::Card(ambiguous_target_card(
+                    &binding,
+                    reason,
+                    &candidates,
+                )))
+            }
+        }
+    })
+    .await;
+    match planned {
+        Ok(HomeRequestPlan::Deliver(binding, project_id)) => {
+            let body = forwarded_home_body(&body);
+            deliver_home_binding(ctx, b1, *binding, project_id, raw_sha256, body).await
+        }
+        Ok(HomeRequestPlan::Card(card)) => {
+            json_response_opts(StatusCode::OK, &card, ctx.csp_host, ctx.skip_csp)
+        }
+        Err(err) => db_error_response(err, b1),
+    }
+}
+
+async fn handle_home_project_confirm(
+    ctx: &Batch3Context<'_>,
+    b1: &crate::routes_batch1::Batch1Context<'_>,
+    binding_id: String,
+) -> Response<Full<Bytes>> {
+    let body = match ctx.parse_json_or_empty() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let Some(text) = message_text(&body) else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Message content is required",
+        );
+    };
+    let raw_sha256 = raw_message_sha256(text);
+    let Some(project_id) = body_str(&body, "targetProjectId").map(str::to_string) else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "target_required",
+            "targetProjectId is required",
+        );
+    };
+    let target_epoch = body_str(&body, "targetEpoch").map(str::to_string);
+    let target_id = project_id.clone();
+    let sha = raw_sha256.clone();
+    let confirmed = run_db(ctx.db, move |db| {
+        let pending = db.get_home_target_binding(&binding_id)?;
+        if pending.is_some_and(|binding| binding.raw_sha256 != sha) {
+            return Err(DbError::Conflict {
+                code: "raw_sha256_mismatch",
+                message: "Confirmation text differs from the original home message.".to_string(),
+            });
+        }
+        let epoch = resolve_target_epoch(db, &project_id, target_epoch)?;
+        db.confirm_home_target_binding(&binding_id, &project_id, &epoch)
+    })
+    .await;
+    match confirmed {
+        Ok(binding) => {
+            let body = forwarded_home_body(&body);
+            deliver_home_binding(ctx, b1, binding, target_id, raw_sha256, body).await
+        }
+        Err(err) => db_error_response(err, b1),
+    }
+}
+
+async fn deliver_home_binding(
+    ctx: &Batch3Context<'_>,
+    b1: &crate::routes_batch1::Batch1Context<'_>,
+    binding: HomeTargetBinding,
+    project_id: String,
+    raw_sha256: String,
+    body: Value,
+) -> Response<Full<Bytes>> {
+    let request = WakeRequest {
+        target: RoleTarget::Pm(project_id),
+        provenance: WakeProvenance::User,
+        binding_id: Some(binding.binding_id.clone()),
+        raw_sha256: Some(raw_sha256),
+        shared_turn: false,
+        body,
+    };
+    match wake_role(&RouteRoleWakePort { ctx }, ctx.db, request).await {
+        Ok(outcome) => json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "kind": "delivered",
+                "bindingId": binding.binding_id,
+                "homeMessageId": binding.home_message_id,
+                "projectId": outcome.grant.target().project_id(),
+                "sessionId": outcome.session_id,
+                "wake": outcome.grant.to_json(),
+                "turn": outcome.delivery,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(err) => session_turn_error_response(ctx, err, b1),
+    }
+}
+
 pub async fn handle(
     method: &Method,
     path: &str,
@@ -416,6 +947,13 @@ pub async fn handle(
         }
         let data_dir = ctx.data_dir.to_path_buf();
         let body_create = body.clone();
+        let has_initial_attachments = body
+            .get("input")
+            .and_then(|v| v.get("attachments"))
+            .or_else(|| body.get("attachments"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let has_initial_turn = extract_prompt_text(&body).is_some() || has_initial_attachments;
         let resolved_res = run_db(ctx.db, move |db| {
             let project_id = body_create
                 .get("projectId")
@@ -442,11 +980,16 @@ pub async fn handle(
             ) {
                 return Err(agy_ro_conflict_err());
             }
-            Ok(resolved)
+            let initial_guard = if has_initial_turn {
+                authorize_session_turn(db, role, project_id)?
+            } else {
+                None
+            };
+            Ok((resolved, initial_guard))
         })
         .await;
-        let mut resolved = match resolved_res {
-            Ok(v) => v,
+        let (mut resolved, initial_guard) = match resolved_res {
+            Ok(pair) => pair,
             Err(DbError::Conflict { code, .. })
                 if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
             {
@@ -477,13 +1020,7 @@ pub async fn handle(
             Ok(pair) => pair,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
-        let has_initial_attachments = body
-            .get("input")
-            .and_then(|v| v.get("attachments"))
-            .or_else(|| body.get("attachments"))
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty());
-        if extract_prompt_text(&body).is_some() || has_initial_attachments {
+        if has_initial_turn {
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let sid_att = session.id.clone();
             let raw_body = body;
@@ -511,8 +1048,14 @@ pub async fn handle(
             let project_id_for_art = session.project_id.clone();
             let data_dir_for_db = ctx.data_dir.to_path_buf();
             let turn_res = run_db(ctx.db, move |db| {
-                let turn_val =
-                    db.append_session_turn_message(&sid_c, "messages", &sanitized_body)?;
+                let turn_val = db.append_session_turn_guarded(
+                    &sid_c,
+                    "messages",
+                    &sanitized_body,
+                    None,
+                    &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+                    initial_guard.as_ref(),
+                )?;
                 if turn_val.get("duplicate").and_then(Value::as_bool) != Some(true)
                     && !saved_attachments.is_empty()
                 {
@@ -564,6 +1107,7 @@ pub async fn handle(
                             prompt,
                             attachments,
                             is_queued_recovery: false,
+                            turn_wake: None,
                         });
                     }
                 }
@@ -780,6 +1324,7 @@ pub async fn handle(
                     if session_violates_agy_read_only(db, &data_dir_for_rec, &current, None) {
                         return Err(agy_ro_conflict_err());
                     }
+                    authorize_session_turn(db, &current.role, current.project_id.as_deref())?;
                     let val = db.resume_session_recovery(&sid_c)?;
                     if has_live_runner {
                         return Ok((val, None));
@@ -837,6 +1382,7 @@ pub async fn handle(
                                 prompt,
                                 attachments,
                                 is_queued_recovery: true,
+                                turn_wake: None,
                             });
                         }
                         json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
@@ -1282,7 +1828,12 @@ async fn handle_session_switch_account(
     };
     let data_dir = ctx.data_dir.to_path_buf();
     let sid_db = sid.clone();
+    let gate_retry = retry_prompt.is_some();
     let outcome = match run_db(ctx.db, move |db| {
+        if gate_retry {
+            let current = db.get_session(&sid_db)?;
+            authorize_session_turn(db, &current.role, current.project_id.as_deref())?;
+        }
         crate::account_failover::apply_manual_session_switch_on_db(db, &data_dir, &sid_db, input)
     })
     .await
@@ -1459,6 +2010,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
                         prompt: q,
                         attachments: Vec::new(),
                         is_queued_recovery: false,
+                        turn_wake: None,
                     });
                 }
             }
@@ -1620,13 +2172,13 @@ async fn handle_queue(
             }
         };
         let dispatched = match dispatch_session_turn_action_locked(
-            ctx,
+            &TurnDispatchEnv::from_ctx(ctx),
             sid.clone(),
             "steer".to_string(),
             ingested_body,
-            None,
-            effort_patch,
+            (None, effort_patch),
             saved_attachments,
+            (None, true),
         )
         .await
         {
@@ -1794,44 +2346,23 @@ async fn handle_orchestration(
             Err(err) => db_error_response(err, &b1),
         });
     }
-    if *method == Method::POST && matches!(sub, "/orchestrator/messages" | "/home/project-request")
-    {
+    if *method == Method::POST && sub == "/orchestrator/messages" {
         let body = match ctx.parse_json_or_empty() {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let data_dir = ctx.data_dir.to_path_buf();
-        let ensured = run_db(ctx.db, move |db| {
-            ensure_role_session_with_enabled_provider(
-                db,
-                &data_dir,
-                "orchestrator",
-                None,
-                false,
-                &json!({}),
-                true,
-            )
-        })
-        .await;
-        let session = match ensured {
-            Ok((session, _, _)) => session,
-            Err(DbError::Conflict { code, .. })
-                if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
-            {
-                return Some(crate::providers::agy_read_only_unavailable_response(
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
-            Err(err) => return Some(db_error_response(err, &b1)),
-        };
-        return Some(
-            match dispatch_session_turn_action(ctx, session.id, "messages".to_string(), body).await
-            {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                Err(err) => session_turn_error_response(ctx, err, &b1),
-            },
-        );
+        return Some(wake_response(ctx, &b1, user_wake(RoleTarget::Orchestrator, body)).await);
+    }
+    if *method == Method::POST && sub == "/home/project-request" {
+        return Some(handle_home_project_request(ctx, &b1).await);
+    }
+    if *method == Method::POST
+        && let Some(binding_id) = sub
+            .strip_prefix("/home/project-request/")
+            .and_then(|rest| rest.strip_suffix("/confirm"))
+            .filter(|id| !id.is_empty() && !id.contains('/'))
+    {
+        return Some(handle_home_project_confirm(ctx, &b1, binding_id.to_string()).await);
     }
     if let Some(rest) = sub.strip_prefix("/projects/")
         && let Some((pid, tail)) = rest.split_once('/')
@@ -1911,38 +2442,8 @@ async fn handle_orchestration(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let data_dir = ctx.data_dir.to_path_buf();
-            let ensured = run_db(ctx.db, move |db| {
-                ensure_role_session_with_enabled_provider(
-                    db,
-                    &data_dir,
-                    "pm",
-                    Some(&project_id),
-                    false,
-                    &json!({}),
-                    true,
-                )
-            })
-            .await;
-            let session = match ensured {
-                Ok((session, _, _)) => session,
-                Err(DbError::Conflict { code, .. })
-                    if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
-                {
-                    return Some(crate::providers::agy_read_only_unavailable_response(
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
-                Err(err) => return Some(db_error_response(err, &b1)),
-            };
             return Some(
-                match dispatch_session_turn_action(ctx, session.id, "messages".to_string(), body)
-                    .await
-                {
-                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                    Err(err) => session_turn_error_response(ctx, err, &b1),
-                },
+                wake_response(ctx, &b1, user_wake(RoleTarget::Pm(project_id), body)).await,
             );
         }
     }
@@ -2768,5 +3269,34 @@ mod tests {
         .await
         .expect("archived side-chat route matched");
         assert_eq!(archived_resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn only_direct_user_dispatch_mints_a_user_grant() {
+        let db = super::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("db");
+        let dir = std::env::temp_dir().join(format!("af-ungranted-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("dir");
+        let (project, _) = db
+            .create_project(
+                &serde_json::json!({ "name": "ungranted", "path": dir.to_string_lossy() }),
+            )
+            .expect("project");
+
+        let (guard, minted) =
+            super::ungranted_role_turn(&db, "pm", Some(&project.id), true).expect("direct user");
+        let minted = minted.expect("direct user input mints a grant");
+        assert_eq!(minted.provenance(), super::WakeProvenance::User);
+        assert!(minted.may_start_sessions());
+        assert!(guard.is_some());
+
+        let (guard, none) =
+            super::ungranted_role_turn(&db, "pm", Some(&project.id), false).expect("internal turn");
+        assert!(none.is_none(), "internal turns must not mint a grant");
+        assert!(guard.is_some());
+
+        let (_, worker) =
+            super::ungranted_role_turn(&db, "agent", Some(&project.id), true).expect("worker");
+        assert!(worker.is_none());
     }
 }

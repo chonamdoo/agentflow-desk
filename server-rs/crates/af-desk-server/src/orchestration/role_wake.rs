@@ -1,0 +1,508 @@
+use std::sync::Arc;
+
+use af_desk_db::pm_swarm::RoleTurnGuard;
+use af_desk_db::{DbError, DeskDb};
+use serde_json::{Value, json};
+
+use crate::routes_batch1::run_db;
+
+pub const MAX_TURNS_PER_USER_MESSAGE: i64 = 3;
+pub const ESTOP_ACTIVE_CODE: &str = "estop_active";
+
+/// Authorization carried with one role turn: the grant minted at wake time and the user turn it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnWake {
+    pub grant: WakeGrant,
+    pub user_turn_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoleTarget {
+    Orchestrator,
+    Pm(String),
+}
+
+impl RoleTarget {
+    pub fn role(&self) -> &'static str {
+        match self {
+            Self::Orchestrator => "orchestrator",
+            Self::Pm(_) => "pm",
+        }
+    }
+
+    pub fn project_id(&self) -> Option<&str> {
+        match self {
+            Self::Orchestrator => None,
+            Self::Pm(project_id) => Some(project_id),
+        }
+    }
+
+    pub fn from_session(role: &str, project_id: Option<&str>) -> Option<Self> {
+        match role.trim().to_ascii_lowercase().as_str() {
+            "orchestrator" => Some(Self::Orchestrator),
+            "pm" => project_id
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(|id| Self::Pm(id.to_string())),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeProvenance {
+    User,
+    TransitionNotice,
+    Relay,
+}
+
+impl WakeProvenance {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::TransitionNotice => "transition_notice",
+            Self::Relay => "relay",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeOrigin<'a> {
+    Direct,
+    HomeBinding {
+        binding_id: &'a str,
+        raw_sha256: &'a str,
+    },
+    SharedTurn {
+        binding_id: &'a str,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeGrant {
+    target: RoleTarget,
+    provenance: WakeProvenance,
+    estop_epoch: i64,
+    binding_id: Option<String>,
+    pending_consume: Option<String>,
+    turn_index: i64,
+    may_start_sessions: bool,
+}
+
+impl WakeGrant {
+    pub fn target(&self) -> &RoleTarget {
+        &self.target
+    }
+
+    pub fn provenance(&self) -> WakeProvenance {
+        self.provenance
+    }
+
+    pub fn estop_epoch(&self) -> i64 {
+        self.estop_epoch
+    }
+
+    pub fn binding_id(&self) -> Option<&str> {
+        self.binding_id.as_deref()
+    }
+
+    pub fn turn_index(&self) -> i64 {
+        self.turn_index
+    }
+
+    pub fn may_start_sessions(&self) -> bool {
+        self.may_start_sessions
+    }
+
+    pub fn turn_guard(&self) -> RoleTurnGuard {
+        RoleTurnGuard {
+            estop_epoch: self.estop_epoch,
+            binding: self.binding_id.clone().zip(self.pending_consume.clone()),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "role": self.target.role(),
+            "projectId": self.target.project_id(),
+            "provenance": self.provenance.as_str(),
+            "estopEpoch": self.estop_epoch,
+            "bindingId": self.binding_id,
+            "turnIndex": self.turn_index,
+            "mayStartSessions": self.may_start_sessions,
+        })
+    }
+}
+
+fn estop_refusal() -> DbError {
+    DbError::Conflict {
+        code: ESTOP_ACTIVE_CODE,
+        message: "E-STOP is active; role sessions are not woken until it is released.".to_string(),
+    }
+}
+
+fn current_estop_epoch(db: &DeskDb) -> Result<i64, DbError> {
+    let (estop, _, epoch) = db.get_estop_state()?;
+    if estop {
+        return Err(estop_refusal());
+    }
+    Ok(epoch)
+}
+
+pub fn authorize_role_wake(
+    db: &DeskDb,
+    target: RoleTarget,
+    provenance: WakeProvenance,
+    origin: WakeOrigin<'_>,
+) -> Result<WakeGrant, DbError> {
+    let (estop_epoch, binding_id, pending_consume, turn_index) = match origin {
+        WakeOrigin::Direct => (current_estop_epoch(db)?, None, None, 1),
+        WakeOrigin::HomeBinding {
+            binding_id,
+            raw_sha256,
+        } => {
+            let binding = db.check_home_target_binding_deliverable(binding_id, raw_sha256)?;
+            if binding.target_project_id.as_deref() != target.project_id()
+                || !matches!(target, RoleTarget::Pm(_))
+            {
+                return Err(DbError::Conflict {
+                    code: "binding_target_mismatch",
+                    message: "Home target binding is bound to a different project.".to_string(),
+                });
+            }
+            (
+                current_estop_epoch(db)?,
+                Some(binding_id.to_string()),
+                Some(raw_sha256.to_string()),
+                1,
+            )
+        }
+        WakeOrigin::SharedTurn { binding_id } => {
+            let epoch = current_estop_epoch(db)?;
+            let turn = db.reserve_home_binding_turn(binding_id, MAX_TURNS_PER_USER_MESSAGE)?;
+            (epoch, Some(binding_id.to_string()), None, turn)
+        }
+    };
+    let may_start_sessions =
+        provenance == WakeProvenance::User && !matches!(origin, WakeOrigin::SharedTurn { .. });
+    Ok(WakeGrant {
+        target,
+        provenance,
+        estop_epoch,
+        binding_id,
+        pending_consume,
+        turn_index,
+        may_start_sessions,
+    })
+}
+
+pub fn authorize_session_turn(
+    db: &DeskDb,
+    role: &str,
+    project_id: Option<&str>,
+) -> Result<Option<RoleTurnGuard>, DbError> {
+    if let Some(target) = RoleTarget::from_session(role, project_id) {
+        return authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct)
+            .map(|grant| Some(grant.turn_guard()));
+    }
+    if !matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "pm" | "orchestrator"
+    ) {
+        return Ok(None);
+    }
+    Ok(Some(RoleTurnGuard {
+        estop_epoch: current_estop_epoch(db)?,
+        binding: None,
+    }))
+}
+
+pub trait RoleWakePort {
+    type Error: From<DbError>;
+
+    fn ensure_role_session(
+        &self,
+        target: &RoleTarget,
+    ) -> impl Future<Output = Result<String, Self::Error>> + Send;
+
+    fn deliver_wake(
+        &self,
+        session_id: String,
+        grant: &WakeGrant,
+        body: Value,
+    ) -> impl Future<Output = Result<Value, Self::Error>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WakeOutcome {
+    pub session_id: String,
+    pub grant: WakeGrant,
+    pub delivery: Value,
+}
+
+pub struct WakeRequest {
+    pub target: RoleTarget,
+    pub provenance: WakeProvenance,
+    pub binding_id: Option<String>,
+    pub raw_sha256: Option<String>,
+    pub shared_turn: bool,
+    pub body: Value,
+}
+
+pub async fn wake_role<P: RoleWakePort + Sync>(
+    port: &P,
+    db: &Arc<DeskDb>,
+    request: WakeRequest,
+) -> Result<WakeOutcome, P::Error> {
+    let WakeRequest {
+        target,
+        provenance,
+        binding_id,
+        raw_sha256,
+        shared_turn,
+        body,
+    } = request;
+    let grant = run_db(db, move |db| {
+        let origin = match (binding_id.as_deref(), raw_sha256.as_deref(), shared_turn) {
+            (Some(binding_id), _, true) => WakeOrigin::SharedTurn { binding_id },
+            (Some(binding_id), Some(raw_sha256), false) => WakeOrigin::HomeBinding {
+                binding_id,
+                raw_sha256,
+            },
+            _ => WakeOrigin::Direct,
+        };
+        authorize_role_wake(db, target, provenance, origin)
+    })
+    .await?;
+    let session_id = port.ensure_role_session(grant.target()).await?;
+    let delivery = port.deliver_wake(session_id.clone(), &grant, body).await?;
+    Ok(WakeOutcome {
+        session_id,
+        grant,
+        delivery,
+    })
+}
+
+pub async fn halt_role_turns(
+    db: &Arc<DeskDb>,
+    state: &crate::routes_batch3::Batch3State,
+    realtime: &Arc<crate::event_hub::Batch4State>,
+) -> Result<usize, DbError> {
+    let ids = run_db(db, |db| db.list_role_session_ids()).await?;
+    for id in &ids {
+        crate::session_runner::cancel_active_turn(state, id);
+    }
+    let result = run_db(db, |db| {
+        let mut interrupted = 0;
+        let mut first_err = None;
+        for id in db.list_role_sessions_with_open_turns()? {
+            match db.append_session_turn_message(&id, "interrupt", &json!({})) {
+                Ok(_) => interrupted += 1,
+                Err(DbError::Conflict {
+                    code: "role_session_archived" | "session_archived",
+                    ..
+                }) => {}
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        first_err.map_or(Ok(interrupted), Err)
+    })
+    .await;
+    crate::event_hub::sync_db_events_and_notify(db, realtime).await;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use af_desk_db::pm_swarm::NewHomeTargetBinding;
+
+    fn db() -> DeskDb {
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db")
+    }
+
+    fn project(db: &DeskDb, name: &str) -> (String, String) {
+        let dir = std::env::temp_dir().join(format!("af-role-wake-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let (record, _) = db
+            .create_project(&json!({ "name": name, "path": dir.to_string_lossy() }))
+            .expect("project");
+        (record.id, record.created_at)
+    }
+
+    fn conflict_code(err: DbError) -> &'static str {
+        match err {
+            DbError::Conflict { code, .. } => code,
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    #[test]
+    fn direct_wake_is_refused_while_estop_is_active_and_captures_epoch_after_release() {
+        let db = db();
+        db.set_estop(true).expect("estop on");
+        let err = authorize_role_wake(
+            &db,
+            RoleTarget::Orchestrator,
+            WakeProvenance::User,
+            WakeOrigin::Direct,
+        )
+        .expect_err("refused");
+        assert_eq!(conflict_code(err), ESTOP_ACTIVE_CODE);
+        db.set_estop(false).expect("estop off");
+        let (_, _, epoch) = db.get_estop_state().expect("state");
+        let grant = authorize_role_wake(
+            &db,
+            RoleTarget::Orchestrator,
+            WakeProvenance::User,
+            WakeOrigin::Direct,
+        )
+        .expect("grant");
+        assert_eq!(grant.estop_epoch, epoch);
+        assert!(grant.may_start_sessions);
+    }
+
+    #[test]
+    fn only_user_provenance_may_start_sessions() {
+        let db = db();
+        for (provenance, expected) in [
+            (WakeProvenance::User, true),
+            (WakeProvenance::TransitionNotice, false),
+            (WakeProvenance::Relay, false),
+        ] {
+            let grant = authorize_role_wake(
+                &db,
+                RoleTarget::Pm("p".to_string()),
+                provenance,
+                WakeOrigin::Direct,
+            )
+            .expect("grant");
+            assert_eq!(grant.may_start_sessions(), expected, "{provenance:?}");
+        }
+    }
+
+    #[test]
+    fn home_binding_wake_defers_consume_to_delivery_and_shared_turns_cap_at_three() {
+        let db = db();
+        let (pid, epoch) = project(&db, "alpha");
+        let sha = crate::orchestration::home_binding::raw_message_sha256("do it");
+        let binding = db
+            .create_home_target_binding(NewHomeTargetBinding {
+                home_message_id: "hm-1".to_string(),
+                request_id: "rq-1".to_string(),
+                raw_sha256: sha.clone(),
+                target: Some((pid.clone(), epoch)),
+                candidates: Vec::new(),
+            })
+            .expect("binding");
+        let wrong = authorize_role_wake(
+            &db,
+            RoleTarget::Pm("other".to_string()),
+            WakeProvenance::User,
+            WakeOrigin::HomeBinding {
+                binding_id: &binding.binding_id,
+                raw_sha256: &sha,
+            },
+        )
+        .expect_err("mismatch");
+        assert_eq!(conflict_code(wrong), "binding_target_mismatch");
+        let grant = authorize_role_wake(
+            &db,
+            RoleTarget::Pm(pid.clone()),
+            WakeProvenance::User,
+            WakeOrigin::HomeBinding {
+                binding_id: &binding.binding_id,
+                raw_sha256: &sha,
+            },
+        )
+        .expect("grant");
+        assert_eq!(grant.turn_index(), 1);
+        assert!(grant.may_start_sessions());
+        let guard = grant.turn_guard();
+        assert_eq!(
+            guard.binding,
+            Some((binding.binding_id.clone(), sha.clone()))
+        );
+        let still_bound = db
+            .get_home_target_binding(&binding.binding_id)
+            .expect("read")
+            .expect("binding");
+        assert_eq!(
+            still_bound.status,
+            af_desk_db::pm_swarm::BindingStatus::Bound
+        );
+        db.consume_home_target_binding(&binding.binding_id, &sha)
+            .expect("delivery consumes");
+        let again = authorize_role_wake(
+            &db,
+            RoleTarget::Pm(pid.clone()),
+            WakeProvenance::User,
+            WakeOrigin::HomeBinding {
+                binding_id: &binding.binding_id,
+                raw_sha256: &sha,
+            },
+        )
+        .expect_err("second consume");
+        assert_eq!(conflict_code(again), "binding_already_consumed");
+        let mut turns = Vec::new();
+        for _ in 0..2 {
+            let shared = authorize_role_wake(
+                &db,
+                RoleTarget::Orchestrator,
+                WakeProvenance::Relay,
+                WakeOrigin::SharedTurn {
+                    binding_id: &binding.binding_id,
+                },
+            )
+            .expect("shared turn");
+            assert!(!shared.may_start_sessions);
+            turns.push(shared.turn_index);
+        }
+        assert_eq!(turns, [2, 3]);
+        let over = authorize_role_wake(
+            &db,
+            RoleTarget::Orchestrator,
+            WakeProvenance::Relay,
+            WakeOrigin::SharedTurn {
+                binding_id: &binding.binding_id,
+            },
+        )
+        .expect_err("cap");
+        assert_eq!(conflict_code(over), "turn_budget_exhausted");
+    }
+
+    #[test]
+    fn role_target_from_session_requires_project_for_pm() {
+        assert_eq!(
+            RoleTarget::from_session("PM", Some(" p1 ")),
+            Some(RoleTarget::Pm("p1".to_string()))
+        );
+        assert_eq!(RoleTarget::from_session("pm", None), None);
+        assert_eq!(
+            RoleTarget::from_session("orchestrator", None),
+            Some(RoleTarget::Orchestrator)
+        );
+        assert_eq!(RoleTarget::from_session("worker", Some("p1")), None);
+    }
+
+    #[test]
+    fn session_turn_gate_covers_projectless_pm_sessions() {
+        let db = db();
+        assert_eq!(
+            authorize_session_turn(&db, "worker", None).expect("worker"),
+            None
+        );
+        db.set_estop(true).expect("estop on");
+        let err = authorize_session_turn(&db, " PM ", None).expect_err("refused");
+        assert_eq!(conflict_code(err), ESTOP_ACTIVE_CODE);
+        db.set_estop(false).expect("estop off");
+        let (_, _, epoch) = db.get_estop_state().expect("state");
+        let guard = authorize_session_turn(&db, "pm", None)
+            .expect("gate")
+            .expect("role guard");
+        assert_eq!(guard.estop_epoch, epoch);
+        assert_eq!(guard.binding, None);
+    }
+}

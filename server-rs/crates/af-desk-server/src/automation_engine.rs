@@ -1212,7 +1212,7 @@ async fn execute_automation_run_inner(
             let skipped = db.create_automation_run_with_details(run_spec(&auto.id, eff_pid.as_deref(), &trig, "skipped", None, Some("overlap"), rendered_wk.as_deref()))?;
             return Ok(Err(skipped));
         }
-        let mut session_input = json!({ "title": format!("[자동화] {}", auto.name), "provider": resolve_automation_provider(&auto), "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised") });
+        let mut session_input = json!({ "title": format!("[자동화] {}", auto.name), "provider": resolve_automation_provider(&auto), "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised"), "role": "worker" });
         if let Some(ref pid) = eff_pid {
             session_input["projectId"] = json!(pid);
         }
@@ -1259,6 +1259,7 @@ async fn execute_automation_run_inner(
         prompt: ready.prompt,
         attachments: Vec::new(),
         is_queued_recovery: false,
+        turn_wake: None,
     });
 
     tokio::spawn(async move {
