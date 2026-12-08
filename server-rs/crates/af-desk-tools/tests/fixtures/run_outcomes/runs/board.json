@@ -1,0 +1,174 @@
+{
+  "schema": "af-board/1",
+  "projects": [
+    {
+      "id": "p1",
+      "path": "/p1",
+      "board": {
+        "runs": [
+          {
+            "run": "done-ok",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "DONE"
+          },
+          {
+            "run": "user-abort",
+            "desired": "aborted",
+            "intent_pending": false,
+            "card_state": "ABORTED"
+          },
+          {
+            "run": "hold-abort",
+            "desired": "aborted",
+            "intent_pending": false,
+            "card_state": "ABORTED"
+          },
+          {
+            "run": "legacy-abort",
+            "desired": "aborted",
+            "intent_pending": false,
+            "card_state": "ABORTED"
+          },
+          {
+            "run": "abort-pending",
+            "desired": "aborted",
+            "intent_pending": true,
+            "card_state": "ABORTING"
+          },
+          {
+            "run": "blocked-takeover",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "DONE"
+          },
+          {
+            "run": "host-run",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "DONE"
+          },
+          {
+            "run": "paged",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "DONE"
+          },
+          {
+            "run": "seq-gap",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "DONE"
+          },
+          {
+            "run": "no-events",
+            "desired": "aborted",
+            "intent_pending": false,
+            "card_state": "ABORTED"
+          },
+          {
+            "run": "merged-unreviewed",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "DONE"
+          },
+          {
+            "run": "blocked-live",
+            "desired": "live",
+            "intent_pending": false,
+            "card_state": "BLOCKED"
+          },
+          {
+            "run": "observe-pass-live",
+            "desired": "live",
+            "intent_pending": false,
+            "card_state": "WORKING"
+          },
+          {
+            "run": "rule-violation",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "DONE"
+          }
+        ],
+        "requests": [
+          {
+            "request_id": "r1",
+            "state": "cancelled",
+            "refused": "refused:dirty_leader"
+          },
+          {
+            "request_id": "r2",
+            "state": "queued",
+            "refused": null
+          }
+        ],
+        "prs": [
+          {
+            "run": "merged-unreviewed",
+            "sha": "a",
+            "url": "u",
+            "merged": true
+          },
+          {
+            "run": "done-ok",
+            "sha": "b",
+            "url": "u",
+            "merged": true
+          },
+          {
+            "run": "paged",
+            "sha": "c",
+            "url": "u",
+            "merged": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "p2",
+      "path": "/p2",
+      "board": {
+        "runs": [
+          {
+            "run": "no-abort-record",
+            "desired": "aborted",
+            "intent_pending": false,
+            "card_state": "ABORTED"
+          },
+          {
+            "run": "merged-live",
+            "desired": "live",
+            "intent_pending": false,
+            "card_state": "WORKING"
+          }
+        ],
+        "requests": [
+          {
+            "request_id": "r3",
+            "state": "cancelled",
+            "refused": null
+          }
+        ],
+        "prs": [
+          {
+            "run": "merged-live",
+            "sha": "d",
+            "url": "u",
+            "merged": true
+          }
+        ]
+      }
+    }
+  ],
+  "global": {
+    "hold": null,
+    "roles": []
+  },
+  "state_root": "/s",
+  "self": {
+    "exe": "af",
+    "sha256": "0",
+    "version": "1"
+  }
+}

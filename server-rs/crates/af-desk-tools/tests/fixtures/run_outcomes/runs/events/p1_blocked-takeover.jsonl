@@ -1,0 +1,7 @@
+{"seq":1,"type":"run.created"}
+{"seq":2,"type":"attempt.reserved","cause":"start"}
+{"seq":3,"type":"run.blocked","reason":"verify_failed"}
+{"seq":4,"type":"attempt.reserved","cause":"takeover"}
+{"seq":5,"type":"cost.call","kind":"worker"}
+{"seq":6,"type":"evidence.review","verdict":"approve"}
+{"seq":7,"type":"run.done"}

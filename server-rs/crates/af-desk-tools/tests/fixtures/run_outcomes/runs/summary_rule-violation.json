@@ -1,0 +1,18 @@
+{
+  "summary": {
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "verify": []
+  },
+  "observed": [
+    {
+      "gate": "g0",
+      "outcome": "pass",
+      "flaky": false
+    },
+    {
+      "gate": "g1",
+      "outcome": "fail",
+      "flaky": false
+    }
+  ]
+}

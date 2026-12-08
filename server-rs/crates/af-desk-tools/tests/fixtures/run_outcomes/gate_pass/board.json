@@ -1,0 +1,27 @@
+{
+  "schema": "af-board/1",
+  "projects": [
+    {
+      "id": "p1",
+      "path": "/p1",
+      "board": {
+        "runs": [
+          {
+            "run": "gate-live",
+            "desired": "live",
+            "intent_pending": false,
+            "card_state": "WORKING"
+          },
+          {
+            "run": "gate-done",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "DONE"
+          }
+        ],
+        "requests": [],
+        "prs": []
+      }
+    }
+  ]
+}

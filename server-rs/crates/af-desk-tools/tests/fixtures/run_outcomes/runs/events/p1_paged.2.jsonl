@@ -1,0 +1,3 @@
+{"seq":4,"type":"attempt.reserved","cause":"resume"}
+{"seq":5,"type":"cost.call","kind":"worker"}
+{"seq":6,"type":"run.done"}

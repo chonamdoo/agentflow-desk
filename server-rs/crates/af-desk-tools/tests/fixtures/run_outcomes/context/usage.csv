@@ -1,0 +1,8 @@
+ts,sessionId,turnId,projectId,provider,model,role,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,reasoningTokens,reportedCostUsd,costUsd,costSource,source,threadId,turnKind,apiRequestCount,lastContextTokens,cacheWrite5mTokens,cacheWrite1hTokens,idleGapMs,prefixSha256,peakContextTokens,startedAt
+2026-12-01T00:00:01Z,s-t-a,t-2026-12-01T00:00:01Z,p1,claude,m,worker,100,10,0,900,0,,0.000000,computed,ledger,t-a,normal,1,1000,0,0,,aaa,1000,
+2026-12-01T00:00:02Z,s-t-b,t-2026-12-01T00:00:02Z,p1,claude,m,worker,10,10,4990,0,0,,0.000000,computed,ledger,t-b,normal,1,5000,0,0,,ccc,5000,
+2026-12-01T00:00:03Z,s-t-a,t-2026-12-01T00:00:03Z,p1,claude,m,worker,50,10,900,100,0,,0.000000,computed,ledger,t-a,normal,1,1050,0,0,120000,aaa,1100,
+2026-12-01T00:00:04Z,s-t-b,t-2026-12-01T00:00:04Z,p1,claude,m,worker,10,10,5090,0,0,,0.000000,computed,ledger,t-b,normal,1,5100,0,0,,ccc,5100,
+2026-12-01T00:00:05Z,s-t-a,t-2026-12-01T00:00:05Z,p1,claude,m,worker,40,10,1000,300,0,,0.000000,computed,ledger,t-a,compaction,1,600,0,0,400000,bbb,600,
+2026-12-01T00:00:06Z,s-t-b,t-2026-12-01T00:00:06Z,p1,claude,m,worker,10,10,5190,0,0,,0.000000,computed,ledger,t-b,normal,1,5200,0,0,,ccc,5200,
+2026-12-01T00:00:07Z,s-t-a,t-2026-12-01T00:00:07Z,p1,claude,m,worker,30,10,500,70,0,,0.000000,computed,ledger,t-a,normal,1,700,0,0,7200000,bbb,700,
