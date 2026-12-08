@@ -167,7 +167,7 @@ async fn spawn_isolated_server(
         fs::write(
             &trap,
             format!(
-                "#!/bin/sh\ntouch '{}'\nexit 1\n",
+                "#!/bin/sh\n: > '{}'\nexit 1\n",
                 root.join(format!("escape-{name}")).display()
             ),
         )

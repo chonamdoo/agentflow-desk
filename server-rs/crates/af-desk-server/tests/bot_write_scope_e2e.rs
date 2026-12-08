@@ -58,12 +58,12 @@ impl Fx {
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
-        let srv = spawn_server_with_isolated_discovery(cfg, home.clone(), bin.clone(), true)
-            .await
-            .expect("spawn server");
         for name in ["claude", "codex", "agy"] {
             write_escape_trap(&bin.join(name), &root.join(format!("escape-{name}")));
         }
+        let srv = spawn_server_with_isolated_discovery(cfg, home.clone(), bin.clone(), true)
+            .await
+            .expect("spawn server");
         let cli = root.join("fake-provider.sh");
         write_fake_cli(&cli, &root);
         srv.set_test_provider_bin(Some(cli));
@@ -173,7 +173,7 @@ impl Fx {
 fn write_escape_trap(path: &Path, marker: &Path) {
     fs::write(
         path,
-        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display()),
     )
     .expect("write escape trap");
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod escape trap");
