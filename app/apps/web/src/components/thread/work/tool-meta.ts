@@ -12,7 +12,12 @@ import {
   Wrench,
 } from "lucide-react";
 import type { WorkEntry } from "@/lib/transcript/timeline";
-import { outputSummary } from "./tool-summary";
+import {
+  clipText,
+  errorSummaryFromOutput,
+  outputSummary,
+  TOOL_ERROR_SUMMARY_MAX,
+} from "./tool-summary";
 
 export function entryIcon(e: WorkEntry): LucideIcon {
   if (e.kind === "reasoning") return Brain;
@@ -75,6 +80,33 @@ export function entryLabel(e: WorkEntry): { verb: string; target?: string; meta?
     default:
       return { verb: e.title ?? e.toolName };
   }
+}
+
+export function toolErrorSummary(e: WorkEntry): string | null {
+  if (e.kind !== "tool_call") return null;
+  const nonZeroExit =
+    e.toolKind === "command" && e.exitCode !== undefined && e.exitCode !== null && e.exitCode !== 0;
+  const failed =
+    e.status === "failed" || e.status === "declined" || Boolean(e.error) || nonZeroExit;
+  if (!failed) return null;
+
+  const rawErrorMsg = e.error?.message?.trim();
+  if (rawErrorMsg) {
+    const cleanMsg = errorSummaryFromOutput(rawErrorMsg, TOOL_ERROR_SUMMARY_MAX) ?? rawErrorMsg;
+    const code = e.error?.code?.trim();
+    const combined =
+      code && !cleanMsg.toLowerCase().includes(code.toLowerCase())
+        ? `${code}: ${cleanMsg}`
+        : cleanMsg;
+    return clipText(combined, TOOL_ERROR_SUMMARY_MAX);
+  }
+
+  const fromOutput = errorSummaryFromOutput(e.output?.text, TOOL_ERROR_SUMMARY_MAX);
+  if (fromOutput) return fromOutput;
+
+  if (nonZeroExit) return `Exited with code ${e.exitCode}`;
+  if (e.status === "declined") return "Tool call was declined";
+  return "Tool call failed";
 }
 
 export function isImageTool(e: WorkEntry): boolean {

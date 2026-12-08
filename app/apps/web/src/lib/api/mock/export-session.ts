@@ -29,5 +29,41 @@ export function mockExportSession(snap: SessionSnapshot): SessionTranscriptExpor
       .replace(/-+$/, "") || "session";
   const date = new Date().toISOString().slice(0, 10);
   const markdown = redactAndCount(`${blocks.join("\n\n")}\n`).text;
-  return { fileName: `${slug}-${date}.md`, markdown };
+  const turns = snap.turns.map((turn) => ({
+    id: turn.id,
+    threadId: turn.threadId,
+    status: turn.status,
+    startedAt: turn.startedAt,
+    completedAt: turn.completedAt,
+    items: snap.items
+      .filter((entry) => entry.turnId === turn.id && entry.item.kind !== "reasoning")
+      .map((entry) => ({
+        threadId: entry.threadId,
+        turnId: entry.turnId,
+        kind: entry.item.kind,
+        item: JSON.parse(redactAndCount(JSON.stringify(entry.item)).text) as unknown,
+      })),
+  }));
+  return {
+    fileName: `${slug}-${date}.md`,
+    markdown,
+    jsonFileName: `${slug}-${date}.json`,
+    json: {
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      session: {
+        id: session.id,
+        title: session.title,
+        purpose: session.purpose,
+        role: session.role,
+        provider: session.provider,
+        model: session.model,
+        projectId: session.projectId,
+        branch: session.branch,
+        status: session.status,
+        rootThreadId: session.rootThreadId,
+      },
+      turns,
+    },
+  };
 }

@@ -15,7 +15,9 @@
 - `session_failover_output.txt`: `session_failover_model`의 출력이다.
 - `src/bin/resume_reseed_model.rs`: 1:1 봇 `--resume` 선행 삭제(pre-clear)·에포크 펜스·`TurnOrderRegistry` 직렬화·재시드 프로토콜 모델(`V1`–`V7`, 변이 8개)이다.
 - `src/bin/stream_fanout_model.rs`: 실시간 스트림 팬아웃(구독-선행 리플레이·페이지 배출·Lagged 복구), 단조 `estop_epoch`, `TerminalProgressGate`, 유한 봇 세마포어 4개 상태 기계(변이 16개)다.
-- `coverage.tsv`: 전체 10개 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
+- `src/bin/delegation_model.rs`: 코딩 위임 종결 상태 기계(성질 17개, 변이 23개)다(`SPEC/CONTRACTS.md` §26.2·§26.3, ADR-0033 WP-9).
+- `delegation_output.txt`: `delegation_model`의 출력이다.
+- `coverage.tsv`: 전체 11개 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
 - `src/bin/check_model_drift.rs`: 외부 크레이트 0개의 순수 Rust 드리프트 점검기다(`coverage.tsv` 검증 및 `git diff --name-only <sync_commit>..HEAD` 기반 `"verification drift vs. code change"` 검출).
 
 ## 실행
@@ -105,7 +107,7 @@ diff /tmp/gates.txt design/model/gates_output.txt && echo SAME
 | 10 | **이전 감독자와 같은 이름의 잎에 붙은 새 워커** | 12 | I7 C | 1 / 1 (겹침 2) |
 | 11 | **범위 안의 호출자와 다음 run 의 pin 입력** (`DC-1a` 동사 게이트 / M7 `DC-1b`·`G7` 직접 쓰기 전제) | 15 | N1 N1a N2 C | 5 / 5 (겹침 1) |
 
-일곱 다 설계에서 반례 0이고, 변이 34개가 모두 반례를 낸다(여섯 바이너리를 합쳐 153개: `abort_model` 58 + `gates_model` 34 + `qa_lease_model` 9 + `custom_workflow_model` 15 + `review_gate_model` 9 + `factory_loop_model` 28). **설계 변경 #65 (`DC-1` Option C)**: `pin_verb_guard`·`apply_human_only`·`error_fail_closed`는 M0 `DC-1a`에서 강제하고, `pin_write_guard`·`run_hole`은 M7 러너 격리(`G7`, `DC-1b`)의 전제 조건으로 모델링한다(`DC-1b`가 닫힐 때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로는 켜지 않는다). **설계 변경 #63**: 모델 8에 범위 디렉터리 `sc`, 안전 I3·O1, 변이 `post_join_recheck`를 넣고 `empty_under_lock` 변이에서 lock 없는 기록을 분리했다. 7판에서 다시 만든 리뷰의 반례: Codex 9(취소 보류를 푼 뒤에 그 보류가 취소했어야 할 run이 생긴다 → 모델 6의 `clear_needs_drain`), Codex 4(조정이 빈 것을 본 뒤의 가입 → 모델 8의 `empty_under_lock`), Codex 5(→ 모델 10), Codex 1(→ 모델 9), Opus M3(→ 모델 6의 `obligation_covers_paused`), Opus B2·M10(→ 모델 7). 계약 §2.3, §4.5, §5.2, §6.2, §16–§18의 절차를 바꾸면 이 모델의 해당 전이를 같이 바꾸고 다시 돌린다.
+일곱 다 설계에서 반례 0이고, 변이 34개가 모두 반례를 낸다(일곱 바이너리를 합쳐 176개: `abort_model` 58 + `gates_model` 34 + `qa_lease_model` 9 + `custom_workflow_model` 15 + `review_gate_model` 9 + `factory_loop_model` 28 + `delegation_model` 23). **설계 변경 #65 (`DC-1` Option C)**: `pin_verb_guard`·`apply_human_only`·`error_fail_closed`는 M0 `DC-1a`에서 강제하고, `pin_write_guard`·`run_hole`은 M7 러너 격리(`G7`, `DC-1b`)의 전제 조건으로 모델링한다(`DC-1b`가 닫힐 때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로는 켜지 않는다). **설계 변경 #63**: 모델 8에 범위 디렉터리 `sc`, 안전 I3·O1, 변이 `post_join_recheck`를 넣고 `empty_under_lock` 변이에서 lock 없는 기록을 분리했다. 7판에서 다시 만든 리뷰의 반례: Codex 9(취소 보류를 푼 뒤에 그 보류가 취소했어야 할 run이 생긴다 → 모델 6의 `clear_needs_drain`), Codex 4(조정이 빈 것을 본 뒤의 가입 → 모델 8의 `empty_under_lock`), Codex 5(→ 모델 10), Codex 1(→ 모델 9), Opus M3(→ 모델 6의 `obligation_covers_paused`), Opus B2·M10(→ 모델 7). 계약 §2.3, §4.5, §5.2, §6.2, §16–§18의 절차를 바꾸면 이 모델의 해당 전이를 같이 바꾸고 다시 돌린다.
 
 ## QA 임대 모델 (`src/bin/qa_lease_model.rs`, #135)
 
@@ -252,9 +254,67 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin stream_fanout_
 | 3 | `TerminalProgressGate` (종결 전/후 에페메랄 하트비트 역전 차단·종결 이벤트 보장) | 38 | 94 | T1 T2 T3 T4 (반례 0, 순환 0) | 3 / 3 |
 | 4 | Bounded Bot Semaphore (동시성 상한·완료/취소/실패 시 허가증 무누출·이중 해제 방지) | 279 | 840 | B1 B2 B3 B4 (반례 0, 순환 0) | 5 / 5 |
 
+## 위임 종결 모델 (`src/bin/delegation_model.rs`, ADR-0033 WP-9)
+
+코딩 위임 하나(`af_delegations` 행, `bot_approvals` 승인 하나, `af` run)의 제출·폴링·종결을 검증한다(`SPEC/CONTRACTS.md` §26.2·§26.3). Desk 쪽 상태라 `abort_model`과 분리하고 탐색기(`explore`, `found`, `report`)만 공유한다. H1 코드 조각(WP-11–WP-13)보다 먼저 만든다. 이 모델은 **설계**이고 현재 코드는 아래 "현재 코드와 다른 점"만큼 다르다.
+
+```sh
+cargo run --release --manifest-path design/model/Cargo.toml --bin delegation_model > /tmp/dm.txt; echo "rc=$?"
+diff /tmp/dm.txt design/model/delegation_output.txt && echo SAME
+```
+
+| 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
+|---|---|---|---|---|---|
+| 16 | 승인 CAS 소비·위임 행·request-id 영속(한 트랜잭션) → start-attempted 표지 영속 → estop 켬 이력(CAS 뒤 estop이 켜졌는지)·호스트 id 확인 → `af start`(성공·거절·시간 초과) → RUNNING 기록 → 폴링 → 조건 → 영수증 봉인, 서버 죽음·재기동, 소유자 예외 CAS, 사용자 취소와 abort 실패, `af` run 실패 | 5,480 | 21,686 | V1 V2 T1 A1 S1 P1 P2 E1 E2 E3 E4 H1 R1 R2 L1 O1 O2 (설계 반례 0, 순환 0) | 23 / 23 |
+
+성질(변이 없이도 설계가 지켜야 하는 것):
+- V1 완료면 `af` run이 `done`이고 조건 1(board·summary)·조건 2(`run.done` 줄)가 참이다(`C:1363-1365`). V2 완료면 `run.done` 줄 해시가 영수증에 있다(`C:1365`은 `run.done` 줄 원문 추출, `C:1368`은 `runDoneEventSha256`). 조건 3(변조 판정)은 V1에 넣지 않고 T1이 따로 본다.
+- T1 변조가 있으면 완료가 아니다. 예외는 lockfile 규칙에 한해, `GRANTED`인 예외를 CAS로 정확히 한 번 소비해야 통한다(`C:1366`).
+- A1 승인은 한 번만 소비되고, 소비는 이 위임의 `run_id`·`step_id`·`payloadSha256`·`policyEpoch`에 결속되며, 위임 행이나 `af` run이 있으면 결속된 소비가 먼저 있었다(`C:1362`).
+- S1 같은 `(botRunId, stepId)`의 `af` run은 하나다. P1 `af start` 전에 request-id가 영속돼 있다(`C:1362`). P2 `af start` 전에 Desk가 start-attempted 표지를 영속해 둔다. 실패 사유를 "`af start`를 부르지 않았다"로 쓸지는 `af` 쪽 상태가 아니라 이 표지(재기동 때 이미 있었는지)만으로 정한다.
+- E1 estop이 켜진 채 `af start`가 나가지 않는다. E3 승인 소비 뒤 estop이 한 번이라도 켜졌던(포화 없는 1비트 이력) 위임이 `af start`를 내지 않는다. E4 estop 중에는 위임 폴링·종결이 일어나지 않는다(`C:1377`). E2 `LIVE → ABORTED` 전이는 사람의 걸음(사람의 `af abort`, 사용자 취소)만 만든다. estop이 어떤 경로로든 `af`를 중단시키면 위반이다.
+- H1 호스트 id 없이 `af start`가 나가지 않는다(`C:1362`).
+- R1 끝 상태는 바뀌지 않는다. R2 영수증은 `DONE_VERIFIED`일 때 정확히 한 번 봉인된다. 폴링 기한은 상태를 바꾸지 않는다(`pollWaitExceeded` 표시만. 이전 판의 "기한 실패 뒤 조정" 전이와 변이 `reconcile_unchecked`는 계약에 없고 코드에서 쓰는 곳이 없어 뺐다).
+- O1 위임 행이 끝 상태인데 `af` run이 살아 있으면 중단 시도 실패가 기록돼 있거나 사유가 `unknown`(run이 있을 수 있음)이다. O2 "`af start`를 부르지 않았다"는 사유(`host`·`refused`·`estop`)에는 `af` run이 없다.
+- L1 고장(서버 죽음)이 멈추고 estop이 꺼져 있으며 `af` run이 `LIVE`가 아니면 위임은 끝 상태에 이른다(소유자 예외를 기다리는 `NEEDS_YOU`와 승인 결정 전(`PENDING`)·거절 기록 뒤(`VOID`)의 행 없는 상태만 예외). 승인만 소비되고 위임 행이 없는 상태, 결속이 맞지 않는 승인이 거절 기록 없이 남은 상태도 반례다.
+
+L1의 공정성 가정(명시): (1) 서버는 결국 살아 있고 estop은 결국 꺼진다. (2) `af` run은 결국 `LIVE`를 벗어난다. (3) `af` run이 끝나면 조건 1·2의 읽기는 결국 참 또는 영구 거짓으로 정해진다(모델은 완료 걸음에서 둘을 함께 고른다). (4) 소유자와 사용자의 조작은 모델이 기다림으로 보고 수렴 요구에서 뺀다.
+
+변이 23개(모두 지정한 성질의 반례를 낸다): `drop_cond_board`(V1), `drop_cond_run_done`(V1), `drop_cond_tamper`(T1), `done_without_run_done_hash`(V2), `approval_reuse`(A1, 두 번째 소비자가 통과하도록 CAS의 1회 소비 가드를 끔), `skip_binding_check`(A1), `mismatch_unrecorded`(L1만), `mark_after_start`(P2·O2), `submit_without_approval`(A1), `submit_after_estop`(E1), `submit_without_host_id`(H1), `fail_claims_not_called`(O2), `no_request_id_persist`(P1), `fresh_request_id_on_retry`(S1), `reseal_terminal`(R2), `overwrite_terminal`(R1), `estop_aborts_af`(E2), `poll_ignores_estop`(E4), `poller_ignores_condition_false`(L1만), `separate_cas_and_persist`(L1만), `cancel_abort_unrecorded`(O1), `override_any_rule`(T1), `reuse_consumed_exception`(T1). E3은 변이가 아니라 계약 문구 그대로의 설정(estop 이력 비교 없음)이 반례를 낸다(아래). 출력 끝의 "성질별 반례가 나온 설정이 있는 성질: 17 / 17"이 모든 성질에 반례를 내는 설정이 하나 이상 있음을 검사한다.
+
+**설계 발견(E3, design-change 에스컬레이션).** 계약 문구 그대로(`C:1362`는 "estop 깃발을 다시 확인", `C:1377`은 estop이 비종결 봇 run을 `ESTOPPED`로 보냄)의 설정에서 반례가 나온다: 승인 소비·영속 → estop 켬 → estop 끔 → `af start`. 깃발만 보면 이미 `ESTOPPED`가 된 봇 run의 위임이 estop이 풀린 뒤 제출된다. 모델의 설계 설정은 "승인 소비 뒤 estop이 켜진 적이 있으면(`estop_epoch`가 바뀌었으면) `af start`를 내지 않는다"를 더한 제안이고 반례 0이다. 계약은 바꾸지 않았다. 사람 승인(2026-12-08), 계약 반영은 WP-10.
+
+**WP-11 의무(모델이 요구하는 구현 조건).**
+1. 승인 CAS 소비, 위임 행 생성, request-id 영속은 **한 SQLite 트랜잭션**이다. 계약은 둘을 떼라고 하지 않는다(`C:1361`은 CAS를 단일 트랜잭션에서, `C:1362`는 request-id 영속을 먼저). 둘을 따로 커밋하면 크래시 뒤 "승인은 소진됐고 위임은 없는" 상태가 생긴다(변이 `separate_cas_and_persist`의 L1). 끄면 실패하는 시험: 승인 CAS 직후에 서버를 죽여 재기동했을 때 위임 행이 있거나 승인이 아직 `approved`여야 한다.
+2. CAS는 `run_id`·`step_id`(저장된 `action_id`)·`payloadSha256`·`policyEpoch`에 결속하고 호출자가 `None`을 넘겨도 행의 값으로 대체해 건너뛰지 않는다(`write_bots.rs:3060-3063`). 위임 제출이 CAS를 실제로 부른다.
+3. `af start` 직전에 estop 깃발을 재확인한다(E1). `af start` 직전에 `estop_epoch`도 승인 소비 때의 값과 비교한다(E3). 사람 승인(2026-12-08), 계약 반영은 WP-10.
+4. `af start` 직전에 start-attempted 표지를 별도 영속 단계로 먼저 쓴다(P2). 호스트 id 부재·estop·거절로 끝낼 때 "부르지 않았다"는 사유는 재기동 때 표지가 이미 있지 않았을 때만 쓰고, 있었으면 `unknown`을 쓴다(O2). 호스트 id를 얻지 못하면 `af start`를 부르지 않는다(H1). 끄면 실패하는 시험: 표지를 `af start` 뒤에 쓰게 하면 "`af start` 뒤 죽고 재기동한 사례"에서 가짜 `af`에 run이 있는데 사유가 "부르지 않음"으로 남는다.
+5. 폴러와 부팅 재개는 estop 중에 멈춘다(E4).
+
+**WP-13 의무.** `af_delegations`의 `DONE_VERIFIED`와 `bot_deliverables`(`type = 'af_run'`) 봉인은 한 트랜잭션이다(R2). 모델은 둘을 한 걸음으로 본다.
+
+**현재 코드와 다른 점(설계 선행, 코드 미반영).**
+- request-id는 `new_uuid()`이고(결정적 UUIDv5가 계약), 재기동 뒤 `PENDING` 행은 `interrupted_before_af_start_confirmed`로 실패 처리한다(같은 request-id 재제출이 설계).
+- 위임 제출은 승인 CAS(`consume_bot_approval_cas`)를 부르지 않는다.
+- estop은 `start_af_delegation` 진입에서 한 번만 읽는다. 영속 뒤 재확인이 없고 폴러·부팅 재개는 estop을 읽지 않는다.
+- `NEEDS_YOU`는 코드에서 `af` 쪽 `waiting_on`이고, 모델에서는 소유자 예외 대기다.
+- 폴링 기한 실패와 `af_delegations.rs:86-100`의 조정 경로는 모델에 없다. 이 경로를 쓰는 서버 코드는 없다.
+- 조건 1·2·3, 영수증 8필드, `tamper_verdict_sha256`, `af_run` 봉인은 구현되지 않았다. `af start`의 시간 초과·거절·`af_run_id_missing`·`PolledAfRunStatus::Failed`는 코드가 실패로 끝내지만 사유 문구와 orphan 기록은 모델(O1, O2)과 다를 수 있다.
+
+**모델이 말하지 않는 것과 담당.**
+- 해시의 바이트 정의: WP-12·WP-13의 해시 시험.
+- `--after-seq` 이어 받기, 조건 1의 `project.id`·`runs[0].run` 결속, 나머지 `AfRunReceipt` 필드: WP-12 시험에 계획이 정할 사례로 더해야 한다(현재 배정 없음).
+- SQLite 트랜잭션 원자성 그 자체: 위 WP-11·WP-13 의무의 시험이 본다.
+- 두 서버 프로세스의 동시 실행: `<home>/desk.server.lock`(`C:1388`)이 막는다. 이 모델의 범위 밖이다.
+- estop 재확인과 `af start` 호출 사이의 시간 창(둘을 한 걸음으로 봄): OS 프로세스 경계의 TOCTOU이고 현재 배정 없음.
+- 승인 만료(`expires_at`), `bot_runs` 상태 전이, `SUBMITTED`: 배정 없음.
+- `af start`의 `busy`·`on_hold`·`queued`는 "거절"과 "시간 초과" 둘로 묶었다. 구분은 WP-11의 가짜 `af` 사례(`busy`·`on_hold`·`queued`)가 본다.
+- 조건 1·2가 "영구 거짓"인지 "아직 아님"인지 가르는 규칙: 모델은 완료 걸음에서 둘을 고른다. 실제 판별 규칙(재시도 횟수·기한·읽기 오류 구분)은 WP-12가 정하고 시험한다.
+- 같은 승인을 둘 이상의 소비자가 동시에 소비하는 경쟁: 모델은 두 번째 소비자를 설계에도 두고 CAS의 1회 소비 가드를 통과시켜 본다(설계는 거절, 변이 `approval_reuse`는 가드를 꺼서 A1). 실제 동시 실행의 직렬화는 SQLite 단일 쓰기 트랜잭션에 맡기고 WP-11의 동시 이중 소비 시험이 본다.
+
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 
-`design/model/coverage.tsv`가 저장소의 모든 10개 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
+`design/model/coverage.tsv`가 저장소의 모든 11개 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
 
 ```sh
 cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
@@ -270,10 +330,11 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `custom_workflow_model` | `1837b60db` | `features/af_cli/compositions.rs`, `tests/batch2_control_crud.rs` | `CUSTOM_WORKFLOW_CAPABILITY`, `read_kit_and_active_runs`, `run_decl_check_on_file`, `handle_put` | `external_repo:agentFlow/crates/af-cli/src/{start,lifecycle}.rs` | 동기화됨 |
 | `review_gate_model` | `1837b60db` | `af-review-gate/src/{rounds,judge,submission,disposition,breaker,position,tier,eligibility,policy,conform}.rs`, `tests/review_gate.rs` | `apply_round_event`, `MAX_REVIEW_ROUNDS`, `evaluate_breaker`, `ModelOracle` | 없음 | 동기화됨 |
 | `factory_loop_model` | `098a27fb5` | `af-factory-core/src/{state,events,plan,checks,limits,metrics,vision}.rs`, `factory/{loop_task,mod,vision}.rs`, `tests/state_machine_and_plan.rs` | `events::next`, `handle_start_deferred`, `handle_run_done`, `handle_gates_evaluated`, `handle_issue_closed`, `evaluate_gates_with_vision`, `resolve_project_effective_limits`, `fail_closed_vision_gate_report`, `handle_project_admit`, `plan::plan` | 없음 | 동기화됨 (`098a27fb5`: `S6a` `StartDeferred`·`e51325882` `IssueClosedObserved`·`G-25` `VISION.md` fail-closed 게이트·`G-24` 수동 admit/저장소 격리 반영) |
-| `failover_model` | `20a66f477` | `af-desk-db/src/settings.rs`, `account_failover.rs`, `bot_chat_runner.rs`, `tests/account_failover_bot_e2e.rs` | `is_bot_failover_candidate_allowed`, `TurnFailoverHistory::record`, `run_bot_passes` | 없음 | 동기화됨 |
-| `resume_reseed_model` | `1837b60db` | `af-desk-db/src/write_bots.rs`, `af-desk-db/tests/bot_resume_reseed.rs`, `bot_chat_runner.rs`, `turn_order.rs`, `tests/bot_resume_reseed_e2e.rs` | `consume_bot_conversation_resume_token`, `complete_bot_chat_message_and_rotate_resume`, `TurnOrderRegistry` | 없음 | 동기화됨 |
-| `stream_fanout_model` | `1837b60db` | `event_hub.rs`, `realtime/{sse_streams,ws_hub}.rs`, `af-desk-db/src/write_bots.rs`, `bot_chat_runner.rs`, `tests/stream_drain_resilience.rs` | `Batch4State::subscribe`, `handle_ag_ui_stream`, `TerminalProgressGate`, `set_estop`, `shared_bot_turn_semaphore` | 없음 | 동기화됨 |
-| `session_failover_model` | `b60594095` | `af-desk-db/src/settings.rs`, `af-desk-db/src/write_sessions.rs`, `account_failover.rs`, `session_runner.rs`, `routes_batch3/sessions_inbox_orch.rs` | `AccountFailoverSettingsData::is_auto_switch_enabled`, `is_class_b_account_failover_disabled`, `is_account_rate_limited`, `set_account_rate_limit`, `build_failover_event_payload`, `update_session`, `clear_session_resume_token`, `complete_session_turn_with_params`, `resolve_session_resume_decision`, `spawn_session_turn`, `dispatch_session_turn_action` | 없음 | 동기화됨 (`b60594095`) |
+| `failover_model` | `b61c3b2f0` | `af-desk-db/src/settings.rs`, `account_failover.rs`, `bot_chat_runner.rs`, `tests/account_failover_bot_e2e.rs` | `is_bot_failover_candidate_allowed`, `TurnFailoverHistory::record`, `run_bot_passes` | 없음 | 동기화됨 (`b61c3b2f0`: ADR-0033 WP-2 권한 입구 치환·관문 공유, 전이 변경 없음) |
+| `resume_reseed_model` | `b61c3b2f0` | `af-desk-db/src/write_bots.rs`, `af-desk-db/tests/bot_resume_reseed.rs`, `bot_chat_runner.rs`, `turn_order.rs`, `tests/bot_resume_reseed_e2e.rs` | `consume_bot_conversation_resume_token`, `complete_bot_chat_message_and_rotate_resume`, `TurnOrderRegistry` | 없음 | 동기화됨 (`b61c3b2f0`) |
+| `stream_fanout_model` | `bdc79ab44` | `event_hub.rs`, `realtime/{sse_streams,ws_hub}.rs`, `af-desk-db/src/write_bots.rs`, `bot_chat_runner.rs`, `tests/stream_drain_resilience.rs` | `Batch4State::subscribe`, `handle_ag_ui_stream`, `TerminalProgressGate`, `set_estop`, `shared_bot_turn_semaphore` | 없음 | 동기화됨 (`bdc79ab44`: `STATE_SNAPSHOT.bot` 필드 추가, 도우미 모듈 경로 변경만) |
+| `delegation_model` | `93aea9b0d` | `af_cli/delegation.rs`, `af_cli/cli.rs`, `af-desk-db/src/af_delegations.rs`, `af-desk-db/src/write_bots.rs`(승인 CAS), `tests/af_delegation_and_room_reply_target_e2e.rs` | `start_af_delegation`, `resume_active_af_delegations_on_boot`, `poll_af_delegation_until_terminal`, `finalize_delegation`, `abort_af_delegation_best_effort`, `create_af_delegation`, `update_af_delegation_status`, `is_reconcilable_poll_timeout_failure`, `consume_bot_approval_cas`, `desk_host_id` | 없음 | 설계 선행(코드 미반영) |
+| `session_failover_model` | `690f6abfe` | `af-desk-db/src/settings.rs`, `af-desk-db/src/write_sessions.rs`, `account_failover.rs`, `session_runner.rs`, `routes_batch3/sessions_inbox_orch.rs` | `AccountFailoverSettingsData::is_auto_switch_enabled`, `is_class_b_account_failover_disabled`, `is_account_rate_limited`, `set_account_rate_limit`, `build_failover_event_payload`, `update_session`, `clear_session_resume_token`, `complete_session_turn_with_params`, `resolve_session_resume_decision`, `spawn_session_turn`, `dispatch_session_turn_action` | 없음 | 동기화됨 (`690f6abfe`) |
 
 ## Rust 모델(pstack) 작성·유지 절차
 

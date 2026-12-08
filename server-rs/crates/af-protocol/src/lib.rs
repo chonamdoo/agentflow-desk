@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
+pub mod bots;
 pub mod capabilities;
 pub mod host_mode;
 pub mod settings;
 
+pub use bots::{BotDirectWriteScope, BotEffectiveWriteScope, BotWriteScopeReason};
 pub use capabilities::{
     CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId, CapabilityState,
     CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,

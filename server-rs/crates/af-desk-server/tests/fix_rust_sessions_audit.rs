@@ -1330,6 +1330,7 @@ async fn gap2_patch_session_validates_effort_for_provider_and_model() {
             "projectId": project_id,
             "role": "worker",
             "provider": "agy",
+            "model": "gemini-4-neon-high",
             "cwd": repo.display().to_string()
         })),
     )
@@ -1347,7 +1348,7 @@ async fn gap2_patch_session_validates_effort_for_provider_and_model() {
     assert_eq!(
         st_bad_agy,
         StatusCode::BAD_REQUEST,
-        "PATCH agy session with effort='high' must be rejected: {body_bad_agy}"
+        "PATCH suffixed agy session with effort='high' must be rejected: {body_bad_agy}"
     );
 
     let (st_codex, codex_sess) = http_req(
@@ -1382,13 +1383,13 @@ async fn gap2_patch_session_validates_effort_for_provider_and_model() {
         port,
         Method::PATCH,
         &format!("/api/sessions/{codex_sid}"),
-        Some(json!({ "provider": "agy", "effort": "high" })),
+        Some(json!({ "provider": "agy", "model": "gemini-4-neon-high", "effort": "high" })),
     )
     .await;
     assert_eq!(
         st_switch_agy,
         StatusCode::BAD_REQUEST,
-        "PATCH switching to agy with effort='high' must be rejected: {body_switch_agy}"
+        "PATCH switching to suffixed agy model with effort='high' must be rejected: {body_switch_agy}"
     );
 
     let (st_ok_codex, body_ok_codex) = http_req(
@@ -1422,13 +1423,13 @@ async fn gap2_patch_session_validates_effort_for_provider_and_model() {
         port,
         Method::PATCH,
         &format!("/api/sessions/{codex_sid}"),
-        Some(json!({ "provider": "agy" })),
+        Some(json!({ "provider": "agy", "model": "gemini-4-neon-high" })),
     )
     .await;
     assert_eq!(
         st_switch_clears_eff,
         StatusCode::OK,
-        "switching provider to agy without effort must clear incompatible existing effort: {body_switch_clears_eff}"
+        "switching provider to suffixed agy model without effort must clear incompatible existing effort: {body_switch_clears_eff}"
     );
     assert!(body_switch_clears_eff["effort"].is_null());
 
@@ -1436,7 +1437,7 @@ async fn gap2_patch_session_validates_effort_for_provider_and_model() {
         port,
         Method::PATCH,
         &format!("/api/sessions/{codex_sid}"),
-        Some(json!({ "provider": "codex", "effort": null })),
+        Some(json!({ "provider": "codex", "model": null, "effort": null })),
     )
     .await;
     assert_eq!(

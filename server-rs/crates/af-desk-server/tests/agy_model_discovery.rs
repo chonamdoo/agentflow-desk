@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +15,7 @@ use af_desk_server::providers::agy::discover_agy_models_for_isolated_path;
 use af_desk_server::providers::agy_model_discovery::{
     AGY_ACP_MODEL_DISCOVERY_ENABLED, AGY_DISCOVERY_CLIENT_NAME, AGY_MODEL_DISCOVERY_ACP_ARGS,
     AGY_MODELS_SUBCOMMAND_ARGS, AgyDiscoveredBaseModel, AgyModelDiscoveryOptions,
-    AgyThoughtLevelSpec, build_acp_discovered_model_value, extract_acp_base_models,
+    AgyThoughtLevelSpec, UNSHIP_TRIGGER, build_acp_discovered_model_value, extract_acp_base_models,
     extract_acp_thought_levels, has_effort_suffix_matching, is_agy_reviewer_allowed_model,
     is_class_b_off, is_class_b_off_value, is_valid_agy_model_effort_pair,
     validate_agy_model_effort_pair, verify_acp_discovery_protocol_version,
@@ -25,6 +27,17 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+
+struct ChildServerGuard {
+    child: Child,
+}
+
+impl Drop for ChildServerGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 const TEST_TOKEN: &str = "agy-model-discovery-test-token-0123456789";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -138,60 +151,117 @@ fn has_set_config_option_rpc(log: &str, config_id: &str, expected_value: &str) -
 }
 
 #[tokio::test]
-async fn model_discovery_default_switch_is_off_and_uses_agy_models_only() {
+async fn model_discovery_default_switch_is_on_uses_promptless_acp_and_respects_class_b_off() {
     const {
-        assert!(!AGY_ACP_MODEL_DISCOVERY_ENABLED);
+        assert!(AGY_ACP_MODEL_DISCOVERY_ENABLED);
+        assert!(!UNSHIP_TRIGGER.is_empty());
     }
-    assert!(!AgyModelDiscoveryOptions::production().is_acp_active());
+    let prod_opts = AgyModelDiscoveryOptions::production();
+    assert!(prod_opts.acp_discovery_enabled);
+    assert_eq!(prod_opts.is_acp_active(), !is_class_b_off());
+    assert!(prod_opts.with_class_b_off(false).is_acp_active());
+    assert!(!prod_opts.with_class_b_off(true).is_acp_active());
     assert_eq!(AGY_MODELS_SUBCOMMAND_ARGS, ["models"]);
     assert_eq!(
         AGY_MODEL_DISCOVERY_ACP_ARGS,
         ["acp", "--stdio", "--process-per-session"]
     );
     let desc = SupportedProvider::Agy.descriptor();
-    assert!(!desc.models.reasoning_effort);
+    assert!(desc.models.reasoning_effort);
     assert_eq!(desc.models.refresh, ModelRefreshPolicy::ManualOnly);
 
-    let root = unique_temp_dir("default-off");
+    let root = unique_temp_dir("default-on");
     let data_dir = root.join("data");
     let bin_dir = root.join("bin");
     let home_dir = root.join("home");
     fs::create_dir_all(&data_dir).expect("data");
     fs::create_dir_all(&home_dir).expect("home");
     let argv_log = root.join("argv.log");
+    let rpc_log = root.join("rpc.log");
+    let env_log = root.join("env.log");
+    let mode_file = root.join("mode.txt");
+    fs::write(&mode_file, "ok").expect("mode");
 
-    write_fake_agy(
-        &bin_dir,
-        &format!(
-            "#!/bin/sh\n\
-printf '%s\\n' \"$*\" >> '{}'\n\
-if [ \"$1\" = \"acp\" ]; then\n\
-  exit 99\n\
-fi\n\
-printf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n\
-printf 'claude-opus-5-5-high\\tClaude Opus 5.5 (High)\\n'\n",
-            argv_log.display()
-        ),
+    let agy_bin =
+        write_fake_acp_8_models_script(&bin_dir, &argv_log, &rpc_log, &env_log, &mode_file);
+    let path = isolated_path_str(&bin_dir);
+    let prod_no_boff = AgyModelDiscoveryOptions::production().with_class_b_off(false);
+    let direct_models = discover_agy_models_for_isolated_path(
+        &agy_bin,
+        &path,
+        home_dir.clone(),
+        None,
+        &prod_no_boff,
+    )
+    .await
+    .expect("8 base models via production options");
+    assert_eq!(direct_models.len(), 8);
+    assert_eq!(direct_models[0]["id"], "gemini-4-neon");
+    assert_eq!(
+        direct_models[0]["efforts"],
+        json!(["low", "medium", "high", "xhigh"])
     );
+    assert_eq!(direct_models[0]["reasoningEffort"], true);
 
+    let _ = fs::remove_file(&argv_log);
+    let _ = fs::remove_file(&rpc_log);
     let cache = ModelDiscoveryCache::new_with_env(
         Some(&data_dir),
-        Some(home_dir),
+        Some(home_dir.clone()),
         Some(bin_dir.display().to_string()),
     );
     let refreshed = cache.refresh_provider(&data_dir, "agy", &[]).await;
     assert_eq!(refreshed.status, "live");
-    assert_eq!(refreshed.models.len(), 2);
-    assert_eq!(refreshed.models[0]["id"], "gemini-4-neon-high");
-    assert_eq!(refreshed.models[0]["efforts"], json!([]));
-    assert_eq!(refreshed.models[0]["reasoningEffort"], false);
-
     let calls: Vec<String> = fs::read_to_string(&argv_log)
         .expect("argv log")
         .lines()
         .map(ToString::to_string)
         .collect();
-    assert_eq!(calls, vec!["models"]);
+    if is_class_b_off() {
+        assert_eq!(refreshed.models.len(), 2);
+        assert_eq!(refreshed.models[0]["id"], "gemini-4-neon-high");
+        assert_eq!(refreshed.models[0]["efforts"], json!([]));
+        assert_eq!(refreshed.models[0]["reasoningEffort"], false);
+        assert_eq!(calls, vec!["models"]);
+    } else {
+        assert_eq!(refreshed.models.len(), 8);
+        assert_eq!(refreshed.models[0]["id"], "gemini-4-neon");
+        assert_eq!(
+            refreshed.models[0]["efforts"],
+            json!(["low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(refreshed.models[0]["reasoningEffort"], true);
+        assert_eq!(calls, vec!["acp --stdio --process-per-session"]);
+        let rpc_text = fs::read_to_string(&rpc_log).expect("rpc log");
+        assert!(!rpc_text.contains("session/prompt"));
+    }
+
+    let _ = fs::remove_file(&argv_log);
+    fs::write(&mode_file, "fail").expect("mode fail");
+    let fallback_cache = ModelDiscoveryCache::new_with_env(
+        Some(&data_dir),
+        Some(home_dir),
+        Some(bin_dir.display().to_string()),
+    );
+    let fallback_refreshed = fallback_cache.refresh_provider(&data_dir, "agy", &[]).await;
+    assert_eq!(fallback_refreshed.status, "live");
+    assert_eq!(fallback_refreshed.models.len(), 2);
+    assert_eq!(fallback_refreshed.models[0]["id"], "gemini-4-neon-high");
+    assert_eq!(fallback_refreshed.models[0]["efforts"], json!([]));
+    assert_eq!(fallback_refreshed.models[0]["reasoningEffort"], false);
+    let fallback_calls: Vec<String> = fs::read_to_string(&argv_log)
+        .expect("fallback argv log")
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    if is_class_b_off() {
+        assert_eq!(fallback_calls, vec!["models"]);
+    } else {
+        assert_eq!(
+            fallback_calls,
+            vec!["acp --stdio --process-per-session", "models"]
+        );
+    }
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -211,7 +281,11 @@ async fn model_discovery_class_b_off_disables_acp_even_when_opted_in() {
     let root = unique_temp_dir("class-b-off");
     let bin_dir = root.join("bin");
     let home_dir = root.join("home");
+    let data_dir = root.join("data");
+    let lock_home = root.join("lock");
     fs::create_dir_all(&home_dir).expect("home");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_home).expect("lock");
     let argv_log = root.join("argv.log");
 
     let agy_bin = write_fake_agy(
@@ -228,6 +302,20 @@ printf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n",
     );
 
     let path = isolated_path_str(&bin_dir);
+    let prod_suppressed = AgyModelDiscoveryOptions::production().with_class_b_off(true);
+    let prod_models = discover_agy_models_for_isolated_path(
+        &agy_bin,
+        &path,
+        home_dir.clone(),
+        None,
+        &prod_suppressed,
+    )
+    .await
+    .expect("prod suppressed fallback models");
+    assert_eq!(prod_models.len(), 1);
+    assert_eq!(prod_models[0]["id"], "gemini-4-neon-high");
+    assert_eq!(prod_models[0]["reasoningEffort"], false);
+
     let opts =
         AgyModelDiscoveryOptions::for_test(true, Duration::from_secs(3)).with_class_b_off(true);
     let models =
@@ -243,8 +331,68 @@ printf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n",
         .lines()
         .map(ToString::to_string)
         .collect();
-    assert_eq!(calls, vec!["models"]);
+    assert_eq!(calls, vec!["models", "models"]);
 
+    let _ = fs::remove_file(&argv_log);
+    let token_path = root.join("token.txt");
+    fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
+        .env("AFDESK_B_OFF", "1")
+        .env(
+            "AFDESK_MIGRATIONS_DIR",
+            af_desk_db::test_support::migrations_dir(),
+        )
+        .env("HOME", &home_dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().expect("token path"),
+            "--lock-home",
+            lock_home.to_str().expect("lock path"),
+            "--data-dir",
+            data_dir.to_str().expect("data path"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn af-desk-server");
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let _guard = ChildServerGuard { child };
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    let n = reader.read_line(&mut ready_line).expect("ready line");
+    assert!(n > 0, "server exited before ready line");
+    let ready: Value = serde_json::from_str(ready_line.trim()).expect("parse ready");
+    let port = ready["port"].as_u64().expect("ready port") as u16;
+
+    let (st, refreshed) = http_req(
+        port,
+        Method::POST,
+        "/api/providers/agy/refresh-models",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={refreshed}");
+    assert_eq!(refreshed["status"], "live");
+    assert_eq!(refreshed["models"].as_array().expect("models").len(), 1);
+    assert_eq!(refreshed["models"][0]["id"], "gemini-4-neon-high");
+    assert_eq!(refreshed["models"][0]["efforts"], json!([]));
+    assert_eq!(refreshed["models"][0]["reasoningEffort"], false);
+    let http_calls: Vec<String> = fs::read_to_string(&argv_log)
+        .expect("http argv log")
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(http_calls, vec!["models"]);
+
+    drop(_guard);
     let _ = fs::remove_dir_all(&root);
 }
 

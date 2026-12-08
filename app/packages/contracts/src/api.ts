@@ -386,6 +386,8 @@ export const SessionTranscriptExport = z.object({
   /** `<slug of the title>-<YYYY-MM-DD>.md`. */
   fileName: z.string().min(1),
   markdown: z.string(),
+  jsonFileName: z.string().min(1).optional(),
+  json: z.record(z.string(), z.unknown()).optional(),
 });
 export type SessionTranscriptExport = z.infer<typeof SessionTranscriptExport>;
 

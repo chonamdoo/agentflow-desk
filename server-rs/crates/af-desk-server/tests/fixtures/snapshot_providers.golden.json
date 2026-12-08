@@ -67,7 +67,7 @@
       "manualRefreshOnly": true,
       "modelRefresh": "manual",
       "capabilities": {
-        "reasoningEffort": false,
+        "reasoningEffort": true,
         "routingTools": true,
         "autoFallback": false,
         "afCodingDelegation": false,

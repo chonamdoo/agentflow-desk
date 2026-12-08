@@ -1,0 +1,39 @@
+{
+  "format": "af-cost/1",
+  "run": "0192f3a4-5b6c-7000-8000-000000000022",
+  "since": null,
+  "by": "kind",
+  "runs": [
+    "0192f3a4-5b6c-7000-8000-000000000022"
+  ],
+  "summary": {
+    "calls": 0,
+    "usd": 0.0,
+    "known_usd": 0.0,
+    "usd_missing": 0,
+    "usd_null_ratio": null,
+    "node_attribution_ratio": null,
+    "task_attribution_ratio": null,
+    "input_tokens": 0,
+    "input_tokens_missing": 0,
+    "known_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "cache_creation_input_tokens_missing": 0,
+    "known_cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_read_input_tokens_missing": 0,
+    "known_cache_read_input_tokens": 0,
+    "output_tokens": 0,
+    "output_tokens_missing": 0,
+    "known_output_tokens": 0,
+    "total_tokens": 0,
+    "total_tokens_missing": 0,
+    "known_total_tokens": 0,
+    "cache_hit_ratio": null
+  },
+  "calls": [],
+  "groups": [],
+  "coverage": "controller_spawned_only_plus_observed_host_transcripts",
+  "currency": "USD",
+  "valuation": "recorded_estimate_not_billing"
+}

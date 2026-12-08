@@ -49,6 +49,7 @@ fn item(id: &str, role_kind: ThreadRoleKind, body: &str) -> ThreadItemView {
         role_kind,
         body: body.to_string(),
         meta: None,
+        error_summary: None,
         file_evidence: None,
     }
 }

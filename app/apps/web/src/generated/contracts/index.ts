@@ -1,3 +1,4 @@
+export type { BotDirectWriteScope, BotEffectiveWriteScope, BotWriteScopeReason } from "./bots";
 export type { Capabilities, CapabilityId, CapabilityState, CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason } from "./capabilities";
 export type { HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse } from "./host-mode";
 export type { AfAttachBackoffSettings, AfProgressSettings, ImageEngineSetting, ReadAloudContent, ResponseStylePreset, UiLanguage } from "./settings";

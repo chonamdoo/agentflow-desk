@@ -1778,6 +1778,28 @@ impl DeskDb {
             let mut item: Value =
                 serde_json::from_str(&raw_item).unwrap_or(Value::String(raw_item));
             filter_closed_unmerged_merge_checks(&mut item);
+            let mut ev_stmt = conn.prepare(
+                "SELECT seq, event, at FROM factory_item_events \
+                 WHERE project_id = ?1 AND item_id = ?2 ORDER BY seq ASC",
+            )?;
+            let raw_events = ev_stmt
+                .query_map(params![project_id, &id], |r| {
+                    let seq: i64 = r.get(0)?;
+                    let raw: String = r.get(1)?;
+                    let at: String = r.get(2)?;
+                    let parsed = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
+                    Ok((seq, parsed, at))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let duration_report = crate::factory_duration::compute_item_stage_durations(
+                &id,
+                &stage,
+                &item,
+                &raw_events,
+                &created_at,
+                &updated_at,
+                Utc::now().timestamp_millis(),
+            );
             Ok(json!({
                 "id": id,
                 "projectId": project_id,
@@ -1785,7 +1807,9 @@ impl DeskDb {
                 "workKey": work_key,
                 "item": item,
                 "createdAt": created_at,
-                "updatedAt": updated_at
+                "updatedAt": updated_at,
+                "stageDurations": duration_report.stage_durations,
+                "totalDurationMs": duration_report.total_duration_ms
             }))
         })
     }
@@ -2007,8 +2031,15 @@ impl DeskDb {
             let window_item_ids = win.window_item_ids;
 
             let mut parsed_events_by_item: BTreeMap<String, Vec<EventRecord>> = BTreeMap::new();
+            let mut raw_events_by_item: BTreeMap<String, Vec<(i64, Value, String)>> = BTreeMap::new();
             let mut run_to_item: BTreeMap<String, String> = BTreeMap::new();
             for (item_id, seq, raw_ev, at_str) in win.raw_events {
+                if let Ok(ev_val) = serde_json::from_str::<Value>(&raw_ev) {
+                    raw_events_by_item
+                        .entry(item_id.clone())
+                        .or_default()
+                        .push((seq, ev_val, at_str.clone()));
+                }
                 let Ok(seq_u64) = u64::try_from(seq) else {
                     continue;
                 };
@@ -2028,10 +2059,22 @@ impl DeskDb {
             }
 
             let mut work_key_to_item: BTreeMap<String, String> = BTreeMap::new();
-            for (item_id, _, work_key, raw, _, _) in &rows {
+            let mut raw_items_by_id: BTreeMap<String, (String, Value, String, String)> =
+                BTreeMap::new();
+            for (item_id, st, work_key, raw, updated_at, created_at) in &rows {
                 if !work_key.trim().is_empty() {
                     work_key_to_item.insert(work_key.clone(), item_id.clone());
                 }
+                let item_val = serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!({}));
+                raw_items_by_id.insert(
+                    item_id.clone(),
+                    (
+                        st.clone(),
+                        item_val,
+                        created_at.clone(),
+                        updated_at.clone(),
+                    ),
+                );
                 if let Ok(state) = serde_json::from_str::<ItemState>(raw)
                     && let Some(run_id) = state.active_run()
                 {
@@ -2335,6 +2378,17 @@ impl DeskDb {
                 )
             });
 
+            let finished_ids: Vec<String> = finished_summaries
+                .iter()
+                .map(|item| item.item_id.clone())
+                .collect();
+            let stage_durations = crate::factory_duration::compute_scorecard_stage_durations(
+                &finished_ids,
+                &raw_events_by_item,
+                &raw_items_by_id,
+                Utc::now().timestamp_millis(),
+            );
+
             let finished = merged_count + failed_count;
             Ok(json!({
                 "projectId": project_id,
@@ -2352,6 +2406,7 @@ impl DeskDb {
                 "builders": builder_rows,
                 "reviewers": reviewer_rows,
                 "pairs": pair_rows,
+                "stageDurations": stage_durations,
                 "metrics": serde_json::to_value(&metrics)?,
                 "revertScan": {
                     "available": effective_scan_available,
@@ -2372,7 +2427,8 @@ impl DeskDb {
                     "costUsd": cost_usd,
                     "builders": builder_rows,
                     "reviewers": reviewer_rows,
-                    "pairs": pair_rows
+                    "pairs": pair_rows,
+                    "stageDurations": stage_durations
                 }
             }))
         })

@@ -1481,7 +1481,7 @@ mod tests {
         write_exec(
             &bin_dir.join("agy"),
             &format!(
-                "#!/bin/sh\necho x >> '{}'\nread -r state < '{}'\nif [ \"$state\" = \"fail\" ]; then echo 'agy transient' >&2; exit 1; fi\nif [ \"$state\" = \"v2\" ]; then printf 'gemini-5-pro-xhigh\\tGemini 5 Pro (XHigh)\\n'; exit 0; fi\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nread -r state < '{}'\nif [ \"$state\" = \"fail\" ]; then echo 'agy transient' >&2; exit 1; fi\nif [ \"$1\" = \"acp\" ]; then exit 1; fi\nif [ \"$state\" = \"v2\" ]; then printf 'gemini-5-pro-xhigh\\tGemini 5 Pro (XHigh)\\n'; exit 0; fi\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n",
                 agy_count.display(),
                 agy_state.display()
             ),
@@ -1520,7 +1520,7 @@ mod tests {
             .find(|p| p["id"] == "agy")
             .expect("agy before");
         assert_eq!(agy_before["capabilities"]["discoveryStatus"], "pending");
-        assert_eq!(agy_before["capabilities"]["reasoningEffort"], false);
+        assert_eq!(agy_before["capabilities"]["reasoningEffort"], true);
         assert_eq!(agy_before["capabilities"]["readOnly"], false);
         let claude_before = before_warmup
             .iter()
@@ -1600,11 +1600,19 @@ mod tests {
         let manual_agy_v2 = aged_cache.refresh_provider(&data_dir, "agy", &[]).await;
         assert_eq!(manual_agy_v2.status, "live");
         assert_eq!(manual_agy_v2.models[0]["id"], "gemini-5-pro-xhigh");
-        let agy_invocations = fs::read_to_string(&agy_count)
+        let agy_calls: Vec<String> = fs::read_to_string(&agy_count)
             .expect("agy count")
             .lines()
-            .count();
-        assert_eq!(agy_invocations, 1);
+            .map(ToString::to_string)
+            .collect();
+        if crate::providers::agy_model_discovery::is_class_b_off() {
+            assert_eq!(agy_calls, vec!["models"]);
+        } else {
+            assert_eq!(
+                agy_calls,
+                vec!["acp --stdio --process-per-session", "models"]
+            );
+        }
 
         let refreshed_raw =
             fs::read_to_string(data_dir.join(CACHE_FILE_NAME)).expect("read refreshed");
@@ -1806,7 +1814,7 @@ mod tests {
         write_exec(
             &bin_dir.join("agy"),
             &format!(
-                "#!/bin/sh\necho 1 >> '{}'\nprintf 'agy-live-1\\tAGY Live One\\n'\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"acp\" ]; then exit 1; fi\nprintf 'agy-live-1\\tAGY Live One\\n'\n",
                 agy_log.display()
             ),
         );
@@ -1886,13 +1894,19 @@ mod tests {
         assert_eq!(on_demand.status, "live");
         assert_eq!(on_demand.models.len(), 1);
         assert_eq!(on_demand.models[0]["id"], "agy-live-1");
-        assert_eq!(
-            fs::read_to_string(&agy_log)
-                .expect("agy log")
-                .lines()
-                .count(),
-            1
-        );
+        let agy_calls: Vec<String> = fs::read_to_string(&agy_log)
+            .expect("agy log")
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        if crate::providers::agy_model_discovery::is_class_b_off() {
+            assert_eq!(agy_calls, vec!["models"]);
+        } else {
+            assert_eq!(
+                agy_calls,
+                vec!["acp --stdio --process-per-session", "models"]
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

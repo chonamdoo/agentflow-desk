@@ -614,7 +614,46 @@ fn claude_session_try_launch_rejects_blocked_and_symlink_escape_paths_fail_close
     let missing_cwd = root.join("does-not-exist");
     let rel_cwd = PathBuf::from("relative-ws");
     let parent_traversal = ws.join("../outside-secret");
-    let mut bad_cwds: Vec<(&str, PathBuf)> = vec![
+    #[cfg(target_os = "macos")]
+    let macos_bad_cwds: Vec<(&str, PathBuf)> = {
+        let mut extra = vec![
+            ("lowercase /system cwd", PathBuf::from("/system")),
+            ("lowercase /library cwd", PathBuf::from("/library")),
+            ("uppercase /PRIVATE/ETC cwd", PathBuf::from("/PRIVATE/ETC")),
+            ("uppercase /PRIVATE/TMP cwd", PathBuf::from("/PRIVATE/TMP")),
+            (
+                "uppercase /PRIVATE/VAR/TMP cwd",
+                PathBuf::from("/PRIVATE/VAR/TMP"),
+            ),
+            ("uppercase /VAR/TMP cwd", PathBuf::from("/VAR/TMP")),
+        ];
+        let canon_escape = fs::canonicalize(escape_dir_link.parent().unwrap())
+            .expect("canon parent")
+            .join("escape-dir/");
+        if let Some(rest) = canon_escape
+            .to_str()
+            .and_then(|s| s.strip_prefix("/private"))
+        {
+            extra.push((
+                "uppercase /PRIVATE symlink trailing slash cwd",
+                PathBuf::from(format!("/PRIVATE{rest}")),
+            ));
+        }
+        let canon_fake_home = fs::canonicalize(&fake_home).expect("canon fake home");
+        if let Some(rest) = canon_fake_home
+            .to_str()
+            .and_then(|s| s.strip_prefix("/private"))
+        {
+            extra.push((
+                "mixed-case synthetic HOME cwd",
+                PathBuf::from(format!("/PRIVATE{rest}")),
+            ));
+        }
+        extra
+    };
+    #[cfg(not(target_os = "macos"))]
+    let macos_bad_cwds: Vec<(&str, PathBuf)> = Vec::new();
+    let bad_cwds: Vec<(&str, PathBuf)> = vec![
         ("symlink cwd", escape_dir_link.clone()),
         ("trailing slash symlink cwd", trailing_slash_cwd.clone()),
         ("trailing dot symlink cwd", trailing_dot_cwd.clone()),
@@ -640,41 +679,10 @@ fn claude_session_try_launch_rejects_blocked_and_symlink_escape_paths_fail_close
             "structural case-folded /users/<single> cwd",
             PathBuf::from("/users/Synthetic-User"),
         ),
-    ];
-    #[cfg(target_os = "macos")]
-    {
-        bad_cwds.push(("lowercase /system cwd", PathBuf::from("/system")));
-        bad_cwds.push(("lowercase /library cwd", PathBuf::from("/library")));
-        bad_cwds.push(("uppercase /PRIVATE/ETC cwd", PathBuf::from("/PRIVATE/ETC")));
-        bad_cwds.push(("uppercase /PRIVATE/TMP cwd", PathBuf::from("/PRIVATE/TMP")));
-        bad_cwds.push((
-            "uppercase /PRIVATE/VAR/TMP cwd",
-            PathBuf::from("/PRIVATE/VAR/TMP"),
-        ));
-        bad_cwds.push(("uppercase /VAR/TMP cwd", PathBuf::from("/VAR/TMP")));
-        let canon_escape = fs::canonicalize(escape_dir_link.parent().unwrap())
-            .expect("canon parent")
-            .join("escape-dir/");
-        if let Some(rest) = canon_escape
-            .to_str()
-            .and_then(|s| s.strip_prefix("/private"))
-        {
-            bad_cwds.push((
-                "uppercase /PRIVATE symlink trailing slash cwd",
-                PathBuf::from(format!("/PRIVATE{rest}")),
-            ));
-        }
-        let canon_fake_home = fs::canonicalize(&fake_home).expect("canon fake home");
-        if let Some(rest) = canon_fake_home
-            .to_str()
-            .and_then(|s| s.strip_prefix("/private"))
-        {
-            bad_cwds.push((
-                "mixed-case synthetic HOME cwd",
-                PathBuf::from(format!("/PRIVATE{rest}")),
-            ));
-        }
-    }
+    ]
+    .into_iter()
+    .chain(macos_bad_cwds)
+    .collect();
     for (label, bad_cwd) in &bad_cwds {
         let err = SupportedProvider::Claude
             .try_launch(&TurnRequest {
