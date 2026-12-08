@@ -709,7 +709,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 | `tailscale-remote` + 모바일 세션 | `127.0.0.1:<임시포트>` ← `tailscale serve` | 폰 네이티브 앱 | bearer 세션(`Host == boundHost`) | 기존 모바일 기능 + QA 요청 조회·승인(§27.2) | 기존 거절 목록 + `/api/qa-node/*` |
 | `tailscale-remote` + `qa:node` 세션 (새로) | 같은 리스너 | Mac의 QA 노드 | bearer 세션(범위 `qa:node`) | `/api/qa-node/*`, `GET /api/health` | 그 밖 전부(WebSocket ticket 포함) |
 | `desk-skills` (옵트인 `--listen-local`) | 루프백 IP 리터럴의 `<포트>`만(비루프백 거절) | Desk 동기화기(`af-skills-sync`) | bearer 토큰: 서버는 `DESK_SKILLS_TOKEN`, 동기화기는 `<home>/skills-sync.json`의 `tokenEnv`가 가리키는 환경 변수. `Host` 루프백, `Origin` 거절, `MCP-Protocol-Version: 2026-07-28`·`Mcp-Method`·`Mcp-Name` 대조 | `server/discover`, `skills/list`, `skills/get`, `resources/read`, `resources/list`, `ping`(읽기 전용) | QA 조회·실행, 게시·삭제, Desk DB, 봇 토큰, 그 밖의 모든 메서드 |
-| `af_skills` (`af skill mcp --pin-manifest`, stdio) | 자식 프로세스 stdio 전용(네트워크 바인딩 0) | Desk 대화형 세션(`Session`)·봇(`Bot`) 프로바이더(`claude`, `codex`, `agy`) | `tools.lock.json`/`AF_BIN` 잠금 `af` + 턴별 `0600` 핀 매니페스트 SHA-256 검증(`O_NOFOLLOW`). `AF_B_OFF=1`·`AfWorker`·`NoTools`·`UnattendedReject`·`af` 부재/구버전/변조 시 미첨부 및 전체 본문 폴백; `AFDESK_B_OFF=1` 시 미첨부 및 세션 선제 자동 스킬 덤프(`#352 F2`) 함께 비활성화(`0 B`, 봇 기존 지시문은 유지) | `skills_list`, `skills_get`, `skill_resources_read` (읽기 전용; 필수 스킬은 프롬프트 전체 인라인 유지) | 원장/파일 쓰기, 네트워크, 호스트 스킬 폴더 접근, `AfWorker` 런 번들 우회 |
+| `af_skills` (`af skill mcp --pin-manifest`, stdio) | 자식 프로세스 stdio 전용(네트워크 바인딩 0) | Desk 대화형 세션(`Session`)·봇(`Bot`) 프로바이더(`claude`, `codex`, `agy`) | `tools.lock.json`/`AF_BIN` 잠금 `af` + 턴별 `0600` 핀 매니페스트 SHA-256 검증(`O_NOFOLLOW`). `AF_B_OFF=1`·`AfWorker`·`NoTools`·`UnattendedReject`·`af` 부재/구버전/변조 시 미첨부 및 전체 본문 폴백; `AFDESK_B_OFF=1` 시 미첨부 및 세션 선제 자동 스킬 덤프(`#352 F2`) 함께 비활성화(`0 B`, 봇 기존 지시문은 유지) | `skills_list`, `skills_get` (읽기 전용; 필수 스킬은 프롬프트 전체 인라인 유지) | 원장/파일 쓰기, 네트워크, 호스트 스킬 폴더 접근, `AfWorker` 런 번들 우회 |
 
 - **웹 UI 기동별 `<secret>.localhost:<port>` 호스트 격리 (`local`).** TCP 리스너는 `127.0.0.1:<port>` 바인딩을 유지하되, 서버는 기동마다 CSPRNG로 추측 불가능한 `<secret>.localhost` 서브도메인(`AuthConfig::ui_host`, 준비 JSON의 `uiHost`/`uiUrl`)을 생성하고 와일드카드 `*.localhost`가 아닌 해당 기동의 `<secret>.localhost:<port>`만 `Host`·`Origin` 허용 목록에 추가한다. 호스트 전용 `codeden_token_<port>` 쿠키(`Path=/; HttpOnly; SameSite=Strict`, `Domain=` 미지정)는 요청 `Host`가 활성 `<secret>.localhost:<port>`일 때만 발급·수락한다. 브라우저가 `127.0.0.1:<port>`·`localhost:<port>`·`[::1]:<port>`로 유효한 `/?token=<설치 토큰>`에 진입하면 쿠키를 발급하지 않고 `http://<secret>.localhost:<port>/...`로 `302 Found` 리다이렉트하며, `127.0.0.1`·`localhost`·`[::1]`에서 제시된 `codeden_token_<port>` 쿠키는 무시·거절(`401`)해 같은 호스트의 다른 로컬 포트(`127.0.0.1:<other_port>`)로 쿠키가 새지 않게 막는다. UI·로컬 HTTP 응답에는 `Referrer-Policy: no-referrer`를 붙여 교차 출처 링크로 `<secret>`이 `Referer`에 새지 않게 한다. `Authorization: Bearer` 클라이언트(GPUI·모바일·CLI·MCP)와 `ssh-attach`(`codeden_attach_<port>`)는 그대로 유지된다.
 
@@ -1120,6 +1120,14 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 - 중복 제거의 열쇠는 `(project, origin, card_state)`다(같은 전이로 두 번 깨우지 않는다).
 - 구독 목록, 필터, 라우팅 같은 일반 기계는 만들지 않는다(M7, DESIGN §0.8).
 - **공장 루프와의 경계(§7.7, H3).** §7.7 공장 루프의 GitHub 이슈 접수·시작은 `wakeRole` 경로를 쓰지 않으며 PM이나 Orchestrator 역할 세션을 깨우지 않는다. 역할 세션에 대한 `schedule`·`external` 금지 규칙은 변하지 않는다.
+- **`afdesk_pm` 5-도구 루프백 MCP 계약 (`M2`/`M3`, `HD-3 (가)`, 2026-12-09).**
+  - 프로젝트 PM 세션의 루프백 MCP 서버(`afdesk_pm`)는 `M2` C16 상위 호환 5개 도구(`get_project_status`, `start_session`, `message_session`, `plan_slices`, `read_worker_digest`)만 노출한다. 기존 외부 터미널 `stdio` 브리지 `af-leader-mcp`(`ADR-0030`)는 2026-12-09 소유자 승인(`HD-3 (가)`)에 따라 선제 Unship(삭제)하며, 본 `afdesk_pm` 계약과 후속 서버 구현으로 대체한다. 1단계에서 `C-2` `af` 코딩 워커 프로바이더(`--provider claude | codex`)는 변경하지 않는다(`HD-2 (나)`는 `agentFlow` `afdesk/7` 이후 2단계 범위).
+  - **정직한 4-힌트 `annotations`:** 읽기 2종(`get_project_status`, `read_worker_digest`)은 `readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false`, 쓰기 3종(`start_session`, `message_session`, `plan_slices`)은 `readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false`를 선언한다.
+  - **단일 봉투 및 이중 응답:** 모든 도구 응답은 `{schema, ok, error, data}` 단일 봉투를 사용하며 `structuredContent`와 `content[0].text`를 함께 반환한다.
+  - **Class A 호스트 브리지 7대 가드:** (1) `127.0.0.1` 루프백 전용 + 턴별 Bearer 토큰 상수 시간 대조·`Host` 검증·`Origin` 거절, (2) `accept()` 동시 연결 세마포어 상한 `>= 32` 및 요청 본문·읽기 기한 제한, (3) `provenance == user`와 `user_turn_id` 결속(단계 ③ `K=1` 단일 슬라이스 즉시 슬롯; 비사용자 턴 및 `message_pm` 연쇄 시작 차단), (4) 단계 ④(`K >= 2`) `plan_slices` 보호 경로·`frozen[]`·`ACTIVE` 임대 교집합 차단 및 사람 승인 CAS(`plan_sha`) 선행, (5) `start_attempted=1` 선영속 + `estop_epoch` 재확인 및 취소된 카드/origin 재기동·메시지(`409`) 차단, (6) `af` 호출은 §7.1 단일 호출기(`cli.rs`)만 경유하며 카드 고정 `(provider, model, effort)` 임의 대체 금지, (7) 출력 `af-redact` 마스킹 후 바이트 상한 `<= 4,096 B` 강제(`read_worker_digest`는 `[에이전트 보고(미검증)]` 표식 포함).
+- **다중 프로젝트 트리아지 바이트 예산 페이지네이션 (`afdesk.fleet-triage/1`, `M3`, `HD-3 (가)`, 2026-12-09).**
+  - `get_all_status` / `afdesk.fleet-triage/1`은 예외 우선 순위(`conflict`/`blocked` > `needs_you` > `ready_to_merge` > `stale`/`lock_stuck`)로 정렬하고, 직렬화 페이지 크기를 바이트 예산 `<= 4,096 B`(보조 행 상한 `max_rows = 20`) 안으로 제한한다.
+  - 결정론적 keyset `cursor`(필터 해시 + 정렬 키 결속; 손상·필터 불일치 커서는 거절)를 반환하며, 단일 행이 예산을 넘더라도 UTF-8 안전 절단(`truncated: true`)으로 페이지당 최소 1행 전진(forward progress)을 보장한다.
 
 ## 19. `af-board/1`에 더하는 필드 (M1, M2)
 
@@ -1195,19 +1203,20 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - **공장 장부 경계 (§7.7, H2).** `<home>/agentflow.db`의 `factory_items`, `factory_loops`, `factory_item_events`, `factory_review_gate_reports`(마이그레이션 `20261205120000_factory_loop_rs`)는 코딩 run 상태·승인 답·완료의 사본이 아니라 공장의 이슈 접수·게이트 검사·감사 장부다. run에 달린 판단은 pass마다 `af status --board`에서 다시 읽고 DB 값으로 `af` 호출을 정당화하지 않으며, 공장 표를 전부 지워도 `origin`(`issue:<번호>`)과 board 매칭으로 중복 없이 이어 간다.
 - **프로젝트 주석 금지 정책 설정 (`projects.no_comment_policy`).** `<home>/agentflow.db`의 `projects` 테이블에 `no_comment_policy INTEGER DEFAULT 0 NOT NULL`을 둔다(JSON `noCommentPolicy?: bool`, 기본·부재·`null` 읽기 시 `false`). `POST /api/projects`와 `PATCH /api/projects/:id`는 비불리언 값을 `400 invalid_no_comment_policy`로 거절한다. 켜진 프로젝트의 코딩·PM 세션과 `af` 붙이기 워커에는 실행 지침 조립 시점에 메모리에서만 주석 금지 규칙 블록을 덧붙이며, 사용자 저장소 파일은 수정하지 않고 코딩 상태 변경은 `af` 동사만 수행한다.
 
-### 20.3 서버 메모리의 계산 INBOX (B)
+### 20.3 서버 메모리의 계산 INBOX (A/B)
 
-- af 출처의 INBOX 항목은 서버 DB에 행을 만들지 않고 읽을 때 계산해 합친다(`M1.md` C12). id는 `af:`로 시작하고, 서버는 `af:`로 시작하는 id의 DB 행을 만들지 않는다. Rust 서버가 지금 계산하는 것은 붙이기 루프의 두 종류다. 둘 다 B 장치의 표시이고 `AFDESK_B_OFF=1`이면 0건이다.
+- af 출처의 INBOX 항목은 서버 DB에 행을 만들지 않고 읽을 때 계산해 합친다(`M1.md` C12). id는 `af:`로 시작하고, 서버는 `af:`로 시작하는 id의 DB 행을 만들지 않는다. Rust 서버가 계산하는 항목은 붙이기 루프의 Class B 두 종류(`attach_failed`, `attach_stalled` — `AFDESK_B_OFF=1`이면 0건)와 실행 중 sterile-git 경로 겹침의 Class A 한 종류(`conflict` — `AFDESK_B_OFF=1`에서도 유지)다.
 
   | `kind` | `id` | 보이는 동안 | `notify` | `resolution.af` |
   |---|---|---|---|---|
-  | `attach_failed` | `af:<project>:<card key>:attach_failed` | 그 카드가 되풀이 제한으로 쉬는 동안 | `failure` | `{project, cardKey, run, exitCode, stderrTail, backoffUntil}` |
-  | `attach_stalled` | `af:<project>:<card key>:attach_stalled` | 그 카드가 정체 상한으로 멈춘 동안 | `needs_you` | `{project, cardKey, run, attempt, waitingKind, cardState, turns}` |
+  | `attach_failed` | `af:<project>:<card key>:attach_failed` | 그 카드가 되풀이 제한으로 쉬는 동안 (Class B) | `failure` | `{project, cardKey, run, exitCode, stderrTail, backoffUntil}` |
+  | `attach_stalled` | `af:<project>:<card key>:attach_stalled` | 그 카드가 정체 상한으로 멈춘 동안 (Class B) | `needs_you` | `{project, cardKey, run, attempt, waitingKind, cardState, turns}` |
+  | `conflict` | `af:<project>:<card key>:conflict` | 실행 중 sterile-git(`base_oid..HEAD` ∪ `status --porcelain=v1 -z -uall`) 경로 겹침이 미해소인 동안 (Class A) | `needs_you` | `{project, cardKey, run, overlappingRuns[], overlappingPaths[]}` |
 
-  둘 다 `status: "open"`, `priority: "high"`이고, 가장 최근 board에서 그 카드가 `IDLE`, 같은 run, 호스트가 자기일 때만 보인다. `stderrTail`은 `af-redact`를 지난 로그의 끝 2,000자 이하다.
+  `attach_failed`·`attach_stalled`는 `status: "open"`, `priority: "high"`이고, 가장 최근 board에서 그 카드가 `IDLE`, 같은 run, 호스트가 자기일 때만 보인다. `stderrTail`은 `af-redact`를 지난 로그의 끝 2,000자 이하다. `conflict`는 `status: "open"`, `priority: "high"`이며 실행 중 sterile-git 경로 겹침이 감지될 때 발행한다: 임의 동결(freeze)이나 자동 `af abort`를 수행하지 않고 겹치는 신규 대기 슬라이스 입장만 보류하며, 충돌이 해소될 때까지 보드의 완료 표시(`done` 판정)를 비워 둔다(`design/model/src/bin/swarm_board_model.rs` `B2`/`B3`; `af` 원장의 `run.done` 진실 자체는 직접 수정하지 않는다).
 - **읽기.** `GET /api/inbox`(`status`가 없거나 `open`일 때. `projectId`가 있으면 그 프로젝트의 것만), `GET /api/inbox/counts`, `GET /api/inbox/:id`, `GET /api/snapshot`의 `inbox`에 합친다. DB 항목 뒤에 계산 항목을 id 오름차순으로 붙인다.
 - **알림.** 계산 항목이 생기거나 바뀌거나 없어지면 WS로 `{"type":"inbox","items":[…],"afInboxVersion":{"serverId","revision"}}`를 보낸다. `items`는 스냅숏의 `inbox`와 같은 전체 목록이다. `serverId`는 서버 프로세스가 뜰 때 만든 값이고 `revision`은 계산 조각을 내보낼 때마다(스냅숏 응답 포함) 1씩 는다. 사건 로그에 적지 않는다.
-- **바꾸는 요청.** id가 `af:`로 시작하면 `POST /api/inbox/:id/resolve`와 `retry`는 409 `af_inbox_read_only`이고 문구에 쓸 조작을 적는다(붙이기 항목은 §7.3의 "다시 붙이기"). `POST /api/inbox/dismiss`와 `restore`는 그 id를 건너뛰고 응답의 `skippedAfIds`에 적는다.
+- **바꾸는 요청.** id가 `af:`로 시작하면 `POST /api/inbox/:id/resolve`와 `retry`는 409 `af_inbox_read_only`이고 문구에 쓸 조작을 적는다(붙이기 항목은 §7.3의 "다시 붙이기", `conflict` 항목은 겹치는 워킹트리·슬라이스 경로 해소 및 사람 조정 안내). `POST /api/inbox/dismiss`와 `restore`는 그 id를 건너뛰고 응답의 `skippedAfIds`에 적는다.
 - 이 계층을 지워도, 서버 DB를 지워도, 서버를 다시 띄워도 원장과 board는 같다. 서버를 다시 띄우면 계산 항목은 없어지고 루프가 다시 센다.
 
 ## 21. 등급 C·D의 계약 (M4)
@@ -1564,6 +1573,15 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-09, 설계 변경 (PM 스웜 보드 최소 계약 개정 `HD-3 (가)` · `af_skills` 2도구 정합 `HD-CM1` · `af-leader-mcp` Unship)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§20.3`에 실행 중 sterile-git(`base_oid..HEAD` ∪ `status --porcelain=v1 -z -uall`) 경로 겹침이 생성하는 Class A 계산 INBOX `conflict`를 추가했다(동결·자동 `af abort` 금지, 해소 시까지 완료 표시 보류; `swarm_board_model.rs` `B2`/`B3`) | 런타임 워킹트리 충돌 시 전역 슬롯 교착을 막고 `AFDESK_B_OFF=1`에서도 충돌 격리와 완료 판정 보류를 유지하기 위함(`HD-3 (가)`, 2026-12-09 소유자 승인) | `af-desk-server`, `design/model/src/bin/swarm_board_model.rs` |
+| 2 | `§18.4`에 `M2`/`M3` 프로젝트 PM 루프백 MCP `afdesk_pm` 5도구(`get_project_status`, `start_session`, `message_session`, `plan_slices`, `read_worker_digest`)의 정직한 4-힌트 `annotations`, `{schema, ok, error, data}` 단일 봉투 + 이중 응답(`structuredContent`/`content[0].text`), Class A 호스트 브리지 7대 가드(`user_turn_id` 단계 ③ `K=1` 슬롯, `accept()` 세마포어 `>= 32`, 레댁션 후 `4,096 B` 상한 포함)를 고정하고, `af-leader-mcp`(`ADR-0030`) 선제 Unship 및 `afdesk_pm` 대체 관계를 명시했다(`C-2` `--provider claude \| codex`는 1단계 무변경) | Desk PM 세션의 멀티-프로바이더 스웜 보드 MCP 계약을 고정하고 2026-12-09 소유자 승인(`HD-3 (가)`)에 따라 외부 `af-leader-mcp` 크레이트를 선제 Unship하기 위함(`ADR-0002 §2.3`, `ADR-0030`) | `af-desk-server`, `af-desk-tools`, `design/SPEC/M2.md`, `design/DESIGN.md`, `docs/adr/0030-leader-delegation-bridge.md` |
+| 3 | `§18.4`에 `afdesk.fleet-triage/1` 바이트 예산(`<= 4,096 B`, 보조 `max_rows = 20`) 페이지네이션, 결정론적 keyset `cursor`, 최소 1행 전진 및 예외 우선 순위(`conflict`/`blocked` > `needs_you` > `ready_to_merge` > `stale`/`lock_stuck`)를 명시했다 | 다중 프로젝트(N=30~50) 관제 시 고정 4 KiB 예산 안에서 누락·교착 없이 예외 우선 트리아지를 보장하기 위함(`HD-3 (가)`) | `af-desk-server`, `design/SPEC/M3.md`, `design/DESIGN.md` |
+| 4 | `§7.6` 접근표의 `af_skills` 허용 도구 목록을 실제 `af skill mcp` 바이너리에 맞춰 `skills_list`, `skills_get` 2종으로 정리하고 미존재 `skill_resources_read`를 제거했다 | 계약·ADR-0031·`skill_mcp.rs`가 실제 `af skill mcp` 도구 목록과 어긋나던 유령 도구 표기를 제거하기 위함(`HD-CM1`, 2026-12-09 소유자 승인) | `af-desk-server`, `docs/adr/0031-core-skill-mcp-desk-integration.md` |
 
 ### 2026-12-08, 설계 결정 (§26.2 위임 제출 E3와 시험 변조 판정 규칙 명세 이전, ADR-0033 WP-10)
 

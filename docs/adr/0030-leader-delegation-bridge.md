@@ -1,9 +1,11 @@
 # ADR-0030: 터미널 코디네이터 위임 브리지(`af-leader-mcp`) 및 Class A/B 경계
 
-- **상태**: 채택 (Accepted)
-- **날짜**: 2026-12-06
-- **적용 범위**: `server-rs/crates/af-leader-mcp`, `server-rs/Cargo.toml`, `docs/adr/README.md`
+- **상태**: 폐기 / 선제 Unship (Unshipped; superseded by `afdesk_pm` contract, 2026-12-09)
+- **날짜**: 2026-12-06 (2026-12-09 선제 Unship)
+- **적용 범위**: `server-rs/crates/af-leader-mcp` (삭제됨), `server-rs/Cargo.toml`, `docs/adr/README.md`
 - **관련 ADR**: [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0008`](0008-design-system-ssot-and-shared-components.md), [`ADR-0016`](0016-pm-readonly-briefing-mcp-and-codemode-experiments.md), [`ADR-0023`](0023-large-codebase-context-scoping-and-harness-boundaries.md), [`ADR-0028`](0028-agy-first-class-provider-and-terms-boundary.md)
+
+> **선제 Unship 기록 (2026-12-09, 소유자 승인 `HD-3 (가)` / `WP-S5a` / `ADR-0002 §2.3`):** Desk PM 세션 루프백 MCP `afdesk_pm` 5-도구 계약(`design/SPEC/CONTRACTS.md §18.4`) 확정 및 후속 서버 롤아웃에 맞춰, 소유자 승인으로 `server-rs/crates/af-leader-mcp` 크레이트와 관련 Gate G1 `leader_mcp` 항목을 워크스페이스에서 선제 제거(Unship)했다(`afdesk_pm` 서버 구현은 별도 후속 패키지에서 통합). 아래 본문은 당시 설계 및 검증 기록으로 보존한다.
 
 **결정 한 줄:** 체크아웃 바깥에서 `Bash` 없이 동작하는 터미널 코디네이터를 위해 7개 동사(`bridge_worktree_create`, `bridge_worker_start`, `bridge_worker_prompt`, `bridge_worker_read`, `bridge_handover_write`, `bridge_pr_read`, `bridge_pr_merge`)만 여는 격리 Rust `stdio` MCP 서버(`af-leader-mcp`)를 추가하고, 1턴 스모크를 통과한 Claude 코디네이터부터 우선 지원한다. `agentFlow`(`af`)와 `design/SPEC/CONTRACTS.md`는 건드리지 않는다.
 

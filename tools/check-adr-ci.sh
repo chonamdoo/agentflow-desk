@@ -100,7 +100,6 @@ G1_WIRING_TEST_TARGET="g1_wiring_gate"
 ARCH_LINT_PKG="af-arch-lint"
 DESK_TOOLS_PKG="af-desk-tools"
 JOURNEY_RUNNER_PKG="af-journey-runner"
-LEADER_MCP_PKG="af-leader-mcp"
 PROTOCOL_PKG="af-protocol"
 DESK_PROTOCOL_E2E_TEST_TARGET="bots_write_scope_real_server_e2e"
 MODEL_MANIFEST_REL="design/model/Cargo.toml"
@@ -127,7 +126,6 @@ SERVER_LIB_TEST_FILTERS=(
 
 G1_SERVER_PKGS=(
   "$DESK_SERVER_PKG"
-  "$LEADER_MCP_PKG"
   "$DESK_TOOLS_PKG"
   "$JOURNEY_RUNNER_PKG"
 )
@@ -149,7 +147,7 @@ CI_STAGE_INVENTORY=(
   "3|rustfmt_changed|run_stage_3|rustfmt --edition 2024 --check on changed .rs files|rustfmt"
   "4|clippy_server_rs|run_stage_4|cargo clippy (server-rs workspace)|${SERVER_MANIFEST_REL}:--workspace"
   "5|clippy_desk_protocol|run_stage_5|cargo clippy (desk-protocol)|${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}"
-  "6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, and server/MCP budgets|${SERVER_MANIFEST_REL}:${G1_SERVER_PKGS_SUMMARY}"
+  "6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, and server budgets|${SERVER_MANIFEST_REL}:${G1_SERVER_PKGS_SUMMARY}"
   "7|repo_guards|run_stage_7|Rust repo guards|${LINT_DIFF_REL}"
   "8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${SERVER_TEST_TARGETS_SUMMARY}::${SERVER_LIB_TEST_FILTERS_SUMMARY}"
   "9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|${SERVER_MANIFEST_REL}:${ARCH_LINT_PKG},${ARCH_RULES_REL}"

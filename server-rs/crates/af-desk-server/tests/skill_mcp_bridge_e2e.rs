@@ -117,7 +117,7 @@ if len(args) == 4 and args[:3] == ["skill", "mcp", "--pin-manifest"]:
         if method == "initialize":
             resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2026-07-28", "serverInfo": {"name": "af-skill-mcp"}}}
         elif method == "tools/list":
-            resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": [{"name": "skills_list"}, {"name": "skills_get"}, {"name": "skill_resources_read"}]}}
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": [{"name": "skills_list"}, {"name": "skills_get"}]}}
         elif method == "tools/call":
             tname = params.get("name")
             targs = params.get("arguments") or {}
@@ -130,13 +130,6 @@ if len(args) == 4 and args[:3] == ["skill", "mcp", "--pin-manifest"]:
                     resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unknown skill"}}
                 else:
                     resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": s["text"]}], "sha256": s["sha256"]}}
-            elif tname == "skill_resources_read":
-                s = skills.get(targs.get("name", ""))
-                rel = targs.get("rel", "")
-                if not s or rel not in s["files"]:
-                    resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32002, "message": "unknown resource"}}
-                else:
-                    resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": s["files"][rel]}]}}
             else:
                 resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown tool"}}
         elif method == "resources/read":
@@ -248,9 +241,17 @@ async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
         .as_ref()
         .expect("skill_mcp session must attach when fake af supports --pin-manifest");
     assert_eq!(active.attachment.server_name, SKILL_MCP_SERVER_NAME);
+    assert_eq!(SKILL_MCP_TOOLS, ["skills_list", "skills_get"]);
     assert_eq!(
-        active.attachment.allowed_tool_names.len(),
-        SKILL_MCP_TOOLS.len()
+        active.attachment.allowed_tool_names,
+        vec!["skills_list".to_string(), "skills_get".to_string()]
+    );
+    assert!(
+        !active
+            .attachment
+            .allowed_tool_names
+            .iter()
+            .any(|tool| tool == "skill_resources_read")
     );
     assert!(active.attachment.mcp_config_path.is_some());
     assert!(active.manifest_path.is_file());
@@ -648,7 +649,9 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
         .iter()
         .position(|a| a == "--allowedTools")
         .expect("allowedTools");
+    assert!(claude_sess.args[allowed_idx + 1].contains("mcp__af_skills__skills_list"));
     assert!(claude_sess.args[allowed_idx + 1].contains("mcp__af_skills__skills_get"));
+    assert!(!claude_sess.args[allowed_idx + 1].contains("skill_resources_read"));
     assert!(claude_sess.args[allowed_idx + 1].contains("mcp__afdesk_wi__list_work_items"));
 
     let TurnTransport::OneShotCli {
@@ -761,13 +764,14 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
         .position(|a| a == "--")
         .expect("codex trailing --");
     assert!(cmd_idx < sep_idx && args_idx < sep_idx);
-    assert!(
-        codex_bot
-            .args
-            .iter()
-            .any(|a| a.starts_with("mcp_servers.af_skills.enabled_tools=")
-                && a.contains("skills_get"))
-    );
+    let codex_enabled_tools = codex_bot
+        .args
+        .iter()
+        .find(|a| a.starts_with("mcp_servers.af_skills.enabled_tools="))
+        .expect("codex enabled_tools");
+    assert!(codex_enabled_tools.contains("skills_list"));
+    assert!(codex_enabled_tools.contains("skills_get"));
+    assert!(!codex_enabled_tools.contains("skill_resources_read"));
 
     let TurnTransport::OneShotCli {
         spawn: codex_worker,
@@ -827,11 +831,18 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
     else {
         panic!("expected Acp");
     };
-    let entry = agy_sess
-        .skill_mcp
-        .as_ref()
-        .expect("agy skill_mcp")
-        .acp_server_entry();
+    let agy_sm = agy_sess.skill_mcp.as_ref().expect("agy skill_mcp");
+    assert_eq!(
+        agy_sm.allowed_tool_names,
+        vec!["skills_list".to_string(), "skills_get".to_string()]
+    );
+    assert!(
+        !agy_sm
+            .allowed_tool_names
+            .iter()
+            .any(|tool| tool == "skill_resources_read")
+    );
+    let entry = agy_sm.acp_server_entry();
     assert_eq!(entry["name"], json!(SKILL_MCP_SERVER_NAME));
     assert!(entry.get("type").is_none());
     assert_eq!(entry["env"], json!([]));
