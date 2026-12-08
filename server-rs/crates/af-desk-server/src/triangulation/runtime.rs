@@ -83,6 +83,7 @@ pub fn build_second_vote_transport(
         readonly_mcp: None,
         session_work_items_mcp: None,
         skill_mcp: None,
+        external_mcp: None,
         attachments: &[],
         extra_readable_dirs: &[],
         cwd: Some(cwd),

@@ -28,6 +28,7 @@ pub mod host_cli;
 pub mod http1;
 pub mod lock;
 pub mod mcp_marketplace_runtime;
+pub mod mcp_schema_compat;
 pub mod model_discovery;
 pub mod oncall_repro;
 pub mod oncall_repro_switch;

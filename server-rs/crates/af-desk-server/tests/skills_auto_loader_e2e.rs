@@ -2976,6 +2976,7 @@ async fn three_providers_enforce_readonly_skills_dir_no_write_and_no_mcp_leak() 
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 skill_mcp: None,
+                external_mcp: None,
                 attachments: &[],
                 extra_readable_dirs: &extra_dirs,
                 cwd: Some(env.workspace.as_path()),

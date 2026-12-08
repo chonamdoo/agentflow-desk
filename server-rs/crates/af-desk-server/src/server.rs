@@ -464,6 +464,7 @@ impl ServerState {
                     let _ = opened.reconcile_orphaned_rooms_on_boot()?;
                     let _ = opened.revoke_all_session_work_items_tokens()?;
                     crate::work_items::cleanup_stale_session_work_items_mcp_files(dir);
+                    crate::mcp_marketplace_runtime::cleanup_stale_external_mcp_files(dir);
                     if config.host_mode == HostMode::Normal
                         && let Err(err) =
                             crate::routes_batch3::bots_platform::backfill_default_bot_skills_on_boot(

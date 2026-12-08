@@ -225,7 +225,7 @@ impl RoutingToolset {
     }
 
     fn tool_definitions(&self) -> Vec<Value> {
-        match self {
+        let mut defs = match self {
             Self::Subagents { slot_count } => vec![json!({
                 "name": DELEGATE_SUBAGENTS_TOOL,
                 "description": "Ask AgentFlow to run up to three of the listed sub-agents in parallel. AgentFlow runs them after this turn ends and sends their results back in a new message.",
@@ -277,7 +277,9 @@ impl RoutingToolset {
             Self::Triangulation { option_ids } => {
                 vec![submit_triangulation_vote_tool_definition(option_ids)]
             }
-        }
+        };
+        crate::mcp_schema_compat::sanitize_tool_definitions(&mut defs);
+        defs
     }
 
     fn validate_routing(&self, arguments: &Value) -> Result<RoutingCall, String> {
@@ -2594,6 +2596,33 @@ mod tests {
         assert_eq!(
             srv.close_and_take(),
             Some(RoutingCall::TriangulationVote(exp))
+        );
+    }
+
+    #[test]
+    fn routing_tool_definitions_strip_empty_strings_and_empty_enums_under_class_b_compat() {
+        let room_defs = RoutingToolset::Room(RoomRouteSpec {
+            enable_room_route: true,
+            handoff_targets: vec![String::new(), "   ".to_string()],
+            allow_complete: true,
+            allow_summary: true,
+            allow_readonly_lookup: false,
+            allow_action_proposal: false,
+        })
+        .tool_definitions();
+        let to_prop = &room_defs[0]["inputSchema"]["properties"]["to"];
+        assert!(
+            to_prop.get("enum").is_none(),
+            "empty-only handoff targets must not emit enum: [] in {to_prop}"
+        );
+
+        let tri_defs = RoutingToolset::Triangulation {
+            option_ids: vec![String::new(), "opt-1".to_string(), "  ".to_string()],
+        }
+        .tool_definitions();
+        assert_eq!(
+            tri_defs[0]["inputSchema"]["properties"]["optionId"]["enum"],
+            json!(["opt-1"])
         );
     }
 }

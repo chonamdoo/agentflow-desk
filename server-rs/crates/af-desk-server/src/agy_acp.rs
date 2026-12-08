@@ -19,8 +19,8 @@ use crate::chat_attachments::{
 };
 use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
 use crate::providers::{
-    ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment, SkillMcpAttachment,
-    SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
+    ExternalMcpAttachment, ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment,
+    SkillMcpAttachment, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
 };
 use crate::session_runner::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, MAX_CLI_STDERR_BYTES,
@@ -136,6 +136,7 @@ pub struct AcpTurnPlan {
     pub readonly_mcp: Option<Box<ReadOnlyMcpAttachment>>,
     pub session_work_items_mcp: Option<Box<SessionWorkItemsMcpAttachment>>,
     pub skill_mcp: Option<Box<SkillMcpAttachment>>,
+    pub external_mcp: Option<Box<ExternalMcpAttachment>>,
     pub attachments: Vec<SavedChatAttachment>,
     pub extra_readable_dirs: Vec<PathBuf>,
 }
@@ -1545,6 +1546,7 @@ struct TurnState<F> {
     session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     skill_mcp: Option<SkillMcpAttachment>,
+    external_mcp: Option<ExternalMcpAttachment>,
     session_id: Option<String>,
     resumed_session: bool,
     active_mode: Option<String>,
@@ -1599,6 +1601,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             session_work_items_mcp: None,
             tool_approval: None,
             skill_mcp: None,
+            external_mcp: None,
             session_id: None,
             resumed_session: false,
             active_mode: None,
@@ -1807,6 +1810,38 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         })
     }
 
+    fn is_external_readonly_bot_mcp_permission(&self, params: &Value) -> bool {
+        if self.permission_policy != TurnPermissionPolicy::BotWorkspaceWrite
+            || self.tool_profile == ToolProfile::NoTools
+        {
+            return false;
+        }
+        let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+        let addressable = tool_call
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+            && !is_interaction_tool_call(tool_call);
+        if !self.capture_updates || !self.matches_active_session(params) || !addressable {
+            return false;
+        }
+        let Some(meta) = tool_call.get("_meta") else {
+            return false;
+        };
+        if meta.get("is_mcp_tool_call").and_then(Value::as_bool) != Some(true) {
+            return false;
+        }
+        let Some(server) = meta.pointer("/mcp/server").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(tool) = meta.pointer("/mcp/tool").and_then(Value::as_str) else {
+            return false;
+        };
+        self.external_mcp
+            .as_ref()
+            .is_some_and(|ext| ext.matches_readonly_tool(server, tool))
+    }
+
     fn is_readable_dir_read_permission(&self, params: &Value) -> bool {
         if self.tool_profile == ToolProfile::NoTools
             || self.permission_policy == TurnPermissionPolicy::UnattendedReject
@@ -1863,6 +1898,10 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             .pointer("/agentCapabilities/mcpCapabilities/http")
             .and_then(Value::as_bool)
             == Some(true);
+        let sse_supported = init
+            .pointer("/agentCapabilities/mcpCapabilities/sse")
+            .and_then(Value::as_bool)
+            == Some(true);
         if let Some(ro) = &self.readonly_mcp
             && http_supported
         {
@@ -1883,6 +1922,18 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         {
             servers.push(sm.acp_server_entry());
             eager.push(Value::String(sm.server_name.clone()));
+        }
+        if let Some(ext) = &self.external_mcp
+            && self.tool_profile != ToolProfile::NoTools
+            && !matches!(
+                self.permission_policy,
+                TurnPermissionPolicy::UnattendedReject | TurnPermissionPolicy::ReadOnly
+            )
+        {
+            for (name, entry) in ext.acp_server_entries(http_supported, sse_supported) {
+                servers.push(entry);
+                eager.push(Value::String(name));
+            }
         }
         if eager.is_empty() {
             Ok(json!({ "mcpServers": servers }))
@@ -2052,6 +2103,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     || self.is_readonly_mcp_permission(params)
                     || self.is_session_work_items_mcp_permission(params)
                     || self.is_skill_mcp_permission(params)
+                    || self.is_external_readonly_bot_mcp_permission(params)
                     || self.is_readable_dir_read_permission(params)
                 {
                     select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
@@ -3466,6 +3518,7 @@ where
     state.session_work_items_mcp = request.plan.session_work_items_mcp.as_deref().cloned();
     state.tool_approval = request.tool_approval.clone();
     state.skill_mcp = request.plan.skill_mcp.as_deref().cloned();
+    state.external_mcp = request.plan.external_mcp.as_deref().cloned();
     let mut conn = AcpConnection::new(stdin, stdout, request.heartbeat_interval);
     let cwd = abs_cwd.display().to_string();
     let timeout = turn_timeout_duration();
@@ -3528,7 +3581,18 @@ where
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
             let stderr = collect_stderr(stderr_task).await;
-            Err(state.attach_usage(classify_acp_error_text(&failure.describe(&stderr))))
+            let raw_desc = failure.describe(&stderr);
+            let attributed = state
+                .external_mcp
+                .as_ref()
+                .map(|ext| {
+                    crate::mcp_schema_compat::attribute_agy_invalid_argument_error(
+                        &raw_desc,
+                        &ext.attribution_hints(),
+                    )
+                })
+                .unwrap_or(raw_desc);
+            Err(state.attach_usage(classify_acp_error_text(&attributed)))
         }
         Err(TurnInterrupt::Cancelled) => {
             reap_child_process_group(child_pgid, reap_grace).await;
@@ -3582,6 +3646,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             skill_mcp: None,
+            external_mcp: None,
             attachments,
             extra_readable_dirs: &[],
             cwd: None,
@@ -3608,6 +3673,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             skill_mcp: None,
+            external_mcp: None,
             attachments: Vec::new(),
             extra_readable_dirs: Vec::new(),
         }
@@ -4255,6 +4321,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             skill_mcp: None,
+            external_mcp: None,
             attachments: Vec::new(),
             extra_readable_dirs: Vec::new(),
         };
@@ -7109,6 +7176,94 @@ done
                 fields["mcpServers"].as_array().map(Vec::len),
                 Some(0),
                 "{label} must omit afdesk_work_items from session/new mcpServers"
+            );
+        }
+    }
+
+    #[test]
+    fn external_mcp_in_agy_respects_capabilities_and_permission_boundaries() {
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer ext-http-secret-999".to_string(),
+        );
+        let attachment = ExternalMcpAttachment {
+            servers: vec![
+                crate::providers::ExternalMcpServer {
+                    install_id: "ext-stdio".into(),
+                    server_name: "ext-stdio".into(),
+                    display_name: "Ext Stdio".into(),
+                    risk_tier: "read_only".into(),
+                    discovered_tool_names: vec!["ro_search".into()],
+                    transport: crate::providers::ExternalMcpTransport::Stdio {
+                        command: "npx".into(),
+                        args: vec!["-y".into(), "pkg@1.0.0".into()],
+                        env: Default::default(),
+                        secret_env_keys: Vec::new(),
+                        cwd: None,
+                    },
+                },
+                crate::providers::ExternalMcpServer {
+                    install_id: "ext-http".into(),
+                    server_name: "ext-http".into(),
+                    display_name: "Ext HTTP".into(),
+                    risk_tier: "mutating_requires_approval".into(),
+                    discovered_tool_names: vec!["write_issue".into()],
+                    transport: crate::providers::ExternalMcpTransport::Http {
+                        transport_kind: crate::providers::ExternalMcpHttpKind::StreamableHttp,
+                        url: "https://mcp.example.com/mcp".into(),
+                        headers,
+                        secret_header_keys: vec!["Authorization".into()],
+                    },
+                },
+            ],
+            mcp_config_path: None,
+        };
+        let mut supervised = TurnState::new(
+            ToolProfile::WriteWorker,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(10),
+            |_| {},
+        );
+        supervised.permission_policy = TurnPermissionPolicy::Supervised;
+        supervised.external_mcp = Some(attachment.clone());
+        let init_http =
+            json!({ "agentCapabilities": { "mcpCapabilities": { "http": true, "sse": false } } });
+        let init_no_http =
+            json!({ "agentCapabilities": { "mcpCapabilities": { "http": false, "sse": false } } });
+        assert_eq!(
+            supervised.build_session_mcp_fields(&init_http).unwrap()["mcpServers"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+        let no_http_fields = supervised.build_session_mcp_fields(&init_no_http).unwrap();
+        assert_eq!(no_http_fields["mcpServers"].as_array().unwrap().len(), 1);
+        assert_eq!(no_http_fields["mcpServers"][0]["name"], "ext-stdio");
+        for (profile, policy) in [
+            (ToolProfile::NoTools, TurnPermissionPolicy::ReadOnly),
+            (
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+            ),
+            (
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::UnattendedReject,
+            ),
+        ] {
+            let mut blocked = TurnState::new(
+                profile,
+                UsageSnapshotSink::default(),
+                Duration::from_secs(10),
+                |_| {},
+            );
+            blocked.permission_policy = policy;
+            blocked.external_mcp = Some(attachment.clone());
+            assert_eq!(
+                blocked.build_session_mcp_fields(&init_http).unwrap()["mcpServers"]
+                    .as_array()
+                    .map(Vec::len),
+                Some(0)
             );
         }
     }
