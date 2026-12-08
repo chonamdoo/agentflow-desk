@@ -31,7 +31,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use desk_protocol::{BotSkillItem, BotSummary, CreateBotRequest, DeskClient, DeskConfig, HostMode};
+use desk_protocol::{BotSkillItem, CreateBotRequest, DeskClient, DeskConfig, HostMode};
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Context, Entity, EntityInputHandler,
     IntoElement, Keystroke, Modifiers, ParentElement, Render, Styled, Window, WindowBounds,
@@ -266,29 +266,6 @@ async fn http_get_json(base_url: &str, token: &str, path: &str) -> (u16, Value) 
     http_raw_json(base_url, "GET", token, path, None)
 }
 
-fn bot_summary_to_view(bot: &BotSummary) -> BotListItemView {
-    BotListItemView {
-        bot_id: bot.bot_id.clone(),
-        slug: bot.slug.clone(),
-        execution_mode: bot.execution_mode.clone(),
-        name: bot.display_name.clone(),
-        role: bot.role.clone(),
-        origin_template_id: bot.origin_template_id.clone(),
-        conversation_id: bot.conversation_id.clone(),
-        avatar_seed: bot.avatar_seed.clone(),
-        exec_host_id: bot.exec_host_id.clone(),
-        state: bot.state.clone(),
-        autonomy_level: bot.autonomy_level,
-        approval_mode: bot.approval_mode.clone(),
-        write_mode: bot.write_mode.clone(),
-        exec_tier: bot.exec_tier,
-        policy_epoch: bot.policy_epoch,
-        soul_sha256: bot.soul_sha256.clone(),
-        instructions_md: bot.instructions_md.clone(),
-        is_primary: bot.is_primary(),
-    }
-}
-
 fn test_callbacks(dispatched: Arc<Mutex<Vec<(String, String)>>>) -> BotsPaneCallbacks {
     BotsPaneCallbacks {
         on_run_prompt: Arc::new(move |bot_id, prompt| {
@@ -488,7 +465,7 @@ fn main() {
     Application::new().run(move |cx: &mut App| {
         let (bot, skills) = bot_slot.borrow_mut().take().expect("bot slot");
         let bot_id = bot.bot_id.clone();
-        let bot_view = bot_summary_to_view(&bot);
+        let bot_view = BotListItemView::from_summary(bot.clone());
         let cb = test_callbacks(Arc::clone(&dispatched_ref));
         let pane = cx.new(|cx| {
             let mut p = BotsPane::new(cx, cb);

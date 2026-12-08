@@ -1,15 +1,23 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use desk_protocol::BotMessagePhase;
-use gpui::{AppContext, IntoElement};
+use desk_protocol::{
+    BotDirectWriteScope, BotEffectiveWriteScope, BotMessagePhase, BotWriteScopeReason,
+    EffectiveWriteScopeView,
+};
+use gpui::{
+    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb,
+};
 
 use crate::bots_pane::{
     BotChatMessageView, BotListItemView, BotMessagesPageUpdate, BotsPane, BotsPaneCallbacks,
+    WRITE_SCOPE_NOTICE_REPO_TREE, WRITE_SCOPE_NOTICE_UNAVAILABLE, WRITE_SCOPE_SESSION_NOTE,
+    inspector_width_px,
 };
 use crate::gallery::registry::{
     FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
 };
+use crate::theme::{ThemeMode, ThemePalette, space};
 
 const SOURCES: &[&str] = &[
     "bots_pane.rs",
@@ -62,6 +70,39 @@ pub const ENTRIES: &[GalleryEntry] = &[
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
         expect: None,
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "write-scope-unavailable",
+        class: StateClass::Blocked,
+        build: write_scope_unavailable,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_unavailable),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "write-scope-repo-tree",
+        class: StateClass::Typical,
+        build: write_scope_repo_tree,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_repo_tree),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "write-scope-session-note",
+        class: StateClass::Typical,
+        build: write_scope_session_note,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_session_note),
         min_nodes: None,
     },
 ];
@@ -125,6 +166,104 @@ fn message(seq: u64, role: &str, content: &str) -> BotChatMessageView {
     }
 }
 
+fn expected_unavailable() -> Vec<String> {
+    vec![WRITE_SCOPE_NOTICE_UNAVAILABLE.to_string()]
+}
+
+fn expected_repo_tree() -> Vec<String> {
+    vec![WRITE_SCOPE_NOTICE_REPO_TREE.to_string()]
+}
+
+fn expected_session_note() -> Vec<String> {
+    vec![WRITE_SCOPE_SESSION_NOTE.to_string()]
+}
+
+fn write_scope_session_note(fx: &mut FixtureCx) -> GalleryView {
+    let bot = BotListItemView {
+        slug: "deep-drill".to_string(),
+        write_mode: Some("workspace_write".to_string()),
+        effective_write_scope: Some(EffectiveWriteScopeView::Known(BotEffectiveWriteScope {
+            direct: BotDirectWriteScope::WorkspaceWrite,
+        })),
+        ..demo_bot()
+    };
+    permissions_tab_with(fx, bot, true)
+}
+
+fn write_scope_unavailable(fx: &mut FixtureCx) -> GalleryView {
+    let bot = BotListItemView {
+        write_mode: Some("read_only".to_string()),
+        effective_write_scope: Some(EffectiveWriteScopeView::Known(BotEffectiveWriteScope {
+            direct: BotDirectWriteScope::Unavailable {
+                reason: BotWriteScopeReason::AsConfigured,
+                blocked_by: "providers.agy_read_only".to_string(),
+            },
+        })),
+        ..demo_bot()
+    };
+    permissions_tab(fx, bot)
+}
+
+fn write_scope_repo_tree(fx: &mut FixtureCx) -> GalleryView {
+    let bot = BotListItemView {
+        write_mode: Some("workspace_write".to_string()),
+        effective_write_scope: Some(EffectiveWriteScopeView::Known(BotEffectiveWriteScope {
+            direct: BotDirectWriteScope::ReadOnly {
+                reason: BotWriteScopeReason::RepoTree,
+            },
+        })),
+        ..demo_bot()
+    };
+    permissions_tab(fx, bot)
+}
+
+struct WriteScopeCardPreview {
+    pane: Entity<BotsPane>,
+    bot: BotListItemView,
+    theme: ThemeMode,
+}
+
+impl Render for WriteScopeCardPreview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme);
+        let viewport_width = f32::from(window.viewport_size().width);
+        let card_width = inspector_width_px(viewport_width) - 1.0 - 2.0 * space::S3_5U;
+        div()
+            .size_full()
+            .overflow_hidden()
+            .bg(rgb(palette.s1))
+            .p(px(space::S3U))
+            .child(
+                div().w(px(card_width)).max_w_full().child(
+                    self.pane
+                        .read(cx)
+                        .render_write_mode_card(&self.bot, palette),
+                ),
+            )
+    }
+}
+
+fn permissions_tab(fx: &mut FixtureCx, bot: BotListItemView) -> GalleryView {
+    permissions_tab_with(fx, bot, false)
+}
+
+fn permissions_tab_with(
+    fx: &mut FixtureCx,
+    bot: BotListItemView,
+    toggle_deep_drill: bool,
+) -> GalleryView {
+    let theme = fx.theme;
+    let pane = fx.app.new(|cx| {
+        let mut pane = BotsPane::new(cx, noop_callbacks());
+        if toggle_deep_drill {
+            pane.toggle_bot_deep_drill(&bot, cx);
+        }
+        pane
+    });
+    let preview = fx.app.new(|_| WriteScopeCardPreview { pane, bot, theme });
+    Box::new(move || preview.clone().into_any_element())
+}
+
 fn chat(fx: &mut FixtureCx, messages: Vec<BotChatMessageView>) -> GalleryView {
     let theme = fx.theme;
     let pane = fx.app.new(|cx| {
@@ -169,6 +308,7 @@ fn demo_bot() -> BotListItemView {
         autonomy_level: 1,
         approval_mode: None,
         write_mode: None,
+        effective_write_scope: None,
         exec_tier: 1,
         policy_epoch: 1,
         soul_sha256: None,

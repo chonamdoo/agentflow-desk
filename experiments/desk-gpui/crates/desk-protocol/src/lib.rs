@@ -87,6 +87,7 @@ pub use af_ops::{
     parse_v1_registration_refusal, project_busy_error_message_ko, validate_composition_id,
     validate_project_id,
 };
+pub use af_protocol::bots::{BotDirectWriteScope, BotEffectiveWriteScope, BotWriteScopeReason};
 pub use agent_config::{
     AgentConfigDiffResponse, AgentConfigFileContent, AgentConfigFileDescriptor,
     AgentConfigFilesResponse, AgentConfigHooksResponse, AgentConfigMcpResponse,
