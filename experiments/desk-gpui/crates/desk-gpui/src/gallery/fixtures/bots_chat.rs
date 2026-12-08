@@ -11,7 +11,8 @@ use gpui::{
 
 use crate::bots_pane::{
     BotChatMessageView, BotListItemView, BotMessagesPageUpdate, BotsPane, BotsPaneCallbacks,
-    WRITE_SCOPE_NOTICE_REPO_TREE, WRITE_SCOPE_NOTICE_UNAVAILABLE, inspector_width_px,
+    WRITE_SCOPE_NOTICE_REPO_TREE, WRITE_SCOPE_NOTICE_UNAVAILABLE, WRITE_SCOPE_SESSION_NOTE,
+    inspector_width_px,
 };
 use crate::gallery::registry::{
     FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
@@ -93,6 +94,17 @@ pub const ENTRIES: &[GalleryEntry] = &[
         expect: Some(expected_repo_tree),
         min_nodes: None,
     },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "write-scope-session-note",
+        class: StateClass::Typical,
+        build: write_scope_session_note,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_session_note),
+        min_nodes: None,
+    },
 ];
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
@@ -162,6 +174,22 @@ fn expected_repo_tree() -> Vec<String> {
     vec![WRITE_SCOPE_NOTICE_REPO_TREE.to_string()]
 }
 
+fn expected_session_note() -> Vec<String> {
+    vec![WRITE_SCOPE_SESSION_NOTE.to_string()]
+}
+
+fn write_scope_session_note(fx: &mut FixtureCx) -> GalleryView {
+    let bot = BotListItemView {
+        slug: "deep-drill".to_string(),
+        write_mode: Some("workspace_write".to_string()),
+        effective_write_scope: Some(EffectiveWriteScopeView::Known(BotEffectiveWriteScope {
+            direct: BotDirectWriteScope::WorkspaceWrite,
+        })),
+        ..demo_bot()
+    };
+    permissions_tab_with(fx, bot, true)
+}
+
 fn write_scope_unavailable(fx: &mut FixtureCx) -> GalleryView {
     let bot = BotListItemView {
         write_mode: Some("read_only".to_string()),
@@ -216,8 +244,22 @@ impl Render for WriteScopeCardPreview {
 }
 
 fn permissions_tab(fx: &mut FixtureCx, bot: BotListItemView) -> GalleryView {
+    permissions_tab_with(fx, bot, false)
+}
+
+fn permissions_tab_with(
+    fx: &mut FixtureCx,
+    bot: BotListItemView,
+    toggle_deep_drill: bool,
+) -> GalleryView {
     let theme = fx.theme;
-    let pane = fx.app.new(|cx| BotsPane::new(cx, noop_callbacks()));
+    let pane = fx.app.new(|cx| {
+        let mut pane = BotsPane::new(cx, noop_callbacks());
+        if toggle_deep_drill {
+            pane.toggle_bot_deep_drill(&bot, cx);
+        }
+        pane
+    });
     let preview = fx.app.new(|_| WriteScopeCardPreview { pane, bot, theme });
     Box::new(move || preview.clone().into_any_element())
 }

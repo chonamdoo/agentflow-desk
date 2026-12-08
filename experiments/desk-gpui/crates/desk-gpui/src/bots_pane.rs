@@ -314,6 +314,7 @@ pub const WRITE_SCOPE_ROW_LABEL: &str = "기본 1:1 대화 권한";
 pub const WRITE_SCOPE_NOTICE_REPO_TREE: &str = "프로젝트 저장소에 연결된 봇은 1:1 대화에서 읽기 전용으로 동작합니다. 저장소를 바꾸려면 코딩 작업으로 맡기세요.";
 pub const WRITE_SCOPE_NOTICE_UNAVAILABLE: &str = "이 프로바이더는 읽기 전용 실행을 지원하지 않아 이 봇의 1:1 대화를 시작할 수 없습니다. Claude나 Codex를 고르세요.";
 pub const WRITE_SCOPE_NOTICE_UNAVAILABLE_REPO_TREE: &str = "프로젝트 저장소에 연결된 봇은 1:1 대화를 읽기 전용으로만 실행하는데, 이 프로바이더는 읽기 전용 실행을 지원하지 않아 시작할 수 없습니다. Claude나 Codex로 바꾸세요.";
+pub const WRITE_SCOPE_NOTICE_UNAVAILABLE_UNVERIFIED: &str = "작업 폴더를 확인하지 못해 이 봇의 1:1 대화는 읽기 전용으로만 실행하는데, 이 프로바이더는 읽기 전용 실행을 지원하지 않아 시작할 수 없습니다. Claude나 Codex로 바꾸세요.";
 pub const WRITE_SCOPE_NOTICE_UNVERIFIED: &str =
     "작업 폴더를 확인하지 못해 이 봇의 1:1 대화는 읽기 전용으로 동작합니다.";
 pub const WRITE_SCOPE_NOTICE_UNRECOGNIZED: &str = "이 앱이 알아보지 못하는 권한 값이라 읽기 전용으로 표시합니다. 앱을 최신 버전으로 업데이트하세요.";
@@ -322,7 +323,7 @@ pub const WRITE_SCOPE_NOTICE_READ_ONLY_MISMATCH: &str =
 pub const WRITE_SCOPE_NOTICE_WRITE_MISMATCH: &str =
     "이 봇의 1:1 대화는 설정과 달리 작업 폴더 수정이 허용됩니다.";
 pub const WRITE_SCOPE_SESSION_NOTE: &str =
-    "이번 대화는 심화 실행 설정을 바꿔 권한이 위와 다를 수 있습니다.";
+    "딥 드릴 설정을 바꿔서 이 봇의 1:1 대화 권한이 위와 다를 수 있습니다.";
 const WRITE_SCOPE_UNAVAILABLE_LABEL: &str = "사용할 수 없음";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,6 +356,9 @@ pub fn effective_write_scope_line(
                 label: WRITE_SCOPE_UNAVAILABLE_LABEL,
                 notice: Some(match reason {
                     BotWriteScopeReason::RepoTree => WRITE_SCOPE_NOTICE_UNAVAILABLE_REPO_TREE,
+                    BotWriteScopeReason::WorkspaceUnverified => {
+                        WRITE_SCOPE_NOTICE_UNAVAILABLE_UNVERIFIED
+                    }
                     _ => WRITE_SCOPE_NOTICE_UNAVAILABLE,
                 }),
             },
@@ -367,8 +371,13 @@ pub fn effective_write_scope_line(
     Some(line)
 }
 
-pub fn write_scope_session_note(bot_default: bool, session: bool) -> Option<&'static str> {
-    (bot_default != session).then_some(WRITE_SCOPE_SESSION_NOTE)
+pub fn write_scope_session_note(
+    configured: BotWriteMode,
+    bot_default: bool,
+    session: bool,
+) -> Option<&'static str> {
+    (configured == BotWriteMode::WorkspaceWrite && bot_default != session)
+        .then_some(WRITE_SCOPE_SESSION_NOTE)
 }
 
 pub fn effective_write_scope_raw(scope: Option<&EffectiveWriteScopeView>) -> String {
@@ -5798,7 +5807,7 @@ impl BotsPane {
             .unwrap_or_else(|| is_default_deep_drill_bot(bot))
     }
 
-    fn toggle_bot_deep_drill(&mut self, bot: &BotListItemView, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_bot_deep_drill(&mut self, bot: &BotListItemView, cx: &mut Context<Self>) {
         let next = !self.bot_deep_drill_enabled(bot);
         self.bot_deep_drill_overrides
             .insert(bot.bot_id.clone(), next);
@@ -15096,6 +15105,7 @@ impl BotsPane {
                 BotWriteMode::from_wire(bot.write_mode.as_deref()),
                 bot.effective_write_scope.as_ref(),
                 write_scope_session_note(
+                    BotWriteMode::from_wire(bot.write_mode.as_deref()),
                     is_default_deep_drill_bot(bot),
                     self.bot_deep_drill_enabled(bot),
                 ),
@@ -24768,7 +24778,7 @@ mod tests {
     }
 
     #[test]
-    fn effective_write_scope_notice_follows_the_server_scope_not_the_configured_mode() {
+    fn effective_write_scope_line_labels_each_server_scope_and_pins_its_notice_constant() {
         let read_only = known_scope(BotDirectWriteScope::ReadOnly {
             reason: BotWriteScopeReason::AsConfigured,
         });
@@ -24848,6 +24858,13 @@ mod tests {
         assert_eq!(
             notice_of(
                 BotWriteMode::ReadOnly,
+                &unavailable(BotWriteScopeReason::WorkspaceUnverified)
+            ),
+            Some(WRITE_SCOPE_NOTICE_UNAVAILABLE_UNVERIFIED)
+        );
+        assert_eq!(
+            notice_of(
+                BotWriteMode::ReadOnly,
                 &unavailable(BotWriteScopeReason::AsConfigured)
             ),
             Some(WRITE_SCOPE_NOTICE_UNAVAILABLE)
@@ -24855,7 +24872,10 @@ mod tests {
     }
 
     #[test]
-    fn write_scope_session_note_appears_only_when_the_toggle_differs_from_the_bot_default() {
+    fn write_scope_session_note_appears_only_for_write_bots_whose_toggle_differs_from_the_default()
+    {
+        let write = BotWriteMode::WorkspaceWrite;
+        let read = BotWriteMode::ReadOnly;
         let deep_drill_bot = BotListItemView {
             slug: "deep-drill".to_string(),
             ..BotListItemView::from_summary(BotSummary::default())
@@ -24865,19 +24885,27 @@ mod tests {
         assert!(default_of(&deep_drill_bot));
         assert!(!default_of(&plain_bot));
         assert_eq!(
-            write_scope_session_note(default_of(&plain_bot), false),
+            write_scope_session_note(write, default_of(&plain_bot), false),
             None
         );
         assert_eq!(
-            write_scope_session_note(default_of(&plain_bot), true),
+            write_scope_session_note(write, default_of(&plain_bot), true),
             Some(WRITE_SCOPE_SESSION_NOTE)
         );
         assert_eq!(
-            write_scope_session_note(default_of(&deep_drill_bot), false),
+            write_scope_session_note(write, default_of(&deep_drill_bot), false),
             Some(WRITE_SCOPE_SESSION_NOTE)
         );
         assert_eq!(
-            write_scope_session_note(default_of(&deep_drill_bot), true),
+            write_scope_session_note(write, default_of(&deep_drill_bot), true),
+            None
+        );
+        assert_eq!(
+            write_scope_session_note(read, default_of(&deep_drill_bot), false),
+            None
+        );
+        assert_eq!(
+            write_scope_session_note(read, default_of(&plain_bot), true),
             None
         );
     }
