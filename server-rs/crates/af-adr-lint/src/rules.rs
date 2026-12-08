@@ -11,9 +11,11 @@ use crate::text::{first_added_in_span, is_word_end, is_word_start, split_top_lev
 
 mod g1_pending;
 mod gallery_pending;
+mod unrun_tests;
 
 pub use g1_pending::check_g1_pending_list;
 pub use gallery_pending::check_gallery_pending_list;
+pub use unrun_tests::{check_unrun_tests_list_diff, check_unrun_tests_repo};
 
 pub struct RuleContext {
     pub allow_legacy_ts: bool,
