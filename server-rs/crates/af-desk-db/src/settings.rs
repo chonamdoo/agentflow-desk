@@ -814,6 +814,175 @@ pub fn check_endpoint_url_against_hosts(
     ))
 }
 
+pub const SETTINGS_SCHEMA_VERSION: u64 = 1;
+pub const VALID_THEME_MODES: &[&str] = &["system", "dark", "light"];
+pub const VALID_UI_LOCALES: &[&str] = &["ko", "en"];
+
+pub fn read_settings_schema_version(settings: &Value) -> Result<u64, DbError> {
+    match settings.get("version") {
+        None => Ok(SETTINGS_SCHEMA_VERSION),
+        Some(v) if v.as_u64() == Some(SETTINGS_SCHEMA_VERSION) => Ok(SETTINGS_SCHEMA_VERSION),
+        Some(_) => Err(invalid_settings_patch(format!(
+            "version must be {SETTINGS_SCHEMA_VERSION}"
+        ))),
+    }
+}
+
+pub fn normalize_theme_mode(raw: Option<&str>) -> Option<&'static str> {
+    let norm = raw?.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "system" => Some("system"),
+        "dark" => Some("dark"),
+        "light" => Some("light"),
+        _ => None,
+    }
+}
+
+pub fn normalize_ui_locale(raw: Option<&str>) -> Option<&'static str> {
+    let norm = raw?.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "ko" => Some("ko"),
+        "en" => Some("en"),
+        _ => None,
+    }
+}
+
+pub fn read_theme_mode(settings: &Value) -> &'static str {
+    normalize_theme_mode(
+        settings
+            .get("appearance")
+            .and_then(|app| app.get("theme"))
+            .and_then(Value::as_str),
+    )
+    .or_else(|| normalize_theme_mode(settings.get("theme").and_then(Value::as_str)))
+    .unwrap_or("system")
+}
+
+pub fn read_ui_locale(settings: &Value) -> &'static str {
+    normalize_ui_locale(
+        settings
+            .get("appearance")
+            .and_then(|app| app.get("language"))
+            .and_then(Value::as_str),
+    )
+    .or_else(|| normalize_ui_locale(settings.get("locale").and_then(Value::as_str)))
+    .unwrap_or("ko")
+}
+
+pub fn read_project_settings_entry<'a>(
+    settings: &'a Value,
+    project_id: &str,
+) -> Option<&'a Map<String, Value>> {
+    let pid = project_id.trim();
+    if pid.is_empty() {
+        return None;
+    }
+    settings
+        .get("projects")
+        .and_then(|projects| projects.get(pid))
+        .and_then(Value::as_object)
+}
+
+pub fn sync_appearance_fields(settings: &mut Value, source_patch: Option<&Value>) {
+    let patch_theme = source_patch.and_then(|p| {
+        normalize_theme_mode(
+            p.get("appearance")
+                .and_then(|a| a.get("theme"))
+                .and_then(Value::as_str),
+        )
+        .or_else(|| normalize_theme_mode(p.get("theme").and_then(Value::as_str)))
+    });
+    let patch_locale = source_patch.and_then(|p| {
+        normalize_ui_locale(
+            p.get("appearance")
+                .and_then(|a| a.get("language"))
+                .and_then(Value::as_str),
+        )
+        .or_else(|| normalize_ui_locale(p.get("locale").and_then(Value::as_str)))
+    });
+    let resolved_theme = patch_theme.unwrap_or_else(|| read_theme_mode(settings));
+    let resolved_locale = patch_locale.unwrap_or_else(|| read_ui_locale(settings));
+    let Some(root) = settings.as_object_mut() else {
+        return;
+    };
+    root.insert(
+        "theme".to_string(),
+        Value::String(resolved_theme.to_string()),
+    );
+    root.insert(
+        "locale".to_string(),
+        Value::String(resolved_locale.to_string()),
+    );
+    if !root.get("appearance").is_some_and(Value::is_object) {
+        root.insert("appearance".to_string(), json!({}));
+    }
+    if let Some(app_obj) = root.get_mut("appearance").and_then(Value::as_object_mut) {
+        app_obj.insert(
+            "theme".to_string(),
+            Value::String(resolved_theme.to_string()),
+        );
+        app_obj.insert(
+            "language".to_string(),
+            Value::String(resolved_locale.to_string()),
+        );
+    }
+}
+
+fn normalize_projects_in_place(settings: &mut Value) {
+    let Some(root) = settings.as_object_mut() else {
+        return;
+    };
+    if !root.get("projects").is_some_and(Value::is_object) {
+        root.insert("projects".to_string(), json!({}));
+    }
+}
+
+fn validate_project_override_entry(pid: &str, entry: &Value) -> Result<(), DbError> {
+    if entry.is_null() {
+        return Ok(());
+    }
+    let obj = require_settings_object(entry, &format!("projects.{pid}"))?;
+    if let Some(autonomy) = obj.get("autonomy")
+        && !autonomy.is_null()
+        && autonomy
+            .as_str()
+            .and_then(|s| normalize_autonomy_level(Some(s)))
+            .is_none()
+    {
+        return Err(invalid_settings_patch(format!(
+            "projects.{pid}.autonomy must be read_only, supervised, auto, full, or null"
+        )));
+    }
+    for key in ["provider", "defaultProvider"] {
+        if let Some(prov) = obj.get(key)
+            && !prov.is_null()
+        {
+            let Some(raw) = prov.as_str().map(str::trim) else {
+                return Err(invalid_settings_patch(format!(
+                    "projects.{pid}.{key} must be a provider string or null"
+                )));
+            };
+            let norm = normalize_provider_id(raw);
+            if !raw.eq_ignore_ascii_case("auto") && !is_known_provider_id(norm) {
+                return Err(invalid_settings_patch(format!(
+                    "projects.{pid}.{key} has unknown provider '{raw}'"
+                )));
+            }
+        }
+    }
+    for key in ["model", "effort"] {
+        if let Some(v) = obj.get(key)
+            && !v.is_null()
+            && !v.is_string()
+        {
+            return Err(invalid_settings_patch(format!(
+                "projects.{pid}.{key} must be a string or null"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn invalid_settings_patch(message: impl Into<String>) -> DbError {
     DbError::InvalidInput {
         code: "invalid_settings_patch",
@@ -912,6 +1081,54 @@ fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
                     "usage.{field} must be an array"
                 )));
             }
+        }
+    }
+    if patch.get("version").is_some() {
+        read_settings_schema_version(patch)?;
+    }
+    if let Some(theme) = patch.get("theme")
+        && theme
+            .as_str()
+            .is_none_or(|s| normalize_theme_mode(Some(s)).is_none())
+    {
+        return Err(invalid_settings_patch(
+            "theme must be system, dark, or light",
+        ));
+    }
+    if let Some(locale) = patch.get("locale")
+        && locale
+            .as_str()
+            .is_none_or(|s| normalize_ui_locale(Some(s)).is_none())
+    {
+        return Err(invalid_settings_patch("locale must be ko or en"));
+    }
+    if let Some(appearance) = patch.get("appearance")
+        && !appearance.is_null()
+    {
+        let obj = require_settings_object(appearance, "appearance")?;
+        if let Some(theme) = obj.get("theme")
+            && theme
+                .as_str()
+                .is_none_or(|s| normalize_theme_mode(Some(s)).is_none())
+        {
+            return Err(invalid_settings_patch(
+                "appearance.theme must be system, dark, or light",
+            ));
+        }
+        if let Some(lang) = obj.get("language")
+            && lang
+                .as_str()
+                .is_none_or(|s| normalize_ui_locale(Some(s)).is_none())
+        {
+            return Err(invalid_settings_patch(
+                "appearance.language must be ko or en",
+            ));
+        }
+    }
+    if let Some(projects) = patch.get("projects") {
+        let map = require_settings_object(projects, "projects")?;
+        for (pid, entry) in map {
+            validate_project_override_entry(pid, entry)?;
         }
     }
     Ok(())
@@ -1244,6 +1461,16 @@ pub fn resolve_session_body_with_enabled_provider(
     if let Some(def) = project.as_ref().and_then(|p| p.default_provider.as_deref()) {
         push_unique(def);
     }
+    let settings_project_entry =
+        project_id.and_then(|pid| read_project_settings_entry(&settings, pid));
+    if let Some(proj_prov) = settings_project_entry.and_then(|entry| {
+        entry
+            .get("defaultProvider")
+            .or_else(|| entry.get("provider"))
+            .and_then(Value::as_str)
+    }) {
+        push_unique(proj_prov);
+    }
     let role_entry = settings
         .get("providers")
         .and_then(|p| {
@@ -1302,10 +1529,27 @@ pub fn resolve_session_body_with_enabled_provider(
             None => true,
         }
     };
-    let matched_defaults = [project_role_entry, project_override, role_entry]
-        .into_iter()
-        .flatten()
-        .find(|entry| source_matches_chosen(Some(entry)));
+    let matched_defaults = [
+        project_role_entry,
+        project_override,
+        settings_project_entry,
+        role_entry,
+    ]
+    .into_iter()
+    .flatten()
+    .find(|entry| {
+        if let Some(p) = entry
+            .get("provider")
+            .or_else(|| entry.get("defaultProvider"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        {
+            normalize_provider_id(p) == chosen
+        } else {
+            source_matches_chosen(Some(entry))
+        }
+    });
     let default_account_id = matched_defaults
         .and_then(|d| d.get("accountId"))
         .and_then(Value::as_str)
@@ -1351,6 +1595,9 @@ pub fn resolve_session_body_with_enabled_provider(
         let project_autonomy = project
             .as_ref()
             .and_then(|p| normalize_autonomy_level(p.autonomy.as_deref()));
+        let settings_project_autonomy = settings_project_entry
+            .and_then(|entry| entry.get("autonomy").and_then(Value::as_str))
+            .and_then(|raw| normalize_autonomy_level(Some(raw)));
         let settings_autonomy = normalize_autonomy_level(
             settings
                 .get("autonomy")
@@ -1358,7 +1605,10 @@ pub fn resolve_session_body_with_enabled_provider(
                 .and_then(Value::as_str),
         );
         (
-            project_autonomy.or(settings_autonomy).unwrap_or("auto"),
+            project_autonomy
+                .or(settings_project_autonomy)
+                .or(settings_autonomy)
+                .unwrap_or("auto"),
             false,
         )
     };
@@ -1546,7 +1796,10 @@ pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
     let mut base = default_settings_json();
     let bytes = match fs::read(data_dir.join("settings.json")) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(base),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            sync_appearance_fields(&mut base, None);
+            return Ok(base);
+        }
         Err(err) => return Err(err.into()),
     };
     let parsed: Value = serde_json::from_slice(&bytes)?;
@@ -1565,6 +1818,13 @@ pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
         )
         .into());
     }
+    if read_settings_schema_version(&parsed).is_err() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Unsupported persisted settings version",
+        )
+        .into());
+    }
     if validate_self_improvement_patch(&parsed).is_err() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1576,6 +1836,8 @@ pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
     normalize_response_style_in_place(&mut base);
     normalize_af_attach_in_place(&mut base);
     normalize_account_failover_in_place(&mut base);
+    normalize_projects_in_place(&mut base);
+    sync_appearance_fields(&mut base, None);
     sync_setup_completion_fields(&mut base, None, false);
     Ok(base)
 }

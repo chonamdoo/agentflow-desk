@@ -80,12 +80,12 @@ fn test_config(data_dir: PathBuf, lock_dir: PathBuf) -> Config {
     }
 }
 
-async fn http_req(
+async fn http_req_with_headers(
     port: u16,
     method: Method,
     path: &str,
     body: Option<Value>,
-) -> (StatusCode, Value) {
+) -> (StatusCode, http::HeaderMap, Value) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect");
@@ -112,6 +112,7 @@ async fn http_req(
         .expect("build request");
     let resp = sender.send_request(req).await.expect("send request");
     let status = resp.status();
+    let headers = resp.headers().clone();
     let raw = resp
         .into_body()
         .collect()
@@ -119,6 +120,16 @@ async fn http_req(
         .expect("collect body")
         .to_bytes();
     let parsed = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+    (status, headers, parsed)
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let (status, _, parsed) = http_req_with_headers(port, method, path, body).await;
     (status, parsed)
 }
 
@@ -1358,5 +1369,335 @@ async fn g49_resumed_codex_turn_reinjects_token_saver_when_project_override_clea
     );
 
     srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g3_version_schema_guard_controls_read_and_patch() {
+    let root = unique_temp_dir("g3-version");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, initial) = http_req(port, Method::GET, "/api/settings", None).await;
+    assert_eq!(st, StatusCode::OK, "{initial}");
+    assert_eq!(initial["version"], json!(1));
+
+    for bad_patch in [
+        json!({ "version": 2 }),
+        json!({ "version": 0 }),
+        json!({ "version": "1" }),
+        json!({ "version": Value::Null }),
+    ] {
+        let (st_bad, err) = http_req(port, Method::PATCH, "/api/settings", Some(bad_patch)).await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST, "{err}");
+        assert_eq!(err["error"]["code"], "invalid_settings_patch");
+    }
+
+    fs::write(
+        data_dir.join("settings.json"),
+        r#"{"version":2,"theme":"light"}"#,
+    )
+    .expect("write unsupported schema version");
+    let (st_fail_settings, _) = http_req(port, Method::GET, "/api/settings", None).await;
+    assert_eq!(st_fail_settings, StatusCode::INTERNAL_SERVER_ERROR);
+    let (st_fail_snap, _) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st_fail_snap, StatusCode::INTERNAL_SERVER_ERROR);
+
+    fs::write(data_dir.join("settings.json"), r#"{"theme":"light"}"#)
+        .expect("write legacy unversioned settings");
+    let (st_legacy, legacy_body) = http_req(port, Method::GET, "/api/settings", None).await;
+    assert_eq!(st_legacy, StatusCode::OK, "{legacy_body}");
+    assert_eq!(legacy_body["version"], json!(1));
+    assert_eq!(legacy_body["theme"], json!("light"));
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g3_theme_persisted_sync_and_validation() {
+    let root = unique_temp_dir("g3-theme");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir.clone()), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, initial) = http_req(port, Method::GET, "/api/settings", None).await;
+    assert_eq!(st, StatusCode::OK, "{initial}");
+    assert_eq!(initial["theme"], json!("system"));
+    assert_eq!(initial["appearance"]["theme"], json!("system"));
+
+    for bad_patch in [
+        json!({ "theme": "neon" }),
+        json!({ "theme": 42 }),
+        json!({ "appearance": { "theme": "midnight" } }),
+    ] {
+        let (st_bad, err) = http_req(port, Method::PATCH, "/api/settings", Some(bad_patch)).await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST, "{err}");
+        assert_eq!(err["error"]["code"], "invalid_settings_patch");
+    }
+
+    let (st_app, app_patched) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "appearance": { "theme": "light" } })),
+    )
+    .await;
+    assert_eq!(st_app, StatusCode::OK, "{app_patched}");
+    assert_eq!(app_patched["theme"], json!("light"));
+    assert_eq!(app_patched["appearance"]["theme"], json!("light"));
+    srv.shutdown().await;
+
+    let srv2 = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("respawn server");
+    let port2 = srv2.port();
+
+    let (st_snap, snap) = http_req(port2, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st_snap, StatusCode::OK, "{snap}");
+    assert_eq!(snap["settings"]["theme"], json!("light"));
+    assert_eq!(snap["settings"]["appearance"]["theme"], json!("light"));
+
+    let (st_top, top_patched) = http_req(
+        port2,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "theme": "dark" })),
+    )
+    .await;
+    assert_eq!(st_top, StatusCode::OK, "{top_patched}");
+    assert_eq!(top_patched["theme"], json!("dark"));
+    assert_eq!(top_patched["appearance"]["theme"], json!("dark"));
+
+    fs::write(data_dir.join("settings.json"), r#"{"theme":"bogus"}"#).expect("corrupt theme");
+    let (st_rec, recovered) = http_req(port2, Method::GET, "/api/settings", None).await;
+    assert_eq!(st_rec, StatusCode::OK, "{recovered}");
+    assert_eq!(recovered["theme"], json!("system"));
+    assert_eq!(recovered["appearance"]["theme"], json!("system"));
+
+    srv2.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g3_locale_persisted_sync_headers_and_validation() {
+    let root = unique_temp_dir("g3-locale");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir.clone()), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, hdrs, initial) = http_req_with_headers(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK, "{initial}");
+    assert_eq!(initial["settings"]["locale"], json!("ko"));
+    assert_eq!(initial["settings"]["appearance"]["language"], json!("ko"));
+    assert_eq!(
+        hdrs.get("content-language").and_then(|v| v.to_str().ok()),
+        Some("ko")
+    );
+
+    for bad_patch in [
+        json!({ "locale": "fr" }),
+        json!({ "locale": 1 }),
+        json!({ "appearance": { "language": "ja" } }),
+    ] {
+        let (st_bad, err) = http_req(port, Method::PATCH, "/api/settings", Some(bad_patch)).await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST, "{err}");
+        assert_eq!(err["error"]["code"], "invalid_settings_patch");
+    }
+
+    let (st_en, en_patched) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "appearance": { "language": "en" } })),
+    )
+    .await;
+    assert_eq!(st_en, StatusCode::OK, "{en_patched}");
+    assert_eq!(en_patched["locale"], json!("en"));
+    assert_eq!(en_patched["appearance"]["language"], json!("en"));
+    srv.shutdown().await;
+
+    let srv2 = spawn_server(test_config(data_dir, lock_dir), None)
+        .await
+        .expect("respawn server");
+    let port2 = srv2.port();
+
+    let (st_s, hdrs_s, body_s) =
+        http_req_with_headers(port2, Method::GET, "/api/settings", None).await;
+    assert_eq!(st_s, StatusCode::OK, "{body_s}");
+    assert_eq!(body_s["locale"], json!("en"));
+    assert_eq!(body_s["appearance"]["language"], json!("en"));
+    assert_eq!(
+        hdrs_s.get("content-language").and_then(|v| v.to_str().ok()),
+        Some("en")
+    );
+
+    let (st_ko, ko_patched) = http_req(
+        port2,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "locale": "ko" })),
+    )
+    .await;
+    assert_eq!(st_ko, StatusCode::OK, "{ko_patched}");
+    assert_eq!(ko_patched["locale"], json!("ko"));
+    assert_eq!(ko_patched["appearance"]["language"], json!("ko"));
+
+    let (st_snap2, hdrs_snap2, _) =
+        http_req_with_headers(port2, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st_snap2, StatusCode::OK);
+    assert_eq!(
+        hdrs_snap2
+            .get("content-language")
+            .and_then(|v| v.to_str().ok()),
+        Some("ko")
+    );
+
+    srv2.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g3_projects_override_controls_session_provider_and_autonomy() {
+    let root = unique_temp_dir("g3-projects");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_a = root.join("repo-a");
+    let repo_b = root.join("repo-b");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    for repo in [&repo_a, &repo_b] {
+        fs::create_dir_all(repo).expect("repo");
+        run_git(repo, &["init", "-q"]);
+        run_git(repo, &["config", "user.name", "Test"]);
+        run_git(repo, &["config", "user.email", "test@example.com"]);
+        fs::write(repo.join("README.md"), "# test\n").expect("readme");
+        run_git(repo, &["add", "README.md"]);
+        run_git(repo, &["commit", "-qm", "init"]);
+    }
+
+    let db =
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let (proj_a, _) = db
+        .create_project(&json!({ "path": repo_a.display().to_string(), "name": "ProjA" }))
+        .expect("create proj_a");
+    let (proj_b, _) = db
+        .create_project(&json!({ "path": repo_b.display().to_string(), "name": "ProjB" }))
+        .expect("create proj_b");
+    drop(db);
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir.clone()), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    for bad_patch in [
+        json!({ "projects": "bad" }),
+        json!({ "projects": { &proj_a.id: "bad" } }),
+        json!({ "projects": { &proj_a.id: { "autonomy": "bogus" } } }),
+        json!({ "projects": { &proj_a.id: { "defaultProvider": "bogus" } } }),
+    ] {
+        let (st_bad, err) = http_req(port, Method::PATCH, "/api/settings", Some(bad_patch)).await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST, "{err}");
+        assert_eq!(err["error"]["code"], "invalid_settings_patch");
+    }
+
+    let (st_base, base_sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "projectId": &proj_a.id, "cwd": repo_a.display().to_string(), "role": "agent" })),
+    )
+    .await;
+    assert_eq!(st_base, StatusCode::CREATED, "{base_sess}");
+    assert_eq!(base_sess["session"]["provider"], json!("claude"));
+    assert_eq!(base_sess["session"]["autonomy"], json!("auto"));
+
+    let (st_patch, patched) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "projects": {
+                &proj_a.id: {
+                    "defaultProvider": "codex",
+                    "model": "gpt-6.2",
+                    "autonomy": "supervised"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_patch, StatusCode::OK, "{patched}");
+    srv.shutdown().await;
+
+    let srv2 = spawn_server(test_config(data_dir, lock_dir), None)
+        .await
+        .expect("respawn server");
+    let port2 = srv2.port();
+
+    let (st_a2, sess_a2) = http_req(
+        port2,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "projectId": &proj_a.id, "cwd": repo_a.display().to_string(), "role": "agent" })),
+    )
+    .await;
+    assert_eq!(st_a2, StatusCode::CREATED, "{sess_a2}");
+    assert_eq!(sess_a2["session"]["provider"], json!("codex"));
+    assert_eq!(sess_a2["session"]["model"], json!("gpt-6.2"));
+    assert_eq!(sess_a2["session"]["autonomy"], json!("supervised"));
+
+    let (st_b, sess_b) = http_req(
+        port2,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "projectId": &proj_b.id, "cwd": repo_b.display().to_string(), "role": "agent" })),
+    )
+    .await;
+    assert_eq!(st_b, StatusCode::CREATED, "{sess_b}");
+    assert_eq!(sess_b["session"]["provider"], json!("claude"));
+    assert_eq!(sess_b["session"]["autonomy"], json!("auto"));
+
+    let (st_clear, _) = http_req(
+        port2,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "projects": { &proj_a.id: Value::Null } })),
+    )
+    .await;
+    assert_eq!(st_clear, StatusCode::OK);
+
+    let (st_a3, sess_a3) = http_req(
+        port2,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "projectId": &proj_a.id, "cwd": repo_a.display().to_string(), "role": "agent" })),
+    )
+    .await;
+    assert_eq!(st_a3, StatusCode::CREATED, "{sess_a3}");
+    assert_eq!(sess_a3["session"]["provider"], json!("claude"));
+    assert_eq!(sess_a3["session"]["autonomy"], json!("auto"));
+
+    srv2.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
