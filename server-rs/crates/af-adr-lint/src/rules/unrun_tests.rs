@@ -330,20 +330,18 @@ impl NewTargets {
             if !path.ends_with(".rs") {
                 continue;
             }
-            let is_bin = in_src == "main.rs" || in_src.starts_with("bin/");
-            if added && is_bin {
-                prefixes.push(format!("{crate_dir}#bin:"));
+            if !added {
+                continue;
             }
-            if file_diff
-                .added_lines()
-                .iter()
-                .any(|(_, text)| has_test_marker(text))
-            {
-                if is_bin {
-                    prefixes.push(format!("{crate_dir}#bin:"));
-                } else {
-                    exact.insert(format!("{crate_dir}#lib"));
+            let bin_name = in_src.strip_prefix("bin/").and_then(|rest| {
+                match rest.split('/').collect::<Vec<_>>().as_slice() {
+                    [file] => file.strip_suffix(".rs"),
+                    [dir, "main.rs"] => Some(*dir),
+                    _ => None,
                 }
+            });
+            if let Some(name) = bin_name {
+                exact.insert(format!("{crate_dir}#bin:{name}"));
             }
         }
         Self { exact, prefixes }
@@ -1160,16 +1158,27 @@ mod tests {
     }
 
     #[test]
-    fn listing_a_unit_target_the_same_diff_introduces_is_allowed() {
+    fn a_new_bin_file_admits_exactly_its_own_unit_target() {
+        let list =
+            |target: &str| modified_diff(&format!("@@ -1,1 +1,2 @@\n a.rs\n+{CRATE}#{target}\n"));
+        let new_bin = added_file_diff(&format!("{CRATE}/src/bin/tool.rs"));
+        assert!(diff_hits(&(new_bin.clone() + &list("bin:tool"))).is_empty());
+        assert_eq!(diff_hits(&(new_bin.clone() + &list("bin:other"))), vec![2]);
+        assert_eq!(diff_hits(&(new_bin + &list("lib"))), vec![2]);
+        let dir_bin = added_file_diff(&format!("{CRATE}/src/bin/tool/main.rs"));
+        assert!(diff_hits(&(dir_bin + &list("bin:tool"))).is_empty());
+        let dummy = added_file_diff(&format!("{CRATE}/src/bin/dummy.rs"));
+        assert_eq!(diff_hits(&(dummy + &list("bin:tool"))), vec![2]);
+    }
+
+    #[test]
+    fn a_first_test_marker_in_an_existing_lib_cannot_be_listed() {
+        let manifest = cargo_diff("@@ -1,1 +1,2 @@\n a\n+[lib]\n+test = false\n");
         let lib_edit = format!(
             "diff --git a/{CRATE}/src/lib.rs b/{CRATE}/src/lib.rs\nindex 1111111..2222222 100644\n--- a/{CRATE}/src/lib.rs\n+++ b/{CRATE}/src/lib.rs\n@@ -1,1 +1,3 @@\n pub fn x() {{}}\n+#[test]\n+fn t() {{}}\n"
         );
         let list = modified_diff(&format!("@@ -1,1 +1,2 @@\n a.rs\n+{CRATE}#lib\n"));
-        assert!(diff_hits(&(lib_edit.clone() + &list)).is_empty());
-        let other = modified_diff(&format!("@@ -1,1 +1,2 @@\n a.rs\n+{CRATE}#bin:tool\n"));
-        assert_eq!(diff_hits(&(lib_edit + &other)), vec![2]);
-        let new_bin = added_file_diff(&format!("{CRATE}/src/bin/tool.rs"));
-        assert!(diff_hits(&(new_bin + &other)).is_empty());
+        assert_eq!(diff_hits(&(manifest + &lib_edit + &list)), vec![2]);
     }
 
     #[test]
