@@ -74,14 +74,14 @@ Batch 1에서는 실제 Git worktree 생성이 구현되기 전까지 새 세션
 | `Isolated` | 위 어느 것도 아니다 | `BotWorkspaceWrite` |
 
 - `.agent-flow`는 `cwd` 자신에서만 찾고 `.git`은 `cwd`와 모든 조상에서 찾는다(`classify_cwd_path_with`, `:326-347`). `cwd`의 하위 폴더는 보지 않는다.
-- 조상을 모두 보므로 표지 하나가 넓게 닫는다. 격리 작업 공간은 `$DATA_DIR`의 부모 아래에 있다(`sibling_workspace_root`, `:164-176`). 그 조상 가운데 하나에 저장소 표지가 있으면(예: 홈 디렉터리를 저장소로 쓰는 기기) 1:1 봇 폴더, 그룹 룸 폴더, 세션 스크래치 폴더가 모두 `RepoTree`가 된다. 그 기기에서는 모든 봇 턴의 쓰기가 닫히고 `workspace_write` AGY 봇은 전부 거절된다. 이런 기기가 얼마나 있는지는 재지 않았다.
+- 조상을 모두 보므로 표지 하나가 넓게 닫는다. 격리 작업 공간은 `$DATA_DIR`의 부모 아래에 있다(`sibling_workspace_root`, `:164-176`). 그 조상 가운데 하나에 저장소 표지가 있으면(예: 홈 디렉터리를 저장소로 쓰는 기기) 1:1 봇 폴더, 그룹 룸 폴더, 세션 스크래치 폴더가 모두 `RepoTree`가 된다. 닫히는 것은 격리 작업 공간의 턴과, 그 조상 아래에 `cwd`가 있는 턴이다. 그런 턴의 쓰기는 닫히고 `workspace_write` AGY 봇의 턴은 거절된다. 바인딩한 폴더나 세션 `cwd`가 그 조상 밖에 있으면(예: 다른 볼륨의 프로젝트) 그 턴은 조상 판정에 걸리지 않는다(`:333-345`). 이런 기기가 얼마나 있는지는 재지 않았다.
 - 적힌 그대로의 경로와 심볼릭 링크를 푼 경로를 둘 다 판정한다. 한쪽이라도 `RepoTree`이면 `RepoTree`이고, 푼 경로를 얻지 못하면 `Unverified`다(`classify_bot_cwd`, `:370-383`). 아직 만들지 않은 폴더는 존재하는 조상까지 풀어서 본다(`canonicalize_existing_prefix`, `:349-368`).
 - 요청 시점의 사전 검사는 계획된 `cwd`를 `classify_bot_cwd`로 본다(`precheck_cwd_kind`, `bot_chat_runner.rs:949-970`). 계획된 `cwd`는 1:1 턴이면 `planned_turn_cwd`(`bot_chat_runner.rs:4941-4961`), 그룹 룸 턴이면 `planned_room_workspace_dir`(`workspace_isolation.rs:229-235`)가 낸다. 이 검사는 `cwd`가 디렉터리인지 보지 않는다.
 - 실행 시점에는 `classify_executed_cwd`(`:385-390`)를 쓴다. `cwd`가 디렉터리가 아니면 `Unverified`다. 1:1 턴과 예약 턴(`BotChatOrigin::executed_cwd_kind`, `bot_chat_runner.rs:1039-1045`), 세션 `@봇` 턴(`session_runner.rs:5522`), 그룹 룸 턴(`room_runner.rs:2295`, `:2937`)이 이 함수를 부른다. 세션 `@봇` 턴은 세션이 넘긴 종류를 쓰되, 실행할 때 그 `cwd`가 디렉터리가 아니면 `Unverified`로 바꾼다.
 
 **권한을 내리는 자리.** 봇 턴 권한은 `resolve_bot_turn_permission`(`providers/mod.rs:278-306`) 한 곳에서 정한다. §2.3의 계산 결과가 `BotWorkspaceWrite`인데 `cwd` 종류가 `Isolated`가 아니면 `ResolvedPermission::for_bot`의 권한으로 내린다. 봇을 `read_only`로 둔 것과 같은 권한이다. `cwd` 종류는 입력 구조체의 필수 필드라(`BotTurnPermissionInput`, `:264-270`) 호출처가 빠뜨리면 컴파일되지 않는다. 내린 사유는 `repo_tree`나 `workspace_unverified`로 남고, 봇 응답의 `effectiveWriteScope.direct`가 `mode`·`reason`·`blockedBy`로 알린다(`bot_write_scope.rs:4-42`, `af-protocol` 크레이트의 `src/bots.rs:8-46`).
 
-여기서 "읽기 전용"은 정책 이름이다. 내려간 턴이 받는 도구는 봇의 도구 프로필을 따른다. `for_bot`은 `ReadOnlyExplorer` 프로필만 그대로 두고 나머지를 `NoTools`로 묶는다(`providers/mod.rs:1027-1037`). 역할이 비었거나 `assistant`·`write_worker`인 봇의 프로필은 `NoTools`다(`bot_chat_runner.rs:121-123`). 그런 Claude 봇의 내려간 턴은 `--tools ""`를 받아 `cwd`의 파일을 읽는 도구도 없다(`providers/claude.rs:841-843`). Codex는 두 프로필 모두 읽기 전용 샌드박스로 돈다(`providers/codex.rs:259-262`, `:169-177`).
+여기서 "읽기 전용"은 정책 이름이다. 내려간 턴이 받는 도구는 봇의 도구 프로필을 따른다. `for_bot`은 `ReadOnlyExplorer` 프로필만 그대로 두고 나머지를 `NoTools`로 묶는다(`providers/mod.rs:1027-1037`). 역할이 비었거나 `assistant`·`write_worker`인 봇의 프로필은 `NoTools`다(`bot_chat_runner.rs:121-123`). 그런 Claude 봇의 내려간 턴은 첨부와 URL이 없으면 `--tools ""`를 받는다(`providers/claude.rs:841-843`). 첨부가 있으면 `--tools`에 `Read`가, 프롬프트에 URL이 있으면 `WebFetch`가 더해진다(`providers/claude.rs:1147-1193`). 이때 `Read` 허용 규칙은 첨부 폴더로 한정된다(`:1154-1159`). 내려간 봇 턴에는 `--permission-mode`가 붙지 않으므로(`:902`, `:917-926`, `providers/mod.rs:1035`), 허용 규칙 밖의 `cwd` 파일 읽기를 CLI가 막는지는 `[미확인]`이다. Codex는 두 프로필 모두 읽기 전용 샌드박스로 돈다(`providers/codex.rs:259-262`, `:169-177`).
 
 **Claude·Codex.** 두 어댑터는 유효 권한의 정책이 `BotWorkspaceWrite`일 때만 §2.4의 쓰기 인자를 만든다(`providers/claude.rs:881`, `:1102`, `providers/codex.rs:265-271`). 내려간 턴은 그 분기를 타지 않는다. 이 문서가 확인한 것은 Desk가 만드는 인자까지다. CLI가 읽기 전용을 실제로 집행하는지는 유료 호출 없이 시험할 수 없어 `[미확인]`이다.
 
@@ -100,7 +100,7 @@ Batch 1에서는 실제 Git worktree 생성이 구현되기 전까지 새 세션
 
 이 차이가 재시드로 이어지는 운영 경로는 지금 없다. 해시는 격리 봇 재개를 지원하는 프로바이더에서만 쓰인다(`bot_chat_runner.rs:6287-6292`, `:6475-6488`). 그런 프로바이더는 AGY뿐이다(`providers/agy.rs:135`). Claude와 Codex는 꺼져 있다(`providers/claude.rs:829`, `providers/codex.rs:247`). AGY의 내려간 턴은 재개 단계에 닿기 전에 거절된다(`resolve_with_spec`, `bot_chat_runner.rs:2363-2378`). 내려간 채로 도는 Claude·Codex는 재개를 쓰지 않는다. 다시 여는 조건 2번이 충족되어 AGY가 저장소 트리에서 읽기 전용으로 돌게 되면 그때부터 이 필드가 재시드를 가른다. 해시를 보는 두 시험(위의 것과 `bot_chat_runner.rs`의 `repo_cwd_changes_the_resume_binding_hash_of_a_write_enabled_cli_bot`)은 Claude 입력으로 해시 함수를 직접 부른다. 운영 경로를 지나는 시험이 아니다.
 
-**남은 차이.** 원인은 둘이고 경우는 넷이다. 넷 모두 코드를 읽어 확인했고 시험으로 재현하지 않았다.
+**남은 차이.** 원인은 둘이고 경우는 넷이다. Desk 쪽 동작은 넷 모두 코드를 읽어 확인했고 시험으로 재현하지 않았다. CLI 쪽 동작은 각 항목에 `[미확인]`이나 `[추정]`으로 표시했다.
 
 첫째 원인은 종류 판정이 `cwd` 자신과 조상만 본다는 것이다(`workspace_isolation.rs:326-347`, `:370-383`). `cwd` 아래의 항목(하위 폴더, 심볼릭 링크)은 보지 않는다. 그런데 Claude·Codex는 `cwd` 전체에 대한 쓰기 인자를 받고, Desk가 만드는 인자에는 `cwd` 아래의 저장소나 `.git`·`.agent-flow`를 빼는 규칙이 없다(`providers/claude.rs:1102-1117`, `providers/codex.rs:265-271`). `Isolated`로 판정된 `cwd` 아래에 저장소가 있으면 이 개정이 닫으려던 쓰기가 남는다. 아래 1~3번이 이 원인에서 나온다.
 
