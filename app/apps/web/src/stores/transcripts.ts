@@ -34,43 +34,204 @@ function finishedTurns(prev: TranscriptState, next: TranscriptState): TurnFinish
   return out;
 }
 
+export const DEFAULT_MAX_RETAINED_SESSIONS = 8;
+
+function touchLruOrder(
+  prevOrder: readonly string[],
+  byId: Readonly<Record<string, TranscriptState>>,
+  touchedId: string | null,
+): string[] {
+  const order: string[] = [];
+  const seen = new Set<string>();
+  for (const id of prevOrder) {
+    if (id !== touchedId && Object.hasOwn(byId, id) && !seen.has(id)) {
+      order.push(id);
+      seen.add(id);
+    }
+  }
+  for (const id of Object.keys(byId)) {
+    if (id !== touchedId && !seen.has(id)) {
+      order.push(id);
+      seen.add(id);
+    }
+  }
+  if (touchedId && Object.hasOwn(byId, touchedId)) {
+    order.push(touchedId);
+  }
+  return order;
+}
+
+function retainBoundedSessions(
+  rawById: Readonly<Record<string, TranscriptState>>,
+  prevOrder: readonly string[],
+  touchedId: string | null,
+  activeSessionId: string | null,
+  pinnedIds: Readonly<Record<string, true>>,
+  maxSessions: number,
+  prevEvictedCount: number,
+): {
+  byId: Record<string, TranscriptState>;
+  lruOrder: string[];
+  evictedCount: number;
+} {
+  const nextById: Record<string, TranscriptState> = { ...rawById };
+  const order = touchLruOrder(prevOrder, nextById, touchedId);
+  const cap = Math.max(1, Math.floor(maxSessions));
+  let evictedCount = prevEvictedCount;
+  while (order.length > cap) {
+    const evictIdx = order.findIndex(
+      (id) => id !== activeSessionId && !Object.hasOwn(pinnedIds, id),
+    );
+    if (evictIdx === -1) break;
+    const [evictId] = order.splice(evictIdx, 1);
+    if (evictId !== undefined) {
+      delete nextById[evictId];
+      evictedCount += 1;
+    }
+  }
+  return { byId: nextById, lruOrder: order, evictedCount };
+}
+
 interface TranscriptsState {
   byId: Record<string, TranscriptState>;
-  /**
-   * Load (or refresh) a session from its snapshot, merged into what is already loaded: an
-   * earlier page, or a page reaching back to a search hit, adds to the latest turns. Never goes
-   * backwards in seq unless `replace` is set (after a `transcript_resync`).
-   */
+  lruOrder: string[];
+  activeSessionId: string | null;
+  pinnedIds: Record<string, true>;
+  maxSessions: number;
+  evictedCount: number;
+  setActiveSession: (sessionId: string | null) => void;
+  pinSession: (sessionId: string) => void;
+  unpinSession: (sessionId: string) => void;
+  setMaxSessions: (limit: number) => void;
   load: (snap: SessionSnapshot, opts?: { replace?: boolean }) => void;
-  /** Apply a live agent event. Ignored for sessions not loaded or already past `seq`. */
   apply: (sessionId: string, event: AgentEvent, seq: number, ts: string) => void;
-  /** Apply a `transcript` message from a session watch. */
   applyTranscript: (msg: TranscriptMessage) => void;
 }
 
-/** Live transcripts of the sessions the user has opened. */
 export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
   byId: {},
+  lruOrder: [],
+  activeSessionId: null,
+  pinnedIds: {},
+  maxSessions: DEFAULT_MAX_RETAINED_SESSIONS,
+  evictedCount: 0,
+  setActiveSession: (sessionId) =>
+    set((s) => {
+      const next = retainBoundedSessions(
+        s.byId,
+        s.lruOrder,
+        sessionId,
+        sessionId,
+        s.pinnedIds,
+        s.maxSessions,
+        s.evictedCount,
+      );
+      return {
+        ...next,
+        activeSessionId: sessionId,
+      };
+    }),
+  pinSession: (sessionId) =>
+    set((s) => {
+      if (Object.hasOwn(s.pinnedIds, sessionId)) return s;
+      return {
+        pinnedIds: { ...s.pinnedIds, [sessionId]: true },
+      };
+    }),
+  unpinSession: (sessionId) =>
+    set((s) => {
+      if (!Object.hasOwn(s.pinnedIds, sessionId)) return s;
+      const nextPinned = { ...s.pinnedIds };
+      delete nextPinned[sessionId];
+      const next = retainBoundedSessions(
+        s.byId,
+        s.lruOrder,
+        null,
+        s.activeSessionId,
+        nextPinned,
+        s.maxSessions,
+        s.evictedCount,
+      );
+      return {
+        ...next,
+        pinnedIds: nextPinned,
+      };
+    }),
+  setMaxSessions: (limit) =>
+    set((s) => {
+      const nextMax = Math.max(1, Math.floor(limit));
+      const next = retainBoundedSessions(
+        s.byId,
+        s.lruOrder,
+        null,
+        s.activeSessionId,
+        s.pinnedIds,
+        nextMax,
+        s.evictedCount,
+      );
+      return {
+        ...next,
+        maxSessions: nextMax,
+      };
+    }),
   load: (snap, opts) =>
     set((s) => {
-      const existing = s.byId[snap.session.id];
+      const id = snap.session.id;
+      const existing = s.byId[id];
       const loaded = transcriptFromSnapshot(snap);
-      if (!existing || opts?.replace) return { byId: { ...s.byId, [snap.session.id]: loaded } };
-      if (coversTranscript(existing, loaded)) return s;
-      return { byId: { ...s.byId, [snap.session.id]: mergeTranscripts(existing, loaded) } };
+      if (existing && !opts?.replace && coversTranscript(existing, loaded)) {
+        const lruOrder = touchLruOrder(s.lruOrder, s.byId, id);
+        if (lruOrder.length === s.lruOrder.length && lruOrder[lruOrder.length - 1] === id) {
+          return s;
+        }
+        return { lruOrder };
+      }
+      const nextEntry = !existing || opts?.replace ? loaded : mergeTranscripts(existing, loaded);
+      const rawById = { ...s.byId, [id]: nextEntry };
+      return retainBoundedSessions(
+        rawById,
+        s.lruOrder,
+        id,
+        s.activeSessionId,
+        s.pinnedIds,
+        s.maxSessions,
+        s.evictedCount,
+      );
     }),
   apply: (sessionId, event, seq, ts) => {
     const existing = get().byId[sessionId];
     if (!existing || seq <= existing.seq) return;
     const next = applyAgentEvent(existing, event, { seq, ts });
-    set((s) => ({ byId: { ...s.byId, [sessionId]: next } }));
+    set((s) => {
+      const rawById = { ...s.byId, [sessionId]: next };
+      return retainBoundedSessions(
+        rawById,
+        s.lruOrder,
+        sessionId,
+        s.activeSessionId,
+        s.pinnedIds,
+        s.maxSessions,
+        s.evictedCount,
+      );
+    });
     for (const f of finishedTurns(existing, next)) for (const l of turnListeners) l(f);
   },
   applyTranscript: (msg) => {
     const existing = get().byId[msg.sessionId];
     if (!existing) return;
     const next = applyTranscriptMessage(existing, msg);
-    set((s) => ({ byId: { ...s.byId, [msg.sessionId]: next } }));
+    set((s) => {
+      const rawById = { ...s.byId, [msg.sessionId]: next };
+      return retainBoundedSessions(
+        rawById,
+        s.lruOrder,
+        msg.sessionId,
+        s.activeSessionId,
+        s.pinnedIds,
+        s.maxSessions,
+        s.evictedCount,
+      );
+    });
     for (const f of finishedTurns(existing, next)) for (const l of turnListeners) l(f);
   },
 }));

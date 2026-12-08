@@ -6869,8 +6869,95 @@ fn measure_main_chip_rows(
     }
 }
 
+fn measure_w7c_thread_memory_soak(window: &mut Window, cx: &mut App, failures: &mut Vec<String>) {
+    let pane = cx.new(|cx| {
+        let mut p = ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
+        p.theme_mode = ThemeMode::Dark;
+        p.show_header = true;
+        p.set_send_connection(1, Arc::from("http://127.0.0.1:0"));
+        p
+    });
+
+    for idx in 0..120usize {
+        let sid = format!("w7c-audit-soak-{idx}");
+        pane.update(cx, |p, _| {
+            p.begin_session_load(&sid);
+            let (_, _, expanded_len, md_entries) = p.offscreen_cache_counts();
+            if !p.items.is_empty()
+                || !p.work_items.is_empty()
+                || expanded_len != 0
+                || md_entries != 0
+            {
+                failures.push(format!(
+                    "w7c soak switch {sid} did not clear per-session caches: items={} work={} expanded={expanded_len} md={md_entries}",
+                    p.items.len(),
+                    p.work_items.len(),
+                ));
+            }
+            let items = (0..4)
+                .map(|turn| ThreadItemView {
+                    id: format!("{sid}-item-{turn}"),
+                    badge: if turn % 2 == 0 {
+                        "User".to_string()
+                    } else {
+                        "Agent".to_string()
+                    },
+                    role_kind: if turn % 2 == 0 {
+                        ThreadRoleKind::User
+                    } else {
+                        ThreadRoleKind::Assistant
+                    },
+                    body: format!("Paragraph {idx}/{turn}\n\n```rust\nlet v = {idx};\n```\n"),
+                    meta: None,
+                    file_evidence: None,
+                })
+                .collect::<Vec<_>>();
+            p.set_items(sid.clone(), items);
+            p.apply_ordered_work_items(
+                sid.clone(),
+                Some(idx as u64 + 1),
+                Some(idx as u64 + 1),
+                vec![SessionWorkItem {
+                    id: format!("wi-{idx}"),
+                    session_id: sid.clone(),
+                    project_id: None,
+                    origin_turn_seq: 1,
+                    title: format!("Soak item {idx}"),
+                    verbatim_constraint: None,
+                    status: "in_progress".to_string(),
+                    evidence_ref: None,
+                    created_at: "2026-12-08T00:00:00Z".to_string(),
+                    updated_at: "2026-12-08T00:00:00Z".to_string(),
+                }],
+            );
+            p.composer
+                .replace_text_in_range(None, &format!("draft {idx}"));
+            let (work_order_len, saved_inputs_len, _, _) = p.offscreen_cache_counts();
+            if work_order_len > 64 || saved_inputs_len > 32 {
+                failures.push(format!(
+                    "w7c soak exceeded caps at {sid}: work_items_order={work_order_len} saved_inputs={saved_inputs_len}",
+                ));
+            }
+        });
+        if idx % 20 == 0 || idx == 119 {
+            prepaint_entity_in_window(pane.clone(), 1200.0, 760.0, window, cx);
+        }
+    }
+
+    let (work_order_len, saved_inputs_len, _, _) = pane.read(cx).offscreen_cache_counts();
+    if work_order_len != 64 || saved_inputs_len != 32 {
+        failures.push(format!(
+            "w7c soak unexpected final retained counts: work_items_order={work_order_len} saved_inputs={saved_inputs_len}",
+        ));
+    }
+}
+
 fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     let mut failures = Vec::new();
+    if std::env::args().skip(1).any(|arg| arg == "w7c_memory_soak") {
+        measure_w7c_thread_memory_soak(window, cx, &mut failures);
+        return failures;
+    }
     if std::env::args().skip(1).any(|arg| arg == "send_recovery") {
         send_recovery_layout::measure(window, cx);
         return failures;
@@ -6900,6 +6987,7 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     let thread_only = std::env::args().any(|arg| arg == "--thread-continuity");
 
     if !thread_only {
+        measure_w7c_thread_memory_soak(window, cx, &mut failures);
         measure_qa_mobile_device_rows(window, cx, &mut failures);
         measure_qa_ios_touch_blocked_banner(window, cx, &mut failures);
     }

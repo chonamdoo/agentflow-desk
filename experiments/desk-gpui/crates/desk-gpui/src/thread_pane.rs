@@ -1278,16 +1278,19 @@ pub fn new_task_empty_copy(project_name: Option<&str>) -> (String, &'static str)
 
 const DRAFT_A2UI_SCOPE: &str = "__draft__";
 const MAX_THREAD_A2UI_SESSIONS: usize = 64;
+const MAX_THREAD_WORK_ITEMS_ORDER_SESSIONS: usize = 64;
+const MAX_THREAD_SAVED_COMPOSER_ORIGINS: usize = 32;
 
-fn touch_bounded_session_map<'a, V: Default>(
+fn touch_bounded_session_map_with_cap<'a, V: Default>(
     map: &'a mut HashMap<String, V>,
     order: &mut std::collections::VecDeque<String>,
     scope: &str,
+    max_entries: usize,
 ) -> &'a mut V {
     order.retain(|s| s != scope);
     order.push_back(scope.to_string());
     if !map.contains_key(scope) {
-        while map.len() >= MAX_THREAD_A2UI_SESSIONS {
+        while map.len() >= max_entries {
             let Some(oldest) = order.pop_front() else {
                 break;
             };
@@ -1298,6 +1301,14 @@ fn touch_bounded_session_map<'a, V: Default>(
         }
     }
     map.entry(scope.to_string()).or_default()
+}
+
+fn touch_bounded_session_map<'a, V: Default>(
+    map: &'a mut HashMap<String, V>,
+    order: &mut std::collections::VecDeque<String>,
+    scope: &str,
+) -> &'a mut V {
+    touch_bounded_session_map_with_cap(map, order, scope, MAX_THREAD_A2UI_SESSIONS)
 }
 
 fn a2ui_scope_key(session_id: Option<&str>) -> String {
@@ -1734,6 +1745,7 @@ pub struct ThreadPane {
     expanded_send_files: Option<u64>,
     draft_project: Option<String>,
     saved_inputs: std::collections::BTreeMap<Origin, SavedComposer>,
+    saved_inputs_order: std::collections::VecDeque<Origin>,
     text_selection: SharedChatTextSelection,
     copied_item_id: Option<String>,
     copy_feedback_gen: u64,
@@ -1806,6 +1818,7 @@ pub struct ThreadPane {
     pub work_items: Vec<SessionWorkItem>,
     work_items_session_id: Option<String>,
     work_items_order: HashMap<String, WorkItemsOrderMarker>,
+    work_items_order_sessions: std::collections::VecDeque<String>,
     work_items_scroll_handle: ScrollHandle,
     pub work_items_expanded: bool,
     pub work_items_show_closed: bool,
@@ -1816,6 +1829,21 @@ pub struct ThreadPane {
 }
 
 impl ThreadPane {
+    #[cfg(test)]
+    pub(crate) fn offscreen_cache_counts(&self) -> (usize, usize, usize, usize) {
+        let md_entries = self
+            .streaming_md_cache
+            .lock()
+            .map(|c| c.entries.len())
+            .unwrap_or(0);
+        (
+            self.work_items_order.len(),
+            self.saved_inputs.len(),
+            self.expanded_file_records.len(),
+            md_entries,
+        )
+    }
+
     pub(crate) fn reopen_draft(&mut self, id: u64) -> bool {
         let Some(server) = self.send_server.as_ref() else {
             return false;
@@ -1896,6 +1924,7 @@ impl ThreadPane {
             expanded_send_files: None,
             draft_project: None,
             saved_inputs: Default::default(),
+            saved_inputs_order: std::collections::VecDeque::new(),
             text_selection: ChatTextSelection::shared(),
             copied_item_id: None,
             copy_feedback_gen: 0,
@@ -1961,6 +1990,7 @@ impl ThreadPane {
             work_items: Vec::new(),
             work_items_session_id: None,
             work_items_order: HashMap::new(),
+            work_items_order_sessions: std::collections::VecDeque::new(),
             work_items_scroll_handle: ScrollHandle::new(),
             work_items_expanded: false,
             work_items_show_closed: false,
@@ -2000,8 +2030,14 @@ impl ThreadPane {
         if !should_apply_work_items_update(last, incoming) {
             return false;
         }
-        self.work_items_order
-            .insert(session_id.clone(), merge_work_items_order(last, incoming));
+        let merged = merge_work_items_order(last, incoming);
+        let slot = touch_bounded_session_map_with_cap(
+            &mut self.work_items_order,
+            &mut self.work_items_order_sessions,
+            &session_id,
+            MAX_THREAD_WORK_ITEMS_ORDER_SESSIONS,
+        );
+        *slot = merged;
         self.set_work_items(session_id, items);
         true
     }
@@ -2015,16 +2051,20 @@ impl ThreadPane {
         {
             return false;
         }
-        self.work_items_order.insert(
-            session_id.to_string(),
-            merge_work_items_order(
-                last,
-                WorkItemsOrderMarker {
-                    ledger_seq: None,
-                    request_seq: Some(request_seq),
-                },
-            ),
+        let merged = merge_work_items_order(
+            last,
+            WorkItemsOrderMarker {
+                ledger_seq: None,
+                request_seq: Some(request_seq),
+            },
         );
+        let slot = touch_bounded_session_map_with_cap(
+            &mut self.work_items_order,
+            &mut self.work_items_order_sessions,
+            session_id,
+            MAX_THREAD_WORK_ITEMS_ORDER_SESSIONS,
+        );
+        *slot = merged;
         true
     }
 
@@ -2648,6 +2688,8 @@ impl ThreadPane {
                 .values()
                 .any(|entry| entry.intent.origin == old);
         if keep_request || !composer.text().is_empty() || !files.is_empty() {
+            self.saved_inputs_order.retain(|o| o != &old);
+            self.saved_inputs_order.push_back(old.clone());
             self.saved_inputs.insert(
                 old,
                 SavedComposer {
@@ -2656,8 +2698,26 @@ impl ThreadPane {
                     project: self.draft_project.clone(),
                 },
             );
+            while self.saved_inputs.len() > MAX_THREAD_SAVED_COMPOSER_ORIGINS {
+                let evict_idx = self.saved_inputs_order.iter().position(|candidate| {
+                    !self
+                        .outbox
+                        .entries
+                        .values()
+                        .any(|entry| &entry.intent.origin == candidate)
+                });
+                let Some(idx) = evict_idx else {
+                    break;
+                };
+                if let Some(evict_origin) = self.saved_inputs_order.remove(idx) {
+                    self.saved_inputs.remove(&evict_origin);
+                }
+            }
         }
-        if let Some(saved) = next.as_ref().and_then(|key| self.saved_inputs.remove(key)) {
+        if let Some(key) = next.as_ref()
+            && let Some(saved) = self.saved_inputs.remove(key)
+        {
+            self.saved_inputs_order.retain(|o| o != key);
             self.composer = saved.composer;
             self.pending_attachments = saved.files;
             self.draft_project = saved.project;
@@ -3459,6 +3519,12 @@ impl ThreadPane {
             self.item_thread_ids.clear();
             self.pending_approvals.clear();
             self.folded_approvals.clear();
+            self.expanded_file_records.clear();
+            self.work_items.clear();
+            self.work_items_session_id = None;
+            if let Ok(mut cache) = self.streaming_md_cache.lock() {
+                cache.entries.clear();
+            }
             self.reset_transcript_search();
             self.list_state.reset(0);
             self.selected_item_id = None;
@@ -11662,5 +11728,38 @@ mod tests {
             slash_commands::parse_side_chat_draft("/btw current blocker?").expect("btw draft");
         assert_eq!(parsed.command, slash_commands::SideChatVerb::Btw);
         assert_eq!(parsed.question, "current blocker?");
+    }
+
+    #[test]
+    fn w7c_1g_bounded_session_maps_and_streaming_cache_cap_across_120_cycles() {
+        let mut work_order: HashMap<String, WorkItemsOrderMarker> = HashMap::new();
+        let mut work_sessions = std::collections::VecDeque::new();
+        let mut md_cache = StreamingMarkdownCache::default();
+
+        for idx in 0..120usize {
+            let sid = format!("w7c-unit-soak-{idx}");
+            let slot = touch_bounded_session_map_with_cap(
+                &mut work_order,
+                &mut work_sessions,
+                &sid,
+                MAX_THREAD_WORK_ITEMS_ORDER_SESSIONS,
+            );
+            slot.ledger_seq = Some(idx as u64 + 1);
+            slot.request_seq = Some(idx as u64 + 1);
+            assert!(work_order.len() <= MAX_THREAD_WORK_ITEMS_ORDER_SESSIONS);
+
+            md_cache.parse_streaming_blocks(
+                &format!("{sid}-msg"),
+                &format!("Paragraph for {idx}\n\n```rust\nfn soak_{idx}() {{}}\n```\n\ntail"),
+            );
+            assert!(md_cache.entries.len() <= 64);
+        }
+
+        assert_eq!(work_order.len(), MAX_THREAD_WORK_ITEMS_ORDER_SESSIONS);
+        assert!(work_order.contains_key("w7c-unit-soak-119"));
+        assert!(!work_order.contains_key("w7c-unit-soak-0"));
+        md_cache.entries.clear();
+        assert_eq!(md_cache.entries.len(), 0);
+        let _ = ThreadPane::offscreen_cache_counts;
     }
 }

@@ -22,6 +22,7 @@ import { latestFollowups } from "@/lib/transcript/timeline";
 import { useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
 import { useNewSessionStore } from "@/stores/new-session";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import { FirstMessage } from "./first-message";
 import { McpNotice } from "./mcp-notice";
 import { QueuedMessages } from "./queued-messages";
@@ -106,6 +107,7 @@ export function ThreadView({
     focusItemId && !hasLoadedRootTurn(transcript, focusItemId) ? focusedTranscript : undefined;
   const visibleTranscript = history ?? transcript;
   const earlier = useEarlierTurns(sessionId);
+  const retainedTranscriptCount = useTranscriptsStore((s) => Object.keys(s.byId).length);
   const threadId = transcript?.rootThreadId ?? session?.rootThreadId ?? null;
   const running = Boolean(transcript && threadId && activeTurn(transcript, threadId));
   const checking = Boolean(transcript && threadId && checksRunning(transcript, threadId));
@@ -184,7 +186,10 @@ export function ThreadView({
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div
+      className="flex min-h-0 flex-1 flex-col"
+      data-retained-transcripts={retainedTranscriptCount}
+    >
       <ThreadHeader session={session} running={running} />
       <McpNotice session={session} />
       {history && (
