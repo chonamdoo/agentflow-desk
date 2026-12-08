@@ -131,6 +131,70 @@ async fn w8_2b_real_server_thread_export_and_factory_stage_durations_e2e() {
         .to_string();
 
     let db = srv.state().db.as_ref().expect("db").clone();
+    let (sess, _) = db
+        .create_session(&json!({
+            "projectId": pid,
+            "role": "agent",
+            "purpose": "Export full conversation",
+            "workKey": "work:export-e2e",
+            "title": "Full Export Check",
+            "provider": "claude",
+            "model": "claude-sonnet-4-5",
+            "autonomy": "supervised",
+            "cwd": repo_dir.to_string_lossy(),
+            "branchName": "feat/export",
+            "baseBranch": "main"
+        }))
+        .expect("create session");
+    let secret_tok = format!("{}{}", "sk-ant-api03-", "e2e_secret_1234567890abcdef");
+    let (st, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{}/messages", sess.id),
+        Some(json!({
+            "kind": "user_message",
+            "text": format!("Please rotate {secret_tok}")
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{}/messages", sess.id),
+        Some(json!({
+            "kind": "assistant_message",
+            "text": "Done rotating."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, exported) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{}/export", sess.id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let md_file = exported["fileName"].as_str().expect("fileName");
+    let json_file = exported["jsonFileName"].as_str().expect("jsonFileName");
+    assert!(md_file.ends_with(".md"));
+    assert!(json_file.ends_with(".json"));
+    let md = exported["markdown"].as_str().expect("markdown");
+    assert!(md.contains("# Full Export Check"));
+    assert!(md.contains("Done rotating."));
+    assert!(!md.contains(&secret_tok));
+    let json_doc = &exported["json"];
+    assert_eq!(json_doc["schemaVersion"], 1);
+    assert_eq!(json_doc["session"]["id"], sess.id);
+    assert!(
+        !serde_json::to_string(json_doc)
+            .unwrap()
+            .contains(&secret_tok)
+    );
+
     let now_ts = chrono::Utc::now().timestamp();
     let ts_iso = |offset: i64| -> String {
         chrono::DateTime::<chrono::Utc>::from_timestamp(now_ts + offset, 0)
