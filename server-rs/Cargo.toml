@@ -54,9 +54,3 @@ opt-level = "z"
 
 [profile.release.package.af-shadow-verifier]
 opt-level = "z"
-
-[profile.release.package.af-leader-mcp]
-opt-level = "z"
-
-[profile.release.package.serde_json]
-opt-level = "z"
