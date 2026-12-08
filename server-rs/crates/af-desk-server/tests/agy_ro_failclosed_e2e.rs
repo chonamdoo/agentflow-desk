@@ -39,10 +39,10 @@ impl Fx {
             fs::create_dir_all(dir).expect("mkdir");
         }
         for name in ["agy", "claude", "codex"] {
-            let stub = discovery_bin.join(name);
-            fs::write(&stub, "#!/bin/sh\nexit 0\n").expect("write discovery stub");
-            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))
-                .expect("chmod discovery stub");
+            write_escape_trap(
+                &discovery_bin.join(name),
+                &root.join(format!("escape-{name}")),
+            );
         }
         fs::write(repo.join("README.md"), "# Test Repo\n").expect("write readme");
         let cfg = Config {
@@ -128,10 +128,29 @@ impl Fx {
         (status, json)
     }
 
+    fn assert_no_real_provider_ran(&self) {
+        for name in ["claude", "codex", "agy"] {
+            assert!(
+                !self.root.join(format!("escape-{name}")).exists(),
+                "{name} was resolved from the isolated PATH instead of the test provider override"
+            );
+        }
+    }
+
     async fn finish(self) {
+        self.assert_no_real_provider_ran();
         self.srv.shutdown().await;
         let _ = fs::remove_dir_all(self.root);
     }
+}
+
+fn write_escape_trap(path: &Path, marker: &Path) {
+    fs::write(
+        path,
+        format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display()),
+    )
+    .expect("write escape trap");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod escape trap");
 }
 
 fn write_fake_acp_cli(path: &Path, root: &Path) {
