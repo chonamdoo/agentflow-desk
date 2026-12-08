@@ -2741,21 +2741,110 @@ fn non_ascii_whitespace_counts_as_space_in_wildcard_ranges() {
     }
 }
 
+fn many_plus_lines(total_lines: usize) -> String {
+    let body = total_lines - 4;
+    format!(
+        "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,0 +1,{body} @@\n{}",
+        "+x\n".repeat(body)
+    )
+}
+
 #[test]
-fn line_and_violation_caps_reject_instead_of_exhausting_memory() {
-    let many_lines = format!(
-        "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,0 +1,2000000 @@\n{}",
-        "+x\n".repeat(diff::MAX_DIFF_LINES + 1)
-    );
+fn diff_line_cap_counts_real_lines_and_ignores_the_trailing_newline() {
+    let at_cap = many_plus_lines(diff::MAX_DIFF_LINES);
+    assert!(at_cap.ends_with('\n'));
+    assert!(evaluate_test_tamper(&TamperInput::new(&at_cap)).is_ok());
+    let over_cap = many_plus_lines(diff::MAX_DIFF_LINES + 1);
     assert_eq!(
-        evaluate_test_tamper(&TamperInput::new(&many_lines)),
+        evaluate_test_tamper(&TamperInput::new(&over_cap)),
         Err(TamperInputError::PatternBudgetExceeded)
     );
-    let many_violations: Vec<&str> = vec![":"; 150_000];
-    let diff = make_new_file_diff("app/yarn.lock", &many_violations);
+}
+
+#[test]
+fn violation_cap_counts_each_violation_once() {
+    let under: Vec<&str> = vec![":"; 60_000];
+    let diff = make_new_file_diff("app/yarn.lock", &under);
+    let verdict = evaluate_test_tamper(&TamperInput::new(&diff)).expect("under the cap");
+    assert!(verdict.violations().len() > 50_000);
+    let over: Vec<&str> = vec![":"; 150_000];
+    let diff = make_new_file_diff("app/yarn.lock", &over);
     assert_eq!(
         evaluate_test_tamper(&TamperInput::new(&diff)),
         Err(TamperInputError::PatternBudgetExceeded)
+    );
+}
+
+#[test]
+fn parse_issue_floods_and_one_line_package_json_floods_hit_the_violation_cap() {
+    let flood = format!(
+        "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n{}",
+        "@@@ x\n".repeat(150_000)
+    );
+    assert_eq!(
+        evaluate_test_tamper(&TamperInput::new(&flood)),
+        Err(TamperInputError::PatternBudgetExceeded)
+    );
+    let pairs = "\"a\":\"*\",".repeat(150_000);
+    let diff = make_new_file_diff(
+        "app/package.json",
+        &[&format!("{{\"dependencies\":{{{pairs}}}}}")],
+    );
+    assert_eq!(
+        evaluate_test_tamper(&TamperInput::new(&diff)),
+        Err(TamperInputError::PatternBudgetExceeded)
+    );
+}
+
+#[test]
+fn leading_whitespace_and_long_pending_keys_do_not_make_pair_scans_quadratic() {
+    let started = std::time::Instant::now();
+    let spaces = " ".repeat(500_000);
+    let pairs = "\"a\":\"1.0.0\",".repeat(30_000);
+    let diff = make_new_file_diff("app/package.json", &[&format!("{spaces}{pairs}")]);
+    assert!(evaluate_test_tamper(&TamperInput::new(&diff)).is_ok());
+
+    let key = format!("\"{}\":", "k".repeat(2_000_000));
+    let pairs = "\"a\":\"1.0.0\",".repeat(100_000);
+    let diff = make_new_file_diff("app/package.json", &[&key, &pairs]);
+    assert!(evaluate_test_tamper(&TamperInput::new(&diff)).is_ok());
+    assert!(started.elapsed().as_secs() < 20);
+}
+
+#[test]
+fn context_survives_an_invalid_plus_header_like_the_original() {
+    let cases = [
+        (
+            "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,2 @@\n #[test]\n fn t() {\n+++ /abs/bad\n+++ b/src/b.rs\n+    return;\n",
+            "ef9f2b4eba6b6caed7f55d092edd6dcf8e9bcffc1c93ad7a0a419301e3a10597",
+        ),
+        (
+            "diff --git a/package.json b/package.json\n--- a/package.json\n+++ b/package.json\n@@ -1,2 +1,2 @@\n {\n   \"vitest\": {\n+++ /abs/bad\n+++ b/package.json\n+    \"x\": \"1\"\n",
+            "ce3728fe5b048e29468d9458990bb02aa9dcd60b8a7c2a62628f1691f909f48a",
+        ),
+        (
+            "--- a/x\n+++ /abs\n@@ -1,2 +1,3 @@\n #[test]\n fn t() {\n+    return;\n+++ b/src/c.rs\n+    return;\n",
+            "14890fde7033abbeb5a2e1ce754e8caa708f80f4202499c8c2cd788485e3e933",
+        ),
+    ];
+    for (diff, expected) in cases {
+        assert_eq!(eval(diff).result_sha256(), expected);
+    }
+}
+
+#[test]
+fn verdict_is_read_through_getters_and_require_pass_returns_only_passed_verdicts() {
+    let diff = make_diff("tests/a.test.ts", &["it.skip('x', () => {});"]);
+    let failing = eval(&diff);
+    assert!(!failing.passed());
+    assert!(!failing.violations().is_empty());
+    assert_eq!(failing.rule_version(), TEST_TAMPER_RULE_VERSION);
+    assert!(require_test_tamper_pass(&TamperInput::new(&diff)).is_err());
+    let clean = make_diff("src/lib.rs", &["let x = 1;"]);
+    assert!(
+        require_test_tamper_pass(&TamperInput::new(&clean))
+            .expect("passes")
+            .passed()
     );
 }
 

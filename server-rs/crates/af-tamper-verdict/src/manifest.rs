@@ -215,9 +215,10 @@ fn classify_key(key: &str) -> Option<Section> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct JsonState {
     state: Section,
-    pending: Option<String>,
+    pending: Option<Option<Section>>,
 }
 
 fn section_class(key: &str) -> Option<usize> {
@@ -260,10 +261,10 @@ fn apply_json_line(st: &mut JsonState, saw: [bool; 4], line: &str) {
         && let Some(caps) = KEY_ONLY_RE.captures(line)
     {
         if let Some(key) = caps.get(line, 1).filter(|k| !k.is_empty()) {
-            st.pending = Some(key.to_string());
+            st.pending = Some(classify_key(key));
         }
     } else if st.pending.is_some() && trim(line) == "{" && OPEN_BRACE_ONLY_RE.is_match(line) {
-        if let Some(section) = st.pending.as_deref().and_then(classify_key) {
+        if let Some(Some(section)) = st.pending {
             st.state = section;
         }
         st.pending = None;
@@ -441,19 +442,21 @@ fn check_package_json_line(file: &DiffFile, added: &AddedLine) -> Vec<String> {
     let content: &str = added.content;
     let base = json_context_state(file.context(added));
     let opens = section_opens(content);
+    let first_non_space = content.len() - trim_start(content).len();
     let mut next_open = 0;
     let mut saw = [false; 4];
     for caps in KEY_VALUE_PAIR_RE.captures_all(content) {
         let start = caps.start();
+        if reasons.len() as u64 > super::MAX_VIOLATIONS {
+            jsre::trip();
+            break;
+        }
         while next_open < opens.len() && opens[next_open].0 <= start {
             saw[opens[next_open].1] = true;
             next_open += 1;
         }
-        let mut st = JsonState {
-            state: base.state,
-            pending: base.pending.clone(),
-        };
-        apply_json_line(&mut st, saw, &content[..start]);
+        let mut st = base;
+        apply_json_line(&mut st, saw, &content[first_non_space.min(start)..start]);
         let section = st.state;
         if matches!(section, Section::Scripts | Section::NonDep | Section::Gate) {
             continue;
@@ -500,6 +503,7 @@ fn check_package_json_line(file: &DiffFile, added: &AddedLine) -> Vec<String> {
 }
 
 fn finding<'a>(added: &AddedLine<'a>, reason: String) -> Finding<'a> {
+    jsre::count_item(super::MAX_VIOLATIONS);
     Finding {
         line: added.line,
         reason,

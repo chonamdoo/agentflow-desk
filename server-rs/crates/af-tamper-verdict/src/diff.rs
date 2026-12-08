@@ -311,6 +311,7 @@ impl<'a> State<'a> {
     }
 
     fn fail(&mut self, rule_id: RuleId, file: String, line: impl Into<JsNumber>, message: &str) {
+        jsre::count_item(super::MAX_VIOLATIONS);
         self.issues.push(ParseIssue {
             rule_id,
             file,
@@ -334,6 +335,7 @@ impl<'a> State<'a> {
 
     fn start_file(&mut self, mut file: DiffFile<'a>) {
         file.context_pool = self.context_tail();
+        self.orphan.clear();
         self.files.push(file);
         self.current = Some(self.files.len() - 1);
     }
@@ -490,6 +492,7 @@ impl<'a> State<'a> {
                 &format!("Diff {which} header contains invalid or traversing path"),
             );
             if is_plus {
+                self.orphan = self.context_tail();
                 self.current = None;
             }
             return;
@@ -624,9 +627,11 @@ pub fn parse_unified_diff(unified_diff: &str) -> ParsedDiff<'_> {
         orphan: Vec::new(),
     };
     let mut lines_seen = 0usize;
-    for raw in split_lines(unified_diff) {
+    let mut lines = split_lines(unified_diff).peekable();
+    while let Some(raw) = lines.next() {
         lines_seen += 1;
-        if lines_seen > MAX_DIFF_LINES {
+        let trailing_empty = raw.is_empty() && lines.peek().is_none();
+        if jsre::budget_exhausted() || (lines_seen > MAX_DIFF_LINES && !trailing_empty) {
             jsre::trip();
             break;
         }

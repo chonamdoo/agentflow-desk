@@ -102,7 +102,7 @@ impl Snippet {
 pub struct JsNumber(f64);
 
 impl JsNumber {
-    pub fn new(value: f64) -> JsNumber {
+    pub(crate) fn new(value: f64) -> JsNumber {
         JsNumber(value)
     }
 
@@ -254,20 +254,52 @@ pub enum TamperInputError {
     PatternBudgetExceeded,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct TamperVerdict {
-    pub passed: bool,
-    pub violations: Vec<Violation>,
-    pub inspected_files: Vec<String>,
-    pub base_commit: Option<String>,
-    pub head_commit: Option<String>,
-    pub rule_version: &'static str,
-    pub result_sha256: String,
-    pub owner_override: Option<OwnerOverrideProof>,
+    passed: bool,
+    violations: Vec<Violation>,
+    inspected_files: Vec<String>,
+    base_commit: Option<String>,
+    head_commit: Option<String>,
+    rule_version: &'static str,
+    result_sha256: String,
+    owner_override: Option<OwnerOverrideProof>,
 }
 
 impl TamperVerdict {
+    pub fn passed(&self) -> bool {
+        self.passed
+    }
+
+    pub fn violations(&self) -> &[Violation] {
+        &self.violations
+    }
+
+    pub fn inspected_files(&self) -> &[String] {
+        &self.inspected_files
+    }
+
+    pub fn base_commit(&self) -> Option<&str> {
+        self.base_commit.as_deref()
+    }
+
+    pub fn head_commit(&self) -> Option<&str> {
+        self.head_commit.as_deref()
+    }
+
+    pub fn rule_version(&self) -> &'static str {
+        self.rule_version
+    }
+
+    pub fn result_sha256(&self) -> &str {
+        &self.result_sha256
+    }
+
+    pub fn owner_override(&self) -> Option<&OwnerOverrideProof> {
+        self.owner_override.as_ref()
+    }
+
     pub fn canonical_json(&self) -> String {
         let mut out = String::with_capacity(256 + self.violations.len() * 160);
         out.push_str("{\"ruleVersion\":");
@@ -465,13 +497,7 @@ fn new_violation(
     message: String,
 ) -> Violation {
     jsre::count_item(MAX_VIOLATIONS);
-    Violation {
-        rule_id,
-        file: file.to_string(),
-        line: line.into(),
-        message,
-        snippet: None,
-    }
+    plain_violation(rule_id, file, line.into(), message, None)
 }
 
 fn snippet_violation(
@@ -482,12 +508,28 @@ fn snippet_violation(
     content: &str,
 ) -> Violation {
     jsre::count_item(MAX_VIOLATIONS);
+    plain_violation(
+        rule_id,
+        file,
+        line.into(),
+        message,
+        Some(Snippet::from_line(content)),
+    )
+}
+
+fn plain_violation(
+    rule_id: RuleId,
+    file: &str,
+    line: JsNumber,
+    message: String,
+    snippet: Option<Snippet>,
+) -> Violation {
     Violation {
         rule_id,
         file: file.to_string(),
-        line: line.into(),
+        line,
         message,
-        snippet: Some(Snippet::from_line(content)),
+        snippet,
     }
 }
 
@@ -972,23 +1014,23 @@ fn dependency_rules(
     let path = file.path.as_str();
     if is_tracked_manifest(path) {
         for finding in inspect_manifest_file(file) {
-            violations.push(snippet_violation(
+            violations.push(plain_violation(
                 RuleId::UnpinnedDependencyRange,
                 path,
                 finding.line,
                 finding.reason,
-                finding.content,
+                Some(Snippet::from_line(finding.content)),
             ));
         }
     }
     if is_tracked_lockfile(path) {
         for finding in inspect_lockfile_file(file) {
-            waivable.push(snippet_violation(
+            waivable.push(plain_violation(
                 RuleId::UnpinnedDependencyRange,
                 path,
                 finding.line,
                 finding.reason,
-                finding.content,
+                Some(Snippet::from_line(finding.content)),
             ));
         }
     }
@@ -1072,15 +1114,19 @@ fn evaluate_within_budget(input: &TamperInput<'_>) -> Result<TamperVerdict, Tamp
     }
 
     let parsed = parse_unified_diff(input.unified_diff);
+    if jsre::budget_exhausted() {
+        return Err(TamperInputError::PatternBudgetExceeded);
+    }
     let mut violations: Vec<Violation> = parsed
         .issues
         .iter()
         .map(|issue| {
-            new_violation(
+            plain_violation(
                 issue.rule_id,
                 &issue.file,
                 issue.line,
                 issue.message.clone(),
+                None,
             )
         })
         .collect();
@@ -1115,6 +1161,9 @@ fn evaluate_within_budget(input: &TamperInput<'_>) -> Result<TamperVerdict, Tamp
                 ));
             }
         }
+    }
+    if jsre::budget_exhausted() {
+        return Err(TamperInputError::PatternBudgetExceeded);
     }
     if validated_override.is_none() {
         violations.append(&mut waivable);
