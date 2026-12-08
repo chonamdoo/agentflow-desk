@@ -235,6 +235,8 @@ pub struct ServerMeasurements {
     pub amfi_warmup_ms: f64,
     pub cold_p50_ms: f64,
     pub cold_p95_ms: f64,
+    pub cold_min_ms: f64,
+    pub cold_samples_ms: Vec<f64>,
     pub idle_rss_kib: u64,
     pub health_p50_ms: f64,
     pub health_p95_ms: f64,
@@ -439,6 +441,71 @@ fn measure_server_via_runner(
         .ok_or_else(|| "af-journey-runner bench-server produced empty output".to_string())?;
     serde_json::from_str::<ServerMeasurements>(last_line.trim())
         .map_err(|err| format!("failed to parse bench-server JSON: {err}"))
+}
+
+fn format_server_metrics(m: &ServerMeasurements, b: &ServerBudgets) -> String {
+    let samples = m
+        .cold_samples_ms
+        .iter()
+        .map(|v| format!("{v:.2}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "server-gate METRICS: amfi_warmup={:.2}ms cold_p50={:.2}ms (<= {:.2}ms) cold_p95={:.2}ms (<= {:.2}ms) cold_min={:.2}ms cold_samples=[{}] idle_rss={}KiB (<= {}KiB) health_p50={:.4}ms health_p95={:.4}ms (<= {:.4}ms) snapshot_p50={:.4}ms snapshot_p95={:.4}ms (<= {:.4}ms)",
+        m.amfi_warmup_ms,
+        m.cold_p50_ms,
+        b.cold_start_p50_ms,
+        m.cold_p95_ms,
+        b.cold_start_p95_ms,
+        m.cold_min_ms,
+        samples,
+        m.idle_rss_kib,
+        b.idle_rss_kib,
+        m.health_p50_ms,
+        m.health_p95_ms,
+        b.health_p95_ms,
+        m.snapshot_p50_ms,
+        m.snapshot_p95_ms,
+        b.snapshot_p95_ms,
+    )
+}
+
+fn parse_cpuinfo_model(raw: &str) -> Option<String> {
+    let field = |key: &str| {
+        raw.lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.trim() == key)
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    if let Some(name) = field("model name") {
+        return Some(name);
+    }
+    let implementer = field("CPU implementer")?;
+    let part = field("CPU part")?;
+    Some(format!("arm64 implementer={implementer} part={part}"))
+}
+
+fn host_cpu_model() -> String {
+    let model = if cfg!(target_os = "macos") {
+        Command::new("sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|m| !m.is_empty())
+    } else {
+        fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|raw| parse_cpuinfo_model(&raw))
+    };
+    model.unwrap_or_else(|| "unknown".to_string())
+}
+
+fn format_host_line(cpu_model: &str, logical_cpus: Option<usize>) -> String {
+    let cpus = logical_cpus.map_or_else(|| "unknown".to_string(), |n| n.to_string());
+    format!("server-gate HOST: cpu_model={cpu_model} logical_cpus={cpus}")
 }
 
 fn spawn_line_reader(
@@ -1049,23 +1116,13 @@ fn run_cli_inner(args: &[String], stdout: &mut dyn Write) -> Result<(), (i32, St
         let srv_m =
             measure_server_via_runner(&repo_root, &server_target, &server_bin, &migrations_dir, sb)
                 .map_err(|e| (1, format!("ERROR: {e}")))?;
+        let logical_cpus = std::thread::available_parallelism().ok().map(|n| n.get());
         let _ = writeln!(
             stdout,
-            "server-gate METRICS: amfi_warmup={:.2}ms cold_p50={:.2}ms (<= {:.2}ms) cold_p95={:.2}ms (<= {:.2}ms) idle_rss={}KiB (<= {}KiB) health_p50={:.4}ms health_p95={:.4}ms (<= {:.4}ms) snapshot_p50={:.4}ms snapshot_p95={:.4}ms (<= {:.4}ms)",
-            srv_m.amfi_warmup_ms,
-            srv_m.cold_p50_ms,
-            sb.cold_start_p50_ms,
-            srv_m.cold_p95_ms,
-            sb.cold_start_p95_ms,
-            srv_m.idle_rss_kib,
-            sb.idle_rss_kib,
-            srv_m.health_p50_ms,
-            srv_m.health_p95_ms,
-            sb.health_p95_ms,
-            srv_m.snapshot_p50_ms,
-            srv_m.snapshot_p95_ms,
-            sb.snapshot_p95_ms,
+            "{}",
+            format_host_line(&host_cpu_model(), logical_cpus)
         );
+        let _ = writeln!(stdout, "{}", format_server_metrics(&srv_m, sb));
         validate_server_measurements(&srv_m, sb).map_err(|e| (1, e))?;
 
         let mcp_m =
@@ -1304,6 +1361,8 @@ mod tests {
             amfi_warmup_ms: 200.0,
             cold_p50_ms: 120.0,
             cold_p95_ms: 150.0,
+            cold_min_ms: 110.0,
+            cold_samples_ms: vec![110.0, 120.0, 125.5, 140.0, 150.0],
             idle_rss_kib: 16_128,
             health_p50_ms: 0.15,
             health_p95_ms: 0.40,
@@ -1394,6 +1453,91 @@ mod tests {
         assert_eq!(loaded.binaries.af_desk_server.limit_bytes, 28_177_157);
         assert_eq!(loaded.binaries.af_leader_mcp.limit_bytes, 898_349);
         assert_eq!(loaded.binaries.desk_gpui.limit_bytes, 41_943_040);
+        assert_eq!(loaded.server.cold_runs, 5);
+        assert_eq!(loaded.server.cold_start_p50_ms, 200.0);
+        assert_eq!(loaded.server.cold_start_p95_ms, 300.0);
+    }
+
+    #[test]
+    fn host_line_carries_cpu_model_and_logical_cpus() {
+        assert_eq!(
+            format_host_line("Apple M5 Pro", Some(18)),
+            "server-gate HOST: cpu_model=Apple M5 Pro logical_cpus=18"
+        );
+        assert_eq!(
+            format_host_line("unknown", None),
+            "server-gate HOST: cpu_model=unknown logical_cpus=unknown"
+        );
+    }
+
+    #[test]
+    fn cpuinfo_model_handles_x86_arm64_and_unknown() {
+        let x86 = "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Xeon(R) CPU @ 2.20GHz\n";
+        assert_eq!(
+            parse_cpuinfo_model(x86).as_deref(),
+            Some("Intel(R) Xeon(R) CPU @ 2.20GHz")
+        );
+        let arm = "processor\t: 0\nBogoMIPS\t: 50.00\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x3\nCPU part\t: 0xd0c\n";
+        assert_eq!(
+            parse_cpuinfo_model(arm).as_deref(),
+            Some("arm64 implementer=0x41 part=0xd0c")
+        );
+        assert_eq!(parse_cpuinfo_model("processor\t: 0\n"), None);
+    }
+
+    #[test]
+    fn runner_report_json_parses_as_gate_measurements() {
+        let cold = af_journey_runner::bench_server::summarize_cold_samples(&[
+            140.0, 110.0, 150.0, 120.0, 125.5,
+        ])
+        .expect("summary");
+        let report = af_journey_runner::bench_server::ServerBenchReport {
+            amfi_warmup_ms: 1.0,
+            cold_p50_ms: cold.p50_ms,
+            cold_p95_ms: cold.p95_ms,
+            cold_min_ms: cold.min_ms,
+            cold_samples_ms: cold.sorted_ms.clone(),
+            idle_rss_kib: 4,
+            health_p50_ms: 0.1,
+            health_p95_ms: 0.2,
+            snapshot_p50_ms: 0.3,
+            snapshot_p95_ms: 0.4,
+        };
+        let json = serde_json::to_string(&report).expect("serialize");
+        let parsed: ServerMeasurements = serde_json::from_str(&json).expect("gate parses runner");
+        assert_eq!(parsed.cold_samples_ms, cold.sorted_ms);
+        assert_eq!(parsed.cold_min_ms, 110.0);
+        assert_eq!(parsed.cold_p95_ms, 150.0);
+    }
+
+    #[test]
+    fn server_metrics_line_includes_min_and_samples_and_runner_json_requires_them() {
+        let budgets = sample_budgets();
+        let m = ServerMeasurements {
+            amfi_warmup_ms: 200.0,
+            cold_p50_ms: 120.0,
+            cold_p95_ms: 150.0,
+            cold_min_ms: 110.0,
+            cold_samples_ms: vec![110.0, 120.0, 125.5, 140.0, 150.0],
+            idle_rss_kib: 16_128,
+            health_p50_ms: 0.15,
+            health_p95_ms: 0.40,
+            snapshot_p50_ms: 0.60,
+            snapshot_p95_ms: 1.20,
+        };
+        let line = format_server_metrics(&m, &budgets.server);
+        assert!(line.contains("cold_min=110.00ms"), "{line}");
+        assert!(
+            line.contains("cold_samples=[110.00,120.00,125.50,140.00,150.00]"),
+            "{line}"
+        );
+
+        let full = r#"{"amfi_warmup_ms":1.0,"cold_p50_ms":2.0,"cold_p95_ms":3.0,"cold_min_ms":1.5,"cold_samples_ms":[1.5,2.0,3.0],"idle_rss_kib":4,"health_p50_ms":0.1,"health_p95_ms":0.2,"snapshot_p50_ms":0.3,"snapshot_p95_ms":0.4}"#;
+        let parsed: ServerMeasurements = serde_json::from_str(full).expect("parse");
+        assert_eq!(parsed.cold_samples_ms, vec![1.5, 2.0, 3.0]);
+        assert_eq!(parsed.cold_min_ms, 1.5);
+        let without = full.replace(r#""cold_samples_ms":[1.5,2.0,3.0],"#, "");
+        assert!(serde_json::from_str::<ServerMeasurements>(&without).is_err());
     }
 
     #[test]
