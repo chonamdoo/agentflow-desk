@@ -733,6 +733,22 @@ fn path_is_within_root(target: &Path, root: &Path, base_cwd: &Path) -> bool {
     resolved == canon_root || resolved.starts_with(&canon_root)
 }
 
+fn lexically_normalized(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn path_has_protected_component(target: &Path, base_cwd: &Path) -> bool {
     let touches_protected = |path: &Path, root: &Path| {
         path.strip_prefix(root).is_ok_and(|rel| {
@@ -749,11 +765,11 @@ fn path_has_protected_component(target: &Path, base_cwd: &Path) -> bool {
             })
         })
     };
-    let literal = if target.is_absolute() {
+    let literal = lexically_normalized(&if target.is_absolute() {
         target.to_path_buf()
     } else {
         base_cwd.join(target)
-    };
+    });
     let canon_base = std::fs::canonicalize(base_cwd).ok();
     if touches_protected(&literal, base_cwd)
         || canon_base
@@ -7423,6 +7439,12 @@ done
             outcome(&real, &real.join("src/app.rs")),
             "allow",
             "ordinary file stays writable"
+        );
+        std::fs::create_dir_all(root.join("other")).expect("other");
+        assert_eq!(
+            outcome(&real, &root.join("other/../real_ws/.git/hooks/pre-commit")),
+            "reject",
+            "dot-dot detour must not hide a protected name behind a .git symlink"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

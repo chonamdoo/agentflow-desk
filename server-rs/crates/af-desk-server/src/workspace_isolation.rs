@@ -320,8 +320,12 @@ fn probe_entry(dir: &Path, name: &str) -> EntryProbe {
 }
 
 fn classify_cwd_path(cwd: &Path) -> BotCwdKind {
+    classify_cwd_path_with(cwd, probe_entry)
+}
+
+fn classify_cwd_path_with(cwd: &Path, probe: impl Fn(&Path, &str) -> EntryProbe) -> BotCwdKind {
     let mut kind = BotCwdKind::Isolated;
-    match probe_entry(cwd, AGENT_FLOW_ENTRY_NAME) {
+    match probe(cwd, AGENT_FLOW_ENTRY_NAME) {
         EntryProbe::Present => return BotCwdKind::RepoTree,
         EntryProbe::Unreadable => kind = BotCwdKind::Unverified,
         EntryProbe::Absent => {}
@@ -330,7 +334,7 @@ fn classify_cwd_path(cwd: &Path) -> BotCwdKind {
         if ancestor.as_os_str().is_empty() {
             continue;
         }
-        match probe_entry(ancestor, GIT_ENTRY_NAME) {
+        match probe(ancestor, GIT_ENTRY_NAME) {
             EntryProbe::Absent => {}
             EntryProbe::Unreadable => kind = BotCwdKind::Unverified,
             EntryProbe::Present if has_git_worktree_marker(ancestor) => {
@@ -1113,6 +1117,37 @@ mod tests {
             BotCwdKind::RepoTree
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn classify_bot_cwd_closes_when_only_the_agent_flow_probe_errors() {
+        let base = kind_fixture("agent-flow-probe-errors");
+        let plain = base.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        let agent_flow_probe_errors = |dir: &Path, name: &str| match name {
+            AGENT_FLOW_ENTRY_NAME => EntryProbe::Unreadable,
+            _ => probe_entry(dir, name),
+        };
+        assert_eq!(
+            classify_cwd_path_with(&plain, agent_flow_probe_errors),
+            BotCwdKind::Unverified
+        );
+    }
+
+    #[test]
+    fn classify_bot_cwd_closes_when_only_an_ancestor_git_probe_errors() {
+        let base = kind_fixture("probe-errors");
+        let plain = base.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        let git_probe_errors = |dir: &Path, name: &str| match name {
+            GIT_ENTRY_NAME => EntryProbe::Unreadable,
+            _ => probe_entry(dir, name),
+        };
+        assert_eq!(
+            classify_cwd_path_with(&plain, git_probe_errors),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(classify_cwd_path(&plain), BotCwdKind::Isolated);
     }
 
     #[test]

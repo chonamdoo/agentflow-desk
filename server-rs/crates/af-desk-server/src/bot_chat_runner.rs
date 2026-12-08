@@ -1038,7 +1038,8 @@ pub enum BotChatOrigin {
 impl BotChatOrigin {
     pub(crate) fn executed_cwd_kind(&self, cwd: &Path) -> BotCwdKind {
         match self {
-            Self::Session { cwd_kind, .. } => *cwd_kind,
+            Self::Session { cwd_kind, .. } if cwd.is_dir() => *cwd_kind,
+            Self::Session { .. } => BotCwdKind::Unverified,
             Self::Direct | Self::Routine => classify_executed_cwd(cwd),
         }
     }
@@ -7033,6 +7034,29 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn session_origin_executed_cwd_kind_closes_when_the_carried_cwd_vanished() {
+        let dir = std::env::temp_dir().join(format!("af-session-kind-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let origin = BotChatOrigin::Session {
+            session_id: "s".to_string(),
+            project_id: None,
+            thread_id: "t".to_string(),
+            turn_id: "tr".to_string(),
+            cwd: dir.clone(),
+            cwd_kind: BotCwdKind::Isolated,
+            project_read_dir: None,
+            is_bound_project: false,
+            session_permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
+            plan_mode: false,
+            context: None,
+            parent_invocation_id: "p".to_string(),
+        };
+        assert_eq!(origin.executed_cwd_kind(&dir), BotCwdKind::Isolated);
+        std::fs::remove_dir_all(&dir).expect("remove");
+        assert_eq!(origin.executed_cwd_kind(&dir), BotCwdKind::Unverified);
+    }
 
     #[test]
     fn rewritten_prompt_prioritizes_nonempty_tags_then_the_last_complete_fence() {

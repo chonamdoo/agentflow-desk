@@ -393,8 +393,8 @@ for shell_bin in bash /bin/bash; do
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --lib -- resolved_permission_for_bot_turn --list" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --lib -- classify_bot_cwd --list" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --lib -- classify_executed_cwd --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --lib -- classify_executed_cwd --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --lib -- classify_executed_cwd --list" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --lib -- repo_cwd --list" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --lib -- turn_failover_history --list" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --lib -- ensure_provider_supports_permission --list" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --lib -- bot_workspace_write --list" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test provider_conformance --test agy_ro_failclosed_e2e --test bot_resume_reseed_e2e --test bot_write_scope_e2e --test af_delegation_and_room_reply_target_e2e" \
