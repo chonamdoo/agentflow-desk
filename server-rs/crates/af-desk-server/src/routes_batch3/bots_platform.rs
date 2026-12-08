@@ -41,8 +41,8 @@ use crate::bot_chat_runner::{
 };
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::delegation::{
-    AfDelegationOutcome, AfDelegationParams, DelegationOrigin, abort_af_delegation_best_effort,
-    start_af_delegation,
+    AfDelegationApprovalBinding, AfDelegationOutcome, AfDelegationParams, DelegationOrigin,
+    abort_af_delegation_best_effort, start_af_delegation,
 };
 use crate::room_runner::{
     RoomReplyTarget, RoomRunRequest, RoomRunnerRuntime, cancel_active_room_run,
@@ -1943,6 +1943,46 @@ fn parse_room_reply_target(body: &Value) -> Result<RoomReplyTarget, (&'static st
     }
 }
 
+fn parse_delegation_approval_binding(
+    body: &Value,
+    actor: &str,
+) -> Result<Option<AfDelegationApprovalBinding>, &'static str> {
+    let Some(approval_id) = body
+        .get("approvalId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let field = |key: &str| {
+        body.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let (Some(run_id), Some(step_id)) = (field("runId"), field("stepId")) else {
+        return Err("approvalId requires runId and stepId");
+    };
+    let step_ok = step_id.len() <= 64
+        && step_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !step_ok {
+        return Err("stepId must match ^[A-Za-z0-9_-]{1,64}$");
+    }
+    Ok(Some(AfDelegationApprovalBinding {
+        approval_id: approval_id.to_string(),
+        actor: if actor.trim().is_empty() {
+            "local-human".to_string()
+        } else {
+            actor.to_string()
+        },
+        run_id: run_id.to_string(),
+        step_id: step_id.to_string(),
+    }))
+}
+
 fn delegation_outcome_to_http_payload(outcome: AfDelegationOutcome) -> Value {
     match outcome {
         AfDelegationOutcome::Delegated {
@@ -2212,6 +2252,10 @@ async fn handle_room_delegate_af(
         });
     let slug = safe_artifact_slug(&title, "room-delegation");
     let branch_name = safe_branch_name(body.get("branchName").and_then(Value::as_str), &slug);
+    let approval_binding = match parse_delegation_approval_binding(body, ctx.actor) {
+        Ok(binding) => binding,
+        Err(msg) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_request", msg),
+    };
     let outcome = start_af_delegation(
         ctx.db,
         ctx.realtime,
@@ -2247,6 +2291,7 @@ async fn handle_room_delegate_af(
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             taint: room_tainted,
+            approval_binding,
         },
         ctx.state.subscribe_shutdown(),
     )
@@ -3335,6 +3380,7 @@ async fn handle_room_card_commit(
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                     taint: room_tainted,
+                    approval_binding: None,
                 },
                 ctx.state.subscribe_shutdown(),
             )
@@ -4687,6 +4733,12 @@ async fn handle_bot_subroute(
             });
         let slug = safe_artifact_slug(&title, "bot-delegation");
         let branch_name = safe_branch_name(body.get("branchName").and_then(Value::as_str), &slug);
+        let approval_binding = match parse_delegation_approval_binding(&body, ctx.actor) {
+            Ok(binding) => binding,
+            Err(msg) => {
+                return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", msg));
+            }
+        };
         let outcome = start_af_delegation(
             ctx.db,
             ctx.realtime,
@@ -4721,6 +4773,7 @@ async fn handle_bot_subroute(
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 taint: false,
+                approval_binding,
             },
             ctx.state.subscribe_shutdown(),
         )

@@ -4,11 +4,18 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use af_desk_db::DeskDb;
 use af_desk_db::rooms::RoomActionProposalInsert;
+use af_desk_db::{CreateAfDelegationInput, DeskDb};
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::event_hub::Batch4State;
+use af_desk_server::features::af_cli::delegation::{
+    AfDelegationApprovalBinding, AfDelegationOutcome, AfDelegationParams, AfDelegationPollContext,
+    DelegationOrigin, poll_af_delegation_until_terminal, resume_active_af_delegations_on_boot,
+    start_af_delegation,
+};
 use af_desk_server::server::{RunningServer, spawn_server};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -16,6 +23,8 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
+use uuid::Uuid;
 
 const TOKEN: &str = "phase2a-e2e-token-0123456789abcdef";
 
@@ -1619,4 +1628,769 @@ esac
         .await;
     assert_eq!(st_del_arch, StatusCode::CONFLICT, "{del_arch_err}");
     assert_eq!(del_arch_err["error"]["code"], "room_archived");
+}
+
+const SUBMIT_AF_RUN: &str = "af-run-wp11";
+const SUBMIT_BOT: &str = "bot-wp11";
+const SUBMIT_PROJECT: &str = "proj-wp11";
+
+fn expected_request_id(run_id: &str, step_id: &str) -> String {
+    let namespace = Uuid::parse_str(af_protocol::AF_DELEGATION_REQUEST_ID_NAMESPACE)
+        .expect("namespace is a uuid");
+    Uuid::new_v5(&namespace, format!("{run_id}:{step_id}").as_bytes()).to_string()
+}
+
+fn read_lines(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(ToString::to_string)
+        .collect()
+}
+
+async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !ready() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+struct SubmitRig {
+    root: PathBuf,
+    data_dir: PathBuf,
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+    start_log: PathBuf,
+    cmd_log: PathBuf,
+    pid_log: PathBuf,
+}
+
+impl SubmitRig {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("af-wp11-{}", Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+        fs::create_dir_all(&repo_dir).expect("create repo dir");
+        let git_ok = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git init");
+        assert!(git_ok.success());
+        let db = Arc::new(
+            DeskDb::open(
+                &data_dir.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db"),
+        );
+        db.create_project(&json!({
+            "id": SUBMIT_PROJECT,
+            "name": "WP11 Repo",
+            "path": repo_dir.display().to_string(),
+            "defaultBranch": "main"
+        }))
+        .expect("create project");
+        db.create_bot(&json!({
+            "botId": SUBMIT_BOT,
+            "slug": "wp11",
+            "displayName": "위임 봇",
+            "role": "coding",
+            "agentHarness": "codex"
+        }))
+        .expect("create bot");
+        let rig = Self {
+            start_log: root.join("start.log"),
+            cmd_log: root.join("cmd.log"),
+            pid_log: root.join("pids.log"),
+            root,
+            data_dir,
+            db,
+            realtime: Arc::new(Batch4State::default()),
+        };
+        rig.install_fake_af();
+        rig
+    }
+
+    fn flag(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn install_fake_af(&self) {
+        let root = self.root.display();
+        let body = format!(
+            r#"#!/bin/sh
+set -eu
+cmd="${{1:-}}"
+printf '%s\n' "$cmd" >> "{cmd_log}"
+case "$cmd" in
+  host)
+    if [ -f "{root}/host-unavailable" ]; then
+      exit 1
+    fi
+    printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d'
+    exit 0
+    ;;
+  state-root)
+    exit 1
+    ;;
+  start)
+    rid=""
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "--request-id" ]; then
+        rid="$a"
+      fi
+      prev="$a"
+    done
+    printf '%s\n' "$rid" >> "{start_log}"
+    if [ -f "{root}/refuse" ]; then
+      cat "{root}/refuse" >&2
+      exit 3
+    fi
+    if [ -f "{root}/hang-first" ] && ! grep -qx "$rid" "{root}/seen" 2>/dev/null; then
+      printf '%s\n' "$rid" >> "{root}/seen"
+      echo "$$" >> "{pid_log}"
+      exec sleep 20
+    fi
+    printf '%s\n' '{{"run":"{run}","branch":"af/wp11","worktree":"{root}/wt"}}'
+    exit 0
+    ;;
+  status)
+    if [ -f "{root}/status-failed" ]; then
+      printf '%s\n' '{{"schema":"af-board/1","runs":[{{"run":"{run}","desired":"failed","card_state":"FAILED","reason":"boom"}}]}}'
+    else
+      printf '%s\n' '{{"schema":"af-board/1","runs":[{{"run":"{run}","desired":"live","card_state":"RUNNING","waiting_on":"none"}}]}}'
+    fi
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+            cmd_log = self.cmd_log.display(),
+            start_log = self.start_log.display(),
+            pid_log = self.pid_log.display(),
+            run = SUBMIT_AF_RUN,
+        );
+        let af_bin = self.root.join(format!("fake-af-{}.sh", Uuid::new_v4()));
+        fs::write(&af_bin, body).expect("write fake af");
+        fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+        fs::write(
+            self.data_dir.join("tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": af_bin.display().to_string() } }).to_string(),
+        )
+        .expect("write tools.lock.json");
+    }
+
+    fn bot_params(&self) -> AfDelegationParams {
+        self.params(DelegationOrigin::Bot {
+            bot_id: SUBMIT_BOT.to_string(),
+            conversation_id: None,
+        })
+    }
+
+    fn room_params(&self) -> AfDelegationParams {
+        self.params(DelegationOrigin::Room {
+            room_id: "room-wp11".to_string(),
+            card_id: None,
+            bot_id: SUBMIT_BOT.to_string(),
+        })
+    }
+
+    fn params(&self, origin: DelegationOrigin) -> AfDelegationParams {
+        AfDelegationParams {
+            origin,
+            project: Some(self.db.get_project(SUBMIT_PROJECT).expect("project")),
+            title: "wp11".to_string(),
+            task: "Implement the wp11 feature".to_string(),
+            branch_name: "af/wp11".to_string(),
+            provider: None,
+            composition: None,
+            model: None,
+            effort: None,
+            managed: false,
+            taint: false,
+            approval_binding: None,
+        }
+    }
+
+    async fn submit(&self, params: AfDelegationParams) -> AfDelegationOutcome {
+        let (tx, rx) = watch::channel(false);
+        let outcome =
+            start_af_delegation(&self.db, &self.realtime, &self.data_dir, params, Some(rx)).await;
+        let _ = tx.send(true);
+        outcome
+    }
+
+    async fn crash_after_af_start(&self, params: AfDelegationParams) {
+        fs::write(self.flag("hang-first"), "").expect("write hang flag");
+        let db = Arc::clone(&self.db);
+        let realtime = Arc::clone(&self.realtime);
+        let data_dir = self.data_dir.clone();
+        let attempt = tokio::spawn(async move {
+            start_af_delegation(&db, &realtime, &data_dir, params, None).await
+        });
+        let start_log = self.start_log.clone();
+        wait_until("first af start", || !read_lines(&start_log).is_empty()).await;
+        attempt.abort();
+        let _ = attempt.await;
+        fs::remove_file(self.flag("hang-first")).expect("remove hang flag");
+    }
+
+    fn restart(&self) -> watch::Sender<bool> {
+        let (tx, rx) = watch::channel(false);
+        resume_active_af_delegations_on_boot(
+            Arc::clone(&self.db),
+            Arc::clone(&self.realtime),
+            self.data_dir.clone(),
+            Some(rx),
+        );
+        tx
+    }
+
+    fn delegations(&self) -> Vec<af_desk_db::AfDelegationRecord> {
+        self.db
+            .list_af_delegations(Some(SUBMIT_PROJECT), None)
+            .expect("list delegations")
+    }
+
+    fn only_delegation(&self) -> af_desk_db::AfDelegationRecord {
+        let mut rows = self.delegations();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        rows.remove(0)
+    }
+
+    async fn wait_status(
+        &self,
+        delegation_id: &str,
+        status: &str,
+    ) -> af_desk_db::AfDelegationRecord {
+        let db = Arc::clone(&self.db);
+        let id = delegation_id.to_string();
+        let want = status.to_string();
+        wait_until(&format!("delegation {status}"), || {
+            db.get_af_delegation(&id).expect("read").status == want
+        })
+        .await;
+        self.db.get_af_delegation(delegation_id).expect("read")
+    }
+
+    async fn wait_leaves_pending(&self, delegation_id: &str) -> af_desk_db::AfDelegationRecord {
+        let db = Arc::clone(&self.db);
+        let id = delegation_id.to_string();
+        wait_until("delegation to leave PENDING", || {
+            db.get_af_delegation(&id).expect("read").status != "PENDING"
+        })
+        .await;
+        self.db.get_af_delegation(delegation_id).expect("read")
+    }
+
+    fn set_flag_without_epoch(&self, key: &str, value: &str) {
+        let key = key.to_string();
+        let value = value.to_string();
+        self.db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, 0) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [&key, &value],
+                )
+                .map_err(af_desk_db::DbError::from)
+            })
+            .expect("set flag");
+    }
+
+    fn approval_status(&self, approval_id: &str) -> String {
+        let id = approval_id.to_string();
+        self.db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                    [&id],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(af_desk_db::DbError::from)
+            })
+            .expect("approval status")
+    }
+
+    fn create_approval(&self, run_id: &str, step_id: &str) -> String {
+        self.db
+            .create_bot_approval(SUBMIT_BOT, run_id, step_id, "af_delegate", None)
+            .expect("create approval")["approvalId"]
+            .as_str()
+            .expect("approvalId")
+            .to_string()
+    }
+
+    fn seed_unsubmitted_delegation(&self, step_id: &str) -> af_desk_db::AfDelegationRecord {
+        let run_id = format!("bot:{SUBMIT_BOT}:{step_id}");
+        self.db
+            .submit_af_delegation(
+                &CreateAfDelegationInput {
+                    delegation_id: None,
+                    request_id: Uuid::new_v4().to_string(),
+                    bot_id: SUBMIT_BOT.to_string(),
+                    run_id,
+                    step_id: step_id.to_string(),
+                    repo_id: SUBMIT_PROJECT.to_string(),
+                    task: "Implement the wp11 feature".to_string(),
+                    taint: false,
+                    af_run_id: None,
+                    status: af_desk_db::AF_DELEGATION_STATUS_PENDING.to_string(),
+                    receipt_json: Some(json!({
+                        "originKind": "bot",
+                        "originBotId": SUBMIT_BOT,
+                    })),
+                },
+                &json!({ "startBody": {
+                    "project": SUBMIT_PROJECT,
+                    "requestId": "replaced-on-resubmit",
+                    "origin": format!("bot:{step_id}"),
+                    "title": "wp11",
+                    "task": "Implement the wp11 feature",
+                    "managed": false,
+                }}),
+                None,
+            )
+            .expect("seed unsubmitted delegation")
+    }
+}
+
+impl Drop for SubmitRig {
+    fn drop(&mut self) {
+        for pid in read_lines(&self.pid_log) {
+            let _ = Command::new("kill")
+                .arg(pid)
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn reason_code(rec: &af_desk_db::AfDelegationRecord) -> String {
+    rec.receipt_json
+        .as_ref()
+        .and_then(|r| r["fallbackReasonCode"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+async fn assert_request_id_is_stable_across_crash_and_resubmit(
+    rig: &SubmitRig,
+    params: AfDelegationParams,
+) {
+    rig.crash_after_af_start(params).await;
+    let persisted = rig.only_delegation();
+    assert_eq!(persisted.status, "PENDING");
+    assert_eq!(
+        persisted.request_id,
+        expected_request_id(&persisted.run_id, &persisted.step_id)
+    );
+    assert!(
+        !persisted.run_id.contains(&persisted.request_id)
+            && !persisted.step_id.contains(&persisted.request_id),
+        "run key and step id must not be built from the request id: {persisted:?}"
+    );
+    let state = rig
+        .db
+        .get_af_delegation_submit_state(&persisted.delegation_id)
+        .expect("submit state");
+    assert!(state.start_attempted);
+    assert_eq!(
+        read_lines(&rig.start_log),
+        vec![persisted.request_id.clone()]
+    );
+
+    let stop = rig.restart();
+    let running = rig.wait_status(&persisted.delegation_id, "RUNNING").await;
+    let _ = stop.send(true);
+    assert_eq!(running.request_id, persisted.request_id);
+    assert_eq!(
+        read_lines(&rig.start_log),
+        vec![persisted.request_id.clone(), persisted.request_id.clone()],
+        "resubmit must reuse the persisted request id"
+    );
+}
+
+#[tokio::test]
+async fn submit_request_id_is_stable_across_crash_and_resubmit_for_bot_origin() {
+    let rig = SubmitRig::new();
+    assert_request_id_is_stable_across_crash_and_resubmit(&rig, rig.bot_params()).await;
+}
+
+#[tokio::test]
+async fn submit_request_id_is_stable_across_crash_and_resubmit_for_cardless_room_delegation() {
+    let rig = SubmitRig::new();
+    assert_request_id_is_stable_across_crash_and_resubmit(&rig, rig.room_params()).await;
+}
+
+#[tokio::test]
+async fn resubmit_is_blocked_while_estop_flag_is_on_even_if_epoch_is_unchanged() {
+    let rig = SubmitRig::new();
+    let seeded = rig.seed_unsubmitted_delegation("step-e1");
+    rig.set_flag_without_epoch("estop", "true");
+
+    let stop = rig.restart();
+    let failed = rig.wait_leaves_pending(&seeded.delegation_id).await;
+    let _ = stop.send(true);
+
+    assert_eq!(failed.status, "FAILED", "{failed:?}");
+    assert_eq!(reason_code(&failed), "estop");
+    assert!(read_lines(&rig.start_log).is_empty());
+}
+
+#[tokio::test]
+async fn resubmit_is_blocked_when_estop_was_raised_and_cleared_after_persist() {
+    let rig = SubmitRig::new();
+    let seeded = rig.seed_unsubmitted_delegation("step-e3");
+    rig.db.set_estop(true).expect("estop on");
+    rig.db.set_estop(false).expect("estop off");
+
+    let stop = rig.restart();
+    let failed = rig.wait_leaves_pending(&seeded.delegation_id).await;
+    let _ = stop.send(true);
+
+    assert_eq!(failed.status, "FAILED", "{failed:?}");
+    assert_eq!(reason_code(&failed), "estop");
+    assert!(
+        read_lines(&rig.start_log).is_empty(),
+        "af start must not be called after an estop epoch change"
+    );
+}
+
+#[tokio::test]
+async fn failure_after_start_marker_reports_unknown_not_a_never_called_reason() {
+    let rig = SubmitRig::new();
+    rig.crash_after_af_start(rig.bot_params()).await;
+    let persisted = rig.only_delegation();
+    rig.db.set_estop(true).expect("estop on");
+    rig.db.set_estop(false).expect("estop off");
+
+    let stop = rig.restart();
+    let failed = rig.wait_leaves_pending(&persisted.delegation_id).await;
+    let _ = stop.send(true);
+
+    assert_eq!(failed.status, "FAILED", "{failed:?}");
+    assert_eq!(reason_code(&failed), "unknown");
+    assert_eq!(read_lines(&rig.start_log).len(), 1);
+}
+
+#[tokio::test]
+async fn refused_start_fails_the_delegation_and_a_refused_resubmit_reports_unknown() {
+    for refusal in ["busy", "on_hold", "queued"] {
+        let rig = SubmitRig::new();
+        fs::write(rig.flag("refuse"), refusal).expect("write refusal");
+        let outcome = rig.submit(rig.bot_params()).await;
+        let AfDelegationOutcome::FallbackPrefill {
+            fallback_reason_code,
+            ..
+        } = outcome
+        else {
+            panic!("refusal {refusal} must not delegate");
+        };
+        assert_eq!(fallback_reason_code, "af_start_declined", "{refusal}");
+        let first = rig.only_delegation();
+        assert_eq!(first.status, "FAILED");
+        assert_eq!(reason_code(&first), "af_start_declined");
+        drop(rig);
+
+        let rig = SubmitRig::new();
+        rig.crash_after_af_start(rig.bot_params()).await;
+        let persisted = rig.only_delegation();
+        fs::write(rig.flag("refuse"), refusal).expect("write refusal");
+        let stop = rig.restart();
+        let failed = rig.wait_leaves_pending(&persisted.delegation_id).await;
+        let _ = stop.send(true);
+        assert_eq!(failed.status, "FAILED", "{failed:?}");
+        assert_eq!(reason_code(&failed), "unknown", "{refusal}");
+        assert_eq!(read_lines(&rig.start_log).len(), 2, "{refusal}");
+    }
+}
+
+#[tokio::test]
+async fn missing_host_id_never_calls_af_start() {
+    let rig = SubmitRig::new();
+    fs::write(rig.flag("host-unavailable"), "").expect("write flag");
+
+    let outcome = rig.submit(rig.bot_params()).await;
+
+    let AfDelegationOutcome::FallbackPrefill {
+        fallback_reason_code,
+        ..
+    } = outcome
+    else {
+        panic!("a missing host id must not delegate");
+    };
+    assert_eq!(fallback_reason_code, "host_id_unavailable");
+    assert_eq!(reason_code(&rig.only_delegation()), "host_id_unavailable");
+    assert!(read_lines(&rig.start_log).is_empty());
+}
+
+#[tokio::test]
+async fn approval_is_consumed_once_and_only_for_its_own_run_and_step() {
+    let rig = SubmitRig::new();
+
+    let own = rig.create_approval("run-own", "step-own");
+    let mut params = rig.bot_params();
+    params.approval_binding = Some(AfDelegationApprovalBinding {
+        approval_id: own.clone(),
+        actor: "local-human".to_string(),
+        run_id: "run-own".to_string(),
+        step_id: "step-own".to_string(),
+    });
+    let AfDelegationOutcome::Delegated { request_id, .. } = rig.submit(params).await else {
+        panic!("a bound approval must delegate");
+    };
+    assert_eq!(request_id, expected_request_id("run-own", "step-own"));
+    assert_eq!(rig.approval_status(&own), "consumed");
+    assert_eq!(read_lines(&rig.start_log), vec![request_id.clone()]);
+
+    let other = rig.create_approval("run-other", "step-other");
+    let mut stolen = rig.bot_params();
+    stolen.approval_binding = Some(AfDelegationApprovalBinding {
+        approval_id: other.clone(),
+        actor: "local-human".to_string(),
+        run_id: "run-new".to_string(),
+        step_id: "step-new".to_string(),
+    });
+    let AfDelegationOutcome::FallbackPrefill {
+        fallback_reason_code,
+        ..
+    } = rig.submit(stolen).await
+    else {
+        panic!("an approval bound to another delegation must not submit");
+    };
+    assert_eq!(fallback_reason_code, "approval_binding_mismatch");
+    assert_eq!(rig.approval_status(&other), "denied");
+    assert_eq!(read_lines(&rig.start_log), vec![request_id.clone()]);
+    assert!(rig.delegations().iter().all(|d| d.run_id != "run-new"));
+
+    let mut replay = rig.bot_params();
+    replay.approval_binding = Some(AfDelegationApprovalBinding {
+        approval_id: own,
+        actor: "local-human".to_string(),
+        run_id: "run-own".to_string(),
+        step_id: "step-own".to_string(),
+    });
+    let AfDelegationOutcome::FallbackPrefill {
+        fallback_reason_code,
+        ..
+    } = rig.submit(replay).await
+    else {
+        panic!("a consumed approval must not submit again");
+    };
+    assert_eq!(
+        fallback_reason_code,
+        "approval_already_consumed_or_mismatched"
+    );
+    assert_eq!(read_lines(&rig.start_log), vec![request_id]);
+    assert_eq!(rig.delegations().len(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_submissions_with_one_approval_start_af_once() {
+    let rig = SubmitRig::new();
+    let approval = rig.create_approval("run-race", "step-race");
+    let bound = |rig: &SubmitRig| {
+        let mut params = rig.bot_params();
+        params.approval_binding = Some(AfDelegationApprovalBinding {
+            approval_id: approval.clone(),
+            actor: "local-human".to_string(),
+            run_id: "run-race".to_string(),
+            step_id: "step-race".to_string(),
+        });
+        params
+    };
+
+    let (first, second) = tokio::join!(rig.submit(bound(&rig)), rig.submit(bound(&rig)));
+
+    let delegated = [&first, &second]
+        .iter()
+        .filter(|o| matches!(o, AfDelegationOutcome::Delegated { .. }))
+        .count();
+    assert_eq!(delegated, 1);
+    assert_eq!(read_lines(&rig.start_log).len(), 1);
+    assert_eq!(rig.delegations().len(), 1);
+    assert_eq!(rig.approval_status(&approval), "consumed");
+}
+
+#[tokio::test]
+async fn approval_consumption_and_delegation_row_commit_in_one_transaction() {
+    let rig = SubmitRig::new();
+    let approval = rig.create_approval("run-atomic", "step-atomic");
+    rig.db
+        .create_af_delegation(&CreateAfDelegationInput {
+            delegation_id: None,
+            request_id: expected_request_id("run-atomic", "step-atomic"),
+            bot_id: SUBMIT_BOT.to_string(),
+            run_id: "run-blocker".to_string(),
+            step_id: "step-blocker".to_string(),
+            repo_id: SUBMIT_PROJECT.to_string(),
+            task: "occupies the request id".to_string(),
+            taint: false,
+            af_run_id: None,
+            status: af_desk_db::AF_DELEGATION_STATUS_FAILED.to_string(),
+            receipt_json: None,
+        })
+        .expect("seed colliding row");
+    let mut params = rig.bot_params();
+    params.approval_binding = Some(AfDelegationApprovalBinding {
+        approval_id: approval.clone(),
+        actor: "local-human".to_string(),
+        run_id: "run-atomic".to_string(),
+        step_id: "step-atomic".to_string(),
+    });
+
+    let AfDelegationOutcome::FallbackPrefill {
+        fallback_reason_code,
+        ..
+    } = rig.submit(params).await
+    else {
+        panic!("a colliding request id must not delegate");
+    };
+
+    assert_eq!(fallback_reason_code, "delegation_persist_failed");
+    assert_eq!(rig.approval_status(&approval), "pending");
+    assert!(read_lines(&rig.start_log).is_empty());
+}
+
+#[tokio::test]
+async fn estop_pauses_the_poller_and_never_aborts_the_af_run() {
+    let rig = SubmitRig::new();
+    let AfDelegationOutcome::Delegated {
+        delegation_id,
+        af_run_id,
+        request_id,
+        project_id,
+        project_name,
+        project_path,
+        ..
+    } = rig.submit(rig.bot_params()).await
+    else {
+        panic!("delegation must start");
+    };
+    let status_calls = |rig: &SubmitRig| {
+        read_lines(&rig.cmd_log)
+            .iter()
+            .filter(|c| c.as_str() == "status")
+            .count()
+    };
+    rig.db.set_estop(true).expect("estop on");
+    fs::write(rig.flag("status-failed"), "").expect("write flag");
+    let before = status_calls(&rig);
+
+    let (stop, rx) = watch::channel(false);
+    let poller = tokio::spawn(poll_af_delegation_until_terminal(
+        AfDelegationPollContext {
+            db: Arc::clone(&rig.db),
+            realtime: Arc::clone(&rig.realtime),
+            data_dir: rig.data_dir.clone(),
+            project_id,
+            project_name,
+            project_path,
+            delegation_id: delegation_id.clone(),
+            request_id,
+            af_run_id,
+            initial_status: "RUNNING".to_string(),
+            initial_branch: None,
+            initial_worktree: None,
+            origin: DelegationOrigin::Bot {
+                bot_id: SUBMIT_BOT.to_string(),
+                conversation_id: None,
+            },
+            shutdown_rx: Some(rx),
+        },
+        Duration::from_millis(40),
+        Duration::from_secs(60),
+    ));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert_eq!(
+        rig.db
+            .get_af_delegation(&delegation_id)
+            .expect("read")
+            .status,
+        "RUNNING"
+    );
+    assert_eq!(status_calls(&rig), before, "no af call while estop is on");
+
+    rig.db.set_estop(false).expect("estop off");
+    rig.wait_status(&delegation_id, "FAILED").await;
+    let _ = stop.send(true);
+    let _ = poller.await;
+    assert!(
+        !read_lines(&rig.cmd_log).iter().any(|c| c == "abort"),
+        "estop must not abort the af run"
+    );
+}
+
+#[tokio::test]
+async fn boot_resume_defers_terminal_decisions_while_estop_is_on() {
+    let rig = SubmitRig::new();
+    let gone_dir = rig.root.join("gone-repo");
+    fs::create_dir_all(&gone_dir).expect("create gone dir");
+    rig.db
+        .create_project(&json!({
+            "id": "proj-gone",
+            "name": "Gone Repo",
+            "path": gone_dir.display().to_string(),
+            "defaultBranch": "main"
+        }))
+        .expect("create gone project");
+    fs::remove_dir_all(&gone_dir).expect("remove gone dir");
+    let orphaned_run = rig
+        .db
+        .create_af_delegation(&CreateAfDelegationInput {
+            delegation_id: None,
+            request_id: Uuid::new_v4().to_string(),
+            bot_id: SUBMIT_BOT.to_string(),
+            run_id: "bot:bot-wp11:step-gone".to_string(),
+            step_id: "step-gone".to_string(),
+            repo_id: "proj-gone".to_string(),
+            task: "path vanished".to_string(),
+            taint: false,
+            af_run_id: Some("af-run-gone".to_string()),
+            status: af_desk_db::AF_DELEGATION_STATUS_RUNNING.to_string(),
+            receipt_json: Some(json!({ "originKind": "bot", "originBotId": SUBMIT_BOT })),
+        })
+        .expect("seed running row");
+    let legacy_pending = rig
+        .db
+        .create_af_delegation(&CreateAfDelegationInput {
+            delegation_id: None,
+            request_id: Uuid::new_v4().to_string(),
+            bot_id: SUBMIT_BOT.to_string(),
+            run_id: "bot:bot-wp11:step-legacy".to_string(),
+            step_id: "step-legacy".to_string(),
+            repo_id: SUBMIT_PROJECT.to_string(),
+            task: "legacy pending".to_string(),
+            taint: false,
+            af_run_id: None,
+            status: af_desk_db::AF_DELEGATION_STATUS_PENDING.to_string(),
+            receipt_json: Some(json!({ "originKind": "bot", "originBotId": SUBMIT_BOT })),
+        })
+        .expect("seed legacy pending row");
+    rig.db.set_estop(true).expect("estop on");
+
+    let stop = rig.restart();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for id in [&orphaned_run.delegation_id, &legacy_pending.delegation_id] {
+        let status = rig.db.get_af_delegation(id).expect("read").status;
+        assert!(
+            status == "RUNNING" || status == "PENDING",
+            "boot resume changed {id} to {status} while estop is on"
+        );
+    }
+
+    rig.db.set_estop(false).expect("estop off");
+    rig.wait_status(&orphaned_run.delegation_id, "FAILED").await;
+    rig.wait_status(&legacy_pending.delegation_id, "FAILED")
+        .await;
+    let _ = stop.send(true);
 }

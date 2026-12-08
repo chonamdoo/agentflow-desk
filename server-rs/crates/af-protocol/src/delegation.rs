@@ -1,0 +1,1 @@
+pub const AF_DELEGATION_REQUEST_ID_NAMESPACE: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";

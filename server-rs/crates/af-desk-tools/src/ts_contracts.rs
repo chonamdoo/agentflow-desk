@@ -10,6 +10,7 @@ use af_protocol::capabilities::{
     CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId, CapabilityState,
     CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
 };
+use af_protocol::delegation::AF_DELEGATION_REQUEST_ID_NAMESPACE;
 use af_protocol::host_mode::{
     HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse,
 };
@@ -247,6 +248,10 @@ pub fn build_default_registry() -> ContractRegistry {
     for (name, val) in uint_consts {
         r.register_const(name, ConstValue::UInt(val));
     }
+    r.register_const(
+        "AF_DELEGATION_REQUEST_ID_NAMESPACE",
+        ConstValue::Str(AF_DELEGATION_REQUEST_ID_NAMESPACE),
+    );
     r.register_const(
         "CAPABILITY_UNAVAILABLE_CODE",
         ConstValue::Str(CAPABILITY_UNAVAILABLE_CODE),

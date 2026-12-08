@@ -4,9 +4,8 @@ use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::types::BotMessagePhase;
-use crate::write::{
-    append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx,
-};
+use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
+use crate::write_bots::{ConsumeBotApprovalInput, estop_epoch_on_conn, is_estop_on_conn};
 
 pub const AF_DELEGATION_STATUS_PENDING: &str = "PENDING";
 pub const AF_DELEGATION_STATUS_SUBMITTED: &str = "SUBMITTED";
@@ -49,6 +48,19 @@ pub struct CreateAfDelegationInput {
     pub af_run_id: Option<String>,
     pub status: String,
     pub receipt_json: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AfDelegationApprovalConsume {
+    pub approval_id: String,
+    pub actor: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AfDelegationSubmitState {
+    pub estop_epoch: Option<i64>,
+    pub start_attempted: bool,
+    pub submit_json: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -144,10 +156,53 @@ fn load_af_delegation_by_id(
     })
 }
 
+fn load_submit_state(
+    conn: &rusqlite::Connection,
+    delegation_id: &str,
+) -> Result<AfDelegationSubmitState, DbError> {
+    let (estop_epoch, attempted, submit_raw): (Option<i64>, i64, Option<String>) = conn
+        .query_row(
+            "SELECT estop_epoch, start_attempted, submit_json FROM af_delegations
+             WHERE delegation_id = ?1 LIMIT 1",
+            [delegation_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound {
+            code: "af_delegation_not_found",
+            message: format!("No af delegation {delegation_id}"),
+        })?;
+    Ok(AfDelegationSubmitState {
+        estop_epoch,
+        start_attempted: attempted != 0,
+        submit_json: submit_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok()),
+    })
+}
+
 impl DeskDb {
     pub fn create_af_delegation(
         &self,
         input: &CreateAfDelegationInput,
+    ) -> Result<AfDelegationRecord, DbError> {
+        self.create_af_delegation_inner(input, None, None)
+    }
+
+    pub fn submit_af_delegation(
+        &self,
+        input: &CreateAfDelegationInput,
+        submit_json: &Value,
+        approval: Option<&AfDelegationApprovalConsume>,
+    ) -> Result<AfDelegationRecord, DbError> {
+        self.create_af_delegation_inner(input, Some(submit_json), approval)
+    }
+
+    fn create_af_delegation_inner(
+        &self,
+        input: &CreateAfDelegationInput,
+        submit_json: Option<&Value>,
+        approval: Option<&AfDelegationApprovalConsume>,
     ) -> Result<AfDelegationRecord, DbError> {
         let request_id = input.request_id.trim();
         let bot_id = input.bot_id.trim();
@@ -194,24 +249,85 @@ impl DeskDb {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let submit_raw = submit_json.map(serde_json::to_string).transpose()?;
         let now = now_millis();
-
-        let (estop_active, _, _) = self.get_estop_state()?;
-        if estop_active {
-            return Err(DbError::Forbidden {
-                code: "estop_active",
-                message: "Emergency stop is active".to_string(),
-            });
-        }
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if is_estop_on_conn(tx)? {
+                    return Err(DbError::Forbidden {
+                        code: "estop_active",
+                        message: "Emergency stop is active".to_string(),
+                    });
+                }
+                let estop_epoch = estop_epoch_on_conn(tx)?;
+                if let Some(consume) = approval {
+                    let consumed = match DeskDb::consume_bot_approval_on_tx(
+                        tx,
+                        &ConsumeBotApprovalInput {
+                            bot_id,
+                            approval_id: &consume.approval_id,
+                            decision: "approve",
+                            run_id: Some(run_id),
+                            step_id: Some(step_id),
+                            expected_payload_sha256: None,
+                            expected_policy_epoch: None,
+                            channel: None,
+                            actor: &consume.actor,
+                        },
+                        None,
+                    ) {
+                        Ok(Ok(v)) => v,
+                        Ok(Err(err)) => return Ok(Err(err)),
+                        Err(DbError::Conflict {
+                            code: "approval_already_consumed_or_mismatched",
+                            message,
+                        }) => {
+                            let voided = tx.execute(
+                                "UPDATE bot_approvals SET status = 'denied', approved_by = ?2 \
+                                 WHERE approval_id = ?1 AND status IN ('pending', 'approved') \
+                                 AND (run_id != ?3 OR action_id != ?4)",
+                                params![consume.approval_id, consume.actor, run_id, step_id],
+                            )?;
+                            if voided == 1 {
+                                append_event_on_conn(
+                                    tx,
+                                    None,
+                                    "bot.approval.denied",
+                                    &json!({
+                                        "approvalId": consume.approval_id,
+                                        "botId": bot_id,
+                                        "runId": run_id,
+                                        "reason": "delegation_binding_mismatch",
+                                    }),
+                                )?;
+                                return Ok(Err(DbError::Conflict {
+                                    code: "approval_binding_mismatch",
+                                    message: "Approval is bound to another run or step"
+                                        .to_string(),
+                                }));
+                            }
+                            return Err(DbError::Conflict {
+                                code: "approval_already_consumed_or_mismatched",
+                                message,
+                            });
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if consumed["actionClass"].as_str() != Some("af_delegate") {
+                        return Err(DbError::Conflict {
+                            code: "approval_action_class_mismatch",
+                            message: "Approval is not an af_delegate approval".to_string(),
+                        });
+                    }
+                }
                 tx.execute(
                     "INSERT INTO af_delegations (
                         delegation_id, request_id, bot_id, run_id, step_id, repo_id,
                         task_sha256, repeat_failed_task_key, taint, af_run_id, status,
-                        observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13)",
+                        observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json,
+                        estop_epoch, submit_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13, ?14, ?15)",
                     params![
                         delegation_id,
                         request_id,
@@ -226,6 +342,8 @@ impl DeskDb {
                         status,
                         now,
                         receipt_raw,
+                        estop_epoch,
+                        submit_raw,
                     ],
                 )?;
                 append_event_on_conn(
@@ -241,7 +359,37 @@ impl DeskDb {
                         "status": status,
                     }),
                 )?;
-                load_af_delegation_by_id(tx, &delegation_id)
+                Ok(Ok(load_af_delegation_by_id(tx, &delegation_id)?))
+            })?
+        })
+    }
+
+    pub fn get_af_delegation_submit_state(
+        &self,
+        delegation_id: &str,
+    ) -> Result<AfDelegationSubmitState, DbError> {
+        self.with_conn(|conn| load_submit_state(conn, delegation_id))
+    }
+
+    pub fn begin_af_delegation_start_attempt(
+        &self,
+        delegation_id: &str,
+    ) -> Result<AfDelegationSubmitState, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let before = load_submit_state(tx, delegation_id)?;
+                let changed = tx.execute(
+                    "UPDATE af_delegations SET start_attempted = 1 \
+                     WHERE delegation_id = ?1 AND status = 'PENDING'",
+                    [delegation_id],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Conflict {
+                        code: "af_delegation_not_pending",
+                        message: format!("Af delegation {delegation_id} is not pending"),
+                    });
+                }
+                Ok(before)
             })
         })
     }
