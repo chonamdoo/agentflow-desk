@@ -8,7 +8,6 @@ use crate::routes_batch1::run_db;
 
 pub const MAX_TURNS_PER_USER_MESSAGE: i64 = 3;
 pub const ESTOP_ACTIVE_CODE: &str = "estop_active";
-pub const PROVENANCE_FORBIDDEN_CODE: &str = "role_wake_provenance_forbidden";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoleTarget {
@@ -48,7 +47,6 @@ pub enum WakeProvenance {
     User,
     TransitionNotice,
     Relay,
-    Schedule,
 }
 
 impl WakeProvenance {
@@ -57,7 +55,6 @@ impl WakeProvenance {
             Self::User => "user",
             Self::TransitionNotice => "transition_notice",
             Self::Relay => "relay",
-            Self::Schedule => "schedule",
         }
     }
 }
@@ -151,12 +148,6 @@ pub fn authorize_role_wake(
     provenance: WakeProvenance,
     origin: WakeOrigin<'_>,
 ) -> Result<WakeGrant, DbError> {
-    if provenance == WakeProvenance::Schedule {
-        return Err(DbError::Conflict {
-            code: PROVENANCE_FORBIDDEN_CODE,
-            message: "Scheduled work cannot wake a PM or Orchestrator session.".to_string(),
-        });
-    }
     let (estop_epoch, binding_id, pending_consume, turn_index) = match origin {
         WakeOrigin::Direct => (current_estop_epoch(db)?, None, None, 1),
         WakeOrigin::HomeBinding {
@@ -196,6 +187,27 @@ pub fn authorize_role_wake(
         turn_index,
         may_start_sessions,
     })
+}
+
+pub fn authorize_session_turn(
+    db: &DeskDb,
+    role: &str,
+    project_id: Option<&str>,
+) -> Result<Option<RoleTurnGuard>, DbError> {
+    if let Some(target) = RoleTarget::from_session(role, project_id) {
+        return authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct)
+            .map(|grant| Some(grant.turn_guard()));
+    }
+    if !matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "pm" | "orchestrator"
+    ) {
+        return Ok(None);
+    }
+    Ok(Some(RoleTurnGuard {
+        estop_epoch: current_estop_epoch(db)?,
+        binding: None,
+    }))
 }
 
 pub trait RoleWakePort {
@@ -269,19 +281,30 @@ pub async fn halt_role_turns(
     state: &crate::routes_batch3::Batch3State,
     realtime: &Arc<crate::event_hub::Batch4State>,
 ) -> Result<usize, DbError> {
-    let (ids, interrupted) = run_db(db, |db| {
-        let open = db.list_role_sessions_with_open_turns()?;
-        for id in &open {
-            db.append_session_turn_message(id, "interrupt", &json!({}))?;
-        }
-        Ok((db.list_role_session_ids()?, open.len()))
-    })
-    .await?;
+    let ids = run_db(db, |db| db.list_role_session_ids()).await?;
     for id in &ids {
         crate::session_runner::cancel_active_turn(state, id);
     }
+    let result = run_db(db, |db| {
+        let mut interrupted = 0;
+        let mut first_err = None;
+        for id in db.list_role_sessions_with_open_turns()? {
+            match db.append_session_turn_message(&id, "interrupt", &json!({})) {
+                Ok(_) => interrupted += 1,
+                Err(DbError::Conflict {
+                    code: "role_session_archived" | "session_archived",
+                    ..
+                }) => {}
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        first_err.map_or(Ok(interrupted), Err)
+    })
+    .await;
     crate::event_hub::sync_db_events_and_notify(db, realtime).await;
-    Ok(interrupted)
+    result
 }
 
 #[cfg(test)]
@@ -351,14 +374,6 @@ mod tests {
             .expect("grant");
             assert_eq!(grant.may_start_sessions(), expected, "{provenance:?}");
         }
-        let scheduled = authorize_role_wake(
-            &db,
-            RoleTarget::Pm("p".to_string()),
-            WakeProvenance::Schedule,
-            WakeOrigin::Direct,
-        )
-        .expect_err("schedule");
-        assert_eq!(conflict_code(scheduled), PROVENANCE_FORBIDDEN_CODE);
     }
 
     #[test]
@@ -463,5 +478,24 @@ mod tests {
             Some(RoleTarget::Orchestrator)
         );
         assert_eq!(RoleTarget::from_session("worker", Some("p1")), None);
+    }
+
+    #[test]
+    fn session_turn_gate_covers_projectless_pm_sessions() {
+        let db = db();
+        assert_eq!(
+            authorize_session_turn(&db, "worker", None).expect("worker"),
+            None
+        );
+        db.set_estop(true).expect("estop on");
+        let err = authorize_session_turn(&db, " PM ", None).expect_err("refused");
+        assert_eq!(conflict_code(err), ESTOP_ACTIVE_CODE);
+        db.set_estop(false).expect("estop off");
+        let (_, _, epoch) = db.get_estop_state().expect("state");
+        let guard = authorize_session_turn(&db, "pm", None)
+            .expect("gate")
+            .expect("role guard");
+        assert_eq!(guard.estop_epoch, epoch);
+        assert_eq!(guard.binding, None);
     }
 }

@@ -454,6 +454,19 @@ async fn ambiguous_home_target_returns_card_without_wake_and_confirm_consumes_on
     assert_eq!(outsider["error"]["code"], "target_not_candidate");
     assert_eq!(h.call_count(), 0);
 
+    let (st, invalid) = h
+        .req(
+            Method::POST,
+            &confirm_path,
+            Some(json!({ "content": "Fix the flaky test", "targetProjectId": dup_a, "targetEpoch": dup_a_epoch, "effort": "galaxy-brain" })),
+        )
+        .await;
+    assert!(
+        st.is_client_error() && st != StatusCode::CONFLICT,
+        "{st} {invalid}"
+    );
+    assert_eq!(h.call_count(), 0);
+
     let confirm = json!({ "content": "Fix the flaky test", "targetProjectId": dup_a, "targetEpoch": dup_a_epoch });
     let (st, delivered) = h
         .req(Method::POST, &confirm_path, Some(confirm.clone()))
@@ -626,7 +639,16 @@ async fn estop_refuses_every_role_turn_path_and_bindings_stay_retryable_after_re
 
 #[tokio::test]
 async fn estop_interrupts_running_role_turn_and_never_drains_its_queue() {
-    let h = Harness::start("drain").await;
+    estop_halts_running_role_turn("drain", false).await;
+}
+
+#[tokio::test]
+async fn mcp_estop_interrupts_running_role_turn_like_http_estop() {
+    estop_halts_running_role_turn("mcp-drain", true).await;
+}
+
+async fn estop_halts_running_role_turn(label: &str, via_mcp: bool) {
+    let h = Harness::start(label).await;
     let (alpha, _) = h.project("Alpha").await;
     let pm_sid = pm_session(&h, &alpha).await;
     let (st, first) = h
@@ -654,7 +676,25 @@ async fn estop_interrupts_running_role_turn_and_never_drains_its_queue() {
         .await;
     assert_eq!(st, StatusCode::OK, "{second}");
 
-    set_estop_on(&h).await;
+    if via_mcp {
+        let (st, out) = h
+            .req(
+                Method::POST,
+                "/mcp",
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "desk.bots.estop", "arguments": { "enabled": true } }
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+        assert!(out.get("error").is_none(), "{out}");
+        assert_ne!(out["result"]["isError"], json!(true), "{out}");
+    } else {
+        set_estop_on(&h).await;
+    }
     let detail = h.wait_idle(&pm_sid, 2).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(h.call_count(), 1, "{detail}");

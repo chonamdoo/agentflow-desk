@@ -3466,6 +3466,7 @@ async fn dispatch_authenticated(
                 db,
                 realtime: &state.batch4_state,
                 computer_use: &state.computer_use,
+                batch3: &state.batch3_state,
                 install_token: &state.auth.token,
                 version: &state.config.version,
                 csp_host: csp_host_ref,

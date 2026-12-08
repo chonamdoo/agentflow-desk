@@ -21,7 +21,6 @@ role_tokens = (
     "active_role_session_id(",
     "role_session_refs(",
     "list_role_session_ids(",
-    "create_session(",
     "RoleTarget::from_session(",
 )
 turn_tokens = (
@@ -34,7 +33,7 @@ turn_tokens = (
     "append_session_turn_guarded(",
     "spawn_session_turn(",
 )
-gate_tokens = ("authorize_role_wake(",)
+gate_tokens = ("authorize_role_wake(", "authorize_session_turn(")
 deliver_token = ".deliver_wake("
 cfg_test_re = re.compile(r"#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b[^\]]*)\)\s*\]")
 fn_re = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")

@@ -31,8 +31,8 @@ use crate::orchestration::home_binding::{
     raw_message_sha256, resolve_named_target,
 };
 use crate::orchestration::role_wake::{
-    RoleTarget, RoleWakePort, WakeGrant, WakeOrigin, WakeProvenance, WakeRequest,
-    authorize_role_wake, wake_role,
+    RoleTarget, RoleWakePort, WakeGrant, WakeProvenance, WakeRequest, authorize_session_turn,
+    wake_role,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
@@ -295,12 +295,7 @@ async fn dispatch_session_turn_action_locked(
             }
             match granted_guard {
                 Some(guard) => Some(guard),
-                None => RoleTarget::from_session(&current.role, current.project_id.as_deref())
-                    .map(|target| {
-                        authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct)
-                    })
-                    .transpose()?
-                    .map(|grant| grant.turn_guard()),
+                None => authorize_session_turn(db, &current.role, current.project_id.as_deref())?,
             }
         };
         let val = db.append_session_turn_guarded(
@@ -785,12 +780,7 @@ pub async fn handle(
                 return Err(agy_ro_conflict_err());
             }
             let initial_guard = if has_initial_turn {
-                RoleTarget::from_session(role, project_id)
-                    .map(|target| {
-                        authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct)
-                    })
-                    .transpose()?
-                    .map(|grant| grant.turn_guard())
+                authorize_session_turn(db, role, project_id)?
             } else {
                 None
             };
@@ -1132,11 +1122,7 @@ pub async fn handle(
                     if session_violates_agy_read_only(db, &data_dir_for_rec, &current, None) {
                         return Err(agy_ro_conflict_err());
                     }
-                    if let Some(target) =
-                        RoleTarget::from_session(&current.role, current.project_id.as_deref())
-                    {
-                        authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct)?;
-                    }
+                    authorize_session_turn(db, &current.role, current.project_id.as_deref())?;
                     let val = db.resume_session_recovery(&sid_c)?;
                     if has_live_runner {
                         return Ok((val, None));
@@ -1643,11 +1629,7 @@ async fn handle_session_switch_account(
     let outcome = match run_db(ctx.db, move |db| {
         if gate_retry {
             let current = db.get_session(&sid_db)?;
-            if let Some(target) =
-                RoleTarget::from_session(&current.role, current.project_id.as_deref())
-            {
-                authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct)?;
-            }
+            authorize_session_turn(db, &current.role, current.project_id.as_deref())?;
         }
         crate::account_failover::apply_manual_session_switch_on_db(db, &data_dir, &sid_db, input)
     })

@@ -408,9 +408,14 @@ fn pending_binding_confirmation_flow() {
         .expect("confirm");
     assert_eq!(bound.status, BindingStatus::Bound);
     assert_eq!(bound.target_project_id.as_deref(), Some("proj-a"));
-    let err = db
+    let again = db
         .confirm_home_target_binding(&pending.binding_id, "proj-a", "2026-12-01T00:00:00Z")
-        .expect_err("already bound");
+        .expect("idempotent re-confirm");
+    assert_eq!(again.binding_id, bound.binding_id);
+    assert_eq!(again.status, BindingStatus::Bound);
+    let err = db
+        .confirm_home_target_binding(&pending.binding_id, "proj-a", "wrong-epoch")
+        .expect_err("bound to another epoch");
     assert_eq!(code_of(&err), "binding_not_pending");
     let err = db
         .confirm_home_target_binding("missing", "proj-a", "2026-12-01T00:00:00Z")
@@ -620,6 +625,10 @@ fn request_id_replay_must_keep_the_same_target() {
         })
         .expect("same target replay");
     assert_eq!(replay.binding_id, first.binding_id);
+    let err = db
+        .create_home_target_binding(new_binding("msg-1", "req-1", "hash"))
+        .expect_err("targetless replay of a bound binding");
+    assert_eq!(code_of(&err), "request_id_reused");
 }
 
 #[test]

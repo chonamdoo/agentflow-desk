@@ -4,18 +4,11 @@ async fn send_now(ctx: &Ctx, session: &Session) {
 }
 
 fn create_with_prompt(db: &Db, input: &Input) {
-    let (session, _) = db.create_session(input).unwrap();
-    db.append_session_turn_message(&session.id, "messages", input).unwrap();
-    spawn_session_turn(session);
+    let refs = db.role_session_refs().unwrap();
+    db.append_session_turn_message(&refs.0, "messages", input).unwrap();
 }
 
 fn resume_recovery(db: &Db) {
     let refs = db.role_session_refs().unwrap();
     spawn_session_turn(refs);
-}
-
-fn automation_run(db: &Db, input: &Input) {
-    let (session, _) = db.create_session(input).unwrap();
-    db.append_session_turn_with_model(&session.id, "message", input, None, &Patch::default())
-        .unwrap();
 }

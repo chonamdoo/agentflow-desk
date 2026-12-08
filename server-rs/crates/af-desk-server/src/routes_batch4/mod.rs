@@ -129,6 +129,7 @@ pub struct Batch4HttpContext<'a> {
     pub db: &'a Arc<DeskDb>,
     pub realtime: &'a Arc<Batch4State>,
     pub computer_use: &'a Arc<ComputerUseManager>,
+    pub batch3: &'a crate::routes_batch3::Batch3State,
     pub install_token: &'a str,
     pub version: &'a str,
     pub csp_host: Option<&'a str>,

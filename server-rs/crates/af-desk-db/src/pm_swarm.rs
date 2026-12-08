@@ -479,10 +479,13 @@ impl DeskDb {
                 )
                 .optional()?;
             if let Some(existing) = by_request {
-                let same_target = input.target.as_ref().is_none_or(|(project_id, epoch)| {
-                    existing.target_project_id.as_deref() == Some(project_id.as_str())
-                        && existing.target_epoch.as_deref() == Some(epoch.as_str())
-                });
+                let same_target = existing.target_project_id.as_deref()
+                    == input
+                        .target
+                        .as_ref()
+                        .map(|(project_id, _)| project_id.as_str())
+                    && existing.target_epoch.as_deref()
+                        == input.target.as_ref().map(|(_, epoch)| epoch.as_str());
                 if existing.home_message_id == input.home_message_id
                     && existing.raw_sha256 == input.raw_sha256
                     && same_target
@@ -560,14 +563,21 @@ impl DeskDb {
     ) -> Result<HomeTargetBinding, DbError> {
         self.with_write_tx(|conn| {
             let binding = require_binding(conn, binding_id)?;
+            if is_estop_on_conn(conn)? {
+                return Err(conflict("estop_active", "Desk emergency stop is active"));
+            }
+            if binding.status == BindingStatus::Bound
+                && binding.target_project_id.as_deref() == Some(project_id)
+                && binding.target_epoch.as_deref() == Some(target_epoch)
+                && epoch_is_current(conn, project_id, target_epoch)?
+            {
+                return Ok(binding);
+            }
             if binding.status != BindingStatus::PendingConfirmation {
                 return Err(conflict(
                     "binding_not_pending",
                     "binding is not awaiting confirmation",
                 ));
-            }
-            if is_estop_on_conn(conn)? {
-                return Err(conflict("estop_active", "Desk emergency stop is active"));
             }
             if !binding.candidates.is_empty() && !binding.candidates.iter().any(|c| c == project_id)
             {
