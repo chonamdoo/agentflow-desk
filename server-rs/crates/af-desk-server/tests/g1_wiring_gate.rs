@@ -28,8 +28,11 @@ use tokio::net::TcpStream;
 
 const TOKEN: &str = "g1-wiring-gate-token-0123456789abcdef";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const PROBE_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+const SETUP_STATUS_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const PENDING_PATH: &str = "tools/g1-wiring-pending.txt";
+const GPUI_ORCHESTRATION_PROTOCOL_PATH: &str =
+    "experiments/desk-gpui/crates/desk-protocol/src/orchestration.rs";
+const WEB_ORCHESTRATION_API_PATH: &str = "app/apps/web/src/lib/api/http-orchestration.ts";
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
 const FAKE_PROVIDER_SH: &str = r#"#!/bin/sh
@@ -240,7 +243,388 @@ fn decode_home_project_request_response(
         }
     }
     serde_json::from_value::<HomeProjectRequestResponseWire>(raw.clone())
-        .map_err(|err| format!("desk_protocol HomeProjectRequestResponse decode failed: {err}"))
+        .map_err(|err| format!("G1 HomeProjectRequestResponseWire mirror decode failed: {err}"))
+}
+
+fn strip_rust_cfg_test_section(src: &str) -> &str {
+    match src.find("#[cfg(test)]") {
+        Some(idx) => &src[..idx],
+        None => src,
+    }
+}
+
+fn find_matching_brace(src: &str, open_brace: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open_brace;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+        } else if matches!(b, b'"' | b'\'' | b'`') {
+            quote = Some(b);
+        } else if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_rust_decl_attrs_and_body(
+    src: &str,
+    decl_marker: &str,
+) -> Result<(String, String), String> {
+    let decl_idx = src
+        .find(decl_marker)
+        .ok_or_else(|| format!("missing Rust declaration `{decl_marker}`"))?;
+    let line_start = src[..decl_idx].rfind('\n').map_or(0, |p| p + 1);
+    let mut attr_lines = Vec::new();
+    for line in src[..line_start].lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("#[") || trimmed.starts_with("///") || trimmed.is_empty() {
+            attr_lines.push(trimmed);
+        } else {
+            break;
+        }
+    }
+    attr_lines.reverse();
+    let open_rel = src[decl_idx..]
+        .find('{')
+        .ok_or_else(|| format!("missing opening brace for `{decl_marker}`"))?;
+    let open_idx = decl_idx + open_rel;
+    let close_idx = find_matching_brace(src, open_idx)
+        .ok_or_else(|| format!("unclosed brace block for `{decl_marker}`"))?;
+    Ok((
+        attr_lines.join("\n"),
+        src[open_idx + 1..close_idx].to_string(),
+    ))
+}
+
+fn extract_quoted_attr_values(attrs: &str, key: &str) -> Vec<String> {
+    let bytes = attrs.as_bytes();
+    let kbytes = key.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + kbytes.len() <= bytes.len() {
+        let boundary_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if boundary_ok && bytes[i..].starts_with(kbytes) {
+            let mut cur = i + kbytes.len();
+            while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+            if bytes.get(cur) == Some(&b'=') {
+                cur += 1;
+                while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                    cur += 1;
+                }
+                if bytes.get(cur) == Some(&b'"') {
+                    cur += 1;
+                    let start = cur;
+                    while cur < bytes.len() && bytes[cur] != b'"' {
+                        cur += 1;
+                    }
+                    if cur < bytes.len() {
+                        out.push(attrs[start..cur].to_string());
+                        i = cur + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn snake_to_camel(ident: &str) -> String {
+    let mut out = String::with_capacity(ident.len());
+    for (idx, part) in ident.split('_').enumerate() {
+        if idx == 0 {
+            out.push_str(part);
+        } else if let Some(first) = part.chars().next() {
+            out.push(first.to_ascii_uppercase());
+            out.push_str(&part[first.len_utf8()..]);
+        }
+    }
+    out
+}
+
+fn extract_rust_field_wire_keys(
+    fields_block: &str,
+    camel_case: bool,
+) -> Result<BTreeSet<String>, String> {
+    let mut keys = BTreeSet::new();
+    let mut pending_attrs = String::new();
+    for raw_line in fields_block.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if line.starts_with("#[") {
+            pending_attrs.push_str(line);
+            pending_attrs.push('\n');
+            continue;
+        }
+        if let Some((lhs, _)) = line.split_once(':') {
+            let ident = lhs
+                .split_whitespace()
+                .last()
+                .ok_or_else(|| format!("unable to parse Rust field name in `{line}`"))?;
+            let renames = extract_quoted_attr_values(&pending_attrs, "rename");
+            let primary = if let Some(renamed) = renames.first() {
+                renamed.clone()
+            } else if camel_case {
+                snake_to_camel(ident)
+            } else {
+                ident.to_string()
+            };
+            keys.insert(primary);
+            for alias in extract_quoted_attr_values(&pending_attrs, "alias") {
+                keys.insert(alias);
+            }
+            pending_attrs.clear();
+        }
+    }
+    Ok(keys)
+}
+
+fn extract_ts_function_body(src: &str, signature_marker: &str) -> Result<String, String> {
+    let start = src
+        .find(signature_marker)
+        .ok_or_else(|| format!("missing TypeScript function `{signature_marker}`"))?;
+    let paren_open = src[start..]
+        .find('(')
+        .map(|rel| start + rel)
+        .ok_or_else(|| format!("missing parameter list for `{signature_marker}`"))?;
+    let bytes = src.as_bytes();
+    let mut paren_depth = 0usize;
+    let mut idx = paren_open;
+    while idx < bytes.len() {
+        if bytes[idx] == b'(' {
+            paren_depth += 1;
+        } else if bytes[idx] == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            if paren_depth == 0 {
+                idx += 1;
+                break;
+            }
+        }
+        idx += 1;
+    }
+    let open_brace = src[idx..]
+        .find('{')
+        .map(|rel| idx + rel)
+        .ok_or_else(|| format!("missing body opening brace for `{signature_marker}`"))?;
+    let close_brace = find_matching_brace(src, open_brace)
+        .ok_or_else(|| format!("unclosed body brace for `{signature_marker}`"))?;
+    Ok(src[open_brace + 1..close_brace].to_string())
+}
+
+fn extract_ts_raw_property_reads(fn_body: &str) -> BTreeSet<String> {
+    let bytes = fn_body.as_bytes();
+    let needle = b"raw.";
+    let mut keys = BTreeSet::new();
+    let mut i = 0usize;
+    while i + needle.len() < bytes.len() {
+        let boundary_ok = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'$'));
+        if boundary_ok && bytes[i..].starts_with(needle) {
+            let start = i + needle.len();
+            let mut end = start;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if end > start {
+                keys.insert(fn_body[start..end].to_string());
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    keys
+}
+
+fn extract_ts_kind_literals(fn_body: &str) -> BTreeSet<String> {
+    let bytes = fn_body.as_bytes();
+    let needle = b"kind";
+    let mut kinds = BTreeSet::new();
+    let mut i = 0usize;
+    while i + needle.len() < bytes.len() {
+        let boundary_ok = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'$'));
+        if boundary_ok && bytes[i..].starts_with(needle) {
+            let mut cur = i + needle.len();
+            while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+            if bytes[cur..].starts_with(b"===") {
+                cur += 3;
+                while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                    cur += 1;
+                }
+                if let Some(&q) = bytes.get(cur)
+                    && matches!(q, b'"' | b'\'')
+                {
+                    cur += 1;
+                    let start = cur;
+                    while cur < bytes.len() && bytes[cur] != q {
+                        cur += 1;
+                    }
+                    if cur < bytes.len() && cur > start {
+                        kinds.insert(fn_body[start..cur].to_string());
+                        i = cur + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    kinds
+}
+
+fn string_set(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn verify_home_project_request_decoder_parity(gpui_src: &str, web_src: &str) -> Result<(), String> {
+    let expected_candidate_keys = string_set(&["projectId", "projectName", "name", "targetEpoch"]);
+    let expected_direct_tags = string_set(&["delivered", "direct_routed"]);
+    let expected_direct_keys = string_set(&[
+        "bindingId",
+        "homeMessageId",
+        "projectId",
+        "sessionId",
+        "wake",
+        "turn",
+    ]);
+    let expected_ambig_tags = string_set(&["ambiguous_project_target"]);
+    let expected_ambig_keys = string_set(&[
+        "bindingId",
+        "homeMessageId",
+        "reason",
+        "candidates",
+        "wakes",
+    ]);
+    let expected_all_tags: BTreeSet<String> = expected_direct_tags
+        .union(&expected_ambig_tags)
+        .cloned()
+        .collect();
+    let mut expected_web_response_keys: BTreeSet<String> = expected_direct_keys
+        .union(&expected_ambig_keys)
+        .cloned()
+        .collect();
+    expected_web_response_keys.insert("kind".to_string());
+
+    let gpui_prod = strip_rust_cfg_test_section(gpui_src);
+    let (cand_attrs, cand_body) =
+        extract_rust_decl_attrs_and_body(gpui_prod, "pub struct HomeProjectCandidate")?;
+    let cand_camel = extract_quoted_attr_values(&cand_attrs, "rename_all")
+        .iter()
+        .any(|v| v == "camelCase");
+    if !cand_camel {
+        return Err(
+            "GPUI HomeProjectCandidate missing #[serde(rename_all = \"camelCase\")]".to_string(),
+        );
+    }
+    let gpui_candidate_keys = extract_rust_field_wire_keys(&cand_body, true)?;
+    if gpui_candidate_keys != expected_candidate_keys {
+        return Err(format!(
+            "GPUI HomeProjectCandidate wire keys drifted: expected {expected_candidate_keys:?}, got {gpui_candidate_keys:?}"
+        ));
+    }
+
+    let (resp_attrs, resp_body) =
+        extract_rust_decl_attrs_and_body(gpui_prod, "pub enum HomeProjectRequestResponse")?;
+    let tag_values = extract_quoted_attr_values(&resp_attrs, "tag");
+    if tag_values != vec!["kind".to_string()] {
+        return Err(format!(
+            "GPUI HomeProjectRequestResponse serde tag drifted: expected [\"kind\"], got {tag_values:?}"
+        ));
+    }
+
+    let (direct_attrs, direct_body) = extract_rust_decl_attrs_and_body(&resp_body, "DirectRouted")?;
+    let gpui_direct_tags: BTreeSet<String> = extract_quoted_attr_values(&direct_attrs, "rename")
+        .into_iter()
+        .chain(extract_quoted_attr_values(&direct_attrs, "alias"))
+        .collect();
+    if gpui_direct_tags != expected_direct_tags {
+        return Err(format!(
+            "GPUI DirectRouted variant tags drifted: expected {expected_direct_tags:?}, got {gpui_direct_tags:?}"
+        ));
+    }
+    let gpui_direct_keys = extract_rust_field_wire_keys(&direct_body, false)?;
+    if gpui_direct_keys != expected_direct_keys {
+        return Err(format!(
+            "GPUI DirectRouted wire keys drifted: expected {expected_direct_keys:?}, got {gpui_direct_keys:?}"
+        ));
+    }
+
+    let (ambig_attrs, ambig_body) =
+        extract_rust_decl_attrs_and_body(&resp_body, "AmbiguousProjectTarget")?;
+    let gpui_ambig_tags: BTreeSet<String> = extract_quoted_attr_values(&ambig_attrs, "rename")
+        .into_iter()
+        .chain(extract_quoted_attr_values(&ambig_attrs, "alias"))
+        .collect();
+    if gpui_ambig_tags != expected_ambig_tags {
+        return Err(format!(
+            "GPUI AmbiguousProjectTarget variant tags drifted: expected {expected_ambig_tags:?}, got {gpui_ambig_tags:?}"
+        ));
+    }
+    let gpui_ambig_keys = extract_rust_field_wire_keys(&ambig_body, false)?;
+    if gpui_ambig_keys != expected_ambig_keys {
+        return Err(format!(
+            "GPUI AmbiguousProjectTarget wire keys drifted: expected {expected_ambig_keys:?}, got {gpui_ambig_keys:?}"
+        ));
+    }
+
+    let web_cand_body = extract_ts_function_body(web_src, "function parseHomeProjectCandidate")?;
+    let web_candidate_keys = extract_ts_raw_property_reads(&web_cand_body);
+    if web_candidate_keys != expected_candidate_keys {
+        return Err(format!(
+            "Web parseHomeProjectCandidate wire keys drifted: expected {expected_candidate_keys:?}, got {web_candidate_keys:?}"
+        ));
+    }
+
+    let web_resp_body =
+        extract_ts_function_body(web_src, "export function parseHomeProjectRequestResult")?;
+    let web_response_keys = extract_ts_raw_property_reads(&web_resp_body);
+    if web_response_keys != expected_web_response_keys {
+        return Err(format!(
+            "Web parseHomeProjectRequestResult wire keys drifted: expected {expected_web_response_keys:?}, got {web_response_keys:?}"
+        ));
+    }
+    let web_kind_tags = extract_ts_kind_literals(&web_resp_body);
+    if web_kind_tags != expected_all_tags {
+        return Err(format!(
+            "Web parseHomeProjectRequestResult kind tags drifted: expected {expected_all_tags:?}, got {web_kind_tags:?}"
+        ));
+    }
+
+    Ok(())
+}
+
+fn verify_repo_home_project_request_decoder_parity(repo_root: &Path) -> Result<(), String> {
+    let gpui_src = fs::read_to_string(repo_root.join(GPUI_ORCHESTRATION_PROTOCOL_PATH))
+        .map_err(|err| format!("read {GPUI_ORCHESTRATION_PROTOCOL_PATH}: {err}"))?;
+    let web_src = fs::read_to_string(repo_root.join(WEB_ORCHESTRATION_API_PATH))
+        .map_err(|err| format!("read {WEB_ORCHESTRATION_API_PATH}: {err}"))?;
+    verify_home_project_request_decoder_parity(&gpui_src, &web_src)
 }
 
 struct ProbeResponse {
@@ -319,7 +703,12 @@ async fn send_probe_with_body(
         .body(http_body_util::Full::new(bytes::Bytes::from(body_bytes)))
         .map_err(|e| format!("build request error: {e}"))?;
 
-    let resp = tokio::time::timeout(PROBE_HEADER_TIMEOUT, sender.send_request(req))
+    let header_timeout = if method == "GET" && concrete == "/api/setup/status" {
+        SETUP_STATUS_HEADER_TIMEOUT
+    } else {
+        PROBE_TIMEOUT
+    };
+    let resp = tokio::time::timeout(header_timeout, sender.send_request(req))
         .await
         .map_err(|_| format!("response header timeout for {method} {concrete}"))?
         .map_err(|e| format!("request failed for {method} {concrete}: {e}"))?;
@@ -837,6 +1226,8 @@ async fn g1_client_server_wiring_and_capability_gate() {
     let _: HostStatusResponse =
         serde_json::from_value(host_body).expect("decode af_protocol::HostStatusResponse");
 
+    verify_repo_home_project_request_decoder_parity(&root)
+        .expect("GPUI/Web HomeProjectRequestResponse wire contract parity");
     verify_home_project_request_wiring(&snapshot_caps, &guard_inv).await;
 
     let unique_endpoints: BTreeSet<(String, String)> = calls
@@ -1170,6 +1561,57 @@ export function Updates() {
         "err={stale_err}"
     );
 
+    let root = repo_root();
+    let gpui_src = fs::read_to_string(root.join(GPUI_ORCHESTRATION_PROTOCOL_PATH))
+        .expect("read GPUI orchestration protocol");
+    let web_src = fs::read_to_string(root.join(WEB_ORCHESTRATION_API_PATH))
+        .expect("read Web orchestration api");
+    verify_home_project_request_decoder_parity(&gpui_src, &web_src)
+        .expect("clean GPUI/Web decoder parity must pass");
+
+    let mutated_gpui_field =
+        gpui_src.replacen("rename = \"sessionId\"", "rename = \"pmSessionId\"", 1);
+    assert_ne!(mutated_gpui_field, gpui_src);
+    let gpui_field_err = verify_home_project_request_decoder_parity(&mutated_gpui_field, &web_src)
+        .expect_err("GPUI field rename drift must fail G1 parity");
+    assert!(
+        gpui_field_err.contains("GPUI DirectRouted wire keys drifted"),
+        "err={gpui_field_err}"
+    );
+
+    let mutated_gpui_candidate =
+        gpui_src.replace("pub target_epoch: String,", "pub project_epoch: String,");
+    assert_ne!(mutated_gpui_candidate, gpui_src);
+    let gpui_cand_err =
+        verify_home_project_request_decoder_parity(&mutated_gpui_candidate, &web_src)
+            .expect_err("GPUI candidate field rename drift must fail G1 parity");
+    assert!(
+        gpui_cand_err.contains("GPUI HomeProjectCandidate wire keys drifted"),
+        "err={gpui_cand_err}"
+    );
+
+    let mutated_web_field = web_src.replacen("raw.sessionId", "raw.pmSessionId", 1);
+    assert_ne!(mutated_web_field, web_src);
+    let web_field_err = verify_home_project_request_decoder_parity(&gpui_src, &mutated_web_field)
+        .expect_err("Web field rename drift must fail G1 parity");
+    assert!(
+        web_field_err.contains("Web parseHomeProjectRequestResult wire keys drifted"),
+        "err={web_field_err}"
+    );
+
+    let mutated_web_tag = web_src.replacen(
+        "kind === \"ambiguous_project_target\"",
+        "kind === \"ambiguous_target\"",
+        1,
+    );
+    assert_ne!(mutated_web_tag, web_src);
+    let web_tag_err = verify_home_project_request_decoder_parity(&gpui_src, &mutated_web_tag)
+        .expect_err("Web kind tag drift must fail G1 parity");
+    assert!(
+        web_tag_err.contains("Web parseHomeProjectRequestResult kind tags drifted"),
+        "err={web_tag_err}"
+    );
+
     assert!(
         decode_home_project_request_response(&json!({
             "kind": "delivered",
@@ -1206,6 +1648,67 @@ export function Updates() {
         }))
         .is_err()
     );
+
+    for web_only_invalid in [
+        json!({
+            "kind": "delivered",
+            "bindingId": "hb-w1",
+            "projectId": "p-1",
+            "sessionId": "   ",
+        }),
+        json!({
+            "kind": "delivered",
+            "bindingId": "hb-w2",
+            "projectId": "",
+            "sessionId": "s-1",
+        }),
+        json!({
+            "kind": "delivered",
+            "bindingId": "hb-w3",
+            "projectId": "p-1",
+            "sessionId": "s-1",
+            "wake": "x",
+        }),
+        json!({
+            "kind": "delivered",
+            "bindingId": "hb-w4",
+            "projectId": "p-1",
+            "sessionId": "s-1",
+            "turn": 42,
+        }),
+        json!({
+            "kind": "ambiguous_project_target",
+            "bindingId": "hb-w5",
+            "reason": "no_match",
+            "wakes": 0,
+        }),
+        json!({
+            "kind": "ambiguous_project_target",
+            "bindingId": "   ",
+            "reason": "no_match",
+            "candidates": [],
+            "wakes": 0,
+        }),
+        json!({
+            "kind": "ambiguous_project_target",
+            "bindingId": "hb-w6",
+            "reason": "multiple_matches",
+            "candidates": [
+                { "projectId": "p-1", "name": "Alpha", "targetEpoch": "   " }
+            ],
+            "wakes": 0,
+        }),
+    ] {
+        assert!(
+            serde_json::from_value::<HomeProjectRequestResponseWire>(web_only_invalid.clone())
+                .is_ok(),
+            "expected raw serde to accept {web_only_invalid}"
+        );
+        assert!(
+            decode_home_project_request_response(&web_only_invalid).is_err(),
+            "expected Web validation layer to reject {web_only_invalid}"
+        );
+    }
 
     harness.shutdown().await;
 }
