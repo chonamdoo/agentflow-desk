@@ -720,3 +720,86 @@ async fn agy_write_worker_session_and_workspace_write_bot_succeed() {
     assert!(fx.calls() >= 2);
     fx.finish().await;
 }
+
+#[tokio::test]
+async fn agy_write_bot_bound_to_a_repository_is_refused_with_repo_copy_and_zero_spawn() {
+    let fx = Fx::start().await;
+    let git_repo = fx.root.join("git-repo");
+    fs::create_dir_all(git_repo.join(".git/objects")).expect("git repo");
+    let (st, proj) = fx
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "id": "proj-git",
+                "name": "GitProj",
+                "path": git_repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+
+    let (st, bot) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-agy-git",
+                "slug": "bot-agy-git",
+                "displayName": "AGY Git Bot",
+                "role": "engineer",
+                "agentHarness": "agy",
+                "model": "gemini-4-neon",
+                "writeMode": "workspace_write",
+                "projectId": "proj-git"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+    assert_eq!(
+        bot["bot"]["effectiveWriteScope"],
+        json!({
+            "direct": {
+                "mode": "unavailable",
+                "reason": "repo_tree",
+                "blockedBy": "providers.agy_read_only"
+            }
+        })
+    );
+
+    for (label, path, body) in [
+        (
+            "direct message",
+            "/api/bots/bot-agy-git/messages",
+            json!({ "content": "edit a file" }),
+        ),
+        (
+            "direct run",
+            "/api/bots/bot-agy-git/runs",
+            json!({ "prompt": "edit a file" }),
+        ),
+    ] {
+        let (st, resp) = fx.req(Method::POST, path, Some(body)).await;
+        assert_agy_ro_refused(st, &resp, label);
+        let message = resp["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("Bot turns inside a project repository run read-only"),
+            "{label}: {message}"
+        );
+        assert!(
+            !message.contains("ACP permission locks"),
+            "{label}: the repository copy replaces the generic copy: {message}"
+        );
+    }
+    let (st, thread) = fx
+        .req(Method::GET, "/api/bots/bot-agy-git/messages", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{thread}");
+    assert_eq!(
+        thread["messages"].as_array().expect("messages").len(),
+        0,
+        "refused turns must not write to the thread: {thread}"
+    );
+    assert_eq!(fx.calls(), 0, "refused turns must spawn no process");
+    fx.finish().await;
+}

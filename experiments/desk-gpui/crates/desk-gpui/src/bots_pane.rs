@@ -299,7 +299,9 @@ impl BotWriteMode {
     pub fn description(self) -> &'static str {
         match self {
             Self::ReadOnly => "파일 읽기·분석만 합니다.",
-            Self::WorkspaceWrite => "지정된 작업 폴더 안에서 파일을 만들고 수정합니다.",
+            Self::WorkspaceWrite => {
+                "전용 작업 폴더 안에서 파일을 만들고 수정합니다. 프로젝트 저장소 안에서는 읽기 전용입니다."
+            }
         }
     }
 

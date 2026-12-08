@@ -246,6 +246,7 @@ impl ProviderAdapter for CodexAdapter {
             text_only_one_shot: false,
             supports_isolated_bot_resume: false,
             read_only: true,
+            read_only_lock: None,
             usage_mode: UsageMode::CumulativeThread,
         },
     };

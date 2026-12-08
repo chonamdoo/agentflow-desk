@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -23,7 +23,22 @@ use tokio::net::TcpStream;
 const TOKEN: &str = "bot-write-scope-e2e-token-0123456789abcdef";
 const TIMEOUT: Duration = Duration::from_secs(15);
 const CLAUDE_WRITE_TOOLS: &str = "Read,Edit,Write,Glob,Grep,WebSearch,WebFetch";
+const ROOM_WRITE_PROMPT: &str =
+    "You may create or edit files inside your assigned workspace directory only.";
+const ROOM_READ_ONLY_PROMPT: &str =
+    "Do not modify files, spawn sub-agents, or request Desktop GUI permissions.";
 const CODEX_WRITE_SANDBOX: &str = "sandbox_mode=\"workspace-write\"";
+
+fn assert_outside_git_tree(dir: &Path) {
+    for ancestor in dir.ancestors() {
+        assert!(
+            !ancestor.join(".git").exists(),
+            "{} sits inside the git tree at {}: a plain-folder case would classify as a repository",
+            dir.display(),
+            ancestor.display()
+        );
+    }
+}
 
 struct Fx {
     srv: RunningServer,
@@ -33,6 +48,7 @@ struct Fx {
 impl Fx {
     async fn start() -> Self {
         let root = std::env::temp_dir().join(format!("af-bot-scope-e2e-{}", uuid::Uuid::new_v4()));
+        assert_outside_git_tree(&root);
         let data = root.join("data");
         let lock = root.join("lock");
         let home = root.join("home");
@@ -120,13 +136,69 @@ impl Fx {
         (status, json)
     }
 
+    fn make_dir(&self, name: &str, git_entries: Option<&[&str]>) -> PathBuf {
+        let dir = self.root.join(name);
+        fs::create_dir_all(&dir).expect("project dir");
+        if git_entries.is_none() {
+            assert_outside_git_tree(&dir);
+        }
+        if let Some(entries) = git_entries {
+            fs::create_dir_all(dir.join(".git")).expect(".git");
+            for entry in entries {
+                fs::create_dir_all(dir.join(".git").join(entry)).expect("git entry");
+            }
+        }
+        dir
+    }
+
+    async fn create_project(&self, id: &str, path: &Path) {
+        let (st, proj) = self
+            .req(
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "id": id, "name": id, "path": path.display().to_string() })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{proj}");
+    }
+
+    async fn wait_session_idle(&self, session_id: &str) {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let (st, snap) = self
+                    .req(
+                        Method::GET,
+                        &format!("/api/sessions/{session_id}/snapshot"),
+                        None,
+                    )
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{snap}");
+                let finished = snap["turns"].as_array().is_some_and(|turns| {
+                    !turns.is_empty()
+                        && turns.iter().all(|t| {
+                            !matches!(
+                                t["status"].as_str(),
+                                Some("running" | "starting" | "queued")
+                            )
+                        })
+                });
+                if snap["session"]["status"] == "idle" && finished {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{session_id}: session did not go idle"));
+    }
+
     fn reset_calls(&self) {
         let Ok(entries) = fs::read_dir(&self.root) else {
             return;
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name == "count" || name.starts_with("call-") {
+            if name == "count" || name.starts_with("call-") || name.starts_with("acp-permission-") {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -518,6 +590,391 @@ async fn update_response_flips_effective_write_scope_with_write_mode() {
                 updated["bot"]["effectiveWriteScope"], *expected,
                 "{harness} -> {mode}"
             );
+        }
+    }
+    fx.finish().await;
+}
+
+fn repo_tree_read_only() -> Value {
+    json!({ "direct": { "mode": "read_only", "reason": "repo_tree" } })
+}
+
+fn unverified_read_only() -> Value {
+    json!({ "direct": { "mode": "read_only", "reason": "workspace_unverified" } })
+}
+
+fn agy_unavailable_because(reason: &str) -> Value {
+    json!({
+        "direct": {
+            "mode": "unavailable",
+            "reason": reason,
+            "blockedBy": "providers.agy_read_only"
+        }
+    })
+}
+
+#[tokio::test]
+async fn repo_bound_direct_bot_turns_run_read_only_and_agy_is_refused_before_any_spawn() {
+    let fx = Fx::start().await;
+    let repo = fx.make_dir("repo", Some(&["objects"]));
+    let unverified = fx.make_dir("unverified", Some(&[]));
+    let plain = fx.make_dir("plain", None);
+    fx.create_project("proj-repo", &repo).await;
+    fx.create_project("proj-unverified", &unverified).await;
+    fx.create_project("proj-plain", &plain).await;
+
+    for harness in ["claude", "codex", "agy"] {
+        for (project, kind) in [
+            ("proj-repo", "repo_tree"),
+            ("proj-unverified", "workspace_unverified"),
+            ("proj-plain", "isolated"),
+        ] {
+            let id = format!("bot-{harness}-{}", project.trim_start_matches("proj-"));
+            let expected = match (harness, kind) {
+                (_, "isolated") => workspace_write(),
+                ("agy", reason) => agy_unavailable_because(reason),
+                (_, "repo_tree") => repo_tree_read_only(),
+                (_, _) => unverified_read_only(),
+            };
+            let (st, created) = fx
+                .req(
+                    Method::POST,
+                    "/api/bots",
+                    Some(json!({
+                        "botId": id,
+                        "slug": id,
+                        "displayName": id,
+                        "role": "engineer",
+                        "agentHarness": harness,
+                        "model": "offline-model",
+                        "writeMode": "workspace_write",
+                        "projectId": project
+                    })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::CREATED, "{created}");
+            assert_eq!(
+                created["bot"]["effectiveWriteScope"], expected,
+                "create {id}"
+            );
+            let (st, detail) = fx.req(Method::GET, &format!("/api/bots/{id}"), None).await;
+            assert_eq!(st, StatusCode::OK, "{detail}");
+            assert_eq!(
+                detail["bot"]["effectiveWriteScope"], expected,
+                "detail {id}"
+            );
+
+            fx.reset_calls();
+            let (st, sent) = fx
+                .req(
+                    Method::POST,
+                    &format!("/api/bots/{id}/messages"),
+                    Some(json!({ "content": "scope probe" })),
+                )
+                .await;
+            if harness == "agy" && kind != "isolated" {
+                assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{id}: {sent}");
+                assert_eq!(sent["error"]["code"], "capability_unavailable", "{id}");
+                assert_eq!(
+                    sent["error"]["capability"], "providers.agy_read_only",
+                    "{id}"
+                );
+                let message = sent["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    message.contains("Bot turns inside a project repository run read-only"),
+                    "{id}: {message}"
+                );
+                assert!(
+                    fx.call_argvs().is_empty(),
+                    "{id}: refused turn must spawn no process and no fallback provider"
+                );
+                let (st, thread) = fx
+                    .req(Method::GET, &format!("/api/bots/{id}/messages"), None)
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{thread}");
+                assert_eq!(thread["messages"].as_array().map(Vec::len), Some(0), "{id}");
+                continue;
+            }
+            assert_eq!(st, StatusCode::CREATED, "{id}: {sent}");
+            let message_id = sent["assistantMessage"]["messageId"]
+                .as_str()
+                .expect("assistant message id")
+                .to_string();
+            wait_for_assistant_message(&fx, &id, &message_id).await;
+            let joined = fx.call_argvs().join("\n");
+            let writable = kind == "isolated";
+            match harness {
+                "claude" => assert_eq!(
+                    joined.contains(CLAUDE_WRITE_TOOLS),
+                    writable,
+                    "{id}: {joined}"
+                ),
+                "codex" => assert_eq!(
+                    joined.contains(CODEX_WRITE_SANDBOX),
+                    writable,
+                    "{id}: {joined}"
+                ),
+                _ => assert!(
+                    fx.acp_permission_replies().contains("allow-in"),
+                    "{id}: an isolated agy write turn keeps its contained edit permission"
+                ),
+            }
+        }
+    }
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn session_at_bot_turn_in_a_repository_runs_read_only_and_in_a_plain_folder_keeps_write() {
+    let fx = Fx::start().await;
+    let repo = fx.make_dir("session-repo", Some(&["objects"]));
+    let plain = fx.make_dir("session-plain", None);
+    fx.create_project("proj-session-repo", &repo).await;
+    fx.create_project("proj-session-plain", &plain).await;
+
+    let bot_id = "bot-session-codex";
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": bot_id,
+                "role": "engineer",
+                "agentHarness": "codex",
+                "model": "offline-model",
+                "writeMode": "workspace_write"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+
+    for (project, dir, writable) in [
+        ("proj-session-repo", &repo, false),
+        ("proj-session-plain", &plain, true),
+    ] {
+        fx.reset_calls();
+        let (st, session) = fx
+            .req(
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "projectId": project,
+                    "provider": "claude",
+                    "role": "worker",
+                    "autonomy": "supervised",
+                    "cwd": dir.display().to_string()
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{session}");
+        let sid = session["session"]["id"]
+            .as_str()
+            .or_else(|| session["sessionId"].as_str())
+            .expect("session id")
+            .to_string();
+        let (st, sent) = fx
+            .req(
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": format!("@{bot_id} change a file") })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{sent}");
+        fx.wait_session_idle(&sid).await;
+        let joined = fx.call_argvs().join("\n");
+        assert!(
+            joined.contains("You are bot-session-codex"),
+            "{project}: the codex bot must have run: {joined}"
+        );
+        assert_eq!(
+            joined.contains(CODEX_WRITE_SANDBOX),
+            writable,
+            "{project}: {joined}"
+        );
+    }
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn session_at_bot_turn_with_a_deleted_session_cwd_runs_read_only() {
+    let fx = Fx::start().await;
+    let gone = fx.make_dir("session-gone", None);
+    fx.create_project("proj-session-gone", &gone).await;
+    let bot_id = "bot-session-gone-codex";
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": bot_id,
+                "role": "engineer",
+                "agentHarness": "codex",
+                "model": "offline-model",
+                "writeMode": "workspace_write"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let (st, session) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": "proj-session-gone",
+                "provider": "claude",
+                "role": "worker",
+                "autonomy": "supervised",
+                "cwd": gone.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{session}");
+    let sid = session["session"]["id"]
+        .as_str()
+        .or_else(|| session["sessionId"].as_str())
+        .expect("session id")
+        .to_string();
+    fs::remove_dir_all(&gone).expect("delete session cwd");
+    fx.reset_calls();
+    let (st, sent) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": format!("@{bot_id} change a file") })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    fx.wait_session_idle(&sid).await;
+    let joined = fx.call_argvs().join("\n");
+    assert!(
+        joined.contains("You are bot-session-gone-codex"),
+        "the codex bot must have run: {joined}"
+    );
+    assert!(!joined.contains(CODEX_WRITE_SANDBOX), "{joined}");
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn group_room_single_target_turn_writes_in_the_room_folder_unless_it_became_a_repository() {
+    let fx = Fx::start().await;
+    for harness in ["codex", "agy"] {
+        let id = format!("bot-room-{harness}");
+        let (st, created) = fx
+            .req(
+                Method::POST,
+                "/api/bots",
+                Some(json!({
+                    "botId": id,
+                    "slug": id,
+                    "displayName": id,
+                    "role": "engineer",
+                    "agentHarness": harness,
+                    "model": "offline-model",
+                    "writeMode": "workspace_write"
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        for nested_repo in [false, true] {
+            let room_id = format!(
+                "room-{harness}-{}",
+                if nested_repo { "repo" } else { "plain" }
+            );
+            let (st, room) = fx
+                .req(
+                    Method::POST,
+                    "/api/bots/rooms",
+                    Some(json!({
+                        "roomId": room_id,
+                        "name": room_id,
+                        "mode": "pipeline",
+                        "members": [id],
+                        "autoRun": false
+                    })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::CREATED, "{room}");
+            if nested_repo {
+                let ws = PathBuf::from(room["workspacePath"].as_str().expect("workspacePath"));
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&ws)
+                    .expect("room workspace");
+                fs::create_dir_all(ws.join(".git/objects")).expect("nested repository");
+            }
+            fx.reset_calls();
+            let (st, sent) = fx
+                .req(
+                    Method::POST,
+                    &format!("/api/bots/rooms/{room_id}/messages"),
+                    Some(json!({
+                        "content": "change a file",
+                        "replyTarget": { "mode": "bot", "botId": id }
+                    })),
+                )
+                .await;
+            if harness == "agy" && nested_repo {
+                assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{room_id}: {sent}");
+                assert_eq!(sent["error"]["code"], "capability_unavailable");
+                assert!(
+                    sent["error"]["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("project repository"),
+                    "{sent}"
+                );
+                assert!(
+                    fx.call_argvs().is_empty(),
+                    "{room_id}: refused room turn spawned a CLI"
+                );
+                continue;
+            }
+            assert_eq!(st, StatusCode::OK, "{room_id}: {sent}");
+            tokio::time::timeout(TIMEOUT, async {
+                loop {
+                    let (st, room_state) = fx
+                        .req(Method::GET, &format!("/api/bots/rooms/{room_id}"), None)
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{room_state}");
+                    if room_state["messages"].as_array().is_some_and(|m| {
+                        m.iter()
+                            .any(|x| x["senderRole"].as_str() == Some("assistant"))
+                    }) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{room_id}: no assistant reply"));
+            let joined = fx.call_argvs().join("\n");
+            if harness == "codex" {
+                assert_eq!(
+                    joined.contains(CODEX_WRITE_SANDBOX),
+                    !nested_repo,
+                    "{room_id}: {joined}"
+                );
+                assert_eq!(
+                    joined.contains(ROOM_WRITE_PROMPT),
+                    !nested_repo,
+                    "{room_id}: the write-permission prompt must follow the demoted permission: {joined}"
+                );
+                assert_eq!(
+                    joined.contains(ROOM_READ_ONLY_PROMPT),
+                    nested_repo,
+                    "{room_id}: {joined}"
+                );
+            } else {
+                assert!(
+                    fx.acp_permission_replies().contains("allow-in"),
+                    "{room_id}: a plain room keeps the agy contained edit permission"
+                );
+            }
         }
     }
     fx.finish().await;

@@ -1861,6 +1861,7 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
             profile: ToolProfile::ReadOnlyExplorer,
             write_mode: af_desk_server::providers::BotWriteMode::WorkspaceWrite,
             context: af_desk_server::providers::BotTurnContext::Direct,
+            cwd_kind: af_desk_server::workspace_isolation::BotCwdKind::Isolated,
         },
     )
     .permission;

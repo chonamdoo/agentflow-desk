@@ -24,13 +24,19 @@ fn effective_write_scope_for_bot(
             }) => None,
             Err(err) => return Err(err),
         };
-    let gate = crate::bot_chat_runner::gate_bot_turn(bot, provider_id.as_deref(), context);
-    let direct = match gate.blocked_by {
-        Some(capability) => af_protocol::bots::BotDirectWriteScope::unavailable(
+    let bot_id = bot.get("botId").and_then(Value::as_str).unwrap_or_default();
+    let cwd_kind = crate::bot_chat_runner::precheck_cwd_kind(db, bot_id, context, None)?;
+    let gate =
+        crate::bot_chat_runner::gate_bot_turn(bot, provider_id.as_deref(), context, cwd_kind);
+    let direct = match (gate.blocked_by, &gate.turn.write_scope) {
+        (Some(capability), af_protocol::bots::BotDirectWriteScope::ReadOnly { reason }) => {
+            af_protocol::bots::BotDirectWriteScope::unavailable(*reason, capability)
+        }
+        (Some(capability), _) => af_protocol::bots::BotDirectWriteScope::unavailable(
             af_protocol::bots::BotWriteScopeReason::AsConfigured,
             capability,
         ),
-        None => gate.turn.write_scope,
+        (None, scope) => scope.clone(),
     };
     Ok(af_protocol::bots::BotEffectiveWriteScope { direct })
 }

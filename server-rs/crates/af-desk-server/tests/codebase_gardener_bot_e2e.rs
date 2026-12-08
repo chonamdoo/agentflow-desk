@@ -380,6 +380,7 @@ fn codebase_gardener_routine_turn_always_resolves_read_only_permission() {
                     profile,
                     write_mode,
                     context: BotTurnContext::Routine,
+                    cwd_kind: af_desk_server::workspace_isolation::BotCwdKind::Isolated,
                 },
             )
             .permission;
@@ -398,6 +399,7 @@ fn codebase_gardener_routine_turn_always_resolves_read_only_permission() {
             profile: ToolProfile::ReadOnlyExplorer,
             write_mode: BotWriteMode::ReadOnly,
             context: BotTurnContext::Direct,
+            cwd_kind: af_desk_server::workspace_isolation::BotCwdKind::Isolated,
         },
     )
     .permission;

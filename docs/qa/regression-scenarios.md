@@ -153,8 +153,14 @@ macOS 릴리스 직전과 직후에 순서대로 확인한다.
 | **T7** | 대기열 첨부 수집·수정 보존·`send-now` 실 스티어 디스패치 | `POST /api/sessions/:id/queue`, `PATCH /api/sessions/:id/queue/:mid`(첨부 생략 시 보존), `POST /api/sessions/:id/queue/:mid/send-now` 호출 | 대기열 추가·수정 시 base64가 디스크·아티팩트로 정제되고, PATCH가 기존 첨부를 유실하지 않으며, `send-now`가 가짜 `running` 플립 대신 실제 `steer` 턴을 디스패치한다. |
 | **T8** | 실시간 WS 재기동 리싱크·종료 룸 진행 차단·1:1 봇 정지 | 서버 재기동 후 클라이언트가 높은 `fromSeq`로 `subscribe`, 종료된 `chainId`의 지연 `room.progress` 발행, `POST /api/bots/:botId/conversations/:convId/stop` 호출 | `cursor_seq > head_seq` 시 `resync` (`reason: "server_restarted"`)를 전송하고, 종료된 룸 체인의 잔여 `room.progress`를 드롭하며, 1:1 봇 정지 엔드포인트가 활성 턴을 취소한다. |
 | **T9** | 턴 취소·비활성 타임아웃·프로바이더 전환 시 `resume_token` 격리 | Claude 자동 폴백 중 취소, AGY 무응답 타임아웃, 턴 실행 중 세션 프로바이더/계정 변경 후 이전 턴 완료 | 취소 시 프로세스 그룹과 자식 `wait()`가 정리되고, AGY는 실제 JSON-RPC 프레임 기준 비활성 타임아웃을 적용하며, 이전 프로바이더/계정 턴이 새 세션의 `resume_token`을 덮어쓰지 못한다. |
+| **T10** | 저장소에 연결된 Claude 봇의 1:1 턴은 읽기 전용이고 안내가 보인다 | 저장소(`.git`)를 가진 프로젝트에 연결한 `workspace_write` Claude 봇에 1:1 메시지 전송(`ADR-0033` D5) | 가짜 CLI argv에 쓰기 도구·쓰기 샌드박스가 없고(Claude `Edit,Write` 없음, Codex `--sandbox read-only`), 봇 응답의 `effectiveWriteScope`가 `read_only`/`repo_tree`이며 Web·GPUI 권한 탭에 저장소 읽기 전용 안내가 보인다. |
+| **T11** | 저장소에 연결된 AGY 봇의 1:1 턴은 이유와 함께 거절된다 | 같은 조건의 `workspace_write` AGY 봇에 1:1 메시지 전송 | 프로바이더 프로세스를 띄우기 전에 `providers.agy_read_only` 사유와 저장소 읽기 전용 문구로 거절되고(스폰 0건), Web·GPUI에 "사용할 수 없음"과 저장소 연결 안내가 보인다. |
+| **T12** | 쓰기 가능 세션의 `@봇` 턴은 저장소 안에서 읽기 전용이다 | 저장소(`.git`)를 가진 폴더와 일반 폴더에서 각각 `workspace_write` 봇을 `@봇`으로 호출 | 저장소 폴더의 `@봇` 턴은 읽기 전용 argv로 실행되어 쓰기 도구·쓰기 샌드박스가 없고, 일반 폴더의 `@봇` 턴은 쓰기 argv를 유지한다. |
+| **T13** | 그룹 룸 단일 타깃 턴은 룸 작업 폴더에 쓴다 | 그룹 룸에서 `replyTarget`으로 `workspace_write` 봇 한 명을 지정해 전송, 룸 작업 폴더가 저장소가 된 경우도 함께 확인 | 룸 작업 폴더가 격리 폴더인 동안은 쓰기 argv로 실행되고, 저장소 표식(`.git`)이 생기면 읽기 전용으로 강등된다. |
+| **T14** | AGY는 격리 폴더 안의 `.git/…`·`.agent-flow/…` 쓰기를 거부한다 | 격리 `cwd`에서 AGY ACP `session/request_permission`으로 `.git/config`·`.agent-flow/x` 편집(상대·절대·심볼릭·대소문자 변형) 요청 | 모든 경로 형태가 거부(`reject`)되고 `.github/…`·`.gitignore` 같은 일반 파일 편집은 허용된다. |
+| **T15** | 홈 디렉터리(또는 데이터 폴더의 상위)가 Git 저장소일 때 모든 봇 작업 공간이 읽기 전용이다 | `$HOME`에 `.git`을 두고 데이터 폴더를 그 아래에 둔 채 `workspace_write` Claude·Codex·AGY 봇에 1:1 메시지 전송 | Claude·Codex 봇은 읽기 전용 argv로 실행되어 `effectiveWriteScope`가 `read_only`/`repo_tree`이고, AGY 쓰기 봇은 스폰 전에 `providers.agy_read_only`로 거절된다. 작업 폴더가 없거나 디렉터리가 아니면 읽기 전용(`workspace_unverified`)으로 처리된다. |
 
-- [ ] **T1 ~ T9** B+ 봇 쓰기 격리·전체 첨부 포맷·웹 링크·Diff·대기열·실시간·취소 회귀 테스트 통과
+- [ ] **T1 ~ T15** B+ 봇 쓰기 격리·전체 첨부 포맷·웹 링크·Diff·대기열·실시간·취소·저장소 트리 쓰기 강등 회귀 테스트 통과
 
 ---
 

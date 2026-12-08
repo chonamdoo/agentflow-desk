@@ -138,30 +138,127 @@ pub fn agy_read_only_capability_error() -> ProviderError {
     }
 }
 
-fn permission_blocked_by(
-    provider: SupportedProvider,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadOnlyLockSpec {
+    pub capability: af_protocol::capabilities::CapabilityId,
+    pub unavailable_message: &'static str,
+}
+
+pub type ReadOnlyLockState = (ReadOnlyLockSpec, crate::capability::State);
+
+pub fn read_only_lock_state(provider: SupportedProvider) -> Option<ReadOnlyLockState> {
+    let spec = provider.descriptor().capabilities.read_only_lock?;
+    let row_state = crate::capability::rows()
+        .find(|row| row.capability == spec.capability)
+        .map(|row| (row.state)(&crate::capability::ProbeCtx::default()));
+    Some((spec, lock_state_for_row(row_state)))
+}
+
+pub fn lock_state_for_row(row_state: Option<crate::capability::State>) -> crate::capability::State {
+    row_state.unwrap_or(crate::capability::State::Unavailable(
+        crate::capability::Reason::Disabled,
+    ))
+}
+
+pub fn capability_error_response(
+    err: &ProviderError,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
+    match err {
+        ProviderError::CapabilityUnavailable {
+            capability,
+            reason,
+            message,
+        } => crate::capability::unavailable_response_with_message(
+            *capability,
+            *reason,
+            message,
+            csp_host,
+            skip_csp,
+        ),
+        ProviderError::Unsupported { .. }
+        | ProviderError::SessionNotFound { .. }
+        | ProviderError::IsolationRejected { .. } => {
+            agy_read_only_unavailable_response_with_message(&err.message(), csp_host, skip_csp)
+        }
+    }
+}
+
+pub fn read_only_lock_rejection(
+    lock: Option<ReadOnlyLockState>,
     permission: ResolvedPermission,
-) -> Option<af_protocol::capabilities::CapabilityId> {
-    (provider == SupportedProvider::Agy
-        && is_read_only_or_unattended_permission(permission.profile(), permission.policy()))
-    .then_some(af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly)
+) -> Option<ProviderError> {
+    let (spec, state) = lock?;
+    let crate::capability::State::Unavailable(reason) = state else {
+        return None;
+    };
+    is_read_only_or_unattended_permission(permission.profile(), permission.policy()).then(|| {
+        ProviderError::CapabilityUnavailable {
+            capability: spec.capability,
+            reason,
+            message: spec.unavailable_message.to_string(),
+        }
+    })
 }
 
 pub fn ensure_provider_supports_permission(
     provider: SupportedProvider,
     permission: ResolvedPermission,
 ) -> Result<(), ProviderError> {
-    match permission_blocked_by(provider, permission) {
-        Some(_) => Err(agy_read_only_capability_error()),
+    match read_only_lock_rejection(read_only_lock_state(provider), permission) {
+        Some(err) => Err(err),
         None => Ok(()),
     }
 }
 
-pub fn bot_turn_blocked_by(
+pub fn repo_tree_read_only_unsupported_message(
+    provider_display: &str,
+    capability_id: &str,
+) -> String {
+    format!(
+        "Bot turns inside a project repository run read-only, and {provider_display} does not enforce read-only permission locks yet ({capability_id}). Select a provider that supports read-only, or delegate the change as a coding task."
+    )
+}
+
+pub fn bot_turn_rejection_with_lock(
+    provider: SupportedProvider,
+    lock: Option<ReadOnlyLockState>,
+    turn: &BotTurnPermission,
+) -> Option<ProviderError> {
+    let err = read_only_lock_rejection(lock, turn.permission)?;
+    let demoted = match &turn.write_scope {
+        af_protocol::bots::BotDirectWriteScope::ReadOnly { reason }
+        | af_protocol::bots::BotDirectWriteScope::Unavailable { reason, .. } => matches!(
+            reason,
+            af_protocol::bots::BotWriteScopeReason::RepoTree
+                | af_protocol::bots::BotWriteScopeReason::WorkspaceUnverified
+        ),
+        af_protocol::bots::BotDirectWriteScope::WorkspaceWrite => false,
+    };
+    match err {
+        ProviderError::CapabilityUnavailable {
+            capability, reason, ..
+        } if demoted => Some(ProviderError::CapabilityUnavailable {
+            capability,
+            reason,
+            message: repo_tree_read_only_unsupported_message(
+                provider.descriptor().display_name,
+                capability.id(),
+            ),
+        }),
+        ProviderError::Unsupported { .. }
+        | ProviderError::SessionNotFound { .. }
+        | ProviderError::CapabilityUnavailable { .. }
+        | ProviderError::IsolationRejected { .. } => Some(err),
+    }
+}
+
+pub fn bot_turn_rejection(
     provider: SupportedProvider,
     turn: &BotTurnPermission,
-) -> Option<af_protocol::capabilities::CapabilityId> {
-    permission_blocked_by(provider, turn.permission)
+) -> Option<ProviderError> {
+    bot_turn_rejection_with_lock(provider, read_only_lock_state(provider), turn)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +266,7 @@ pub struct BotTurnPermissionInput {
     pub profile: ToolProfile,
     pub write_mode: BotWriteMode,
     pub context: BotTurnContext,
+    pub cwd_kind: crate::workspace_isolation::BotCwdKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,18 +276,32 @@ pub struct BotTurnPermission {
 }
 
 pub fn resolve_bot_turn_permission(input: BotTurnPermissionInput) -> BotTurnPermission {
+    use crate::workspace_isolation::BotCwdKind;
+    use af_protocol::bots::{BotDirectWriteScope, BotWriteScopeReason};
     let permission =
         ResolvedPermission::for_bot_turn(input.profile, input.write_mode, input.context);
-    let write_scope = if permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite {
-        af_protocol::bots::BotDirectWriteScope::WorkspaceWrite
-    } else {
-        af_protocol::bots::BotDirectWriteScope::ReadOnly {
-            reason: af_protocol::bots::BotWriteScopeReason::AsConfigured,
-        }
+    if permission.policy() != TurnPermissionPolicy::BotWorkspaceWrite {
+        return BotTurnPermission {
+            permission,
+            write_scope: BotDirectWriteScope::ReadOnly {
+                reason: BotWriteScopeReason::AsConfigured,
+            },
+        };
+    }
+    let demotion = match input.cwd_kind {
+        BotCwdKind::Isolated => None,
+        BotCwdKind::RepoTree => Some(BotWriteScopeReason::RepoTree),
+        BotCwdKind::Unverified => Some(BotWriteScopeReason::WorkspaceUnverified),
     };
-    BotTurnPermission {
-        permission,
-        write_scope,
+    match demotion {
+        Some(reason) => BotTurnPermission {
+            permission: ResolvedPermission::for_bot(input.profile),
+            write_scope: BotDirectWriteScope::ReadOnly { reason },
+        },
+        None => BotTurnPermission {
+            permission,
+            write_scope: BotDirectWriteScope::WorkspaceWrite,
+        },
     }
 }
 
@@ -197,7 +309,10 @@ pub fn ensure_provider_supports_bot_turn(
     provider: SupportedProvider,
     turn: &BotTurnPermission,
 ) -> Result<(), ProviderError> {
-    ensure_provider_supports_permission(provider, turn.permission)
+    match bot_turn_rejection(provider, turn) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 fn is_agy_provider_str(raw: &str) -> bool {
@@ -348,10 +463,22 @@ pub fn agy_read_only_unavailable_response(
     csp_host: Option<&str>,
     skip_csp: bool,
 ) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
+    agy_read_only_unavailable_response_with_message(
+        AGY_READ_ONLY_UNAVAILABLE_MESSAGE,
+        csp_host,
+        skip_csp,
+    )
+}
+
+pub fn agy_read_only_unavailable_response_with_message(
+    message: &str,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
     crate::capability::unavailable_response_with_message(
         crate::capability::Capability::ProvidersAgyReadOnly,
         crate::capability::Reason::Disabled,
-        AGY_READ_ONLY_UNAVAILABLE_MESSAGE,
+        message,
         csp_host,
         skip_csp,
     )
@@ -392,6 +519,15 @@ impl ProviderError {
             Self::CapabilityUnavailable { message, .. }
             | Self::IsolationRejected { message, .. } => message.clone(),
             Self::Unsupported { .. } | Self::SessionNotFound { .. } => self.to_string(),
+        }
+    }
+
+    pub fn capability(&self) -> Option<af_protocol::capabilities::CapabilityId> {
+        match self {
+            Self::CapabilityUnavailable { capability, .. } => Some(*capability),
+            Self::Unsupported { .. }
+            | Self::SessionNotFound { .. }
+            | Self::IsolationRejected { .. } => None,
         }
     }
 }
@@ -715,6 +851,7 @@ pub struct Capabilities {
     pub text_only_one_shot: bool,
     pub supports_isolated_bot_resume: bool,
     pub read_only: bool,
+    pub read_only_lock: Option<ReadOnlyLockSpec>,
     pub usage_mode: UsageMode,
 }
 
@@ -1786,6 +1923,7 @@ mod tests {
         let direct_write = resolve_bot_turn_permission(BotTurnPermissionInput {
             profile: ToolProfile::ReadOnlyExplorer,
             write_mode: BotWriteMode::WorkspaceWrite,
+            cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
             context: BotTurnContext::Direct,
         })
         .permission;
@@ -1798,6 +1936,7 @@ mod tests {
         let direct_ro = resolve_bot_turn_permission(BotTurnPermissionInput {
             profile: ToolProfile::ReadOnlyExplorer,
             write_mode: BotWriteMode::ReadOnly,
+            cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
             context: BotTurnContext::Direct,
         })
         .permission;
@@ -1807,6 +1946,7 @@ mod tests {
         let session_write = resolve_bot_turn_permission(BotTurnPermissionInput {
             profile: ToolProfile::ReadOnlyExplorer,
             write_mode: BotWriteMode::WorkspaceWrite,
+            cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
             context: BotTurnContext::Session {
                 session_permission: writable_session,
                 plan_mode: false,
@@ -1821,6 +1961,7 @@ mod tests {
         let room_targeted_write = resolve_bot_turn_permission(BotTurnPermissionInput {
             profile: ToolProfile::ReadOnlyExplorer,
             write_mode: BotWriteMode::WorkspaceWrite,
+            cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
             context: BotTurnContext::Room {
                 targeted_single: true,
                 is_deep_drill: false,
@@ -1858,6 +1999,7 @@ mod tests {
             let perm = resolve_bot_turn_permission(BotTurnPermissionInput {
                 profile: ToolProfile::ReadOnlyExplorer,
                 write_mode: BotWriteMode::WorkspaceWrite,
+                cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
                 context: ctx,
             })
             .permission;
@@ -1884,6 +2026,7 @@ mod tests {
             let ro = resolve_bot_turn_permission(BotTurnPermissionInput {
                 profile,
                 write_mode: BotWriteMode::ReadOnly,
+                cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
                 context: BotTurnContext::Direct,
             });
             assert_eq!(ro.permission.policy(), TurnPermissionPolicy::ReadOnly);
@@ -1892,6 +2035,7 @@ mod tests {
             let ww = resolve_bot_turn_permission(BotTurnPermissionInput {
                 profile,
                 write_mode: BotWriteMode::WorkspaceWrite,
+                cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
                 context: BotTurnContext::Direct,
             });
             assert_eq!(
@@ -1914,6 +2058,7 @@ mod tests {
             resolve_bot_turn_permission(BotTurnPermissionInput {
                 profile: ToolProfile::ReadOnlyExplorer,
                 write_mode: BotWriteMode::WorkspaceWrite,
+                cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
                 context,
             })
             .permission
@@ -1953,6 +2098,140 @@ mod tests {
                 "{context:?}"
             );
         }
+    }
+
+    fn writable_bot_contexts() -> [BotTurnContext; 3] {
+        let writable_session = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+        [
+            BotTurnContext::Direct,
+            BotTurnContext::Session {
+                session_permission: writable_session,
+                plan_mode: false,
+            },
+            BotTurnContext::Room {
+                targeted_single: true,
+                is_deep_drill: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn resolved_permission_for_bot_turn_repo_tree_demotes_every_write_context_and_provider() {
+        use crate::workspace_isolation::BotCwdKind;
+        use af_protocol::bots::{BotDirectWriteScope, BotWriteScopeReason};
+        let resolve = |context, cwd_kind| {
+            resolve_bot_turn_permission(BotTurnPermissionInput {
+                profile: ToolProfile::ReadOnlyExplorer,
+                write_mode: BotWriteMode::WorkspaceWrite,
+                context,
+                cwd_kind,
+            })
+        };
+        for context in writable_bot_contexts() {
+            for provider in SupportedProvider::ALL {
+                let isolated = resolve(context, BotCwdKind::Isolated);
+                assert_eq!(
+                    isolated.permission.policy(),
+                    TurnPermissionPolicy::BotWorkspaceWrite,
+                    "{context:?} {provider:?}"
+                );
+                assert_eq!(isolated.write_scope, BotDirectWriteScope::WorkspaceWrite);
+                assert!(ensure_provider_supports_bot_turn(provider, &isolated).is_ok());
+
+                for (kind, reason) in [
+                    (BotCwdKind::RepoTree, BotWriteScopeReason::RepoTree),
+                    (
+                        BotCwdKind::Unverified,
+                        BotWriteScopeReason::WorkspaceUnverified,
+                    ),
+                ] {
+                    let turn = resolve(context, kind);
+                    let cell = format!("{context:?} {provider:?} {kind:?}");
+                    assert_eq!(
+                        turn.permission.policy(),
+                        TurnPermissionPolicy::ReadOnly,
+                        "{cell}"
+                    );
+                    assert!(!turn.permission.is_workspace_writable(), "{cell}");
+                    assert_eq!(turn.write_scope, BotDirectWriteScope::ReadOnly { reason });
+                    let verdict = ensure_provider_supports_bot_turn(provider, &turn);
+                    if provider == SupportedProvider::Agy {
+                        let err = verdict.expect_err(&cell);
+                        assert_eq!(err.code(), CAPABILITY_UNAVAILABLE_CODE, "{cell}");
+                        assert_eq!(
+                            err.capability(),
+                            Some(af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly)
+                        );
+                        assert_eq!(
+                            err.message(),
+                            repo_tree_read_only_unsupported_message(
+                                "Antigravity",
+                                "providers.agy_read_only"
+                            ),
+                            "{cell}"
+                        );
+                        assert_ne!(err.message(), AGY_READ_ONLY_UNAVAILABLE_MESSAGE);
+                    } else {
+                        assert!(verdict.is_ok(), "{cell}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ensure_provider_supports_permission_follows_capability_row_state() {
+        use crate::capability::{Reason, State};
+        use crate::workspace_isolation::BotCwdKind;
+        let spec = SupportedProvider::Agy
+            .descriptor()
+            .capabilities
+            .read_only_lock
+            .expect("agy declares a read-only lock row");
+        let disabled = Some((spec, State::Unavailable(Reason::Disabled)));
+        let available = Some((spec, State::Available));
+        let read_only = ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer);
+        let write = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::BotWorkspaceWrite,
+            false,
+        );
+
+        assert!(read_only_lock_rejection(disabled, read_only).is_some());
+        assert!(read_only_lock_rejection(available, read_only).is_none());
+        assert!(read_only_lock_rejection(disabled, write).is_none());
+        assert!(read_only_lock_rejection(None, read_only).is_none());
+
+        let demoted = resolve_bot_turn_permission(BotTurnPermissionInput {
+            profile: ToolProfile::ReadOnlyExplorer,
+            write_mode: BotWriteMode::WorkspaceWrite,
+            context: BotTurnContext::Direct,
+            cwd_kind: BotCwdKind::RepoTree,
+        });
+        assert!(bot_turn_rejection_with_lock(SupportedProvider::Agy, disabled, &demoted).is_some());
+        assert!(
+            bot_turn_rejection_with_lock(SupportedProvider::Agy, available, &demoted).is_none()
+        );
+
+        assert_eq!(
+            read_only_lock_state(SupportedProvider::Agy),
+            Some((spec, State::Unavailable(Reason::Disabled)))
+        );
+        assert_eq!(read_only_lock_state(SupportedProvider::Claude), None);
+        assert_eq!(
+            lock_state_for_row(None),
+            State::Unavailable(Reason::Disabled),
+            "a declared lock whose capability row is missing must reject"
+        );
+        assert_eq!(lock_state_for_row(Some(State::Available)), State::Available);
+        assert_eq!(read_only_lock_state(SupportedProvider::Codex), None);
+        assert!(ensure_provider_supports_permission(SupportedProvider::Agy, read_only).is_err());
+        assert!(ensure_provider_supports_permission(SupportedProvider::Claude, read_only).is_ok());
+        assert!(ensure_provider_supports_permission(SupportedProvider::Codex, read_only).is_ok());
     }
 
     #[test]

@@ -41,7 +41,8 @@ use serde_json::Value;
 
 use crate::bots_pane::{
     BotListItemView, BotWriteMode, BotsInspectorTab, BotsPane, BotsPaneCallbacks, LayoutProbe,
-    WRITE_SCOPE_NOTICE_UNAVAILABLE, effective_write_scope_line,
+    WRITE_SCOPE_NOTICE_REPO_TREE, WRITE_SCOPE_NOTICE_UNAVAILABLE,
+    WRITE_SCOPE_NOTICE_UNAVAILABLE_REPO_TREE, effective_write_scope_line,
 };
 use crate::theme::ThemeMode;
 
@@ -189,6 +190,25 @@ fn start_hermetic_server(root: &Path) -> (String, ChildGuard) {
     (format!("http://127.0.0.1:{port}"), ChildGuard(Some(child)))
 }
 
+fn raw_post(base_url: &str, path: &str, body: &Value) {
+    use std::io::{Read, Write};
+    let addr = base_url.trim_start_matches("http://");
+    let payload = body.to_string();
+    let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    )
+    .expect("send request");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("read response");
+    assert!(
+        response.starts_with("HTTP/1.1 201"),
+        "POST {path} must create: {response}"
+    );
+}
+
 fn create_request(slug: &str, harness: &str) -> CreateBotRequest {
     CreateBotRequest {
         slug: slug.to_string(),
@@ -291,7 +311,34 @@ fn main() {
         .enable_all()
         .build()
         .expect("tokio rt");
-    let (claude_ro, agy_ro) = rt.block_on(async {
+    let repo_dir = root.join("repo-project");
+    std::fs::create_dir_all(repo_dir.join(".git/objects")).expect("repo dir");
+    raw_post(
+        &base_url,
+        "/api/projects",
+        &serde_json::json!({
+            "id": "proj-scope-repo",
+            "name": "proj-scope-repo",
+            "path": repo_dir.display().to_string()
+        }),
+    );
+    for (bot_id, harness) in [("scope-claude-repo", "claude"), ("scope-agy-repo", "agy")] {
+        raw_post(
+            &base_url,
+            "/api/bots",
+            &serde_json::json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": bot_id,
+                "role": "engineer",
+                "agentHarness": harness,
+                "model": "offline-model",
+                "writeMode": "workspace_write",
+                "projectId": "proj-scope-repo"
+            }),
+        );
+    }
+    let (claude_ro, agy_ro, claude_repo, agy_repo) = rt.block_on(async {
         let client = DeskClient::new(DeskConfig::new(base_url.clone(), TEST_TOKEN).expect("cfg"))
             .expect("client");
         let claude = client
@@ -310,20 +357,35 @@ fn main() {
                 .cloned()
                 .unwrap_or_else(|| panic!("{id} missing from list"))
         };
-        (pick(&claude.bot_id), pick(&agy.bot_id))
+        (
+            pick(&claude.bot_id),
+            pick(&agy.bot_id),
+            pick("scope-claude-repo"),
+            pick("scope-agy-repo"),
+        )
     });
     assert_eq!(claude_ro.write_mode, agy_ro.write_mode);
 
-    let slot = std::cell::RefCell::new(Some((claude_ro, agy_ro)));
+    let slot = std::cell::RefCell::new(Some((claude_ro, agy_ro, claude_repo, agy_repo)));
     let root_for_run = root.clone();
 
     Application::new().run(move |cx: &mut App| {
-        let (claude_ro, agy_ro) = slot.borrow_mut().take().expect("bots slot");
+        let (claude_ro, agy_ro, claude_repo, agy_repo) =
+            slot.borrow_mut().take().expect("bots slot");
         let claude_id = claude_ro.bot_id.clone();
         let agy_id = agy_ro.bot_id.clone();
+        let claude_repo_id = claude_repo.bot_id.clone();
+        let agy_repo_id = agy_repo.bot_id.clone();
         let claude_view = BotListItemView::from_summary(claude_ro);
         let agy_view = BotListItemView::from_summary(agy_ro);
-        let views = vec![claude_view.clone(), agy_view.clone()];
+        let claude_repo_view = BotListItemView::from_summary(claude_repo);
+        let agy_repo_view = BotListItemView::from_summary(agy_repo);
+        let views = vec![
+            claude_view.clone(),
+            agy_view.clone(),
+            claude_repo_view.clone(),
+            agy_repo_view.clone(),
+        ];
         let probe: LayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
         let pane_probe = Arc::clone(&probe);
         let first_id = claude_id.clone();
@@ -365,6 +427,8 @@ fn main() {
         let mut failures: Vec<String> = Vec::new();
         let claude_probe = draw_permissions(any_win, &pane, &probe, &claude_id, cx);
         let agy_probe = draw_permissions(any_win, &pane, &probe, &agy_id, cx);
+        let claude_repo_probe = draw_permissions(any_win, &pane, &probe, &claude_repo_id, cx);
+        let agy_repo_probe = draw_permissions(any_win, &pane, &probe, &agy_repo_id, cx);
 
         let notice_of = |view: &BotListItemView| {
             effective_write_scope_line(
@@ -421,6 +485,49 @@ fn main() {
             other => failures.push(format!(
                 "agy bot must render the notice and card: {other:?}"
             )),
+        }
+
+        for (label, view, probe_map, expected) in [
+            (
+                "claude repo-bound write bot",
+                &claude_repo_view,
+                &claude_repo_probe,
+                WRITE_SCOPE_NOTICE_REPO_TREE,
+            ),
+            (
+                "agy repo-bound write bot",
+                &agy_repo_view,
+                &agy_repo_probe,
+                WRITE_SCOPE_NOTICE_UNAVAILABLE_REPO_TREE,
+            ),
+        ] {
+            if notice_of(view) != Some(expected) {
+                failures.push(format!(
+                    "{label} must decode the repo-tree notice, got {:?} from {:?}",
+                    notice_of(view),
+                    view.effective_write_scope
+                ));
+            }
+            match (
+                probe_map.get("bots-write-scope-notice").copied(),
+                probe_map.get("bots-write-mode-seg").copied(),
+            ) {
+                (Some(notice), Some(seg)) => {
+                    let (nx, nw) = (f32::from(notice.origin.x), f32::from(notice.size.width));
+                    let (sx, sw) = (f32::from(seg.origin.x), f32::from(seg.size.width));
+                    if f32::from(notice.size.height) <= 1.0 || nw <= 1.0 {
+                        failures.push(format!("{label} notice collapsed: {notice:?}"));
+                    }
+                    if nx < sx - 1.5 || nx + nw > sx + sw + 1.5 {
+                        failures.push(format!(
+                            "{label} notice {notice:?} sits outside the card content {seg:?}"
+                        ));
+                    }
+                }
+                other => failures.push(format!(
+                    "{label} must render the notice and card: {other:?}"
+                )),
+            }
         }
 
         for name in ["claude", "codex", "agy"] {
