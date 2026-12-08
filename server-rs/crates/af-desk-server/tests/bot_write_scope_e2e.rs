@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    collections::BTreeMap,
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -9,7 +10,8 @@ use std::{
 
 use af_desk_server::{
     config::{Config, HostMode},
-    server::{RunningServer, spawn_server},
+    providers::drivers::TestProviderExecEnv,
+    server::{RunningServer, spawn_server_with_isolated_discovery},
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -33,7 +35,9 @@ impl Fx {
         let root = std::env::temp_dir().join(format!("af-bot-scope-e2e-{}", uuid::Uuid::new_v4()));
         let data = root.join("data");
         let lock = root.join("lock");
-        for dir in [&data, &lock] {
+        let home = root.join("home");
+        let bin = root.join("bin");
+        for dir in [&data, &lock, &home, &bin] {
             fs::create_dir_all(dir).expect("mkdir");
         }
         let cfg = Config {
@@ -54,10 +58,34 @@ impl Fx {
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
-        let srv = spawn_server(cfg, None).await.expect("spawn server");
+        let srv = spawn_server_with_isolated_discovery(cfg, home.clone(), bin.clone(), true)
+            .await
+            .expect("spawn server");
+        for name in ["claude", "codex", "agy"] {
+            write_escape_trap(&bin.join(name), &root.join(format!("escape-{name}")));
+        }
         let cli = root.join("fake-provider.sh");
         write_fake_cli(&cli, &root);
         srv.set_test_provider_bin(Some(cli));
+        let mut child_env = BTreeMap::new();
+        child_env.insert("PATH".to_string(), bin.display().to_string());
+        child_env.insert("HOME".to_string(), home.display().to_string());
+        srv.set_test_provider_exec_env(Some(TestProviderExecEnv {
+            bin_dir: bin,
+            home_dir: home,
+            child_env,
+            stripped_env_prefixes: [
+                "ANTHROPIC_",
+                "OPENAI_",
+                "GEMINI_",
+                "GOOGLE_",
+                "CLAUDE_",
+                "CODEX_",
+                "AGY_",
+            ]
+            .map(String::from)
+            .to_vec(),
+        }));
         Self { srv, root }
     }
 
@@ -115,16 +143,47 @@ impl Fx {
         out
     }
 
+    fn assert_no_real_provider_ran(&self) {
+        for name in ["claude", "codex", "agy"] {
+            assert!(
+                !self.root.join(format!("escape-{name}")).exists(),
+                "{name} was resolved from the isolated PATH instead of the test provider override"
+            );
+        }
+    }
+
+    fn acp_permission_replies(&self) -> String {
+        let mut out = String::new();
+        for entry in fs::read_dir(&self.root).expect("read root").flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("acp-permission-") {
+                out.push_str(&fs::read_to_string(entry.path()).expect("read acp log"));
+            }
+        }
+        out
+    }
+
     async fn finish(self) {
+        self.assert_no_real_provider_ran();
         self.srv.shutdown().await;
         let _ = fs::remove_dir_all(self.root);
     }
+}
+
+fn write_escape_trap(path: &Path, marker: &Path) {
+    fs::write(
+        path,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .expect("write escape trap");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod escape trap");
 }
 
 fn write_fake_cli(path: &Path, root: &Path) {
     let script = format!(
         r#"#!/bin/sh
 set -eu
+PATH=/usr/bin:/bin
 ROOT='{}'
 COUNT_FILE="$ROOT/count"
 N=$(cat "$COUNT_FILE" 2>/dev/null || echo 0)
@@ -139,12 +198,25 @@ if [ "${{1:-}}" = "acp" ]; then
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
         ;;
       *'"method":"session/new"'*)
+        CWD=$(printf '%s' "$line" | sed -n 's/.*"cwd":"\([^"]*\)".*/\1/p')
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-ws-1","modes":{{"availableModes":[{{"id":"code","name":"Code"}},{{"id":"plan","name":"Plan"}}]}},"configOptions":[{{"id":"mode","type":"select","options":[{{"value":"code"}},{{"value":"plan"}}]}}]}}}}\n' "$id"
         ;;
       *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
         ;;
       *'"method":"session/prompt"'*)
+        printf '{{"jsonrpc":"2.0","id":901,"method":"session/request_permission","params":{{"sessionId":"acp-ws-1","toolCall":{{"toolCallId":"tc-in","kind":"edit","locations":[{{"path":"%s/probe.txt"}}]}},"options":[{{"optionId":"allow-in","kind":"allow_once"}},{{"optionId":"reject-in","kind":"reject_once"}}]}}}}\n' "$CWD"
+        while IFS= read -r reply; do
+          case "$reply" in
+            *'"id":901'*) printf '%s\n' "$reply" >> "$ROOT/acp-permission-$N.log"; break ;;
+          esac
+        done
+        printf '{{"jsonrpc":"2.0","id":902,"method":"session/request_permission","params":{{"sessionId":"acp-ws-1","toolCall":{{"toolCallId":"tc-out","kind":"edit","locations":[{{"path":"/nonexistent-outside-root/probe.txt"}}]}},"options":[{{"optionId":"allow-out","kind":"allow_once"}},{{"optionId":"reject-out","kind":"reject_once"}}]}}}}\n'
+        while IFS= read -r reply; do
+          case "$reply" in
+            *'"id":902'*) printf '%s\n' "$reply" >> "$ROOT/acp-permission-$N.log"; break ;;
+          esac
+        done
         printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-ws-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"AGY_SCOPE_OK"}}}}}}}}\n'
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
         ;;
@@ -355,10 +427,22 @@ async fn effective_write_scope_matches_the_turn_start_decision_for_every_provide
                     writable,
                     "{id}: {joined}"
                 ),
-                _ => assert!(
-                    argvs.iter().any(|a| a.starts_with("acp")),
-                    "{id}: AGY write turn must use ACP: {joined}"
-                ),
+                _ => {
+                    assert!(
+                        argvs.iter().any(|a| a.starts_with("acp")),
+                        "{id}: AGY write turn must use ACP: {joined}"
+                    );
+                    let replies = fx.acp_permission_replies();
+                    assert_eq!(
+                        replies.contains("allow-in"),
+                        writable,
+                        "{id}: contained edit permission: {replies}"
+                    );
+                    assert!(
+                        replies.contains("reject-out"),
+                        "{id}: edit outside the workspace must be rejected: {replies}"
+                    );
+                }
             }
         }
 

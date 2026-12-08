@@ -924,36 +924,17 @@ pub fn gate_bot_turn(
     bot: &Value,
     provider_id: Option<&str>,
     context: BotTurnContext,
-) -> Result<BotTurnGate, DbError> {
+) -> BotTurnGate {
     let turn =
         crate::providers::resolve_bot_turn_permission(crate::providers::BotTurnPermissionInput {
             profile: tool_profile_for_bot(bot),
             write_mode: BotWriteMode::from_bot(bot),
             context,
         });
-    let Some(Ok(provider)) = provider_id.map(SupportedProvider::from_id) else {
-        return Ok(BotTurnGate {
-            turn,
-            blocked_by: None,
-        });
-    };
-    let blocked_by = match crate::providers::ensure_provider_supports_bot_turn(provider, &turn) {
-        Ok(()) => None,
-        Err(crate::providers::ProviderError::CapabilityUnavailable { capability, .. }) => {
-            Some(capability)
-        }
-        Err(
-            err @ (crate::providers::ProviderError::Unsupported { .. }
-            | crate::providers::ProviderError::SessionNotFound { .. }
-            | crate::providers::ProviderError::IsolationRejected { .. }),
-        ) => {
-            return Err(DbError::Conflict {
-                code: err.code(),
-                message: err.message(),
-            });
-        }
-    };
-    Ok(BotTurnGate { turn, blocked_by })
+    let blocked_by = provider_id
+        .and_then(|id| SupportedProvider::from_id(id).ok())
+        .and_then(|provider| crate::providers::bot_turn_blocked_by(provider, &turn));
+    BotTurnGate { turn, blocked_by }
 }
 
 fn bot_agy_read_only_violation_for_bot(
@@ -967,7 +948,7 @@ fn bot_agy_read_only_violation_for_bot(
         Some(p) => p.to_string(),
         None => resolve_bot_provider(db, bid)?.0,
     };
-    Ok(gate_bot_turn(bot, Some(&provider_id), context)?
+    Ok(gate_bot_turn(bot, Some(&provider_id), context)
         .blocked_by
         .is_some())
 }

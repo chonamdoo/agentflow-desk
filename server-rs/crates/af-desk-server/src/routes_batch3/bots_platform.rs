@@ -1811,7 +1811,7 @@ fn effective_write_scope_for_bot(
             }) => None,
             Err(err) => return Err(err),
         };
-    let gate = crate::bot_chat_runner::gate_bot_turn(bot, provider_id.as_deref(), context)?;
+    let gate = crate::bot_chat_runner::gate_bot_turn(bot, provider_id.as_deref(), context);
     let direct = match gate.blocked_by {
         Some(capability) => af_protocol::bots::BotDirectWriteScope::unavailable(
             af_protocol::bots::BotWriteScopeReason::AsConfigured,
@@ -1834,10 +1834,7 @@ fn attach_effective_write_scope_with(
     bot: &mut Value,
 ) -> Result<(), af_desk_db::DbError> {
     let scope = effective_write_scope_for_bot(db, disabled, bot)?;
-    let value = serde_json::to_value(scope).map_err(|err| af_desk_db::DbError::InvalidInput {
-        code: "internal_error",
-        message: format!("effectiveWriteScope serialization failed: {err}"),
-    })?;
+    let value = serde_json::to_value(scope)?;
     if let Some(obj) = bot.as_object_mut() {
         obj.insert("effectiveWriteScope".to_string(), value);
     }

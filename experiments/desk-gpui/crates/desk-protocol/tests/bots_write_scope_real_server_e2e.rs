@@ -160,8 +160,25 @@ async fn spawn_isolated_server(
     let xdg_state = root.join("xdg-state");
     fs::create_dir_all(&xdg_state).expect("xdg state dir");
 
+    let trap_bin = root.join("trap-bin");
+    fs::create_dir_all(&trap_bin).expect("trap bin dir");
+    for name in ["claude", "codex", "agy"] {
+        let trap = trap_bin.join(name);
+        fs::write(
+            &trap,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nexit 1\n",
+                root.join(format!("escape-{name}")).display()
+            ),
+        )
+        .expect("write escape trap");
+        fs::set_permissions(&trap, fs::Permissions::from_mode(0o755)).expect("chmod trap");
+    }
+
     let mut cmd = Command::new(&server_bin);
     cmd.env("HOME", home_dir)
+        .env("PATH", &trap_bin)
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .env("XDG_STATE_HOME", &xdg_state)
         .env_remove("AF_BIN")
         .env_remove("AFDESK_B_OFF")
@@ -321,4 +338,11 @@ async fn real_server_desk_client_reads_effective_write_scope() {
         patched.effective_write_scope,
         known(BotDirectWriteScope::WorkspaceWrite)
     );
+
+    for name in ["claude", "codex", "agy"] {
+        assert!(
+            !root.join(format!("escape-{name}")).exists(),
+            "{name} was executed from the isolated PATH"
+        );
+    }
 }

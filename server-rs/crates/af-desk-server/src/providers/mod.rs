@@ -138,16 +138,30 @@ pub fn agy_read_only_capability_error() -> ProviderError {
     }
 }
 
+fn permission_blocked_by(
+    provider: SupportedProvider,
+    permission: ResolvedPermission,
+) -> Option<af_protocol::capabilities::CapabilityId> {
+    (provider == SupportedProvider::Agy
+        && is_read_only_or_unattended_permission(permission.profile(), permission.policy()))
+    .then_some(af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly)
+}
+
 pub fn ensure_provider_supports_permission(
     provider: SupportedProvider,
     permission: ResolvedPermission,
 ) -> Result<(), ProviderError> {
-    if provider == SupportedProvider::Agy
-        && is_read_only_or_unattended_permission(permission.profile(), permission.policy())
-    {
-        return Err(agy_read_only_capability_error());
+    match permission_blocked_by(provider, permission) {
+        Some(_) => Err(agy_read_only_capability_error()),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+pub fn bot_turn_blocked_by(
+    provider: SupportedProvider,
+    turn: &BotTurnPermission,
+) -> Option<af_protocol::capabilities::CapabilityId> {
+    permission_blocked_by(provider, turn.permission)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
