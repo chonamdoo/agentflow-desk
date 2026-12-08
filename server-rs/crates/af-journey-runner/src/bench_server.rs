@@ -26,6 +26,8 @@ pub struct ServerBenchReport {
     pub amfi_warmup_ms: f64,
     pub cold_p50_ms: f64,
     pub cold_p95_ms: f64,
+    pub cold_min_ms: f64,
+    pub cold_samples_ms: Vec<f64>,
     pub idle_rss_kib: u64,
     pub health_p50_ms: f64,
     pub health_p95_ms: f64,
@@ -106,6 +108,12 @@ pub fn percentile_ms(samples: &[f64], pct: f64) -> Option<f64> {
         .saturating_sub(1)
         .min(s.len() - 1);
     s.get(idx).copied()
+}
+
+pub fn sorted_samples_ms(samples: &[f64]) -> Vec<f64> {
+    let mut s = samples.to_vec();
+    s.sort_by(|a, b| a.total_cmp(b));
+    s
 }
 
 pub fn median_u64(samples: &[u64]) -> Option<u64> {
@@ -355,10 +363,13 @@ pub async fn run_server_bench(cfg: &ServerBenchConfig) -> Result<ServerBenchRepo
             (health_samples, snapshot_samples) = (h, s);
         }
     }
+    let cold_samples_ms = sorted_samples_ms(&cold_samples);
     Ok(ServerBenchReport {
         amfi_warmup_ms,
+        cold_min_ms: *cold_samples_ms.first().ok_or("no cold samples")?,
         cold_p50_ms: percentile_ms(&cold_samples, 0.50).ok_or("no cold samples")?,
         cold_p95_ms: percentile_ms(&cold_samples, 0.95).ok_or("no cold samples")?,
+        cold_samples_ms,
         idle_rss_kib: median_u64(&rss_samples).ok_or("no rss samples")?,
         health_p50_ms: percentile_ms(&health_samples, 0.50).ok_or("no health samples")?,
         health_p95_ms: percentile_ms(&health_samples, 0.95).ok_or("no health samples")?,
@@ -390,6 +401,30 @@ mod tests {
         let fifty: Vec<f64> = (1..=50).rev().map(f64::from).collect();
         assert_eq!(percentile_ms(&fifty, 0.95), Some(48.0));
         assert_eq!(median_u64(&[300, 100, 200]), Some(200));
+    }
+
+    #[test]
+    fn report_json_carries_sorted_cold_samples_and_min() {
+        let samples = sorted_samples_ms(&[190.0, 120.5, 300.25, 130.0, 125.0]);
+        assert_eq!(samples, vec![120.5, 125.0, 130.0, 190.0, 300.25]);
+        let report = ServerBenchReport {
+            amfi_warmup_ms: 1.0,
+            cold_p50_ms: 130.0,
+            cold_p95_ms: 300.25,
+            cold_min_ms: samples[0],
+            cold_samples_ms: samples,
+            idle_rss_kib: 1,
+            health_p50_ms: 0.1,
+            health_p95_ms: 0.2,
+            snapshot_p50_ms: 0.3,
+            snapshot_p95_ms: 0.4,
+        };
+        let json: Value = serde_json::to_value(&report).expect("serialize");
+        assert_eq!(json["cold_min_ms"], 120.5);
+        assert_eq!(
+            json["cold_samples_ms"],
+            serde_json::json!([120.5, 125.0, 130.0, 190.0, 300.25])
+        );
     }
 
     #[tokio::test]
