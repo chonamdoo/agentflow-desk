@@ -827,7 +827,7 @@ impl ProviderAdapter for ClaudeAdapter {
             af_coding_delegation: true,
             text_only_one_shot: true,
             supports_isolated_bot_resume: false,
-            read_only_lock: None,
+            read_only: crate::providers::ReadOnlySupport::Native,
             usage_mode: UsageMode::PerTurnDelta,
         },
     };
@@ -881,8 +881,20 @@ fn claude_protected_name_deny_rules(dir: &Path) -> Vec<String> {
             continue;
         };
         for name in crate::workspace_isolation::BOT_PROTECTED_PATH_NAMES {
-            rules.push(format!("{base}/**/{name})"));
-            rules.push(format!("{base}/**/{name}/**)"));
+            let class_name: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphabetic() {
+                        format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect();
+            for spelling in [name, class_name.as_str()] {
+                rules.push(format!("{base}/**/{spelling})"));
+                rules.push(format!("{base}/**/{spelling}/**)"));
+            }
         }
     }
     rules
@@ -2475,10 +2487,11 @@ mod tests {
         policy: crate::session_runner::TurnPermissionPolicy,
         profile: crate::session_runner::ToolProfile,
         cwd: &std::path::Path,
+        isolation: crate::providers::IsolationScope,
     ) -> Vec<String> {
         use crate::providers::{
-            AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
-            SupportedProvider, TurnInstructions, TurnRequest,
+            AccountRuntimeEnv, EffectiveInstructions, ResolvedPermission, SupportedProvider,
+            TurnInstructions, TurnRequest,
         };
         let instructions =
             TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
@@ -2492,7 +2505,7 @@ mod tests {
                 instructions: &instructions,
                 handoff_context: None,
                 permission: ResolvedPermission::from_parts(profile, policy, false),
-                isolation: IsolationScope::Session,
+                isolation,
                 account_env: &account_env,
                 routing: None,
                 readonly_mcp: None,
@@ -2516,37 +2529,55 @@ mod tests {
         std::fs::create_dir_all(&root).expect("cwd");
         let canon = std::fs::canonicalize(&root).expect("canon");
 
-        let write_args = claude_args_for_cwd_turn(
-            TurnPermissionPolicy::BotWorkspaceWrite,
-            ToolProfile::WriteWorker,
-            &root,
-        );
-        let denied = write_args
-            .windows(2)
-            .find(|w| w[0] == "--disallowedTools")
-            .map(|w| w[1].clone())
-            .expect("write turn must emit --disallowedTools");
-        for tool in ["Edit", "Write"] {
-            for name in [".git", ".agent-flow"] {
-                for suffix in ["", "/**"] {
-                    let expected = format!("{tool}(/{}/**/{name}{suffix})", canon.display());
-                    assert!(
-                        denied.split(',').any(|r| r == expected),
-                        "missing {expected} in {denied}"
-                    );
+        for isolation in [
+            crate::providers::IsolationScope::Session,
+            crate::providers::IsolationScope::Bot,
+        ] {
+            let write_args = claude_args_for_cwd_turn(
+                TurnPermissionPolicy::BotWorkspaceWrite,
+                ToolProfile::WriteWorker,
+                &root,
+                isolation,
+            );
+            let idx = write_args
+                .iter()
+                .position(|a| a == "--disallowedTools")
+                .unwrap_or_else(|| panic!("{isolation:?} write turn must emit --disallowedTools"));
+            let denied = write_args[idx + 1].clone();
+            assert!(
+                write_args
+                    .get(idx + 2)
+                    .is_none_or(|next| next.starts_with('-')),
+                "{isolation:?}: variadic --disallowedTools must be followed by a flag: {write_args:?}"
+            );
+            for tool in ["Edit", "Write"] {
+                for name in [
+                    ".git",
+                    ".agent-flow",
+                    ".[gG][iI][tT]",
+                    ".[aA][gG][eE][nN][tT]-[fF][lL][oO][wW]",
+                ] {
+                    for suffix in ["", "/**"] {
+                        let expected = format!("{tool}(/{}/**/{name}{suffix})", canon.display());
+                        assert!(
+                            denied.split(',').any(|r| r == expected),
+                            "{isolation:?}: missing {expected} in {denied}"
+                        );
+                    }
                 }
             }
-        }
 
-        let ro_args = claude_args_for_cwd_turn(
-            TurnPermissionPolicy::ReadOnly,
-            ToolProfile::ReadOnlyExplorer,
-            &root,
-        );
-        assert!(
-            !ro_args.iter().any(|a| a == "--disallowedTools"),
-            "read-only turn must not emit deny rules: {ro_args:?}"
-        );
+            let ro_args = claude_args_for_cwd_turn(
+                TurnPermissionPolicy::ReadOnly,
+                ToolProfile::ReadOnlyExplorer,
+                &root,
+                isolation,
+            );
+            assert!(
+                !ro_args.iter().any(|a| a == "--disallowedTools"),
+                "{isolation:?}: read-only turn must not emit deny rules: {ro_args:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
