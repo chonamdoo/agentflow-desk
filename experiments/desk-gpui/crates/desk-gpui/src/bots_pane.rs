@@ -22,6 +22,9 @@ use desk_protocol::{
     clean_bot_response, extract_untrusted_web_snippets, is_broken_stream, merge_room_messages_page,
     project_bot_liveness, read_firing,
 };
+use desk_protocol::{
+    BotDirectWriteScope, BotSummary, BotWriteScopeReason, EffectiveWriteScopeView,
+};
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyView, App, Bounds, ClipboardItem, Context, Corner,
     CursorStyle, DispatchPhase, ElementId, ElementInputHandler, Entity, EntityInputHandler,
@@ -305,6 +308,117 @@ impl BotWriteMode {
             Self::WorkspaceWrite => StatusTone::Done,
         }
     }
+}
+
+pub const WRITE_SCOPE_NOTICE_REPO_TREE: &str = "프로젝트 저장소에 연결된 봇은 1:1 대화에서 읽기 전용으로 동작합니다. 저장소를 바꾸려면 코딩 작업으로 맡기세요.";
+pub const WRITE_SCOPE_NOTICE_UNAVAILABLE: &str = "이 프로바이더는 읽기 전용 실행을 지원하지 않아 이 봇의 1:1 대화를 시작할 수 없습니다. Claude나 Codex를 고르세요.";
+pub const WRITE_SCOPE_NOTICE_UNVERIFIED: &str =
+    "작업 폴더를 확인하지 못해 이 봇의 1:1 대화는 읽기 전용으로 동작합니다.";
+pub const WRITE_SCOPE_NOTICE_UNRECOGNIZED: &str = "이 앱이 알아보지 못하는 권한 값이라 읽기 전용으로 표시합니다. 앱을 최신 버전으로 업데이트하세요.";
+const WRITE_SCOPE_UNAVAILABLE_LABEL: &str = "사용할 수 없음";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveWriteScopeLine {
+    pub label: &'static str,
+    pub notice: Option<&'static str>,
+}
+
+pub fn effective_write_scope_line(
+    scope: Option<&EffectiveWriteScopeView>,
+) -> Option<EffectiveWriteScopeLine> {
+    let line = match scope? {
+        EffectiveWriteScopeView::Known(known) => match &known.direct {
+            BotDirectWriteScope::WorkspaceWrite => EffectiveWriteScopeLine {
+                label: BotWriteMode::WorkspaceWrite.label(),
+                notice: None,
+            },
+            BotDirectWriteScope::ReadOnly { reason } => EffectiveWriteScopeLine {
+                label: BotWriteMode::ReadOnly.label(),
+                notice: match reason {
+                    BotWriteScopeReason::AsConfigured => None,
+                    BotWriteScopeReason::RepoTree => Some(WRITE_SCOPE_NOTICE_REPO_TREE),
+                    BotWriteScopeReason::WorkspaceUnverified => Some(WRITE_SCOPE_NOTICE_UNVERIFIED),
+                },
+            },
+            BotDirectWriteScope::Unavailable { .. } => EffectiveWriteScopeLine {
+                label: WRITE_SCOPE_UNAVAILABLE_LABEL,
+                notice: Some(WRITE_SCOPE_NOTICE_UNAVAILABLE),
+            },
+        },
+        EffectiveWriteScopeView::Unrecognized(_) => EffectiveWriteScopeLine {
+            label: BotWriteMode::ReadOnly.label(),
+            notice: Some(WRITE_SCOPE_NOTICE_UNRECOGNIZED),
+        },
+    };
+    Some(line)
+}
+
+pub fn effective_write_scope_raw(scope: Option<&EffectiveWriteScopeView>) -> String {
+    scope
+        .and_then(|scope| serde_json::to_string(scope).ok())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn render_effective_write_scope(
+    scope: Option<&EffectiveWriteScopeView>,
+    palette: &'static ThemePalette,
+    probe: Option<LayoutProbe>,
+) -> gpui::Div {
+    let Some(line) = effective_write_scope_line(scope) else {
+        return div();
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(space::S1_5U))
+        .when_some(probe, |el, probe| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = probe.lock() {
+                    if let Some(b) = children.first().copied() {
+                        map.insert("bots-write-scope-effective", b);
+                    }
+                    match children.get(1).copied() {
+                        Some(b) => {
+                            map.insert("bots-write-scope-notice", b);
+                        }
+                        None => {
+                            map.remove("bots-write-scope-notice");
+                        }
+                    }
+                }
+            })
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S1_5U))
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg2))
+                .child("지금 적용되는 권한")
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(line.label),
+                ),
+        )
+        .when_some(line.notice, |el, notice| {
+            el.child(
+                div()
+                    .id("bots-write-scope-notice")
+                    .w_full()
+                    .p(px(space::S2U))
+                    .rounded(px(radius::legacy::R6))
+                    .bg(palette.tint_bg(palette.tone_hex(StatusTone::Needs)))
+                    .border_1()
+                    .border_color(palette.tint_border(palette.tone_hex(StatusTone::Needs)))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg))
+                    .child(notice),
+            )
+        })
 }
 
 /// Default page size when fetching initial or older bot/room transcript pages.
@@ -1102,11 +1216,46 @@ pub struct BotListItemView {
     pub autonomy_level: u8,
     pub approval_mode: Option<String>,
     pub write_mode: Option<String>,
+    pub effective_write_scope: Option<EffectiveWriteScopeView>,
     pub exec_tier: u8,
     pub policy_epoch: u64,
     pub soul_sha256: Option<String>,
     pub instructions_md: Option<String>,
     pub is_primary: bool,
+}
+
+impl BotListItemView {
+    pub fn from_summary(bot: BotSummary) -> Self {
+        let is_primary = bot.is_primary();
+        let name = if !bot.display_name.trim().is_empty() {
+            bot.display_name
+        } else if !bot.slug.trim().is_empty() {
+            bot.slug.clone()
+        } else {
+            bot.bot_id.clone()
+        };
+        Self {
+            bot_id: bot.bot_id,
+            slug: bot.slug,
+            execution_mode: bot.execution_mode,
+            name,
+            role: bot.role,
+            origin_template_id: bot.origin_template_id,
+            conversation_id: bot.conversation_id,
+            avatar_seed: bot.avatar_seed,
+            exec_host_id: bot.exec_host_id,
+            state: bot.state,
+            autonomy_level: bot.autonomy_level,
+            approval_mode: bot.approval_mode,
+            write_mode: bot.write_mode,
+            effective_write_scope: bot.effective_write_scope,
+            exec_tier: bot.exec_tier,
+            policy_epoch: bot.policy_epoch,
+            soul_sha256: bot.soul_sha256,
+            instructions_md: bot.instructions_md.filter(|s| !s.trim().is_empty()),
+            is_primary,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14792,7 +14941,7 @@ impl BotsPane {
             )
     }
 
-    fn render_write_mode_card(
+    pub(crate) fn render_write_mode_card(
         &self,
         bot: &BotListItemView,
         palette: &'static ThemePalette,
@@ -14896,6 +15045,11 @@ impl BotsPane {
                     .child("파일 수정 권한"),
             )
             .child(seg)
+            .child(render_effective_write_scope(
+                bot.effective_write_scope.as_ref(),
+                palette,
+                self.layout_probe.clone(),
+            ))
     }
 
     fn render_approval_mode_card(
@@ -15340,6 +15494,10 @@ impl BotsPane {
                     .child(format!(
                         "writeMode: {}",
                         BotWriteMode::from_wire(bot.write_mode.as_deref()).wire_value()
+                    ))
+                    .child(format!(
+                        "effectiveWriteScope: {}",
+                        effective_write_scope_raw(bot.effective_write_scope.as_ref())
                     ))
                     .child(format!("execTier: {}", format_exec_tier(bot.exec_tier)))
                     .child(format!("soulSha256: {soul_preview}"))
@@ -20786,6 +20944,7 @@ mod tests {
             autonomy_level: 1,
             approval_mode: None,
             write_mode: None,
+            effective_write_scope: None,
             exec_tier: 1,
             policy_epoch: 1,
             soul_sha256: None,
@@ -22104,6 +22263,7 @@ mod tests {
             autonomy_level: 1,
             approval_mode: None,
             write_mode: None,
+            effective_write_scope: None,
             exec_tier: 1,
             policy_epoch: 1,
             soul_sha256: None,
@@ -24535,6 +24695,89 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    fn known_scope(direct: BotDirectWriteScope) -> EffectiveWriteScopeView {
+        EffectiveWriteScopeView::Known(desk_protocol::BotEffectiveWriteScope { direct })
+    }
+
+    #[test]
+    fn effective_write_scope_line_notice_follows_the_server_scope_not_the_configured_mode() {
+        let claude_read_only = known_scope(BotDirectWriteScope::ReadOnly {
+            reason: BotWriteScopeReason::AsConfigured,
+        });
+        let agy_read_only = known_scope(BotDirectWriteScope::Unavailable {
+            reason: BotWriteScopeReason::AsConfigured,
+            blocked_by: "providers.agy_read_only".to_string(),
+        });
+        assert_eq!(
+            effective_write_scope_line(Some(&claude_read_only)),
+            Some(EffectiveWriteScopeLine {
+                label: "읽기 전용",
+                notice: None
+            })
+        );
+        assert_eq!(
+            effective_write_scope_line(Some(&agy_read_only)),
+            Some(EffectiveWriteScopeLine {
+                label: "사용할 수 없음",
+                notice: Some(WRITE_SCOPE_NOTICE_UNAVAILABLE)
+            })
+        );
+        assert_eq!(
+            effective_write_scope_line(Some(&known_scope(BotDirectWriteScope::ReadOnly {
+                reason: BotWriteScopeReason::RepoTree
+            })))
+            .and_then(|line| line.notice),
+            Some(WRITE_SCOPE_NOTICE_REPO_TREE)
+        );
+        assert_eq!(
+            effective_write_scope_line(Some(&known_scope(BotDirectWriteScope::WorkspaceWrite))),
+            Some(EffectiveWriteScopeLine {
+                label: "작업 폴더 수정",
+                notice: None
+            })
+        );
+    }
+
+    #[test]
+    fn effective_write_scope_line_reads_unknown_values_as_read_only_and_old_servers_as_silent() {
+        let unknown = EffectiveWriteScopeView::Unrecognized(serde_json::json!({
+            "direct": { "mode": "teleport" }
+        }));
+        assert_eq!(
+            effective_write_scope_line(Some(&unknown)),
+            Some(EffectiveWriteScopeLine {
+                label: "읽기 전용",
+                notice: Some(WRITE_SCOPE_NOTICE_UNRECOGNIZED)
+            })
+        );
+        assert_eq!(effective_write_scope_line(None), None);
+        assert_eq!(effective_write_scope_raw(None), "-");
+        assert_eq!(
+            effective_write_scope_raw(Some(&unknown)),
+            r#"{"direct":{"mode":"teleport"}}"#
+        );
+        assert_eq!(
+            effective_write_scope_raw(Some(&known_scope(BotDirectWriteScope::Unavailable {
+                reason: BotWriteScopeReason::AsConfigured,
+                blocked_by: "providers.agy_read_only".to_string(),
+            }))),
+            r#"{"direct":{"mode":"unavailable","reason":"as_configured","blockedBy":"providers.agy_read_only"}}"#
+        );
+    }
+
+    #[test]
+    fn bot_list_item_view_from_summary_carries_the_effective_write_scope() {
+        let scope = known_scope(BotDirectWriteScope::WorkspaceWrite);
+        let view = BotListItemView::from_summary(BotSummary {
+            bot_id: "b1".to_string(),
+            slug: "b1".to_string(),
+            effective_write_scope: Some(scope.clone()),
+            ..Default::default()
+        });
+        assert_eq!(view.effective_write_scope, Some(scope));
+        assert_eq!(view.name, "b1");
     }
 
     #[test]
