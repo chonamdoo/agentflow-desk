@@ -104,7 +104,7 @@ G1·G2가 덮지 못해 이 계획이 맡는 틈:
 
 ### WP-1 봇 쓰기 범위 계약(`af-protocol`)
 
-- **범위.** `server-rs/crates/af-protocol/src/bots.rs`(새 파일)에 타입 셋을 둔다. `BotWriteScopeReason`(`as_configured`, `repo_tree`, `workspace_unverified`), `mode`로 구분하는 열거형 `BotDirectWriteScope`(`read_only { reason }`, `workspace_write`, `unavailable { reason, blockedBy: string }`), `BotEffectiveWriteScope { direct }`. 유효한 상태만 표현되고 TS에서는 판별 유니온이 된다(선례 `CapabilityState`). `blockedBy`는 기능 id 문자열이다(`capabilities.rs:119`와 같은 열린 id 규칙, `CONTRACTS.md` §28). 설정값 열거형(`BotWriteMode`)은 소비자가 없어 넣지 않는다. `ts_contracts.rs`의 등록에 세 타입을 `bots.ts`로 올리고 생성 파일을 커밋한다. 왕복 시험과 불변식(`unavailable`은 `blockedBy` 필수, `read_only`는 `reason` 필수) 시험을 둔다.
+- **범위.** `server-rs/crates/af-protocol/src/bots.rs`(새 파일)에 타입 셋을 둔다. `BotWriteScopeReason`(`as_configured`, `repo_tree`, `workspace_unverified`), `mode`로 구분하는 열거형 `BotDirectWriteScope`(`read_only { reason }`, `workspace_write`, `unavailable { reason, blockedBy: string }`), `BotEffectiveWriteScope { direct }`. 유효한 상태만 표현되고 TS에서는 판별 유니온이 된다(선례 `CapabilityState`). 필드 이름은 컨테이너 수준 camelCase(`rename_all_fields`)로 정한다. `blockedBy`는 전송 형식만 기능 id 문자열이고(`capabilities.rs:119`와 같은 열린 id 규칙, `CONTRACTS.md` §28) 서버는 `CapabilityId`를 받는 생성 함수 `BotDirectWriteScope::unavailable`로만 만든다. 설정값 열거형은 이 조각에서 공유 타입으로 옮기지 않는다(서버 `providers/mod.rs:780`, GPUI `bots_pane.rs:266`, Web `bots-api.ts:150`이 각자 선언한 그대로 둔다, 안 (가)의 범위). `ts_contracts.rs`의 등록에 세 타입을 `bots.ts`로 올리고 생성 파일을 커밋한다. 왕복 시험과 불변식(`unavailable`은 `blockedBy` 필수, `read_only`는 `reason` 필수) 시험을 둔다.
 - **넣지 않는 것.** `BotSummary` 전체를 옮기지 않는다. 새 필드의 타입만 공유한다.
 - **대안 비교.**
 
@@ -130,7 +130,7 @@ G1·G2가 덮지 못해 이 계획이 맡는 틈:
   2. 운영 호출처 여덟(N1)과 시험 호출(`DS/bot_chat_runner.rs:8508,10007`, `DS/providers/claude.rs:2382`, 통합 시험 셋, 노트 §1.9의 F4)을 새 입구로 옮긴다.
   3. 프로바이더 지원 검사를 묶는다. `ensure_provider_supports_bot_turn(provider, &BotTurnPermission)`이 기존 `ensure_provider_supports_permission`(`:141-151`)을 부른다. 지금은 결과가 같다.
   4. `DS/routes_batch3/bots_platform.rs`에 봇 JSON에 `effectiveWriteScope`를 더하는 함수 하나를 두고, 봇을 돌려주는 응답(목록 `:3664`, 상세, 생성, 수정)이 모두 거친다. 값은 `context = Direct`로 1번을 부른 결과에 3번의 판정을 얹은 것이다. 직렬화는 WP-1의 타입으로 한다. `af-desk-db`는 고치지 않는다.
-  5. `DP/src/bots.rs`의 `BotSummary`와 `BotDetail`에 `effective_write_scope: Option<af_protocol::bots::BotEffectiveWriteScope>`를 더한다. **관대하게 읽는다.** `deserialize_with`로 모르는 `mode`·`reason` 값이나 모양이 틀린 값을 `None`으로 바꾼다(`DP/src/types.rs:18-48`의 기능 표지 방식). 그냥 `Option`으로 두면 봇 하나의 모르는 값이 목록 전체 디코딩을 실패시킨다(`DP/src/bots.rs:1686-1690`). 시험: 모르는 `mode`를 가진 봇이 섞인 목록이 디코딩되고 그 봇만 `None`이다. 관대한 읽기를 끄면 실패한다.
+  5. `DP/src/bots.rs`의 `BotSummary`와 `BotDetail`에 `effective_write_scope`를 더한다. 타입은 클라이언트 쪽 감싸기 열거형 `Known(af_protocol::bots::BotEffectiveWriteScope)`/`Unrecognized(serde_json::Value)`의 `Option`이다. `#[serde(default, deserialize_with = …)]`로 관대하게 읽는다: 필드가 없으면(옛 서버) `None`, 아는 모양이면 `Known`, 모르는 `mode`·`reason`이나 모양이 틀린 값이면 원문을 담은 `Unrecognized`다. 그냥 `Option`으로 두면 봇 하나의 모르는 값이 목록 전체 디코딩을 실패시킨다(`DP/src/bots.rs:1686-1690`). 시험: 모르는 `mode`인 봇과 모르는 `reason`만 가진 봇이 섞인 목록이 디코딩되고 두 봇만 `Unrecognized`다. 관대한 읽기를 끄면 실패한다. 서버 응답은 `BotDirectWriteScope::unavailable`로 만든다(4번).
 - **이 시점에 필드가 내는 값.** Claude·Codex 봇은 `read_only`(사유 `as_configured`) 또는 `workspace_write`. AGY 봇은 `workspace_write`이거나, 읽기 전용 설정이면 `unavailable`(사유 `as_configured`, `blockedBy: "providers.agy_read_only"`)다. 뒤쪽은 오늘도 실제로 거절되는 조합이다(N2).
 - **`direct`만 두는 이유.** 세션 `@봇`과 그룹 룸의 유효 권한은 그 턴의 맥락과 cwd에 달려 있어 봇 단위 값으로 낼 수 없다. 파일 경로는 싣지 않는다.
 - **계약·ADR.** 계약 변경 없음. 응답에 키 하나가 는다.
@@ -159,9 +159,9 @@ cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift -- --s
 - **범위.**
   1. `bot_summary_to_view`를 `GP/src/main.rs:11727`에서 `bots_pane.rs`의 `BotListItemView::from_summary`로 옮긴다. 시험 파일 둘의 복사본(`GP/tests/composer_real_server_journey.rs:494`, `bot_genui_skills_g66_g67_real_server.rs:269`)을 지우고 옮긴 함수를 부르게 한다.
   2. `BotListItemView`(`bots_pane.rs:1091-1104`)에 `effective_write_scope`를 싣는다.
-  3. `render_write_mode_card`(`:14795`)는 선택 칸을 설정값으로 그리고, 그 아래에 "지금 적용되는 권한"을 새 필드로 그린다. `mode`가 설정과 다르거나 `unavailable`일 때 안내 줄 `bots-write-scope-notice`를 낸다. 문구는 상수다. 초안 둘: `repo_tree`+`read_only`는 "프로젝트 저장소에 연결된 봇은 1:1 대화에서 읽기 전용으로 동작합니다. 저장소를 바꾸려면 코딩 작업으로 맡기세요." `unavailable`은 "이 프로바이더는 읽기 전용 실행을 지원하지 않아 이 봇의 1:1 대화를 시작할 수 없습니다. Claude나 Codex를 고르세요."
+  3. `render_write_mode_card`(`:14795`)는 선택 칸을 설정값으로 그리고, 그 아래에 "지금 적용되는 권한"을 새 필드로 그린다. `mode`가 설정과 다르거나 `unavailable`일 때 안내 줄 `bots-write-scope-notice`를 낸다. `Unrecognized`는 기존 설정값 정규화(`bots_pane.rs:271-276`, Web `bots-api.ts:379-381`)와 WP-4처럼 읽기 전용으로 보고 안내 줄을 낸다. 필드가 없으면(`None`, 옛 서버) 안내 줄을 내지 않는다. 문구는 상수다. 초안 둘: `repo_tree`+`read_only`는 "프로젝트 저장소에 연결된 봇은 1:1 대화에서 읽기 전용으로 동작합니다. 저장소를 바꾸려면 코딩 작업으로 맡기세요." `unavailable`은 "이 프로바이더는 읽기 전용 실행을 지원하지 않아 이 봇의 1:1 대화를 시작할 수 없습니다. Claude나 Codex를 고르세요."
   4. "작업 폴더 수정"의 설명(`:296` 일대)을 "전용 작업 폴더 안에서 파일을 만들고 수정합니다. 프로젝트 저장소 안에서는 읽기 전용입니다."로 바꾼다. 이 문장은 WP-6 전에는 앞 절반만 참이므로, **이 문구 변경만은 WP-6의 PR에 넣는다.**
-  5. 진단 줄(`:15341`)에 `effectiveWriteScope`의 원문 값을 더한다.
+  5. 진단 줄(`:15341`)에 `effectiveWriteScope`의 원문 값을 더한다. `Unrecognized`면 담아 둔 원문을 그대로 보인다.
   6. 갤러리에 상태 둘을 더한다. 저장소 강등과 `unavailable`이다. 봇 화면의 갤러리 픽스처(`GP/src/gallery/fixtures/bots_chat.rs`)가 권한 카드까지 그리는지는 `[미확인]`이고, 그리지 않으면 권한 카드가 보이는 상태를 등록부에 더한다.
 - **분류.** Class A 변경의 표시 쪽. 삭제 조건 없음. 갤러리 자체는 Class B다(ADR-0026 §3).
 - **모델 의무.** 없다.

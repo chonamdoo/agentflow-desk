@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::capabilities::CapabilityId;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
@@ -11,7 +13,11 @@ pub enum BotWriteScopeReason {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
-#[serde(tag = "mode", rename_all = "snake_case")]
+#[serde(
+    tag = "mode",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum BotDirectWriteScope {
     ReadOnly {
         reason: BotWriteScopeReason,
@@ -19,13 +25,22 @@ pub enum BotDirectWriteScope {
     WorkspaceWrite,
     Unavailable {
         reason: BotWriteScopeReason,
-        #[serde(rename = "blockedBy")]
         blocked_by: String,
     },
 }
 
+impl BotDirectWriteScope {
+    pub fn unavailable(reason: BotWriteScopeReason, blocked_by: CapabilityId) -> Self {
+        Self::Unavailable {
+            reason,
+            blocked_by: blocked_by.id().to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
 pub struct BotEffectiveWriteScope {
     pub direct: BotDirectWriteScope,
 }
@@ -68,10 +83,10 @@ mod tests {
             json!({ "mode": "workspace_write" }),
         );
         roundtrip(
-            BotDirectWriteScope::Unavailable {
-                reason: BotWriteScopeReason::RepoTree,
-                blocked_by: "providers.agy_read_only".to_string(),
-            },
+            BotDirectWriteScope::unavailable(
+                BotWriteScopeReason::RepoTree,
+                CapabilityId::ProvidersAgyReadOnly,
+            ),
             json!({
                 "mode": "unavailable",
                 "reason": "repo_tree",
