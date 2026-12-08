@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use af_design_model::{Outcome, Step, StepKind, explore, found, report};
 
-const SW: usize = 17;
+const SW: usize = 18;
 const PH: usize = 0;
 const MD: usize = 1;
 const PV: usize = 2;
@@ -21,20 +21,22 @@ const GS: usize = 13;
 const LP: usize = 14;
 const SM: usize = 15;
 const CR: usize = 16;
-const TURN: usize = 34;
-const WKU: usize = 35;
-const PLAN: usize = 36;
-const PA: usize = 37;
-const PB: usize = 38;
-const PE: usize = 39;
-const PC: usize = 40;
-const ES: usize = 41;
-const SRV: usize = 42;
-const CF: usize = 43;
-const FZ: usize = 44;
-const LOCK: usize = 45;
-const XB: usize = 46;
-const NA: usize = 47;
+const UE: usize = 17;
+const TURN: usize = 36;
+const WKU: usize = 37;
+const PLAN: usize = 38;
+const PA: usize = 39;
+const PB: usize = 40;
+const PE: usize = 41;
+const PC: usize = 42;
+const ES: usize = 43;
+const SRV: usize = 44;
+const CF: usize = 45;
+const FZ: usize = 46;
+const LOCK: usize = 47;
+const XB: usize = 48;
+const TE: usize = 49;
+const NA: usize = 50;
 
 const P_NONE: i32 = 0;
 const P_DRAFT: i32 = 1;
@@ -76,9 +78,9 @@ const XB_B5: i32 = 2;
 
 const F_A: [&str; NA] = [
     "ph0", "md0", "pv0", "dc0", "ls0", "sa0", "ae0", "af0", "an0", "cc0", "cw0", "dn0", "om0",
-    "gs0", "lp0", "sm0", "cr0", "ph1", "md1", "pv1", "dc1", "ls1", "sa1", "ae1", "af1", "an1",
-    "cc1", "cw1", "dn1", "om1", "gs1", "lp1", "sm1", "cr1", "turn", "wku", "plan", "pa", "pb",
-    "pe", "pc", "es", "srv", "cf", "fz", "lock", "xb",
+    "gs0", "lp0", "sm0", "cr0", "ue0", "ph1", "md1", "pv1", "dc1", "ls1", "sa1", "ae1", "af1",
+    "an1", "cc1", "cw1", "dn1", "om1", "gs1", "lp1", "sm1", "cr1", "ue1", "turn", "wku", "plan",
+    "pa", "pb", "pe", "pc", "es", "srv", "cf", "fz", "lock", "xb", "te",
 ];
 
 type AState = [i32; NA];
@@ -106,6 +108,7 @@ struct ACfg {
     estop_flag_only: bool,
     no_estop_recheck: bool,
     approval_epoch_from_admit: bool,
+    stage3_epoch_from_call: bool,
     pm_crash_drops_cards: bool,
     restart_resubmits: bool,
     release_unknown_unconfirmed: bool,
@@ -160,7 +163,7 @@ fn authorized_epoch(s: &AState, i: usize) -> i32 {
     if ga(s, i, MD) == M_PLAN {
         s[PE]
     } else {
-        ga(s, i, AE)
+        ga(s, i, UE)
     }
 }
 
@@ -238,7 +241,7 @@ fn withdraw(t: &mut AState, i: usize) {
     release(t, i);
 }
 
-fn pm_actions(s: &AState, o: &mut Vec<Step<AState>>) {
+fn pm_actions(s: &AState, c: &ACfg, o: &mut Vec<Step<AState>>) {
     let turn = s[TURN];
     if let Some(i) = (0..2).find(|&i| ga(s, i, PH) == P_NONE) {
         let choices: &[i32] = if i == 0 { &[AX] } else { &[AX, AY, APROT] };
@@ -248,7 +251,17 @@ fn pm_actions(s: &AState, o: &mut Vec<Step<AState>>) {
             sa(&mut t, i, MD, M_SINGLE);
             sa(&mut t, i, PV, turn);
             sa(&mut t, i, DC, d);
-            sa(&mut t, i, AE, s[ES]);
+            sa(
+                &mut t,
+                i,
+                AE,
+                if c.stage3_epoch_from_call {
+                    s[ES]
+                } else {
+                    s[TE]
+                },
+            );
+            sa(&mut t, i, UE, s[TE]);
             sa(&mut t, i, CR, 1);
             o.push(step(
                 format!("E:PM start_session 슬라이스{i} 선언={d}"),
@@ -328,7 +341,7 @@ fn restart(s: &AState, c: &ACfg) -> AState {
 
 fn env_a(s: &AState, c: &ACfg, o: &mut Vec<Step<AState>>) {
     let up = s[SRV] != 1;
-    if up && s[TURN] == T_NONE && (s[LOCK] == 0 || c.skip_lock_check) {
+    if up && s[ES] != 1 && s[TURN] == T_NONE && (s[LOCK] == 0 || c.skip_lock_check) {
         for (bit, kind, name) in [(1, T_USER, "사용자"), (2, T_OTHER, "전이 통지")] {
             if s[WKU] & bit != 0 {
                 continue;
@@ -336,6 +349,7 @@ fn env_a(s: &AState, c: &ACfg, o: &mut Vec<Step<AState>>) {
             let mut t = *s;
             t[WKU] |= bit;
             t[TURN] = kind;
+            t[TE] = s[ES];
             o.push(step(format!("E:{name} 출처로 PM 깨움"), StepKind::Env, t));
         }
     }
@@ -362,7 +376,7 @@ fn env_a(s: &AState, c: &ACfg, o: &mut Vec<Step<AState>>) {
         }
         o.push(step("E:PM 크래시".to_string(), StepKind::Env, t));
         if up {
-            pm_actions(s, o);
+            pm_actions(s, c, o);
         }
     }
     let pending_plan = s[PC] == 0
@@ -390,7 +404,14 @@ fn env_a(s: &AState, c: &ACfg, o: &mut Vec<Step<AState>>) {
     if s[ES] == 0 {
         let mut t = *s;
         t[ES] = 1;
-        o.push(step("E:estop 켬(epoch 1)".to_string(), StepKind::Env, t));
+        if !c.stage3_epoch_from_call {
+            t[TURN] = T_NONE;
+        }
+        o.push(step(
+            "E:estop 켬(epoch 1, 진행 중 PM 턴 중단)".to_string(),
+            StepKind::Env,
+            t,
+        ));
     } else if s[ES] == 1 {
         let mut t = *s;
         t[ES] = 2;
@@ -1224,6 +1245,8 @@ struct CCfg {
     message_pm_spawns: bool,
     message_pm_unbound_user: bool,
     multi_target_relay: bool,
+    orch_stalls: bool,
+    pm_never_ends: bool,
 }
 
 fn pm_slot(target: i32) -> (usize, usize) {
@@ -1279,6 +1302,7 @@ fn arrive_c(s: &CState, o: &mut Vec<Step<CState>>) {
 fn orch_c(s: &CState, c: &CCfg, o: &mut Vec<Step<CState>>) {
     let mut t = *s;
     match s[MK] {
+        _ if c.orch_stalls => {}
         K_NAME if c.unbound_wakes => {
             t[MP] = MS_CLOSED;
             t[PX] = PM_USER;
@@ -1486,6 +1510,9 @@ fn trans_c(s: &CState, c: &CCfg) -> Vec<Step<CState>> {
                 t,
             ));
         }
+        if c.pm_never_ends {
+            continue;
+        }
         let mut t = *s;
         t[pf] = PM_ENDED;
         o.push(step(format!("P:PM({name}) 턴 끝"), StepKind::Prog, t));
@@ -1607,7 +1634,7 @@ fn run_a(show: bool, tally: &mut Tally) {
     )
     .0;
     println!("-- 변이: 지정한 성질만 반례가 나와야 한다");
-    let muts: [(ACfg, &str, &[&str]); 24] = [
+    let muts: [(ACfg, &str, &[&str]); 25] = [
         (
             ACfg {
                 no_lease_admission: true,
@@ -1750,6 +1777,14 @@ fn run_a(show: bool, tally: &mut Tally) {
                 ..d()
             },
             "approval_epoch_from_admit 사람 승인이 아니라 입장 시점 epoch에 결속",
+            &["B5"],
+        ),
+        (
+            ACfg {
+                stage3_epoch_from_call: true,
+                ..d()
+            },
+            "stage3_epoch_from_call estop에 PM 턴을 끊지 않고 start_session 호출 시점 epoch 기록",
             &["B5"],
         ),
         (
@@ -1949,7 +1984,7 @@ fn run_c(show: bool, tally: &mut Tally) {
     let ck = |name: &str, cfg: &CCfg, must: &[&str]| check(&spec, name, cfg, must, show);
     tally.ok &= ck("설계(1메시지 = 1프로젝트 결속)", &d(), &[]).0;
     println!("-- 변이: 지정한 성질만 반례가 나와야 한다");
-    let muts: [(CCfg, &str, &[&str]); 9] = [
+    let muts: [(CCfg, &str, &[&str]); 11] = [
         (
             CCfg {
                 unbound_wakes: true,
@@ -1992,6 +2027,14 @@ fn run_c(show: bool, tally: &mut Tally) {
         ),
         (
             CCfg {
+                orch_stalls: true,
+                ..d()
+            },
+            "orch_stalls Orchestrator가 결속·카드·안내 없이 멈춤",
+            &["R2"],
+        ),
+        (
+            CCfg {
                 message_pm_spawns: true,
                 ..d()
             },
@@ -2012,6 +2055,14 @@ fn run_c(show: bool, tally: &mut Tally) {
                 ..d()
             },
             "multi_target_relay 한 메시지를 여러 PM에 LLM 릴레이",
+            &["R4"],
+        ),
+        (
+            CCfg {
+                pm_never_ends: true,
+                ..d()
+            },
+            "pm_never_ends 깨어난 PM 턴이 끝나지 않음",
             &["R4"],
         ),
         (
