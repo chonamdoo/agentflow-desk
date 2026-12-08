@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::realtime::mcp_endpoint::McpCaller;
+use crate::mcp_contract::ToolAnnotations;
 use crate::prompt_compaction::LiveOpenItemRef;
 use crate::providers::{SessionWorkItemsMcpAttachment, SupportedProvider};
 use crate::readonly_brief_mcp::TempMcpConfigFile;
@@ -1060,6 +1061,51 @@ pub async fn handle_session_work_items_route(
     None
 }
 
+fn work_item_record_output_schema(nullable: bool) -> Value {
+    let type_decl = if nullable {
+        json!(["object", "null"])
+    } else {
+        json!("object")
+    };
+    json!({
+        "type": type_decl,
+        "properties": {
+            "id": { "type": "string" },
+            "sessionId": { "type": "string" },
+            "projectId": { "type": ["string", "null"] },
+            "originTurnSeq": { "type": "integer", "minimum": 0 },
+            "title": { "type": "string" },
+            "verbatimConstraint": { "type": ["string", "null"] },
+            "status": {
+                "type": "string",
+                "enum": [
+                    "open",
+                    "in_progress",
+                    "blocked",
+                    "verified_done",
+                    "dropped_by_user"
+                ]
+            },
+            "evidenceRef": { "type": ["string", "null"] },
+            "createdAt": { "type": "string" },
+            "updatedAt": { "type": "string" }
+        },
+        "required": [
+            "id",
+            "sessionId",
+            "projectId",
+            "originTurnSeq",
+            "title",
+            "verbatimConstraint",
+            "status",
+            "evidenceRef",
+            "createdAt",
+            "updatedAt"
+        ],
+        "additionalProperties": false
+    })
+}
+
 /// Returns MCP tool descriptors for `desk.session.work_items.{list,upsert,transition}`.
 pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
     let session_id_prop = json!({
@@ -1078,22 +1124,43 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                 "enum": ["open", "in_progress", "blocked"]
             }
         },
-        "required": ["title"]
+        "required": ["title"],
+        "additionalProperties": false
     });
+    let record_schema = work_item_record_output_schema(false);
+    let nullable_record_schema = work_item_record_output_schema(true);
+    let list_annotations = ToolAnnotations::read_only().to_json();
+    let upsert_annotations = ToolAnnotations::local_write(false).to_json();
+    let transition_annotations = ToolAnnotations::local_write(true).to_json();
     vec![
         json!({
             "name": MCP_TOOL_WORK_ITEMS_LIST,
             "description": "List persistent work items for the session ordered with in_progress, blocked, then open items first. Omitting sessionId automatically uses the current bound session.",
+            "annotations": list_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "sessionId": session_id_prop
-                }
+                },
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string" },
+                    "workItems": {
+                        "type": "array",
+                        "items": record_schema
+                    }
+                },
+                "required": ["sessionId", "workItems"],
+                "additionalProperties": false
             }
         }),
         json!({
             "name": MCP_TOOL_WORK_ITEMS_UPSERT,
             "description": "Create or update one persistent work item (top-level title/...) or an atomic batch (items: [...]) for the session. Do NOT call this for single simple questions, greetings, or casual chat; ONLY register work items for requests with 2 or more steps, explicit constraints/requirements to preserve across turns or compaction, or follow-up verification/deployment instructions. Only open, in_progress, and blocked statuses are allowed via MCP; verified_done and dropped_by_user are host/user-only. Omitting sessionId automatically uses the current bound session.",
+            "annotations": upsert_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1112,12 +1179,44 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                         "description": "Optional atomic batch of work items to create or update in one transaction.",
                         "items": item_schema
                     }
-                }
+                },
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string" },
+                    "created": { "type": ["boolean", "null"] },
+                    "workItem": nullable_record_schema,
+                    "createdCount": { "type": ["integer", "null"], "minimum": 0 },
+                    "updatedCount": { "type": ["integer", "null"], "minimum": 0 },
+                    "items": {
+                        "type": ["array", "null"],
+                        "items": record_schema
+                    },
+                    "workItems": {
+                        "type": "array",
+                        "items": record_schema
+                    },
+                    "seq": { "type": "integer", "minimum": 0 }
+                },
+                "required": [
+                    "sessionId",
+                    "created",
+                    "workItem",
+                    "createdCount",
+                    "updatedCount",
+                    "items",
+                    "workItems",
+                    "seq"
+                ],
+                "additionalProperties": false
             }
         }),
         json!({
             "name": MCP_TOOL_WORK_ITEMS_TRANSITION,
             "description": "Transition a session work item among open, in_progress, and blocked statuses. verified_done and dropped_by_user are host/user-only and rejected on agent MCP calls. Omitting sessionId automatically uses the current bound session.",
+            "annotations": transition_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1129,7 +1228,22 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                     },
                     "title": { "type": "string" }
                 },
-                "required": ["itemId", "status"]
+                "required": ["itemId", "status"],
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string" },
+                    "workItem": record_schema,
+                    "workItems": {
+                        "type": "array",
+                        "items": record_schema
+                    },
+                    "seq": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["sessionId", "workItem", "workItems", "seq"],
+                "additionalProperties": false
             }
         }),
     ]
@@ -1247,6 +1361,9 @@ pub async fn execute_mcp_work_items_tool(
                                 "sessionId": sid,
                                 "created": outcome.created,
                                 "workItem": outcome.item,
+                                "createdCount": Value::Null,
+                                "updatedCount": Value::Null,
+                                "items": Value::Null,
                                 "workItems": work_items,
                                 "seq": outcome.seq,
                             }),
@@ -1274,6 +1391,8 @@ pub async fn execute_mcp_work_items_tool(
                         (
                             json!({
                                 "sessionId": sid,
+                                "created": Value::Null,
+                                "workItem": Value::Null,
                                 "createdCount": created_count,
                                 "updatedCount": updated_count,
                                 "items": items,
@@ -1713,6 +1832,28 @@ mod tests {
             .expect("transition status enum");
         assert!(!trans_enum.iter().any(|v| v == "verified_done"));
         assert!(!trans_enum.iter().any(|v| v == "dropped_by_user"));
+
+        for desc in &descriptors {
+            let name = desc["name"].as_str().unwrap_or("unknown");
+            crate::mcp_contract::validate_codemode_tool_descriptor(desc, name)
+                .unwrap_or_else(|err| panic!("work_items descriptor {name} failed contract: {err}"));
+        }
+        let list = descriptors
+            .iter()
+            .find(|d| d["name"] == super::MCP_TOOL_WORK_ITEMS_LIST)
+            .expect("list descriptor");
+        assert_eq!(list["annotations"]["readOnlyHint"], json!(true));
+        assert_eq!(list["annotations"]["destructiveHint"], json!(false));
+        assert_eq!(list["annotations"]["idempotentHint"], json!(true));
+        assert_eq!(list["annotations"]["openWorldHint"], json!(false));
+        assert_eq!(upsert["annotations"]["readOnlyHint"], json!(false));
+        assert_eq!(upsert["annotations"]["destructiveHint"], json!(false));
+        assert_eq!(upsert["annotations"]["idempotentHint"], json!(false));
+        assert_eq!(upsert["annotations"]["openWorldHint"], json!(false));
+        assert_eq!(transition["annotations"]["readOnlyHint"], json!(false));
+        assert_eq!(transition["annotations"]["destructiveHint"], json!(false));
+        assert_eq!(transition["annotations"]["idempotentHint"], json!(true));
+        assert_eq!(transition["annotations"]["openWorldHint"], json!(false));
     }
 
     #[tokio::test]
