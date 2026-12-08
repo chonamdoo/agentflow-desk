@@ -81,14 +81,12 @@ join_stage10_pkgs() {
   printf '%s' "$out"
 }
 
-ROOT_MANIFEST_REL="Cargo.toml"
 SERVER_MANIFEST_REL="server-rs/Cargo.toml"
 GPUI_MANIFEST_REL="experiments/desk-gpui/Cargo.toml"
 LINT_DIFF_REL="tools/lint-diff.sh"
 ARCH_RULES_REL=".agent-flow/arch-rules.toml"
 GENERATED_CONTRACTS_REL="app/apps/web/src/generated/contracts"
 
-ROOT_MANIFEST="$REPO_ROOT/$ROOT_MANIFEST_REL"
 SERVER_MANIFEST="$REPO_ROOT/$SERVER_MANIFEST_REL"
 GPUI_MANIFEST="$REPO_ROOT/$GPUI_MANIFEST_REL"
 LINT_DIFF_SCRIPT="$REPO_ROOT/$LINT_DIFF_REL"
@@ -97,8 +95,6 @@ GENERATED_CONTRACTS_DIR="$REPO_ROOT/$GENERATED_CONTRACTS_REL"
 
 ADR_LINT_PKG="af-adr-lint"
 DESK_PROTOCOL_PKG="desk-protocol"
-PROVIDER_EXEC_PKG="af-provider-exec"
-PROVIDER_EXEC_BENCH_BIN_NAME="af-provider-exec-bench"
 DESK_SERVER_PKG="af-desk-server"
 CONFORMANCE_TEST_TARGET="provider_conformance"
 ARCH_LINT_PKG="af-arch-lint"
@@ -133,7 +129,7 @@ CI_STAGE_INVENTORY=(
   "3|rustfmt_changed|run_stage_3|rustfmt --edition 2024 --check on changed .rs files|rustfmt"
   "4|clippy_server_rs|run_stage_4|cargo clippy (server-rs workspace)|${SERVER_MANIFEST_REL}:--workspace"
   "5|clippy_desk_protocol|run_stage_5|cargo clippy (desk-protocol)|${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}"
-  "6|gate_g1|run_stage_6|Gate G1: Rust release sizes, zero-deps, Rust < Bun/Node bench, and server/MCP budgets|${ROOT_MANIFEST_REL}:${PROVIDER_EXEC_PKG}+${PROVIDER_EXEC_BENCH_BIN_NAME},${SERVER_MANIFEST_REL}:${G1_SERVER_PKGS_SUMMARY}"
+  "6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, and server/MCP budgets|${SERVER_MANIFEST_REL}:${G1_SERVER_PKGS_SUMMARY}"
   "7|repo_guards_and_node_lints|run_stage_7|Rust repo guards & Node af boundary/single-core lints|${LINT_DIFF_REL},${STAGE7_NODE_SCRIPTS_SUMMARY}"
   "8|provider_conformance|run_stage_8|provider_conformance test suite|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${CONFORMANCE_TEST_TARGET}"
   "9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|${SERVER_MANIFEST_REL}:${ARCH_LINT_PKG},${ARCH_RULES_REL}"
@@ -240,22 +236,6 @@ run_stage_5() {
 }
 
 run_stage_6() {
-  local dep_tree
-  dep_tree="$(cargo tree --manifest-path "$ROOT_MANIFEST" -p "$PROVIDER_EXEC_PKG" --edges normal,build)"
-  if [ -z "$dep_tree" ]; then
-    echo "check-adr-ci.sh: Stage 6 failed (empty cargo tree output for $PROVIDER_EXEC_PKG)" >&2
-    exit 1
-  fi
-  local dep_lines
-  dep_lines="$(printf '%s\n' "$dep_tree" | wc -l | tr -d ' ')"
-  if [ "$dep_lines" -ne 1 ]; then
-    echo "check-adr-ci.sh: crates/$PROVIDER_EXEC_PKG must have 0 external dependencies:" >&2
-    printf '%s\n' "$dep_tree" >&2
-    exit 1
-  fi
-
-  cargo build --locked --manifest-path "$ROOT_MANIFEST" -p "$PROVIDER_EXEC_PKG" --bins --release
-
   local -a server_pkg_args=()
   local pkg
   for pkg in "${G1_SERVER_PKGS[@]}"; do
@@ -263,44 +243,31 @@ run_stage_6() {
   done
   cargo build --locked --manifest-path "$SERVER_MANIFEST" "${server_pkg_args[@]}" --release
 
-  local root_target_dir server_target_dir
+  local server_target_dir
   if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-    root_target_dir="$CARGO_TARGET_DIR"
     server_target_dir="$CARGO_TARGET_DIR"
   else
-    root_target_dir="$REPO_ROOT/target"
     server_target_dir="$REPO_ROOT/server-rs/target"
   fi
-  local provider_exec_bench_bin="$root_target_dir/release/$PROVIDER_EXEC_BENCH_BIN_NAME"
   local desk_tools_bin="$server_target_dir/release/$DESK_TOOLS_PKG"
 
-  cargo test --locked --manifest-path "$ROOT_MANIFEST" -p "$PROVIDER_EXEC_PKG"
-
-  local -a bench_args=(--iterations 1000 --strict-vs-js --repo-root "$REPO_ROOT")
-  local -a gate_args=(size-speed-gate --repo-root "$REPO_ROOT" --root-target-dir "$root_target_dir" --server-target-dir "$server_target_dir")
+  local -a gate_args=(size-speed-gate --repo-root "$REPO_ROOT" --server-target-dir "$server_target_dir")
   if [ "$STRICT_MODE" -eq 1 ]; then
     gate_args+=(--strict)
   else
     if ! command -v bun >/dev/null 2>&1; then
-      bench_args+=(--allow-missing-bun)
       gate_args+=(--allow-missing-bun)
     fi
     if ! command -v node >/dev/null 2>&1; then
-      bench_args+=(--allow-missing-node)
       gate_args+=(--allow-missing-node)
     fi
   fi
 
-  if [ ! -x "$provider_exec_bench_bin" ]; then
-    echo "check-adr-ci.sh: Stage 6 failed (missing executable $provider_exec_bench_bin)" >&2
-    exit 1
-  fi
   if [ ! -x "$desk_tools_bin" ]; then
     echo "check-adr-ci.sh: Stage 6 failed (missing executable $desk_tools_bin)" >&2
     exit 1
   fi
 
-  "$provider_exec_bench_bin" "${bench_args[@]}"
   "$desk_tools_bin" "${gate_args[@]}"
 }
 

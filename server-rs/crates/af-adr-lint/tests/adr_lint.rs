@@ -543,14 +543,6 @@ fn unsafe_rust_and_cargo_toml_weakening_and_misnested_keys() {
 fn check_manifests_validates_all_workspaces_and_rejects_misnested_or_missing_forbid() {
     let ok_repo = TempDir::new("manifests-ok");
     ok_repo.write(
-        "Cargo.toml",
-        "[workspace]\nmembers = [\"crates/af-provider-exec\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
-    );
-    ok_repo.write(
-        "crates/af-provider-exec/Cargo.toml",
-        "[package]\nname = \"af-provider-exec\"\n[lints]\nworkspace = true\n",
-    );
-    ok_repo.write(
         "server-rs/Cargo.toml",
         "[workspace]\nmembers = [\"crates/foo\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
     );
@@ -571,14 +563,6 @@ fn check_manifests_validates_all_workspaces_and_rejects_misnested_or_missing_for
 
     let bad_repo = TempDir::new("manifests-bad");
     bad_repo.write(
-        "Cargo.toml",
-        "[workspace]\nmembers = [\"crates/af-provider-exec\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
-    );
-    bad_repo.write(
-        "crates/af-provider-exec/Cargo.toml",
-        "[package]\nname = \"af-provider-exec\"\n[lints]\nworkspace = true\n[dependencies]\nserde = \"1\"\n",
-    );
-    bad_repo.write(
         "server-rs/Cargo.toml",
         "[workspace]\nmembers = [\"crates/foo\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
     );
@@ -595,7 +579,6 @@ fn check_manifests_validates_all_workspaces_and_rejects_misnested_or_missing_for
         "[package]\nname = \"ui\"\n",
     );
     let bad_v = check_manifests_in_dir(bad_repo.path());
-    assert!(has_rule(&bad_v, "ADR-0006-PROVIDER-EXEC-ZERO-DEPS"));
     assert!(
         bad_v
             .iter()
@@ -1081,15 +1064,15 @@ fn real_git_repo_cli_staged_base_invalid_ref_and_manifests() {
     let repo = TempDir::new("git-e2e");
     run_git_cmd(repo.path(), &["init", "-b", "main"]);
     repo.write(
-        "Cargo.toml",
-        "[workspace]\nmembers = [\"crates/af-provider-exec\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+        "server-rs/Cargo.toml",
+        "[workspace]\nmembers = [\"crates/demo\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
     );
     repo.write(
-        "crates/af-provider-exec/Cargo.toml",
-        "[package]\nname = \"af-provider-exec\"\n[lints]\nworkspace = true\n",
+        "server-rs/crates/demo/Cargo.toml",
+        "[package]\nname = \"demo\"\n[lints]\nworkspace = true\n",
     );
     repo.write(
-        "crates/af-provider-exec/src/lib.rs",
+        "server-rs/crates/demo/src/lib.rs",
         "#![forbid(unsafe_code)]\npub fn ok() -> u8 { 1 }\n",
     );
     run_git_cmd(repo.path(), &["add", "."]);
@@ -1108,20 +1091,20 @@ fn real_git_repo_cli_staged_base_invalid_ref_and_manifests() {
 
     run_git_cmd(repo.path(), &["checkout", "-b", "feat/test"]);
     repo.write(
-        "crates/af-provider-exec/src/lib.rs",
+        "server-rs/crates/demo/src/lib.rs",
         "#![forbid(unsafe_code)]\n// bad explanatory comment\npub fn ok() -> u8 { 1 }\n",
     );
-    run_git_cmd(repo.path(), &["add", "crates/af-provider-exec/src/lib.rs"]);
+    run_git_cmd(repo.path(), &["add", "server-rs/crates/demo/src/lib.rs"]);
 
     let staged_fail = run_cli(&["--staged", "--repo-root", root_str], &[]);
     assert_eq!(staged_fail.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&staged_fail.stderr).contains("[ADR-0001-NO-COMMENTS]"));
 
     repo.write(
-        "crates/af-provider-exec/src/lib.rs",
+        "server-rs/crates/demo/src/lib.rs",
         "#![forbid(unsafe_code)]\npub fn ok() -> u8 { 2 }\n",
     );
-    run_git_cmd(repo.path(), &["add", "crates/af-provider-exec/src/lib.rs"]);
+    run_git_cmd(repo.path(), &["add", "server-rs/crates/demo/src/lib.rs"]);
     let staged_ok = run_cli(&["--staged", "--repo-root", root_str], &[]);
     assert_eq!(staged_ok.status.code(), Some(0));
 
@@ -1153,8 +1136,8 @@ fn real_git_repo_cli_staged_base_invalid_ref_and_manifests() {
     assert_eq!(legacy_env_ok.status.code(), Some(0));
 
     repo.write(
-        "crates/af-provider-exec/Cargo.toml",
-        "[package]\nname = \"af-provider-exec\"\n[lints.rust]\nunsafe_code = \"warn\"\n",
+        "server-rs/crates/demo/Cargo.toml",
+        "[package]\nname = \"demo\"\n[lints.rust]\nunsafe_code = \"warn\"\n",
     );
     let manifests_fail = run_cli(&["--check-manifests", "--repo-root", root_str], &[]);
     assert_eq!(manifests_fail.status.code(), Some(1));
@@ -1561,19 +1544,11 @@ fn b1_check_adr_ci_fails_closed_under_ci_true_and_strict_when_vitest_missing() {
     let sandbox = TempDir::new("ci-stage7");
     sandbox.write("tools/check-adr-ci.sh", &script_body);
     sandbox.write("tools/lint-diff.sh", "#!/bin/sh\nexit 0\n");
-    sandbox.write("target/release/af-provider-exec", "tiny-bin");
-    sandbox.write(
-        "target/release/af-provider-exec-bench",
-        "#!/bin/sh\nexit 0\n",
-    );
     sandbox.write(
         "server-rs/target/release/af-desk-tools",
         "#!/bin/sh\nexit 0\n",
     );
-    sandbox.write(
-        "bin/cargo",
-        "#!/bin/sh\nif [ \"$1\" = \"tree\" ]; then echo 'af-provider-exec v0.1.0'; fi\nexit 0\n",
-    );
+    sandbox.write("bin/cargo", "#!/bin/sh\nexit 0\n");
     sandbox.write("bin/rustfmt", "#!/bin/sh\nexit 0\n");
     sandbox.write("bin/node", "#!/bin/sh\nexit 0\n");
     sandbox.write("bin/pnpm", "#!/bin/sh\nexit 0\n");
@@ -1588,7 +1563,6 @@ fn b1_check_adr_ci_fails_closed_under_ci_true_and_strict_when_vitest_missing() {
         for rel in [
             "tools/check-adr-ci.sh",
             "tools/lint-diff.sh",
-            "target/release/af-provider-exec-bench",
             "server-rs/target/release/af-desk-tools",
             "bin/cargo",
             "bin/rustfmt",
