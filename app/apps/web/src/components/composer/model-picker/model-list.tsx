@@ -3,20 +3,20 @@ import { ArrowRight, Check, Eye, EyeOff, Search, Star, TriangleAlert } from "luc
 import type { KeyboardEvent, ReactNode, RefObject } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { cn } from "@/lib/utils";
-import type { Availability, ModelRow } from "./logic";
+import type { ModelRow, ProviderConnectionNotice, ProviderConnectionTarget } from "./logic";
 
 /**
- * Shown above the models of a provider that isn't set up on this machine. The models stay
- * pickable: detection can lag, and a session may already run on that provider.
+ * Shown above the models of a provider that isn't set up, has no connected models, or needs
+ * authentication. The models stay pickable when listed: detection can lag behind a login.
  */
 export function SetupNotice({
   name,
-  availability,
-  onOpenSetup,
+  notice,
+  onNavigate,
 }: {
   name: string;
-  availability: Availability;
-  onOpenSetup: () => void;
+  notice: ProviderConnectionNotice;
+  onNavigate: (target: ProviderConnectionTarget) => void;
 }) {
   return (
     <div
@@ -25,23 +25,56 @@ export function SetupNotice({
     >
       <p className="flex items-center gap-1.5 font-medium text-foreground">
         <TriangleAlert className="size-3.5 text-status-waiting" aria-hidden />
-        {name}: {availability.reason}
+        {name}: {notice.reason}
       </p>
-      {availability.detail && <p className="text-muted-foreground">{availability.detail}</p>}
-      {availability.command && (
+      {notice.detail && <p className="text-muted-foreground">{notice.detail}</p>}
+      {notice.command && (
         <p className="text-muted-foreground">
-          Run <code className="rounded bg-muted px-1 py-0.5 font-mono">{availability.command}</code>{" "}
-          in a terminal, then check again.
+          Run <code className="rounded bg-muted px-1 py-0.5 font-mono">{notice.command}</code> in a
+          terminal, then check again.
         </p>
       )}
-      <button
-        type="button"
-        onClick={onOpenSetup}
-        className="mt-1 inline-flex items-center gap-1 rounded-md px-1.5 py-1 font-medium text-primary outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/50"
-      >
-        Open setup <ArrowRight className="size-3" aria-hidden />
-      </button>
+      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          data-testid={
+            notice.primaryAction.target === "providers"
+              ? "model-picker-connect-shortcut"
+              : "model-picker-setup-shortcut"
+          }
+          onClick={() => onNavigate(notice.primaryAction.target)}
+          className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 font-medium text-primary outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/50"
+        >
+          {notice.primaryAction.label} <ArrowRight className="size-3" aria-hidden />
+        </button>
+        {notice.secondaryAction ? (
+          <SecondaryNoticeAction action={notice.secondaryAction} onNavigate={onNavigate} />
+        ) : null}
+      </div>
     </div>
+  );
+}
+
+function SecondaryNoticeAction({
+  action,
+  onNavigate,
+}: {
+  action: NonNullable<ProviderConnectionNotice["secondaryAction"]>;
+  onNavigate: (target: ProviderConnectionTarget) => void;
+}) {
+  return (
+    <button
+      type="button"
+      data-testid={
+        action.target === "providers"
+          ? "model-picker-connect-shortcut"
+          : "model-picker-setup-shortcut"
+      }
+      onClick={() => onNavigate(action.target)}
+      className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 font-medium text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
+    >
+      {action.label} <ArrowRight className="size-3" aria-hidden />
+    </button>
   );
 }
 
@@ -272,13 +305,13 @@ export function ModelList({
         className="min-h-0 flex-1 overflow-y-auto p-1.5 scroll-thin"
       >
         {notice}
-        {rows.length === 0 && !hiddenToggle?.count ? (
+        {rows.length === 0 && !hiddenToggle?.count && (query || empty !== "") ? (
           <CommandPrimitive.Empty className="px-3 py-6 text-center text-xs text-muted-foreground">
             {query
               ? `No models match "${query}"`
               : (empty ?? "This provider reports no models yet.")}
           </CommandPrimitive.Empty>
-        ) : (
+        ) : rows.length > 0 ? (
           rows.map((row) => (
             <Row
               key={row.key}
@@ -293,7 +326,7 @@ export function ModelList({
               onToggleHidden={onToggleHidden}
             />
           ))
-        )}
+        ) : null}
         {hiddenToggle && hiddenToggle.count > 0 && (
           <CommandPrimitive.Item
             value={HIDDEN_TOGGLE}

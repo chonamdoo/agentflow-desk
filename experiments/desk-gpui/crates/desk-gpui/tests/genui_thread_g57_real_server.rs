@@ -564,6 +564,7 @@ fn snapshot_to_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
                 role_kind: ThreadRoleKind::User,
                 body: msg.input.text.clone(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             }),
             Item::AssistantMessage(msg) => views.push(ThreadItemView {
@@ -572,6 +573,7 @@ fn snapshot_to_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
                 role_kind: ThreadRoleKind::Assistant,
                 body: msg.text.clone(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             }),
             _ => {}
