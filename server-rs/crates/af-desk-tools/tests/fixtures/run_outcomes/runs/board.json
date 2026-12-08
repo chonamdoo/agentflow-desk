@@ -7,121 +7,157 @@
       "board": {
         "runs": [
           {
-            "run": "done-ok",
+            "run": "0192f3a4-5b6c-7000-8000-000000000001",
             "desired": "done",
             "intent_pending": false,
-            "card_state": "READY_TO_MERGE"
+            "card_state": "MERGED"
           },
           {
-            "run": "user-abort",
+            "run": "0192f3a4-5b6c-7000-8000-000000000002",
             "desired": "aborted",
             "intent_pending": false,
             "card_state": "CANCELLED"
           },
           {
-            "run": "hold-abort",
+            "run": "0192f3a4-5b6c-7000-8000-000000000003",
             "desired": "aborted",
             "intent_pending": false,
             "card_state": "CANCELLED"
           },
           {
-            "run": "agent-abort",
+            "run": "0192f3a4-5b6c-7000-8000-000000000004",
             "desired": "aborted",
             "intent_pending": false,
             "card_state": "CANCELLED"
           },
           {
-            "run": "abort-pending",
+            "run": "0192f3a4-5b6c-7000-8000-000000000005",
             "desired": "aborted",
             "intent_pending": true,
             "card_state": "ABORTING"
           },
           {
-            "run": "blocked-takeover",
+            "run": "0192f3a4-5b6c-7000-8000-000000000006",
             "desired": "done",
             "intent_pending": false,
             "card_state": "READY_TO_MERGE"
           },
           {
-            "run": "host-run",
+            "run": "0192f3a4-5b6c-7000-8000-000000000007",
             "desired": "done",
             "intent_pending": false,
             "card_state": "READY_TO_MERGE"
           },
           {
-            "run": "paged",
+            "run": "0192f3a4-5b6c-7000-8000-000000000008",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "PR_OPEN"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000009",
             "desired": "done",
             "intent_pending": false,
             "card_state": "READY_TO_MERGE"
           },
           {
-            "run": "seq-gap",
-            "desired": "done",
-            "intent_pending": false,
-            "card_state": "READY_TO_MERGE"
-          },
-          {
-            "run": "no-events",
+            "run": "0192f3a4-5b6c-7000-8000-000000000010",
             "desired": "aborted",
             "intent_pending": false,
             "card_state": "CANCELLED"
           },
           {
-            "run": "merged-unreviewed",
+            "run": "0192f3a4-5b6c-7000-8000-000000000011",
             "desired": "done",
             "intent_pending": false,
             "card_state": "MERGED"
           },
           {
-            "run": "blocked-live",
+            "run": "0192f3a4-5b6c-7000-8000-000000000012",
             "desired": "live",
             "intent_pending": false,
             "card_state": "BLOCKED"
           },
           {
-            "run": "observe-pass-live",
+            "run": "0192f3a4-5b6c-7000-8000-000000000013",
             "desired": "live",
             "intent_pending": false,
             "card_state": "WORKING"
           },
           {
-            "run": "rule-violation",
+            "run": "0192f3a4-5b6c-7000-8000-000000000014",
             "desired": "done",
             "intent_pending": false,
             "card_state": "READY_TO_MERGE"
           },
           {
-            "run": "fail-unreviewed",
+            "run": "0192f3a4-5b6c-7000-8000-000000000015",
             "desired": "done",
             "intent_pending": false,
             "card_state": "MERGED"
           },
           {
-            "run": "merged-aborted",
+            "run": "0192f3a4-5b6c-7000-8000-000000000016",
             "desired": "aborted",
             "intent_pending": false,
             "card_state": "CANCELLED"
           },
           {
-            "run": "first-seq-4",
+            "run": "0192f3a4-5b6c-7000-8000-000000000017",
             "desired": "done",
             "intent_pending": false,
             "card_state": "READY_TO_MERGE"
           },
           {
-            "run": "empty-events",
+            "run": "0192f3a4-5b6c-7000-8000-000000000018",
             "desired": "done",
             "intent_pending": false,
             "card_state": "READY_TO_MERGE"
           },
           {
-            "run": "page-gap",
+            "run": "0192f3a4-5b6c-7000-8000-000000000019",
             "desired": "done",
             "intent_pending": false,
             "card_state": "READY_TO_MERGE"
           },
           {
-            "run": "no-run-done",
+            "run": "0192f3a4-5b6c-7000-8000-000000000020",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000021",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000022",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000023",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000024",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000025",
+            "desired": "done",
+            "intent_pending": false,
+            "card_state": "READY_TO_MERGE"
+          },
+          {
+            "run": "0192f3a4-5b6c-7000-8000-000000000026",
             "desired": "done",
             "intent_pending": false,
             "card_state": "READY_TO_MERGE"
@@ -130,46 +166,46 @@
         "requests": [
           {
             "request_id": "r1",
-            "origin": "card:x",
+            "origin": "card:a",
             "state": "cancelled",
             "refused": "dirty_leader"
           },
           {
             "request_id": "r2",
-            "origin": "card:y",
+            "origin": "card:b",
             "state": "queued",
             "refused": null
           }
         ],
         "prs": [
           {
-            "run": "merged-unreviewed",
+            "run": "0192f3a4-5b6c-7000-8000-000000000011",
             "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "url": "https://example.invalid/pr",
+            "url": "https://example.invalid/pr/1",
             "merged": true
           },
           {
-            "run": "done-ok",
+            "run": "0192f3a4-5b6c-7000-8000-000000000001",
             "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "url": "https://example.invalid/pr",
+            "url": "https://example.invalid/pr/1",
             "merged": true
           },
           {
-            "run": "paged",
+            "run": "0192f3a4-5b6c-7000-8000-000000000008",
             "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "url": "https://example.invalid/pr",
+            "url": "https://example.invalid/pr/1",
             "merged": false
           },
           {
-            "run": "fail-unreviewed",
+            "run": "0192f3a4-5b6c-7000-8000-000000000015",
             "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "url": "https://example.invalid/pr",
+            "url": "https://example.invalid/pr/1",
             "merged": true
           },
           {
-            "run": "merged-aborted",
+            "run": "0192f3a4-5b6c-7000-8000-000000000016",
             "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "url": "https://example.invalid/pr",
+            "url": "https://example.invalid/pr/1",
             "merged": true
           }
         ]
@@ -181,31 +217,31 @@
       "board": {
         "runs": [
           {
-            "run": "no-abort-record",
+            "run": "0192f3a4-5b6c-7000-8000-000000000027",
             "desired": "aborted",
             "intent_pending": false,
             "card_state": "CANCELLED"
           },
           {
-            "run": "merged-live",
+            "run": "0192f3a4-5b6c-7000-8000-000000000028",
             "desired": "live",
             "intent_pending": false,
-            "card_state": "WORKING"
+            "card_state": "MERGED"
           }
         ],
         "requests": [
           {
             "request_id": "r3",
-            "origin": "card:z",
+            "origin": "card:c",
             "state": "cancelled",
             "refused": null
           }
         ],
         "prs": [
           {
-            "run": "merged-live",
+            "run": "0192f3a4-5b6c-7000-8000-000000000028",
             "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "url": "https://example.invalid/pr",
+            "url": "https://example.invalid/pr/1",
             "merged": true
           }
         ]

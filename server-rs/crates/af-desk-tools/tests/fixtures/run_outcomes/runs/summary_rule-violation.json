@@ -7,7 +7,7 @@
     "verify": [
       {
         "stack": "default",
-        "result": "pass",
+        "result": "green",
         "flaky": false,
         "receipt": null
       }
@@ -20,7 +20,7 @@
       },
       {
         "gate": "g1",
-        "outcome": "pass",
+        "outcome": "green",
         "flaky": false
       }
     ]

@@ -118,7 +118,7 @@ G1·G2가 덮지 못해 이 계획이 맡는 틈:
 - **분류.** Class A. G2 관문의 일부다(`A29:94`). 삭제 조건 없음.
 - **모델 의무.** 없다. 타입 선언이다.
 - **수락 명령.** 표의 `gen-ts-contracts --check`, `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-protocol`, `cargo run --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- contract-parity-gate --repo-root .`.
-- **끄면 실패.** `A33:477`의 여섯(분류 순서, `intent_pending` 검사, seq 연속 검사, `requests[]` 분리, `prs[]` 읽기)과 다음을 더한다: 규칙 위반(4)과 미검증 병합(5)의 순서, 규칙 위반의 "하나라도 fail", `merged`이면서 `aborted`인 run, 첫 `seq`가 1이 아닌 입력, 쪽 경계의 `seq` 빈틈, 빈 이벤트 파일, `run.done` 없는 끝 상태 run, 급감 기준 65%의 경계(정확히 35% 감소는 세고 그보다 조금 덜 줄면 세지 않음)와 직전 10,000 미만, 0 토큰 줄, 캐시 비율의 분모에서 `cacheWriteTokens`를 빼는 경우, 스레드를 섞어 이웃을 잡는 경우, 머리줄이 다른 CSV를 통과시키는 경우. 그리고 "관찰 게이트가 전부 `pass`인데 `desired`가 `done`이 아닌 run은 완료로 세지 않는다"(이전 판 §9의 1a).
+- **끄면 실패.** Rust 타입의 값 하나의 이름을 바꾸고 생성 파일을 그대로 두면 `--check`가 실패한다(G2의 변이 증명, `A29:114`). 생성 파일을 손으로 고쳐도 같다.
 - **화면.** GPUI, Web, iOS, Android 모두 변화 없음. 이 조각은 서버 응답을 바꾸지 않는다.
 
 ### WP-2 권한 단일 입구와 응답 필드(동작 불변)
@@ -308,7 +308,7 @@ sh tools/gallery-gate.sh
 - **분류.** Class B. 런타임에 연결되지 않아 `AFDESK_B_OFF=1` 분기는 필요 없다(`A33:145`). **삭제 조건**: `af`가 끝 상태 분포를 읽기 동사로 직접 내면 run 쪽을 지운다. 사용량 화면이나 라우트가 같은 문맥 지표를 직접 내면 문맥 쪽을 지운다.
 - **모델 의무.** 없다(`A33:149`).
 - **수락 명령.** `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --test run_outcomes_cli`. 합성 입력의 보고서를 기대 파일과 바이트로 비교한다. Stage 10이 `af-desk-tools` 전체 시험을 이미 돌리므로 이 시험은 CI에서 돈다(노트 §3.1).
-- **끄면 실패.** `A33:477`의 여섯(분류 순서, `cause` 기본값, `intent_pending` 검사, seq 연속 검사, `requests[]` 분리, `prs[]` 읽기)에 넷을 더한다: 캐시 비율의 분모에서 `cacheWriteTokens`를 빼면 기대값이 달라지는 사례, 급감 기준을 끄면 급감 0이 되는 사례, 스레드를 섞어 이웃을 잡으면 급감이 늘어나는 사례, 머리줄이 다른 CSV를 통과시키면 실패하는 사례. 그리고 "관찰 게이트가 전부 `pass`인데 `desired`가 `done`이 아닌 run은 완료로 세지 않는다"(이전 판 §9의 1a).
+- **끄면 실패.** `A33:477`의 여섯(분류 순서, `intent_pending` 검사, seq 연속 검사, `requests[]` 분리, `prs[]` 읽기)과 다음을 더한다: 규칙 위반(4)과 미검증 병합(5)의 순서, 규칙 위반의 "하나라도 fail", `merged`이면서 `aborted`인 run, 첫 `seq`가 1이 아닌 입력, 쪽 경계의 `seq` 빈틈, 빈 이벤트 파일, `run.done` 없는 끝 상태 run, 입력 파일의 run id가 키의 run과 다른 경우(이벤트 `agent_flow.run_id`, `summary.run`, `af-cost/1`의 `run`과 `runs[]`), `--since`로 낸 다중 run 비용 파일에서 키의 run만 고르는 경우, `calls[]`가 비었거나 `kind`가 없는 비용 파일(빈 것은 `-`, 깨진 것은 입력 불완전), `seq`와 `--after-seq`의 `u64` 한계, 급감 기준 65%의 경계(정확히 35% 감소는 세고 그보다 조금 덜 줄면 세지 않음)와 직전이 정확히 10,000인 경계와 9,999, 0 토큰 줄(직전 값을 덮어쓰지 않음), 캐시 비율의 분모에서 `cacheWriteTokens`를 빼는 경우, 스레드를 섞어 이웃을 잡는 경우, 머리줄이 다른 CSV를 통과시키는 경우. 그리고 "관찰 게이트가 전부 `pass`인데 `desired`가 `done`이 아닌 run은 완료로 세지 않는다"(이전 판 §9의 1a).
 - **표본 관문.** 끝난 run 30건 또는 14일 가운데 늦은 쪽을 채우기 전에는 어떤 차단·승격의 근거로도 쓰지 않는다(`A33:483-487`). 문맥 지표의 기준값은 WP-15가 정한 절차로 사람이 정한다.
 - **화면.** 없음.
 

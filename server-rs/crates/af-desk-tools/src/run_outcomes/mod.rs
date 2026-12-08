@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 
-use classify::{Board, Class, Inputs, Outcome};
+use classify::{Board, Class, CostEvidence, Inputs, Outcome, SummaryEvidence};
 use serde_json::Value;
 use usage::{
     DROP_CEILING_PERCENT, DROP_MIN_PREV_TOKENS, IDLE_BUCKET_LABELS, ThreadStats, UsageOutcome,
@@ -129,7 +129,9 @@ fn insert_keyed(options: &mut Options, flag: &str, key: &str, rest: &str) -> Res
         _ => {
             let n = rest
                 .parse::<u64>()
-                .map_err(|_| format!("--after-seq 값은 정수다: {rest}"))?;
+                .ok()
+                .filter(|n| *n < u64::MAX)
+                .ok_or_else(|| format!("--after-seq 값은 u64::MAX 미만의 정수다: {rest}"))?;
             if options.after_seq.insert(key.to_string(), n).is_some() {
                 return Err(duplicate());
             }
@@ -175,6 +177,7 @@ fn build_report(options: &Options) -> Result<(String, bool), String> {
 fn write_runs(out: &mut String, board: &Board, options: &Options) -> Result<(), String> {
     let mut outcomes: Vec<(&String, Outcome)> = Vec::new();
     for (key, run) in &board.runs {
+        let run_id = key.split_once('/').map_or(key.as_str(), |(_, r)| r);
         let events = match options.events.get(key) {
             Some(paths) => {
                 let pages = paths
@@ -182,23 +185,38 @@ fn write_runs(out: &mut String, board: &Board, options: &Options) -> Result<(), 
                     .map(|p| read_file(p).map(|text| (p.clone(), text)))
                     .collect::<Result<Vec<_>, _>>()?;
                 let after = options.after_seq.get(key).copied().unwrap_or(0);
-                Some(classify::parse_events(&pages, after))
+                Some(classify::parse_events(&pages, after, run_id))
             }
             None => None,
         };
+        let mut input_problem = None;
         let observed_fail = match options.summaries.get(key) {
             Some(path) => {
                 let summary: Value = serde_json::from_str(&read_file(path)?)
                     .map_err(|e| format!("{path}: summary JSON: {e}"))?;
-                classify::any_observed_failed(&summary).map_err(|e| format!("{path}: {e}"))?
+                match classify::read_summary(&summary, run_id)
+                    .map_err(|e| format!("{path}: {e}"))?
+                {
+                    SummaryEvidence::ObservedFail(fail) => fail,
+                    SummaryEvidence::Mispaired(problem) => {
+                        input_problem.get_or_insert(problem);
+                        false
+                    }
+                }
             }
             None => false,
         };
         let host_only = match options.costs.get(key) {
-            Some(path) => Some(
-                classify::parse_cost_host_only(&read_file(path)?)
-                    .map_err(|e| format!("{path}: {e}"))?,
-            ),
+            Some(path) => match classify::parse_cost(&read_file(path)?, run_id)
+                .map_err(|e| format!("{path}: {e}"))?
+            {
+                CostEvidence::HostOnly(host) => Some(host),
+                CostEvidence::Empty => None,
+                CostEvidence::Mispaired(problem) => {
+                    input_problem.get_or_insert(problem);
+                    None
+                }
+            },
             None => None,
         };
         let inputs = Inputs {
@@ -206,6 +224,7 @@ fn write_runs(out: &mut String, board: &Board, options: &Options) -> Result<(), 
             events: events.as_ref(),
             observed_fail,
             host_only,
+            input_problem,
         };
         outcomes.push((key, classify::classify(run, &inputs)));
     }

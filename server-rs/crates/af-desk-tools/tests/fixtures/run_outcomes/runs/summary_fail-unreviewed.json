@@ -7,7 +7,7 @@
     "verify": [
       {
         "stack": "default",
-        "result": "pass",
+        "result": "green",
         "flaky": false,
         "receipt": null
       }
@@ -15,7 +15,7 @@
     "observed": [
       {
         "gate": "g0",
-        "outcome": "pass",
+        "outcome": "green",
         "flaky": false
       },
       {

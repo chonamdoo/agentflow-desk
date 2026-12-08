@@ -1,13 +1,13 @@
 {
   "summary": {
     "schema": 1,
-    "run": "0192f3a4-5b6c-7000-8000-000000000013",
+    "run": "0192f3a4-5b6c-7000-8000-000000000001",
     "outcome": "done",
     "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "verify": [
       {
         "stack": "default",
-        "result": "pass",
+        "result": "green",
         "flaky": false,
         "receipt": null
       }
@@ -15,12 +15,12 @@
     "observed": [
       {
         "gate": "g0",
-        "outcome": "pass",
+        "outcome": "fail",
         "flaky": false
       },
       {
         "gate": "g1",
-        "outcome": "pass",
+        "outcome": "green",
         "flaky": false
       }
     ]

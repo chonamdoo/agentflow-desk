@@ -7,16 +7,16 @@
       "board": {
         "runs": [
           {
-            "run": "gate-live",
+            "run": "0192f3a4-5b6c-7000-8000-000000000901",
             "desired": "live",
             "intent_pending": false,
             "card_state": "WORKING"
           },
           {
-            "run": "gate-done",
-            "desired": "done",
+            "run": "0192f3a4-5b6c-7000-8000-000000000902",
+            "desired": "aborted",
             "intent_pending": false,
-            "card_state": "READY_TO_MERGE"
+            "card_state": "CANCELLED"
           }
         ],
         "requests": [],

@@ -142,9 +142,9 @@ pub struct Events {
     pub has_done: bool,
 }
 
-pub fn parse_events(pages: &[(String, String)], after_seq: u64) -> Events {
+pub fn parse_events(pages: &[(String, String)], after_seq: u64, run: &str) -> Events {
     let mut events = Events::default();
-    let mut expected = after_seq + 1;
+    let mut expected = after_seq.saturating_add(1);
     let mut seen = 0usize;
     for (path, text) in pages {
         let name = std::path::Path::new(path)
@@ -176,12 +176,25 @@ pub fn parse_events(pages: &[(String, String)], after_seq: u64) -> Events {
                 continue;
             };
             seen += 1;
+            let line_run = attributes
+                .and_then(|a| a.get("agent_flow.run_id"))
+                .and_then(Value::as_str);
+            if line_run != Some(run) {
+                events.problem.get_or_insert(format!(
+                    "{at} run id 불일치(기대 {run}, 실제 {})",
+                    line_run.unwrap_or("없음")
+                ));
+            }
             if seq != expected {
                 events
                     .problem
-                    .get_or_insert(format!("{at} seq 불연속 {expected}->{seq}"));
+                    .get_or_insert(format!("{at} seq 불연속(기대 {expected}, 실제 {seq})"));
             }
-            expected = seq + 1;
+            let Some(next) = seq.checked_add(1) else {
+                events.problem.get_or_insert(format!("{at} seq 범위 초과"));
+                break;
+            };
+            expected = next;
             match value.get("name").and_then(Value::as_str) {
                 Some("run.aborted") => {
                     events.abort_actor = Some(
@@ -204,7 +217,13 @@ pub fn parse_events(pages: &[(String, String)], after_seq: u64) -> Events {
     events
 }
 
-pub fn parse_cost_host_only(text: &str) -> Result<bool, String> {
+pub enum CostEvidence {
+    HostOnly(bool),
+    Empty,
+    Mispaired(String),
+}
+
+pub fn parse_cost(text: &str, run: &str) -> Result<CostEvidence, String> {
     let root: Value = serde_json::from_str(text).map_err(|e| format!("cost JSON: {e}"))?;
     if root.get("format").and_then(Value::as_str) != Some(COST_FORMAT) {
         return Err(format!("cost format은 {COST_FORMAT}여야 한다"));
@@ -213,22 +232,73 @@ pub fn parse_cost_host_only(text: &str) -> Result<bool, String> {
         .get("calls")
         .and_then(Value::as_array)
         .ok_or("cost에 calls[]가 없다")?;
-    Ok(!calls.is_empty()
-        && calls
-            .iter()
-            .all(|c| c.get("kind").and_then(Value::as_str) == Some("host")))
+    let mispaired = |actual: &str| {
+        Ok(CostEvidence::Mispaired(format!(
+            "cost run id 불일치(기대 {run}, 실제 {actual})"
+        )))
+    };
+    let runs = root.get("runs").and_then(Value::as_array);
+    let single = root.get("run").and_then(Value::as_str);
+    match single {
+        Some(file_run) if file_run != run => return mispaired(file_run),
+        Some(_) => {}
+        None => {
+            let listed = runs.is_some_and(|r| r.iter().any(|x| x.as_str() == Some(run)));
+            if !listed {
+                return mispaired("runs[]에 없음");
+            }
+        }
+    }
+    if single.is_some() && runs.is_some_and(|r| r.len() != 1 || r[0].as_str() != Some(run)) {
+        return mispaired("runs[] 불일치");
+    }
+    let mut kinds = Vec::new();
+    for call in calls {
+        let Some(call_run) = call.get("run").and_then(Value::as_str) else {
+            return Ok(CostEvidence::Mispaired("cost calls[].run 없음".to_string()));
+        };
+        if call_run != run {
+            if single.is_some() {
+                return mispaired(call_run);
+            }
+            continue;
+        }
+        let Some(kind) = call.get("kind").and_then(Value::as_str) else {
+            return Ok(CostEvidence::Mispaired(
+                "cost calls[].kind 없음".to_string(),
+            ));
+        };
+        kinds.push(kind);
+    }
+    if kinds.is_empty() {
+        return Ok(CostEvidence::Empty);
+    }
+    Ok(CostEvidence::HostOnly(kinds.iter().all(|k| *k == "host")))
 }
 
-pub fn any_observed_failed(summary: &Value) -> Result<bool, String> {
-    let observed = summary
+pub enum SummaryEvidence {
+    ObservedFail(bool),
+    Mispaired(String),
+}
+
+pub fn read_summary(summary: &Value, run: &str) -> Result<SummaryEvidence, String> {
+    let card = summary
         .get("summary")
-        .ok_or("summary 파일에 summary 객체가 없다(af status --summary 출력만 받는다)")?
+        .ok_or("summary 파일에 summary 객체가 없다(af status --summary 출력만 받는다)")?;
+    let file_run = card.get("run").and_then(Value::as_str);
+    if file_run != Some(run) {
+        return Ok(SummaryEvidence::Mispaired(format!(
+            "summary run id 불일치(기대 {run}, 실제 {})",
+            file_run.unwrap_or("없음")
+        )));
+    }
+    let observed = card
         .get("observed")
         .and_then(Value::as_array)
         .ok_or("summary.observed[]가 없다")?;
-    Ok(observed
-        .iter()
-        .any(|gate| gate.get("outcome").and_then(Value::as_str) == Some("fail")))
+    Ok(SummaryEvidence::ObservedFail(observed.iter().any(|gate| {
+        gate.get("outcome").and_then(Value::as_str) == Some("fail")
+    })))
 }
 
 pub struct Inputs<'a> {
@@ -236,6 +306,7 @@ pub struct Inputs<'a> {
     pub events: Option<&'a Events>,
     pub observed_fail: bool,
     pub host_only: Option<bool>,
+    pub input_problem: Option<String>,
 }
 
 pub struct Outcome {
@@ -271,6 +342,9 @@ pub fn classify(run: &BoardRun, inputs: &Inputs) -> Outcome {
         return outcome(Class::Incomplete, "-", "이벤트 파일 없음");
     };
     if let Some(problem) = &events.problem {
+        return outcome(Class::Incomplete, "-", problem);
+    }
+    if let Some(problem) = &inputs.input_problem {
         return outcome(Class::Incomplete, "-", problem);
     }
     if run.desired == "done" && !events.has_done {
