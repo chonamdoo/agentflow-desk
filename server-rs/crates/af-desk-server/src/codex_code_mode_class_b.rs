@@ -2,8 +2,8 @@
 
 use crate::providers::CodexCodeModeExperiment;
 
-/// Exact upstream removal trigger for 1-commit Unship of this Class B module (ADR-0002, ADR-0016 §2.4).
-pub const UNSHIP_TRIGGER: &str = "Remove codex_code_mode_class_b.rs and its single call site in providers/codex.rs when `codex features list` promotes `code_mode` to stable=true, removes the `code_mode`/`code_mode_only` flags, or live benchmarks confirm negative ROI versus composite tools.";
+/// Exact upstream removal trigger and 1-commit Unship sites for this Class B module (ADR-0002, ADR-0016 §2.4).
+pub const UNSHIP_TRIGGER: &str = "Remove codex_code_mode_class_b.rs, its export in lib.rs, its single call site in providers/codex.rs, and mod codex_code_mode_class_b_tests in tests/mcp_codemode_contract_e2e.rs when `codex features list` promotes `code_mode` to stable=true, removes the `code_mode`/`code_mode_only` flags, or live benchmarks confirm negative ROI versus composite tools.";
 
 /// Primary environment variable disabling all Class B harness flags with 0-arg pass-through.
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
@@ -43,16 +43,27 @@ pub fn is_class_b_disabled() -> bool {
     is_class_b_disabled_values(afdesk.as_deref(), legacy.as_deref())
 }
 
+/// Parses `AFDESK_CODEX_CODE_MODE` (`code_mode` | `code_mode_only`), returning an error for invalid non-empty values.
+pub fn parse_codex_code_mode_env_checked(
+    raw: Option<&str>,
+) -> Result<Option<CodexCodeModeExperiment>, String> {
+    let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if value.eq_ignore_ascii_case("code_mode") {
+        Ok(Some(CodexCodeModeExperiment::CodeMode))
+    } else if value.eq_ignore_ascii_case("code_mode_only") {
+        Ok(Some(CodexCodeModeExperiment::CodeModeOnly))
+    } else {
+        Err(format!(
+            "Invalid {CODEX_CODE_MODE_ENV} value '{value}'; expected 'code_mode' or 'code_mode_only' (failing closed to disabled)"
+        ))
+    }
+}
+
 /// Parses `AFDESK_CODEX_CODE_MODE` (`code_mode` | `code_mode_only`); defaults to `None`.
 pub fn parse_codex_code_mode_env(raw: Option<&str>) -> Option<CodexCodeModeExperiment> {
-    let value = raw?.trim();
-    if value.eq_ignore_ascii_case("code_mode") {
-        Some(CodexCodeModeExperiment::CodeMode)
-    } else if value.eq_ignore_ascii_case("code_mode_only") {
-        Some(CodexCodeModeExperiment::CodeModeOnly)
-    } else {
-        None
-    }
+    parse_codex_code_mode_env_checked(raw).ok().flatten()
 }
 
 /// Returns the `--no-daemon` guard flag when Codex Code Mode is enabled, keeping `codex-code-mode-host` in the local cgroup leaf.
@@ -141,15 +152,21 @@ pub fn apply_codex_code_mode_args(
     has_internal_mcp: bool,
     explicit_override: Option<CodexCodeModeExperiment>,
 ) {
-    let afdesk_b_off = std::env::var(CLASS_B_OFF_ENV).ok();
-    let af_b_off = std::env::var(LEGACY_CLASS_B_OFF_ENV).ok();
+    if is_class_b_disabled() || !has_internal_mcp {
+        return;
+    }
     let code_mode_env = std::env::var(CODEX_CODE_MODE_ENV).ok();
+    if explicit_override.is_none()
+        && let Err(warn) = parse_codex_code_mode_env_checked(code_mode_env.as_deref())
+    {
+        eprintln!("af-desk-server: {warn}");
+    }
     apply_codex_code_mode_args_with_env(
         args,
         has_internal_mcp,
         explicit_override,
-        afdesk_b_off.as_deref(),
-        af_b_off.as_deref(),
+        None,
+        None,
         code_mode_env.as_deref(),
     );
 }
@@ -263,8 +280,13 @@ mod tests {
     #[test]
     fn unship_trigger_and_guard_helper_are_explicit() {
         assert!(UNSHIP_TRIGGER.contains("codex features list"));
-        assert!(UNSHIP_TRIGGER.contains("code_mode"));
+        assert!(UNSHIP_TRIGGER.contains("codex_code_mode_class_b.rs"));
+        assert!(UNSHIP_TRIGGER.contains("providers/codex.rs"));
+        assert!(UNSHIP_TRIGGER.contains("lib.rs"));
         assert_eq!(no_daemon_guard_args(true), &[CODEX_NO_DAEMON_ARG]);
         assert!(no_daemon_guard_args(false).is_empty());
+        assert!(parse_codex_code_mode_env_checked(Some("bogus_mode")).is_err());
+        assert_eq!(parse_codex_code_mode_env(Some("bogus_mode")), None);
+        assert_eq!(parse_codex_code_mode_env_checked(Some("  ")), Ok(None));
     }
 }

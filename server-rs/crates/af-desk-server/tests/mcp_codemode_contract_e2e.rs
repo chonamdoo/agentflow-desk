@@ -10,17 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
-use af_desk_server::codex_code_mode_class_b::{
-    CLASS_B_OFF_ENV, CODEX_CODE_MODE_ENV, CODEX_NO_DAEMON_ARG, LEGACY_CLASS_B_OFF_ENV,
-    UNSHIP_TRIGGER, apply_codex_code_mode_args_with_env, resolve_codex_code_mode_args_with_env,
-};
 use af_desk_server::mcp_contract::{
     dual_payload_tool_result, envelope_output_schema, err_tool_call_result, ok_tool_call_result,
     validate_codemode_output_schema, validate_codemode_tool_descriptor,
     validate_dual_payload_tool_call_result, validate_tool_call_result_envelope,
     validate_value_against_schema,
 };
-use af_desk_server::providers::CodexCodeModeExperiment;
 use af_desk_server::work_items::{
     MCP_ROLE_SESSION_WORK_ITEMS, MCP_TOOL_WORK_ITEMS_LIST, MCP_TOOL_WORK_ITEMS_TRANSITION,
     MCP_TOOL_WORK_ITEMS_UPSERT, mcp_work_item_tool_descriptors,
@@ -141,9 +136,9 @@ async fn spawn_server_subprocess(
     let bin = env!("CARGO_BIN_EXE_af-desk-server");
     let mut cmd = Command::new(bin);
     cmd.env("AFDESK_MIGRATIONS_DIR", migrations_dir())
-        .env_remove(CLASS_B_OFF_ENV)
-        .env_remove(LEGACY_CLASS_B_OFF_ENV)
-        .env_remove(CODEX_CODE_MODE_ENV)
+        .env_remove("AFDESK_B_OFF")
+        .env_remove("AF_B_OFF")
+        .env_remove("AFDESK_CODEX_CODE_MODE")
         .args([
             "--host",
             "127.0.0.1",
@@ -354,7 +349,7 @@ async fn live_server_work_items_mcp_satisfies_triprovider_codemode_contract() {
         json!({
             "readOnlyHint": false,
             "destructiveHint": false,
-            "idempotentHint": true,
+            "idempotentHint": false,
             "openWorldHint": false,
         })
     );
@@ -491,140 +486,73 @@ async fn live_server_work_items_mcp_satisfies_triprovider_codemode_contract() {
     )
     .expect("list including verified_done must match live outputSchema with dual payload");
 
+    let unknown_arg_cases = [
+        (7, MCP_TOOL_WORK_ITEMS_LIST, json!({ "bogus": 1 })),
+        (
+            8,
+            MCP_TOOL_WORK_ITEMS_UPSERT,
+            json!({ "title": "Injected project", "projectId": "other-project" }),
+        ),
+        (
+            9,
+            MCP_TOOL_WORK_ITEMS_UPSERT,
+            json!({
+                "items": [
+                    { "title": "Batch bogus", "bogus": true }
+                ]
+            }),
+        ),
+        (
+            10,
+            MCP_TOOL_WORK_ITEMS_UPSERT,
+            json!({ "title": "Sneaky evidence", "status": "open", "evidenceRef": "injected" }),
+        ),
+        (
+            11,
+            MCP_TOOL_WORK_ITEMS_TRANSITION,
+            json!({
+                "itemId": "wi-b1",
+                "status": "blocked",
+                "verbatimConstraint": "undeclared"
+            }),
+        ),
+    ];
+    for (req_id, tool_name, arguments) in unknown_arg_cases {
+        let (st_bad, bad_resp) = http_req_with_bearer(
+            srv.port,
+            Method::POST,
+            "/mcp",
+            scoped_token,
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": arguments
+                }
+            })),
+        )
+        .await
+        .expect("unknown key mcp call");
+        assert_eq!(
+            st_bad,
+            StatusCode::BAD_REQUEST,
+            "unknown key must be rejected for {tool_name}: {bad_resp}"
+        );
+        assert_eq!(
+            bad_resp["error"]["data"]["code"],
+            json!("unknown_mcp_argument"),
+            "unexpected error code for {tool_name}: {bad_resp}"
+        );
+    }
+
     drop(srv);
     let _ = fs::remove_dir_all(&root);
 }
 
-#[tokio::test]
-async fn live_server_codex_code_mode_respects_opt_in_and_class_b_off_passthrough() {
-    let root_on = unique_temp_dir("live-codex-on");
-    let (fake_codex_on, args_file_on) = write_recording_fake_codex(&root_on);
-    let srv_on = spawn_server_subprocess(
-        &root_on,
-        Some(&fake_codex_on),
-        &[(CODEX_CODE_MODE_ENV, Some("code_mode"))],
-    )
-    .await;
-
-    let (st_sess_on, sess_on) = http_req_with_bearer(
-        srv_on.port,
-        Method::POST,
-        "/api/sessions",
-        TEST_TOKEN,
-        Some(json!({
-            "provider": "codex",
-            "role": "worker",
-            "cwd": root_on.to_str().expect("utf8 root"),
-        })),
-    )
-    .await
-    .expect("create codex session on");
-    assert_eq!(st_sess_on, StatusCode::CREATED, "sess_on={sess_on}");
-    let sid_on = sess_on["sessionId"].as_str().expect("sid_on");
-
-    let (st_msg_on, msg_on) = http_req_with_bearer(
-        srv_on.port,
-        Method::POST,
-        &format!("/api/sessions/{sid_on}/messages"),
-        TEST_TOKEN,
-        Some(json!({ "text": "Check open work items" })),
-    )
-    .await
-    .expect("send message on");
-    assert!(
-        st_msg_on.is_success(),
-        "send message on failed: {st_msg_on} {msg_on}"
-    );
-    let argv_on = wait_for_args_file(&args_file_on).await;
-    let exec_pos = argv_on
-        .iter()
-        .position(|a| a == "exec")
-        .expect("exec subcommand");
-    let no_daemon_pos = argv_on
-        .iter()
-        .position(|a| a == CODEX_NO_DAEMON_ARG)
-        .expect("--no-daemon must be injected when code_mode is active");
-    assert!(
-        no_daemon_pos < exec_pos,
-        "--no-daemon must precede exec: {argv_on:?}"
-    );
-    assert!(
-        argv_on.windows(2).any(|w| w == ["--enable", "code_mode"]),
-        "expected --enable code_mode in argv: {argv_on:?}"
-    );
-    assert!(
-        argv_on
-            .iter()
-            .any(|a| a.starts_with("mcp_servers.afdesk_work_items.url=")),
-        "expected afdesk_work_items MCP attachment: {argv_on:?}"
-    );
-    drop(srv_on);
-    let _ = fs::remove_dir_all(&root_on);
-
-    let root_off = unique_temp_dir("live-codex-off");
-    let (fake_codex_off, args_file_off) = write_recording_fake_codex(&root_off);
-    let srv_off = spawn_server_subprocess(
-        &root_off,
-        Some(&fake_codex_off),
-        &[
-            (CODEX_CODE_MODE_ENV, Some("code_mode")),
-            (CLASS_B_OFF_ENV, Some("1")),
-        ],
-    )
-    .await;
-
-    let (st_sess_off, sess_off) = http_req_with_bearer(
-        srv_off.port,
-        Method::POST,
-        "/api/sessions",
-        TEST_TOKEN,
-        Some(json!({
-            "provider": "codex",
-            "role": "worker",
-            "cwd": root_off.to_str().expect("utf8 root"),
-        })),
-    )
-    .await
-    .expect("create codex session off");
-    assert_eq!(st_sess_off, StatusCode::CREATED, "sess_off={sess_off}");
-    let sid_off = sess_off["sessionId"].as_str().expect("sid_off");
-
-    let (st_msg_off, msg_off) = http_req_with_bearer(
-        srv_off.port,
-        Method::POST,
-        &format!("/api/sessions/{sid_off}/messages"),
-        TEST_TOKEN,
-        Some(json!({ "text": "Check open work items with B off" })),
-    )
-    .await
-    .expect("send message off");
-    assert!(
-        st_msg_off.is_success(),
-        "send message off failed: {st_msg_off} {msg_off}"
-    );
-    let argv_off = wait_for_args_file(&args_file_off).await;
-    assert!(
-        argv_off
-            .iter()
-            .any(|a| a.starts_with("mcp_servers.afdesk_work_items.url=")),
-        "Class A afdesk_work_items MCP must stay attached under AFDESK_B_OFF=1: {argv_off:?}"
-    );
-    assert!(
-        !argv_off.iter().any(|a| a == CODEX_NO_DAEMON_ARG),
-        "AFDESK_B_OFF=1 must inject 0 --no-daemon flags: {argv_off:?}"
-    );
-    assert!(
-        !argv_off
-            .iter()
-            .any(|a| a == "code_mode" || a == "code_mode_only"),
-        "AFDESK_B_OFF=1 must inject 0 code_mode flags: {argv_off:?}"
-    );
-    drop(srv_off);
-    let _ = fs::remove_dir_all(&root_off);
-}
-
 #[test]
-fn seven_disable_to_fail_mutation_proofs() {
+fn class_a_six_disable_to_fail_mutation_proofs() {
     let descriptors = mcp_work_item_tool_descriptors();
     let list_desc = descriptors
         .iter()
@@ -787,41 +715,189 @@ fn seven_disable_to_fail_mutation_proofs() {
         validate_codemode_tool_descriptor(&m6_missing_hint, "m6_missing_hint").is_err(),
         "Mutation 6b failed: descriptor missing openWorldHint must be rejected"
     );
+}
 
-    assert!(!UNSHIP_TRIGGER.is_empty());
-    let m7_enabled = resolve_codex_code_mode_args_with_env(
-        true,
-        Some(CodexCodeModeExperiment::CodeMode),
-        None,
-        None,
-        Some("code_mode"),
-    );
-    assert!(!m7_enabled.is_empty());
-    assert_eq!(m7_enabled.pre_exec_args, vec![CODEX_NO_DAEMON_ARG]);
-    assert_eq!(m7_enabled.exec_args, vec!["--enable", "code_mode"]);
+mod codex_code_mode_class_b_tests {
+    use std::fs;
 
-    for (afdesk_off, legacy_off) in [(Some("1"), None), (None, Some("1"))] {
-        let off = resolve_codex_code_mode_args_with_env(
-            true,
-            Some(CodexCodeModeExperiment::CodeModeOnly),
-            afdesk_off,
-            legacy_off,
-            Some("code_mode"),
+    use af_desk_server::codex_code_mode_class_b::{
+        CLASS_B_OFF_ENV, CODEX_CODE_MODE_ENV, CODEX_NO_DAEMON_ARG, UNSHIP_TRIGGER,
+        apply_codex_code_mode_args_with_env, resolve_codex_code_mode_args_with_env,
+    };
+    use af_desk_server::providers::CodexCodeModeExperiment;
+    use http::{Method, StatusCode};
+    use serde_json::json;
+
+    use super::{
+        TEST_TOKEN, http_req_with_bearer, spawn_server_subprocess, unique_temp_dir,
+        wait_for_args_file, write_recording_fake_codex,
+    };
+
+    #[tokio::test]
+    async fn live_server_codex_code_mode_respects_opt_in_and_class_b_off_passthrough() {
+        let root_on = unique_temp_dir("live-codex-on");
+        let (fake_codex_on, args_file_on) = write_recording_fake_codex(&root_on);
+        let srv_on = spawn_server_subprocess(
+            &root_on,
+            Some(&fake_codex_on),
+            &[(CODEX_CODE_MODE_ENV, Some("code_mode"))],
+        )
+        .await;
+
+        let (st_sess_on, sess_on) = http_req_with_bearer(
+            srv_on.port,
+            Method::POST,
+            "/api/sessions",
+            TEST_TOKEN,
+            Some(json!({
+                "provider": "codex",
+                "role": "worker",
+                "cwd": root_on.to_str().expect("utf8 root"),
+            })),
+        )
+        .await
+        .expect("create codex session on");
+        assert_eq!(st_sess_on, StatusCode::CREATED, "sess_on={sess_on}");
+        let sid_on = sess_on["sessionId"].as_str().expect("sid_on");
+
+        let (st_msg_on, msg_on) = http_req_with_bearer(
+            srv_on.port,
+            Method::POST,
+            &format!("/api/sessions/{sid_on}/messages"),
+            TEST_TOKEN,
+            Some(json!({ "text": "Check open work items" })),
+        )
+        .await
+        .expect("send message on");
+        assert!(
+            st_msg_on.is_success(),
+            "send message on failed: {st_msg_on} {msg_on}"
+        );
+        let argv_on = wait_for_args_file(&args_file_on).await;
+        let exec_pos = argv_on
+            .iter()
+            .position(|a| a == "exec")
+            .expect("exec subcommand");
+        let no_daemon_pos = argv_on
+            .iter()
+            .position(|a| a == CODEX_NO_DAEMON_ARG)
+            .expect("--no-daemon must be injected when code_mode is active");
+        assert!(
+            no_daemon_pos < exec_pos,
+            "--no-daemon must precede exec: {argv_on:?}"
         );
         assert!(
-            off.is_empty(),
-            "Mutation 7 failed: Class B off must return 0 args (afdesk={afdesk_off:?}, legacy={legacy_off:?})"
+            argv_on.windows(2).any(|w| w == ["--enable", "code_mode"]),
+            "expected --enable code_mode in argv: {argv_on:?}"
         );
-        let mut argv = vec!["exec".to_string(), "--json".to_string(), "--".to_string()];
-        let unchanged = argv.clone();
-        apply_codex_code_mode_args_with_env(
-            &mut argv,
+        assert!(
+            argv_on
+                .iter()
+                .any(|a| a.starts_with("mcp_servers.afdesk_work_items.url=")),
+            "expected afdesk_work_items MCP attachment: {argv_on:?}"
+        );
+        drop(srv_on);
+        let _ = fs::remove_dir_all(&root_on);
+
+        let root_off = unique_temp_dir("live-codex-off");
+        let (fake_codex_off, args_file_off) = write_recording_fake_codex(&root_off);
+        let srv_off = spawn_server_subprocess(
+            &root_off,
+            Some(&fake_codex_off),
+            &[
+                (CODEX_CODE_MODE_ENV, Some("code_mode")),
+                (CLASS_B_OFF_ENV, Some("1")),
+            ],
+        )
+        .await;
+
+        let (st_sess_off, sess_off) = http_req_with_bearer(
+            srv_off.port,
+            Method::POST,
+            "/api/sessions",
+            TEST_TOKEN,
+            Some(json!({
+                "provider": "codex",
+                "role": "worker",
+                "cwd": root_off.to_str().expect("utf8 root"),
+            })),
+        )
+        .await
+        .expect("create codex session off");
+        assert_eq!(st_sess_off, StatusCode::CREATED, "sess_off={sess_off}");
+        let sid_off = sess_off["sessionId"].as_str().expect("sid_off");
+
+        let (st_msg_off, msg_off) = http_req_with_bearer(
+            srv_off.port,
+            Method::POST,
+            &format!("/api/sessions/{sid_off}/messages"),
+            TEST_TOKEN,
+            Some(json!({ "text": "Check open work items with B off" })),
+        )
+        .await
+        .expect("send message off");
+        assert!(
+            st_msg_off.is_success(),
+            "send message off failed: {st_msg_off} {msg_off}"
+        );
+        let argv_off = wait_for_args_file(&args_file_off).await;
+        assert!(
+            argv_off
+                .iter()
+                .any(|a| a.starts_with("mcp_servers.afdesk_work_items.url=")),
+            "Class A afdesk_work_items MCP must stay attached under AFDESK_B_OFF=1: {argv_off:?}"
+        );
+        assert!(
+            !argv_off.iter().any(|a| a == CODEX_NO_DAEMON_ARG),
+            "AFDESK_B_OFF=1 must inject 0 --no-daemon flags: {argv_off:?}"
+        );
+        assert!(
+            !argv_off
+                .iter()
+                .any(|a| a == "code_mode" || a == "code_mode_only"),
+            "AFDESK_B_OFF=1 must inject 0 code_mode flags: {argv_off:?}"
+        );
+        drop(srv_off);
+        let _ = fs::remove_dir_all(&root_off);
+    }
+
+    #[test]
+    fn mutation_7_class_b_off_zero_arg_passthrough() {
+        assert!(!UNSHIP_TRIGGER.is_empty());
+        let m7_enabled = resolve_codex_code_mode_args_with_env(
             true,
             Some(CodexCodeModeExperiment::CodeMode),
-            afdesk_off,
-            legacy_off,
+            None,
+            None,
             Some("code_mode"),
         );
-        assert_eq!(argv, unchanged);
+        assert!(!m7_enabled.is_empty());
+        assert_eq!(m7_enabled.pre_exec_args, vec![CODEX_NO_DAEMON_ARG]);
+        assert_eq!(m7_enabled.exec_args, vec!["--enable", "code_mode"]);
+
+        for (afdesk_off, legacy_off) in [(Some("1"), None), (None, Some("1"))] {
+            let off = resolve_codex_code_mode_args_with_env(
+                true,
+                Some(CodexCodeModeExperiment::CodeModeOnly),
+                afdesk_off,
+                legacy_off,
+                Some("code_mode"),
+            );
+            assert!(
+                off.is_empty(),
+                "Mutation 7 failed: Class B off must return 0 args (afdesk={afdesk_off:?}, legacy={legacy_off:?})"
+            );
+            let mut argv = vec!["exec".to_string(), "--json".to_string(), "--".to_string()];
+            let unchanged = argv.clone();
+            apply_codex_code_mode_args_with_env(
+                &mut argv,
+                true,
+                Some(CodexCodeModeExperiment::CodeMode),
+                afdesk_off,
+                legacy_off,
+                Some("code_mode"),
+            );
+            assert_eq!(argv, unchanged);
+        }
     }
 }

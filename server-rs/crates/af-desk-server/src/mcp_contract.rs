@@ -8,6 +8,28 @@ const VALID_SCHEMA_TYPES: [&str; 7] = [
     "object", "array", "string", "boolean", "null", "integer", "number",
 ];
 
+const SUPPORTED_SCHEMA_KEYWORDS: [&str; 19] = [
+    "$schema",
+    "$comment",
+    "title",
+    "description",
+    "default",
+    "examples",
+    "type",
+    "const",
+    "enum",
+    "minLength",
+    "maxLength",
+    "minimum",
+    "maximum",
+    "items",
+    "minItems",
+    "maxItems",
+    "properties",
+    "required",
+    "additionalProperties",
+];
+
 /// Standard 4-hint MCP tool annotations declared on every internal tool descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolAnnotations {
@@ -190,6 +212,7 @@ pub fn validate_value_against_schema(
     let Some(schema_obj) = schema.as_object() else {
         return Err(format!("{path}: schema must be an object"));
     };
+    reject_unsupported_schema_keywords(schema_obj, path)?;
 
     if let Some(expected_const) = schema_obj.get("const")
         && instance != expected_const
@@ -484,15 +507,22 @@ fn parse_declared_types<'a>(type_decl: &'a Value, path: &str) -> Result<Vec<&'a 
     Ok(types)
 }
 
+fn reject_unsupported_schema_keywords(obj: &Map<String, Value>, path: &str) -> Result<(), String> {
+    for key in obj.keys() {
+        if !SUPPORTED_SCHEMA_KEYWORDS.contains(&key.as_str()) {
+            return Err(format!(
+                "{path}: unsupported JSON Schema keyword '{key}' is rejected fail-closed"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_codemode_output_node(schema: &Value, path: &str, is_root: bool) -> Result<(), String> {
     let Some(obj) = schema.as_object() else {
         return Err(format!("{path}: schema node must be an object"));
     };
-    if obj.contains_key("oneOf") || obj.contains_key("anyOf") {
-        return Err(format!(
-            "{path}: oneOf/anyOf unions are forbidden in Code Mode outputSchema"
-        ));
-    }
+    reject_unsupported_schema_keywords(obj, path)?;
     let Some(type_decl) = obj.get("type") else {
         return Err(format!("{path}: missing type declaration"));
     };
@@ -564,6 +594,7 @@ fn validate_strict_input_node(schema: &Value, path: &str, is_root: bool) -> Resu
     let Some(obj) = schema.as_object() else {
         return Err(format!("{path}: inputSchema node must be an object"));
     };
+    reject_unsupported_schema_keywords(obj, path)?;
     let Some(type_decl) = obj.get("type") else {
         return Err(format!("{path}: missing type declaration"));
     };
@@ -735,5 +766,48 @@ mod tests {
             }
         });
         assert!(validate_tool_annotations(&contradictory, "contradictory").is_err());
+    }
+
+    #[test]
+    fn unsupported_schema_keywords_fail_closed() {
+        let unsupported_nodes = [
+            json!({ "type": "string", "pattern": "^[a-z]+$" }),
+            json!({ "type": "integer", "exclusiveMinimum": 0 }),
+            json!({ "type": "integer", "exclusiveMaximum": 10 }),
+            json!({ "type": "integer", "multipleOf": 2 }),
+            json!({ "type": "array", "items": { "type": "string" }, "uniqueItems": true }),
+            json!({ "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a"], "additionalProperties": false, "patternProperties": { "^x_": { "type": "string" } } }),
+            json!({ "$ref": "#/$defs/Item" }),
+            json!({ "allOf": [{ "type": "string" }] }),
+            json!({ "not": { "type": "null" } }),
+            json!({ "oneOf": [{ "type": "string" }] }),
+            json!({ "anyOf": [{ "type": "string" }] }),
+        ];
+
+        for (idx, bad_prop) in unsupported_nodes.iter().enumerate() {
+            let output_schema = json!({
+                "type": "object",
+                "properties": { "field": bad_prop },
+                "required": ["field"],
+                "additionalProperties": false,
+            });
+            assert!(
+                validate_codemode_output_schema(&output_schema, &format!("out_{idx}")).is_err(),
+                "outputSchema case {idx} must fail closed: {bad_prop}"
+            );
+            assert!(
+                validate_strict_input_schema(&output_schema, &format!("in_{idx}")).is_err(),
+                "inputSchema case {idx} must fail closed: {bad_prop}"
+            );
+            assert!(
+                validate_value_against_schema(
+                    &output_schema,
+                    &json!({ "field": "val" }),
+                    &format!("val_{idx}")
+                )
+                .is_err(),
+                "value validation case {idx} must fail closed: {bad_prop}"
+            );
+        }
     }
 }
