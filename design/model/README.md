@@ -282,12 +282,12 @@ L1의 공정성 가정(명시): (1) 서버는 결국 살아 있고 estop은 결�
 
 변이 23개(모두 지정한 성질의 반례를 낸다): `drop_cond_board`(V1), `drop_cond_run_done`(V1), `drop_cond_tamper`(T1), `done_without_run_done_hash`(V2), `approval_reuse`(A1, 두 번째 소비자가 통과하도록 CAS의 1회 소비 가드를 끔), `skip_binding_check`(A1), `mismatch_unrecorded`(L1만), `mark_after_start`(P2·O2), `submit_without_approval`(A1), `submit_after_estop`(E1), `submit_without_host_id`(H1), `fail_claims_not_called`(O2), `no_request_id_persist`(P1), `fresh_request_id_on_retry`(S1), `reseal_terminal`(R2), `overwrite_terminal`(R1), `estop_aborts_af`(E2), `poll_ignores_estop`(E4), `poller_ignores_condition_false`(L1만), `separate_cas_and_persist`(L1만), `cancel_abort_unrecorded`(O1), `override_any_rule`(T1), `reuse_consumed_exception`(T1). E3은 변이가 아니라 계약 문구 그대로의 설정(estop 이력 비교 없음)이 반례를 낸다(아래). 출력 끝의 "성질별 반례가 나온 설정이 있는 성질: 17 / 17"이 모든 성질에 반례를 내는 설정이 하나 이상 있음을 검사한다.
 
-**설계 발견(E3, design-change 에스컬레이션).** 계약 문구 그대로(`C:1362`는 "estop 깃발을 다시 확인", `C:1377`은 estop이 비종결 봇 run을 `ESTOPPED`로 보냄)의 설정에서 반례가 나온다: 승인 소비·영속 → estop 켬 → estop 끔 → `af start`. 깃발만 보면 이미 `ESTOPPED`가 된 봇 run의 위임이 estop이 풀린 뒤 제출된다. 모델의 설계 설정은 "승인 소비 뒤 estop이 켜진 적이 있으면(`estop_epoch`가 바뀌었으면) `af start`를 내지 않는다"를 더한 제안이고 반례 0이다. 계약은 바꾸지 않았다. 사람 결정 대기(2026-12-08).
+**설계 발견(E3, design-change 에스컬레이션).** 계약 문구 그대로(`C:1362`는 "estop 깃발을 다시 확인", `C:1377`은 estop이 비종결 봇 run을 `ESTOPPED`로 보냄)의 설정에서 반례가 나온다: 승인 소비·영속 → estop 켬 → estop 끔 → `af start`. 깃발만 보면 이미 `ESTOPPED`가 된 봇 run의 위임이 estop이 풀린 뒤 제출된다. 모델의 설계 설정은 "승인 소비 뒤 estop이 켜진 적이 있으면(`estop_epoch`가 바뀌었으면) `af start`를 내지 않는다"를 더한 제안이고 반례 0이다. 계약은 바꾸지 않았다. 사람 승인(2026-12-08), 계약 반영은 WP-10.
 
 **WP-11 의무(모델이 요구하는 구현 조건).**
 1. 승인 CAS 소비, 위임 행 생성, request-id 영속은 **한 SQLite 트랜잭션**이다. 계약은 둘을 떼라고 하지 않는다(`C:1361`은 CAS를 단일 트랜잭션에서, `C:1362`는 request-id 영속을 먼저). 둘을 따로 커밋하면 크래시 뒤 "승인은 소진됐고 위임은 없는" 상태가 생긴다(변이 `separate_cas_and_persist`의 L1). 끄면 실패하는 시험: 승인 CAS 직후에 서버를 죽여 재기동했을 때 위임 행이 있거나 승인이 아직 `approved`여야 한다.
 2. CAS는 `run_id`·`step_id`(저장된 `action_id`)·`payloadSha256`·`policyEpoch`에 결속하고 호출자가 `None`을 넘겨도 행의 값으로 대체해 건너뛰지 않는다(`write_bots.rs:3060-3063`). 위임 제출이 CAS를 실제로 부른다.
-3. `af start` 직전에 estop 깃발을 재확인한다(E1). **조건부:** `estop_epoch` 비교(E3)는 사람이 `C:1362` 변경을 승인하면 더한다. 사람 결정 대기(2026-12-08).
+3. `af start` 직전에 estop 깃발을 재확인한다(E1). `af start` 직전에 `estop_epoch`도 승인 소비 때의 값과 비교한다(E3). 사람 승인(2026-12-08), 계약 반영은 WP-10.
 4. `af start` 직전에 start-attempted 표지를 별도 영속 단계로 먼저 쓴다(P2). 호스트 id 부재·estop·거절로 끝낼 때 "부르지 않았다"는 사유는 재기동 때 표지가 이미 있지 않았을 때만 쓰고, 있었으면 `unknown`을 쓴다(O2). 호스트 id를 얻지 못하면 `af start`를 부르지 않는다(H1). 끄면 실패하는 시험: 표지를 `af start` 뒤에 쓰게 하면 "`af start` 뒤 죽고 재기동한 사례"에서 가짜 `af`에 run이 있는데 사유가 "부르지 않음"으로 남는다.
 5. 폴러와 부팅 재개는 estop 중에 멈춘다(E4).
 
