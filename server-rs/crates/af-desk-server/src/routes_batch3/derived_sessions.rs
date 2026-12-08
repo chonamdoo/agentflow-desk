@@ -1177,6 +1177,7 @@ async fn run_handoff_or_review(
             prompt: brief,
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake: None,
         });
     }
 

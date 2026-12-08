@@ -1965,6 +1965,11 @@ pub struct DeskApp {
     orchestrator_session_id: Option<String>,
     capabilities: Option<desk_protocol::Capabilities>,
     ensured_orchestrator: bool,
+    project_target_epochs: HashMap<String, String>,
+    home_mode_active_slot: Arc<AtomicBool>,
+    home_project_target_slot:
+        Arc<Mutex<Option<ui_components::home_project_request::HomeProjectTarget>>>,
+    home_project_request_state: ui_components::home_project_request::HomeProjectRequestUiState,
     pending_delete_confirm: Option<PendingDeleteConfirm>,
     pending_delete_confirm_focus: bool,
     delete_confirm_focus_handle: FocusHandle,
@@ -2444,6 +2449,12 @@ impl DeskApp {
         let quota_connection_generation = Arc::new(AtomicU64::new(0));
         let settings_document_connection = Arc::new(AtomicU64::new(u64::MAX));
         let model_connection = quota_connection_generation.clone();
+        let home_mode_active_slot = Arc::new(AtomicBool::new(true));
+        let home_project_target_slot: Arc<
+            Mutex<Option<ui_components::home_project_request::HomeProjectTarget>>,
+        > = Arc::new(Mutex::new(None));
+        let home_mode_for_send = home_mode_active_slot.clone();
+        let home_target_for_send = home_project_target_slot.clone();
         let backend_for_send = backend.clone();
         let draft_project_for_send = draft_project_slot.clone();
         let draft_model_for_send = draft_model_slot.clone();
@@ -2475,7 +2486,116 @@ impl DeskApp {
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
                 cx,
-                Arc::new(move |intent| backend_for_send.send_chat(intent)),
+                Arc::new(move |intent| {
+                    if home_mode_for_send.load(Ordering::Acquire)
+                        && intent.content.start.is_none()
+                    {
+                        let raw_text = intent.content.text.trim();
+                        let explicit_target = home_target_for_send
+                            .lock()
+                            .expect("home_project_target")
+                            .clone();
+                        let directive = (!raw_text.is_empty() && explicit_target.is_none())
+                            .then(|| {
+                                ui_components::home_project_request::parse_home_project_directive(
+                                    raw_text,
+                                )
+                            })
+                            .flatten();
+                        if explicit_target.is_some() || directive.is_some() {
+                            if !intent.content.files.is_empty() {
+                                let target_label = explicit_target
+                                    .as_ref()
+                                    .map(|t| t.project_name.clone())
+                                    .or_else(|| directive.as_ref().map(|d| d.project_name.clone()))
+                                    .unwrap_or_default();
+                                let content = directive
+                                    .as_ref()
+                                    .map(|d| d.content.clone())
+                                    .unwrap_or_else(|| raw_text.to_string());
+                                let err_msg = ui_components::home_project_request::HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MSG
+                                    .to_string();
+                                let _ = backend_for_send.ui_tx.try_send(
+                                    BackendMsg::ChatSendFinished {
+                                        request: intent.id,
+                                        result: Err(
+                                            thread_pane::chat_send::SendFailure::Rejected(
+                                                err_msg.clone(),
+                                            ),
+                                        ),
+                                    },
+                                );
+                                let _ = backend_for_send.ui_tx.try_send(
+                                    BackendMsg::HomeProjectRequestFinished {
+                                        generation: intent.generation,
+                                        target_label,
+                                        content,
+                                        model_selection: intent.content.model_selection.clone(),
+                                        result: Err(err_msg),
+                                    },
+                                );
+                                return;
+                            }
+                            let routed = if let Some(target) = explicit_target {
+                                (!raw_text.is_empty()).then(|| {
+                                    (
+                                        target.project_name.clone(),
+                                        desk_protocol::HomeProjectRequestBody {
+                                            content: raw_text.to_string(),
+                                            target_project_id: Some(target.project_id),
+                                            project_name: None,
+                                            target_epoch: target.target_epoch,
+                                            home_message_id: None,
+                                            request_id: Some(format!(
+                                                "gpui-home-{}-{}",
+                                                chrono::Utc::now().timestamp_millis(),
+                                                intent.id
+                                            )),
+                                            when_busy: None,
+                                            model_selection: intent.content.model_selection.clone(),
+                                        },
+                                    )
+                                })
+                            } else {
+                                directive.map(|d| {
+                                    (
+                                        d.project_name.clone(),
+                                        desk_protocol::HomeProjectRequestBody {
+                                            content: d.content,
+                                            target_project_id: None,
+                                            project_name: Some(d.project_name),
+                                            target_epoch: None,
+                                            home_message_id: None,
+                                            request_id: Some(format!(
+                                                "gpui-home-{}-{}",
+                                                chrono::Utc::now().timestamp_millis(),
+                                                intent.id
+                                            )),
+                                            when_busy: None,
+                                            model_selection: intent.content.model_selection.clone(),
+                                        },
+                                    )
+                                })
+                            };
+                            if let Some((target_label, req)) = routed {
+                                let _ = backend_for_send.ui_tx.try_send(
+                                    BackendMsg::HomeProjectRequestStarted {
+                                        target_label: target_label.clone(),
+                                        content: req.content.clone(),
+                                    },
+                                );
+                                backend_for_send.send_home_project_request(
+                                    intent.generation,
+                                    Some(intent.id),
+                                    target_label,
+                                    req,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    backend_for_send.send_chat(intent);
+                }),
                 Arc::new(move || {
                     if let Some(sid) = sid_for_interrupt.lock().expect("sid").clone() {
                         backend_for_interrupt.interrupt_session(sid);
@@ -4074,6 +4194,11 @@ impl DeskApp {
             orchestrator_session_id: None,
             capabilities: None,
             ensured_orchestrator: false,
+            project_target_epochs: HashMap::new(),
+            home_mode_active_slot,
+            home_project_target_slot,
+            home_project_request_state:
+                ui_components::home_project_request::HomeProjectRequestUiState::Idle,
             pending_delete_confirm: None,
             pending_delete_confirm_focus: false,
             delete_confirm_focus_handle: cx.focus_handle(),
@@ -5604,6 +5729,12 @@ impl DeskApp {
                 .clear();
             self.pending_archiving_session_ids.clear();
             self.pending_archiving_session_snapshots.clear();
+            self.home_project_request_state.dismiss();
+            *self
+                .home_project_target_slot
+                .lock()
+                .expect("home_project_target") = None;
+            self.project_target_epochs.clear();
             self.factory_settings = None;
             self.factory_settings_busy = false;
             self.factory_settings_error = None;
@@ -5893,6 +6024,7 @@ impl DeskApp {
                         self.ensured_orchestrator = false;
                         self.surface_state
                             .on_transport_closed("realtime disconnected");
+                        self.home_project_request_state.dismiss();
                         self.factory_stop
                             .update(cx, |control, cx| control.lost_transport(cx));
                         self.bots_pane
@@ -6525,6 +6657,76 @@ impl DeskApp {
                     .backend
                     .ui_tx
                     .try_send(BackendMsg::SelectSession(session_id));
+                cx.notify();
+            }
+            BackendMsg::HomeProjectRequestStarted {
+                target_label,
+                content,
+            } => {
+                self.home_project_request_state
+                    .begin_send(target_label, content);
+                cx.notify();
+            }
+            BackendMsg::HomeProjectRequestFinished {
+                generation,
+                target_label,
+                content,
+                model_selection,
+                result,
+            } => {
+                if generation != self.backend.connection_generation() {
+                    return;
+                }
+                let names: HashMap<String, String> = self
+                    .projects
+                    .iter()
+                    .map(|p| (p.id.clone(), p.name.clone()))
+                    .collect();
+                self.home_project_request_state.apply_request_result(
+                    target_label,
+                    content,
+                    model_selection,
+                    result,
+                    |pid| names.get(pid).cloned(),
+                );
+                cx.notify();
+            }
+            BackendMsg::HomeProjectConfirmFinished {
+                generation,
+                binding_id,
+                result,
+            } => {
+                if generation != self.backend.connection_generation() {
+                    return;
+                }
+                let names: HashMap<String, String> = self
+                    .projects
+                    .iter()
+                    .map(|p| (p.id.clone(), p.name.clone()))
+                    .collect();
+                self.home_project_request_state
+                    .apply_confirm_result(&binding_id, result, |pid| names.get(pid).cloned());
+                cx.notify();
+            }
+            BackendMsg::SelectHomeProjectTarget(target) => {
+                *self
+                    .home_project_target_slot
+                    .lock()
+                    .expect("home_project_target") = target;
+                cx.notify();
+            }
+            BackendMsg::ConfirmHomeProjectCandidate(project_id) => {
+                if let Some((binding_id, body)) =
+                    self.home_project_request_state.begin_confirm(&project_id)
+                {
+                    let generation = self.backend.connection_generation();
+                    self.backend
+                        .confirm_home_project_request(generation, binding_id, body);
+                    cx.notify();
+                }
+            }
+            BackendMsg::DismissHomeProjectRequest => {
+                self.home_project_request_state.dismiss();
                 cx.notify();
             }
             BackendMsg::SelectSession(sid) => {
@@ -11065,7 +11267,7 @@ impl DeskApp {
                 .as_ref()
                 .map(|af| build_af_attach_blocked_by_task(af, &desk_projects))
                 .unwrap_or_default();
-            for p in active_projects {
+            for p in &active_projects {
                 if !p.path.trim().is_empty() {
                     project_paths.insert(p.id.clone(), std::path::PathBuf::from(p.path.trim()));
                 }
@@ -11253,6 +11455,24 @@ impl DeskApp {
                     primary_session_id,
                     tasks,
                 });
+            }
+            self.project_target_epochs = active_projects
+                .iter()
+                .filter(|p| !p.created_at.trim().is_empty())
+                .map(|p| (p.id.clone(), p.created_at.clone()))
+                .collect();
+            let mut target_guard = self
+                .home_project_target_slot
+                .lock()
+                .expect("home_project_target");
+            if let Some(current) = target_guard.as_mut() {
+                if let Some(live) = active_projects.iter().find(|p| p.id == current.project_id) {
+                    current.project_name = live.name.clone();
+                    current.target_epoch =
+                        (!live.created_at.trim().is_empty()).then(|| live.created_at.clone());
+                } else {
+                    *target_guard = None;
+                }
             }
         }
 
@@ -13161,6 +13381,85 @@ impl DeskApp {
             );
         }
 
+        if !self.projects.is_empty() {
+            let targets: Vec<ui_components::home_project_request::HomeProjectTarget> = self
+                .projects
+                .iter()
+                .map(|p| ui_components::home_project_request::HomeProjectTarget {
+                    project_id: p.id.clone(),
+                    project_name: p.name.clone(),
+                    target_epoch: self.project_target_epochs.get(&p.id).cloned(),
+                })
+                .collect();
+            let selected_target_id = self
+                .home_project_target_slot
+                .lock()
+                .expect("home_project_target")
+                .as_ref()
+                .map(|t| t.project_id.clone());
+            let ui_tx = self.backend.ui_tx.clone();
+            let target_bar = ui_components::home_project_request::render_home_target_bar(
+                &targets,
+                selected_target_id.as_deref(),
+                palette,
+                Arc::new(move |target| {
+                    let _ = ui_tx.try_send(BackendMsg::SelectHomeProjectTarget(target));
+                }),
+            );
+            col = col.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(theme::space::S6U))
+                    .pt(px(theme::space::S1U))
+                    .pb(px(theme::space::S1U))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                            .child(target_bar),
+                    ),
+            );
+        }
+
+        let confirm_tx = self.backend.ui_tx.clone();
+        let dismiss_tx = self.backend.ui_tx.clone();
+        let open_tx = self.backend.ui_tx.clone();
+        if let Some(status_card) =
+            ui_components::home_project_request::render_home_project_request_card(
+                &self.home_project_request_state,
+                palette,
+                Arc::new(move |pid| {
+                    let _ = confirm_tx.try_send(BackendMsg::ConfirmHomeProjectCandidate(pid));
+                }),
+                Arc::new(move || {
+                    let _ = dismiss_tx.try_send(BackendMsg::DismissHomeProjectRequest);
+                }),
+                Arc::new(move |pid| {
+                    let _ = open_tx.try_send(BackendMsg::SelectProject(pid));
+                }),
+            )
+        {
+            col = col.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(theme::space::S6U))
+                    .pt(px(theme::space::S1U))
+                    .pb(px(theme::space::S1U))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                            .child(status_card),
+                    ),
+            );
+        }
+
         col.child(
             div()
                 .flex_1()
@@ -14918,6 +15217,10 @@ impl DeskApp {
         viewport_width: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        self.home_mode_active_slot.store(
+            self.center_mode == CenterMode::Home && !self.new_task_draft_mode,
+            Ordering::Release,
+        );
         let center = match self.center_mode {
             CenterMode::Home => self.render_home_body(palette, confirm_count, cx),
             CenterMode::Setup => {

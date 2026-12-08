@@ -1,0 +1,846 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use af_desk_db::{DbError, DeskDb, PmSwarmSlice, SliceState};
+use serde::Serialize;
+
+use crate::config::{AFDESK_HOME_ENV_VAR, resolve_user_home_resolution};
+use crate::features::af_cli::attach_plan::parse_all_board_snapshot;
+use crate::features::af_cli::cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
+use crate::routes_batch1::run_db;
+use crate::swarm_scope_core::{
+    ActiveLease, ActiveRunScopeSnapshot, CandidateSliceScope, DEFAULT_FROZEN_PATHS,
+    DEFAULT_STERILE_GIT_TIMEOUT, PlanSliceScopeVerdict, RuntimeConflict, ScopeDrift,
+    detect_worktree_dirty_paths_with_timeout, evaluate_runtime_overlaps, find_protected_root_hit,
+    list_tracked_files_at_oid_with_timeout, normalize_scope_pattern, plan_slices_scope_check,
+    resolve_fork_point_with_timeout, resolve_frozen_paths_for_tree, resolve_head_oid_with_timeout,
+};
+
+const AF_BOARD_TIMEOUT: Duration = Duration::from_secs(20);
+const WHOLE_TREE_LEASE: &str = "**";
+
+/// Future returned by `RunWorktreeResolver::run_worktrees`.
+pub type RunWorktreeFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<BTreeMap<String, PathBuf>, String>> + Send + 'a>>;
+
+/// Resolves `af` run ids to their worktree directories through `af` verbs only.
+pub trait RunWorktreeResolver: Send + Sync {
+    fn run_worktrees<'a>(&'a self, project_root: &'a Path) -> RunWorktreeFuture<'a>;
+}
+
+/// Resolver backed by the read-only `af status --all --board` verb.
+#[derive(Debug, Clone)]
+pub struct AfBoardRunWorktrees {
+    home_dir: PathBuf,
+}
+
+impl AfBoardRunWorktrees {
+    pub fn new(home_dir: PathBuf) -> Self {
+        Self { home_dir }
+    }
+
+    /// Builds a resolver from `AFDESK_HOME` or `~/.agentflow-desk`.
+    pub fn from_environment() -> Self {
+        Self::new(default_af_home_dir())
+    }
+}
+
+fn default_af_home_dir() -> PathBuf {
+    if let Ok(value) = std::env::var(AFDESK_HOME_ENV_VAR) {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    resolve_user_home_resolution()
+        .dirs
+        .first()
+        .map(|home| home.join(".agentflow-desk"))
+        .unwrap_or_else(|| PathBuf::from(".agentflow-desk"))
+}
+
+impl RunWorktreeResolver for AfBoardRunWorktrees {
+    fn run_worktrees<'a>(&'a self, project_root: &'a Path) -> RunWorktreeFuture<'a> {
+        Box::pin(async move {
+            let argv = vec![
+                "status".to_string(),
+                "--all".to_string(),
+                "--board".to_string(),
+            ];
+            let out = invoke_af_with_options(AfInvokeOptions {
+                home_dir: &self.home_dir,
+                cwd: project_root,
+                argv: &argv,
+                kind: AfCallKind::Read,
+                human: false,
+                timeout_override: Some(AF_BOARD_TIMEOUT),
+                kill_grace_override: None,
+                state_root_override: None,
+                publish_credential: None,
+            })
+            .await
+            .map_err(|err| format!("af_board_unavailable:{}", err.code))?;
+            if out.timed_out || out.code != Some(0) {
+                return Err("af_board_failed".to_string());
+            }
+            let board = parse_all_board_snapshot(&out.stdout)
+                .map_err(|_| "af_board_unparseable".to_string())?;
+            let mut map = BTreeMap::new();
+            for project in &board.projects {
+                for run in &project.runs {
+                    if let Some(worktree) = run.worktree.as_deref().filter(|w| !w.is_empty()) {
+                        map.insert(run.run.clone(), PathBuf::from(worktree));
+                    }
+                }
+            }
+            Ok(map)
+        })
+    }
+}
+
+/// Runtime scope drift and computed conflicts for one project; observation only, never freezes or aborts a run.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct ProjectScopeStatus {
+    pub scope_drift: Vec<ScopeDrift>,
+    pub conflicts: Vec<RuntimeConflict>,
+    pub completion_withheld: bool,
+    pub degraded: Option<String>,
+}
+
+/// Pure per-slice pre-check result plus any degradation noted while reading the project tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProjectPlanScopeCheck {
+    pub verdicts: Vec<PlanSliceScopeVerdict>,
+    pub degraded: Option<String>,
+}
+
+fn slice_holds_lease(slice: &PmSwarmSlice) -> bool {
+    matches!(
+        slice.state,
+        SliceState::Approved | SliceState::Submitting | SliceState::Submitted
+    )
+}
+
+fn parse_declared(raw: &str) -> Option<Vec<String>> {
+    serde_json::from_str::<Vec<String>>(raw).ok()
+}
+
+/// Builds the ACTIVE lease set (approved, submitting, submitted slices) from a project's slices.
+pub fn active_leases_from_slices(slices: &[PmSwarmSlice]) -> Vec<ActiveLease> {
+    slices
+        .iter()
+        .filter(|slice| slice_holds_lease(slice))
+        .map(
+            |slice| match parse_declared(&slice.declared_owned_paths_json) {
+                Some(paths) => ActiveLease {
+                    lease_id: slice.slice_id.clone(),
+                    patterns: paths
+                        .iter()
+                        .map(|p| normalize_scope_pattern(p).unwrap_or_else(|_| p.clone()))
+                        .collect(),
+                    recovered_from_orphan: false,
+                },
+                None => ActiveLease {
+                    lease_id: slice.slice_id.clone(),
+                    patterns: vec![WHOLE_TREE_LEASE.to_string()],
+                    recovered_from_orphan: true,
+                },
+            },
+        )
+        .collect()
+}
+
+struct ScopeEntry {
+    slice_id: String,
+    run_id: Option<String>,
+    declared: Option<Vec<String>>,
+    worktree: Option<PathBuf>,
+}
+
+struct ScopeMeasurement {
+    runs: Vec<ActiveRunScopeSnapshot>,
+    tracked: Vec<String>,
+    degraded: BTreeSet<String>,
+}
+
+fn read_tracked_tree(
+    project_root: &Path,
+    degraded: &mut BTreeSet<String>,
+) -> (Option<String>, Vec<String>) {
+    let head = match resolve_head_oid_with_timeout(project_root, DEFAULT_STERILE_GIT_TIMEOUT) {
+        Ok(oid) => oid,
+        Err(err) => {
+            degraded.insert(format!("project_head_unavailable:{err}"));
+            return (None, Vec::new());
+        }
+    };
+    match list_tracked_files_at_oid_with_timeout(project_root, &head, DEFAULT_STERILE_GIT_TIMEOUT) {
+        Ok(tracked) => (Some(head), tracked),
+        Err(err) => {
+            degraded.insert(format!("tracked_tree_unavailable:{err}"));
+            (Some(head), Vec::new())
+        }
+    }
+}
+
+fn scan_worktree_dirty(worktree: &Path, project_head: &str) -> Result<Vec<String>, String> {
+    if !worktree.is_dir() {
+        return Err("worktree_missing".to_string());
+    }
+    let fork = resolve_fork_point_with_timeout(worktree, project_head, DEFAULT_STERILE_GIT_TIMEOUT)
+        .map_err(|err| err.to_string())?;
+    let dirty =
+        detect_worktree_dirty_paths_with_timeout(worktree, &fork, DEFAULT_STERILE_GIT_TIMEOUT)
+            .map_err(|err| err.to_string())?;
+    Ok(dirty.without_harness_runtime_paths().all_paths)
+}
+
+fn measure_scope(project_root: &Path, entries: Vec<ScopeEntry>) -> ScopeMeasurement {
+    let mut degraded = BTreeSet::new();
+    let (project_head, tracked) = read_tracked_tree(project_root, &mut degraded);
+    let mut runs = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let label = entry
+            .run_id
+            .clone()
+            .unwrap_or_else(|| entry.slice_id.clone());
+        if entry.declared.is_none() {
+            degraded.insert(format!("declared_scope_unparseable:{}", entry.slice_id));
+        }
+        let dirty_paths = match (&entry.worktree, &project_head) {
+            (Some(worktree), Some(head)) => match scan_worktree_dirty(worktree, head) {
+                Ok(paths) => paths,
+                Err(err) => {
+                    degraded.insert(format!("worktree_scan_failed:{label}:{err}"));
+                    Vec::new()
+                }
+            },
+            (Some(_), None) => {
+                degraded.insert(format!("worktree_scan_skipped:{label}"));
+                Vec::new()
+            }
+            (None, _) => {
+                if entry.run_id.is_some() {
+                    degraded.insert(format!("worktree_unresolved:{label}"));
+                }
+                Vec::new()
+            }
+        };
+        runs.push(ActiveRunScopeSnapshot {
+            run_id: label,
+            slice_id: Some(entry.slice_id),
+            declared_owned_paths: entry.declared,
+            dirty_paths,
+        });
+    }
+    ScopeMeasurement {
+        runs,
+        tracked,
+        degraded,
+    }
+}
+
+fn default_frozen_for_tree(tracked: &[String]) -> Vec<String> {
+    let templates: Vec<String> = DEFAULT_FROZEN_PATHS
+        .iter()
+        .map(|p| (*p).to_string())
+        .collect();
+    resolve_frozen_paths_for_tree(&templates, tracked)
+}
+
+fn join_degraded(degraded: BTreeSet<String>) -> Option<String> {
+    if degraded.is_empty() {
+        None
+    } else {
+        Some(degraded.into_iter().collect::<Vec<_>>().join("; "))
+    }
+}
+
+/// Computes scope drift and runtime conflicts for a project using the `af` board to resolve run worktrees.
+pub async fn compute_project_scope_status(
+    db: &Arc<DeskDb>,
+    project_id: &str,
+    project_root: &Path,
+) -> Result<ProjectScopeStatus, DbError> {
+    let resolver = AfBoardRunWorktrees::from_environment();
+    compute_project_scope_status_with(db, project_id, project_root, &resolver).await
+}
+
+/// Same as `compute_project_scope_status` with an explicit worktree resolver.
+pub async fn compute_project_scope_status_with(
+    db: &Arc<DeskDb>,
+    project_id: &str,
+    project_root: &Path,
+    resolver: &dyn RunWorktreeResolver,
+) -> Result<ProjectScopeStatus, DbError> {
+    let listed_project = project_id.to_string();
+    let active: Vec<PmSwarmSlice> = run_db(db, move |db| db.list_pm_swarm_slices(&listed_project))
+        .await?
+        .into_iter()
+        .filter(slice_holds_lease)
+        .collect();
+    if active.is_empty() {
+        return Ok(ProjectScopeStatus::default());
+    }
+
+    let mut degraded = BTreeSet::new();
+    let worktrees = if active.iter().any(|slice| slice.af_run_id.is_some()) {
+        match resolver.run_worktrees(project_root).await {
+            Ok(map) => map,
+            Err(reason) => {
+                degraded.insert(reason);
+                BTreeMap::new()
+            }
+        }
+    } else {
+        BTreeMap::new()
+    };
+
+    let entries: Vec<ScopeEntry> = active
+        .iter()
+        .map(|slice| ScopeEntry {
+            slice_id: slice.slice_id.clone(),
+            run_id: slice.af_run_id.clone(),
+            declared: parse_declared(&slice.declared_owned_paths_json),
+            worktree: slice
+                .af_run_id
+                .as_ref()
+                .and_then(|run| worktrees.get(run).cloned()),
+        })
+        .collect();
+
+    let root = project_root.to_path_buf();
+    let measurement = match tokio::task::spawn_blocking(move || measure_scope(&root, entries)).await
+    {
+        Ok(measurement) => measurement,
+        Err(err) => {
+            degraded.insert(format!("scope_measure_failed:{err}"));
+            return Ok(ProjectScopeStatus {
+                degraded: join_degraded(degraded),
+                ..ProjectScopeStatus::default()
+            });
+        }
+    };
+    degraded.extend(measurement.degraded);
+
+    let frozen = default_frozen_for_tree(&measurement.tracked);
+    let drift_report = evaluate_runtime_overlaps(&measurement.runs, &frozen, &measurement.tracked);
+    let ownership_runs: Vec<ActiveRunScopeSnapshot> = measurement
+        .runs
+        .iter()
+        .map(|run| ActiveRunScopeSnapshot {
+            dirty_paths: run
+                .dirty_paths
+                .iter()
+                .filter(|path| find_protected_root_hit(path).is_none())
+                .cloned()
+                .collect(),
+            ..run.clone()
+        })
+        .collect();
+    let conflict_report = evaluate_runtime_overlaps(&ownership_runs, &frozen, &measurement.tracked);
+
+    let conflicts = conflict_report.conflicts;
+    Ok(ProjectScopeStatus {
+        scope_drift: drift_report.scope_drifts,
+        completion_withheld: !conflicts.is_empty(),
+        conflicts,
+        degraded: join_degraded(degraded),
+    })
+}
+
+/// Runs the pure `plan_slices` scope pre-check against the project's ACTIVE leases and the tracked tree at `base_oid`; an unusable `base_oid` rejects every candidate with `invalid_base_oid`.
+pub async fn plan_slices_scope_check_for_project_at_oid(
+    db: &Arc<DeskDb>,
+    project_id: &str,
+    project_root: &Path,
+    base_oid: &str,
+    candidates: &[CandidateSliceScope],
+) -> Result<ProjectPlanScopeCheck, DbError> {
+    let listed_project = project_id.to_string();
+    let slices = run_db(db, move |db| db.list_pm_swarm_slices(&listed_project)).await?;
+    let leases = active_leases_from_slices(&slices);
+    let root = project_root.to_path_buf();
+    let oid = base_oid.to_string();
+    let listed = tokio::task::spawn_blocking(move || {
+        list_tracked_files_at_oid_with_timeout(&root, &oid, DEFAULT_STERILE_GIT_TIMEOUT)
+    })
+    .await;
+    let tracked = match listed {
+        Ok(Ok(tracked)) => tracked,
+        Ok(Err(_)) | Err(_) => {
+            return Ok(ProjectPlanScopeCheck {
+                verdicts: candidates
+                    .iter()
+                    .map(|candidate| PlanSliceScopeVerdict {
+                        slice_id: candidate.slice_id.clone(),
+                        accepted: false,
+                        reason_code: Some("invalid_base_oid"),
+                        rejection: None,
+                        normalized_owned_paths: Vec::new(),
+                    })
+                    .collect(),
+                degraded: None,
+            });
+        }
+    };
+    let frozen = default_frozen_for_tree(&tracked);
+    Ok(ProjectPlanScopeCheck {
+        verdicts: plan_slices_scope_check(candidates, &leases, &frozen, &tracked),
+        degraded: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swarm_scope_core::ScopeDriftKind;
+    use af_desk_db::{NewPmSwarmSlice, SliceMode, SliceProvenance};
+    use std::fs;
+    use std::process::Command;
+    use uuid::Uuid;
+
+    struct FakeResolver(Result<BTreeMap<String, PathBuf>, String>);
+
+    impl RunWorktreeResolver for FakeResolver {
+        fn run_worktrees<'a>(&'a self, _project_root: &'a Path) -> RunWorktreeFuture<'a> {
+            let result = self.0.clone();
+            Box::pin(async move { result })
+        }
+    }
+
+    struct TempRepo {
+        root: PathBuf,
+        main_dir: PathBuf,
+        base_oid: String,
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    impl TempRepo {
+        fn init() -> Self {
+            let root = std::env::temp_dir().join(format!("af-scope-runtime-{}", Uuid::new_v4()));
+            let main_dir = root.join("main");
+            for krate in ["a", "b"] {
+                fs::create_dir_all(main_dir.join(format!("crates/{krate}/src"))).expect("mkdir");
+                fs::write(
+                    main_dir.join(format!("crates/{krate}/src/lib.rs")),
+                    "pub fn f() {}\n",
+                )
+                .expect("write lib");
+            }
+            fs::write(main_dir.join("Cargo.lock"), "# lock\n").expect("write lock");
+            fs::write(
+                main_dir.join(".gitignore"),
+                ".claude/settings.local.json\n.agent-flow/runs/\n",
+            )
+            .expect("write gitignore");
+            git(&main_dir, &["init", "-b", "main"]);
+            git(&main_dir, &["config", "user.name", "Test"]);
+            git(&main_dir, &["config", "user.email", "test@example.com"]);
+            git(&main_dir, &["add", "."]);
+            git(&main_dir, &["commit", "-m", "init"]);
+            let base_oid = git(&main_dir, &["rev-parse", "HEAD"]);
+            Self {
+                root,
+                main_dir,
+                base_oid,
+            }
+        }
+
+        fn add_worktree(&self, name: &str) -> PathBuf {
+            let wt = self.root.join(name);
+            git(
+                &self.main_dir,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    name,
+                    wt.to_str().expect("wt path"),
+                    &self.base_oid,
+                ],
+            );
+            wt
+        }
+    }
+
+    fn test_db() -> Arc<DeskDb> {
+        let db = DeskDb::open_in_memory(None).expect("open db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, slug, name, path, kind, created_at, updated_at) \
+                 VALUES ('p1', 'p1', 'p1', '/tmp/p1', 'app', '2026-12-09T00:00:00Z', '2026-12-09T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed project");
+        Arc::new(db)
+    }
+
+    fn add_slice(db: &DeskDb, id: &str, owned: &str, state: &str, run: Option<&str>) {
+        db.create_pm_swarm_slice(NewPmSwarmSlice {
+            slice_id: id.to_string(),
+            project_id: "p1".to_string(),
+            mode: SliceMode::Plan,
+            provenance: SliceProvenance::User,
+            declared_owned_paths_json: owned.to_string(),
+            plan_id: None,
+            plan_sha: None,
+            authorized_estop_epoch: 0,
+            request_id: format!("req-{id}"),
+            pinned_provider: "claude".to_string(),
+            pinned_model: "m".to_string(),
+            pinned_effort: None,
+        })
+        .expect("create slice");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE pm_swarm_slices SET state = ?2, af_run_id = ?3 WHERE slice_id = ?1",
+                (id, state, run),
+            )?;
+            Ok(())
+        })
+        .expect("set slice state");
+    }
+
+    fn resolver(entries: &[(&str, &Path)]) -> FakeResolver {
+        FakeResolver(Ok(entries
+            .iter()
+            .map(|(run, wt)| ((*run).to_string(), wt.to_path_buf()))
+            .collect()))
+    }
+
+    #[tokio::test]
+    async fn no_active_slices_yields_empty_status() {
+        let repo = TempRepo::init();
+        let db = test_db();
+        add_slice(&db, "s1", "[\"crates/a/**\"]", "draft", None);
+        let status = compute_project_scope_status_with(&db, "p1", &repo.main_dir, &resolver(&[]))
+            .await
+            .expect("status");
+        assert_eq!(status, ProjectScopeStatus::default());
+    }
+
+    #[tokio::test]
+    async fn disjoint_in_scope_edits_report_no_drift_or_conflict() {
+        let repo = TempRepo::init();
+        let wt_a = repo.add_worktree("wt-a");
+        let wt_b = repo.add_worktree("wt-b");
+        fs::write(wt_a.join("crates/a/src/lib.rs"), "pub fn f() { 1; }\n").expect("edit a");
+        fs::write(wt_b.join("crates/b/src/lib.rs"), "pub fn f() { 2; }\n").expect("edit b");
+        let db = test_db();
+        add_slice(&db, "sa", "[\"crates/a/**\"]", "submitted", Some("run-a"));
+        add_slice(&db, "sb", "[\"crates/b/**\"]", "submitted", Some("run-b"));
+        let status = compute_project_scope_status_with(
+            &db,
+            "p1",
+            &repo.main_dir,
+            &resolver(&[("run-a", &wt_a), ("run-b", &wt_b)]),
+        )
+        .await
+        .expect("status");
+        assert!(status.scope_drift.is_empty(), "{:?}", status.scope_drift);
+        assert!(status.conflicts.is_empty(), "{:?}", status.conflicts);
+        assert!(!status.completion_withheld);
+        assert_eq!(status.degraded, None);
+    }
+
+    #[tokio::test]
+    async fn cross_scope_edit_reports_drift_conflict_and_withholds_completion() {
+        let repo = TempRepo::init();
+        let wt_a = repo.add_worktree("wt-a");
+        let wt_b = repo.add_worktree("wt-b");
+        fs::write(wt_a.join("crates/b/src/lib.rs"), "pub fn f() { 9; }\n").expect("edit a->b");
+        fs::write(wt_b.join("crates/b/src/lib.rs"), "pub fn f() { 2; }\n").expect("edit b");
+        let db = test_db();
+        add_slice(&db, "sa", "[\"crates/a/**\"]", "submitted", Some("run-a"));
+        add_slice(&db, "sb", "[\"crates/b/**\"]", "submitted", Some("run-b"));
+        let status = compute_project_scope_status_with(
+            &db,
+            "p1",
+            &repo.main_dir,
+            &resolver(&[("run-a", &wt_a), ("run-b", &wt_b)]),
+        )
+        .await
+        .expect("status");
+        assert!(
+            status.scope_drift.iter().any(|d| d.run_id == "run-a"
+                && d.path == "crates/b/src/lib.rs"
+                && d.kind == ScopeDriftKind::OutsideOwnedScope),
+            "{:?}",
+            status.scope_drift
+        );
+        assert_eq!(status.conflicts.len(), 1, "{:?}", status.conflicts);
+        assert!(
+            status.conflicts[0]
+                .overlapping_paths
+                .contains(&"crates/b/src/lib.rs".to_string())
+        );
+        assert!(status.completion_withheld);
+    }
+
+    #[tokio::test]
+    async fn committed_edits_in_worktrees_are_measured_from_fork_point() {
+        let repo = TempRepo::init();
+        let wt_a = repo.add_worktree("wt-a");
+        fs::write(wt_a.join("crates/b/src/lib.rs"), "pub fn f() { 7; }\n").expect("edit");
+        git(&wt_a, &["add", "."]);
+        git(&wt_a, &["commit", "-m", "stray commit"]);
+        let db = test_db();
+        add_slice(&db, "sa", "[\"crates/a/**\"]", "submitted", Some("run-a"));
+        let status = compute_project_scope_status_with(
+            &db,
+            "p1",
+            &repo.main_dir,
+            &resolver(&[("run-a", &wt_a)]),
+        )
+        .await
+        .expect("status");
+        assert!(
+            status
+                .scope_drift
+                .iter()
+                .any(|d| d.path == "crates/b/src/lib.rs"
+                    && d.kind == ScopeDriftKind::OutsideOwnedScope),
+            "{:?}",
+            status.scope_drift
+        );
+    }
+
+    #[tokio::test]
+    async fn unresolvable_worktree_is_degraded_not_guessed() {
+        let repo = TempRepo::init();
+        let db = test_db();
+        add_slice(&db, "sa", "[\"crates/a/**\"]", "submitted", Some("run-a"));
+        add_slice(&db, "sb", "[\"crates/b/**\"]", "approved", None);
+        let status = compute_project_scope_status_with(&db, "p1", &repo.main_dir, &resolver(&[]))
+            .await
+            .expect("status");
+        let degraded = status.degraded.expect("degraded");
+        assert!(degraded.contains("worktree_unresolved:run-a"), "{degraded}");
+        assert!(!degraded.contains("sb"), "{degraded}");
+        assert!(status.conflicts.is_empty());
+        assert!(!status.completion_withheld);
+    }
+
+    #[tokio::test]
+    async fn resolver_failure_is_reported_as_degraded() {
+        let repo = TempRepo::init();
+        let db = test_db();
+        add_slice(&db, "sa", "[\"crates/a/**\"]", "submitted", Some("run-a"));
+        let status = compute_project_scope_status_with(
+            &db,
+            "p1",
+            &repo.main_dir,
+            &FakeResolver(Err("af_board_failed".to_string())),
+        )
+        .await
+        .expect("status");
+        let degraded = status.degraded.expect("degraded");
+        assert!(degraded.contains("af_board_failed"), "{degraded}");
+    }
+
+    #[tokio::test]
+    async fn declared_overlap_between_active_slices_withholds_completion() {
+        let repo = TempRepo::init();
+        let db = test_db();
+        add_slice(&db, "sa", "[\"crates/a/**\"]", "approved", None);
+        add_slice(&db, "sb", "[\"crates/a/src/**\"]", "submitting", None);
+        let status = compute_project_scope_status_with(&db, "p1", &repo.main_dir, &resolver(&[]))
+            .await
+            .expect("status");
+        assert_eq!(status.conflicts.len(), 1, "{:?}", status.conflicts);
+        assert!(!status.conflicts[0].declared_overlaps.is_empty());
+        assert!(status.completion_withheld);
+    }
+
+    #[tokio::test]
+    async fn protected_ignored_writes_drift_without_false_conflict_and_harness_runs_are_ignored() {
+        let repo = TempRepo::init();
+        let wt_a = repo.add_worktree("wt-a");
+        let wt_b = repo.add_worktree("wt-b");
+        for wt in [&wt_a, &wt_b] {
+            fs::create_dir_all(wt.join(".claude")).expect("mkdir .claude");
+            fs::write(wt.join(".claude/settings.local.json"), "{}\n").expect("write protected");
+            fs::create_dir_all(wt.join(".agent-flow/runs")).expect("mkdir runs");
+            fs::write(wt.join(".agent-flow/runs/state.log"), "x\n").expect("write run log");
+        }
+        let db = test_db();
+        add_slice(&db, "sa", "[\"crates/a/**\"]", "submitted", Some("run-a"));
+        add_slice(&db, "sb", "[\"crates/b/**\"]", "submitted", Some("run-b"));
+        let status = compute_project_scope_status_with(
+            &db,
+            "p1",
+            &repo.main_dir,
+            &resolver(&[("run-a", &wt_a), ("run-b", &wt_b)]),
+        )
+        .await
+        .expect("status");
+        let protected: Vec<_> = status
+            .scope_drift
+            .iter()
+            .filter(|d| d.kind == ScopeDriftKind::ProtectedPathTouched)
+            .collect();
+        assert_eq!(protected.len(), 2, "{:?}", status.scope_drift);
+        assert!(
+            protected
+                .iter()
+                .all(|d| d.path.eq_ignore_ascii_case(".claude/settings.local.json")),
+            "{protected:?}"
+        );
+        assert!(status.conflicts.is_empty(), "{:?}", status.conflicts);
+        assert!(!status.completion_withheld);
+    }
+
+    #[tokio::test]
+    async fn plan_check_for_project_rejects_active_lease_overlap_and_accepts_disjoint() {
+        let repo = TempRepo::init();
+        let db = test_db();
+        add_slice(&db, "sa", "[\"crates/a/**\"]", "approved", None);
+        add_slice(&db, "old", "[\"crates/b/**\"]", "withdrawn", None);
+        let check = plan_slices_scope_check_for_project_at_oid(
+            &db,
+            "p1",
+            &repo.main_dir,
+            &repo.base_oid,
+            &[
+                CandidateSliceScope {
+                    slice_id: "c1".to_string(),
+                    owned_paths: vec!["crates/a/src/**".to_string()],
+                },
+                CandidateSliceScope {
+                    slice_id: "c2".to_string(),
+                    owned_paths: vec!["crates/b/**".to_string()],
+                },
+            ],
+        )
+        .await
+        .expect("check");
+        assert_eq!(check.degraded, None);
+        assert_eq!(check.verdicts[0].reason_code, Some("overlaps_active_lease"));
+        assert!(!check.verdicts[0].accepted);
+        assert!(check.verdicts[1].accepted, "{:?}", check.verdicts[1]);
+    }
+
+    fn candidate(id: &str, path: &str) -> CandidateSliceScope {
+        CandidateSliceScope {
+            slice_id: id.to_string(),
+            owned_paths: vec![path.to_string()],
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_check_uses_the_tree_at_base_oid_not_head() {
+        let repo = TempRepo::init();
+        let db = test_db();
+        fs::create_dir_all(repo.main_dir.join("sub")).expect("mkdir");
+        fs::write(repo.main_dir.join("sub/pnpm-lock.yaml"), "fn x() {}\n").expect("write");
+        git(&repo.main_dir, &["add", "."]);
+        git(&repo.main_dir, &["commit", "-m", "add old"]);
+        let with_old = git(&repo.main_dir, &["rev-parse", "HEAD"]);
+        git(&repo.main_dir, &["rm", "-q", "sub/pnpm-lock.yaml"]);
+        git(&repo.main_dir, &["commit", "-m", "drop old"]);
+        let head = git(&repo.main_dir, &["rev-parse", "HEAD"]);
+        let candidates = [candidate("c", "sub/pnpm-lock.yaml")];
+
+        let at_old = plan_slices_scope_check_for_project_at_oid(
+            &db,
+            "p1",
+            &repo.main_dir,
+            &with_old,
+            &candidates,
+        )
+        .await
+        .expect("check");
+        assert_eq!(at_old.verdicts[0].reason_code, Some("frozen_path"));
+        assert!(!at_old.verdicts[0].accepted);
+
+        let at_head = plan_slices_scope_check_for_project_at_oid(
+            &db,
+            "p1",
+            &repo.main_dir,
+            &head,
+            &candidates,
+        )
+        .await
+        .expect("check");
+        assert!(at_head.verdicts[0].accepted, "{:?}", at_head.verdicts[0]);
+    }
+
+    #[tokio::test]
+    async fn plan_check_rejects_every_slice_for_an_invalid_or_unknown_base_oid() {
+        let repo = TempRepo::init();
+        let db = test_db();
+        let candidates = [
+            candidate("c1", "crates/a/**"),
+            candidate("c2", "crates/b/**"),
+        ];
+        for oid in ["not-hex", "", &"0".repeat(40)] {
+            let check = plan_slices_scope_check_for_project_at_oid(
+                &db,
+                "p1",
+                &repo.main_dir,
+                oid,
+                &candidates,
+            )
+            .await
+            .expect("check");
+            assert_eq!(check.verdicts.len(), 2);
+            assert!(
+                check
+                    .verdicts
+                    .iter()
+                    .all(|v| !v.accepted && v.reason_code == Some("invalid_base_oid")),
+                "{oid}: {:?}",
+                check.verdicts
+            );
+        }
+    }
+
+    #[test]
+    fn active_leases_cover_only_approved_submitting_submitted() {
+        let db = test_db();
+        add_slice(&db, "s-draft", "[\"a/**\"]", "draft", None);
+        add_slice(&db, "s-appr", "[\"b/**\"]", "approved", None);
+        add_slice(&db, "s-sub", "[\"c/**\"]", "submitting", None);
+        add_slice(&db, "s-done", "[\"d/**\"]", "submitted", Some("r"));
+        add_slice(&db, "s-gone", "[\"e/**\"]", "withdrawn", None);
+        add_slice(&db, "s-bad", "{\"not\":\"array\"}", "approved", None);
+        let slices = db.list_pm_swarm_slices("p1").expect("list");
+        let leases = active_leases_from_slices(&slices);
+        let mut ids: Vec<&str> = leases.iter().map(|l| l.lease_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["s-appr", "s-bad", "s-done", "s-sub"]);
+        let bad = leases.iter().find(|l| l.lease_id == "s-bad").expect("bad");
+        assert!(bad.recovered_from_orphan);
+        assert_eq!(bad.patterns, vec!["**".to_string()]);
+    }
+}

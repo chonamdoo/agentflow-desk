@@ -128,6 +128,10 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
     if (!found) throw new Error(`No PR ${id}`);
     return live(found);
   };
+  const pendingHomeBindings = new Map<
+    string,
+    { homeMessageId: string; content: string; candidates: string[]; consumed: boolean }
+  >();
 
   return {
     async updateSession(id, patch) {
@@ -172,6 +176,87 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
         // Like the server: a message to a busy role session waits in its queue.
         await deps.sendMessage(session.id, input, whenBusy === "steer" ? "steer" : "queue");
         return { sessionId: session.id, status: "sent" };
+      },
+      async sendHomeProjectRequest(req) {
+        const activeProjects = world.snapshot.projects.filter((p) => !p.archivedAt);
+        const homeMessageId = req.homeMessageId ?? uid("hm");
+        const bindingId = uid("hb");
+        if (req.targetProjectId) {
+          const project = activeProjects.find((p) => p.id === req.targetProjectId);
+          if (!project) throw new Error("Target project is not registered or has been released.");
+          if (req.targetEpoch && project.createdAt !== req.targetEpoch) {
+            throw new Error("target_epoch_mismatch");
+          }
+          const session = ensure("pm", project.id);
+          await deps.sendMessage(session.id, { text: req.content }, "queue");
+          return delay({
+            kind: "delivered" as const,
+            bindingId,
+            homeMessageId,
+            projectId: project.id,
+            sessionId: session.id,
+          });
+        }
+        const wanted = (req.projectName ?? "").trim().toLowerCase();
+        const matches = activeProjects.filter(
+          (p) => p.name.trim().toLowerCase() === wanted || p.id.toLowerCase() === wanted,
+        );
+        if (matches.length === 1 && matches[0]) {
+          const session = ensure("pm", matches[0].id);
+          await deps.sendMessage(session.id, { text: req.content }, "queue");
+          return delay({
+            kind: "delivered" as const,
+            bindingId,
+            homeMessageId,
+            projectId: matches[0].id,
+            sessionId: session.id,
+          });
+        }
+        const candidatePool = matches.length > 1 ? matches : activeProjects;
+        pendingHomeBindings.set(bindingId, {
+          homeMessageId,
+          content: req.content.trim(),
+          candidates: candidatePool.map((p) => p.id),
+          consumed: false,
+        });
+        return delay({
+          kind: "ambiguous_project_target" as const,
+          bindingId,
+          homeMessageId,
+          reason: matches.length > 1 ? "multiple_matches" : "no_match",
+          candidates: candidatePool.map((p) => ({
+            projectId: p.id,
+            projectName: p.name,
+            targetEpoch: p.createdAt,
+          })),
+          wakes: 0,
+        });
+      },
+      async confirmHomeProjectRequest(bindingId, req) {
+        const pending = pendingHomeBindings.get(bindingId);
+        if (!pending) throw new Error("binding_not_found");
+        if (pending.consumed) throw new Error("binding_not_pending");
+        if (pending.content !== req.content.trim()) throw new Error("raw_sha256_mismatch");
+        if (!pending.candidates.includes(req.targetProjectId)) {
+          throw new Error("target_not_candidate");
+        }
+        const project = world.snapshot.projects.find(
+          (p) => !p.archivedAt && p.id === req.targetProjectId,
+        );
+        if (!project) throw new Error("project_not_found");
+        if (project.createdAt !== req.targetEpoch) {
+          throw new Error("target_epoch_mismatch");
+        }
+        pending.consumed = true;
+        const session = ensure("pm", project.id);
+        await deps.sendMessage(session.id, { text: req.content.trim() }, "queue");
+        return delay({
+          kind: "delivered" as const,
+          bindingId,
+          homeMessageId: pending.homeMessageId,
+          projectId: project.id,
+          sessionId: session.id,
+        });
       },
       // Like the server: archive the current role session and start an empty one.
       async startFresh(role, projectId, sessionId) {

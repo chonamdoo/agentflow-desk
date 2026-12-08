@@ -5,10 +5,6 @@
       "limit_bytes": 28177157,
       "strict_lt": false
     },
-    "af_leader_mcp": {
-      "limit_bytes": 898349,
-      "strict_lt": false
-    },
     "desk_gpui": {
       "limit_bytes": 41943040,
       "strict_lt": false
@@ -22,14 +18,5 @@
     "idle_rss_kib": 24576,
     "health_p95_ms": 1.0,
     "snapshot_p95_ms": 3.0
-  },
-  "leader_mcp": {
-    "cold_runs": 5,
-    "warm_requests": 50,
-    "init_p50_ms": 15.0,
-    "init_p95_ms": 30.0,
-    "tools_list_p95_ms": 1.0,
-    "rss_kib": 8192,
-    "require_faster_than_bun_startup": true
   }
 }

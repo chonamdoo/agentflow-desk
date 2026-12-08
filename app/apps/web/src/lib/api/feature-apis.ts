@@ -190,6 +190,49 @@ export interface SecretsApi {
 
 export type OrchestrationRole = "orchestrator" | "pm";
 
+export interface HomeProjectRequestInput {
+  content: string;
+  targetProjectId?: string;
+  projectName?: string;
+  targetEpoch?: string;
+  homeMessageId?: string;
+  requestId?: string;
+  whenBusy?: "queue" | "steer" | "reject";
+}
+
+export interface ConfirmHomeProjectRequestInput {
+  content: string;
+  targetProjectId: string;
+  targetEpoch: string;
+}
+
+export interface HomeProjectCandidate {
+  projectId: string;
+  projectName: string;
+  targetEpoch: string;
+}
+
+export interface HomeProjectDeliveredResult {
+  kind: "delivered";
+  bindingId: string;
+  homeMessageId: string;
+  projectId: string;
+  sessionId: string;
+  wake?: Record<string, unknown>;
+  turn?: Record<string, unknown>;
+}
+
+export interface HomeProjectAmbiguousResult {
+  kind: "ambiguous_project_target";
+  bindingId: string;
+  homeMessageId: string;
+  reason: string;
+  candidates: HomeProjectCandidate[];
+  wakes: number;
+}
+
+export type HomeProjectRequestResult = HomeProjectDeliveredResult | HomeProjectAmbiguousResult;
+
 /** `/api/orchestration/*`: the orchestrator and PM chats, digests and notices. */
 export interface OrchestrationApi {
   /** Create the role session if it does not exist yet (the PM needs `projectId`). */
@@ -201,6 +244,11 @@ export interface OrchestrationApi {
     input: UserInputInit,
     whenBusy?: "queue" | "steer" | "reject",
   ): Promise<RoleMessageResponse>;
+  sendHomeProjectRequest(req: HomeProjectRequestInput): Promise<HomeProjectRequestResult>;
+  confirmHomeProjectRequest(
+    bindingId: string,
+    req: ConfirmHomeProjectRequestInput,
+  ): Promise<HomeProjectRequestResult>;
   /**
    * "Start fresh": archive the role session `sessionId` (read-only, kept) and start a new one on
    * the provider and model the settings name. 409 while a turn runs or a question is open.

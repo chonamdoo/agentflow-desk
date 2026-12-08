@@ -2,15 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::hint::black_box;
-use std::io::{Cursor, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use af_journey_runner::sandbox::build_sanitized_server_env_slices;
-use af_leader_mcp::config::LeaderBridgeConfig;
-use af_leader_mcp::tools::LeaderBridgeState;
-use af_leader_mcp::transport::serve_stdio;
 use af_skill_bundle::fs_no_follow::read_desk_skill_dir_tree_no_follow;
 use af_skill_bundle::lock::{SkillLock, read_skill_lock_file, verify_lock_against_repo};
 use af_skill_bundle::skill_md::parse_desk_skill_md;
@@ -23,12 +20,7 @@ use super::{
     sanitized_js_env,
 };
 
-pub const HOTPATH_KEYS: [&str; 4] = [
-    "sanitize_env",
-    "frame_rpc",
-    "verify_lock",
-    "verify_skill_manifest",
-];
+pub const HOTPATH_KEYS: [&str; 3] = ["sanitize_env", "verify_lock", "verify_skill_manifest"];
 pub const DEFAULT_HOTPATH_ITERATIONS: usize = 500;
 const HOTPATH_SAMPLES: usize = 3;
 
@@ -73,22 +65,6 @@ const BENCH_GUIDE_MD: &str = concat!(
     "both Rust and JS benchmark harnesses.\n",
 );
 
-const RPC_BLOCK: &str = concat!(
-    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
-    "\r\n",
-    "\n",
-    r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
-    "\n",
-    r#"{"jsonrpc":"2.0","id":2,"method":"ping","params":{}}"#,
-    "\n",
-    r#"{"jsonrpc":"2.0","id":"req-3","method":"ping","params":{}}"#,
-    "\n",
-    r#"{"jsonrpc":"1.0","id":4,"method":"ping"}"#,
-    "\n",
-    r#"{"jsonrpc":"2.0","id":5,"method":"unknown/op","params":{}}"#,
-    "\n",
-);
-
 const SANITIZE_PARENT_ENV: [(&str, &str); 14] = [
     ("TMPDIR", "/tmp/bench"),
     ("LANG", "en_US.UTF-8"),
@@ -122,7 +98,6 @@ const numSamples = Number(process.env.AF_BENCH_SAMPLES || "3");
 const repoRoot = process.env.AF_BENCH_REPO_ROOT;
 const lockPath = process.env.AF_BENCH_LOCK_PATH;
 const skillDir = process.env.AF_BENCH_SKILL_DIR;
-const mcpVersion = process.env.AF_BENCH_LEADER_MCP_VERSION;
 const sandboxRoot = process.env.AF_BENCH_SANDBOX_ROOT;
 
 const FORBIDDEN_ENV_PREFIXES = ["ANTHROPIC_", "OPENAI_", "GEMINI_", "GOOGLE_", "CLAUDE_", "CODEX_", "AGY_"];
@@ -160,15 +135,6 @@ const EXTRA_ENV = [
   ["LC_ALL", "C"],
   ["OPENAI_BASE_URL", "http://example.invalid"],
 ];
-const MCP_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]);
-const RPC_BLOCK =
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}\r\n' +
-  "\n" +
-  '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}\n' +
-  '{"jsonrpc":"2.0","id":2,"method":"ping","params":{}}\n' +
-  '{"jsonrpc":"2.0","id":"req-3","method":"ping","params":{}}\n' +
-  '{"jsonrpc":"1.0","id":4,"method":"ping"}\n' +
-  '{"jsonrpc":"2.0","id":5,"method":"unknown/op","params":{}}\n';
 
 function cmpAscii(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -208,83 +174,6 @@ function summarizeSanitizeEnv(map) {
   const sorted = {};
   for (const k of Array.from(map.keys()).sort(cmpAscii)) sorted[k] = map.get(k);
   return JSON.stringify(sorted);
-}
-
-function isValidRpcId(v) {
-  return typeof v === "string" || (typeof v === "number" && Number.isInteger(v));
-}
-
-function dispatchRpc(req) {
-  if (!req || typeof req !== "object" || Array.isArray(req)) {
-    return { error: { code: -32600, message: "Invalid Request" }, id: null, jsonrpc: "2.0" };
-  }
-  const rawId = Object.prototype.hasOwnProperty.call(req, "id") ? req.id : undefined;
-  const eid = rawId !== undefined && isValidRpcId(rawId) ? rawId : null;
-  if (req.jsonrpc !== "2.0") {
-    return { error: { code: -32600, message: "jsonrpc must be 2.0" }, id: eid, jsonrpc: "2.0" };
-  }
-  if (typeof req.method !== "string") {
-    return { error: { code: -32600, message: "Missing method" }, id: eid, jsonrpc: "2.0" };
-  }
-  if (rawId === undefined) return null;
-  if (!isValidRpcId(rawId)) {
-    return { error: { code: -32600, message: "Invalid id" }, id: null, jsonrpc: "2.0" };
-  }
-  const params = Object.prototype.hasOwnProperty.call(req, "params") ? req.params : {};
-  if (!params || typeof params !== "object" || Array.isArray(params)) {
-    return { error: { code: -32602, message: "params must be object" }, id: rawId, jsonrpc: "2.0" };
-  }
-  if (req.method === "initialize") {
-    const pv = typeof params.protocolVersion === "string" && MCP_VERSIONS.has(params.protocolVersion)
-      ? params.protocolVersion
-      : "2025-11-25";
-    return {
-      id: rawId,
-      jsonrpc: "2.0",
-      result: {
-        capabilities: { tools: { listChanged: false } },
-        protocolVersion: pv,
-        serverInfo: { name: "af-leader-mcp", version: mcpVersion },
-      },
-    };
-  }
-  if (req.method === "ping") {
-    return { id: rawId, jsonrpc: "2.0", result: {} };
-  }
-  return {
-    error: { code: -32601, message: `Method not found: ${req.method}` },
-    id: rawId,
-    jsonrpc: "2.0",
-  };
-}
-
-function frameRpcStream(rawBytes) {
-  const rawStream = rawBytes.toString("utf8");
-  let out = "";
-  for (const rawLine of rawStream.split("\n")) {
-    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let resp;
-    try {
-      const parsed = JSON.parse(trimmed);
-      resp = dispatchRpc(parsed);
-    } catch (e) {
-      resp = { error: { code: -32700, message: `Parse: ${String(e)}` }, id: null, jsonrpc: "2.0" };
-    }
-    if (resp !== null) {
-      out += JSON.stringify(resp) + "\n";
-    }
-  }
-  return Buffer.from(out, "utf8");
-}
-
-function summarizeFrameRpc(buf) {
-  let lineCount = 0;
-  for (let i = 0; i < buf.length; i++) {
-    if (buf[i] === 0x0a) lineCount += 1;
-  }
-  return `${sha256Hex(buf)}|lines=${lineCount}`;
 }
 
 function classifySkillRole(relPath) {
@@ -642,37 +531,18 @@ function bench(fn, summarize) {
   return { samples, out };
 }
 
-const rpcWarmBytes = Buffer.from(RPC_BLOCK, "utf8");
-const rpcStreamBytes = Buffer.from(RPC_BLOCK.repeat(iters), "utf8");
-function benchFrameRpc(streamBytes, summarize) {
-  let last = Buffer.alloc(0);
-  const warmup = Math.min(3, Math.max(1, Math.floor(iters / 100)));
-  for (let w = 0; w < warmup; w++) last = frameRpcStream(rpcWarmBytes);
-  const samples = [];
-  for (let s = 0; s < numSamples; s++) {
-    const t0 = performance.now();
-    last = frameRpcStream(streamBytes);
-    samples.push(performance.now() - t0);
-  }
-  const out = summarize(last);
-  return { samples, out };
-}
-
 const rEnv = bench(sanitizeEnvOnce, summarizeSanitizeEnv);
-const rRpc = benchFrameRpc(rpcStreamBytes, summarizeFrameRpc);
 const rLock = bench(() => verifyLockOnce(repoRoot, lockPath), summarizeSkillLock);
 const rSkill = bench(() => verifySkillManifestOnce(readSkillTreeNoFollowSync(skillDir), "bench-skill"), summarizeSkillManifest);
 
 console.log(JSON.stringify({
   samples: {
     sanitize_env: rEnv.samples,
-    frame_rpc: rRpc.samples,
     verify_lock: rLock.samples,
     verify_skill_manifest: rSkill.samples,
   },
   outputs: {
     sanitize_env: rEnv.out,
-    frame_rpc: rRpc.out,
     verify_lock: rLock.out,
     verify_skill_manifest: rSkill.out,
   },
@@ -686,7 +556,6 @@ pub fn js_hotpath_harness_source() -> &'static str {
 #[derive(Debug, Clone, Copy)]
 pub struct HotpathTimings {
     pub sanitize_env_ms: f64,
-    pub frame_rpc_ms: f64,
     pub verify_lock_ms: f64,
     pub verify_skill_manifest_ms: f64,
 }
@@ -695,7 +564,6 @@ impl HotpathTimings {
     pub fn get(&self, key: &str) -> Option<f64> {
         match key {
             "sanitize_env" => Some(self.sanitize_env_ms),
-            "frame_rpc" => Some(self.frame_rpc_ms),
             "verify_lock" => Some(self.verify_lock_ms),
             "verify_skill_manifest" => Some(self.verify_skill_manifest_ms),
             _ => None,
@@ -706,7 +574,6 @@ impl HotpathTimings {
 #[derive(Debug, Clone)]
 pub struct HotpathOutputs {
     pub sanitize_env: String,
-    pub frame_rpc: String,
     pub verify_lock: String,
     pub verify_skill_manifest: String,
 }
@@ -715,7 +582,6 @@ impl HotpathOutputs {
     pub fn get(&self, key: &str) -> Option<&str> {
         match key {
             "sanitize_env" => Some(&self.sanitize_env),
-            "frame_rpc" => Some(&self.frame_rpc),
             "verify_lock" => Some(&self.verify_lock),
             "verify_skill_manifest" => Some(&self.verify_skill_manifest),
             _ => None,
@@ -735,11 +601,10 @@ pub struct TempHotpathFixture {
     pub lock_path: PathBuf,
     pub skill_dir: PathBuf,
     pub js_script_path: PathBuf,
-    pub leader_mcp_version: String,
 }
 
 impl TempHotpathFixture {
-    pub fn create(leader_mcp_version: String) -> Result<Self, String> {
+    pub fn create() -> Result<Self, String> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -850,7 +715,6 @@ impl TempHotpathFixture {
             lock_path,
             skill_dir,
             js_script_path,
-            leader_mcp_version,
         })
     }
 }
@@ -859,22 +723,6 @@ impl Drop for TempHotpathFixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
-}
-
-pub fn probe_leader_mcp_version(state: &LeaderBridgeState) -> Result<String, String> {
-    let init_req = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}
-"#;
-    let mut out = Vec::new();
-    serve_stdio(state, Cursor::new(init_req), &mut out)
-        .map_err(|e| format!("probe af-leader-mcp version: {e}"))?;
-    let val: Value =
-        serde_json::from_slice(&out).map_err(|e| format!("parse af-leader-mcp init: {e}"))?;
-    val.get("result")
-        .and_then(|r| r.get("serverInfo"))
-        .and_then(|s| s.get("version"))
-        .and_then(Value::as_str)
-        .map(ToString::to_string)
-        .ok_or_else(|| "af-leader-mcp initialize missing serverInfo.version".to_string())
 }
 
 fn measure_rust_sanitize_env(iterations: usize) -> Result<(f64, String), String> {
@@ -906,37 +754,6 @@ fn measure_rust_sanitize_env(iterations: usize) -> Result<(f64, String), String>
     let canonical =
         serde_json::to_string(&last_map).map_err(|e| format!("serialize sanitize_env: {e}"))?;
     Ok((median, canonical))
-}
-
-fn measure_rust_frame_rpc(
-    state: &LeaderBridgeState,
-    iterations: usize,
-) -> Result<(f64, String), String> {
-    let stream = RPC_BLOCK.repeat(iterations);
-    let stream_bytes = stream.as_bytes();
-    let warmup = (iterations / 100).clamp(1, 3);
-    let mut warm_buf = Vec::with_capacity(4096);
-    for _ in 0..warmup {
-        warm_buf.clear();
-        serve_stdio(state, Cursor::new(RPC_BLOCK.as_bytes()), &mut warm_buf)
-            .map_err(|e| format!("frame_rpc warmup: {e}"))?;
-        black_box(warm_buf.len());
-    }
-
-    let mut last_out = Vec::with_capacity(stream_bytes.len());
-    let mut samples = [0.0f64; HOTPATH_SAMPLES];
-    for slot in &mut samples {
-        last_out.clear();
-        let t0 = Instant::now();
-        serve_stdio(state, Cursor::new(black_box(stream_bytes)), &mut last_out)
-            .map_err(|e| format!("frame_rpc serve_stdio: {e}"))?;
-        black_box(last_out.len());
-        *slot = t0.elapsed().as_secs_f64() * 1000.0;
-    }
-    let median = percentile_ms(&samples, 0.50).ok_or("no frame_rpc samples")?;
-    let line_count = last_out.iter().filter(|&&b| b == b'\n').count();
-    let digest = sha256_lower_hex(&last_out);
-    Ok((median, format!("{digest}|lines={line_count}")))
 }
 
 fn summarize_skill_lock(lock: &SkillLock) -> Result<String, String> {
@@ -1080,14 +897,12 @@ fn measure_rust_verify_skill_manifest(
 
 pub fn run_rust_hotpaths_with_fixture(
     fixture: &TempHotpathFixture,
-    state: &LeaderBridgeState,
     iterations: usize,
 ) -> Result<RustHotpathResult, String> {
     if iterations == 0 {
         return Err("hotpath iterations must be >= 1".to_string());
     }
     let (sanitize_env_ms, sanitize_env) = measure_rust_sanitize_env(iterations)?;
-    let (frame_rpc_ms, frame_rpc) = measure_rust_frame_rpc(state, iterations)?;
     let (verify_lock_ms, verify_lock) = measure_rust_verify_lock(fixture, iterations)?;
     let (verify_skill_manifest_ms, verify_skill_manifest) =
         measure_rust_verify_skill_manifest(fixture, iterations)?;
@@ -1095,13 +910,11 @@ pub fn run_rust_hotpaths_with_fixture(
     Ok(RustHotpathResult {
         timings: HotpathTimings {
             sanitize_env_ms,
-            frame_rpc_ms,
             verify_lock_ms,
             verify_skill_manifest_ms,
         },
         expected_outputs: HotpathOutputs {
             sanitize_env,
-            frame_rpc,
             verify_lock,
             verify_skill_manifest,
         },
@@ -1109,10 +922,8 @@ pub fn run_rust_hotpaths_with_fixture(
 }
 
 pub fn run_rust_hotpaths(iterations: usize) -> Result<RustHotpathResult, String> {
-    let state = LeaderBridgeState::new(LeaderBridgeConfig::from_env());
-    let mcp_version = probe_leader_mcp_version(&state)?;
-    let fixture = TempHotpathFixture::create(mcp_version)?;
-    run_rust_hotpaths_with_fixture(&fixture, &state, iterations)
+    let fixture = TempHotpathFixture::create()?;
+    run_rust_hotpaths_with_fixture(&fixture, iterations)
 }
 
 fn require_valid_timing(obj: &Map<String, Value>, key: &str, runtime: &str) -> Result<f64, String> {
@@ -1201,7 +1012,6 @@ pub fn parse_js_hotpath_output(
 
     Ok(HotpathTimings {
         sanitize_env_ms: require_valid_timing_or_samples(&val, "sanitize_env", runtime)?,
-        frame_rpc_ms: require_valid_timing_or_samples(&val, "frame_rpc", runtime)?,
         verify_lock_ms: require_valid_timing_or_samples(&val, "verify_lock", runtime)?,
         verify_skill_manifest_ms: require_valid_timing_or_samples(
             &val,
@@ -1286,10 +1096,6 @@ pub fn measure_js_hotpaths_via_process(
         fixture.skill_dir.display().to_string(),
     );
     child_env.insert(
-        "AF_BENCH_LEADER_MCP_VERSION".to_string(),
-        fixture.leader_mcp_version.clone(),
-    );
-    child_env.insert(
         "AF_BENCH_SANDBOX_ROOT".to_string(),
         SANITIZE_SANDBOX_ROOT.to_string(),
     );
@@ -1334,12 +1140,12 @@ where
         let Some(js_timings) = measure_runtime(prog)? else {
             if parsed.strict || !allow_missing {
                 return Err(format!(
-                    "hotpath-gate FAIL: {prog} unavailable to verify strict Rust < {prog} 4-path hotpaths"
+                    "hotpath-gate FAIL: {prog} unavailable to verify strict Rust < {prog} 3-path hotpaths"
                 ));
             }
             let _ = writeln!(
                 stdout,
-                "hotpath-gate NOTE: {prog} unavailable locally; skipped {prog} 4-path comparison"
+                "hotpath-gate NOTE: {prog} unavailable locally; skipped {prog} 3-path comparison"
             );
             continue;
         };
@@ -1347,13 +1153,13 @@ where
         let parts = validate_rust_hotpaths_faster_than_js(prog, rust_timings, &js_timings)?;
         let _ = writeln!(
             stdout,
-            "hotpath-gate PASS: rust vs {prog}: {} [iterations={iterations}, parity=4/4]",
+            "hotpath-gate PASS: rust vs {prog}: {} [iterations={iterations}, parity=3/3]",
             parts.join(", ")
         );
     }
     if !compared_any {
         return Err(
-            "hotpath-gate FAIL: no JS runtime (bun or node) available for 4-path hotpath gate"
+            "hotpath-gate FAIL: no JS runtime (bun or node) available for 3-path hotpath gate"
                 .to_string(),
         );
     }
@@ -1364,10 +1170,8 @@ pub fn check_js_hotpaths_gate(parsed: &GateArgs, stdout: &mut dyn Write) -> Resu
     let iterations = parsed
         .hotpath_iterations
         .unwrap_or(DEFAULT_HOTPATH_ITERATIONS);
-    let state = LeaderBridgeState::new(LeaderBridgeConfig::from_env());
-    let mcp_version = probe_leader_mcp_version(&state)?;
-    let fixture = TempHotpathFixture::create(mcp_version)?;
-    let rust_res = run_rust_hotpaths_with_fixture(&fixture, &state, iterations)?;
+    let fixture = TempHotpathFixture::create()?;
+    let rust_res = run_rust_hotpaths_with_fixture(&fixture, iterations)?;
     let js_env = sanitized_js_env();
 
     check_js_hotpaths_gate_with(parsed, iterations, &rust_res.timings, stdout, |prog| {
@@ -1388,7 +1192,6 @@ mod tests {
     fn sample_timings(base: f64) -> HotpathTimings {
         HotpathTimings {
             sanitize_env_ms: base,
-            frame_rpc_ms: base * 1.1,
             verify_lock_ms: base * 1.2,
             verify_skill_manifest_ms: base * 1.3,
         }
@@ -1397,7 +1200,6 @@ mod tests {
     fn sample_outputs() -> HotpathOutputs {
         HotpathOutputs {
             sanitize_env: "{\"a\":\"1\"}".to_string(),
-            frame_rpc: "abc|lines=5".to_string(),
             verify_lock: "{\"schema\":1}".to_string(),
             verify_skill_manifest: "{\"name\":\"bench-skill\"}".to_string(),
         }
@@ -1412,7 +1214,6 @@ mod tests {
             let out = res.expected_outputs.get(key).expect("output");
             assert!(!out.is_empty(), "{key} output must be non-empty");
         }
-        assert!(res.expected_outputs.frame_rpc.ends_with("|lines=50"));
         assert!(
             !res.expected_outputs
                 .sanitize_env
@@ -1436,13 +1237,11 @@ mod tests {
         let ok_line = serde_json::to_string(&json!({
             "timings": {
                 "sanitize_env": 2.5,
-                "frame_rpc": 3.0,
                 "verify_lock": 4.0,
                 "verify_skill_manifest": 5.0,
             },
             "outputs": {
                 "sanitize_env": exp.sanitize_env,
-                "frame_rpc": exp.frame_rpc,
                 "verify_lock": exp.verify_lock,
                 "verify_skill_manifest": exp.verify_skill_manifest,
             }
@@ -1460,7 +1259,6 @@ mod tests {
         for key in HOTPATH_KEYS {
             let mut outputs = json!({
                 "sanitize_env": exp.sanitize_env,
-                "frame_rpc": exp.frame_rpc,
                 "verify_lock": exp.verify_lock,
                 "verify_skill_manifest": exp.verify_skill_manifest,
             });
@@ -1468,7 +1266,6 @@ mod tests {
             let payload = serde_json::to_string(&json!({
                 "timings": {
                     "sanitize_env": 2.5,
-                    "frame_rpc": 3.0,
                     "verify_lock": 4.0,
                     "verify_skill_manifest": 5.0,
                 },
@@ -1484,13 +1281,11 @@ mod tests {
             let payload = serde_json::to_string(&json!({
                 "timings": {
                     "sanitize_env": bad_val,
-                    "frame_rpc": 3.0,
                     "verify_lock": 4.0,
                     "verify_skill_manifest": 5.0,
                 },
                 "outputs": {
                     "sanitize_env": exp.sanitize_env,
-                    "frame_rpc": exp.frame_rpc,
                     "verify_lock": exp.verify_lock,
                     "verify_skill_manifest": exp.verify_skill_manifest,
                 }
@@ -1505,7 +1300,7 @@ mod tests {
         let rust = sample_timings(1.0);
         let js = sample_timings(2.0);
         let ok = validate_rust_hotpaths_faster_than_js("bun", &rust, &js).expect("pass");
-        assert_eq!(ok.len(), 4);
+        assert_eq!(ok.len(), 3);
 
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.5] {
             let mut bad_rust = rust;
@@ -1515,7 +1310,7 @@ mod tests {
             assert!(err_r.contains("invalid rust timing"), "{err_r}");
 
             let mut bad_js = js;
-            bad_js.frame_rpc_ms = bad;
+            bad_js.verify_skill_manifest_ms = bad;
             let err_j =
                 validate_rust_hotpaths_faster_than_js("node", &rust, &bad_js).expect_err("bad js");
             assert!(err_j.contains("invalid node timing"), "{err_j}");
@@ -1525,7 +1320,6 @@ mod tests {
             let mut equal_js = js;
             match key {
                 "sanitize_env" => equal_js.sanitize_env_ms = rust.sanitize_env_ms,
-                "frame_rpc" => equal_js.frame_rpc_ms = rust.frame_rpc_ms,
                 "verify_lock" => equal_js.verify_lock_ms = rust.verify_lock_ms,
                 _ => equal_js.verify_skill_manifest_ms = rust.verify_skill_manifest_ms,
             }

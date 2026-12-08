@@ -21,6 +21,10 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+use super::grade_d_model_preset::{
+    GradeDExecResolution, GradeDModelSpec, GradeDPresetError,
+    build_grade_d_exec_args_with_passthrough, is_class_b_off,
+};
 use crate::providers::SupportedProvider;
 use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
@@ -355,6 +359,20 @@ pub async fn handle(
             let preset = WorkerAutonomyPreset::from_project_autonomy(project_autonomy.as_deref());
             let provider = start_provider_from_argv(&argv);
             argv = with_exec_args(argv, preset.exec_args(provider));
+            let pin = worker_pin_from_start_body(&body, &argv);
+            let managed = body.get("managed").and_then(Value::as_bool) == Some(true);
+            argv = match apply_af_start_worker_pin(argv, pin.as_ref(), managed, is_class_b_off()) {
+                Ok(v) => v,
+                Err((code, message)) => {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        code,
+                        &message,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
             started_host_id = Some(host_id);
         }
         if op == "install" && !argv.iter().any(|a| a == "--root") {
@@ -1900,7 +1918,94 @@ pub(crate) fn with_exec_args(mut argv: Vec<String>, exec_args: &[&str]) -> Vec<S
     argv
 }
 
-async fn resolve_project_autonomy_for_af_start(
+pub(crate) fn worker_pin_from_start_body(body: &Value, argv: &[String]) -> Option<GradeDModelSpec> {
+    let model = non_empty_body_str(body, &["model"])
+        .map(|m| m.strip_prefix("worker=").unwrap_or(m))
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default") && !m.contains('='))?;
+    let effort = non_empty_body_str(body, &["effort"])
+        .map(|e| e.strip_prefix("worker=").unwrap_or(e))
+        .filter(|e| !e.is_empty() && !e.contains('='))
+        .map(ToString::to_string);
+    Some(GradeDModelSpec {
+        provider: start_provider_from_argv(argv).id().to_string(),
+        model: model.to_string(),
+        effort,
+    })
+}
+
+fn grade_d_error_to_refusal(err: GradeDPresetError) -> (&'static str, String) {
+    let code = match err {
+        GradeDPresetError::UnsupportedAfCodingProvider { .. } => "unsupported_af_coding_provider",
+        _ => "invalid_request",
+    };
+    (code, err.to_string())
+}
+
+fn strip_worker_model_effort_flags(argv: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(argv.len());
+    let mut iter = argv.into_iter().peekable();
+    while let Some(arg) = iter.next() {
+        let is_worker_flag = matches!(arg.as_str(), "--model" | "--effort")
+            && iter.peek().is_some_and(|v| v.starts_with("worker="));
+        if is_worker_flag {
+            iter.next();
+        } else {
+            out.push(arg);
+        }
+    }
+    out
+}
+
+pub(crate) fn apply_af_start_worker_pin_for_host(
+    argv: Vec<String>,
+    pin: Option<&GradeDModelSpec>,
+    managed: bool,
+    class_b_off: bool,
+    is_macos: bool,
+) -> Result<Vec<String>, (&'static str, String)> {
+    let Some(spec) = pin else {
+        return Ok(argv);
+    };
+    if managed || !is_macos {
+        return Ok(argv);
+    }
+    match build_grade_d_exec_args_with_passthrough(spec, class_b_off)
+        .map_err(grade_d_error_to_refusal)?
+    {
+        GradeDExecResolution::BypassedByClassBOff => Ok(argv),
+        GradeDExecResolution::Pinned(pinned) => {
+            let mut argv = strip_worker_model_effort_flags(argv);
+            let at = argv
+                .iter()
+                .rposition(|a| a == "--exec-arg")
+                .map(|i| (i + 2).min(argv.len()))
+                .or_else(|| {
+                    argv.iter()
+                        .position(|a| a == "--host")
+                        .map(|i| (i + 2).min(argv.len()))
+                })
+                .or_else(|| {
+                    argv.iter()
+                        .position(|a| a == "--origin")
+                        .map(|i| (i + 2).min(argv.len()))
+                })
+                .unwrap_or_else(|| argv.len().min(1));
+            argv.splice(at..at, pinned.exec_arg_pairs);
+            Ok(argv)
+        }
+    }
+}
+
+pub(crate) fn apply_af_start_worker_pin(
+    argv: Vec<String>,
+    pin: Option<&GradeDModelSpec>,
+    managed: bool,
+    class_b_off: bool,
+) -> Result<Vec<String>, (&'static str, String)> {
+    apply_af_start_worker_pin_for_host(argv, pin, managed, class_b_off, cfg!(target_os = "macos"))
+}
+
+pub(crate) async fn resolve_project_autonomy_for_af_start(
     db: &Arc<DeskDb>,
     project_arg: &str,
     cwd: &Path,
@@ -2014,6 +2119,64 @@ pub async fn desk_host_id_with_state_root(
     Some(id)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeExecRole {
+    Worker,
+    Pm,
+    Orchestrator,
+}
+
+impl ScopeExecRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::Pm => "pm",
+            Self::Orchestrator => "orchestrator",
+        }
+    }
+}
+
+pub fn role_scope_exec_argv(
+    role: ScopeExecRole,
+    project: &str,
+    status_file: Option<&Path>,
+    argv: &[String],
+) -> Option<Vec<String>> {
+    if role == ScopeExecRole::Worker {
+        return None;
+    }
+    let bad_value =
+        |v: &str| v.trim().is_empty() || v.starts_with('-') || v.chars().any(char::is_control);
+    if bad_value(project) {
+        return None;
+    }
+    if status_file.is_some_and(|f| bad_value(&f.display().to_string())) {
+        return None;
+    }
+    let program = argv.first()?;
+    if program.trim().is_empty() || program.starts_with('-') {
+        return None;
+    }
+    let mut out: Vec<String> = [
+        "scope",
+        "exec",
+        "--role",
+        role.as_str(),
+        "--project",
+        project,
+    ]
+    .into_iter()
+    .map(ToString::to_string)
+    .collect();
+    if let Some(status_file) = status_file {
+        out.push("--status-file".to_string());
+        out.push(status_file.display().to_string());
+    }
+    out.push("--".to_string());
+    out.extend(argv.iter().cloned());
+    Some(out)
+}
+
 pub fn scope_exec_argv(
     run: &str,
     task: Option<&str>,
@@ -2021,10 +2184,17 @@ pub fn scope_exec_argv(
     status_file: &Path,
     argv: &[String],
 ) -> Vec<String> {
-    let mut out: Vec<String> = ["scope", "exec", "--run", run, "--role", "worker"]
-        .into_iter()
-        .map(ToString::to_string)
-        .collect();
+    let mut out: Vec<String> = [
+        "scope",
+        "exec",
+        "--run",
+        run,
+        "--role",
+        ScopeExecRole::Worker.as_str(),
+    ]
+    .into_iter()
+    .map(ToString::to_string)
+    .collect();
     if let Some(task) = task {
         out.push("--task".to_string());
         out.push(task.to_string());
@@ -2538,7 +2708,7 @@ async fn project_add_result_response(
     }
 }
 
-fn resolve_af_project_cwd(data_dir: &Path, project_id: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_af_project_cwd(data_dir: &Path, project_id: &str) -> Option<PathBuf> {
     if project_id.is_empty() {
         return None;
     }
@@ -2782,7 +2952,12 @@ fn read_incidents_store(data_dir: &Path) -> Value {
 mod tests {
     use serde_json::json;
 
-    use super::{build_af_op_argv, is_scope_exec_argv, parse_host_id, with_host_arg};
+    use super::{
+        ScopeExecRole, apply_af_start_worker_pin_for_host, build_af_op_argv, is_scope_exec_argv,
+        parse_host_id, role_scope_exec_argv, scope_exec_argv, with_host_arg,
+        worker_pin_from_start_body,
+    };
+    use crate::features::af_cli::grade_d_model_preset::GradeDModelSpec;
 
     #[test]
     fn build_af_op_argv_start_passes_flags_and_worker_model_effort() {
@@ -2884,6 +3059,117 @@ mod tests {
     }
 
     #[test]
+    fn scope_exec_role_strings_match_contract() {
+        assert_eq!(ScopeExecRole::Worker.as_str(), "worker");
+        assert_eq!(ScopeExecRole::Pm.as_str(), "pm");
+        assert_eq!(ScopeExecRole::Orchestrator.as_str(), "orchestrator");
+    }
+
+    #[test]
+    fn scope_exec_worker_argv_keeps_run_task_attempt_shape() {
+        let argv = scope_exec_argv(
+            "r1",
+            Some("t1"),
+            2,
+            std::path::Path::new("/s.json"),
+            &["w".to_string()],
+        );
+        assert_eq!(
+            argv,
+            [
+                "scope",
+                "exec",
+                "--run",
+                "r1",
+                "--role",
+                "worker",
+                "--task",
+                "t1",
+                "--attempt",
+                "2",
+                "--status-file",
+                "/s.json",
+                "--",
+                "w"
+            ]
+        );
+        assert!(is_scope_exec_argv(&argv));
+    }
+
+    #[test]
+    fn scope_exec_role_argv_uses_project_and_no_run_task_attempt() {
+        let worker = vec!["/bin/pm".to_string(), "-p".to_string()];
+        let pm = role_scope_exec_argv(ScopeExecRole::Pm, "proj-1", None, &worker)
+            .expect("pm role scope");
+        assert_eq!(
+            pm,
+            [
+                "scope",
+                "exec",
+                "--role",
+                "pm",
+                "--project",
+                "proj-1",
+                "--",
+                "/bin/pm",
+                "-p"
+            ]
+        );
+        assert!(is_scope_exec_argv(&pm));
+        let orch = role_scope_exec_argv(
+            ScopeExecRole::Orchestrator,
+            "global",
+            Some(std::path::Path::new("/s.json")),
+            &worker,
+        )
+        .expect("orchestrator role scope");
+        assert_eq!(
+            orch,
+            [
+                "scope",
+                "exec",
+                "--role",
+                "orchestrator",
+                "--project",
+                "global",
+                "--status-file",
+                "/s.json",
+                "--",
+                "/bin/pm",
+                "-p"
+            ]
+        );
+        assert!(is_scope_exec_argv(&orch));
+        assert!(role_scope_exec_argv(ScopeExecRole::Worker, "p", None, &worker).is_none());
+    }
+
+    #[test]
+    fn scope_exec_role_argv_rejects_unsafe_inputs() {
+        let ok = vec!["/bin/pm".to_string()];
+        let pm = |project: &str, status: Option<&str>, argv: &[String]| {
+            role_scope_exec_argv(
+                ScopeExecRole::Pm,
+                project,
+                status.map(std::path::Path::new),
+                argv,
+            )
+        };
+        assert!(pm("p", None, &ok).is_some());
+        assert!(pm("p", Some("/s.json"), &ok).is_some());
+        for project in ["", "  ", "a\nb", "a\0b", "-p", "--x"] {
+            assert!(pm(project, None, &ok).is_none(), "{project:?}");
+        }
+        for status in ["", " ", "/s\n.json", "/s\t.json", "-s.json"] {
+            assert!(pm("p", Some(status), &ok).is_none(), "{status:?}");
+        }
+        assert!(pm("p", None, &[]).is_none());
+        for first in ["", "  ", "-c", "--x"] {
+            let argv = vec![first.to_string(), "y".to_string()];
+            assert!(pm("p", None, &argv).is_none(), "{first:?}");
+        }
+    }
+
+    #[test]
     fn parse_host_id_accepts_only_canonical_uuid_line() {
         assert_eq!(
             parse_host_id("0190a1b2-c3d4-7e5f-8a9b-0000000000aa\n").as_deref(),
@@ -2939,6 +3225,173 @@ mod tests {
         .expect("codex argv")
         .expect("some argv");
         assert!(codex_argv.windows(2).any(|w| w == ["--provider", "codex"]));
+    }
+
+    fn start_argv_for_pin(body: serde_json::Value) -> Vec<String> {
+        let (argv, _) = build_af_op_argv("start", &body)
+            .expect("build argv")
+            .expect("some argv");
+        let argv = with_host_arg(argv, "host-1");
+        let provider = super::start_provider_from_argv(&argv);
+        super::with_exec_args(
+            argv,
+            super::WorkerAutonomyPreset::from_project_autonomy(Some("full")).exec_args(provider),
+        )
+    }
+
+    fn pin_spec(provider: &str, model: &str, effort: Option<&str>) -> GradeDModelSpec {
+        GradeDModelSpec {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            effort: effort.map(ToString::to_string),
+        }
+    }
+
+    #[test]
+    fn macos_grade_d_pin_appends_after_autonomy_pairs_and_drops_worker_flags() {
+        let body = json!({
+            "project": "p1", "requestId": REQ, "provider": "claude",
+            "model": "claude-opus-4-6", "effort": "high", "task": "do it"
+        });
+        let base = start_argv_for_pin(body.clone());
+        let autonomy_pairs = base.iter().filter(|a| *a == "--exec-arg").count();
+        assert!(autonomy_pairs > 0);
+        let pin = worker_pin_from_start_body(&body, &base).expect("pin");
+        let out = apply_af_start_worker_pin_for_host(base.clone(), Some(&pin), false, false, true)
+            .expect("pinned");
+        assert!(!out.iter().any(|a| a.starts_with("worker=")));
+        let first_pin = out
+            .windows(2)
+            .position(|w| w == ["--exec-arg", "--model"])
+            .expect("model pin pair");
+        assert_eq!(
+            out.iter().filter(|a| *a == "--exec-arg").count(),
+            autonomy_pairs + 4
+        );
+        assert_eq!(
+            &out[first_pin..first_pin + 8],
+            [
+                "--exec-arg",
+                "--model",
+                "--exec-arg",
+                "claude-opus-4-6",
+                "--exec-arg",
+                "--effort",
+                "--exec-arg",
+                "high"
+            ]
+        );
+        assert_eq!(out.last().map(String::as_str), Some("do it"));
+        let last_autonomy = out[..first_pin].iter().rposition(|a| a == "--exec-arg");
+        assert_eq!(last_autonomy, Some(first_pin - 2));
+
+        let codex_body = json!({
+            "project": "p1", "requestId": REQ, "provider": "codex",
+            "model": "gpt-5.4", "effort": "xhigh", "task": "do it"
+        });
+        let codex_base = start_argv_for_pin(codex_body.clone());
+        let codex_pin = worker_pin_from_start_body(&codex_body, &codex_base).expect("pin");
+        let codex_out =
+            apply_af_start_worker_pin_for_host(codex_base, Some(&codex_pin), false, false, true)
+                .expect("pinned");
+        let at = codex_out
+            .windows(2)
+            .position(|w| w == ["--exec-arg", "-m"])
+            .expect("codex pin");
+        assert_eq!(
+            &codex_out[at..at + 8],
+            [
+                "--exec-arg",
+                "-m",
+                "--exec-arg",
+                "gpt-5.4",
+                "--exec-arg",
+                "-c",
+                "--exec-arg",
+                "model_reasoning_effort=\"xhigh\""
+            ]
+        );
+        assert_eq!(codex_out.last().map(String::as_str), Some("do it"));
+    }
+
+    #[test]
+    fn grade_d_pin_is_identity_when_class_b_off_managed_non_macos_or_absent() {
+        let body = json!({
+            "project": "p1", "requestId": REQ, "provider": "claude",
+            "model": "opus", "effort": "high", "task": "t"
+        });
+        let base = start_argv_for_pin(body);
+        let pin = pin_spec("claude", "claude-opus-4-6", Some("high"));
+        let off = apply_af_start_worker_pin_for_host(base.clone(), Some(&pin), false, true, true)
+            .expect("b_off");
+        assert_eq!(off, base);
+        let managed =
+            apply_af_start_worker_pin_for_host(base.clone(), Some(&pin), true, false, true)
+                .expect("managed");
+        assert_eq!(managed, base);
+        let linux =
+            apply_af_start_worker_pin_for_host(base.clone(), Some(&pin), false, false, false)
+                .expect("linux");
+        assert_eq!(linux, base);
+        let none = apply_af_start_worker_pin_for_host(base.clone(), None, false, false, true)
+            .expect("no pin");
+        assert_eq!(none, base);
+    }
+
+    #[test]
+    fn grade_d_pin_refuses_agy_and_unsafe_values() {
+        let base = vec!["start".to_string(), "t".to_string()];
+        let agy = pin_spec("agy", "m", None);
+        let err = apply_af_start_worker_pin_for_host(base.clone(), Some(&agy), false, false, true)
+            .expect_err("agy refused");
+        assert_eq!(err.0, "unsupported_af_coding_provider");
+        let agy_off =
+            apply_af_start_worker_pin_for_host(base.clone(), Some(&agy), false, true, true)
+                .expect_err("agy refused even with class b off");
+        assert_eq!(agy_off.0, "unsupported_af_coding_provider");
+        let inject = pin_spec("claude", "--model-override", None);
+        let err = apply_af_start_worker_pin_for_host(base, Some(&inject), false, false, true)
+            .expect_err("flag-shaped model refused");
+        assert_eq!(err.0, "invalid_request");
+    }
+
+    #[test]
+    fn worker_pin_from_start_body_skips_absent_default_and_assignment_models() {
+        let argv = vec!["start".to_string()];
+        assert!(worker_pin_from_start_body(&json!({"effort": "high"}), &argv).is_none());
+        assert!(worker_pin_from_start_body(&json!({"model": "default"}), &argv).is_none());
+        assert!(worker_pin_from_start_body(&json!({"model": "reviewer=opus"}), &argv).is_none());
+        let pin = worker_pin_from_start_body(&json!({"model": "opus"}), &argv).expect("pin");
+        assert_eq!(pin, pin_spec("claude", "opus", None));
+    }
+
+    #[test]
+    fn worker_pin_from_start_body_strips_the_worker_assignment_prefix() {
+        let argv = vec!["start".to_string()];
+        let pin = worker_pin_from_start_body(
+            &json!({"model": "worker=opus", "effort": "worker=high"}),
+            &argv,
+        )
+        .expect("pin");
+        assert_eq!(pin, pin_spec("claude", "opus", Some("high")));
+        assert!(worker_pin_from_start_body(&json!({"model": "worker=default"}), &argv).is_none());
+        assert!(worker_pin_from_start_body(&json!({"model": "worker="}), &argv).is_none());
+        let unprefixed_effort = worker_pin_from_start_body(
+            &json!({"model": "worker=opus", "effort": "reviewer=low"}),
+            &argv,
+        )
+        .expect("pin");
+        assert_eq!(unprefixed_effort, pin_spec("claude", "opus", None));
+    }
+
+    #[test]
+    fn pinned_start_argv_never_accepts_request_exec_arg() {
+        let err = build_af_op_argv(
+            "start",
+            &json!({"model": "opus", "task": "t", "argv": ["--exec-arg", "--model"]}),
+        )
+        .expect_err("request --exec-arg rejected");
+        assert_eq!(err.0, "invalid_request");
     }
 
     const RUN: &str = "019a1b2c-3d4e-7f80-9123-456789abcdef";

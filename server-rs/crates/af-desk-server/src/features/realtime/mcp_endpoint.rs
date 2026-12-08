@@ -1608,11 +1608,28 @@ async fn handle_tool_call(
             Ok(Some(flag)) => {
                 mutated = true;
                 let res = run_db(ctx.db, move |db| db.set_estop(flag)).await;
+                if res.is_ok() {
+                    crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
+                        ctx.db,
+                        &ctx.batch3.orchestration().fleet,
+                    )
+                    .await;
+                }
                 if flag {
                     ctx.computer_use.terminate_all_helpers().await;
                 } else if res.is_ok() {
                     ctx.computer_use.clear_estop_state();
                 }
+                let res = match res {
+                    Ok(value) if flag => crate::orchestration::role_wake::halt_role_turns(
+                        ctx.db,
+                        ctx.batch3,
+                        ctx.realtime,
+                    )
+                    .await
+                    .map(|_| value),
+                    other => other,
+                };
                 res.map(McpToolOutput::structured)
             }
             Ok(None) => run_db(ctx.db, |db| {
@@ -1742,10 +1759,12 @@ mod tests {
             format!("Bearer {bearer}").parse().expect("auth header"),
         );
         let body = serde_json::to_vec(&payload).expect("encode body");
+        let batch3 = crate::routes_batch3::Batch3State::default();
         let ctx = Batch4HttpContext {
             db,
             realtime,
             computer_use,
+            batch3: &batch3,
             install_token,
             version: "0.2.0-test",
             csp_host: None,

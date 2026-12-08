@@ -3,12 +3,9 @@ use std::process::Command;
 use af_desk_tools::size_speed_gate::hotpath_bench::{
     HOTPATH_KEYS, HotpathTimings, TempHotpathFixture, check_js_hotpaths_gate_with,
     js_hotpath_harness_source, measure_js_hotpaths_via_process, parse_js_hotpath_output,
-    probe_leader_mcp_version, run_rust_hotpaths_with_fixture, sanitized_js_bench_env,
-    validate_rust_hotpaths_faster_than_js,
+    run_rust_hotpaths_with_fixture, sanitized_js_bench_env, validate_rust_hotpaths_faster_than_js,
 };
 use af_desk_tools::size_speed_gate::{GateArgs, parse_gate_args};
-use af_leader_mcp::config::LeaderBridgeConfig;
-use af_leader_mcp::tools::LeaderBridgeState;
 use serde_json::{Value, json};
 
 #[test]
@@ -45,15 +42,14 @@ fn cli_help_and_invalid_hotpath_iterations_fail_closed() {
 }
 
 #[test]
-fn live_rust_4paths_produce_canonical_outputs_and_reject_tampering() {
-    let state = LeaderBridgeState::new(LeaderBridgeConfig::from_env());
-    let fixture = TempHotpathFixture::create("0.1.0".to_string()).expect("fixture");
+fn live_rust_3paths_produce_canonical_outputs_and_reject_tampering() {
+    let fixture = TempHotpathFixture::create().expect("fixture");
     assert!(fixture.js_script_path.is_file());
     assert!(fixture.lock_path.is_file());
     assert!(fixture.skill_dir.join("SKILL.md").is_file());
     assert!(fixture.skill_dir.join("manifest.yaml").is_file());
 
-    let res = run_rust_hotpaths_with_fixture(&fixture, &state, 20).expect("run 4 paths");
+    let res = run_rust_hotpaths_with_fixture(&fixture, 20).expect("run 3 paths");
     for key in HOTPATH_KEYS {
         let ms = res.timings.get(key).expect("timing");
         assert!(ms.is_finite() && ms > 0.0, "{key} invalid ms: {ms}");
@@ -66,12 +62,6 @@ fn live_rust_4paths_produce_canonical_outputs_and_reject_tampering() {
     assert!(env_val.get("ANTHROPIC_API_KEY").is_none());
     assert!(env_val.get("OPENAI_BASE_URL").is_none());
     assert!(env_val.get("AWS_SECRET_ACCESS_KEY").is_none());
-
-    assert!(
-        res.expected_outputs.frame_rpc.ends_with("|lines=100"),
-        "unexpected frame_rpc summary: {}",
-        res.expected_outputs.frame_rpc
-    );
 
     let lock_val: Value =
         serde_json::from_str(&res.expected_outputs.verify_lock).expect("verify_lock json");
@@ -88,13 +78,11 @@ fn live_rust_4paths_produce_canonical_outputs_and_reject_tampering() {
     let valid_js = serde_json::to_vec(&json!({
         "timings": {
             "sanitize_env": res.timings.sanitize_env_ms + 1.0,
-            "frame_rpc": res.timings.frame_rpc_ms + 1.0,
             "verify_lock": res.timings.verify_lock_ms + 1.0,
             "verify_skill_manifest": res.timings.verify_skill_manifest_ms + 1.0,
         },
         "outputs": {
             "sanitize_env": res.expected_outputs.sanitize_env,
-            "frame_rpc": res.expected_outputs.frame_rpc,
             "verify_lock": res.expected_outputs.verify_lock,
             "verify_skill_manifest": res.expected_outputs.verify_skill_manifest,
         }
@@ -103,12 +91,11 @@ fn live_rust_4paths_produce_canonical_outputs_and_reject_tampering() {
     let parsed = parse_js_hotpath_output(&valid_js, &res.expected_outputs, "bun").expect("parity");
     let parts =
         validate_rust_hotpaths_faster_than_js("bun", &res.timings, &parsed).expect("strict faster");
-    assert_eq!(parts.len(), 4);
+    assert_eq!(parts.len(), 3);
 
     for key in HOTPATH_KEYS {
         let mut tampered_outputs = json!({
             "sanitize_env": res.expected_outputs.sanitize_env,
-            "frame_rpc": res.expected_outputs.frame_rpc,
             "verify_lock": res.expected_outputs.verify_lock,
             "verify_skill_manifest": res.expected_outputs.verify_skill_manifest,
         });
@@ -116,7 +103,6 @@ fn live_rust_4paths_produce_canonical_outputs_and_reject_tampering() {
         let bad_bytes = serde_json::to_vec(&json!({
             "timings": {
                 "sanitize_env": 10.0,
-                "frame_rpc": 10.0,
                 "verify_lock": 10.0,
                 "verify_skill_manifest": 10.0,
             },
@@ -134,13 +120,11 @@ fn live_rust_4paths_produce_canonical_outputs_and_reject_tampering() {
 fn strict_gate_rejects_missing_runtimes_slow_paths_and_non_finite_timings() {
     let rust = HotpathTimings {
         sanitize_env_ms: 1.0,
-        frame_rpc_ms: 2.0,
         verify_lock_ms: 3.0,
         verify_skill_manifest_ms: 4.0,
     };
     let fast_js = HotpathTimings {
         sanitize_env_ms: 5.0,
-        frame_rpc_ms: 6.0,
         verify_lock_ms: 7.0,
         verify_skill_manifest_ms: 8.0,
     };
@@ -181,7 +165,6 @@ fn strict_gate_rejects_missing_runtimes_slow_paths_and_non_finite_timings() {
         let mut slow_js = fast_js;
         match key {
             "sanitize_env" => slow_js.sanitize_env_ms = 0.9,
-            "frame_rpc" => slow_js.frame_rpc_ms = 2.0,
             "verify_lock" => slow_js.verify_lock_ms = 2.9,
             _ => slow_js.verify_skill_manifest_ms = 3.5,
         }
@@ -238,15 +221,6 @@ fn js_and_rust_hotpath_timers_exclude_parity_summary_work() {
         "sanitizeEnvOnce must not serialize/sort inside timed work"
     );
 
-    let rpc_body = extract_js_function_body(src, "function frameRpcStream(rawBytes)");
-    assert!(
-        rpc_body.contains("toString(\"utf8\")")
-            && rpc_body.contains("Buffer.from(out, \"utf8\")")
-            && !rpc_body.contains("sha256Hex(")
-            && !rpc_body.contains("sortJson("),
-        "frameRpcStream must decode/encode UTF-8 bytes and exclude hashing/sortJson from timed work"
-    );
-
     let lock_body = extract_js_function_body(src, "function verifyLockOnce(root, file)");
     assert!(
         !lock_body.contains("JSON.stringify("),
@@ -262,47 +236,36 @@ fn js_and_rust_hotpath_timers_exclude_parity_summary_work() {
         "verifySkillManifestOnce must not JSON.stringify inside timed work"
     );
 
-    for wrapper in [
-        "function bench(fn, summarize)",
-        "function benchFrameRpc(streamBytes, summarize)",
-    ] {
-        let body = extract_js_function_body(src, wrapper);
-        let loop_pos = body
-            .find("for (let s = 0; s < numSamples; s++)")
-            .unwrap_or_else(|| panic!("missing sampling loop in {wrapper}"));
-        let t_pos = body
-            .find("performance.now() - t0")
-            .unwrap_or_else(|| panic!("missing timer diff in {wrapper}"));
-        let s_pos = body
-            .find("summarize(")
-            .unwrap_or_else(|| panic!("missing summarize call in {wrapper}"));
-        assert!(
-            loop_pos < t_pos && t_pos < s_pos,
-            "{wrapper} must collect numSamples before calling summarize"
-        );
-    }
+    let body = extract_js_function_body(src, "function bench(fn, summarize)");
+    let loop_pos = body
+        .find("for (let s = 0; s < numSamples; s++)")
+        .expect("missing sampling loop in bench");
+    let t_pos = body
+        .find("performance.now() - t0")
+        .expect("missing timer diff in bench");
+    let s_pos = body
+        .find("summarize(")
+        .expect("missing summarize call in bench");
+    assert!(
+        loop_pos < t_pos && t_pos < s_pos,
+        "bench must collect numSamples before calling summarize"
+    );
 
     assert!(
         !src.contains("node:fs/promises") && !src.contains("await "),
         "JS hotpath harness must use synchronous node:fs matching Rust std::fs"
     );
 
-    let res = run_rust_hotpaths_with_fixture(
-        &TempHotpathFixture::create("0.1.0".to_string()).expect("fixture"),
-        &LeaderBridgeState::new(LeaderBridgeConfig::from_env()),
-        10,
-    )
-    .expect("rust hotpaths");
+    let res = run_rust_hotpaths_with_fixture(&TempHotpathFixture::create().expect("fixture"), 10)
+        .expect("rust hotpaths");
     let samples_payload = serde_json::to_string(&json!({
         "samples": {
             "sanitize_env": [1.2, 1.0, 1.4],
-            "frame_rpc": [2.2, 2.0, 2.5],
             "verify_lock": [5.0, 4.0, 6.0],
             "verify_skill_manifest": [3.5, 3.0, 4.0],
         },
         "outputs": {
             "sanitize_env": res.expected_outputs.sanitize_env,
-            "frame_rpc": res.expected_outputs.frame_rpc,
             "verify_lock": res.expected_outputs.verify_lock,
             "verify_skill_manifest": res.expected_outputs.verify_skill_manifest,
         }
@@ -312,20 +275,17 @@ fn js_and_rust_hotpath_timers_exclude_parity_summary_work() {
         parse_js_hotpath_output(samples_payload.as_bytes(), &res.expected_outputs, "bun")
             .expect("parse samples array");
     assert_eq!(parsed_samples.sanitize_env_ms, 1.2);
-    assert_eq!(parsed_samples.frame_rpc_ms, 2.2);
     assert_eq!(parsed_samples.verify_lock_ms, 5.0);
     assert_eq!(parsed_samples.verify_skill_manifest_ms, 3.5);
 
     let bad_samples_payload = serde_json::to_string(&json!({
         "samples": {
             "sanitize_env": [1.2, 0.0, 1.4],
-            "frame_rpc": [2.2, 2.0, 2.5],
             "verify_lock": [5.0, 4.0, 6.0],
             "verify_skill_manifest": [3.5, 3.0, 4.0],
         },
         "outputs": {
             "sanitize_env": res.expected_outputs.sanitize_env,
-            "frame_rpc": res.expected_outputs.frame_rpc,
             "verify_lock": res.expected_outputs.verify_lock,
             "verify_skill_manifest": res.expected_outputs.verify_skill_manifest,
         }
@@ -345,10 +305,8 @@ fn js_and_rust_hotpath_timers_exclude_parity_summary_work() {
 
 #[test]
 fn live_rust_bun_and_node_outputs_match_byte_for_byte() {
-    let state = LeaderBridgeState::new(LeaderBridgeConfig::from_env());
-    let mcp_version = probe_leader_mcp_version(&state).expect("probe af-leader-mcp version");
-    let fixture = TempHotpathFixture::create(mcp_version).expect("create hotpath fixture");
-    let rust_res = run_rust_hotpaths_with_fixture(&fixture, &state, 20).expect("run rust hotpaths");
+    let fixture = TempHotpathFixture::create().expect("create hotpath fixture");
+    let rust_res = run_rust_hotpaths_with_fixture(&fixture, 20).expect("run rust hotpaths");
     let js_env = sanitized_js_bench_env();
 
     let mut compared = 0usize;
@@ -365,11 +323,9 @@ fn live_rust_bun_and_node_outputs_match_byte_for_byte() {
             Some(js_timings) => {
                 compared += 1;
                 eprintln!(
-                    "parity=4/4 runtime={prog} sanitize_env=({:.4}ms,{:.4}ms) frame_rpc=({:.4}ms,{:.4}ms) verify_lock=({:.4}ms,{:.4}ms) verify_skill_manifest=({:.4}ms,{:.4}ms)",
+                    "parity=3/3 runtime={prog} sanitize_env=({:.4}ms,{:.4}ms) verify_lock=({:.4}ms,{:.4}ms) verify_skill_manifest=({:.4}ms,{:.4}ms)",
                     rust_res.timings.sanitize_env_ms,
                     js_timings.sanitize_env_ms,
-                    rust_res.timings.frame_rpc_ms,
-                    js_timings.frame_rpc_ms,
                     rust_res.timings.verify_lock_ms,
                     js_timings.verify_lock_ms,
                     rust_res.timings.verify_skill_manifest_ms,
@@ -386,9 +342,8 @@ fn live_rust_bun_and_node_outputs_match_byte_for_byte() {
         "at least one JS runtime (bun or node) must execute byte-equivalence check"
     );
     eprintln!(
-        "compared={compared} parity=4/4 outputs: sanitize_env={}B frame_rpc={} verify_lock={}B verify_skill_manifest={}B",
+        "compared={compared} parity=3/3 outputs: sanitize_env={}B verify_lock={}B verify_skill_manifest={}B",
         rust_res.expected_outputs.sanitize_env.len(),
-        rust_res.expected_outputs.frame_rpc,
         rust_res.expected_outputs.verify_lock.len(),
         rust_res.expected_outputs.verify_skill_manifest.len(),
     );

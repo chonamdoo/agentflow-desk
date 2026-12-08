@@ -2835,6 +2835,7 @@ async fn lazy_index_stays_under_4kib_without_truncation_and_no_tools_falls_back_
             &session.cwd,
             "Build Compose screen",
             supervised,
+            None,
         )
         .await;
         let staged_root = prepared
@@ -2894,6 +2895,7 @@ async fn lazy_index_stays_under_4kib_without_truncation_and_no_tools_falls_back_
             &session.cwd,
             "Build Compose screen",
             no_tools,
+            None,
         )
         .await;
         assert!(
@@ -2949,6 +2951,7 @@ async fn three_providers_enforce_readonly_skills_dir_no_write_and_no_mcp_leak() 
             &session.cwd,
             "Implement Compose list",
             perm,
+            None,
         )
         .await;
         assert!(

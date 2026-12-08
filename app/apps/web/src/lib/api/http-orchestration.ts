@@ -20,9 +20,26 @@ import {
   StartFreshRoleResponse,
 } from "@codeden/contracts";
 import type { CodeDenClient } from "./client";
-import type { GithubApi, OrchestrationApi, OrchestrationRole } from "./feature-apis";
+import type {
+  ConfirmHomeProjectRequestInput,
+  GithubApi,
+  HomeProjectCandidate,
+  HomeProjectRequestInput,
+  HomeProjectRequestResult,
+  OrchestrationApi,
+  OrchestrationRole,
+} from "./feature-apis";
 import type { Fetcher } from "./http";
 import { qs } from "./http-features";
+
+export type {
+  ConfirmHomeProjectRequestInput,
+  HomeProjectAmbiguousResult,
+  HomeProjectCandidate,
+  HomeProjectDeliveredResult,
+  HomeProjectRequestInput,
+  HomeProjectRequestResult,
+} from "./feature-apis";
 
 const enc = encodeURIComponent;
 
@@ -30,6 +47,124 @@ const rolePath = (role: OrchestrationRole, projectId: string | null) =>
   role === "orchestrator"
     ? "/orchestration/orchestrator"
     : `/orchestration/projects/${enc(projectId ?? "")}/pm`;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function parseHomeProjectCandidate(raw: unknown): HomeProjectCandidate {
+  if (!isRecord(raw)) {
+    throw new Error("Invalid home project candidate payload");
+  }
+  const projectId = nonEmptyString(raw.projectId);
+  const projectName = nonEmptyString(raw.projectName) ?? nonEmptyString(raw.name);
+  const targetEpoch = nonEmptyString(raw.targetEpoch);
+  if (!projectId || !projectName || !targetEpoch) {
+    throw new Error("Home project candidate requires projectId, name, and targetEpoch");
+  }
+  return { projectId, projectName, targetEpoch };
+}
+
+function parseHomeProjectRequestResult(raw: unknown): HomeProjectRequestResult {
+  if (!isRecord(raw)) {
+    throw new Error("Invalid home project request response");
+  }
+  const kind = nonEmptyString(raw.kind);
+  if (kind === "ambiguous_project_target") {
+    const bindingId = nonEmptyString(raw.bindingId);
+    if (!bindingId || !Array.isArray(raw.candidates)) {
+      throw new Error("Ambiguous home project response requires bindingId and candidates");
+    }
+    return {
+      kind: "ambiguous_project_target",
+      bindingId,
+      homeMessageId: typeof raw.homeMessageId === "string" ? raw.homeMessageId : "",
+      reason: nonEmptyString(raw.reason) ?? "no_match",
+      candidates: raw.candidates.map(parseHomeProjectCandidate),
+      wakes: typeof raw.wakes === "number" ? raw.wakes : 0,
+    };
+  }
+  if (kind === "delivered" || kind === "direct_routed" || kind === null) {
+    const projectId = nonEmptyString(raw.projectId);
+    const sessionId = nonEmptyString(raw.sessionId);
+    if (!projectId || !sessionId) {
+      throw new Error("Delivered home project response requires projectId and sessionId");
+    }
+    return {
+      kind: "delivered",
+      bindingId: typeof raw.bindingId === "string" ? raw.bindingId : "",
+      homeMessageId: typeof raw.homeMessageId === "string" ? raw.homeMessageId : "",
+      projectId,
+      sessionId,
+      wake: isRecord(raw.wake) ? raw.wake : undefined,
+      turn: isRecord(raw.turn) ? raw.turn : undefined,
+    };
+  }
+  throw new Error(`Unexpected home project request response kind: ${kind}`);
+}
+
+export function sendHomeProjectRequest(
+  http: Fetcher,
+  req: HomeProjectRequestInput,
+): Promise<HomeProjectRequestResult> {
+  const content = req.content.trim();
+  if (!content) {
+    return Promise.reject(new Error("Message content is required"));
+  }
+  const targetProjectId = req.targetProjectId?.trim() || undefined;
+  const projectName = req.projectName?.trim() || undefined;
+  if (!targetProjectId && !projectName) {
+    return Promise.reject(new Error("targetProjectId or projectName is required"));
+  }
+  const body: Record<string, unknown> = { content };
+  if (targetProjectId) body.targetProjectId = targetProjectId;
+  if (projectName) body.projectName = projectName;
+  const targetEpoch = req.targetEpoch?.trim();
+  if (targetEpoch) body.targetEpoch = targetEpoch;
+  const homeMessageId = req.homeMessageId?.trim();
+  if (homeMessageId) body.homeMessageId = homeMessageId;
+  const requestId = req.requestId?.trim();
+  if (requestId) body.requestId = requestId;
+  if (req.whenBusy) body.whenBusy = req.whenBusy;
+  return http.post("/orchestration/home/project-request", body, parseHomeProjectRequestResult);
+}
+
+export function confirmHomeProjectRequest(
+  http: Fetcher,
+  bindingId: string,
+  req: ConfirmHomeProjectRequestInput,
+): Promise<HomeProjectRequestResult> {
+  const cleanBindingId = bindingId.trim();
+  if (
+    !cleanBindingId ||
+    cleanBindingId.includes("/") ||
+    cleanBindingId.includes("\\") ||
+    cleanBindingId.includes("..")
+  ) {
+    return Promise.reject(new Error("Invalid bindingId"));
+  }
+  const targetProjectId = req.targetProjectId.trim();
+  const targetEpoch = req.targetEpoch.trim();
+  const content = req.content.trim();
+  if (!content) {
+    return Promise.reject(new Error("Message content is required"));
+  }
+  if (!targetProjectId || !targetEpoch) {
+    return Promise.reject(new Error("targetProjectId and targetEpoch are required"));
+  }
+  const body: Record<string, unknown> = { content, targetProjectId, targetEpoch };
+  return http.post(
+    `/orchestration/home/project-request/${enc(cleanBindingId)}/confirm`,
+    body,
+    parseHomeProjectRequestResult,
+  );
+}
 
 /** `/api/orchestration/*`: role sessions, messages, digests and notices (§8). */
 export function httpOrchestrationApi(http: Fetcher): OrchestrationApi {
@@ -41,6 +176,8 @@ export function httpOrchestrationApi(http: Fetcher): OrchestrationApi {
       post(`${rolePath(role, projectId)}/messages`, { input, whenBusy }, (v) =>
         RoleMessageResponse.parse(v),
       ),
+    sendHomeProjectRequest: (req) => sendHomeProjectRequest(http, req),
+    confirmHomeProjectRequest: (bindingId, req) => confirmHomeProjectRequest(http, bindingId, req),
     startFresh: (role, projectId, sessionId) =>
       post(`${rolePath(role, projectId)}/start-fresh`, { sessionId }, (v) =>
         StartFreshRoleResponse.parse(v),

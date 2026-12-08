@@ -37,6 +37,7 @@ pub mod mcp;
 pub mod mcp_marketplace;
 pub mod network;
 pub mod ops_studios;
+pub mod orchestration;
 pub mod provider_accounts;
 pub mod pty;
 pub mod qa;
@@ -252,6 +253,10 @@ pub use ops_studios::{
     ProjectAutomationSettings, ProjectVisionResponse, RunAutomationOutcome,
     ScorecardParticipantRow, StartThinkSessionRequest, StudioDeliverableRecord, StudioRecipeRecord,
     StudioRecord, UpdateAutomationRequest, UpsertGithubIssueRequest,
+};
+pub use orchestration::{
+    ConfirmHomeProjectRequestBody, HomeProjectCandidate, HomeProjectRequestBody,
+    HomeProjectRequestResponse,
 };
 pub use provider_accounts::{
     AccountAuthState, AccountLoginCommandResponse, AccountQuotaSnapshot, AutoFailoverScopes,

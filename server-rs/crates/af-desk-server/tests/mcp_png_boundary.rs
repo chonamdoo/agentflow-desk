@@ -459,10 +459,12 @@ async fn c05_end_to_end_http_mcp_redacts_forged_image_secret_in_tool_response() 
         }
     }))
     .expect("encode body");
+    let batch3 = af_desk_server::routes_batch3::Batch3State::default();
     let ctx = Batch4HttpContext {
         db: &db,
         realtime: &realtime,
         computer_use: &computer_use,
+        batch3: &batch3,
         install_token,
         version: "0.2.0-test",
         csp_host: None,

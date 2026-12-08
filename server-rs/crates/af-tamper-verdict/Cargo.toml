@@ -1,0 +1,14 @@
+[package]
+name = "af-tamper-verdict"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+sha2 = "0.10"
+thiserror = "2"
+url = "2"

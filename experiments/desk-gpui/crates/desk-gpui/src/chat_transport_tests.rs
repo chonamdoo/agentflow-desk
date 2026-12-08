@@ -434,3 +434,82 @@ fn classify_send_error_maps_415_and_400_attachment_errors_to_files_and_retry_pre
         .expect("image-only retry captures attachments");
     assert_eq!(intent.content.files, files);
 }
+
+#[test]
+fn home_project_request_and_confirm_reject_stale_generation_and_revoked_session_without_http() {
+    run(async |h| {
+        let server = Server::new().await;
+        h.install(&server, existing("orch-1"));
+        let active_gen = h.outbox.generation;
+
+        h.backend.send_home_project_request(
+            active_gen + 99,
+            Some(101),
+            "Alpha".into(),
+            desk_protocol::HomeProjectRequestBody {
+                content: "Ship fix".into(),
+                target_project_id: Some("p-alpha".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            h.receipt(101).await,
+            Err(SendFailure::ConnectionChanged)
+        );
+        let BackendMsg::HomeProjectRequestFinished {
+            generation,
+            result: Err(msg),
+            ..
+        } = h.receipts.recv().await.unwrap()
+        else {
+            panic!("expected HomeProjectRequestFinished error");
+        };
+        assert_eq!(generation, active_gen + 99);
+        assert!(msg.contains("서버 연결이 바뀌어"));
+
+        h.backend.confirm_home_project_request(
+            active_gen + 99,
+            "hb-1".into(),
+            desk_protocol::ConfirmHomeProjectRequestBody {
+                content: "Ship fix".into(),
+                target_project_id: "p-alpha".into(),
+                target_epoch: "ep-1".into(),
+                model_selection: None,
+            },
+        );
+        let BackendMsg::HomeProjectConfirmFinished {
+            generation,
+            binding_id,
+            result: Err(msg),
+        } = h.receipts.recv().await.unwrap()
+        else {
+            panic!("expected HomeProjectConfirmFinished error");
+        };
+        assert_eq!(generation, active_gen + 99);
+        assert_eq!(binding_id, "hb-1");
+        assert!(msg.contains("서버 연결이 바뀌어"));
+
+        server.client.gate().revoke();
+        h.backend.send_home_project_request(
+            active_gen,
+            Some(102),
+            "Alpha".into(),
+            desk_protocol::HomeProjectRequestBody {
+                content: "After revoke".into(),
+                target_project_id: Some("p-alpha".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            h.receipt(102).await,
+            Err(SendFailure::ConnectionChanged)
+        );
+        let BackendMsg::HomeProjectRequestFinished { result: Err(_), .. } =
+            h.receipts.recv().await.unwrap()
+        else {
+            panic!("expected HomeProjectRequestFinished error after revoke");
+        };
+
+        server.no_more();
+    });
+}
