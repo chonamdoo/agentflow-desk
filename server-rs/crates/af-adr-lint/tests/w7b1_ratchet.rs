@@ -372,6 +372,58 @@ fn vertical_slice_dod_blocks_unpaired_ui_and_route_prs_and_allows_exempt_or_jour
         String::from_utf8_lossy(&route_pass.stderr)
     );
 
+    let gpui_repo = setup_base_repo("vertical-gpui-journey");
+    let gpui_root = gpui_repo.path().to_str().expect("utf8");
+    gpui_repo.git(&["checkout", "-b", "feat/gpui-ui-journey"]);
+    gpui_repo.write(
+        "experiments/desk-gpui/crates/desk-gpui/src/composer_panel.rs",
+        "pub fn render_composer() -> &'static str { \"composer\" }\n",
+    );
+    gpui_repo.git(&["add", "."]);
+    gpui_repo.git(&["commit", "-m", "gpui ui without journey"]);
+
+    let gpui_missing = run_cli(&["--repo-root", gpui_root, "--base", "main"]);
+    assert_eq!(gpui_missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&gpui_missing.stderr).contains(VERTICAL_SLICE_DOD_RULE));
+
+    let gpui_journey =
+        "experiments/desk-gpui/crates/desk-gpui/tests/composer_real_server_journey.rs";
+    gpui_repo.write(
+        gpui_journey,
+        "#[test]\nfn composer_flow() { assert_eq!(1, 1); }\n",
+    );
+    gpui_repo.git(&["add", "."]);
+    gpui_repo.git(&["commit", "-m", "journey without real server reference"]);
+
+    let gpui_unreferenced = run_cli(&["--repo-root", gpui_root, "--base", "main"]);
+    assert_eq!(gpui_unreferenced.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&gpui_unreferenced.stderr).contains(VERTICAL_SLICE_DOD_RULE));
+
+    gpui_repo.write(
+        gpui_journey,
+        "#[test]\nfn composer_flow() {\n    let state = MockServerState::default();\n    let bin = std::env::var(\"AF_DESK_SERVER_BIN\");\n    assert!(bin.is_ok() || state.ready());\n}\n",
+    );
+    gpui_repo.git(&["add", "."]);
+    gpui_repo.git(&["commit", "-m", "mocked journey"]);
+
+    let gpui_mocked = run_cli(&["--repo-root", gpui_root, "--base", "main"]);
+    assert_eq!(gpui_mocked.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&gpui_mocked.stderr).contains(VERTICAL_SLICE_DOD_RULE));
+
+    gpui_repo.write(
+        gpui_journey,
+        "#[test]\nfn composer_flow() {\n    let bin = std::env::var(\"AF_DESK_SERVER_BIN\").expect(\"server bin\");\n    let mut child = std::process::Command::new(bin).spawn().expect(\"spawn af-desk-server\");\n    child.kill().expect(\"kill\");\n}\n",
+    );
+    gpui_repo.git(&["add", "."]);
+    gpui_repo.git(&["commit", "-m", "real server journey"]);
+
+    let gpui_pass = run_cli(&["--repo-root", gpui_root, "--base", "main"]);
+    assert!(
+        gpui_pass.status.success(),
+        "gpui real-server journey should pass: {}",
+        String::from_utf8_lossy(&gpui_pass.stderr)
+    );
+
     let exempt_repo = setup_base_repo("vertical-exempt");
     let exempt_root = exempt_repo.path().to_str().expect("utf8");
     exempt_repo.git(&["checkout", "-b", "feat/exempt-tokens"]);
