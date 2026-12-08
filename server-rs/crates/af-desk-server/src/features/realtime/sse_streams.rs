@@ -398,7 +398,7 @@ async fn drain_computer_global_events(
 pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> Batch4HttpOutcome {
     let bid = bot_id.to_string();
     let bot_res = run_db(ctx.db, move |db| {
-        crate::routes_batch3::bots_platform::with_effective_write_scope(db, db.get_bot(&bid)?)
+        crate::bot_write_scope::with_effective_write_scope(db, db.get_bot(&bid)?)
     })
     .await;
     let bot = match bot_res {

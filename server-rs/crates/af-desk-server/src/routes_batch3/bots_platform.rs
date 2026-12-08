@@ -1788,78 +1788,6 @@ pub(crate) fn room_runner_runtime(ctx: &Batch3Context<'_>) -> RoomRunnerRuntime 
     }
 }
 
-fn effective_write_scope_for_bot(
-    db: &af_desk_db::DeskDb,
-    disabled: &[String],
-    bot: &Value,
-) -> Result<af_protocol::bots::BotEffectiveWriteScope, af_desk_db::DbError> {
-    let context = crate::bot_chat_runner::bot_turn_context_for_direct_body(bot, &Value::Null);
-    let preference = bot
-        .get("providerPreference")
-        .and_then(|raw| {
-            <Option<af_desk_db::read_bots::BotProviderPreference> as Deserialize>::deserialize(raw)
-                .ok()
-        })
-        .flatten()
-        .unwrap_or_default();
-    let provider_id =
-        match crate::bot_chat_runner::resolve_bot_provider_with(db, preference, disabled) {
-            Ok((id, _, _)) => Some(id),
-            Err(af_desk_db::DbError::Conflict {
-                code: "provider_disabled",
-                ..
-            }) => None,
-            Err(err) => return Err(err),
-        };
-    let gate = crate::bot_chat_runner::gate_bot_turn(bot, provider_id.as_deref(), context);
-    let direct = match gate.blocked_by {
-        Some(capability) => af_protocol::bots::BotDirectWriteScope::unavailable(
-            af_protocol::bots::BotWriteScopeReason::AsConfigured,
-            capability,
-        ),
-        None => gate.turn.write_scope,
-    };
-    Ok(af_protocol::bots::BotEffectiveWriteScope { direct })
-}
-
-fn disabled_providers_for(db: &af_desk_db::DeskDb) -> Vec<String> {
-    db.data_dir()
-        .map(af_desk_db::settings::read_disabled_providers)
-        .unwrap_or_default()
-}
-
-fn attach_effective_write_scope_with(
-    db: &af_desk_db::DeskDb,
-    disabled: &[String],
-    bot: &mut Value,
-) -> Result<(), af_desk_db::DbError> {
-    let scope = effective_write_scope_for_bot(db, disabled, bot)?;
-    let value = serde_json::to_value(scope)?;
-    if let Some(obj) = bot.as_object_mut() {
-        obj.insert("effectiveWriteScope".to_string(), value);
-    }
-    Ok(())
-}
-
-pub(crate) fn with_effective_write_scope(
-    db: &af_desk_db::DeskDb,
-    mut bot: Value,
-) -> Result<Value, af_desk_db::DbError> {
-    attach_effective_write_scope_with(db, &disabled_providers_for(db), &mut bot)?;
-    Ok(bot)
-}
-
-pub(crate) fn with_effective_write_scopes(
-    db: &af_desk_db::DeskDb,
-    mut bots: Vec<Value>,
-) -> Result<Vec<Value>, af_desk_db::DbError> {
-    let disabled = disabled_providers_for(db);
-    for bot in &mut bots {
-        attach_effective_write_scope_with(db, &disabled, bot)?;
-    }
-    Ok(bots)
-}
-
 async fn check_bot_agy_read_only(
     ctx: &Batch3Context<'_>,
     bot_id: &str,
@@ -3734,7 +3662,7 @@ pub async fn handle(
     if sub.is_empty() || sub == "/" {
         if *method == Method::GET {
             let res = run_db(ctx.db, |db| {
-                with_effective_write_scopes(db, db.list_bots()?)
+                crate::bot_write_scope::with_effective_write_scopes(db, db.list_bots()?)
             })
             .await;
             return Some(match res {
@@ -3770,7 +3698,7 @@ pub async fn handle(
                         eprintln!("Default skill auto-equip warning for bot {bot_id}: {err}");
                     }
                 }
-                with_effective_write_scope(db, bot)
+                crate::bot_write_scope::with_effective_write_scope(db, bot)
             })
             .await;
             return Some(match res {
@@ -3904,7 +3832,8 @@ pub async fn handle(
         }
         (&Method::GET, "/board") => {
             let res = run_db(ctx.db, |db| {
-                let bots = with_effective_write_scopes(db, db.list_bots()?)?;
+                let bots =
+                    crate::bot_write_scope::with_effective_write_scopes(db, db.list_bots()?)?;
                 let approvals = db.list_bot_approvals(None)?;
                 Ok(json!({ "items": bots, "bots": bots, "approvals": approvals }))
             })
@@ -4246,7 +4175,7 @@ pub async fn handle(
                 if let Some(obj) = payload.as_object_mut()
                     && let Some(bot) = obj.remove("bot")
                 {
-                    let bot = with_effective_write_scope(db, bot)?;
+                    let bot = crate::bot_write_scope::with_effective_write_scope(db, bot)?;
                     obj.insert(
                         "effectiveWriteScope".to_string(),
                         bot["effectiveWriteScope"].clone(),
@@ -4297,7 +4226,10 @@ pub async fn handle(
                 Err(r) => return Some(*r),
             };
             let res = run_db(ctx.db, move |db| {
-                with_effective_write_scope(db, db.update_bot(&bot_id, &body)?)
+                crate::bot_write_scope::with_effective_write_scope(
+                    db,
+                    db.update_bot(&bot_id, &body)?,
+                )
             })
             .await;
             return Some(match res {
@@ -4312,7 +4244,7 @@ pub async fn handle(
         }
         if *method == Method::DELETE {
             let res = run_db(ctx.db, move |db| {
-                with_effective_write_scope(db, db.archive_bot(&bot_id)?)
+                crate::bot_write_scope::with_effective_write_scope(db, db.archive_bot(&bot_id)?)
             })
             .await;
             return Some(match res {
@@ -5287,7 +5219,7 @@ async fn handle_bot_subroute(
         }
         let res = run_db(ctx.db, move |db| {
             let bot = db.switch_bot_binding(&bot_id, &binding_id, expected_gen)?;
-            with_effective_write_scope(db, bot)
+            crate::bot_write_scope::with_effective_write_scope(db, bot)
         })
         .await;
         return Some(match res {
