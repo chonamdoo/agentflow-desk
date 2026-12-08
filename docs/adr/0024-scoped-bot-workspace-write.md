@@ -63,7 +63,7 @@ Batch 1에서는 실제 Git worktree 생성이 구현되기 전까지 새 세션
 
 ### 2.5 저장소 트리 `cwd`의 쓰기 닫음 (2026-12-08 개정)
 
-§2.2~§2.4가 연 쓰기는 `cwd` 종류가 `Isolated`일 때만 적용한다. `cwd`가 저장소 트리이거나 종류를 확인하지 못하면 Claude·Codex 봇 턴은 읽기 전용으로 돌고 AGY 봇 턴은 거절한다. 결정의 근거와 견준 대안은 [`ADR-0033`](0033-agent-shapes-measurement-first-adoption.md) §5 H4·H5에 있고, 후속 의무는 같은 문서 §5.6에 있다. 이 절은 그 결정을 구현한 코드가 하는 일을 적는다. 아래 `파일:줄`은 커밋 `10e049fd0` 기준이다. 크레이트를 따로 적지 않은 경로는 `server-rs/crates/af-desk-server/src/` 아래다.
+§2.2~§2.4가 연 쓰기는 `cwd` 종류가 `Isolated`일 때만 적용한다. `cwd`가 저장소 트리이거나 종류를 확인하지 못하면 Claude·Codex 봇 턴은 읽기 전용으로 돌고 AGY 봇 턴은 거절한다. 결정의 근거와 견준 대안은 [`ADR-0033`](0033-agent-shapes-measurement-first-adoption.md) §5의 H4(`:447`)와 H5(`:486`)에 있다. AGY 거절은 H4의 후속 결정(`:476`)이다. 후속 의무는 같은 문서 §5.6의 H5 (가)(`:527-534`)와 H4 (나)(`:536-550`)다. 이 절은 그 결정을 구현한 코드가 하는 일을 적는다. 아래 `파일:줄`은 `origin/main`의 `f5f3064e6` 기준이다. 크레이트를 따로 적지 않은 경로는 `server-rs/crates/af-desk-server/src/` 아래다.
 
 **`cwd` 종류.** `BotCwdKind`(`workspace_isolation.rs:301-306`)는 셋이다.
 
@@ -75,7 +75,7 @@ Batch 1에서는 실제 Git worktree 생성이 구현되기 전까지 새 세션
 
 - `.agent-flow`는 `cwd` 자신에서만 찾고 `.git`은 `cwd`와 모든 조상에서 찾는다(`classify_cwd_path_with`, `:326-347`). `cwd`의 하위 폴더는 보지 않는다.
 - 적힌 그대로의 경로와 심볼릭 링크를 푼 경로를 둘 다 판정한다. 한쪽이라도 `RepoTree`이면 `RepoTree`이고, 푼 경로를 얻지 못하면 `Unverified`다(`classify_bot_cwd`, `:370-383`). 아직 만들지 않은 폴더는 존재하는 조상까지 풀어서 본다(`canonicalize_existing_prefix`, `:349-368`).
-- 요청 시점의 사전 검사는 계획된 `cwd`를 `classify_bot_cwd`로 본다(`precheck_cwd_kind`, `bot_chat_runner.rs:949-970`). 이 검사는 `cwd`가 디렉터리인지 보지 않는다.
+- 요청 시점의 사전 검사는 계획된 `cwd`를 `classify_bot_cwd`로 본다(`precheck_cwd_kind`, `bot_chat_runner.rs:949-970`). 계획된 `cwd`는 1:1 턴이면 `planned_turn_cwd`(`bot_chat_runner.rs:4941-4961`), 그룹 룸 턴이면 `planned_room_workspace_dir`(`workspace_isolation.rs:229-235`)가 낸다. 이 검사는 `cwd`가 디렉터리인지 보지 않는다.
 - 실행 시점에는 `classify_executed_cwd`(`:385-390`)를 쓴다. `cwd`가 디렉터리가 아니면 `Unverified`다. 1:1 턴과 예약 턴(`BotChatOrigin::executed_cwd_kind`, `bot_chat_runner.rs:1039-1045`), 세션 `@봇` 턴(`session_runner.rs:5522`), 그룹 룸 턴(`room_runner.rs:2295`, `:2937`)이 이 함수를 부른다. 세션 `@봇` 턴은 세션이 넘긴 종류를 쓰되, 실행할 때 그 `cwd`가 디렉터리가 아니면 `Unverified`로 바꾼다.
 
 **권한을 내리는 자리.** 봇 턴 권한은 `resolve_bot_turn_permission`(`providers/mod.rs:278-306`) 한 곳에서 정한다. §2.3의 계산 결과가 `BotWorkspaceWrite`인데 `cwd` 종류가 `Isolated`가 아니면 `ResolvedPermission::for_bot`의 권한으로 내린다. 봇을 `read_only`로 둔 것과 같은 권한이다. `cwd` 종류는 입력 구조체의 필수 필드라(`BotTurnPermissionInput`, `:264-270`) 호출처가 빠뜨리면 컴파일되지 않는다. 내린 사유는 `repo_tree`나 `workspace_unverified`로 남고, 봇 응답의 `effectiveWriteScope.direct`가 `mode`·`reason`·`blockedBy`로 알린다(`bot_write_scope.rs:4-42`, `af-protocol` 크레이트의 `src/bots.rs:8-30`).
@@ -84,21 +84,26 @@ Batch 1에서는 실제 Git worktree 생성이 구현되기 전까지 새 세션
 
 **AGY 거절.** AGY는 읽기 전용과 무인 권한을 집행하지 못한다(`AGY_READ_ONLY_UNAVAILABLE_MESSAGE`, `providers/mod.rs:118`). 그래서 내려간 턴을 돌리지 않고 거절한다. 거절은 두 겹이다.
 
-1. 프로바이더 지원 검사(`read_only_lock_rejection`, `providers/mod.rs:188-203`). 프로바이더 기술서에 읽기 전용 잠금이 있고(`providers/agy.rs:137-140`. Claude·Codex는 `None`이다: `providers/claude.rs:831`, `providers/codex.rs:249`) 그 기능 표지 행의 상태가 `available`이 아니면, 읽기 전용·무인 권한의 턴을 `capability_unavailable`로 거절한다. 행은 `providers.agy_read_only`이고 지금 상태는 `disabled`다(`capability/misc.rs:136-140`). 검사는 프로바이더 이름으로 분기하지 않는다. 저장소 때문에 내려간 턴에는 저장소용 문구를 쓴다(`bot_turn_rejection_with_lock`, `providers/mod.rs:224-255`).
+1. 프로바이더 지원 검사(`read_only_lock_rejection`, `providers/mod.rs:188-203`). 프로바이더 기술서에 읽기 전용 잠금이 있고(`providers/agy.rs:137-140`. Claude·Codex는 `None`이다: `providers/claude.rs:831`, `providers/codex.rs:249`) 그 기능 표지 행의 상태가 `available`이 아니면, 읽기 전용·무인 권한의 턴을 `capability_unavailable`로 거절한다. 행은 `providers.agy_read_only`이고 지금 상태는 `disabled`다(`capability/misc.rs:136-140`). 행을 찾지 못해도 `disabled`로 보고 거절한다(`read_only_lock_state`와 `lock_state_for_row`, `providers/mod.rs:149-161`). 검사는 프로바이더 이름으로 분기하지 않는다. 저장소 때문에 내려간 턴에는 저장소용 문구를 쓴다(`bot_turn_rejection_with_lock`, `providers/mod.rs:224-255`).
 2. AGY 전송 첫머리의 검사(`run_agy_acp_turn`, `agy_acp.rs:3492-3508`). 권한 값만 보고 같은 코드로 거절한다. 기능 표지 행은 읽지 않는다.
 
 첫 겹은 봇 턴의 여섯 자리에서 돈다. 요청 시점(`gate_bot_turn`, `bot_chat_runner.rs:925-947`. 라우트의 `check_bot_agy_read_only`와 `ensure_room_agy_read_only_ok`가 이 결과로 HTTP 거절을 돌려준다), `resolve_with_spec`(`:2363-2378`), 패스 실행 첫머리(`:2829-2845`), failover 후보 거름(`candidate_supports_turn_context`, `:3868-3886`), 그룹 룸 패스(`run_room_cli_pass`, `room_runner.rs:1732-1744`), `try_launch`(`providers/mod.rs:65-66`)다. `cwd`가 `Isolated`인 `workspace_write` AGY 봇은 전과 같이 쓴다. `read_only`로 둔 AGY 봇의 거절은 이 개정 전부터 있던 동작이다.
 
-**AGY 보호 이름.** 보호 이름은 `.git`과 `.agent-flow`다(`BOT_PROTECTED_PATH_NAMES`, `workspace_isolation.rs:297-299`). `BotWorkspaceWrite` 턴의 편집 종류 호출은 대상 경로를 `cwd` 기준 상대 경로로 놓고, 구성 요소 가운데 하나라도 보호 이름과 같으면(ASCII 대소문자 무시) 거부한다. 적힌 그대로의 경로와 심볼릭 링크를 푼 경로 둘 다 본다(`path_has_protected_component`, `agy_acp.rs:752-786`, 호출은 `:1011-1016`). AGY는 저장소 트리에서 돌지 않으므로, 이 규칙이 막는 것은 격리 폴더 안에 생긴 중첩 저장소와 심볼릭 링크 우회다.
+**AGY 보호 이름.** 보호 이름은 `.git`과 `.agent-flow`다(`BOT_PROTECTED_PATH_NAMES`, `workspace_isolation.rs:297-299`). `BotWorkspaceWrite` 턴의 편집 종류 호출은 대상 경로를 `cwd` 기준 상대 경로로 놓고, 구성 요소 가운데 하나라도 보호 이름과 같으면(ASCII 대소문자 무시) 거부한다. 적힌 경로와 심볼릭 링크를 푼 경로 둘 다 본다(`path_has_protected_component`, `agy_acp.rs:752-786`, 호출은 `:1011-1016`). 적힌 경로는 `.`과 `..`을 글자 수준에서 정리한 뒤에 본다(`lexically_normalized`, `agy_acp.rs:736-750`). AGY는 저장소 트리에서 돌지 않으므로, 이 규칙이 막는 것은 격리 폴더 안에 생긴 중첩 저장소와 심볼릭 링크 우회다.
 
 **재개 바인딩 해시.** `build_binding_hash_for_cli`(`bot_chat_runner.rs:6094-6110`)가 같은 `resolve_bot_turn_permission`에 `cwd` 종류를 넣어 유효 권한을 얻고, 그 값이 해시의 `permission` 필드가 된다(`:1547`, `:1565`). `write_mode` 필드는 봇에 설정된 값 그대로다. `RepoTree`와 `Unverified`는 같은 권한으로 내려가므로 해시가 같다(`tests/bot_resume_reseed_e2e.rs`의 `repo_tree_demotion_changes_the_binding_hash_input`).
 
-**남은 차이.** 판정은 `cwd`의 하위 폴더를 보지 않는다. 격리 폴더 안에 중첩 저장소(`sub/.git`)가 있어도 `cwd` 종류는 `Isolated`이고, Claude·Codex는 `cwd` 전체에 대한 쓰기 인자를 받는다. Desk가 만드는 인자에는 중첩된 `.git`·`.agent-flow`를 빼는 규칙이 없다(`providers/claude.rs:1102-1117`, `providers/codex.rs:265-271`). `design/SPEC/CONTRACTS.md:1407`은 이 차단을 전 플랫폼에서 동등하게 집행한다고 정하므로, 이 경우에 대해 계약과의 차이가 남는다. AGY는 위의 보호 이름으로 막는다. 두 CLI가 스스로 막는지는 `[미확인]`이다.
+**남은 차이.** 둘이다.
+
+1. 판정은 `cwd`의 하위 폴더를 보지 않는다. 격리 폴더 안에 중첩 저장소(`sub/.git`)가 있어도 `cwd` 종류는 `Isolated`이고, Claude·Codex는 `cwd` 전체에 대한 쓰기 인자를 받는다. Desk가 만드는 인자에는 중첩된 `.git`·`.agent-flow`를 빼는 규칙이 없다(`providers/claude.rs:1102-1117`, `providers/codex.rs:265-271`). `design/SPEC/CONTRACTS.md:1407`은 이 차단을 전 플랫폼에서 동등하게 집행한다고 정하므로, 이 경우에 대해 계약과의 차이가 남는다. 두 CLI가 스스로 막는지는 `[미확인]`이다.
+2. AGY의 보호 이름 검사는 대상 경로의 구성 요소만 본다(`agy_acp.rs:752-786`). 대상 경로에 보호 이름이 없으면 통과하므로, 보호 이름을 품은 디렉터리를 통째로 지우거나 옮기는 호출(`sub/.git`이 있는 `sub`의 삭제)은 이 검사에 걸리지 않는다. 코드를 읽어 확인한 것이고 시험으로 재현하지는 않았다.
+
+**후속 작업.** 진행 중이고 `f5f3064e6`에는 병합되지 않았다. 다루는 것은 셋이다. Claude 인자에 중첩 `.git`·`.agent-flow` 거부 규칙을 더하는 것, 보호 이름을 품은 디렉터리의 삭제·이동을 AGY에서 거부하는 것, `readOnly` 값의 출처를 하나로 모으는 것이다. 병합 전이므로 이 문서는 셋을 동작으로 적지 않는다. 위의 남은 차이 두 줄은 그 변경이 병합될 때 함께 고친다.
 
 **다시 여는 조건.** 둘이다. 서로 다른 것을 연다.
 
-1. **격리 worktree.** `bot_worktrees`에 미러 기반 격리 worktree가 실제로 들어오면 그 worktree에 한해 봇 쓰기를 다시 연다(ADR-0033 §5 H4의 "다시 여는 조건", §2.2의 Batch 2). 지금 이 표에 행을 넣는 운영 코드는 없다. `rg bot_worktrees --glob '*.rs' server-rs/crates`에서 `INSERT`는 시험 한 곳(`af-desk-server/tests/gap_closure_integration.rs:606`)뿐이고, 나머지는 조회(`af-desk-db/src/read_bots.rs:1048-1053`), 해제(`af-desk-db/src/write_bots.rs:4882-4901`), 복원 격리(`host_adopt.rs:1509-1511`)다. 지금 규칙에서는 worktree도 `gitdir:` 파일 때문에 `RepoTree`다. 다시 열려면 판정이 그 worktree를 가려내야 한다 `[추정: 가려내는 방법은 그때의 구현 설계에서 정한다]`.
-2. **`providers.agy_read_only` 잠금 해제.** 풀리면 저장소 트리의 AGY 봇 턴이 거절되지 않고 읽기 전용으로 돈다. 쓰기가 열리는 것은 아니다. 둘이 다 있어야 한다. (1) 기능 표지 행의 상태가 `available`이 된다. (2) AGY 어댑터가 읽기 전용·무인 권한을 실제로 집행하게 하는 변경이 들어오고, 그 변경이 둘째 겹(`agy_acp.rs:3500-3508`)을 지우거나 같은 행으로 판정하게 바꾼다. 행의 상태만 바꾸면 첫 겹만 풀리고 둘째 겹에서 거절된다(ADR-0033 §5 H4의 후속 결정, 2026-12-08 개정).
+1. **격리 worktree.** `bot_worktrees`에 미러 기반 격리 worktree가 실제로 들어오면 그 worktree에 한해 봇 쓰기를 다시 연다(ADR-0033 §5 H4의 "다시 여는 조건", `:474`. §2.2의 Batch 2). 지금 이 표에 행을 넣는 운영 코드는 없다. `rg bot_worktrees --glob '*.rs' server-rs/crates`에서 `INSERT`는 시험 한 곳(`af-desk-server/tests/gap_closure_integration.rs:606`)뿐이고, 나머지는 조회(`af-desk-db/src/read_bots.rs:1048-1053`), 해제(`af-desk-db/src/write_bots.rs:4901-4920`), 복원 격리(`host_adopt.rs:1509-1511`)다. 지금 규칙에서는 worktree도 `gitdir:` 파일 때문에 `RepoTree`다. 다시 열려면 판정이 그 worktree를 가려내야 한다 `[추정: 가려내는 방법은 그때의 구현 설계에서 정한다]`.
+2. **`providers.agy_read_only` 잠금 해제.** 풀리면 저장소 트리의 AGY 봇 턴이 거절되지 않고 읽기 전용으로 돈다. 쓰기가 열리는 것은 아니다. 둘이 다 있어야 한다(ADR-0033 §5 H4 후속 결정의 "다시 여는 조건", `:484`). (1) 기능 표지 행의 상태가 `available`이 된다. 검사가 행의 상태를 읽게 하는 일(ADR-0033 §5.6 H4의 7번)은 위 첫 겹에 이미 들어가 있다. (2) AGY 어댑터가 읽기 전용·무인 권한을 실제로 집행하게 하는 변경이 들어오고, 그 변경이 둘째 겹(`agy_acp.rs:3500-3508`)을 지우거나 같은 행으로 판정하게 바꾼다. 행의 상태만 바꾸면 첫 겹만 풀리고 둘째 겹에서 거절된다.
 
 ---
 
