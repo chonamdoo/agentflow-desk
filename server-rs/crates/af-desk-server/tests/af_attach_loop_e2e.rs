@@ -28,6 +28,44 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+macro_rules! approved_delegation_body {
+    ($fx:expr, $bot:expr, $body:expr) => {{
+        let mut body: Value = $body;
+        let step_id = format!("step-{}", uuid::Uuid::new_v4());
+        let run_id = format!("run-{}", uuid::Uuid::new_v4());
+        let repo_id = body["projectId"].as_str().expect("projectId").to_string();
+        let task = body["task"].as_str().expect("task").to_string();
+        let (st, created) = $fx
+            .request(
+                Method::POST,
+                &format!("/api/bots/{}/approvals", $bot),
+                json!({
+                    "runId": run_id,
+                    "stepId": step_id,
+                    "actionClass": "af_delegate",
+                    "repoId": repo_id,
+                    "task": task,
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        let approval_id = created["approvalId"].as_str().expect("approvalId").to_string();
+        let (st, approved) = $fx
+            .request(
+                Method::POST,
+                &format!("/api/bots/{}/approvals/{approval_id}/approve", $bot),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{approved}");
+        body["approvalId"] = json!(approval_id);
+        body["runId"] = json!(run_id);
+        body["stepId"] = json!(step_id);
+        body["policyEpoch"] = created["policyEpoch"].clone();
+        body
+    }};
+}
+
 const TOKEN: &str = "attach-loop-e2e-token-0123456789abcdef";
 const FAKE_HOST_ID: &str = "0190a1b2-c3d4-7e5f-8a9b-00000000f00d";
 const FAKE_AF_SOURCE: &str = include_str!("fixtures/fake_af_stateful.sh");
@@ -478,7 +516,6 @@ async fn invoker_delegation_start_passes_host_and_core_grammar_origin() {
     let starts = fx.af.calls_of(("start", ""));
     assert_eq!(starts.len(), 1, "{starts:?}");
     let origin = starts[0].flag("--origin").expect("origin").to_string();
-    assert_eq!(origin, format!("bot:af_delegate_{request_id}"));
     assert_eq!(starts[0].flag("--host"), Some(FAKE_HOST_ID));
     assert_eq!(starts[0].flag("--request-id"), Some(request_id.as_str()));
 
@@ -487,7 +524,13 @@ async fn invoker_delegation_start_passes_host_and_core_grammar_origin() {
         .get_af_delegation(&delegation_id)
         .expect("read delegation");
     assert_ne!(rec.status, "FAILED");
-    assert_eq!(rec.step_id, format!("af_delegate_{request_id}"));
+    assert!(rec.step_id.starts_with("af_delegate_"), "{}", rec.step_id);
+    assert_eq!(origin, format!("bot:{}", rec.step_id));
+    assert_eq!(
+        request_id,
+        af_protocol::af_delegation_request_id(&rec.run_id, &rec.step_id)
+    );
+    assert_eq!(rec.request_id, request_id);
     let receipt = rec.receipt_json.expect("receipt");
     assert_eq!(receipt["origin"], origin);
     assert_eq!(receipt["originKind"], "room");
@@ -2458,17 +2501,21 @@ async fn attach_ignores_client_and_card_exec_args() {
         .request(
             Method::POST,
             "/api/bots/rooms/room-sec/delegate-af",
-            json!({
-                "projectId": "proj-sec",
-                "task": "Room delegate test",
-                "provider": "claude",
-                "botId": "bot-sec",
-                "execArgs": ["--dangerously-skip-permissions"],
-                "preset": "full",
-                "autonomy": "full",
-                "autonomyLevel": 3,
-                "approvalMode": "do_not_ask"
-            }),
+            approved_delegation_body!(
+                fx,
+                "bot-sec",
+                json!({
+                    "projectId": "proj-sec",
+                    "task": "Room delegate test",
+                    "provider": "claude",
+                    "botId": "bot-sec",
+                    "execArgs": ["--dangerously-skip-permissions"],
+                    "preset": "full",
+                    "autonomy": "full",
+                    "autonomyLevel": 3,
+                    "approvalMode": "do_not_ask"
+                })
+            ),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{room_del}");
@@ -2478,16 +2525,20 @@ async fn attach_ignores_client_and_card_exec_args() {
         .request(
             Method::POST,
             "/api/bots/bot-sec/delegate-af",
-            json!({
-                "projectId": "proj-sec",
-                "task": "Bot delegate test",
-                "provider": "claude",
-                "execArgs": ["--dangerously-skip-permissions"],
-                "preset": "full",
-                "autonomy": "full",
-                "autonomyLevel": 3,
-                "approvalMode": "do_not_ask"
-            }),
+            approved_delegation_body!(
+                fx,
+                "bot-sec",
+                json!({
+                    "projectId": "proj-sec",
+                    "task": "Bot delegate test",
+                    "provider": "claude",
+                    "execArgs": ["--dangerously-skip-permissions"],
+                    "preset": "full",
+                    "autonomy": "full",
+                    "autonomyLevel": 3,
+                    "approvalMode": "do_not_ask"
+                })
+            ),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{bot_del}");
@@ -2596,11 +2647,15 @@ async fn attach_host_preset_resolves_bot_autonomy_into_af_start_exec_args() {
         .request(
             Method::POST,
             "/api/bots/bot-r2-claude/delegate-af",
-            json!({
-                "projectId": "proj-r2-on",
-                "task": "Implement Claude preset task",
-                "provider": "claude"
-            }),
+            approved_delegation_body!(
+                fx,
+                "bot-r2-claude",
+                json!({
+                    "projectId": "proj-r2-on",
+                    "task": "Implement Claude preset task",
+                    "provider": "claude"
+                })
+            ),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{claude_del}");
@@ -2618,11 +2673,15 @@ async fn attach_host_preset_resolves_bot_autonomy_into_af_start_exec_args() {
         .request(
             Method::POST,
             "/api/bots/bot-r2-codex/delegate-af",
-            json!({
-                "projectId": "proj-r2-on",
-                "task": "Implement Codex preset task",
-                "provider": "codex"
-            }),
+            approved_delegation_body!(
+                fx,
+                "bot-r2-codex",
+                json!({
+                    "projectId": "proj-r2-on",
+                    "task": "Implement Codex preset task",
+                    "provider": "codex"
+                })
+            ),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{codex_del}");
@@ -2779,7 +2838,11 @@ async fn attach_unconfigured_bot_and_room_emit_no_exec_args_and_need_interactive
         .request(
             Method::POST,
             "/api/bots/bot-r2-l0/delegate-af",
-            json!({ "projectId": "proj-r2-none", "task": "t1", "provider": "claude" }),
+            approved_delegation_body!(
+                fx,
+                "bot-r2-l0",
+                json!({ "projectId": "proj-r2-none", "task": "t1", "provider": "claude" })
+            ),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{d1}");
@@ -2787,7 +2850,11 @@ async fn attach_unconfigured_bot_and_room_emit_no_exec_args_and_need_interactive
         .request(
             Method::POST,
             "/api/bots/bot-r2-l1/delegate-af",
-            json!({ "projectId": "proj-r2-none", "task": "t2", "provider": "codex" }),
+            approved_delegation_body!(
+                fx,
+                "bot-r2-l1",
+                json!({ "projectId": "proj-r2-none", "task": "t2", "provider": "codex" })
+            ),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{d2}");
@@ -2795,7 +2862,11 @@ async fn attach_unconfigured_bot_and_room_emit_no_exec_args_and_need_interactive
         .request(
             Method::POST,
             "/api/bots/rooms/room-r2-none/delegate-af",
-            json!({ "projectId": "proj-r2-none", "task": "t3", "provider": "claude" }),
+            approved_delegation_body!(
+                fx,
+                "bot-r2-l0",
+                json!({ "projectId": "proj-r2-none", "task": "t3", "provider": "claude" })
+            ),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{d3}");
@@ -5211,11 +5282,15 @@ async fn room_delegation_card_none_picks_higher_level_member_and_guards_boundari
         .request(
             Method::POST,
             "/api/bots/rooms/room-member-pick/delegate-af",
-            json!({
-                "projectId": "proj-room-pick",
-                "task": "Default first member task",
-                "provider": "claude"
-            }),
+            approved_delegation_body!(
+                fx,
+                "bot-pick-low",
+                json!({
+                    "projectId": "proj-room-pick",
+                    "task": "Default first member task",
+                    "provider": "claude"
+                })
+            ),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{default_low}");
@@ -5229,12 +5304,16 @@ async fn room_delegation_card_none_picks_higher_level_member_and_guards_boundari
         .request(
             Method::POST,
             "/api/bots/rooms/room-member-pick/delegate-af",
-            json!({
-                "projectId": "proj-room-pick",
-                "task": "Higher-level member task",
-                "provider": "claude",
-                "botId": "bot-pick-high"
-            }),
+            approved_delegation_body!(
+                fx,
+                "bot-pick-high",
+                json!({
+                    "projectId": "proj-room-pick",
+                    "task": "Higher-level member task",
+                    "provider": "claude",
+                    "botId": "bot-pick-high"
+                })
+            ),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{pick_high}");

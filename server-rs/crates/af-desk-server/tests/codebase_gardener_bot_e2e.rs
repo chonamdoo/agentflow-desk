@@ -22,6 +22,44 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+macro_rules! approved_delegation_body {
+    ($fx:expr, $bot:expr, $body:expr) => {{
+        let mut body: Value = $body;
+        let step_id = format!("step-{}", uuid::Uuid::new_v4());
+        let run_id = format!("run-{}", uuid::Uuid::new_v4());
+        let repo_id = body["projectId"].as_str().expect("projectId").to_string();
+        let task = body["task"].as_str().expect("task").to_string();
+        let (st, created) = $fx
+            .request(
+                Method::POST,
+                &format!("/api/bots/{}/approvals", $bot),
+                json!({
+                    "runId": run_id,
+                    "stepId": step_id,
+                    "actionClass": "af_delegate",
+                    "repoId": repo_id,
+                    "task": task,
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        let approval_id = created["approvalId"].as_str().expect("approvalId").to_string();
+        let (st, approved) = $fx
+            .request(
+                Method::POST,
+                &format!("/api/bots/{}/approvals/{approval_id}/approve", $bot),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{approved}");
+        body["approvalId"] = json!(approval_id);
+        body["runId"] = json!(run_id);
+        body["stepId"] = json!(step_id);
+        body["policyEpoch"] = created["policyEpoch"].clone();
+        body
+    }};
+}
+
 const TEST_TOKEN: &str = "gardener-e2e-token-0123456789abcdef0123456789";
 
 struct GardenerFixture {
@@ -518,12 +556,16 @@ async fn codebase_gardener_owner_approved_delegate_af_records_delegation_and_com
         .request(
             Method::POST,
             "/api/bots/bot-gardener-delegate/delegate-af",
-            json!({
-                "projectId": "proj-gardener-git",
-                "conversationId": "conv-gardener-1",
-                "branchName": "feat/gardener-rule-1",
-                "task": "Promote selected codebase-gardener candidate #1 into paired-fixture arch rule"
-            }),
+            approved_delegation_body!(
+                fixture,
+                "bot-gardener-delegate",
+                json!({
+                    "projectId": "proj-gardener-git",
+                    "conversationId": "conv-gardener-1",
+                    "branchName": "feat/gardener-rule-1",
+                    "task": "Promote selected codebase-gardener candidate #1 into paired-fixture arch rule"
+                })
+            ),
         )
         .await;
     assert_eq!(st_del, StatusCode::OK, "{delegated}");

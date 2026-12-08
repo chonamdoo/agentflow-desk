@@ -2,11 +2,11 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::bot_approvals::{DeniedApproval, deny_bot_approval_on_tx};
 use crate::migrate::{DbError, DeskDb};
 use crate::types::BotMessagePhase;
-use crate::write::{
-    append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx,
-};
+use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
+use crate::write_bots::{ConsumeBotApprovalInput, estop_epoch_on_conn, is_estop_on_conn};
 
 pub const AF_DELEGATION_STATUS_PENDING: &str = "PENDING";
 pub const AF_DELEGATION_STATUS_SUBMITTED: &str = "SUBMITTED";
@@ -52,6 +52,21 @@ pub struct CreateAfDelegationInput {
 }
 
 #[derive(Debug, Clone)]
+pub struct AfDelegationApprovalConsume {
+    pub approval_id: String,
+    pub actor: String,
+    pub payload_sha256: String,
+    pub policy_epoch: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AfDelegationSubmitState {
+    pub estop_epoch: Option<i64>,
+    pub start_attempted: bool,
+    pub submit_json: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
 pub struct UpdateAfDelegationStatusInput {
     pub delegation_id: String,
     pub status: String,
@@ -59,6 +74,11 @@ pub struct UpdateAfDelegationStatusInput {
     pub run_done_event_sha256: Option<String>,
     pub tamper_verdict_sha256: Option<String>,
     pub receipt_json: Option<Value>,
+}
+
+pub fn af_delegate_payload_sha256(repo_id: &str, raw_task: &str) -> String {
+    let tuple = json!([repo_id.trim(), raw_task, ""]);
+    sha256_lower_hex(tuple.to_string().as_bytes())
 }
 
 pub fn is_valid_af_delegation_status(status: &str) -> bool {
@@ -144,10 +164,61 @@ fn load_af_delegation_by_id(
     })
 }
 
+fn load_submit_state(
+    conn: &rusqlite::Connection,
+    delegation_id: &str,
+) -> Result<AfDelegationSubmitState, DbError> {
+    let (estop_epoch, attempted, submit_raw): (Option<i64>, i64, Option<String>) = conn
+        .query_row(
+            "SELECT estop_epoch, start_attempted, submit_json FROM af_delegations
+             WHERE delegation_id = ?1 LIMIT 1",
+            [delegation_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound {
+            code: "af_delegation_not_found",
+            message: format!("No af delegation {delegation_id}"),
+        })?;
+    Ok(AfDelegationSubmitState {
+        estop_epoch,
+        start_attempted: attempted != 0,
+        submit_json: submit_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok()),
+    })
+}
+
 impl DeskDb {
     pub fn create_af_delegation(
         &self,
         input: &CreateAfDelegationInput,
+    ) -> Result<AfDelegationRecord, DbError> {
+        self.create_af_delegation_inner(input, None, None)
+    }
+
+    pub fn submit_af_delegation(
+        &self,
+        input: &CreateAfDelegationInput,
+        submit_json: &Value,
+        approval: Option<&AfDelegationApprovalConsume>,
+    ) -> Result<AfDelegationRecord, DbError> {
+        if input.request_id.trim()
+            != af_protocol::af_delegation_request_id(input.run_id.trim(), input.step_id.trim())
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_af_delegation_request_id",
+                message: "requestId must be the UUIDv5 of runId and stepId".to_string(),
+            });
+        }
+        self.create_af_delegation_inner(input, Some(submit_json), approval)
+    }
+
+    fn create_af_delegation_inner(
+        &self,
+        input: &CreateAfDelegationInput,
+        submit_json: Option<&Value>,
+        approval: Option<&AfDelegationApprovalConsume>,
     ) -> Result<AfDelegationRecord, DbError> {
         let request_id = input.request_id.trim();
         let bot_id = input.bot_id.trim();
@@ -194,24 +265,103 @@ impl DeskDb {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let submit_raw = submit_json.map(serde_json::to_string).transpose()?;
         let now = now_millis();
-
-        let (estop_active, _, _) = self.get_estop_state()?;
-        if estop_active {
-            return Err(DbError::Forbidden {
-                code: "estop_active",
-                message: "Emergency stop is active".to_string(),
-            });
-        }
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if is_estop_on_conn(tx)? {
+                    return Err(DbError::Forbidden {
+                        code: "estop_active",
+                        message: "Emergency stop is active".to_string(),
+                    });
+                }
+                let estop_epoch = estop_epoch_on_conn(tx)?;
+                if let Some(consume) = approval {
+                    let owner: Option<(String, String)> = tx
+                        .query_row(
+                            "SELECT bot_id, action_class FROM bot_approvals WHERE approval_id = ?1",
+                            [&consume.approval_id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    let Some((approval_bot, approval_class)) = owner else {
+                        return Err(DbError::NotFound {
+                            code: "approval_not_found",
+                            message: format!("Approval {} not found", consume.approval_id),
+                        });
+                    };
+                    if approval_bot != bot_id || approval_class != "af_delegate" {
+                        return Err(DbError::Conflict {
+                            code: "approval_not_bound_to_delegation",
+                            message: "Approval is not an af_delegate approval of this bot"
+                                .to_string(),
+                        });
+                    }
+                    match DeskDb::consume_bot_approval_on_tx(
+                        tx,
+                        &ConsumeBotApprovalInput {
+                            bot_id,
+                            approval_id: &consume.approval_id,
+                            decision: "approve",
+                            run_id: Some(run_id),
+                            step_id: Some(step_id),
+                            expected_payload_sha256: Some(&consume.payload_sha256),
+                            expected_policy_epoch: Some(consume.policy_epoch),
+                            channel: None,
+                            actor: &consume.actor,
+                        },
+                        None,
+                        true,
+                    ) {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => return Ok(Err(err)),
+                        Err(DbError::Conflict {
+                            code:
+                                code @ ("approval_already_consumed_or_mismatched"
+                                | "approval_epoch_mismatch"),
+                            message,
+                        }) => {
+                            let live: Option<(String, String)> = tx
+                                .query_row(
+                                    "SELECT run_id, action_id FROM bot_approvals \
+                                     WHERE approval_id = ?1 AND status = 'approved' \
+                                     AND consumed_at IS NULL AND expires_at > ?2",
+                                    params![consume.approval_id, now],
+                                    |r| Ok((r.get(0)?, r.get(1)?)),
+                                )
+                                .optional()?;
+                            let Some((approval_run, approval_step)) = live else {
+                                return Err(DbError::Conflict { code, message });
+                            };
+                            deny_bot_approval_on_tx(
+                                tx,
+                                &DeniedApproval {
+                                    approval_id: &consume.approval_id,
+                                    bot_id,
+                                    run_id: &approval_run,
+                                    action_id: &approval_step,
+                                    actor: &consume.actor,
+                                    reason: Some("delegation_binding_mismatch"),
+                                },
+                                now,
+                            )?;
+                            return Ok(Err(DbError::Conflict {
+                                code: "approval_binding_mismatch",
+                                message: "Approval is bound to another run, step, payload or policy epoch"
+                                    .to_string(),
+                            }));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
                 tx.execute(
                     "INSERT INTO af_delegations (
                         delegation_id, request_id, bot_id, run_id, step_id, repo_id,
                         task_sha256, repeat_failed_task_key, taint, af_run_id, status,
-                        observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13)",
+                        observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json,
+                        estop_epoch, submit_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13, ?14, ?15)",
                     params![
                         delegation_id,
                         request_id,
@@ -226,6 +376,8 @@ impl DeskDb {
                         status,
                         now,
                         receipt_raw,
+                        estop_epoch,
+                        submit_raw,
                     ],
                 )?;
                 append_event_on_conn(
@@ -241,7 +393,37 @@ impl DeskDb {
                         "status": status,
                     }),
                 )?;
-                load_af_delegation_by_id(tx, &delegation_id)
+                Ok(Ok(load_af_delegation_by_id(tx, &delegation_id)?))
+            })?
+        })
+    }
+
+    pub fn get_af_delegation_submit_state(
+        &self,
+        delegation_id: &str,
+    ) -> Result<AfDelegationSubmitState, DbError> {
+        self.with_conn(|conn| load_submit_state(conn, delegation_id))
+    }
+
+    pub fn begin_af_delegation_start_attempt(
+        &self,
+        delegation_id: &str,
+    ) -> Result<AfDelegationSubmitState, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let before = load_submit_state(tx, delegation_id)?;
+                let changed = tx.execute(
+                    "UPDATE af_delegations SET start_attempted = 1 \
+                     WHERE delegation_id = ?1 AND status = 'PENDING'",
+                    [delegation_id],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Conflict {
+                        code: "af_delegation_not_pending",
+                        message: format!("Af delegation {delegation_id} is not pending"),
+                    });
+                }
+                Ok(before)
             })
         })
     }
@@ -311,7 +493,8 @@ impl DeskDb {
                          observed_at = ?3,
                          run_done_event_sha256 = ?4,
                          tamper_verdict_sha256 = ?5,
-                         receipt_json = ?6
+                         receipt_json = ?6,
+                         submit_json = CASE WHEN ?2 = 'PENDING' THEN submit_json ELSE NULL END
                      WHERE delegation_id = ?7
                        AND (status NOT IN ('DONE_VERIFIED', 'FAILED', 'CANCELLED')
                             OR (?8 != 0 AND status = 'FAILED'))",
@@ -573,6 +756,103 @@ mod tests {
             .expect("list delegations");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].delegation_id, created.delegation_id);
+    }
+
+    #[test]
+    fn delegation_approval_consumption_requires_every_binding_value() {
+        let db =
+            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        db.create_bot(&json!({
+            "botId": "bot-bind",
+            "slug": "bot-bind",
+            "displayName": "Bind",
+            "kind": "specialist",
+            "role": "coding"
+        }))
+        .expect("create bot");
+        let payload = af_delegate_payload_sha256("proj-bind", "task");
+        let created = db
+            .create_bot_approval_bound(crate::write_bots::CreateBotApprovalBoundInput {
+                bot_id: "bot-bind",
+                run_id: "run-bind",
+                action_id: "step-bind",
+                action_class: "af_delegate",
+                reversible: false,
+                tainted: false,
+                payload_sha256: &payload,
+                ttl_sec: 600,
+                channel: None,
+            })
+            .expect("create approval");
+        let approval_id = created["approvalId"].as_str().expect("id").to_string();
+        let epoch = created["policyEpoch"].as_i64().expect("epoch");
+        db.approve_bot_approval_only("bot-bind", &approval_id, "local-human")
+            .expect("approve");
+        let attempt =
+            |run: Option<&str>, step: Option<&str>, sha: Option<&str>, ep: Option<i64>| {
+                db.with_conn(|conn| {
+                    crate::write::with_write_tx(conn, |tx| {
+                        DeskDb::consume_bot_approval_on_tx(
+                            tx,
+                            &ConsumeBotApprovalInput {
+                                bot_id: "bot-bind",
+                                approval_id: &approval_id,
+                                decision: "approve",
+                                run_id: run,
+                                step_id: step,
+                                expected_payload_sha256: sha,
+                                expected_policy_epoch: ep,
+                                channel: None,
+                                actor: "local-human",
+                            },
+                            None,
+                            true,
+                        )
+                    })
+                })
+            };
+        for (run, step, sha, ep) in [
+            (None, Some("step-bind"), Some(payload.as_str()), Some(epoch)),
+            (Some("run-bind"), None, Some(payload.as_str()), Some(epoch)),
+            (Some("run-bind"), Some("step-bind"), None, Some(epoch)),
+            (
+                Some("run-bind"),
+                Some("step-bind"),
+                Some(payload.as_str()),
+                None,
+            ),
+        ] {
+            let err = attempt(run, step, sha, ep).expect_err("incomplete binding");
+            assert!(
+                matches!(
+                    err,
+                    DbError::InvalidInput {
+                        code: "approval_binding_incomplete",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+        }
+        let status: String = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                    [&approval_id],
+                    |r| r.get(0),
+                )
+                .map_err(DbError::from)
+            })
+            .expect("status");
+        assert_eq!(status, "approved");
+        attempt(
+            Some("run-bind"),
+            Some("step-bind"),
+            Some(payload.as_str()),
+            Some(epoch),
+        )
+        .expect("complete binding")
+        .expect("consumed");
     }
 
     #[test]

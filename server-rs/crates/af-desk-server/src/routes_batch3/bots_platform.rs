@@ -41,8 +41,8 @@ use crate::bot_chat_runner::{
 };
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::delegation::{
-    AfDelegationOutcome, AfDelegationParams, DelegationOrigin, abort_af_delegation_best_effort,
-    start_af_delegation,
+    AfDelegationApprovalBinding, AfDelegationOutcome, AfDelegationParams, DelegationOrigin,
+    abort_af_delegation_best_effort, start_af_delegation,
 };
 use crate::room_runner::{
     RoomReplyTarget, RoomRunRequest, RoomRunnerRuntime, cancel_active_room_run,
@@ -1950,6 +1950,82 @@ fn parse_room_reply_target(body: &Value) -> Result<RoomReplyTarget, (&'static st
     }
 }
 
+fn delegation_policy_denied(
+    ctx: &Batch3Context<'_>,
+    canonical_bot_id: &str,
+    reason_code: &str,
+) -> Response<Full<Bytes>> {
+    match reason_code {
+        "bot_paused" | "bot_archived" => ctx.err(
+            StatusCode::CONFLICT,
+            "bot_not_active",
+            &format!("Bot {canonical_bot_id} is not active ({reason_code})"),
+        ),
+        "estop_active" => ctx.err(
+            StatusCode::CONFLICT,
+            "estop_active",
+            "Emergency stop is active",
+        ),
+        _ => ctx.err(
+            StatusCode::FORBIDDEN,
+            "af_delegate_denied",
+            &format!("af delegation denied by policy ({reason_code})"),
+        ),
+    }
+}
+
+fn parse_delegation_approval_binding(
+    body: &Value,
+    actor: &str,
+    repo_id: &str,
+    raw_task: &str,
+) -> Result<Option<AfDelegationApprovalBinding>, &'static str> {
+    let Some(raw_approval) = body.get("approvalId") else {
+        let stray = ["runId", "stepId", "policyEpoch"]
+            .iter()
+            .any(|key| body.get(*key).is_some());
+        return if stray {
+            Err("approvalId is required when runId, stepId or policyEpoch is given")
+        } else {
+            Ok(None)
+        };
+    };
+    fn text(value: Option<&Value>) -> Option<&str> {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    let Some(approval_id) = text(Some(raw_approval)) else {
+        return Err("approvalId must be a non-empty string");
+    };
+    let (Some(run_id), Some(step_id)) = (text(body.get("runId")), text(body.get("stepId"))) else {
+        return Err("approvalId requires runId and stepId");
+    };
+    let Some(policy_epoch) = body.get("policyEpoch").and_then(Value::as_i64) else {
+        return Err("approvalId requires an integer policyEpoch");
+    };
+    let step_ok = step_id.len() <= 64
+        && step_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !step_ok {
+        return Err("stepId must match ^[A-Za-z0-9_-]{1,64}$");
+    }
+    Ok(Some(AfDelegationApprovalBinding {
+        approval_id: approval_id.to_string(),
+        actor: if actor.trim().is_empty() {
+            "local-human".to_string()
+        } else {
+            actor.to_string()
+        },
+        run_id: run_id.to_string(),
+        step_id: step_id.to_string(),
+        payload_sha256: af_desk_db::af_delegate_payload_sha256(repo_id, raw_task),
+        policy_epoch,
+    }))
+}
+
 fn delegation_outcome_to_http_payload(outcome: AfDelegationOutcome) -> Value {
     match outcome {
         AfDelegationOutcome::Delegated {
@@ -2024,13 +2100,13 @@ async fn handle_room_delegate_af(
             "Cannot delegate af run from an archived room",
         );
     }
-    let task_raw = body
+    let raw_task = body
         .get("task")
         .or_else(|| body.get("prompt"))
         .or_else(|| body.get("message"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.trim().is_empty());
+    let task_raw = raw_task.map(str::trim);
     let Some(task_str) = task_raw else {
         return ctx.err(
             StatusCode::BAD_REQUEST,
@@ -2140,26 +2216,7 @@ async fn handle_room_delegate_af(
         );
     }
     if decision.effect == DecisionEffect::Deny {
-        return match decision.reason_code.as_str() {
-            "bot_paused" | "bot_archived" => ctx.err(
-                StatusCode::CONFLICT,
-                "bot_not_active",
-                &format!(
-                    "Bot {canonical_bot_id} is not active ({})",
-                    decision.reason_code
-                ),
-            ),
-            "estop_active" => ctx.err(
-                StatusCode::CONFLICT,
-                "estop_active",
-                "Emergency stop is active",
-            ),
-            _ => ctx.err(
-                StatusCode::FORBIDDEN,
-                "af_delegate_denied",
-                &format!("af delegation denied by policy ({})", decision.reason_code),
-            ),
-        };
+        return delegation_policy_denied(ctx, &canonical_bot_id, &decision.reason_code);
     }
     if bot_state != "active" {
         return ctx.err(
@@ -2201,6 +2258,23 @@ async fn handle_room_delegate_af(
                 "Only the room owner may confirm tainted room delegation",
             );
         }
+    }
+
+    let approval_binding = match parse_delegation_approval_binding(
+        body,
+        ctx.actor,
+        resolved_project.as_ref().map_or("", |p| p.id.as_str()),
+        raw_task.unwrap_or_default(),
+    ) {
+        Ok(binding) => binding,
+        Err(msg) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_request", msg),
+    };
+    if decision.effect == DecisionEffect::Ask && approval_binding.is_none() {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "approval_required",
+            "An approved af_delegate approval (approvalId, runId, stepId, policyEpoch) is required",
+        );
     }
 
     let title = body
@@ -2254,6 +2328,7 @@ async fn handle_room_delegate_af(
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             taint: room_tainted,
+            approval_binding,
         },
         ctx.state.subscribe_shutdown(),
     )
@@ -3324,7 +3399,38 @@ async fn handle_room_card_commit(
                         .and_then(Value::as_str)
                         .map(ToString::to_string)
                 })
+                .unwrap_or_default();
+            if origin_bot_id.is_empty() {
+                return ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "bot_id_required",
+                    "A card delegation needs a target bot to evaluate the delegation policy",
+                );
+            }
+            let policy_bot_id = origin_bot_id.clone();
+            let policy_repo = resolved_project
+                .as_ref()
+                .map(|p| p.id.clone())
                 .unwrap_or_else(|| format!("room:{room_id}"));
+            let policy_check = run_db(ctx.db, move |db| {
+                let bot = db.get_bot(&policy_bot_id)?;
+                let canonical_bot_id = bot["botId"].as_str().unwrap_or(&policy_bot_id).to_string();
+                let decision = db.evaluate_af_delegation_policy(
+                    &canonical_bot_id,
+                    &policy_repo,
+                    room_tainted,
+                    None,
+                )?;
+                Ok((canonical_bot_id, decision))
+            })
+            .await;
+            let (policy_bot, decision) = match policy_check {
+                Ok(res) => res,
+                Err(err) => return db_error_response(err, &b1),
+            };
+            if decision.effect == DecisionEffect::Deny {
+                return delegation_policy_denied(ctx, &policy_bot, &decision.reason_code);
+            }
             let project_ref = resolved_project
                 .as_ref()
                 .map(|p| p.id.as_str())
@@ -3338,7 +3444,7 @@ async fn handle_room_card_commit(
                     origin: DelegationOrigin::Room {
                         room_id: room_id.to_string(),
                         card_id: Some(card_id.to_string()),
-                        bot_id: origin_bot_id,
+                        bot_id: policy_bot,
                     },
                     project: resolved_project,
                     title: redact_card_artifact_text(&title_hint),
@@ -3353,6 +3459,7 @@ async fn handle_room_card_commit(
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                     taint: room_tainted,
+                    approval_binding: None,
                 },
                 ctx.state.subscribe_shutdown(),
             )
@@ -4451,10 +4558,17 @@ async fn handle_bot_subroute(
                 .get("channel")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
-            let explicit_sha = body
-                .get("payloadSha256")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
+            let explicit_sha =
+                match super::bot_approvals::af_delegate_payload_override(&action_class, &body) {
+                    Ok(Some(sha)) => Some(sha),
+                    Ok(None) => body
+                        .get("payloadSha256")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    Err(msg) => {
+                        return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", msg));
+                    }
+                };
             let reversible = body
                 .get("reversible")
                 .and_then(Value::as_bool)
@@ -4673,13 +4787,13 @@ async fn handle_bot_subroute(
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         let canonical_bot_id = bot["botId"].as_str().unwrap_or(&bot_id).to_string();
-        let task_raw = body
+        let raw_task = body
             .get("task")
             .or_else(|| body.get("prompt"))
             .or_else(|| body.get("message"))
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.trim().is_empty());
+        let task_raw = raw_task.map(str::trim);
         let Some(task_str) = task_raw else {
             return Some(ctx.err(
                 StatusCode::BAD_REQUEST,
@@ -4732,6 +4846,51 @@ async fn handle_bot_subroute(
             });
         let slug = safe_artifact_slug(&title, "bot-delegation");
         let branch_name = safe_branch_name(body.get("branchName").and_then(Value::as_str), &slug);
+        let repo_for_policy = resolved_project
+            .as_ref()
+            .map_or_else(|| "unscoped".to_string(), |p| p.id.clone());
+        let bid_for_policy = canonical_bot_id.clone();
+        let decision = match run_db(ctx.db, move |db| {
+            db.evaluate_af_delegation_policy(&bid_for_policy, &repo_for_policy, false, None)
+        })
+        .await
+        {
+            Ok(decision) => decision,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        if decision.effect == DecisionEffect::Deny {
+            return Some(delegation_policy_denied(
+                ctx,
+                &canonical_bot_id,
+                &decision.reason_code,
+            ));
+        }
+        let bot_state = bot["state"].as_str().unwrap_or("active");
+        if bot_state != "active" {
+            return Some(ctx.err(
+                StatusCode::CONFLICT,
+                "bot_not_active",
+                &format!("Bot {canonical_bot_id} is not active (state={bot_state})"),
+            ));
+        }
+        let approval_binding = match parse_delegation_approval_binding(
+            &body,
+            ctx.actor,
+            resolved_project.as_ref().map_or("", |p| p.id.as_str()),
+            raw_task.unwrap_or_default(),
+        ) {
+            Ok(binding) => binding,
+            Err(msg) => {
+                return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", msg));
+            }
+        };
+        if decision.effect == DecisionEffect::Ask && approval_binding.is_none() {
+            return Some(ctx.err(
+                StatusCode::CONFLICT,
+                "approval_required",
+                "An approved af_delegate approval (approvalId, runId, stepId, policyEpoch) is required",
+            ));
+        }
         let outcome = start_af_delegation(
             ctx.db,
             ctx.realtime,
@@ -4766,6 +4925,7 @@ async fn handle_bot_subroute(
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 taint: false,
+                approval_binding,
             },
             ctx.state.subscribe_shutdown(),
         )
@@ -7225,12 +7385,57 @@ mod tests {
             "owner_confirmation_forbidden"
         );
 
-        let tainted_confirmed = handle_room_delegate_af(
+        let confirmed_without_approval = handle_room_delegate_af(
             "room-del-gate",
             &json!({
                 "botId": "bot-del-active",
                 "task": "Run confirmed tainted",
                 "ownerConfirmed": true
+            }),
+            &ctx,
+        )
+        .await;
+        assert_eq!(confirmed_without_approval.status(), StatusCode::CONFLICT);
+        let approval_required_json: Value = serde_json::from_slice(
+            &confirmed_without_approval
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(approval_required_json["error"]["code"], "approval_required");
+
+        let approval = db
+            .create_bot_approval_bound(af_desk_db::write_bots::CreateBotApprovalBoundInput {
+                bot_id: "bot-del-active",
+                run_id: "run-del-gate",
+                action_id: "step-del-gate",
+                action_class: "af_delegate",
+                reversible: false,
+                tainted: true,
+                payload_sha256: &af_desk_db::af_delegate_payload_sha256(
+                    "",
+                    "Run confirmed tainted",
+                ),
+                ttl_sec: 600,
+                channel: None,
+            })
+            .expect("create approval");
+        let approval_id = approval["approvalId"].as_str().expect("approval id");
+        db.approve_bot_approval_only("bot-del-active", approval_id, "local-human")
+            .expect("approve");
+        let tainted_confirmed = handle_room_delegate_af(
+            "room-del-gate",
+            &json!({
+                "botId": "bot-del-active",
+                "task": "Run confirmed tainted",
+                "ownerConfirmed": true,
+                "approvalId": approval_id,
+                "runId": "run-del-gate",
+                "stepId": "step-del-gate",
+                "policyEpoch": approval["policyEpoch"]
             }),
             &ctx,
         )

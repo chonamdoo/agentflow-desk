@@ -1,3 +1,4 @@
+export const AF_DELEGATION_REQUEST_ID_NAMESPACE = "7c9e6679-7425-40de-944b-e07fc1f90ae7" as const;
 export const CAPABILITIES_SCHEMA = 1 as const;
 export const CAPABILITY_UNAVAILABLE_CODE = "capability_unavailable" as const;
 export const MAX_ATTACHMENTS_PER_MESSAGE = 4 as const;

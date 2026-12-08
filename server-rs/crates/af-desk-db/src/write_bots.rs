@@ -2876,6 +2876,19 @@ impl DeskDb {
         input: ConsumeBotApprovalInput<'_>,
         intent_spec: Option<RecordToolIntentInput<'_>>,
     ) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                Self::consume_bot_approval_on_tx(tx, &input, intent_spec.as_ref(), false)
+            })?
+        })
+    }
+
+    pub(crate) fn consume_bot_approval_on_tx(
+        tx: &Connection,
+        input: &ConsumeBotApprovalInput<'_>,
+        intent_spec: Option<&RecordToolIntentInput<'_>>,
+        require_approved: bool,
+    ) -> Result<Result<Value, DbError>, DbError> {
         if input
             .channel
             .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
@@ -2895,337 +2908,343 @@ impl DeskDb {
         let act_by = input.actor.to_string();
         let now = now_millis();
 
-        if let Some(ref spec) = intent_spec {
+        if require_approved
+            && (rid.is_none() || sid.is_none() || exp_sha.is_none() || exp_epoch.is_none())
+        {
+            return Err(DbError::InvalidInput {
+                code: "approval_binding_incomplete",
+                message: "runId, stepId, payloadSha256 and policyEpoch are all required"
+                    .to_string(),
+            });
+        }
+
+        if let Some(spec) = intent_spec {
             inspect_text_clean(spec.turn_key)?;
             inspect_text_clean(spec.tool_name)?;
         }
 
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                ensure_not_estopped_on_conn(tx)?;
-                struct ExistingApproval {
-                    bot_id: String,
-                    run_id: String,
-                    action_id: String,
-                    action_class: String,
-                    payload_sha256: String,
-                    policy_epoch: i64,
-                    status: String,
-                    channel: Option<String>,
-                }
-                let existing: Option<ExistingApproval> = tx
-                    .query_row(
-                        "SELECT bot_id, run_id, action_id, action_class, payload_sha256, policy_epoch, status, channel \
-                         FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
-                        [&aid],
-                        |r| {
-                            Ok(ExistingApproval {
-                                bot_id: r.get(0)?,
-                                run_id: r.get(1)?,
-                                action_id: r.get(2)?,
-                                action_class: r.get(3)?,
-                                payload_sha256: r.get(4)?,
-                                policy_epoch: r.get(5)?,
-                                status: r.get(6)?,
-                                channel: r.get(7)?,
-                            })
-                        },
-                    )
-                    .optional()?;
-                let Some(ExistingApproval {
-                    bot_id: row_bot_id,
-                    run_id: row_run_id,
-                    action_id: row_action_id,
-                    action_class: row_action_class,
-                    payload_sha256: row_payload_sha,
-                    policy_epoch: row_policy_epoch,
-                    status: row_status,
-                    channel: row_channel,
-                }) = existing
-                else {
-                    return Err(DbError::NotFound {
-                        code: "approval_not_found",
-                        message: format!("Approval {aid} not found"),
-                    });
-                };
-                if !bid_input.is_empty() && row_bot_id != bid_input {
-                    return Err(DbError::Conflict {
-                        code: "approval_bot_mismatch",
-                        message: "Approval does not belong to requested bot".to_string(),
-                    });
-                }
-                let pending_tool: Option<String> = tx
-                    .query_row(
-                        "SELECT tool_name FROM bot_pending_actions WHERE approval_id = ?1 LIMIT 1",
-                        [&aid],
+        ensure_not_estopped_on_conn(tx)?;
+        struct ExistingApproval {
+            bot_id: String,
+            run_id: String,
+            action_id: String,
+            action_class: String,
+            payload_sha256: String,
+            policy_epoch: i64,
+            status: String,
+            channel: Option<String>,
+        }
+        let existing: Option<ExistingApproval> = tx
+            .query_row(
+                "SELECT bot_id, run_id, action_id, action_class, payload_sha256, policy_epoch, status, channel \
+                 FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                [&aid],
+                |r| {
+                    Ok(ExistingApproval {
+                        bot_id: r.get(0)?,
+                        run_id: r.get(1)?,
+                        action_id: r.get(2)?,
+                        action_class: r.get(3)?,
+                        payload_sha256: r.get(4)?,
+                        policy_epoch: r.get(5)?,
+                        status: r.get(6)?,
+                        channel: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(ExistingApproval {
+            bot_id: row_bot_id,
+            run_id: row_run_id,
+            action_id: row_action_id,
+            action_class: row_action_class,
+            payload_sha256: row_payload_sha,
+            policy_epoch: row_policy_epoch,
+            status: row_status,
+            channel: row_channel,
+        }) = existing
+        else {
+            return Err(DbError::NotFound {
+                code: "approval_not_found",
+                message: format!("Approval {aid} not found"),
+            });
+        };
+        if !bid_input.is_empty() && row_bot_id != bid_input {
+            return Err(DbError::Conflict {
+                code: "approval_bot_mismatch",
+                message: "Approval does not belong to requested bot".to_string(),
+            });
+        }
+        let pending_tool: Option<String> = tx
+            .query_row(
+                "SELECT tool_name FROM bot_pending_actions WHERE approval_id = ?1 LIMIT 1",
+                [&aid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let reserved_match = pending_tool
+            .as_deref()
+            .and_then(lookup_reserved_host_tool)
+            .or_else(|| lookup_reserved_host_tool(&row_action_id));
+        if reserved_match.is_some() {
+            let _ = tx.execute(
+                "UPDATE bot_approvals SET status = 'denied', approved_by = ?2 WHERE approval_id = ?1",
+                params![aid, act_by],
+            );
+            let _ = tx.execute(
+                "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?2 WHERE approval_id = ?1",
+                params![aid, now],
+            );
+            return Ok(Err(DbError::Conflict {
+                code: "reserved_tool_not_parkable",
+                message: "Reserved host tools cannot be parked or executed via approvals"
+                    .to_string(),
+            }));
+        }
+        if row_channel
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("email"))
+        {
+            return Err(DbError::Forbidden {
+                code: "email_approval_channel_forbidden",
+                message: "Approvals over email channel are forbidden".to_string(),
+            });
+        }
+        let (bot_state, live_epoch, live_binding_gen): (String, i64, i64) = tx
+            .query_row(
+                "SELECT state, policy_epoch, binding_generation FROM bots WHERE bot_id = ?1 LIMIT 1",
+                [&row_bot_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound {
+                code: "bot_not_found",
+                message: format!("Bot {row_bot_id} not found"),
+            })?;
+        if bot_state != "active" {
+            return Err(DbError::Conflict {
+                code: "bot_not_active",
+                message: format!("Bot {row_bot_id} is not active (state={bot_state})"),
+            });
+        }
+
+        if dec == "deny" {
+            let changed = tx.execute(
+                "UPDATE bot_approvals SET status = 'denied', approved_by = ?2 \
+                 WHERE approval_id = ?1 AND status = 'pending' \
+                 AND policy_epoch = ?3 \
+                 AND (?4 IS NULL OR payload_sha256 = ?4) \
+                 AND (?5 IS NULL OR policy_epoch = ?5)",
+                params![aid, act_by, live_epoch, exp_sha, exp_epoch],
+            )?;
+            if changed != 1 {
+                return Err(DbError::Conflict {
+                    code: "approval_already_consumed",
+                    message: format!(
+                        "Approval {aid} already decided or mismatched (status={row_status})"
+                    ),
+                });
+            }
+            let _ = tx.execute(
+                "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ?2, finished_at = ?2 WHERE run_id = ?1",
+                params![row_run_id, now],
+            );
+            let _ = tx.execute(
+                "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?2 WHERE approval_id = ?1 AND status = 'waiting'",
+                params![aid, now],
+            );
+            append_event_on_conn(
+                tx,
+                None,
+                "bot.approval.denied",
+                &json!({ "approvalId": aid, "botId": row_bot_id, "runId": row_run_id }),
+            )?;
+            return Ok(Ok(json!({
+                "ok": true,
+                "approvalId": aid,
+                "botId": row_bot_id,
+                "runId": row_run_id,
+                "actionId": row_action_id,
+                "status": "denied"
+            })));
+        }
+
+        if live_epoch != row_policy_epoch {
+            return Err(DbError::Conflict {
+                code: "approval_epoch_mismatch",
+                message: format!(
+                    "Approval {aid} epoch {row_policy_epoch} does not match live bot epoch {live_epoch}"
+                ),
+            });
+        }
+
+        let bound_run_id = rid.as_deref().unwrap_or(&row_run_id);
+        let bound_action_id = sid.as_deref().unwrap_or(&row_action_id);
+        let bound_sha = exp_sha.as_deref().unwrap_or(&row_payload_sha);
+        let bound_epoch = exp_epoch.unwrap_or(live_epoch);
+
+        if let Some(spec) = intent_spec {
+            if spec.bot_id != row_bot_id {
+                return Err(DbError::Conflict {
+                    code: "tool_intent_bot_mismatch",
+                    message: "Tool intent botId mismatches approval".to_string(),
+                });
+            }
+            if spec.action_class.as_str() != row_action_class {
+                return Err(DbError::Conflict {
+                    code: "tool_intent_class_mismatch",
+                    message: "Tool intent actionClass mismatches approval".to_string(),
+                });
+            }
+            if spec.payload_sha256 != row_payload_sha {
+                return Err(DbError::Conflict {
+                    code: "tool_intent_payload_mismatch",
+                    message: "Tool intent payloadSha256 mismatches approval".to_string(),
+                });
+            }
+            if spec.policy_epoch != live_epoch || spec.binding_generation != live_binding_gen {
+                return Err(DbError::Conflict {
+                    code: "tool_intent_generation_mismatch",
+                    message: "Tool intent epoch or bindingGeneration is stale".to_string(),
+                });
+            }
+        }
+
+        let pending_action: Option<(String, String)> = tx
+            .query_row(
+                "SELECT tool_name, args_json FROM bot_pending_actions WHERE approval_id = ?1 LIMIT 1",
+                [&aid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((ref pending_tool_name, ref args_json)) = pending_action {
+            let parsed_args: Value =
+                serde_json::from_str(args_json).map_err(|err| DbError::InvalidInput {
+                    code: "invalid_args",
+                    message: format!("Pending action argsJson is invalid JSON: {err}"),
+                })?;
+            validate_tool_args_against_schema(pending_tool_name, &parsed_args, None)?;
+        }
+
+        let changed = tx.execute(
+            "UPDATE bot_approvals \
+             SET status = 'consumed', approved_at = COALESCE(approved_at, ?1), consumed_at = ?1, approved_by = ?2 \
+             WHERE approval_id = ?3 AND bot_id = ?4 AND run_id = ?5 AND action_id = ?6 \
+             AND action_class = ?7 AND payload_sha256 = ?8 AND policy_epoch = ?9 \
+             AND (status = 'approved' OR (?10 = 0 AND status = 'pending')) \
+                 AND consumed_at IS NULL AND expires_at > ?1",
+            params![
+                now,
+                act_by,
+                aid,
+                row_bot_id,
+                bound_run_id,
+                bound_action_id,
+                row_action_class,
+                bound_sha,
+                bound_epoch,
+                i64::from(require_approved)
+            ],
+        )?;
+        if changed != 1 {
+            return Err(DbError::Conflict {
+                code: "approval_already_consumed_or_mismatched",
+                message: format!("Approval {aid} cannot be consumed (status={row_status})"),
+            });
+        }
+
+        let recorded_call_id = if let Some(spec) = intent_spec {
+            Some(insert_tool_intent_on_conn(tx, spec, now)?)
+        } else if let Some(cls) = ActionClass::parse(&row_action_class) {
+            let pending_tool: Option<String> = tx
+                .query_row(
+                    "SELECT tool_name FROM bot_pending_actions WHERE approval_id = ?1 LIMIT 1",
+                    [&aid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let matched_step_id: Option<String> = tx
+                .query_row(
+                    "SELECT step_id FROM bot_run_steps WHERE step_id = ?1 LIMIT 1",
+                    [bound_action_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .or_else(|| {
+                    tx.query_row(
+                        "SELECT step_id FROM bot_run_steps WHERE run_id = ?1 AND input_sha256 = ?2 ORDER BY seq DESC LIMIT 1",
+                        params![bound_run_id, row_payload_sha],
                         |r| r.get(0),
                     )
-                    .optional()?;
-                let reserved_match = pending_tool
-                    .as_deref()
-                    .and_then(lookup_reserved_host_tool)
-                    .or_else(|| lookup_reserved_host_tool(&row_action_id));
-                if reserved_match.is_some() {
-                    let _ = tx.execute(
-                        "UPDATE bot_approvals SET status = 'denied', approved_by = ?2 WHERE approval_id = ?1",
-                        params![aid, act_by],
-                    );
-                    let _ = tx.execute(
-                        "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?2 WHERE approval_id = ?1",
-                        params![aid, now],
-                    );
-                    return Ok(Err(DbError::Conflict {
-                        code: "reserved_tool_not_parkable",
-                        message: "Reserved host tools cannot be parked or executed via approvals"
-                            .to_string(),
-                    }));
-                }
-                if row_channel
-                    .as_deref()
-                    .is_some_and(|c| c.eq_ignore_ascii_case("email"))
-                {
-                    return Err(DbError::Forbidden {
-                        code: "email_approval_channel_forbidden",
-                        message: "Approvals over email channel are forbidden".to_string(),
-                    });
-                }
-                let (bot_state, live_epoch, live_binding_gen): (String, i64, i64) = tx
-                    .query_row(
-                        "SELECT state, policy_epoch, binding_generation FROM bots WHERE bot_id = ?1 LIMIT 1",
-                        [&row_bot_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()?
-                    .ok_or_else(|| DbError::NotFound {
-                        code: "bot_not_found",
-                        message: format!("Bot {row_bot_id} not found"),
-                    })?;
-                if bot_state != "active" {
-                    return Err(DbError::Conflict {
-                        code: "bot_not_active",
-                        message: format!("Bot {row_bot_id} is not active (state={bot_state})"),
-                    });
-                }
-
-                if dec == "deny" {
-                    let changed = tx.execute(
-                        "UPDATE bot_approvals SET status = 'denied', approved_by = ?2 \
-                         WHERE approval_id = ?1 AND status = 'pending' \
-                         AND policy_epoch = ?3 \
-                         AND (?4 IS NULL OR payload_sha256 = ?4) \
-                         AND (?5 IS NULL OR policy_epoch = ?5)",
-                        params![aid, act_by, live_epoch, exp_sha, exp_epoch],
-                    )?;
-                    if changed != 1 {
-                        return Err(DbError::Conflict {
-                            code: "approval_already_consumed",
-                            message: format!(
-                                "Approval {aid} already decided or mismatched (status={row_status})"
-                            ),
-                        });
-                    }
-                    let _ = tx.execute(
-                        "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ?2, finished_at = ?2 WHERE run_id = ?1",
-                        params![row_run_id, now],
-                    );
-                    let _ = tx.execute(
-                        "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?2 WHERE approval_id = ?1 AND status = 'waiting'",
-                        params![aid, now],
-                    );
-                    append_event_on_conn(
-                        tx,
-                        None,
-                        "bot.approval.denied",
-                        &json!({ "approvalId": aid, "botId": row_bot_id, "runId": row_run_id }),
-                    )?;
-                    return Ok(Ok(json!({
-                        "ok": true,
-                        "approvalId": aid,
-                        "botId": row_bot_id,
-                        "runId": row_run_id,
-                        "actionId": row_action_id,
-                        "status": "denied"
-                    })));
-                }
-
-                if live_epoch != row_policy_epoch {
-                    return Err(DbError::Conflict {
-                        code: "approval_epoch_mismatch",
-                        message: format!(
-                            "Approval {aid} epoch {row_policy_epoch} does not match live bot epoch {live_epoch}"
-                        ),
-                    });
-                }
-
-                let bound_run_id = rid.as_deref().unwrap_or(&row_run_id);
-                let bound_action_id = sid.as_deref().unwrap_or(&row_action_id);
-                let bound_sha = exp_sha.as_deref().unwrap_or(&row_payload_sha);
-                let bound_epoch = exp_epoch.unwrap_or(live_epoch);
-
-                if let Some(ref spec) = intent_spec {
-                    if spec.bot_id != row_bot_id {
-                        return Err(DbError::Conflict {
-                            code: "tool_intent_bot_mismatch",
-                            message: "Tool intent botId mismatches approval".to_string(),
-                        });
-                    }
-                    if spec.action_class.as_str() != row_action_class {
-                        return Err(DbError::Conflict {
-                            code: "tool_intent_class_mismatch",
-                            message: "Tool intent actionClass mismatches approval".to_string(),
-                        });
-                    }
-                    if spec.payload_sha256 != row_payload_sha {
-                        return Err(DbError::Conflict {
-                            code: "tool_intent_payload_mismatch",
-                            message: "Tool intent payloadSha256 mismatches approval".to_string(),
-                        });
-                    }
-                    if spec.policy_epoch != live_epoch || spec.binding_generation != live_binding_gen {
-                        return Err(DbError::Conflict {
-                            code: "tool_intent_generation_mismatch",
-                            message: "Tool intent epoch or bindingGeneration is stale".to_string(),
-                        });
-                    }
-                }
-
-                let pending_action: Option<(String, String)> = tx
-                    .query_row(
-                        "SELECT tool_name, args_json FROM bot_pending_actions WHERE approval_id = ?1 LIMIT 1",
-                        [&aid],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                if let Some((ref pending_tool_name, ref args_json)) = pending_action {
-                    let parsed_args: Value =
-                        serde_json::from_str(args_json).map_err(|err| DbError::InvalidInput {
-                            code: "invalid_args",
-                            message: format!("Pending action argsJson is invalid JSON: {err}"),
-                        })?;
-                    validate_tool_args_against_schema(pending_tool_name, &parsed_args, None)?;
-                }
-
-                let changed = tx.execute(
-                    "UPDATE bot_approvals \
-                     SET status = 'consumed', approved_at = COALESCE(approved_at, ?1), consumed_at = ?1, approved_by = ?2 \
-                     WHERE approval_id = ?3 AND bot_id = ?4 AND run_id = ?5 AND action_id = ?6 \
-                     AND action_class = ?7 AND payload_sha256 = ?8 AND policy_epoch = ?9 \
-                     AND status IN ('pending', 'approved') AND consumed_at IS NULL AND expires_at > ?1",
-                    params![
-                        now,
-                        act_by,
-                        aid,
-                        row_bot_id,
-                        bound_run_id,
-                        bound_action_id,
-                        row_action_class,
-                        bound_sha,
-                        bound_epoch
-                    ],
-                )?;
-                if changed != 1 {
-                    return Err(DbError::Conflict {
-                        code: "approval_already_consumed_or_mismatched",
-                        message: format!(
-                            "Approval {aid} cannot be consumed (status={row_status})"
-                        ),
-                    });
-                }
-
-                let recorded_call_id = if let Some(ref spec) = intent_spec {
-                    Some(insert_tool_intent_on_conn(tx, spec, now)?)
-                } else if let Some(cls) = ActionClass::parse(&row_action_class) {
-                    let pending_tool: Option<String> = tx
-                        .query_row(
-                            "SELECT tool_name FROM bot_pending_actions WHERE approval_id = ?1 LIMIT 1",
-                            [&aid],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    let matched_step_id: Option<String> = tx
-                        .query_row(
-                            "SELECT step_id FROM bot_run_steps WHERE step_id = ?1 LIMIT 1",
-                            [bound_action_id],
-                            |r| r.get(0),
-                        )
-                        .optional()?
-                        .or_else(|| {
-                            tx.query_row(
-                                "SELECT step_id FROM bot_run_steps WHERE run_id = ?1 AND input_sha256 = ?2 ORDER BY seq DESC LIMIT 1",
-                                params![bound_run_id, row_payload_sha],
-                                |r| r.get(0),
-                            )
-                            .optional()
-                            .ok()
-                            .flatten()
-                        });
-                    if matched_step_id.is_some() || !is_side_effect_action_class(cls) {
-                        let tool_name = pending_tool.unwrap_or_else(|| row_action_id.clone());
-                        let schema_sha = sha256_lower_hex(tool_name.as_bytes());
-                        let turn_key = format!("apr:{aid}");
-                        let cid = insert_tool_intent_on_conn(
-                            tx,
-                            &RecordToolIntentInput {
-                                call_id: None,
-                                bot_id: &row_bot_id,
-                                turn_key: &turn_key,
-                                slot: 0,
-                                step_id: matched_step_id.as_deref(),
-                                tool_name: &tool_name,
-                                action_class: cls,
-                                route: ToolRoute::Host,
-                                schema_sha256: &schema_sha,
-                                payload_sha256: &row_payload_sha,
-                                policy_epoch: live_epoch,
-                                binding_generation: live_binding_gen,
-                            },
-                            now,
-                        )?;
-                        Some(cid)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                let _ = tx.execute(
-                    "UPDATE bot_pending_actions SET status = 'executed', updated_at = ?2 WHERE approval_id = ?1 AND status = 'waiting'",
-                    params![aid, now],
-                );
-                let _ = tx.execute(
-                    "UPDATE bot_runs SET state = 'RUNNING', updated_at = ?2 WHERE run_id = ?1 AND state = 'WAITING_APPROVAL'",
-                    params![row_run_id, now],
-                );
-                let seq = append_event_on_conn(
+                    .optional()
+                    .ok()
+                    .flatten()
+                });
+            if matched_step_id.is_some() || !is_side_effect_action_class(cls) {
+                let tool_name = pending_tool.unwrap_or_else(|| row_action_id.clone());
+                let schema_sha = sha256_lower_hex(tool_name.as_bytes());
+                let turn_key = format!("apr:{aid}");
+                let cid = insert_tool_intent_on_conn(
                     tx,
-                    None,
-                    "bot.approval.consumed",
-                    &json!({
-                        "approvalId": aid,
-                        "botId": row_bot_id,
-                        "runId": row_run_id,
-                        "actionId": row_action_id,
-                        "callId": recorded_call_id
-                    }),
+                    &RecordToolIntentInput {
+                        call_id: None,
+                        bot_id: &row_bot_id,
+                        turn_key: &turn_key,
+                        slot: 0,
+                        step_id: matched_step_id.as_deref(),
+                        tool_name: &tool_name,
+                        action_class: cls,
+                        route: ToolRoute::Host,
+                        schema_sha256: &schema_sha,
+                        payload_sha256: &row_payload_sha,
+                        policy_epoch: live_epoch,
+                        binding_generation: live_binding_gen,
+                    },
+                    now,
                 )?;
-                Ok(Ok(json!({
-                    "ok": true,
-                    "seq": seq,
-                    "approvalId": aid,
-                    "botId": row_bot_id,
-                    "runId": row_run_id,
-                    "actionId": row_action_id,
-                    "actionClass": row_action_class,
-                    "payloadSha256": row_payload_sha,
-                    "policyEpoch": live_epoch,
-                    "bindingGeneration": live_binding_gen,
-                    "callId": recorded_call_id,
-                    "status": "consumed",
-                    "consumedAt": now
-                })))
-            })?
-        })
+                Some(cid)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let _ = tx.execute(
+            "UPDATE bot_pending_actions SET status = 'executed', updated_at = ?2 WHERE approval_id = ?1 AND status = 'waiting'",
+            params![aid, now],
+        );
+        let _ = tx.execute(
+            "UPDATE bot_runs SET state = 'RUNNING', updated_at = ?2 WHERE run_id = ?1 AND state = 'WAITING_APPROVAL'",
+            params![row_run_id, now],
+        );
+        let seq = append_event_on_conn(
+            tx,
+            None,
+            "bot.approval.consumed",
+            &json!({
+                "approvalId": aid,
+                "botId": row_bot_id,
+                "runId": row_run_id,
+                "actionId": row_action_id,
+                "callId": recorded_call_id
+            }),
+        )?;
+        Ok(Ok(json!({
+            "ok": true,
+            "seq": seq,
+            "approvalId": aid,
+            "botId": row_bot_id,
+            "runId": row_run_id,
+            "actionId": row_action_id,
+            "actionClass": row_action_class,
+            "payloadSha256": row_payload_sha,
+            "policyEpoch": live_epoch,
+            "bindingGeneration": live_binding_gen,
+            "callId": recorded_call_id,
+            "status": "consumed",
+            "consumedAt": now
+        })))
     }
 
     pub fn approve_bot_approval_only(
@@ -7208,6 +7227,29 @@ impl DeskDb {
                     }
                     DecisionEffect::Ask => {
                         ensure_not_estopped_on_conn(tx)?;
+                        let payload_sha = if eff_class == ActionClass::AfDelegate {
+                            let arg = |key: &str| {
+                                input
+                                    .args
+                                    .get(key)
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                            };
+                            match (arg("repoId"), arg("task")) {
+                                (Some(repo_id), Some(task)) => {
+                                    crate::af_delegations::af_delegate_payload_sha256(repo_id, task)
+                                }
+                                _ => {
+                                    return Err(DbError::InvalidInput {
+                                        code: "invalid_args",
+                                        message: "af_delegate approvals require args.repoId and args.task"
+                                            .to_string(),
+                                    });
+                                }
+                            }
+                        } else {
+                            payload_sha
+                        };
                         let step_id = ensure_tool_step_on_conn(
                             tx,
                             EnsureToolStepSpec {

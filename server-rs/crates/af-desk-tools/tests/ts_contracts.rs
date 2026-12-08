@@ -448,3 +448,23 @@ fn symlinks_and_broken_symlinks_are_rejected_fail_closed() {
     assert!(write_contracts(&seeded, &files).is_err());
     assert!(check_contracts(&seeded, &files).is_err());
 }
+
+#[test]
+fn delegation_request_id_namespace_matches_the_contracts_package() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .expect("repo root")
+        .to_path_buf();
+    let schemas = fs::read_to_string(root.join("app/packages/contracts/src/bots/schemas.ts"))
+        .expect("read contracts schemas");
+    let declared = schemas
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("export const AF_DELEGATION_REQUEST_ID_NAMESPACE = \"")
+                .and_then(|rest| rest.split('"').next())
+        })
+        .expect("namespace declared in contracts package");
+    assert_eq!(declared, af_protocol::AF_DELEGATION_REQUEST_ID_NAMESPACE);
+}
