@@ -36,3 +36,21 @@ panic = "unwind"
 
 [profile.release.package.af-desk-server]
 opt-level = "z"
+
+[profile.release.package.af-desk-db]
+opt-level = "z"
+
+[profile.release.package.af-factory-core]
+opt-level = "z"
+
+[profile.release.package.af-skills-mcp]
+opt-level = "z"
+
+[profile.release.package.af-skills-sync]
+opt-level = "z"
+
+[profile.release.package.af-vault]
+opt-level = "z"
+
+[profile.release.package.af-shadow-verifier]
+opt-level = "z"

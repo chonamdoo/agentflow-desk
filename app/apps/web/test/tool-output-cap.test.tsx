@@ -270,3 +270,55 @@ describe("a loaded output of a running command", () => {
     expect(screen.getByText("newer tail")).toBeTruthy();
   });
 });
+
+describe("inline tool-call error display without expanding raw logs", () => {
+  it("renders inline error summary directly on collapsed failed ToolRow and hides duplicate on expand", () => {
+    const failedCmd: WorkEntry = {
+      id: "cmd-fail",
+      kind: "tool_call",
+      toolKind: "command",
+      status: "failed",
+      toolName: "Bash",
+      command: "cargo test",
+      exitCode: 101,
+      output: {
+        text: "Compiling demo v0.1.0\nerror[E0425]: cannot find value `missing`\n",
+        truncated: false,
+      },
+    };
+    renderWithClient(<ToolRow sessionId="s1" entry={failedCmd} />);
+    const inlineErr = screen.getByTestId("tool-call-error-inline");
+    expect(inlineErr.textContent).toBe("error[E0425]: cannot find value `missing`");
+    expect(screen.getByText("exit 101")).toBeTruthy();
+    expect(screen.queryByText(/Compiling demo/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(screen.queryByTestId("tool-call-error-inline")).toBeNull();
+    expect(screen.getByText(/Compiling demo/)).toBeTruthy();
+  });
+
+  it("renders inline error summary for a failed step inside a collapsed WorkGroup", () => {
+    const readOk: WorkEntry = {
+      id: "r1",
+      kind: "tool_call",
+      toolKind: "file_read",
+      status: "completed",
+      toolName: "Read",
+      path: "src/index.ts",
+    };
+    const mcpFailed: WorkEntry = {
+      id: "m-fail",
+      kind: "tool_call",
+      toolKind: "mcp",
+      status: "failed",
+      toolName: "mcp__docs__fetch",
+      server: "docs",
+      tool: "fetch",
+      error: { code: "timeout", message: "Upstream request timed out" },
+    };
+    renderWithClient(<WorkGroup sessionId="s1" entries={[readOk, mcpFailed]} live={false} />);
+    expect(screen.getByText("1 failed")).toBeTruthy();
+    const inlineErr = screen.getByTestId("tool-call-error-inline");
+    expect(inlineErr.textContent).toBe("timeout: Upstream request timed out");
+  });
+});

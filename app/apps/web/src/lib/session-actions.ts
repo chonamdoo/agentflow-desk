@@ -12,10 +12,9 @@ import { toast } from "sonner";
 import { useUiStore } from "@/stores/ui";
 import { useClient } from "./api";
 import { copyWithFeedback, notifyCopyFailed } from "./copy";
-import { saveMarkdown } from "./download";
+import { saveJson, saveMarkdown } from "./download";
 import { platform } from "./platform";
 import { snapshotKey, useProject, useSnapshotData } from "./queries";
-import { withArchivedSession } from "./snapshot-reducer";
 import {
   canReview,
   canStop,
@@ -25,6 +24,7 @@ import {
   useHandoffBlocked,
   useReviewBlocked,
 } from "./session-availability";
+import { withArchivedSession } from "./snapshot-reducer";
 
 export {
   canReview,
@@ -190,7 +190,7 @@ export function useForkSession(session: Session) {
 }
 
 /** The second line under Copy and Download as Markdown: the export hides secrets (§13). */
-export const MARKDOWN_HINT = "Secrets redacted";
+export const EXPORT_HINT = "Secrets redacted";
 
 /**
  * What you can do to a session from its row menu, the thread header's ⋯ menu or the command
@@ -277,22 +277,47 @@ export function useSessionActions(session: Session) {
     },
     onError,
   });
-  // Share the transcript (§13): the server writes the Markdown, every thread included.
-  const exportMarkdown = useMutation({
-    mutationFn: async (how: "copy" | "download") => {
+  const exportTranscript = useMutation({
+    mutationFn: async ({
+      format,
+      how,
+    }: {
+      format: "markdown" | "json";
+      how: "copy" | "download";
+    }) => {
       const file = await client.exportSession(session.id);
+      if (format === "json") {
+        const jsonFileName =
+          file.jsonFileName ??
+          (file.fileName.endsWith(".md")
+            ? `${file.fileName.slice(0, -3)}.json`
+            : `${file.fileName}.json`);
+        const jsonPayload = file.json ?? {
+          schemaVersion: 1,
+          sessionId: session.id,
+          title: session.title ?? session.purpose,
+          markdown: file.markdown,
+        };
+        const jsonText = JSON.stringify(jsonPayload, null, 2);
+        if (how === "download") {
+          saveJson(jsonFileName, jsonText);
+          return { format, how, fileName: jsonFileName, copied: false };
+        }
+        const copied = await platform.writeClipboard(jsonText);
+        if (!copied) notifyCopyFailed();
+        return { format, how, fileName: jsonFileName, copied };
+      }
       if (how === "download") {
         saveMarkdown(file.fileName, file.markdown);
-        return { how, fileName: file.fileName, copied: false };
+        return { format, how, fileName: file.fileName, copied: false };
       }
-      // Fetched first, so the click's gesture may have expired; a failed copy says so itself.
       const copied = await platform.writeClipboard(file.markdown);
       if (!copied) notifyCopyFailed();
-      return { how, fileName: file.fileName, copied };
+      return { format, how, fileName: file.fileName, copied };
     },
-    onSuccess: ({ how, fileName, copied }) => {
+    onSuccess: ({ format, how, fileName, copied }) => {
       if (how === "download") toast.success(`Downloaded ${fileName}`);
-      else if (copied) toast.success("Copied as Markdown");
+      else if (copied) toast.success(format === "json" ? "Copied as JSON" : "Copied as Markdown");
     },
     onError: (error) => toast.error("Couldn't export the session", { description: message(error) }),
   });
@@ -314,9 +339,11 @@ export function useSessionActions(session: Session) {
       await copyWithFeedback(sessionLink(session.id), "Link copied");
     },
     /** Copy the transcript as Markdown, to paste into an issue, a PR or a write-up. */
-    copyMarkdown: () => exportMarkdown.mutate("copy"),
+    copyMarkdown: () => exportTranscript.mutate({ format: "markdown", how: "copy" }),
     /** Download the transcript as a `.md` file. */
-    downloadMarkdown: () => exportMarkdown.mutate("download"),
+    downloadMarkdown: () => exportTranscript.mutate({ format: "markdown", how: "download" }),
+    copyJson: () => exportTranscript.mutate({ format: "json", how: "copy" }),
+    downloadJson: () => exportTranscript.mutate({ format: "json", how: "download" }),
     canMakeAutomation: canMakeAutomation(session),
     /** Open the New automation editor prefilled from this session; nothing is saved yet. */
     makeAutomation: () => {

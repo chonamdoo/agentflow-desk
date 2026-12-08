@@ -268,6 +268,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.branchCopied": "브랜치 이름이 복사되었습니다",
   "thread.copyMarkdown": "Markdown으로 복사",
   "thread.downloadMarkdown": "Markdown으로 다운로드",
+  "thread.copyJson": "JSON으로 복사",
+  "thread.downloadJson": "JSON으로 다운로드",
   "thread.sessionDetails": "세션 세부 정보",
   "thread.forkSession": "세션 포크",
   "thread.forkHint": "새 워크트리에서 다른 접근 방식 시도",

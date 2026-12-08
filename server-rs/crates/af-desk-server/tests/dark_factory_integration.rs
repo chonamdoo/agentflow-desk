@@ -2382,6 +2382,50 @@ async fn factory_scorecard_aggregates_events_14d_git_reverts_and_interventions()
     assert_eq!(unk_sc["revertScan"]["available"], false);
     assert_eq!(unk_sc["revertScan"]["reason"], "merge_timestamp_unknown");
     assert_eq!(unk_sc["metrics"]["revert_rate_14d"], Value::Null);
+    let sc_stages = unk_sc["stageDurations"]
+        .as_array()
+        .expect("scorecard stageDurations array");
+    assert!(!sc_stages.is_empty());
+    assert!(
+        sc_stages
+            .iter()
+            .any(|s| s["stage"] == "building" && s["itemCount"].as_i64().unwrap_or(0) >= 1),
+        "unexpected scorecard stageDurations: {sc_stages:?}"
+    );
+
+    let (item_st, item_detail) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{unk_pid}/factory/items/{}", ur.id),
+        None,
+    )
+    .await;
+    assert_eq!(item_st, StatusCode::OK);
+    let item_stages = item_detail["stageDurations"]
+        .as_array()
+        .expect("item stageDurations array");
+    assert!(
+        item_stages
+            .iter()
+            .any(|s| s["stage"] == "queued" && s["durationMs"] == 10_000)
+    );
+    assert!(
+        item_stages
+            .iter()
+            .any(|s| s["stage"] == "building" && s["durationMs"] == 20_000)
+    );
+    assert!(
+        item_stages
+            .iter()
+            .any(|s| s["stage"] == "verifying" && s["durationMs"] == 30_000)
+    );
+    assert!(
+        item_stages
+            .iter()
+            .any(|s| s["stage"] == "ready" && s["durationMs"] == 10_000)
+    );
+    assert_eq!(item_detail["totalDurationMs"], 70_000);
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
