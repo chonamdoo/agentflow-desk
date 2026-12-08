@@ -7,7 +7,7 @@
 - **관련 ADR**: [`ADR-0001`](0001-coding-and-design-principles.md), [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0008`](0008-design-system-ssot-and-shared-components.md), [`ADR-0014`](0014-declarative-architecture-ci-and-self-improvement-rules.md), [`ADR-0015`](0015-prompt-cache-and-context.md), [`ADR-0016`](0016-pm-readonly-briefing-mcp-and-codemode-experiments.md), [`ADR-0017`](0017-ops-hardening-cache-hygiene-and-eval-boundaries.md), [`ADR-0022`](0022-context-compaction-multisession-and-efficiency-gates.md), [`ADR-0023`](0023-large-codebase-context-scoping-and-harness-boundaries.md), [`ADR-0024`](0024-scoped-bot-workspace-write.md), [`ADR-0025`](0025-room-reply-target-and-af-delegation.md), [`ADR-0027`](0027-desk-capability-flags-and-fail-closed-gate.md)
 - **관련 문서**: `design/SPEC/CONTRACTS.md`, `design/SPEC/IMPLEMENTER-GUIDE.md`, `REVIEW.md`, `design/SPEC/notes/review-gate-rust-fable52.md`(이하 "리뷰 게이트 노트"), `design/model/README.md`, `design/SPEC/notes/adr-0033-implementation-plan.md`(이하 "구현 계획")
 - **입력**: 발표 "Agent Shapes: From Long-Horizon to Open-Ended"(Yacine Mahdid)의 주장 41건을 출처와 대조한 1단계 근거 문서(세션 산출물 `agent-shapes-evidence.md`, 저장소 밖). 이 ADR에서 `A-#n`은 그 문서의 주장-근거 표 n행, `B §n`은 격차·위협 절, `C 행 n`은 실패 분류 표 n행이다.
-- **리뷰 이력**: 1라운드(차단 3, 주요 5, 경미 2)에서 도입이던 D2·D3을 보류로 내렸고, D1을 줄였고, D5와 H4를 더했고, H1·H3을 다시 썼다. 2라운드(주요 2, 경미 2)에서 D5의 범위와 집행 자리를 고치고 H5를 더했고, D1의 입력과 분류를 계약의 출력 모양에 맞췄고, D4의 기준 커밋 서술을 바로잡았다. 3라운드(승인, 경미 2)에서 저장소 안에서 확인되는 사실을 `[미확인]`에서 빼고 D1의 수집 조건에 `intent_pending`을 더했다(`REVIEW.md` 상한 3라운드로 종료). 2026-12-08 개정이 바꾼 것: §4.1의 문맥 효율 지표, §4.5의 재개 조건 4번과 둘째 모양, P2의 재개 후보, H4의 후속 결정(AGY), 낡은 사실 정정, 새 기준 커밋에 맞춘 줄 번호. 개정 리뷰 1라운드(두 리뷰어, 차단 0)에서 다음을 고쳤다: H4 후속의 코드 서술(검사는 표지가 아니라 이름으로 분기하고, 봇 턴에서 검사가 도는 자리가 여섯이다), D1의 입력(`af-events/1`과 `af-cost/1`에 맞춤)과 문맥 급감의 정의, P2 후보의 선결 조건, 문맥 지표의 표본 관문. 개정은 재리뷰 대기 중이다.
+- **리뷰 이력**: 1라운드(차단 3, 주요 5, 경미 2)에서 도입이던 D2·D3을 보류로 내렸고, D1을 줄였고, D5와 H4를 더했고, H1·H3을 다시 썼다. 2라운드(주요 2, 경미 2)에서 D5의 범위와 집행 자리를 고치고 H5를 더했고, D1의 입력과 분류를 계약의 출력 모양에 맞췄고, D4의 기준 커밋 서술을 바로잡았다. 3라운드(승인, 경미 2)에서 저장소 안에서 확인되는 사실을 `[미확인]`에서 빼고 D1의 수집 조건에 `intent_pending`을 더했다(`REVIEW.md` 상한 3라운드로 종료). 2026-12-08 개정이 바꾼 것: §4.1의 문맥 효율 지표, §4.5의 재개 조건 4번과 둘째 모양, P2의 재개 후보, H4의 후속 결정(AGY), 낡은 사실 정정, 새 기준 커밋에 맞춘 줄 번호. 개정 리뷰 1라운드(두 리뷰어, 차단 0)에서 다음을 고쳤다: H4 후속의 코드 서술(검사는 표지가 아니라 이름으로 분기하고, 봇 턴에서 검사가 도는 자리가 여섯이다), D1의 입력(`af-events/1`과 `af-cost/1`에 맞춤)과 문맥 급감의 정의, P2 후보의 선결 조건, 문맥 지표의 표본 관문. 같은 날 사람 결정 둘을 더 반영했다. 사람 중단 비율은 측정 불가로 낸다(§4.1). 위임 제출을 estop 시점에 묶는다(§5 H1). 개정은 재리뷰 대기 중이다.
 
 **결정 한 줄:** 발표의 패턴은 가설 목록으로만 다룬다. 출처가 논문 측정이고 인용 수치가 출처와 일치하며 우리 데이터의 실패나 구체적 위협 경로에 대응하는 것만 후보로 올린다. 실패 표본이 run 1건이라 발표에서 온 후보는 차단 장치로 넣지 않고, 측정 장치 둘(D1, D4)만 관찰용으로 도입한다. 격차 조사에서 드러난 기존 계약 위반 하나(D5, 봇 쓰기 범위)는 발표 근거나 표본 수와 무관하게, 호스트가 집행을 확인할 수 있는 범위에서 고친다. 계약과 부딪히는 항목 다섯은 2026-12-08에 사람이 정했다. H1, H2, H3, H5는 (가), H4는 (나)이며 후속 의무를 §5.6에 적었다. 같은 날 H4의 후속으로, 읽기 전용 턴은 읽기 전용 집행을 알린 프로바이더에만 주기로 정했다. 저장소 트리의 AGY 봇 턴은 이유를 보이고 거절한다.
 
@@ -109,13 +109,13 @@
 
 **무엇을 하는가.** `af-desk-tools`에 입출력이 파일뿐인 집계 명령 하나를 둔다. 집계기는 `af`를 실행하지 않고 `ledger.jsonl`과 Desk DB를 열지 않고 서버를 부르지 않는다(`IMPLEMENTER-GUIDE.md:56,63`, `CONTRACTS.md:1350`). 입력은 사람이 터미널에서 낸 `af` 읽기 출력 넷이다. 문맥 효율 지표에는 사람이 저장한 사용량 CSV 하나가 더 든다. run 단위 명령에는 `--project <id>`를 붙여 어느 디렉터리에서 떠도 같은 바이트가 나오게 한다(`CONTRACTS.md:1300`).
 
-입력 표의 이벤트 줄과 비용 줄은 사람 결정으로 다시 썼다(2026-12-08, 구현 조각 WP-8의 리뷰 뒤 세 안 가운데 고름). 첫 개정문까지 이 표는 이벤트에서 `run.aborted`의 `cause`·`via`, `run.blocked.reason`, `attempt.reserved.cause`, `cost.call.kind`를 읽는다고 적었다. 읽을 수 없는 값이다. `--watch --events`가 내는 것은 원장 레코드가 아니라 `af-events/1` 줄이고, 그 속성은 id·열거값·seq의 닫힌 집합이라 payload의 값이 없다(`af:crates/af-cli/src/events.rs:8,82-130`).
+입력 표의 이벤트 줄과 비용 줄은 사람 결정으로 다시 썼다(2026-12-08, 구현 조각 WP-8의 리뷰 뒤 세 안 가운데 고름). 첫 개정문까지 이 표는 이벤트에서 `run.aborted`의 `cause`·`via`, `run.blocked.reason`, `attempt.reserved.cause`, `cost.call.kind`를 읽는다고 적었다. 읽을 수 없는 값이다. `--watch --events`가 내는 것은 원장 레코드가 아니라 `af-events/1` 줄이고, 그 속성은 id·열거값·seq의 닫힌 집합이라 payload의 값이 없다(`af:crates/af-cli/src/events.rs:8,82-130`). 그 결정은 `run.aborted`를 적은 행위자의 종류를 사람 중단의 대리값으로 쓰기로 했었다. 그 대리값이 성립하지 않아 같은 날 다시 정했다(아래의 "사람 중단 비율은 측정 불가다").
 
 | 입력 | 쓰는 값 | 주의 |
 |---|---|---|
 | `af status --all --board` | `projects[].board` 아래의 `runs[]`(run·`desired`·`card_state`), `requests[]`(`state`·`refused`), `prs[]`(`run`·`merged`) | 받는 모양은 `--all`의 것 하나다(`CONTRACTS.md:1031`, 안쪽 객체는 `:249-263`). `requests[]`는 genesis가 없는 요청이다(`:260-261`, `:1140`). run 분모에 넣지 않고 따로 센다. `pr.opened`·`pr.merged`는 제어 원장의 레코드라(`:104-111`) run 이벤트에 나오지 않는다. 병합 여부는 `prs[].merged`로 읽는다(`:262`) |
 | `af status --project <id> --run <run> --summary` | `.summary.observed[]`의 `gate`·`outcome`(`CONTRACTS.md:1245`, `af:crates/af-cli/src/summary.rs:178-187`), `.summary.verify` | 끝 상태 run에만. D4가 등록된 뒤에야 `observed[]`에 값이 있다 |
-| `af status --project <id> --run <run> --watch --events` | 줄마다 셋만 읽는다: `name`(레코드 종류), `attributes["agent_flow.seq"]`, `attributes["agent_flow.actor.kind"]`. `name`으로 `run.aborted`·`run.done`·`evidence.review` 줄이 있는지를 본다 | 출력은 `af-events/1`이다(`af:crates/af-cli/src/events.rs:17,122-130`). **끝 상태이고 `intent_pending`이 `false`인 run에만 부른다.** 끝 상태는 `desired`가 `aborted` 또는 `done`이다(`CONTRACTS.md:197,1022`). `:789`는 종결된 run만 밀린 이벤트를 내고 바로 종료 코드 0으로 끝난다고 정한다. 중단 표지만 있고 원장 기록을 기다리는 run은 `desired`가 이미 `aborted`지만(`:131`) 원장에 끝 레코드가 없다(`:138`의 `intent_pending`, `card_state`는 `ABORTING`, `:760`). 읽기 명령은 승격하지 않으므로 이런 run에서는 watch가 끝나지 않는다. `intent_pending`은 board의 `runs[]`에 있다(`:250,1173`). 1,000건 상한에 걸리면 `--after-seq`로 이어 받는다(`:789,1365`). 집계기는 run마다 seq가 끊김 없이 이어지는지 확인한다 |
+| `af status --project <id> --run <run> --watch --events` | 줄마다 둘만 읽는다: `name`(레코드 종류), `attributes["agent_flow.seq"]`. `name`으로 `run.aborted`·`run.done`·`evidence.review` 줄이 있는지를 본다. 행위자 종류(`attributes["agent_flow.actor.kind"]`)는 읽지 않는다(아래) | 출력은 `af-events/1`이다(`af:crates/af-cli/src/events.rs:17,122-130`). **끝 상태이고 `intent_pending`이 `false`인 run에만 부른다.** 끝 상태는 `desired`가 `aborted` 또는 `done`이다(`CONTRACTS.md:197,1022`). `:789`는 종결된 run만 밀린 이벤트를 내고 바로 종료 코드 0으로 끝난다고 정한다. 중단 표지만 있고 원장 기록을 기다리는 run은 `desired`가 이미 `aborted`지만(`:131`) 원장에 끝 레코드가 없다(`:138`의 `intent_pending`, `card_state`는 `ABORTING`, `:760`). 읽기 명령은 승격하지 않으므로 이런 run에서는 watch가 끝나지 않는다. `intent_pending`은 board의 `runs[]`에 있다(`:250,1173`). 1,000건 상한에 걸리면 `--after-seq`로 이어 받는다(`:789,1365`). 집계기는 run마다 seq가 끊김 없이 이어지는지 확인한다 |
 | `af cost --run <run>`(`--project <id>`를 함께 준다) | `calls[].kind`. 값은 `worker`, `reviewer`, `router`, `host` 가운데 하나다 | 형식은 `af-cost/1`이다(`CONTRACTS.md:726`, `af:crates/af-cli/src/cost.rs:479-480`, 값의 집합은 `af:crates/af-core/src/record.rs:2257-2262`). Desk 밖 워커 비율에만 쓴다. 끝 상태 run에만 부른다 |
 | 사용량 CSV. 사람이 `GET /api/usage/export.csv`의 응답을 파일로 저장한다(2026-12-08 개정에서 더함) | `threadId`, `inputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `turnKind`, `lastContextTokens`, `peakContextTokens`, `prefixSha256`, `idleGapMs`, `ts` | 문맥 효율 지표에만 쓴다. 라우트는 `af-desk-server/src/features/read_api/usage.rs:67-104`, 머리줄은 `af-desk-db/src/read.rs:1852`다. 머리줄이 기대와 다르면 그 표를 "입력 불완전"으로 내고 종료 코드를 0이 아니게 한다. 저장할 때 `from`과 `to`를 명시한다(아래). CSV에는 run id가 없다 |
 
@@ -125,14 +125,14 @@
 |---|---|---|---|
 | 1 | 진행 중 | `desired`가 `aborted`도 `done`도 아니거나, `intent_pending`이 `true`다(중단 대기). board의 `card_state`별로 나눠 적는다(`ABORTING`, `BLOCKED`, `NEEDS_YOU`, `PAUSED`, `WORKING`, `IDLE` 등) | — (분모에서 뺌) |
 | 2 | 입력 불완전 | 끝 상태 run인데 이벤트 파일이 없거나 seq가 이어지지 않음 | — (분모에서 빼고 따로 셈) |
-| 3 | 중단 | `desired == aborted`. 이벤트의 `run.aborted` 줄에서 actor kind로 나눈다: `human`이면 "사람 중단(대리값)", 그 밖이면 "그 밖의 중단". `run.aborted` 줄이 없으면 "중단(레코드 없음)"이다. 원장이 손상돼 `aborted.json`만 남은 run은 `run.aborted` 레코드 없이도 `desired`가 `aborted`다(`CONTRACTS.md:129,135,520`) | 사람 중단은 실패 유형이 아님. 그 밖의 중단은 기타 |
+| 3 | 중단 | `desired == aborted`. 더 나누지 않는다. 사람 중단과 보류 중단은 이 입력으로 가를 수 없다(아래). 원장이 손상돼 `aborted.json`만 남은 run은 `run.aborted` 레코드 없이도 `desired`가 `aborted`다(`CONTRACTS.md:129,135,520`). 그런 run은 이벤트 파일이 온전하면 이 분류에, 아니면 분류 2에 든다 | 가르지 못한다. 사람 중단은 실패 유형이 아니고 보류 중단은 기타인데, 이 분류는 둘을 합쳐 센다 |
 | 4 | 규칙 위반 잔존 | `desired == done`이고 `.summary.observed[]`에 `outcome`이 `fail`인 게이트가 하나라도 있음 | 숨은 규칙 |
 | 5 | 미검증 병합 | `desired == done`, `prs[]`에 그 run의 `merged: true`, 이벤트에 `name`이 `evidence.review`인 줄이 없음 | 미검증 |
 | 6 | 완료 | `desired == done` | — |
 
 끝 상태 run은 3–6 가운데 하나에 반드시 든다(`desired`가 `aborted`면 3, `done`이면 4–6). 이전 판은 사람의 `authorized_by`가 있는 `run.aborted`만 중단으로 받아, 보류 승격으로 끝난 run이 "진행 중"으로 떨어져 분모에서 빠졌다. `pr.merged`는 병합된 head가 `run.done`의 sha일 때만 적힌다(`CONTRACTS.md:1052-1053`). 그래서 `prs[]`에 `merged: true`인 run은 계약상 `desired == done`이다(`:130`). 집계기는 이것을 가정하지 않고, 어긋난 run이 나오면 분류 1에 두고 따로 센다. 이전 판이 속성으로 함께 내겠다고 한 `run.blocked.reason`과 `attempt.reserved.cause`의 분포는 내지 않는다. `af-events/1`에 그 값이 없다.
 
-**사람 중단은 대리값이다(사람 결정, 2026-12-08).** 계약이 사람 중단과 보류 중단을 가르는 값은 `run.aborted`의 `cause`다(`user`와 `hold`, `CONTRACTS.md:84,93,1075`). `af-events/1`은 그 값을 내지 않는다. 그래서 `run.aborted`를 적은 행위자의 종류로 대신 본다. actor kind는 여덟 값 가운데 하나다(`af:crates/af-core/src/record.rs:60-71`). 위험은 행위자와 원인이 어긋나는 경우다. 사람이 명령으로 보류 중단을 내면 사람 중단으로 세진다. 사람의 중단을 호스트 세션이나 컨트롤러가 대신 적는 경로가 있다면 그 밖의 중단으로 세진다 `[추정: 어느 경로가 어떤 actor kind로 적는지는 확인하지 않았다]`. 보고서는 이 줄에 "대리값"이라고 적는다. 다시 여는 조건: 정확한 구분이 필요해지면 `af` 저장소에서 `af-events/1`에 `cause`와 `via`를 열거값으로 더하고, 그 뒤 분류 3을 `cause`로 되돌린다. Desk가 원장을 읽어 메우지 않는다.
+**사람 중단 비율은 측정 불가다(사람 결정, 2026-12-08, WP-8 2라운드 리뷰 뒤).** 계약이 사람 중단과 보류 중단을 가르는 값은 `run.aborted`의 `cause`다(`user`와 `hold`, `CONTRACTS.md:84,93,1075`). `af-events/1`은 그 값을 내지 않는다. 같은 날의 앞선 결정은 `run.aborted`를 적은 행위자의 종류(`attributes["agent_flow.actor.kind"]`)를 대리값으로 쓰기로 했다. 그 대리값은 성립하지 않는다. `af`는 `run.aborted`를 늘 행위자 종류 `controller`로 적는다. 명령으로 중단할 때도(`af:crates/af-cli/src/lifecycle.rs:4179-4200`, 행위자는 `:4186`), 중단 표지를 승격할 때도(`af:crates/af-cli/src/scope.rs:3449-3469`, 행위자는 `:3455`) 같다. `af` 저장소의 운영 코드에서 `run.aborted` 레코드를 만드는 자리는 이 둘만 찾았다. 사람과 보류의 구분은 payload의 `cause`와 `authorized_by`에만 있고, `af-events/1`은 payload를 내지 않는다. 그래서 대리값으로 세면 사람 중단이 늘 0으로 나온다. 결정은 둘이다. 보고서는 사람 중단 비율을 `-`(측정 불가)로 낸다. 분류 3을 사람과 그 밖으로 나누지 않는다. 다시 여는 조건: `af-events/1`이 `cause`를 열거값으로 내게 되면 분류 3을 `cause`로 나누고 비율을 낸다. Desk가 원장을 읽어 메우지 않는다.
 
 "긴 작업"과 "조기 포기"는 `af` 읽기 출력만으로 셀 수 없다. 첫 판은 `cost.call.status == incomplete`를 긴 작업의 대리값으로 썼지만 뺐다. 그 값은 호출이 끝나지 않았다는 것만 말하고, 로컬 run에서는 사람 중단과 겹친다(§1.1). 두 유형은 워커 실행 흔적이 결과에 이어진 뒤(P13) 정의한다.
 
@@ -162,7 +162,7 @@ CSV는 따옴표를 처리해 읽는다. 내보내기는 쉼표·따옴표·개�
 
 | 안 | 영향 범위 | 장점 | 단점 |
 |---|---|---|---|
-| **(가) 파일만 받는 집계기(`af` 읽기 출력과 저장한 사용량 CSV) `[채택]`** | `af-desk-tools`의 새 bin 1개와 시험 자료. 새 의존 0개. JSON은 이미 있는 `serde_json`으로 읽고(`af-desk-tools/Cargo.toml:34-47`) CSV는 손으로 쓴 처리기로 읽는다 | 저장·계약·판정이 그대로다. 지워도 동작이 같다 | 실패 원인은 이벤트의 레코드 종류와 행위자 종류까지만 보인다. payload의 값과 워커가 무엇을 했는지는 보지 못한다 |
+| **(가) 파일만 받는 집계기(`af` 읽기 출력과 저장한 사용량 CSV) `[채택]`** | `af-desk-tools`의 새 bin 1개와 시험 자료. 새 의존 0개. JSON은 이미 있는 `serde_json`으로 읽고(`af-desk-tools/Cargo.toml:34-47`) CSV는 손으로 쓴 처리기로 읽는다 | 저장·계약·판정이 그대로다. 지워도 동작이 같다 | 실패 원인은 이벤트의 레코드 종류까지만 보인다. payload의 값(중단의 원인 포함)과 워커가 무엇을 했는지는 보지 못한다 |
 | (나) Desk 세션 결속까지 함께(이전 판의 D1-b) | `af-desk-db` 쓰기 경로, 워커를 띄우는 `af-desk-server` 경로, 집계기의 SQLite 의존 | turn·토큰·오류 코드가 (run, attempt)에 이어진다 | 값을 채울 경로가 `server-rs`에 없다(§1.1). `turns`·`usage_ledger`·`items`에는 attempt 열이 없어 한 세션이 attempt 둘을 거치면 가를 수 없다. 로컬 run은 호스트 세션이 워커라 결속 대상이 아니다 |
 
 (가)만 넣는다. (나)는 P13으로 보류한다.
@@ -171,7 +171,7 @@ CSV는 따옴표를 처리해 읽는다. 내보내기는 쉼표·따옴표·개�
 
 **장점(관측 근거).** 지금은 run의 끝 상태 분포를 내는 반복 가능한 명령이 없다. §1.1의 수치는 이번에 `jq`로 원장을 직접 읽어 낸 것이고, 그 방법은 구현 코드에 금지돼 있다(`CONTRACTS.md:1350`).
 
-**단점(관측 근거).** 결함을 하나도 줄이지 않는다. 사람이 입력 넷을 떠 줘야 하고, 문맥 효율 지표까지 내려면 사용량 CSV도 떠 줘야 한다. 사람 중단과 보류 중단의 구분은 대리값이다. 로컬 run 1건처럼 호스트 세션이 워커인 run은 끝 상태만 보이고 그 안은 보이지 않는다(H2). 문맥 효율 지표는 run에 이어지지 않는다.
+**단점(관측 근거).** 결함을 하나도 줄이지 않는다. 사람이 입력 넷을 떠 줘야 하고, 문맥 효율 지표까지 내려면 사용량 CSV도 떠 줘야 한다. 사람 중단과 보류 중단을 가르지 못해 사람 중단 비율을 내지 못한다. 로컬 run 1건처럼 호스트 세션이 워커인 run은 끝 상태만 보이고 그 안은 보이지 않는다(H2). 문맥 효율 지표는 run에 이어지지 않는다.
 
 **Class.** 보고 전용 도구이고 수명은 Class B다. `af-desk-tools`는 지워도 런타임이 그대로인 크레이트다(ADR-0017 §5 제거 이음새 표, `:201`). 이전 판의 "Class A" 표기는 틀렸다. 판정·권한·원장에 닿지 않으므로 `AFDESK_B_OFF=1` 분기가 필요 없다(런타임에 연결되지 않는 오프라인 명령이다).
 
@@ -184,7 +184,7 @@ CSV는 따옴표를 처리해 읽는다. 내보내기는 쉼표·따옴표·개�
 | 지표 | 정의 | 기준값 |
 |---|---|---|
 | 완료 비율 | 끝 상태 run(분류 3–6) 중 분류 6 | 0/1 |
-| 사람 중단 비율(대리값) | 끝 상태 run 중 분류 3이고 `run.aborted`의 actor kind가 `human` | 원장의 `cause`로 센 값은 1/1이었다(`via: command`). actor kind로는 아직 세지 않았다 |
+| 사람 중단 비율 | 측정 불가. 보고서에 `-`로 낸다. `af-events/1`이 `cause`를 내게 되면 "끝 상태 run 중 분류 3이고 `cause`가 `user`"로 센다 | 원장의 `cause`를 직접 읽어 센 값은 1/1이었다(`via: command`). 집계기로는 낼 수 없다 |
 | Desk 밖 워커 비율 | 끝 상태 run 중 `af cost --run`의 `calls[]`가 한 건 이상이고 `kind`가 전부 `host`인 run. `calls[]`가 빈 run은 따로 센다 | 1/1(원장의 `cost.call.kind`를 직접 읽은 값. `af cost` 출력으로는 아직 세지 않음) |
 | 미검증 병합 수 | 분류 5 | 0 (제어 원장에 `pr.merged` 0건) |
 | 시작 거부 수 | `requests[]`에서 `refused`가 있는 요청. run 분모와 분리 | `start.cancelled` 6 / `start.requested` 7(제어 원장 직접 집계. `requests[]` 출력으로는 아직 세지 않음) |
@@ -406,6 +406,7 @@ H5가 (가), H4가 (나)로 정해져 2번과 3번은 "cwd가 저장소 트리�
 | (나) §26.2를 구현 수준으로 내리고 상태 이름을 바꾼다(`DONE_VERIFIED`를 쓰지 않는다) | `CONTRACTS.md` §26.2 전체, `af_delegations` 상태 값, 화면 문구 | 지금 상태를 정직하게 드러낸다. 구현이 작다 | 계약이 약해진다. 조건 2의 비계약 필드 의존과 `origin` 형식은 이 길에서도 고쳐야 한다 |
 
 - **사람 결정: (가), 2026-12-08.** §26.2를 `server-rs`에 계약대로 구현한다. 설계 담당 의견도 (가)였다. 위임 엔드포인트가 살아 있으므로 표본 수(`af_delegations` 0행)와 무관하게 진행한다. 구현이 끝나기 전까지는 위임 완료 표시를 "검증됨"으로 읽지 않는다.
+- **후속 결정(사람, 2026-12-08): 제출을 estop 시점에 묶는다.** 승인 CAS 때의 `estop_epoch`와 `af start`를 부르는 때의 `estop_epoch`가 다르면 제출하지 않고 사유 `estop`으로 실패 처리한다. 사람이 이 조건을 `CONTRACTS.md:1362`에 더하는 것을 승인했다. 계약 문구는 구현 계획의 WP-10이 고친다. 이 ADR은 계약을 고치지 않았다. `estop_epoch`는 이미 있는 값이다(`af-desk-db/src/write_bots.rs:228`, `CONTRACTS.md:1377`). 승인과 제출 사이에 긴급 정지가 걸렸으면 그 승인으로 run을 시작하지 않는다는 뜻이다. 의무는 §5.6 H1의 7번이다.
 - **모델 의무.** 위임 종결은 승인 CAS, 멱등 제출, 세 조건의 논리곱, estop·취소 경합이 얽힌 Class A 상태 기계다. ADR-0002 §2.4의 Lane 1은 형식 모델을 강제한다(`:47`). 이전 판은 `IMPLEMENTER-GUIDE.md:167`의 예외를 끌어 "시험으로 대신한다"고 적었는데, 그 예외는 모델로 나타낼 수 없는 종류(문서 불일치, 기준 코드와의 어긋남)에만 해당한다. 위임 FSM은 나타낼 수 있다. (가)를 택하면 **코드보다 먼저** `design/model/src/bin/`에 위임 종결 모델을 새로 둔다(제안 이름 `delegation_model.rs`. 지금은 없다). 변이: 조건 하나를 빼고 완료, `run.done` 해시 없는 완료, 승인 재사용, estop 뒤 제출. 설계에서 반례 0, 변이마다 반례를 본 뒤에 구현한다.
 
 ### H2. 원장·호출 로그 쪽 결합 키
@@ -508,6 +509,7 @@ H5가 (가), H4가 (나)로 정해져 2번과 3번은 "cwd가 저장소 트리�
 4. §5 H1 표의 일곱 줄을 구현한다: `--project`와 `project.id`·`.summary.sha`·`.summary.verify` 확인, `--watch --events`의 `run.done` 줄 원문 해시(`--after-seq` 이어 받기 포함), 변조 판정과 `tamperVerdictSha256`, 영수증 8필드와 `af_run` 산출물 봉인, `origin` 형식, 결정적 `--request-id`와 `stepId` 형식, `bot_approvals` 소비 결속. 줄마다 "끄면 실패" 시험을 둔다. 2026-12-08 개정 시점에 `origin` 형식과 `stepId`의 글자 형식은 이미 일치한다. `--request-id`는 UUIDv5로 바꾸는 것에 더해, `stepId`와 봇 run 키를 request-id보다 먼저 정하도록 만드는 순서를 바꿔야 한다(§5 H1 표).
 5. 변조 판정은 삭제된 테스트 파일을 직접 봐야 한다. `af-adr-lint`는 삭제 파일의 내용 규칙을 건너뛰므로(`af-adr-lint/src/rules.rs:31-33`) 그대로 재사용할 수 없다.
 6. Desk는 `af`의 읽기 동사만 부른다. 원장 파일을 열지 않는다. 유료 모델 호출 시험을 쓰지 않는다.
+7. 제출을 estop 시점에 묶는다(사람 승인, 2026-12-08. §5 H1의 후속 결정). 승인 CAS 때 읽은 `estop_epoch`를 제출까지 들고 가서 `af start`를 부르기 직전의 값과 견준다. 다르면 `af start`를 부르지 않고 사유 `estop`으로 실패 처리한다. 계약 문구(`CONTRACTS.md:1362`)는 구현 계획의 WP-10에서 고친다. 2번의 모델에서는 변이 "estop 뒤 제출"이 이 조건을 본다. 시험: 승인과 제출 사이에 `estop_epoch`가 오른 경우 `af start`가 불리지 않는가. 비교를 끄면 실패해야 한다.
 
 **H2 (가) — 결합 키를 바꾸지 않는다.**
 
@@ -553,7 +555,7 @@ H5가 (가), H4가 (나)로 정해져 2번과 3번은 "cwd가 저장소 트리�
 
 | 대상 | 방법 | 끄면 실패 |
 |---|---|---|
-| D1 집계기 | 합성한 `af` 읽기 출력 넷(board, summary, events, cost)을 입력으로 기대 보고서와 바이트 비교. 사례: 완료 run, 사람이 중단한 run(`run.aborted`의 actor kind가 `human`), 사람이 아닌 행위자가 중단한 run, `desired == aborted`인데 `intent_pending == true`인 run(이벤트 파일 없이 "진행 중"으로 가야 한다), `run.blocked` 뒤 `takeover`를 거친 run, 호스트 세션 run(`calls[].kind`가 전부 `host`), 비용 호출이 0건인 run, 1,000건을 넘어 `--after-seq`로 이어 받은 run, seq가 빠진 run, `prs[]`에 `merged: true`인데 `evidence.review`가 없는 run, 관찰 게이트 하나가 `fail`인 run, 끝나지 않은 `BLOCKED` run, 거부된 시작 요청, 프로젝트가 둘인 board | 분류 순서를 바꾸면 중단 사례가 다른 줄로 간다. actor kind 읽기를 끄면 사람 중단이 0이 된다. `intent_pending` 검사를 끄면 중단 대기 run이 "입력 불완전"으로 간다. seq 검사를 끄면 빠진 run이 분모에 들어간다. `requests[]` 분리를 끄면 run 분모가 늘어난다. `prs[]` 읽기를 끄면 미검증 병합이 0이 된다. `observed[]` 읽기를 끄면 규칙 위반 잔존이 0이 된다. `af cost` 읽기를 끄면 Desk 밖 워커 비율을 내지 못한다 |
+| D1 집계기 | 합성한 `af` 읽기 출력 넷(board, summary, events, cost)을 입력으로 기대 보고서와 바이트 비교. 사례: 완료 run, 명령으로 중단된 run과 보류 승격으로 중단된 run(둘 다 분류 3 하나에 들고 사람 중단 비율은 `-`로 나와야 한다), `desired == aborted`인데 `intent_pending == true`인 run(이벤트 파일 없이 "진행 중"으로 가야 한다), `run.blocked` 뒤 `takeover`를 거친 run, 호스트 세션 run(`calls[].kind`가 전부 `host`), 비용 호출이 0건인 run, 1,000건을 넘어 `--after-seq`로 이어 받은 run, seq가 빠진 run, `prs[]`에 `merged: true`인데 `evidence.review`가 없는 run, 관찰 게이트 하나가 `fail`인 run, 끝나지 않은 `BLOCKED` run, 거부된 시작 요청, 프로젝트가 둘인 board | 분류 순서를 바꾸면 중단 사례가 다른 줄로 간다. 사람 중단 비율을 행위자 종류로 세게 바꾸면 `-`가 아닌 값이 나와 실패한다. `intent_pending` 검사를 끄면 중단 대기 run이 "입력 불완전"으로 간다. seq 검사를 끄면 빠진 run이 분모에 들어간다. `requests[]` 분리를 끄면 run 분모가 늘어난다. `prs[]` 읽기를 끄면 미검증 병합이 0이 된다. `observed[]` 읽기를 끄면 규칙 위반 잔존이 0이 된다. `af cost` 읽기를 끄면 Desk 밖 워커 비율을 내지 못한다 |
 | D1 문맥 효율 지표 | 합성한 사용량 CSV를 입력으로 기대 표와 바이트 비교. 사례: 급감이 없는 스레드, 급감이 두 번 난 스레드, 정확히 65%로 내려간 줄(급감), 앞 값이 10,000보다 작은 감소(급감 아님), `lastContextTokens`가 0인 줄이 섞인 스레드, 모든 줄이 0인 스레드, 프리픽스가 바뀐 스레드, 유휴 간격이 구간 경계에 걸친 줄, 줄이 섞여 들어온 두 스레드, 따옴표로 감싼 셀이 있는 줄, 머리줄이 다른 CSV | 캐시 적중 비율의 분모에서 `cacheWriteTokens`를 빼면 기대값이 달라진다. 급감 기준을 끄면 급감이 0이 된다. 0인 줄을 빼는 것을 끄면 0으로 내려간 줄이 급감으로 세진다. 앞 값 하한을 끄면 작은 문맥의 감소가 급감으로 세진다. 스레드를 가리지 않고 이웃을 잡으면 급감이 늘어난다. 따옴표 처리를 끄면 열이 밀린다. 머리줄 검사를 끄면 다른 CSV가 통과한다 |
 | D4 등록 | 등록 전: 새 checkout에서 게이트 명령의 콜드 실행 시간과 `<target_ref>`가 풀리는지를 사람이 run 하나로 확인. 등록 후: 끝난 run의 `af status --project <id> --run <run> --summary`에서 `observed[]` 집계. 게이트를 다시 돌린 값은 쓰지 않는다 | 해당 없음(설정 변경) |
 | D5 경로 규칙(AGY) | `agy_acp.rs`의 실제 판정 함수에 경로 5종 × 맥락 2를 넣는 단위 시험. cwd 안의 보통 파일과 격리 작업 공간 쓰기가 그대로 허용되는지 함께 확인 | 제외를 끄면 열 사례의 쓰기가 허용으로 바뀐다 |
@@ -608,5 +610,5 @@ run 단위 관문은 D1의 run 쪽 지표와 D4에 쓴다.
 - 리뷰 게이트 노트의 E6–E46 수치(재계산하지 않음), main CI red의 실패 stage 분포.
 - 발표 영상의 발표일, 슬라이드 이미지 안에만 있을 수 있는 수치, 인용 논문의 동료 심사 여부(1단계 근거 문서 A §6).
 - 2026-12-08 개정에서 다시 읽지 않은 것: §1.1의 런타임 값(run 원장, 제어 원장, Desk DB 집계, `kit.json`)과 §5 H4 표의 로컬 사용량. 첫 판이 읽은 값 그대로다.
-- `af` 쪽 출력 모양은 `af` 저장소의 `main@7860e265`에서 읽었다(2026-12-08): `af-events/1`의 속성 집합, `af-cost/1`의 `calls[].kind`, `.summary.observed[]`. 이 저장소의 kit에 고정된 `af` 판이 같은 출력을 내는지는 확인하지 않았다. §1.1의 사람 중단 1건에서 `run.aborted`의 actor kind가 무엇인지도 읽지 않았다.
+- `af` 쪽 사실은 `af` 저장소의 `main@7860e265`에서 읽었다(2026-12-08): `af-events/1`의 속성 집합, `af-cost/1`의 `calls[].kind`, `.summary.observed[]`, `run.aborted`를 `controller`로 적는 두 자리. 이 저장소의 kit에 고정된 `af` 판이 같은지는 확인하지 않았다. 실제 원장의 `run.aborted` 줄로 행위자 종류를 확인하지도 않았다.
 - 사용량 화면이나 다른 라우트가 §4.1의 문맥 효율 지표와 같은 값을 이미 내는지. 보지 않았다.
