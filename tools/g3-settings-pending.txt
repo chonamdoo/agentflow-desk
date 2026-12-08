@@ -1,4 +1,0 @@
-G3-001	version	no_runtime_consumer_or_behavior_test
-G3-002	theme	no_persisted_behavior_change_test
-G3-003	locale	no_persisted_behavior_change_test
-G3-005	projects	no_runtime_consumer_or_behavior_test

@@ -1,10 +1,11 @@
 use af_desk_db::{
     ProjectionReader,
-    settings::{read_disabled_providers, try_read_settings_json},
+    settings::{read_disabled_providers, read_ui_locale, try_read_settings_json},
 };
 use bytes::Bytes;
 use chrono::Utc;
 use http::StatusCode;
+use http::header::{CONTENT_LANGUAGE, HeaderValue};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
@@ -114,6 +115,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 let disabled = read_disabled_providers(&data_dir);
                 let provider_descriptors = all_provider_dtos(&disabled);
 
+                let locale = read_ui_locale(&settings);
                 let mut body = json!({
                     "seq": seq,
                     "serverVersion": version,
@@ -146,12 +148,16 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         obj.insert("afInboxVersion".to_string(), version);
                     }
                 }
-                Ok(body)
+                Ok((body, locale))
             })
             .await;
             Some(match res {
-                Ok(payload) => {
-                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                Ok((payload, locale)) => {
+                    let mut resp =
+                        json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp);
+                    resp.headers_mut()
+                        .insert(CONTENT_LANGUAGE, HeaderValue::from_static(locale));
+                    resp
                 }
                 Err(err) => db_error_response(err, ctx),
             })
@@ -182,7 +188,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         }
         "/settings" => Some(match try_read_settings_json(ctx.data_dir) {
             Ok(settings) => {
-                json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
+                let locale = read_ui_locale(&settings);
+                let mut resp =
+                    json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp);
+                resp.headers_mut()
+                    .insert(CONTENT_LANGUAGE, HeaderValue::from_static(locale));
+                resp
             }
             Err(err) => db_error_response(err, ctx),
         }),
