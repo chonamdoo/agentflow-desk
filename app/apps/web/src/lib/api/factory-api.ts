@@ -425,17 +425,12 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
       return parsed;
     }
   };
-  const fetchFactoryStatus = async (
-    method: "GET" | "POST",
-    path: string,
-    id: string,
-  ): Promise<FactoryStatus> => {
-    const raw = method === "GET" ? await get<unknown>(path) : await post<unknown>(path, {});
+  const adaptFactoryStatus = async (id: string, raw: unknown): Promise<FactoryStatus> => {
     const { status, adapted } = parseFactoryStatus(raw);
     return adapted ? enrichFromSnapshot(id, status) : status;
   };
   return {
-    status: (id) => fetchFactoryStatus("GET", `${p(id)}/factory`, id),
+    status: async (id) => adaptFactoryStatus(id, await get<unknown>(`${p(id)}/factory`)),
     item: (id, itemId) =>
       get(`${p(id)}/factory/items/${enc(itemId)}`, (v) => FactoryItemResponse.parse(v)),
     scorecard: (id, days) =>
@@ -472,8 +467,9 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
       const legacy = FactoryLoop.safeParse(ack);
       return legacy.success ? legacy.data : parseProjectSwitch(ack, id, false);
     },
-    tick: (id) => fetchFactoryStatus("POST", `${p(id)}/factory/tick`, id),
-    runScout: (id) => fetchFactoryStatus("POST", `${p(id)}/factory/scout`, id),
+    tick: async (id) => adaptFactoryStatus(id, await post<unknown>(`${p(id)}/factory/tick`, {})),
+    runScout: async (id) =>
+      adaptFactoryStatus(id, await post<unknown>(`${p(id)}/factory/scout`, {})),
     digest: (id) => post(`${p(id)}/factory/digest`, {}, (v) => FactoryDigest.parse(v)),
     admit: (id, req) => post(`${p(id)}/factory/admit`, req, item),
     setType: (id, req) => post(`${p(id)}/factory/set-type`, req, item),

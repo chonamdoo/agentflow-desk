@@ -21,16 +21,9 @@ gpui POST /api/updates/install | unguarded_capability:app.self_update
 gpui POST /api/updates/restart | unguarded_capability:app.self_update
 gpui POST /api/updates/rollback | unguarded_capability:app.self_update
 web GET /api/oncall/repro-runs | unguarded_capability:oncall.repro
-web GET /api/projects/{param}/factory/scout | unrouted_404
-web GET /api/projects/{param}/factory/tick | unrouted_404
 web POST /api/bots/{param}/onboarding/first-chat/accept | unguarded_capability:bots.onboarding
 web POST /api/oncall/repro-plan | unguarded_capability:oncall.repro
 web POST /api/oncall/repro-runs/{param}/decision | unguarded_capability:oncall.repro
-web POST /api/projects/{param}/factory | unrouted_404
-web POST /api/projects/{param}/factory/items/{param}/follow-ups/dismiss | unguarded_capability:factory.follow_ups
-web POST /api/projects/{param}/factory/items/{param}/follow-ups/file | unguarded_capability:factory.follow_ups
-web POST /api/projects/{param}/factory/items/{param}/spot-check/file-issue | unguarded_capability:factory.follow_ups
-web POST /api/projects/{param}/factory/set-type | unguarded_capability:factory.set_type
 web POST /api/updates/install | unguarded_capability:app.self_update
 web POST /api/updates/restart | unguarded_capability:app.self_update
 web POST /api/updates/rollback | unguarded_capability:app.self_update

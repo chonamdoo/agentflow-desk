@@ -1,13 +1,13 @@
 use super::{
     Capability, Row, Verb, automations_power_gate, available, disabled, missing_dependency,
-    not_built, oncall_repro, qa_headless_browser, qa_ios_simulator_input, qa_mobile_tooling, route,
+    oncall_repro, qa_headless_browser, qa_ios_simulator_input, qa_mobile_tooling, route,
 };
 
 pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::FactorySetType,
         routes: &[route(Verb::Post, "/api/projects/*/factory/set-type")],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::FactoryFollowUps,
@@ -18,7 +18,7 @@ pub(super) const ROWS: &[Row] = &[
                 "/api/projects/*/factory/items/*/spot-check/file-issue",
             ),
         ],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::ImagesRemoteFetch,

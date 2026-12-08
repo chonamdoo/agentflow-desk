@@ -1,0 +1,594 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_db::DeskDb;
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TOKEN: &str = "factory-followups-set-type-token-0123456789abcdef";
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn unique_temp_dir(label: &str) -> (PathBuf, TempDirGuard) {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "af-factory-fup-{label}-{}-{}-{nanos}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    (dir.clone(), TempDirGuard(dir))
+}
+
+fn write_fake_gh(dir: &Path, log_file: &Path) -> PathBuf {
+    let path = dir.join("fake-gh");
+    let script = format!(
+        r#"#!/bin/sh
+echo "$@" >> "{}"
+case "$1 $2" in
+  "issue create")
+    case "$*" in
+      *"FAIL_GH_TRIGGER"*)
+        echo "simulated gh rate limit" >&2
+        exit 1
+        ;;
+      *"Spot-check follow-up"*)
+        printf 'https://github.com/acme/demo/issues/402\n'
+        exit 0
+        ;;
+    esac
+    printf 'https://github.com/acme/demo/issues/401\n'
+    exit 0
+    ;;
+esac
+echo "unexpected args: $@" >&2
+exit 1
+"#,
+        log_file.display()
+    );
+    fs::write(&path, script).expect("write fake gh");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake gh");
+    path
+}
+
+fn spawn_test_server(root: &Path, gh_bin: &Path) -> (u16, PathBuf, ChildGuard) {
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let home_dir = root.join("home");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_dir).expect("lock dir");
+    fs::create_dir_all(&home_dir).expect("home dir");
+    let tok_file = root.join("install-token");
+    fs::write(&tok_file, format!("{TOKEN}\n")).expect("token file");
+    fs::set_permissions(&tok_file, fs::Permissions::from_mode(0o600)).expect("chmod token");
+    let migrations_dir = af_desk_db::test_support::migrations_dir();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+    cmd.args([
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--token-file",
+        tok_file.to_str().expect("tok utf8"),
+        "--lock-home",
+        lock_dir.to_str().expect("lock utf8"),
+        "--data-dir",
+        data_dir.to_str().expect("data utf8"),
+        "--migrations-dir",
+        migrations_dir.to_str().expect("mig utf8"),
+    ])
+    .env("AFDESK_TEST_GH_BIN", gh_bin)
+    .env("AFDESK_TOKEN", TOKEN)
+    .env("AFDESK_VAULT_KEY", "test-vault-secret-not-for-gh")
+    .env("AFDESK_HOME", root)
+    .env("AF_DESK_HOME", root)
+    .env("HOME", &home_dir)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit());
+    let mut child = cmd.spawn().expect("spawn af-desk-server");
+    let stdout = child.stdout.take().expect("capture stdout");
+    let guard = ChildGuard(Some(child));
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).expect("read ready line");
+    assert!(n > 0, "server exited before ready");
+    let ready: Value = serde_json::from_str(line.trim()).expect("parse ready");
+    let port = ready["port"].as_u64().expect("port") as u16;
+    (port, data_dir, guard)
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = body
+        .map(|v| serde_json::to_vec(&v).expect("json"))
+        .unwrap_or_default();
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Full::new(bytes::Bytes::from(payload)))
+        .expect("req");
+    let resp = sender.send_request(req).await.expect("send");
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+fn setup_repo_dir(root: &Path, name: &str, remote_slug: Option<&str>) -> PathBuf {
+    let dir = root.join(name);
+    if let Some(slug) = remote_slug {
+        fs::create_dir_all(dir.join(".git")).expect("mkdir .git");
+        fs::write(
+            dir.join(".git/config"),
+            format!("[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = git@github.com:{slug}.git\n"),
+        )
+        .expect("write git config");
+    } else {
+        fs::create_dir_all(&dir).expect("mkdir local dir");
+    }
+    dir
+}
+
+#[tokio::test]
+async fn set_type_updates_unstarted_items_and_rejects_started_or_invalid() {
+    let (root, _dir_guard) = unique_temp_dir("set-type");
+    let log_file = root.join("gh.log");
+    let fake_gh = write_fake_gh(&root, &log_file);
+    let (port, data_dir, _srv) = spawn_test_server(&root, &fake_gh);
+
+    let (st, snap) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK, "{snap}");
+    assert_eq!(
+        snap["capabilities"]["items"]["factory.set_type"]["state"],
+        "available"
+    );
+    assert_eq!(
+        snap["capabilities"]["items"]["factory.follow_ups"]["state"],
+        "available"
+    );
+
+    let repo_dir = setup_repo_dir(&root, "repo-demo", Some("acme/demo"));
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "Demo",
+            "path": repo_dir.to_str().expect("utf8")
+        }))
+        .expect("create project");
+
+    db.upsert_factory_item(
+        &proj.id,
+        Some("cand-1"),
+        "candidate",
+        "issue:acme/demo#10",
+        &json!({ "id": "cand-1", "title": "Update docs", "type": "bug" }),
+    )
+    .expect("seed candidate");
+    db.upsert_factory_item(
+        &proj.id,
+        Some("back-1"),
+        "backlog",
+        "issue:acme/demo#11",
+        &json!({ "id": "back-1", "title": "Add button", "type": "bug" }),
+    )
+    .expect("seed backlog");
+    db.upsert_factory_item(
+        &proj.id,
+        Some("build-1"),
+        "building",
+        "issue:acme/demo#12",
+        &json!({ "id": "build-1", "title": "In flight", "type": "bug" }),
+    )
+    .expect("seed building");
+
+    let (st, updated) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{}/factory/set-type", proj.id),
+        Some(json!({ "itemId": "cand-1", "type": "docs", "reason": "docs-only update" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{updated}");
+    assert_eq!(updated["stage"], "candidate");
+    assert_eq!(updated["item"]["type"], "docs");
+    assert_eq!(updated["item"]["work_type"], "docs");
+    assert_eq!(updated["item"]["classification"]["type"], "docs");
+    assert_eq!(updated["item"]["classification"]["by"], "user");
+    assert_eq!(
+        updated["item"]["classification"]["rationale"],
+        "docs-only update"
+    );
+
+    let (st, persisted) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{}/factory/items/cand-1", proj.id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{persisted}");
+    assert_eq!(persisted["item"]["type"], "docs");
+
+    let (st, back_res) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{}/factory/set-type", proj.id),
+        Some(json!({ "itemId": "back-1", "type": "feature" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{back_res}");
+    assert_eq!(back_res["item"]["type"], "feature");
+
+    let (st, started_err) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{}/factory/set-type", proj.id),
+        Some(json!({ "itemId": "build-1", "type": "docs" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{started_err}");
+    assert_eq!(started_err["error"]["code"], "item_already_started");
+
+    let (st, bad_type) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{}/factory/set-type", proj.id),
+        Some(json!({ "itemId": "cand-1", "type": "epic" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_type}");
+    assert_eq!(bad_type["error"]["code"], "invalid_work_type");
+
+    let (st, missing_item) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{}/factory/set-type", proj.id),
+        Some(json!({ "itemId": "does-not-exist", "type": "docs" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{missing_item}");
+    assert_eq!(missing_item["error"]["code"], "item_not_found");
+
+    let too_long = "a".repeat(501);
+    let (st, long_err) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{}/factory/set-type", proj.id),
+        Some(json!({ "itemId": "cand-1", "type": "docs", "reason": too_long })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{long_err}");
+    assert_eq!(long_err["error"]["code"], "invalid_request");
+}
+
+#[tokio::test]
+async fn follow_ups_file_dismiss_and_spot_check_file_issue_e2e() {
+    let (root, _dir_guard) = unique_temp_dir("follow-ups");
+    let log_file = root.join("gh.log");
+    let fake_gh = write_fake_gh(&root, &log_file);
+    let (port, data_dir, _srv) = spawn_test_server(&root, &fake_gh);
+
+    let repo_dir = setup_repo_dir(&root, "repo-demo", Some("acme/demo"));
+    let local_dir = setup_repo_dir(&root, "repo-local", None);
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "Demo",
+            "path": repo_dir.to_str().expect("utf8")
+        }))
+        .expect("create project");
+    let (local_proj, _) = db
+        .create_project(&json!({
+            "name": "Local",
+            "path": local_dir.to_str().expect("utf8")
+        }))
+        .expect("create local project");
+
+    db.upsert_factory_item(
+        &proj.id,
+        Some("merged-1"),
+        "merged",
+        "issue:acme/demo#50",
+        &json!({
+            "id": "merged-1",
+            "title": "Harden retry path",
+            "pr": { "number": 77, "url": "https://github.com/acme/demo/pull/77" },
+            "followUps": [
+                {
+                    "title": "Add jitter to retry backoff",
+                    "severity": "medium",
+                    "area": "server",
+                    "issue": null,
+                    "heldAt": "2026-12-08T00:00:00Z"
+                },
+                {
+                    "title": "Rename helper variable",
+                    "severity": "low",
+                    "area": "web",
+                    "issue": null,
+                    "heldAt": "2026-12-08T00:00:00Z"
+                },
+                {
+                    "title": "FAIL_GH_TRIGGER transient error",
+                    "severity": "high",
+                    "issue": null
+                }
+            ],
+            "spotCheck": {
+                "state": "problem",
+                "note": "Missing bounds check on retry",
+                "issue": null,
+                "checkedAt": "2026-12-08T00:05:00Z"
+            }
+        }),
+    )
+    .expect("seed merged-1");
+
+    db.upsert_factory_item(
+        &proj.id,
+        Some("merged-ok"),
+        "merged",
+        "issue:acme/demo#51",
+        &json!({
+            "id": "merged-ok",
+            "title": "Clean PR",
+            "spotCheck": {
+                "state": "looks_good",
+                "note": "LGTM",
+                "checkedAt": "2026-12-08T00:05:00Z"
+            }
+        }),
+    )
+    .expect("seed merged-ok");
+
+    db.upsert_factory_item(
+        &proj.id,
+        Some("spot-gh-fail"),
+        "merged",
+        "issue:acme/demo#52",
+        &json!({
+            "id": "spot-gh-fail",
+            "title": "Transient GH fail PR",
+            "spotCheck": {
+                "state": "problem",
+                "note": "FAIL_GH_TRIGGER note",
+                "issue": null
+            }
+        }),
+    )
+    .expect("seed spot-gh-fail");
+
+    db.upsert_factory_item(
+        &local_proj.id,
+        Some("local-1"),
+        "merged",
+        "issue:local#1",
+        &json!({
+            "id": "local-1",
+            "followUps": [{ "title": "Local item", "issue": null }]
+        }),
+    )
+    .expect("seed local-1");
+
+    let (st, filed) = http_req(
+        port,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/merged-1/follow-ups/file",
+            proj.id
+        ),
+        Some(json!({ "index": 0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{filed}");
+    assert_eq!(filed["item"]["followUps"][0]["issue"]["number"], 401);
+    assert_eq!(
+        filed["item"]["followUps"][0]["issue"]["url"],
+        "https://github.com/acme/demo/issues/401"
+    );
+    assert!(filed["item"]["followUps"][0]["filedAt"].is_string());
+
+    let (st, filed_again) = http_req(
+        port,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/merged-1/follow-ups/file",
+            proj.id
+        ),
+        Some(json!({ "index": 0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{filed_again}");
+    assert_eq!(filed_again["item"]["followUps"][0]["issue"]["number"], 401);
+
+    let (st, dismiss_filed_err) = http_req(
+        port,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/merged-1/follow-ups/dismiss",
+            proj.id
+        ),
+        Some(json!({ "index": 0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{dismiss_filed_err}");
+    assert_eq!(dismiss_filed_err["error"]["code"], "follow_up_filed");
+
+    let (st, dismissed) = http_req(
+        port,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/merged-1/follow-ups/dismiss",
+            proj.id
+        ),
+        Some(json!({ "index": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{dismissed}");
+    assert_eq!(
+        dismissed["item"]["followUps"][1]["dropped"]["reason"],
+        "dismissed"
+    );
+
+    let (st, oob_err) = http_req(
+        port,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/merged-1/follow-ups/file",
+            proj.id
+        ),
+        Some(json!({ "index": 9 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{oob_err}");
+    assert_eq!(oob_err["error"]["code"], "follow_up_not_found");
+
+    let (st, fup_gh_err) = http_req(
+        port,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/merged-1/follow-ups/file",
+            proj.id
+        ),
+        Some(json!({ "index": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{fup_gh_err}");
+    assert_eq!(fup_gh_err["error"]["code"], "github_cli_failed");
+
+    let (st, no_repo_err) = http_req(
+        port,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/local-1/follow-ups/file",
+            local_proj.id
+        ),
+        Some(json!({ "index": 0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{no_repo_err}");
+    assert_eq!(no_repo_err["error"]["code"], "github_repo_not_configured");
+
+    let (st, not_prob) = http_req(
+        port,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/merged-ok/spot-check/file-issue",
+            proj.id
+        ),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{not_prob}");
+    assert_eq!(not_prob["error"]["code"], "spot_check_not_problem");
+
+    let (st, spot_fail) = http_req(
+        port,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/spot-gh-fail/spot-check/file-issue",
+            proj.id
+        ),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{spot_fail}");
+    assert!(
+        spot_fail["issueError"]
+            .as_str()
+            .is_some_and(|s| s.contains("simulated gh rate limit")),
+        "{spot_fail}"
+    );
+    assert!(spot_fail["item"]["item"]["spotCheck"]["issue"].is_null());
+
+    let (st, spot_ok) = http_req(
+        port,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/merged-1/spot-check/file-issue",
+            proj.id
+        ),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{spot_ok}");
+    assert_eq!(spot_ok["issueError"], Value::Null);
+    assert_eq!(spot_ok["item"]["item"]["spotCheck"]["issue"]["number"], 402);
+    assert_eq!(
+        spot_ok["item"]["item"]["spotCheck"]["issue"]["url"],
+        "https://github.com/acme/demo/issues/402"
+    );
+
+    let (st, spot_dup) = http_req(
+        port,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/factory/items/merged-1/spot-check/file-issue",
+            proj.id
+        ),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{spot_dup}");
+    assert_eq!(spot_dup["error"]["code"], "spot_check_issue_filed");
+
+    let gh_log = fs::read_to_string(&log_file).expect("read gh log");
+    let calls: Vec<&str> = gh_log
+        .lines()
+        .filter(|line| line.starts_with("issue create "))
+        .collect();
+    assert_eq!(calls.len(), 4, "expected exactly 4 gh calls: {gh_log}");
+    assert_eq!(
+        gh_log.matches("--label codeden-follow-up").count(),
+        4,
+        "expected codeden-follow-up label on all 4 gh calls: {gh_log}"
+    );
+}
