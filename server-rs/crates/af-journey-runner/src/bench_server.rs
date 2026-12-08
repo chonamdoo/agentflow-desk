@@ -419,14 +419,13 @@ mod tests {
     }
 
     #[test]
-    fn summarize_cold_samples_sorts_once_and_derives_min_and_percentiles() {
+    fn summarize_cold_samples_sorts_and_derives_min_and_percentiles() {
         let input = [190.0, 120.5, 300.25, 130.0, 125.0];
         let got = summarize_cold_samples(&input).expect("summary");
         assert_eq!(got.sorted_ms, vec![120.5, 125.0, 130.0, 190.0, 300.25]);
         assert_eq!(got.min_ms, 120.5);
         assert_eq!(got.p50_ms, 130.0);
         assert_eq!(got.p95_ms, 300.25);
-        assert_eq!(input[0], 190.0);
         assert_eq!(summarize_cold_samples(&[]), None);
     }
 
