@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,13 +22,21 @@ use af_protocol::host_mode::HostStatusResponse;
 use http_body_util::BodyExt;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
 const TOKEN: &str = "g1-wiring-gate-token-0123456789abcdef";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const PENDING_PATH: &str = "tools/g1-wiring-pending.txt";
 static SEQ: AtomicU64 = AtomicU64::new(1);
+
+const FAKE_PROVIDER_SH: &str = r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"g1-fake-1"}'
+printf '%s\n' '{"type":"assistant","message":{"id":"g1-m1","content":[{"type":"text","text":"g1 ok"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","session_id":"g1-fake-1","result":"g1 ok"}'
+"#;
 
 struct TempRootGuard(PathBuf);
 
@@ -100,10 +109,138 @@ impl GateHarness {
         self.server.port()
     }
 
+    fn root(&self) -> &Path {
+        &self.guard.0
+    }
+
+    fn enable_offline_fake_provider(&self) {
+        let script_path = self.guard.0.join("fake-provider.sh");
+        fs::write(&script_path, FAKE_PROVIDER_SH).expect("write fake provider");
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake provider");
+        self.server.set_test_provider_bin(Some(script_path));
+    }
+
     async fn shutdown(self) {
         self.server.shutdown().await;
         drop(self.guard);
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HomeProjectCandidateWire {
+    project_id: String,
+    #[serde(alias = "name")]
+    project_name: String,
+    target_epoch: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "kind")]
+enum HomeProjectRequestResponseWire {
+    #[serde(rename = "delivered", alias = "direct_routed")]
+    DirectRouted {
+        #[serde(default, rename = "bindingId")]
+        binding_id: String,
+        #[serde(default, rename = "homeMessageId")]
+        home_message_id: String,
+        #[serde(rename = "projectId")]
+        project_id: String,
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(default)]
+        wake: Option<Value>,
+        #[serde(default)]
+        turn: Option<Value>,
+    },
+    #[serde(rename = "ambiguous_project_target")]
+    AmbiguousProjectTarget {
+        #[serde(rename = "bindingId")]
+        binding_id: String,
+        #[serde(default, rename = "homeMessageId")]
+        home_message_id: String,
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        candidates: Vec<HomeProjectCandidateWire>,
+        #[serde(default)]
+        wakes: u32,
+    },
+}
+
+fn non_empty_trimmed_str<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn decode_home_project_request_response(
+    raw: &Value,
+) -> Result<HomeProjectRequestResponseWire, String> {
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| "response payload must be a JSON object".to_string())?;
+    let kind = non_empty_trimmed_str(obj, "kind")
+        .ok_or_else(|| "response payload requires non-empty kind".to_string())?;
+    match kind {
+        "ambiguous_project_target" => {
+            if non_empty_trimmed_str(obj, "bindingId").is_none() {
+                return Err("ambiguous response requires non-empty bindingId".to_string());
+            }
+            let candidates = obj
+                .get("candidates")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "ambiguous response requires candidates array".to_string())?;
+            for candidate in candidates {
+                let c_obj = candidate
+                    .as_object()
+                    .ok_or_else(|| "candidate must be an object".to_string())?;
+                if non_empty_trimmed_str(c_obj, "projectId").is_none()
+                    || (non_empty_trimmed_str(c_obj, "projectName").is_none()
+                        && non_empty_trimmed_str(c_obj, "name").is_none())
+                    || non_empty_trimmed_str(c_obj, "targetEpoch").is_none()
+                {
+                    return Err(
+                        "candidate requires non-empty projectId, name/projectName, and targetEpoch"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        "delivered" | "direct_routed" => {
+            if non_empty_trimmed_str(obj, "projectId").is_none()
+                || non_empty_trimmed_str(obj, "sessionId").is_none()
+            {
+                return Err(
+                    "delivered response requires non-empty projectId and sessionId".to_string(),
+                );
+            }
+            if let Some(wake) = obj.get("wake")
+                && !wake.is_null()
+                && !wake.is_object()
+            {
+                return Err("delivered response wake must be an object".to_string());
+            }
+            if let Some(turn) = obj.get("turn")
+                && !turn.is_null()
+                && !turn.is_object()
+            {
+                return Err("delivered response turn must be an object".to_string());
+            }
+        }
+        other => {
+            return Err(format!(
+                "unexpected home project request response kind: {other}"
+            ));
+        }
+    }
+    serde_json::from_value::<HomeProjectRequestResponseWire>(raw.clone())
+        .map_err(|err| format!("desk_protocol HomeProjectRequestResponse decode failed: {err}"))
 }
 
 struct ProbeResponse {
@@ -127,6 +264,35 @@ fn instantiate_probe_path(pattern: &str) -> String {
 
 async fn send_probe(port: u16, method: &str, path: &str) -> Result<ProbeResponse, String> {
     let concrete = instantiate_probe_path(path);
+    let hyper_method = Method::from_bytes(method.as_bytes())
+        .map_err(|e| format!("invalid method {method}: {e}"))?;
+    let body_bytes = if matches!(hyper_method, Method::GET | Method::HEAD | Method::DELETE) {
+        Vec::new()
+    } else if hyper_method == Method::POST && concrete == "/api/qa/browser/sessions" {
+        br#"{"preset":"invalid"}"#.to_vec()
+    } else {
+        b"{}".to_vec()
+    };
+    send_probe_with_body(port, method, &concrete, body_bytes).await
+}
+
+async fn send_json_probe(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &Value,
+) -> Result<ProbeResponse, String> {
+    let body_bytes = serde_json::to_vec(body)
+        .map_err(|e| format!("encode JSON body for {method} {path}: {e}"))?;
+    send_probe_with_body(port, method, path, body_bytes).await
+}
+
+async fn send_probe_with_body(
+    port: u16,
+    method: &str,
+    concrete: &str,
+    body_bytes: Vec<u8>,
+) -> Result<ProbeResponse, String> {
     let stream = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(("127.0.0.1", port)))
         .await
         .map_err(|_| format!("connect timeout for {method} {concrete}"))?
@@ -144,23 +310,16 @@ async fn send_probe(port: u16, method: &str, path: &str) -> Result<ProbeResponse
 
     let hyper_method = Method::from_bytes(method.as_bytes())
         .map_err(|e| format!("invalid method {method}: {e}"))?;
-    let body_bytes = if matches!(hyper_method, Method::GET | Method::HEAD | Method::DELETE) {
-        Vec::new()
-    } else if hyper_method == Method::POST && concrete == "/api/qa/browser/sessions" {
-        br#"{"preset":"invalid"}"#.to_vec()
-    } else {
-        b"{}".to_vec()
-    };
     let req = Request::builder()
         .method(hyper_method)
-        .uri(&concrete)
+        .uri(concrete)
         .header("host", format!("127.0.0.1:{port}"))
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {TOKEN}"))
         .body(http_body_util::Full::new(bytes::Bytes::from(body_bytes)))
         .map_err(|e| format!("build request error: {e}"))?;
 
-    let resp = tokio::time::timeout(PROBE_TIMEOUT, sender.send_request(req))
+    let resp = tokio::time::timeout(PROBE_HEADER_TIMEOUT, sender.send_request(req))
         .await
         .map_err(|_| format!("response header timeout for {method} {concrete}"))?
         .map_err(|e| format!("request failed for {method} {concrete}: {e}"))?;
@@ -371,6 +530,227 @@ fn endpoint_guarded(inv: &ClientGuardInventory, call: &ClientHttpCall, cap_id: &
         .is_guarded()
 }
 
+async fn create_fixture_project(port: u16, root: &Path, name: &str) -> (String, String) {
+    let dir = root.join(format!("repo-{}", SEQ.fetch_add(1, Ordering::Relaxed)));
+    fs::create_dir_all(&dir).expect("create fixture project repo");
+    let resp = send_json_probe(
+        port,
+        "POST",
+        "/api/projects",
+        &json!({ "name": name, "path": dir.display().to_string() }),
+    )
+    .await
+    .expect("create fixture project probe");
+    assert_eq!(resp.status, StatusCode::CREATED);
+    let body = resp.body_json.expect("valid create project JSON");
+    let id = body["project"]["id"]
+        .as_str()
+        .expect("project.id")
+        .to_string();
+    let epoch = body["project"]["createdAt"]
+        .as_str()
+        .expect("project.createdAt")
+        .to_string();
+    (id, epoch)
+}
+
+async fn wait_session_idle(port: u16, session_id: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let path = format!("/api/sessions/{session_id}");
+    loop {
+        let resp = send_probe(port, "GET", &path)
+            .await
+            .expect("session detail probe");
+        assert_eq!(resp.status, StatusCode::OK);
+        let body = resp.body_json.expect("valid session detail JSON");
+        if body["session"]["status"] == "idle" {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for session {session_id} to settle: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn assert_clients_classify_ok(
+    route_pattern: &str,
+    resp: &ProbeResponse,
+    snapshot_caps: &Capabilities,
+    guard_inv: &ClientGuardInventory,
+) {
+    for client in ["web", "gpui"] {
+        let call = ClientHttpCall {
+            client: client.to_string(),
+            method: "POST".to_string(),
+            path: route_pattern.to_string(),
+            source_file: format!("g1-fixture-{client}"),
+            line: 1,
+        };
+        assert_eq!(
+            classify_probe_result(&call, resp, snapshot_caps, &|c, cid| {
+                endpoint_guarded(guard_inv, c, cid)
+            }),
+            None,
+            "{client} POST {route_pattern} failed G1 classification"
+        );
+    }
+}
+
+async fn verify_home_project_request_wiring(
+    snapshot_caps: &Capabilities,
+    guard_inv: &ClientGuardInventory,
+) {
+    let harness = GateHarness::start().await;
+    harness.enable_offline_fake_provider();
+    let port = harness.port();
+
+    let (alpha_id, alpha_epoch) = create_fixture_project(port, harness.root(), "G1 Alpha").await;
+    let (dup_a_id, _) = create_fixture_project(port, harness.root(), "G1 Dup").await;
+    let (dup_b_id, _) = create_fixture_project(port, harness.root(), "G1 Dup").await;
+
+    let direct_resp = send_json_probe(
+        port,
+        "POST",
+        "/api/orchestration/home/project-request",
+        &json!({
+            "content": "G1 direct project request",
+            "targetProjectId": alpha_id,
+            "targetEpoch": alpha_epoch,
+        }),
+    )
+    .await
+    .expect("direct home project-request probe");
+    assert_eq!(direct_resp.status, StatusCode::OK);
+    assert_clients_classify_ok(
+        "/api/orchestration/home/project-request",
+        &direct_resp,
+        snapshot_caps,
+        guard_inv,
+    );
+    let direct_body = direct_resp
+        .body_json
+        .expect("valid direct home project-request JSON");
+    let direct_decoded = decode_home_project_request_response(&direct_body)
+        .expect("decode direct home project-request response");
+    match direct_decoded {
+        HomeProjectRequestResponseWire::DirectRouted {
+            binding_id,
+            home_message_id,
+            project_id,
+            session_id,
+            wake,
+            turn,
+        } => {
+            assert!(!binding_id.trim().is_empty());
+            assert!(!home_message_id.trim().is_empty());
+            assert_eq!(project_id, alpha_id);
+            assert!(!session_id.trim().is_empty());
+            assert!(wake.is_some());
+            assert!(turn.is_some());
+            wait_session_idle(port, &session_id).await;
+        }
+        other => panic!("expected DirectRouted from direct probe, got {other:?}"),
+    }
+
+    let ambiguous_content = "G1 ambiguous project request";
+    let ambig_resp = send_json_probe(
+        port,
+        "POST",
+        "/api/orchestration/home/project-request",
+        &json!({
+            "content": ambiguous_content,
+            "projectName": "G1 Dup",
+        }),
+    )
+    .await
+    .expect("ambiguous home project-request probe");
+    assert_eq!(ambig_resp.status, StatusCode::OK);
+    assert_clients_classify_ok(
+        "/api/orchestration/home/project-request",
+        &ambig_resp,
+        snapshot_caps,
+        guard_inv,
+    );
+    let ambig_body = ambig_resp
+        .body_json
+        .expect("valid ambiguous home project-request JSON");
+    let ambig_decoded = decode_home_project_request_response(&ambig_body)
+        .expect("decode ambiguous home project-request response");
+    let (pending_binding_id, chosen_candidate) = match ambig_decoded {
+        HomeProjectRequestResponseWire::AmbiguousProjectTarget {
+            binding_id,
+            home_message_id,
+            reason,
+            candidates,
+            wakes,
+        } => {
+            assert!(!binding_id.trim().is_empty());
+            assert!(!home_message_id.trim().is_empty());
+            assert_eq!(reason, "multiple_matches");
+            assert_eq!(wakes, 0);
+            assert_eq!(candidates.len(), 2);
+            let chosen = candidates
+                .iter()
+                .find(|c| c.project_id == dup_a_id)
+                .cloned()
+                .expect("dup_a candidate present");
+            assert!(candidates.iter().any(|c| c.project_id == dup_b_id));
+            (binding_id, chosen)
+        }
+        other => panic!("expected AmbiguousProjectTarget from ambiguous probe, got {other:?}"),
+    };
+
+    let confirm_path =
+        format!("/api/orchestration/home/project-request/{pending_binding_id}/confirm");
+    let confirm_resp = send_json_probe(
+        port,
+        "POST",
+        &confirm_path,
+        &json!({
+            "content": ambiguous_content,
+            "targetProjectId": chosen_candidate.project_id,
+            "targetEpoch": chosen_candidate.target_epoch,
+        }),
+    )
+    .await
+    .expect("confirm home project-request probe");
+    assert_eq!(confirm_resp.status, StatusCode::OK);
+    assert_clients_classify_ok(
+        "/api/orchestration/home/project-request/{param}/confirm",
+        &confirm_resp,
+        snapshot_caps,
+        guard_inv,
+    );
+    let confirm_body = confirm_resp
+        .body_json
+        .expect("valid confirm home project-request JSON");
+    let confirm_decoded = decode_home_project_request_response(&confirm_body)
+        .expect("decode confirm home project-request response");
+    match confirm_decoded {
+        HomeProjectRequestResponseWire::DirectRouted {
+            binding_id,
+            home_message_id,
+            project_id,
+            session_id,
+            wake,
+            turn,
+        } => {
+            assert_eq!(binding_id, pending_binding_id);
+            assert!(!home_message_id.trim().is_empty());
+            assert_eq!(project_id, chosen_candidate.project_id);
+            assert!(!session_id.trim().is_empty());
+            assert!(wake.is_some());
+            assert!(turn.is_some());
+            wait_session_idle(port, &session_id).await;
+        }
+        other => panic!("expected DirectRouted from confirm probe, got {other:?}"),
+    }
+
+    harness.shutdown().await;
+}
+
 #[tokio::test]
 async fn g1_client_server_wiring_and_capability_gate() {
     let root = repo_root();
@@ -401,6 +781,11 @@ async fn g1_client_server_wiring_and_capability_gate() {
         ("GET", "/api/qa/browser/sessions/{param}/screenshot"),
         ("GET", "/api/qa/mobile/devices/{param}/{param}/screenshot"),
         ("GET", "/api/bots/{param}/computer/stream"),
+        ("POST", "/api/orchestration/home/project-request"),
+        (
+            "POST",
+            "/api/orchestration/home/project-request/{param}/confirm",
+        ),
     ] {
         assert!(gpui_calls.contains(&required), "missing gpui {required:?}");
     }
@@ -413,6 +798,11 @@ async fn g1_client_server_wiring_and_capability_gate() {
         ("POST", "/api/connectors/{param}/test"),
         ("POST", "/api/channels/connectors/{param}/test"),
         ("POST", "/api/orchestration/orchestrator/messages"),
+        ("POST", "/api/orchestration/home/project-request"),
+        (
+            "POST",
+            "/api/orchestration/home/project-request/{param}/confirm",
+        ),
         ("POST", "/api/bots/templates/{param}/preview"),
         ("PUT", "/api/agent-config/file"),
         ("GET", "/api/bots/{param}/computer/stream"),
@@ -446,6 +836,8 @@ async fn g1_client_server_wiring_and_capability_gate() {
     let host_body = host_resp.body_json.expect("valid host status JSON");
     let _: HostStatusResponse =
         serde_json::from_value(host_body).expect("decode af_protocol::HostStatusResponse");
+
+    verify_home_project_request_wiring(&snapshot_caps, &guard_inv).await;
 
     let unique_endpoints: BTreeSet<(String, String)> = calls
         .iter()
@@ -776,6 +1168,43 @@ export function Updates() {
     assert!(
         stale_err.contains("web GET /api/snapshot | unrouted_404"),
         "err={stale_err}"
+    );
+
+    assert!(
+        decode_home_project_request_response(&json!({
+            "kind": "delivered",
+            "bindingId": "hb-1",
+            "projectId": "p-1",
+            "sessionId": "s-1",
+        }))
+        .is_ok()
+    );
+    assert!(
+        decode_home_project_request_response(&json!({
+            "kind": "delivered",
+            "bindingId": "hb-1",
+            "projectId": "p-1",
+        }))
+        .is_err()
+    );
+    assert!(
+        decode_home_project_request_response(&json!({
+            "kind": "ambiguous_project_target",
+            "bindingId": "hb-2",
+            "reason": "multiple_matches",
+            "candidates": [
+                { "projectId": "p-1", "name": "Alpha" }
+            ],
+            "wakes": 0,
+        }))
+        .is_err()
+    );
+    assert!(
+        decode_home_project_request_response(&json!({
+            "kind": "unexpected_variant",
+            "bindingId": "hb-3",
+        }))
+        .is_err()
     );
 
     harness.shutdown().await;

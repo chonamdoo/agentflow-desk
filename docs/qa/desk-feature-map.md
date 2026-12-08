@@ -126,6 +126,20 @@
 
 ---
 
-## 9. 정적 검증 포인터
+## 9. 홈 → 프로젝트 PM 직접 요청 (Home → Project PM Direct Request)
+
+사용자가 홈 화면에서 프로젝트를 선택하거나 `/pm`·`/project` 지시어를 입력해 해당 프로젝트 PM에게 직접 요청을 전달하고, 대상 이름이 모호하면 후보 선택 카드에서 확정하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| GPUI | `gpui-id:home-pm-target-all`, `gpui-id:home-project-ambiguity-dismiss`, `gpui-id:home-project-delivered-open`, `gpui-id:home-project-delivered-dismiss`, `gpui-id:home-project-failed-dismiss` | 등록된 활성 프로젝트 1개 이상, E-Stop 해제 | 홈 대상 바에서 `gpui-id:home-pm-target-all` 또는 프로젝트 칩을 선택하거나 `/pm` 지시어를 입력해 전송 → 단일 일치 시 전달 완료 카드(`gpui-id:home-project-delivered-open`, `gpui-id:home-project-delivered-dismiss`) 표시, 모호할 때 후보 선택 카드(`gpui-id:home-project-ambiguity-dismiss`) 표시, 실패 시 `gpui-id:home-project-failed-dismiss` 표시 |
+| Web | `testid:home-project-target-picker`, `testid:home-project-target-select`, `testid:home-project-target-clear`, `testid:home-project-request-sending`, `testid:home-project-ambiguity-card`, `testid:home-project-ambiguity-candidates`, `testid:home-project-ambiguity-error`, `testid:home-project-request-delivered`, `testid:home-project-request-error` | 격리 로컬 서버, 등록된 활성 프로젝트 1개 이상 | 홈 컴포저 `testid:home-project-target-picker`(`testid:home-project-target-select`, `testid:home-project-target-clear`) 또는 `/pm`·`/project` 지시어로 전송 → 진행 중 `testid:home-project-request-sending` 표시 → 단일 일치 시 `testid:home-project-request-delivered` 표시, 모호할 때 `testid:home-project-ambiguity-card`와 `testid:home-project-ambiguity-candidates`(오류 시 `testid:home-project-ambiguity-error`) 표시, 요청 실패 시 `testid:home-project-request-error` 표시 |
+| iOS | 데스크톱(`GPUI`/`Web`) 전용 홈 PM 직접 요청 UI | 페어링된 iOS 세션 | 홈에서 `api:/api/snapshot` 기반 프로젝트 목록을 조회하고 프로젝트별 PM 세션으로 진입 |
+| Android | 전용 `testTag` 없음 (데스크톱 전용 홈 PM 직접 요청 UI) | 페어링된 Android 세션 | 홈에서 `api:/api/snapshot` 기반 프로젝트 목록을 조회하고 프로젝트별 PM 세션으로 진입 |
+| Server API | `api:/api/orchestration` | 인증된 세션, 활성 프로젝트 등록 | `POST /api/orchestration/home/project-request`(단일 대상 즉시 전달 `delivered` 또는 모호 대상 `ambiguous_project_target` 카드 반환, `wakes: 0`), `POST /api/orchestration/home/project-request/{binding_id}/confirm`(보류 중인 확인 요청을 1회 확정해 `delivered` 반환, 중복 확정·원문 불일치·대상 상태 변경(`targetEpoch` 불일치) 시 `409` 거부) |
+
+---
+
+## 10. 정적 검증 포인터
 
 `sh tools/check-skills-ci.sh`(`af-feature-map-check --self-test` 포함)와 `.agent-flow/checks/control-desk-sync.sh`가 누락 토큰과 번들 락 불일치를 비영 종료 코드(`1`)로 차단합니다.
