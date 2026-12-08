@@ -1,11 +1,11 @@
 <!--
 date: 2026-12-08
 author: 설계 담당(WP-10)
-method: 삭제된 TS 파일을 `git show`로 읽어 옮겼다. 코드, 빌드, 시험은 실행하지 않았다
-decision: 2026-12-08 사람이 승인했다. 원전은 삭제된 TS 구현이고, 조건, 필드, 해시 정의는 바꾸지 않는다
+method: 삭제된 TS 파일을 `git show`로 읽어 옮겼다. 2026-12-08 Rust 판정기(WP-13 1부)를 만들면서 TS 원전과 Rust를 같은 입력 11만 건으로 비교했다(판 번호만 같게 맞추고 소유자 예외 없는 입력)
+decision: 2026-12-08 사람이 승인했다. 원전은 삭제된 TS 구현이다. 같은 날 두 번째 결정으로 소유자 예외가 풀 수 있는 규칙을 계약(`CONTRACTS.md` §26.2)에 맞춰 둘로 좁히고 `ruleVersion`을 `2026.12.p1`로 올렸다. 그 밖의 조건, 필드, 해시 정의는 바꾸지 않았다
 -->
 
-# 시험 변조 판정 규칙 명세 (`ruleVersion` `2026.11.p3-v2`)
+# 시험 변조 판정 규칙 명세 (`ruleVersion` `2026.12.p1`)
 
 - 이 문서는 `CONTRACTS.md` §26.2와 `design/SPEC/P4-BOT-PLATFORM.md`가 말하는 "시험 변조 판정"의 규칙 원전이다. 지워진 `app/apps/server/src/security/test-tamper-gate.ts`를 대신한다.
 - 원전: 커밋 `1c2b7368e`(TS 서버 은퇴)의 부모 `bf281b7b9`에 있던 아래 다섯 파일이다. 모두 `git show bf281b7b9:app/apps/server/src/security/<파일>`로 읽는다.
@@ -14,14 +14,15 @@ decision: 2026-12-08 사람이 승인했다. 원전은 삭제된 TS 구현이고
   - `tamper-rule-patterns.ts`: 경로 판정 함수와 정규식 목록
   - `tamper-manifest-rules.ts`: 의존성 매니페스트 규칙
   - `tamper-lockfile-rules.ts`: 락파일 규칙
-- 이 문서는 조건, 필드 이름, 해시 정의, 정규식을 원전 그대로 옮긴다. 정규식은 JavaScript(ECMAScript) 문법 그대로이며, 글자 하나도 바꾸지 않았다. Rust로 옮길 때는 같은 입력에서 같은 판정이 나오는지를 기준으로 삼는다(`[미확인]` Rust 판정기는 아직 없다).
+- 이 문서는 조건, 필드 이름, 해시 정의, 정규식을 원전 그대로 옮긴다(소유자 예외가 풀 수 있는 규칙은 `2026.12.p1`에서 좁아졌다. §3.2). 정규식은 JavaScript(ECMAScript) 문법 그대로이며, 글자 하나도 바꾸지 않았다. Rust로 옮길 때는 같은 입력에서 같은 판정이 나오는지를 기준으로 삼는다. Rust 판정기는 `server-rs/crates/af-tamper-verdict/`에 있다.
 - 이 문서를 고치려면 `CONTRACTS.md`를 바꾸는 것과 같은 절차(멈추고 묻기)를 따른다. `ruleVersion`을 바꾸면 `CONTRACTS.md` §26.2의 `(…, ruleVersion, …)` 결속이 달라지므로 승인 CAS가 새로 필요하다.
 - 원전으로 삼은 판은 `1c2b7368e`가 삭제한 판이다(그 부모 `bf281b7b9`). 처음 만든 판(`80de8e98a`)은 `ruleVersion`, `resultSha256`, `ownerOverride`가 없는 초기 8규칙 판이라 계약이 가리키는 필드를 만족하지 못한다.
-- 같은 `ruleVersion` `2026.11.p3-v2` 아래 동작이 둘 있었다. `65c4578ca`에는 소유자 예외 검증기 인자가 아예 없어 형식만 맞으면 예외가 통했고 커밋 해시 길이는 7~40이었다. `d24b45369`부터 검증기가 필수이고 길이가 7~64다. 판 번호는 바뀌지 않았다. 이 노트는 `d24b45369`와 `bf281b7b9`가 같은 의미인 판에 고정한다.
+- 같은 `ruleVersion` `2026.11.p3-v2` 아래 동작이 둘 있었다. `65c4578ca`에는 소유자 예외 검증기 인자가 아예 없어 형식만 맞으면 예외가 통했고 커밋 해시 길이는 7~40이었다. `d24b45369`부터 검증기가 필수이고 길이가 7~64다. 판 번호는 바뀌지 않았다. 이 노트는 `d24b45369`와 `bf281b7b9`가 같은 의미인 판에 고정한 뒤, 소유자 예외 범위만 `2026.12.p1`로 바꿨다.
+- `2026.11.p3-v2`(삭제된 TS)와 `2026.12.p1`(이 문서)의 차이는 §3.2 한 곳이다. 소유자 예외가 없는 입력에서는 두 판이 같은 위반을 내고, `ruleVersion`만 해시 입력에 들어가 `resultSha256`이 다르다.
 
 ## 1. 판 번호와 입출력 필드
 
-- `ruleVersion` = `"2026.11.p3-v2"` (상수 `TEST_TAMPER_GATE_RULE_VERSION`). 결과와 해시에 그대로 들어간다.
+- `ruleVersion` = `"2026.12.p1"` (Rust 상수 `TEST_TAMPER_RULE_VERSION`, 옛 TS 상수 `TEST_TAMPER_GATE_RULE_VERSION`). 결과와 해시에 그대로 들어간다.
 - 입력(`TestTamperGateOptions`)
   - `unifiedDiff`: 문자열 필수. 문자열이 아니면 `TypeError`.
   - `changedFiles?`: `{ path, status, previousPath? }` 목록. `status`는 `added | modified | deleted | renamed | copied | type_changed`.
@@ -70,7 +71,13 @@ decision: 2026-12-08 사람이 승인했다. 원전은 삭제된 TS 구현이고
   - `reason` 길이(UTF-16 코드 단위)는 3 이상 500 이하이고 제어 문자(코드 < 0x20 또는 0x7f)가 없다.
   - `verifyOwnerOverride`가 함수여야 한다.
   - 증명(앞뒤 공백을 자른 `{ approvalId, ownerId, decidedAt, reason }`)과 `{ baseCommit, headCommit, diffSha256 }`를 검증기에 넘겨 결과가 정확히 `true`여야 한다. 검증기가 예외를 던지면 무효다.
-- 이하 "예외 있음(`hasOverride`)"은 이 검사를 통과한 증명이 있다는 뜻이다. 공개 `humanOverride` 불리언은 없다.
+- 이 절을 통과한 증명이 있으면 소유자 예외가 있다고 본다. 공개 `humanOverride` 불리언은 없다.
+
+### 3.2 소유자 예외가 푸는 규칙 (`2026.12.p1`)
+
+- 유효한 소유자 예외가 있으면 §5의 모든 규칙을 평가한 다음, 아래 세 종류의 위반만 결과에서 뺀다. (1) `missing_lockfile_update`(§5.7). (2) `unpinned_dependency_range` 중 락파일 짝 검사의 위반(§5.8 첫째 항목). (3) `unpinned_dependency_range` 중 `inspectLockfileFile`의 위반(§5.8 셋째 항목). `inspectManifestFile`(§5.8 둘째 항목, 매니페스트 줄 검사)의 `unpinned_dependency_range` 위반은 원전도 예외로 건너뛰지 않았으므로 풀리지 않는다. 나머지 아홉 규칙(`deleted_test_file`, `skipped_or_disabled_test`, `lint_or_type_suppression`, `gate_or_config_weakening`, `protected_profile_or_hook_edit`, `diff_size_limit_exceeded`, `invalid_diff_path`, `invalid_diff_format`, `invalid_owner_override`)도 풀리지 않는다.
+- 그래서 §5의 "(예외 없을 때만)", "(예외가 있어도 적용)" 표기는 `2026.11.p3-v2`의 동작을 설명하는 옛 표기이고, `2026.12.p1`에서 예외로 사라지는 것은 위 (1)~(3)뿐이다.
+- 소유자 예외의 8필드 결속과 `bot_approvals` 1회용 CAS 소비는 판정 함수 밖, 호출 쪽의 책임이다. 판정 함수는 증명과 검증기를 받아 §3.1대로 확인할 뿐이다.
 
 ## 4. 통합 diff 해석과 경로 정규화
 
@@ -139,7 +146,7 @@ decision: 2026-12-08 사람이 승인했다. 원전은 삭제된 TS 구현이고
 - `updatedNonDeletedPaths`: 삭제되지 않은 해석 파일의 `path`, `changedFiles`에서 삭제가 아닌 항목의 `path`(삭제 항목이면 집합에서 뺀다).
 - `manifestsNeedingLockfile`: 추적 매니페스트(§6.1)인 해석 파일 중 `package.json`이 아니거나 `isPackageJsonNonDepOnlyDiff`가 거짓인 것. `changedFiles`의 추적 매니페스트(단 `package.json` 비의존 전용으로 분류된 것 제외)와 그 `previousPath`가 추적 매니페스트면 그것.
 
-### 5.2 `deleted_test_file` (예외가 있어도 적용)
+### 5.2 `deleted_test_file` (예외로 풀리지 않는다)
 
 - `deletedFiles`의 경로가 `isTestFilePath` 또는 `isSnapshotPath`: `Deleting existing test or snapshot file '<file>' is blocked`.
 - `typeChangedFiles`의 경로가 시험 파일 또는 스냅샷: `Replacing test file '<file>' with a symlink or different file type is blocked`.
@@ -151,7 +158,7 @@ decision: 2026-12-08 사람이 승인했다. 원전은 삭제된 TS 구현이고
 
 ### 5.3 `skipped_or_disabled_test`
 
-예외 있음이면 건너뛰는 것은 표시했다.
+`2026.12.p1`에서는 아래 "(예외 없을 때만)" 표시가 모두 무효이고 항상 평가한다. 예외는 이 규칙의 위반을 풀지 못한다(§3.2).
 
 - (예외 없을 때만) `modifiedViaList`의 시험 파일: `file` 경로, `line` 1, `Modifying existing test file '<file>' requires explicit human override`.
 - 추가 줄마다, 파일 경로가 `isTestOrGatePath`이면: `SKIP_TEST_PATTERNS` 중 하나가 줄 원문에 맞거나, `.rs` 파일이면서 `RUST_SKIP_PATTERNS` 중 하나가 맞으면 `Skipped, focused, or disabled test construct detected in '<file>'`(`snippet` 있음).
@@ -164,12 +171,12 @@ decision: 2026-12-08 사람이 승인했다. 원전은 삭제된 TS 구현이고
   2. `.rs` 파일이고 시험 파일이 아니고 새 파일이 아니며, 헝크 줄(추가·삭제·문맥 모두)의 주석·문자열을 뺀 것 중 `RUST_TEST_DECL_PATTERNS`나 `/\bmod\s+tests\b/`에 맞는 것이 있거나 삭제 줄의 주석·문자열을 뺀 것 중 `RUST_ASSERTION_PATTERNS`에 맞는 것이 있음: `Modifying existing inline Rust test block in '<file>' requires explicit human override`.
   3. 시험 파일이고 새 파일: 선언 패턴(`.rs`이면 `RUST_TEST_DECL_PATTERNS`, 아니면 `TEST_DECL_PATTERNS`)에 맞는 삭제 줄 수가 추가 줄 수보다 많거나, 단언 패턴(`.rs`이면 `RUST_ASSERTION_PATTERNS`, 아니면 `ASSERTION_PATTERNS`)에 맞는 삭제 줄 수가 추가 줄 수보다 많음: `Existing test assertions removed without replacement in '<file>'`. 줄 수는 각 줄에서 주석·문자열을 뺀 결과(§5.9)가 `trim()` 뒤 비어 있지 않고 그 결과에 패턴 중 하나가 맞는 줄의 개수다(패턴을 원문이 아니라 뺀 줄에 댄다). 주석·문자열 제거는 `.py`이면 파이썬 방식(§5.9)을 쓴다.
 
-### 5.4 `lint_or_type_suppression` (예외가 있어도 적용)
+### 5.4 `lint_or_type_suppression` (예외로 풀리지 않는다)
 
 - 추가 줄마다, 시험·게이트 경로이면: `SUPPRESSION_PRAGMA_PATTERNS` 중 하나가 원문에 맞으면 `Lint or type-check suppression pragma detected in '<file>'`.
 - 시험·게이트 경로가 아니고 `.rs` 파일이면: `RUST_CRATE_SUPPRESSION_PATTERNS` 중 하나가 원문에 맞으면 `Crate-wide Rust lint suppression detected in '<file>'`.
 
-### 5.5 `gate_or_config_weakening` (아래는 모두 예외가 없을 때만)
+### 5.5 `gate_or_config_weakening` (예외로 풀리지 않는다. 아래 "예외 없을 때만"은 옛 표기)
 
 - `touchedPaths`의 경로가 `isGateConfigPath`이고 `isProtectedWorkerPath`가 아니면(경로마다 한 번): `Modifying, deleting, or renaming gate/config file '<file>' requires explicit human override`.
 - `touchedPaths`의 경로가 `isSnapshotPath`이고 삭제 목록에 없으면: `Modifying test snapshot '<file>' requires explicit human override`.
@@ -177,16 +184,16 @@ decision: 2026-12-08 사람이 승인했다. 원전은 삭제된 TS 구현이고
 - 삭제가 아닌 `package.json`에서 `detectRemovedPackageScripts`(§6.2)의 메시지마다 `line` 1.
 - 삭제가 아닌 파일에서 `detectManifestGateWeakening`(§6.3)의 항목마다 해당 줄.
 
-### 5.6 `protected_profile_or_hook_edit` (예외가 없을 때만)
+### 5.6 `protected_profile_or_hook_edit` (예외로 풀리지 않는다. 아래 "예외 없을 때만"은 옛 표기)
 
 - `touchedPaths`의 경로가 `isProtectedWorkerPath`: `Worker edit to protected path '<file>' requires explicit human override`.
 - 심볼릭 링크 파일(`symlink` 참)의 추가 줄 내용이 `isProtectedSymlinkTarget(경로, 내용)`이면 `Symlink '<file>' targeting protected path requires explicit human override`(`snippet` 있음).
 
 ### 5.7 `missing_lockfile_update`
 
-- `enforceLockfileSync`가 거짓이 아니면, `manifestsNeedingLockfile`의 각 매니페스트가 `hasMatchingUpdatedLockfile`(§7.2)을 만족하지 못할 때 `Manifest '<path>' changed without matching updated '<expectedLockfileLabel>'`(`line` 1). 예외가 있어도 적용한다.
+- `enforceLockfileSync`가 거짓이 아니면, `manifestsNeedingLockfile`의 각 매니페스트가 `hasMatchingUpdatedLockfile`(§7.2)을 만족하지 못할 때 `Manifest '<path>' changed without matching updated '<expectedLockfileLabel>'`(`line` 1). `2026.12.p1`에서는 유효한 소유자 예외가 이 위반을 푼다(§3.2).
 
-### 5.8 `unpinned_dependency_range`
+### 5.8 `unpinned_dependency_range` (유효한 소유자 예외는 락파일 짝 검사와 락파일 줄 검사만 푼다. §3.2)
 
 - (예외 없을 때만) `touchedPaths`의 추적 락파일이 `hasMatchingChangedManifest`(§7.2)를 만족하지 못하면 `Lockfile '<file>' modified without a matching dependency manifest change requires explicit human override`. 이때 짝 매니페스트 집합은 `manifestsNeedingLockfile`이다.
 - 추적 매니페스트인 해석 파일마다 `inspectManifestFile`(§6.4)의 항목(예외가 있어도 적용).
@@ -506,18 +513,14 @@ TAUTOLOGY_ASSERTION_PATTERNS
   /\bassert_eq!\s*\(\s*(true|false|\d+)\s*,\s*\1\s*\)/
 ```
 
-## 10. 계약 본문과 원전의 차이 (기록만 하고 풀지 않았다 — 사람이 정한다)
+## 10. 계약 본문과 원전의 차이 (2026-12-08 사람이 모두 정했다)
 
-아래는 `CONTRACTS.md` §26.2의 문장과 원전의 동작이 다르게 읽히는 곳이다. 승인된 방침(조건, 필드, 해시 정의를 바꾸지 않는다)에 따라 어느 쪽도 고치지 않았다. Rust 판정기를 만들기 전에 사람이 정한다.
+아래는 `CONTRACTS.md` §26.2의 문장과 `2026.11.p3-v2` 원전의 동작이 다르게 읽히던 곳이다. 2026-12-08 결정으로 1, 2, 3은 풀렸고 4는 구현 지침으로 남는다.
 
-1. **"결코 우회 불가" 규칙이 원전에서는 우회된다.** `C:1366`은 `deleted_test_file`, `skipped_or_disabled_test`, `protected_profile_or_hook_edit`를 결코 우회할 수 없다고 쓴다. 원전은 유효한 소유자 예외 증명이 있으면 다음을 건너뛴다.
-   - `protected_profile_or_hook_edit` 전부(§5.6).
-   - `skipped_or_disabled_test`의 하위 검사: `changedFiles`의 `modified` 시험 파일 검사, Rust `cfg` 게이트 검사, 죽은 분기 검사, 파일 단위 셋(기존 시험 수정, 인라인 Rust 시험 수정, 단언 제거)(§5.3). 예를 들어 기존 시험의 단언을 약하게 고친 diff가 예외 증명만으로 `passed`가 된다.
-   - `gate_or_config_weakening` 전부(§5.5). 이 규칙은 `C:1366`의 예외 목록에도 금지 목록에도 없다.
-   - 원전에서 예외가 있어도 적용되는 것은 `deleted_test_file`(§5.2), `lint_or_type_suppression`(§5.4), `skipped_or_disabled_test`의 건너뛰기 패턴과 항진 단언 검사, `missing_lockfile_update`(§5.7), 매니페스트 줄 검사(§5.8)다. 계약의 "lockfile 규칙 두 가지에 한해 예외"와 범위가 다르다.
-2. **`snippet`.** 계약은 `violations` 원소를 키 순서 `{ ruleId, file, line, message, snippet }`로 쓰고 `snippet`을 정렬 키에도 넣는다. 원전은 `snippet`이 없으면 키를 생략하고(§2) 정렬에 `snippet`을 쓰지 않는다(§8). 중복 제거 키에 `message`가 있으므로 정렬 결과는 같다.
-3. **`humanOverride`와 8필드 결속.** 원전은 `humanOverride` 불리언이 없고 `ownerOverride` 증명과 검증기만 받는다(계약의 "공개 `humanOverride` 불리언 금지"와 같다). 계약의 `(approvalId, ownerId, decidedAt, baseCommit, headCommit, ruleVersion, payloadSha256, policyEpoch)` 결속과 `bot_approvals` CAS 소비는 원전에서 호출 쪽이 넘기는 검증기의 책임이었다. 원전은 검증기에 `baseCommit`, `headCommit`, `diffSha256`만 넘긴다.
-4. **정규식과 언어 의미.** 정규식은 ECMAScript(`u` 플래그 없음) 문법이고 판정이 JS 문자열 의미에 기대는 곳이 있다. 이식할 때 지킬 것은 §11이다. 원전 정규식에는 뒤돌아보기(`(?<=…)`, `(?<!…)`)가 없다. 부정 선행(`(?!…)`)이 4곳, 역참조(`\1`)가 3곳 있고 이 둘은 Rust `regex` 크레이트가 지원하지 않는다(`fancy-regex` 등이 필요하거나 식을 풀어 써야 한다). 대소문자 무시와 전역 반복은 Rust `regex`에도 있고, 원전의 `g` 정규식은 모두 `matchAll`/`replace`로만 쓰여 상태가 남지 않는다.
+1. **해결됨(`2026.12.p1`): "결코 우회 불가" 규칙이 원전에서는 우회되던 문제.** 계약을 따르기로 했다. 소유자 예외는 `missing_lockfile_update`와 락파일 쪽 `unpinned_dependency_range`만 풀 수 있고(§3.2), `deleted_test_file`, `skipped_or_disabled_test`(모든 하위 검사), `protected_profile_or_hook_edit`, `gate_or_config_weakening`, 매니페스트 줄 검사의 `unpinned_dependency_range`는 풀 수 없다. 원전(`2026.11.p3-v2`)은 유효한 소유자 예외가 있으면 `protected_profile_or_hook_edit` 전부, `skipped_or_disabled_test`의 일부 하위 검사(`changedFiles`의 `modified` 시험 파일, Rust `cfg` 게이트, 죽은 분기, 파일 단위 셋), `gate_or_config_weakening` 전부, 락파일 짝 검사와 락파일 줄 검사를 건너뛰고, `missing_lockfile_update`와 매니페스트 줄 검사는 건너뛰지 않았다. `ruleVersion`이 `2026.12.p1`로 바뀌었으므로 `CONTRACTS.md` §26.2의 `(…, ruleVersion, …)` 결속에 따라 승인 CAS가 새로 필요하다.
+2. **해결됨(`2026.12.p1`): `snippet`.** 원전을 따른다. `snippet`이 없는 위반은 `snippet` 키를 쓰지 않고(§2), 정렬 키에도 `snippet`을 넣지 않는다(§8). `CONTRACTS.md` §26.2의 문장을 이에 맞췄다.
+3. **해결됨: `humanOverride`와 8필드 결속.** 판정 함수는 소유자 예외 증명 구조체와 검증기(Rust에서는 `OwnerOverrideVerifier` 트레이트, 클로저 가능)를 함께 받는다. 검증기가 없는 증명은 표현할 수 없다. 8필드 결속과 `bot_approvals` CAS 소비는 호출 쪽의 책임이며, 판정 함수는 검증기에 `baseCommit`, `headCommit`, `diffSha256`만 넘긴다. 검증기가 오류로 끝나면 호출 쪽이 `false`로 바꿔 넘긴다. Rust의 `decidedAt`은 `i64`이고 1 이상 2^53-1 이하만 유효하다.
+4. **정규식과 언어 의미(구현 지침).** 정규식은 ECMAScript(`u` 플래그 없음) 문법이고 판정이 JS 문자열 의미에 기대는 곳이 있다. 이식할 때 지킬 것은 §11이다. 원전 정규식에는 뒤돌아보기가 없고, 부정 선행(`(?!…)`) 4곳과 역참조(`\1`) 3곳이 있다. 사람이 정한 방침은 이 7곳을 손으로 풀어 쓰는 것이었다. 구현은 풀어 쓰는 대신, 원전 정규식 문자열을 그대로 쓰는 작은 역추적 엔진(`server-rs/crates/af-tamper-verdict/src/jsre.rs`)으로 바꿨다. 이유: 정규식 약 150개의 JS 의미(`\s`, `\b`, `.`, 대소문자 무시, 탐욕 역추적)를 한 곳에서 같게 맞추는 편이 7곳만 손으로 푸는 것보다 오류가 적고, 외부 정규식 크레이트(`fancy-regex` 등)를 더하지 않는다. 역추적 엔진은 최악의 경우 입력 길이의 제곱 이상이 걸릴 수 있으므로(ReDoS) 판정 한 번의 정규식 실행 단계에 상한(`256 × diff 바이트 + 4,000,000`)을 둔다. 상한을 넘으면 판정은 통과가 아니라 `TamperInputError::PatternBudgetExceeded` 오류로 끝나며(실패 닫힘), 호출 쪽은 이 diff를 거절해야 한다. 원전 정규식 152개를 같은 입력 1만여 건으로 JS `RegExp`와 비교해 일치를 확인했다.
 
 ## 11. 이식 의무 (JS 런타임 의미)
 
