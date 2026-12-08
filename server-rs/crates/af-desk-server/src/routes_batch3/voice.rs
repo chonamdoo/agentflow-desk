@@ -280,7 +280,7 @@ fn resolve_voice_env(state: &VoiceEngineState) -> ResolvedEnv {
         })
         .collect();
     let mac = |p| (cfg!(target_os = "macos") && Path::new(p).exists()).then(|| PathBuf::from(p));
-    let mut env = ResolvedEnv {
+    let env = ResolvedEnv {
         platform: format!("{os}-{arch}"),
         unsupported_reason: reason,
         runtime_pin: pin,
@@ -292,7 +292,8 @@ fn resolve_voice_env(state: &VoiceEngineState) -> ResolvedEnv {
         allow_test_http: false,
     };
     #[cfg(any(test, feature = "test-support"))]
-    if let Some(c) = state.test_config.lock().ok().and_then(|g| g.clone()) {
+    let env = if let Some(c) = state.test_config.lock().ok().and_then(|g| g.clone()) {
+        let mut env = env;
         if c.runtime_pin.is_some() {
             env.unsupported_reason = None;
         }
@@ -305,7 +306,10 @@ fn resolve_voice_env(state: &VoiceEngineState) -> ResolvedEnv {
         env.say_bin = c.say_bin.or(env.say_bin);
         env.afconvert_bin = c.afconvert_bin.or(env.afconvert_bin);
         env.allow_test_http = c.allow_test_http;
-    }
+        env
+    } else {
+        env
+    };
     #[cfg(not(any(test, feature = "test-support")))]
     let _ = state;
     env

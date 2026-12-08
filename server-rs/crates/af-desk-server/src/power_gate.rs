@@ -693,6 +693,7 @@ impl PowerStateProvider for FilePowerStateProvider {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn spawn_interval_loop<S, F, Fut>(
     period: Duration,
     mut state: S,
