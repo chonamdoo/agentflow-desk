@@ -5602,6 +5602,7 @@ async fn run_session_bot_handoff(
                 thread_id,
                 turn_id,
                 cwd,
+                cwd_kind,
                 project_read_dir,
                 is_bound_project,
                 session_permission,

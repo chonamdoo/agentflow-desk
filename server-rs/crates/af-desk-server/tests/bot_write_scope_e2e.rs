@@ -23,7 +23,22 @@ use tokio::net::TcpStream;
 const TOKEN: &str = "bot-write-scope-e2e-token-0123456789abcdef";
 const TIMEOUT: Duration = Duration::from_secs(15);
 const CLAUDE_WRITE_TOOLS: &str = "Read,Edit,Write,Glob,Grep,WebSearch,WebFetch";
+const ROOM_WRITE_PROMPT: &str =
+    "You may create or edit files inside your assigned workspace directory only.";
+const ROOM_READ_ONLY_PROMPT: &str =
+    "Do not modify files, spawn sub-agents, or request Desktop GUI permissions.";
 const CODEX_WRITE_SANDBOX: &str = "sandbox_mode=\"workspace-write\"";
+
+fn assert_outside_git_tree(dir: &Path) {
+    for ancestor in dir.ancestors() {
+        assert!(
+            !ancestor.join(".git").exists(),
+            "{} sits inside the git tree at {}: a plain-folder case would classify as a repository",
+            dir.display(),
+            ancestor.display()
+        );
+    }
+}
 
 struct Fx {
     srv: RunningServer,
@@ -33,6 +48,7 @@ struct Fx {
 impl Fx {
     async fn start() -> Self {
         let root = std::env::temp_dir().join(format!("af-bot-scope-e2e-{}", uuid::Uuid::new_v4()));
+        assert_outside_git_tree(&root);
         let data = root.join("data");
         let lock = root.join("lock");
         let home = root.join("home");
@@ -123,6 +139,9 @@ impl Fx {
     fn make_dir(&self, name: &str, git_entries: Option<&[&str]>) -> PathBuf {
         let dir = self.root.join(name);
         fs::create_dir_all(&dir).expect("project dir");
+        if git_entries.is_none() {
+            assert_outside_git_tree(&dir);
+        }
         if let Some(entries) = git_entries {
             fs::create_dir_all(dir.join(".git")).expect(".git");
             for entry in entries {
@@ -779,6 +798,67 @@ async fn session_at_bot_turn_in_a_repository_runs_read_only_and_in_a_plain_folde
 }
 
 #[tokio::test]
+async fn session_at_bot_turn_with_a_deleted_session_cwd_runs_read_only() {
+    let fx = Fx::start().await;
+    let gone = fx.make_dir("session-gone", None);
+    fx.create_project("proj-session-gone", &gone).await;
+    let bot_id = "bot-session-gone-codex";
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": bot_id,
+                "role": "engineer",
+                "agentHarness": "codex",
+                "model": "offline-model",
+                "writeMode": "workspace_write"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let (st, session) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": "proj-session-gone",
+                "provider": "claude",
+                "role": "worker",
+                "autonomy": "supervised",
+                "cwd": gone.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{session}");
+    let sid = session["session"]["id"]
+        .as_str()
+        .or_else(|| session["sessionId"].as_str())
+        .expect("session id")
+        .to_string();
+    fs::remove_dir_all(&gone).expect("delete session cwd");
+    fx.reset_calls();
+    let (st, sent) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": format!("@{bot_id} change a file") })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    fx.wait_session_idle(&sid).await;
+    let joined = fx.call_argvs().join("\n");
+    assert!(
+        joined.contains("You are bot-session-gone-codex"),
+        "the codex bot must have run: {joined}"
+    );
+    assert!(!joined.contains(CODEX_WRITE_SANDBOX), "{joined}");
+    fx.finish().await;
+}
+
+#[tokio::test]
 async fn group_room_single_target_turn_writes_in_the_room_folder_unless_it_became_a_repository() {
     let fx = Fx::start().await;
     for harness in ["codex", "agy"] {
@@ -877,6 +957,16 @@ async fn group_room_single_target_turn_writes_in_the_room_folder_unless_it_becam
                 assert_eq!(
                     joined.contains(CODEX_WRITE_SANDBOX),
                     !nested_repo,
+                    "{room_id}: {joined}"
+                );
+                assert_eq!(
+                    joined.contains(ROOM_WRITE_PROMPT),
+                    !nested_repo,
+                    "{room_id}: the write-permission prompt must follow the demoted permission: {joined}"
+                );
+                assert_eq!(
+                    joined.contains(ROOM_READ_ONLY_PROMPT),
+                    nested_repo,
                     "{room_id}: {joined}"
                 );
             } else {

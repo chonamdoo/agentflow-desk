@@ -958,10 +958,13 @@ pub(crate) fn precheck_cwd_kind(
     let cwd = if matches!(context, BotTurnContext::Room { .. }) {
         crate::workspace_isolation::planned_room_workspace_dir(data_dir, room_id)
     } else {
-        match db.resolve_bot_project_dir(bot_id)? {
-            Some(dir) => dir,
-            None => crate::workspace_isolation::planned_bot_workspace_dir(data_dir, bot_id),
-        }
+        planned_turn_cwd(
+            data_dir,
+            &BotChatOrigin::Direct,
+            db.resolve_bot_project_dir(bot_id)?,
+            bot_id,
+        )
+        .0
     };
     Ok(classify_bot_cwd(&cwd))
 }
@@ -1022,6 +1025,7 @@ pub enum BotChatOrigin {
         thread_id: String,
         turn_id: String,
         cwd: PathBuf,
+        cwd_kind: BotCwdKind,
         project_read_dir: Option<PathBuf>,
         is_bound_project: bool,
         session_permission: ResolvedPermission,
@@ -1032,6 +1036,13 @@ pub enum BotChatOrigin {
 }
 
 impl BotChatOrigin {
+    pub(crate) fn executed_cwd_kind(&self, cwd: &Path) -> BotCwdKind {
+        match self {
+            Self::Session { cwd_kind, .. } => *cwd_kind,
+            Self::Direct | Self::Routine => classify_executed_cwd(cwd),
+        }
+    }
+
     pub(crate) fn project_read_dir(&self) -> Option<&Path> {
         match self {
             Self::Direct | Self::Routine => None,
@@ -2326,6 +2337,7 @@ pub(crate) async fn resolve_account_runtime_env(
 struct BotCliSpec<'a> {
     bot: &'a Value,
     cwd: &'a Path,
+    cwd_kind: BotCwdKind,
     project_read_dir: Option<&'a Path>,
     is_bound_project: bool,
     provider: String,
@@ -2351,7 +2363,7 @@ impl BotCliTurn {
         runtime: &BotChatRuntime,
         spec: BotCliSpec<'_>,
     ) -> Result<Self, CliTurnError> {
-        let cwd_kind = classify_executed_cwd(spec.cwd);
+        let cwd_kind = spec.cwd_kind;
         let cli = match SupportedProvider::from_id(&spec.provider) {
             Ok(provider) => {
                 let turn = crate::providers::resolve_bot_turn_permission(
@@ -2533,6 +2545,7 @@ impl BotCliTurn {
             BotCliSpec {
                 bot,
                 cwd,
+                cwd_kind: origin.executed_cwd_kind(cwd),
                 project_read_dir: origin.project_read_dir(),
                 is_bound_project,
                 provider,
@@ -4924,31 +4937,47 @@ fn turn_extra_readable_dirs(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Vec
     dirs
 }
 
-fn turn_cwd(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Result<(PathBuf, bool), CliTurnError> {
-    match &turn.origin {
-        BotChatOrigin::Direct | BotChatOrigin::Routine => {
-            if let Some(cwd) = turn.direct_cwd.clone() {
-                Ok((cwd, true))
-            } else {
-                let isolated = crate::workspace_isolation::ensure_bot_workspace_dir(
-                    &runtime.data_dir,
-                    turn.bot_id(),
-                )
-                .map_err(|err| {
-                    CliTurnError::new(
-                        "bot_workspace_unavailable",
-                        format!("봇 작업 디렉터리를 준비하지 못했습니다: {err}"),
-                    )
-                })?;
-                Ok((isolated, false))
-            }
-        }
+fn planned_turn_cwd(
+    data_dir: &Path,
+    origin: &BotChatOrigin,
+    direct_cwd: Option<PathBuf>,
+    bot_id: &str,
+) -> (PathBuf, bool) {
+    match origin {
+        BotChatOrigin::Direct | BotChatOrigin::Routine => match direct_cwd {
+            Some(cwd) => (cwd, true),
+            None => (
+                crate::workspace_isolation::planned_bot_workspace_dir(data_dir, bot_id),
+                false,
+            ),
+        },
         BotChatOrigin::Session {
             cwd,
             is_bound_project,
             ..
-        } => Ok((cwd.clone(), *is_bound_project)),
+        } => (cwd.clone(), *is_bound_project),
     }
+}
+
+fn turn_cwd(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Result<(PathBuf, bool), CliTurnError> {
+    let planned = planned_turn_cwd(
+        &runtime.data_dir,
+        &turn.origin,
+        turn.direct_cwd.clone(),
+        turn.bot_id(),
+    );
+    if matches!(turn.origin, BotChatOrigin::Session { .. }) || planned.1 {
+        return Ok(planned);
+    }
+    let isolated =
+        crate::workspace_isolation::ensure_bot_workspace_dir(&runtime.data_dir, turn.bot_id())
+            .map_err(|err| {
+                CliTurnError::new(
+                    "bot_workspace_unavailable",
+                    format!("봇 작업 디렉터리를 준비하지 못했습니다: {err}"),
+                )
+            })?;
+    Ok((isolated, false))
 }
 
 struct SlotCliContext {
@@ -4973,6 +5002,7 @@ async fn resolve_cli_for_slot(
         BotCliSpec {
             bot: &turn.bot,
             cwd: &cwd,
+            cwd_kind: turn.origin.executed_cwd_kind(&cwd),
             project_read_dir: turn.origin.project_read_dir(),
             is_bound_project,
             provider: slot.harness.clone(),
@@ -5654,7 +5684,7 @@ async fn run_single_subagent_task(
                 let mut cursor =
                     pool.begin_failover(&used_provider, used_account.as_deref(), eff.as_deref());
                 let mut attempt_idx = 0usize;
-                let sub_cwd_kind = classify_executed_cwd(&cwd);
+                let sub_cwd_kind = turn.origin.executed_cwd_kind(&cwd);
                 for candidate in pool.eligible_candidates_for_turn(
                     &cursor,
                     &turn.bot,
@@ -9783,6 +9813,7 @@ done
                 thread_id: "t1".to_string(),
                 turn_id: "tr1".to_string(),
                 cwd: project_dir.clone(),
+                cwd_kind: classify_executed_cwd(&project_dir),
                 project_read_dir: Some(project_dir.clone()),
                 is_bound_project: true,
                 session_permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
@@ -10222,6 +10253,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                 thread_id: "t-1".to_string(),
                 turn_id: "tr-1".to_string(),
                 cwd: wt_sub.clone(),
+                cwd_kind: classify_executed_cwd(&wt_sub),
                 project_read_dir: Some(wt_dir.clone()),
                 is_bound_project: true,
                 session_permission: ResolvedPermission::from_parts(
@@ -10259,6 +10291,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                 thread_id: "t-2".to_string(),
                 turn_id: "tr-2".to_string(),
                 cwd: leader_dir.clone(),
+                cwd_kind: classify_executed_cwd(&leader_dir),
                 project_read_dir: Some(wt_dir.clone()),
                 is_bound_project: true,
                 session_permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
