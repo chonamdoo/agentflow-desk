@@ -22,6 +22,9 @@ use desk_protocol::{
     clean_bot_response, extract_untrusted_web_snippets, is_broken_stream, merge_room_messages_page,
     project_bot_liveness, read_firing,
 };
+use desk_protocol::{
+    BotDirectWriteScope, BotSummary, BotWriteScopeReason, EffectiveWriteScopeView,
+};
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyView, App, Bounds, ClipboardItem, Context, Corner,
     CursorStyle, DispatchPhase, ElementId, ElementInputHandler, Entity, EntityInputHandler,
@@ -305,6 +308,169 @@ impl BotWriteMode {
             Self::WorkspaceWrite => StatusTone::Done,
         }
     }
+}
+
+pub const WRITE_SCOPE_ROW_LABEL: &str = "기본 1:1 대화 권한";
+pub const WRITE_SCOPE_NOTICE_REPO_TREE: &str = "프로젝트 저장소에 연결된 봇은 1:1 대화에서 읽기 전용으로 동작합니다. 저장소를 바꾸려면 코딩 작업으로 맡기세요.";
+pub const WRITE_SCOPE_NOTICE_UNAVAILABLE: &str = "이 프로바이더는 읽기 전용 실행을 지원하지 않아 이 봇의 1:1 대화를 시작할 수 없습니다. Claude나 Codex를 고르세요.";
+pub const WRITE_SCOPE_NOTICE_UNAVAILABLE_REPO_TREE: &str = "프로젝트 저장소에 연결된 봇은 1:1 대화를 읽기 전용으로만 실행하는데, 이 프로바이더는 읽기 전용 실행을 지원하지 않아 시작할 수 없습니다. Claude나 Codex로 바꾸세요.";
+pub const WRITE_SCOPE_NOTICE_UNAVAILABLE_UNVERIFIED: &str = "작업 폴더를 확인하지 못해 이 봇의 1:1 대화는 읽기 전용으로만 실행하는데, 이 프로바이더는 읽기 전용 실행을 지원하지 않아 시작할 수 없습니다. Claude나 Codex로 바꾸세요.";
+pub const WRITE_SCOPE_NOTICE_UNVERIFIED: &str =
+    "작업 폴더를 확인하지 못해 이 봇의 1:1 대화는 읽기 전용으로 동작합니다.";
+pub const WRITE_SCOPE_NOTICE_UNRECOGNIZED: &str = "이 앱이 알아보지 못하는 권한 값이라 읽기 전용으로 표시합니다. 앱을 최신 버전으로 업데이트하세요.";
+pub const WRITE_SCOPE_NOTICE_READ_ONLY_MISMATCH: &str =
+    "이 봇의 1:1 대화는 설정과 달리 읽기 전용으로 동작합니다.";
+pub const WRITE_SCOPE_NOTICE_WRITE_MISMATCH: &str =
+    "이 봇의 1:1 대화는 설정과 달리 작업 폴더 수정이 허용됩니다.";
+pub const WRITE_SCOPE_SESSION_NOTE: &str =
+    "딥 드릴 설정을 바꿔서 이 봇의 1:1 대화 권한이 위와 다를 수 있습니다.";
+const WRITE_SCOPE_UNAVAILABLE_LABEL: &str = "사용할 수 없음";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveWriteScopeLine {
+    pub label: &'static str,
+    pub notice: Option<&'static str>,
+}
+
+pub fn effective_write_scope_line(
+    configured: BotWriteMode,
+    scope: Option<&EffectiveWriteScopeView>,
+) -> Option<EffectiveWriteScopeLine> {
+    let line = match scope? {
+        EffectiveWriteScopeView::Known(known) => match &known.direct {
+            BotDirectWriteScope::WorkspaceWrite => EffectiveWriteScopeLine {
+                label: BotWriteMode::WorkspaceWrite.label(),
+                notice: (configured != BotWriteMode::WorkspaceWrite)
+                    .then_some(WRITE_SCOPE_NOTICE_WRITE_MISMATCH),
+            },
+            BotDirectWriteScope::ReadOnly { reason } => EffectiveWriteScopeLine {
+                label: BotWriteMode::ReadOnly.label(),
+                notice: match reason {
+                    BotWriteScopeReason::AsConfigured => (configured != BotWriteMode::ReadOnly)
+                        .then_some(WRITE_SCOPE_NOTICE_READ_ONLY_MISMATCH),
+                    BotWriteScopeReason::RepoTree => Some(WRITE_SCOPE_NOTICE_REPO_TREE),
+                    BotWriteScopeReason::WorkspaceUnverified => Some(WRITE_SCOPE_NOTICE_UNVERIFIED),
+                },
+            },
+            BotDirectWriteScope::Unavailable { reason, .. } => EffectiveWriteScopeLine {
+                label: WRITE_SCOPE_UNAVAILABLE_LABEL,
+                notice: Some(match reason {
+                    BotWriteScopeReason::RepoTree => WRITE_SCOPE_NOTICE_UNAVAILABLE_REPO_TREE,
+                    BotWriteScopeReason::WorkspaceUnverified => {
+                        WRITE_SCOPE_NOTICE_UNAVAILABLE_UNVERIFIED
+                    }
+                    _ => WRITE_SCOPE_NOTICE_UNAVAILABLE,
+                }),
+            },
+        },
+        EffectiveWriteScopeView::Unrecognized(_) => EffectiveWriteScopeLine {
+            label: BotWriteMode::ReadOnly.label(),
+            notice: Some(WRITE_SCOPE_NOTICE_UNRECOGNIZED),
+        },
+    };
+    Some(line)
+}
+
+pub fn write_scope_session_note(
+    configured: BotWriteMode,
+    bot_default: bool,
+    session: bool,
+) -> Option<&'static str> {
+    (configured == BotWriteMode::WorkspaceWrite && bot_default != session)
+        .then_some(WRITE_SCOPE_SESSION_NOTE)
+}
+
+pub fn effective_write_scope_raw(scope: Option<&EffectiveWriteScopeView>) -> String {
+    scope
+        .and_then(|scope| serde_json::to_string(scope).ok())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+pub fn inspector_width_px(viewport_width: f32) -> f32 {
+    let pane_w = (viewport_width - 260.0).max(320.0);
+    if pane_w < 780.0 {
+        (pane_w * 0.36).clamp(220.0, INSPECTOR_WIDTH_PX)
+    } else {
+        INSPECTOR_WIDTH_PX
+    }
+}
+
+fn render_effective_write_scope(
+    configured: BotWriteMode,
+    scope: Option<&EffectiveWriteScopeView>,
+    session_note: Option<&'static str>,
+    palette: &'static ThemePalette,
+    probe: Option<LayoutProbe>,
+) -> Option<gpui::Div> {
+    let line = effective_write_scope_line(configured, scope)?;
+    let head = div()
+        .flex()
+        .flex_col()
+        .gap(px(space::S1_5U))
+        .when_some(probe, |el, probe| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = probe.lock() {
+                    if let Some(b) = children.first().copied() {
+                        map.insert("bots-write-scope-effective", b);
+                    }
+                    match children.get(1).copied() {
+                        Some(b) => {
+                            map.insert("bots-write-scope-notice", b);
+                        }
+                        None => {
+                            map.remove("bots-write-scope-notice");
+                        }
+                    }
+                }
+            })
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S1_5U))
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg2))
+                .child(WRITE_SCOPE_ROW_LABEL)
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(line.label),
+                ),
+        )
+        .when_some(line.notice, |el, notice| {
+            el.child(
+                div()
+                    .id("bots-write-scope-notice")
+                    .w_full()
+                    .p(px(space::S2U))
+                    .rounded(px(radius::MD))
+                    .bg(palette.tint_bg(palette.tone_hex(StatusTone::Needs)))
+                    .border_1()
+                    .border_color(palette.tint_border(palette.tone_hex(StatusTone::Needs)))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg))
+                    .child(notice),
+            )
+        });
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(space::S1_5U))
+            .child(head)
+            .when_some(session_note, |el, note| {
+                el.child(
+                    div()
+                        .id("bots-write-scope-session-note")
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(note),
+                )
+            }),
+    )
 }
 
 /// Default page size when fetching initial or older bot/room transcript pages.
@@ -1102,11 +1268,46 @@ pub struct BotListItemView {
     pub autonomy_level: u8,
     pub approval_mode: Option<String>,
     pub write_mode: Option<String>,
+    pub effective_write_scope: Option<EffectiveWriteScopeView>,
     pub exec_tier: u8,
     pub policy_epoch: u64,
     pub soul_sha256: Option<String>,
     pub instructions_md: Option<String>,
     pub is_primary: bool,
+}
+
+impl BotListItemView {
+    pub fn from_summary(bot: BotSummary) -> Self {
+        let is_primary = bot.is_primary();
+        let name = if !bot.display_name.trim().is_empty() {
+            bot.display_name
+        } else if !bot.slug.trim().is_empty() {
+            bot.slug.clone()
+        } else {
+            bot.bot_id.clone()
+        };
+        Self {
+            bot_id: bot.bot_id,
+            slug: bot.slug,
+            execution_mode: bot.execution_mode,
+            name,
+            role: bot.role,
+            origin_template_id: bot.origin_template_id,
+            conversation_id: bot.conversation_id,
+            avatar_seed: bot.avatar_seed,
+            exec_host_id: bot.exec_host_id,
+            state: bot.state,
+            autonomy_level: bot.autonomy_level,
+            approval_mode: bot.approval_mode,
+            write_mode: bot.write_mode,
+            effective_write_scope: bot.effective_write_scope,
+            exec_tier: bot.exec_tier,
+            policy_epoch: bot.policy_epoch,
+            soul_sha256: bot.soul_sha256,
+            instructions_md: bot.instructions_md.filter(|s| !s.trim().is_empty()),
+            is_primary,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5606,7 +5807,7 @@ impl BotsPane {
             .unwrap_or_else(|| is_default_deep_drill_bot(bot))
     }
 
-    fn toggle_bot_deep_drill(&mut self, bot: &BotListItemView, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_bot_deep_drill(&mut self, bot: &BotListItemView, cx: &mut Context<Self>) {
         let next = !self.bot_deep_drill_enabled(bot);
         self.bot_deep_drill_overrides
             .insert(bot.bot_id.clone(), next);
@@ -8231,12 +8432,7 @@ impl Render for BotsPane {
                 && let Some(bot) = active_bot.as_ref()
             {
                 let viewport_width: f32 = window.viewport_size().width.into();
-                let pane_w = (viewport_width - 260.0).max(320.0);
-                let inspector_w = if pane_w < 780.0 {
-                    (pane_w * 0.36).clamp(220.0, INSPECTOR_WIDTH_PX)
-                } else {
-                    INSPECTOR_WIDTH_PX
-                };
+                let inspector_w = inspector_width_px(viewport_width);
                 body = body.child(self.render_inspector_column(
                     bot,
                     &active_runs,
@@ -14792,7 +14988,7 @@ impl BotsPane {
             )
     }
 
-    fn render_write_mode_card(
+    pub(crate) fn render_write_mode_card(
         &self,
         bot: &BotListItemView,
         palette: &'static ThemePalette,
@@ -14888,6 +15084,15 @@ impl BotsPane {
             .bg(rgb(palette.sunk))
             .border_1()
             .border_color(rgba(palette.line))
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock()
+                        && let Some(b) = children.get(1).copied()
+                    {
+                        map.insert("bots-write-mode-seg", b);
+                    }
+                })
+            })
             .child(
                 div()
                     .text_size(px(11.5))
@@ -14896,6 +15101,17 @@ impl BotsPane {
                     .child("파일 수정 권한"),
             )
             .child(seg)
+            .children(render_effective_write_scope(
+                BotWriteMode::from_wire(bot.write_mode.as_deref()),
+                bot.effective_write_scope.as_ref(),
+                write_scope_session_note(
+                    BotWriteMode::from_wire(bot.write_mode.as_deref()),
+                    is_default_deep_drill_bot(bot),
+                    self.bot_deep_drill_enabled(bot),
+                ),
+                palette,
+                self.layout_probe.clone(),
+            ))
     }
 
     fn render_approval_mode_card(
@@ -15340,6 +15556,10 @@ impl BotsPane {
                     .child(format!(
                         "writeMode: {}",
                         BotWriteMode::from_wire(bot.write_mode.as_deref()).wire_value()
+                    ))
+                    .child(format!(
+                        "effectiveWriteScope: {}",
+                        effective_write_scope_raw(bot.effective_write_scope.as_ref())
                     ))
                     .child(format!("execTier: {}", format_exec_tier(bot.exec_tier)))
                     .child(format!("soulSha256: {soul_preview}"))
@@ -20786,6 +21006,7 @@ mod tests {
             autonomy_level: 1,
             approval_mode: None,
             write_mode: None,
+            effective_write_scope: None,
             exec_tier: 1,
             policy_epoch: 1,
             soul_sha256: None,
@@ -22104,6 +22325,7 @@ mod tests {
             autonomy_level: 1,
             approval_mode: None,
             write_mode: None,
+            effective_write_scope: None,
             exec_tier: 1,
             policy_epoch: 1,
             soul_sha256: None,
@@ -24535,6 +24757,204 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    fn known_scope(direct: BotDirectWriteScope) -> EffectiveWriteScopeView {
+        EffectiveWriteScopeView::Known(desk_protocol::BotEffectiveWriteScope { direct })
+    }
+
+    fn unavailable(reason: BotWriteScopeReason) -> EffectiveWriteScopeView {
+        known_scope(BotDirectWriteScope::Unavailable {
+            reason,
+            blocked_by: "providers.agy_read_only".to_string(),
+        })
+    }
+
+    fn notice_of(
+        configured: BotWriteMode,
+        scope: &EffectiveWriteScopeView,
+    ) -> Option<&'static str> {
+        effective_write_scope_line(configured, Some(scope)).and_then(|line| line.notice)
+    }
+
+    #[test]
+    fn effective_write_scope_line_labels_each_server_scope_and_pins_its_notice_constant() {
+        let read_only = known_scope(BotDirectWriteScope::ReadOnly {
+            reason: BotWriteScopeReason::AsConfigured,
+        });
+        let agy = unavailable(BotWriteScopeReason::AsConfigured);
+        assert_eq!(
+            effective_write_scope_line(BotWriteMode::ReadOnly, Some(&read_only)),
+            Some(EffectiveWriteScopeLine {
+                label: "읽기 전용",
+                notice: None
+            })
+        );
+        assert_eq!(
+            effective_write_scope_line(BotWriteMode::ReadOnly, Some(&agy)),
+            Some(EffectiveWriteScopeLine {
+                label: "사용할 수 없음",
+                notice: Some(WRITE_SCOPE_NOTICE_UNAVAILABLE)
+            })
+        );
+        assert_eq!(
+            notice_of(
+                BotWriteMode::WorkspaceWrite,
+                &known_scope(BotDirectWriteScope::ReadOnly {
+                    reason: BotWriteScopeReason::RepoTree
+                })
+            ),
+            Some(WRITE_SCOPE_NOTICE_REPO_TREE)
+        );
+        assert_eq!(
+            notice_of(
+                BotWriteMode::WorkspaceWrite,
+                &known_scope(BotDirectWriteScope::ReadOnly {
+                    reason: BotWriteScopeReason::WorkspaceUnverified
+                })
+            ),
+            Some(WRITE_SCOPE_NOTICE_UNVERIFIED)
+        );
+        assert_eq!(
+            effective_write_scope_line(
+                BotWriteMode::WorkspaceWrite,
+                Some(&known_scope(BotDirectWriteScope::WorkspaceWrite))
+            ),
+            Some(EffectiveWriteScopeLine {
+                label: "작업 폴더 수정",
+                notice: None
+            })
+        );
+    }
+
+    #[test]
+    fn effective_write_scope_notice_flags_a_mode_that_differs_from_the_configured_one() {
+        let read_only = known_scope(BotDirectWriteScope::ReadOnly {
+            reason: BotWriteScopeReason::AsConfigured,
+        });
+        assert_eq!(
+            notice_of(BotWriteMode::WorkspaceWrite, &read_only),
+            Some(WRITE_SCOPE_NOTICE_READ_ONLY_MISMATCH)
+        );
+        assert_eq!(notice_of(BotWriteMode::ReadOnly, &read_only), None);
+        assert_eq!(
+            notice_of(
+                BotWriteMode::ReadOnly,
+                &known_scope(BotDirectWriteScope::WorkspaceWrite)
+            ),
+            Some(WRITE_SCOPE_NOTICE_WRITE_MISMATCH)
+        );
+    }
+
+    #[test]
+    fn unavailable_notice_names_the_repository_only_when_the_reason_is_repo_tree() {
+        assert_eq!(
+            notice_of(
+                BotWriteMode::ReadOnly,
+                &unavailable(BotWriteScopeReason::RepoTree)
+            ),
+            Some(WRITE_SCOPE_NOTICE_UNAVAILABLE_REPO_TREE)
+        );
+        assert_eq!(
+            notice_of(
+                BotWriteMode::ReadOnly,
+                &unavailable(BotWriteScopeReason::WorkspaceUnverified)
+            ),
+            Some(WRITE_SCOPE_NOTICE_UNAVAILABLE_UNVERIFIED)
+        );
+        assert_eq!(
+            notice_of(
+                BotWriteMode::ReadOnly,
+                &unavailable(BotWriteScopeReason::AsConfigured)
+            ),
+            Some(WRITE_SCOPE_NOTICE_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn write_scope_session_note_appears_only_for_write_bots_whose_toggle_differs_from_the_default()
+    {
+        let write = BotWriteMode::WorkspaceWrite;
+        let read = BotWriteMode::ReadOnly;
+        let deep_drill_bot = BotListItemView {
+            slug: "deep-drill".to_string(),
+            ..BotListItemView::from_summary(BotSummary::default())
+        };
+        let plain_bot = BotListItemView::from_summary(BotSummary::default());
+        let default_of = is_default_deep_drill_bot;
+        assert!(default_of(&deep_drill_bot));
+        assert!(!default_of(&plain_bot));
+        assert_eq!(
+            write_scope_session_note(write, default_of(&plain_bot), false),
+            None
+        );
+        assert_eq!(
+            write_scope_session_note(write, default_of(&plain_bot), true),
+            Some(WRITE_SCOPE_SESSION_NOTE)
+        );
+        assert_eq!(
+            write_scope_session_note(write, default_of(&deep_drill_bot), false),
+            Some(WRITE_SCOPE_SESSION_NOTE)
+        );
+        assert_eq!(
+            write_scope_session_note(write, default_of(&deep_drill_bot), true),
+            None
+        );
+        assert_eq!(
+            write_scope_session_note(read, default_of(&deep_drill_bot), false),
+            None
+        );
+        assert_eq!(
+            write_scope_session_note(read, default_of(&plain_bot), true),
+            None
+        );
+    }
+
+    #[test]
+    fn inspector_width_shrinks_on_narrow_viewports_and_caps_on_wide_ones() {
+        assert_eq!(inspector_width_px(1440.0), INSPECTOR_WIDTH_PX);
+        assert!(inspector_width_px(900.0) < INSPECTOR_WIDTH_PX);
+        assert!(inspector_width_px(900.0) >= 220.0);
+    }
+
+    #[test]
+    fn effective_write_scope_reads_unknown_values_as_read_only_and_old_servers_as_silent() {
+        let unknown = EffectiveWriteScopeView::Unrecognized(serde_json::json!({
+            "direct": { "mode": "teleport" }
+        }));
+        assert_eq!(
+            effective_write_scope_line(BotWriteMode::ReadOnly, Some(&unknown)),
+            Some(EffectiveWriteScopeLine {
+                label: "읽기 전용",
+                notice: Some(WRITE_SCOPE_NOTICE_UNRECOGNIZED)
+            })
+        );
+        assert_eq!(
+            effective_write_scope_line(BotWriteMode::ReadOnly, None),
+            None
+        );
+        assert_eq!(effective_write_scope_raw(None), "-");
+        assert_eq!(
+            effective_write_scope_raw(Some(&unknown)),
+            r#"{"direct":{"mode":"teleport"}}"#
+        );
+        assert_eq!(
+            effective_write_scope_raw(Some(&unavailable(BotWriteScopeReason::AsConfigured))),
+            r#"{"direct":{"mode":"unavailable","reason":"as_configured","blockedBy":"providers.agy_read_only"}}"#
+        );
+    }
+
+    #[test]
+    fn bot_list_item_view_from_summary_carries_the_effective_write_scope() {
+        let scope = known_scope(BotDirectWriteScope::WorkspaceWrite);
+        let view = BotListItemView::from_summary(BotSummary {
+            bot_id: "b1".to_string(),
+            slug: "b1".to_string(),
+            effective_write_scope: Some(scope.clone()),
+            ..Default::default()
+        });
+        assert_eq!(view.effective_write_scope, Some(scope));
+        assert_eq!(view.name, "b1");
     }
 
     #[test]

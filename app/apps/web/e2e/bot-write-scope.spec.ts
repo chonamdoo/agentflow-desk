@@ -1,0 +1,179 @@
+import { expect, type Locator, type Page, test } from "@playwright/test";
+import { type E2eServer, startE2eServer } from "./support/server";
+
+const UNAVAILABLE_COPY =
+  "이 프로바이더는 읽기 전용 실행을 지원하지 않아 이 봇의 1:1 대화를 시작할 수 없습니다. Claude나 Codex를 고르세요.";
+const READ_ONLY_MISMATCH_COPY = "이 봇의 1:1 대화는 설정과 달리 읽기 전용으로 동작합니다.";
+
+let server: E2eServer;
+
+const auth = () => ({ authorization: `Bearer ${server.token}` });
+
+test.beforeAll(async () => {
+  test.setTimeout(120_000);
+  server = await startE2eServer({ pinPath: true });
+});
+
+test.afterAll(async () => {
+  await server?.stop();
+});
+
+test.beforeEach(async ({ page }) => {
+  await page.goto(server.launchUrl);
+  const res = await page.request.fetch(`${server.url}/api/setup/complete`, {
+    method: "POST",
+    headers: auth(),
+    data: {},
+  });
+  expect(res.status()).toBeLessThan(300);
+});
+
+async function createBot(
+  page: Page,
+  name: string,
+  harness: "claude" | "agy",
+  writeMode: "read_only" | "workspace_write",
+  extra: Record<string, unknown> = {},
+): Promise<string> {
+  const res = await page.request.fetch(`${server.url}/api/bots`, {
+    method: "POST",
+    headers: auth(),
+    data: {
+      displayName: name,
+      slug: name.toLowerCase().replaceAll(" ", "-"),
+      role: "engineer",
+      agentHarness: harness,
+      model: "offline-model",
+      writeMode,
+      ...extra,
+    },
+  });
+  expect(res.status()).toBe(201);
+  return ((await res.json()) as { bot: { botId: string } }).bot.botId;
+}
+
+async function openPermissions(page: Page, botId: string): Promise<Locator> {
+  await page.goto(`${server.url}/bots/${botId}`);
+  await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+  await page.getByTestId("toggle-inspector-btn").click();
+  await page.getByTestId("bot-inspector").getByRole("tab", { name: "확인 기준" }).click();
+  const selector = page.getByTestId("bot-write-mode-selector");
+  await expect(selector).toBeVisible();
+  return selector;
+}
+
+async function box(locator: Locator) {
+  const b = await locator.boundingBox();
+  if (!b) throw new Error("no bounding box");
+  return {
+    x: Math.round(b.x),
+    y: Math.round(b.y),
+    w: Math.round(b.width),
+    h: Math.round(b.height),
+  };
+}
+
+test("an AGY read-only bot shows the unavailable notice and a Claude read-only bot shows none", async ({
+  page,
+}) => {
+  const agyId = await createBot(page, "Scope Agy Ro", "agy", "read_only");
+  const claudeId = await createBot(page, "Scope Claude Ro", "claude", "read_only");
+
+  await openPermissions(page, agyId);
+  await expect(page.getByTestId("bot-write-scope-notice")).toHaveText(UNAVAILABLE_COPY);
+  await expect(page.getByTestId("bot-write-scope-effective")).toContainText("사용할 수 없음");
+
+  await openPermissions(page, claudeId);
+  await expect(page.getByTestId("bot-write-scope-effective")).toContainText("읽기 전용");
+  await expect(page.getByTestId("bot-write-scope-notice")).toHaveCount(0);
+});
+
+test("a Claude workspace-write bot in deep-drill mode shows the read-only mismatch notice", async ({
+  page,
+}) => {
+  const botId = await createBot(page, "Scope Deep Drill", "claude", "workspace_write", {
+    executionMode: "rewrite_and_execute",
+  });
+  await openPermissions(page, botId);
+  await expect(page.getByTestId("bot-write-mode-workspace_write")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(page.getByTestId("bot-write-scope-effective")).toContainText("읽기 전용");
+  await expect(page.getByTestId("bot-write-scope-notice")).toHaveText(READ_ONLY_MISMATCH_COPY);
+});
+
+test("the scope after a permission change comes from the update response", async ({ page }) => {
+  const botId = await createBot(page, "Scope Switched", "claude", "workspace_write");
+  await openPermissions(page, botId);
+  await expect(page.getByTestId("bot-write-scope-notice")).toHaveCount(0);
+
+  await page.route("**/api/bots**", (route) =>
+    route.request().method() === "GET" ? route.abort() : route.continue(),
+  );
+
+  const switched = await page.request.fetch(`${server.url}/api/bots/${botId}`, {
+    method: "PATCH",
+    headers: auth(),
+    data: { agentHarness: "agy" },
+  });
+  expect(switched.status()).toBe(200);
+
+  await page.getByTestId("bot-write-mode-read_only").click();
+  await expect(page.getByTestId("bot-write-scope-notice")).toHaveText(UNAVAILABLE_COPY);
+  await expect(page.getByTestId("bot-write-scope-effective")).toContainText("사용할 수 없음");
+});
+
+for (const theme of ["dark", "light"] as const) {
+  test(`notice and selector layout at narrow and wide widths (${theme})`, async ({
+    page,
+  }, testInfo) => {
+    await page.addInitScript((preference) => {
+      localStorage.setItem("codeden.theme", JSON.stringify({ state: { preference }, version: 0 }));
+    }, theme);
+    const agyId = await createBot(page, `Scope Layout Agy ${theme}`, "agy", "read_only");
+    const claudeId = await createBot(page, `Scope Layout Claude ${theme}`, "claude", "read_only");
+
+    const rows: string[] = [];
+    for (const [label, width, height] of [
+      ["narrow", 390, 844],
+      ["wide", 1440, 900],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+
+      const plainSelector = await openPermissions(page, claudeId);
+      await expect(page.getByTestId("bot-write-scope-notice")).toHaveCount(0);
+      const before = await box(plainSelector);
+
+      const selector = await openPermissions(page, agyId);
+      const notice = page.getByTestId("bot-write-scope-notice");
+      await expect(notice).toBeVisible();
+      await expect(page.locator("html")).toHaveClass(theme === "dark" ? /dark/ : /^(?!.*dark)/);
+      const after = await box(selector);
+      const noticeBox = await box(notice);
+      const effective = await box(page.getByTestId("bot-write-scope-effective"));
+      const buttons = await box(page.getByTestId("bot-write-mode-read_only"));
+      const description = await box(
+        selector.locator("p", { hasText: "파일을 읽고 분석·초안만 작성하며" }),
+      );
+
+      expect(noticeBox.h).toBeGreaterThanOrEqual(14);
+      expect(noticeBox.x).toBeGreaterThanOrEqual(after.x);
+      expect(noticeBox.x + noticeBox.w).toBeLessThanOrEqual(after.x + after.w);
+      expect(effective.y).toBeGreaterThanOrEqual(description.y + description.h);
+      expect(noticeBox.y).toBeGreaterThanOrEqual(effective.y + effective.h);
+      expect(noticeBox.y).toBeGreaterThanOrEqual(buttons.y + buttons.h);
+      expect(noticeBox.y + noticeBox.h).toBeLessThanOrEqual(after.y + after.h);
+      expect(after.y).toBe(before.y);
+      expect(after.w).toBe(before.w);
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      );
+      expect(overflow).toBeLessThanOrEqual(0);
+      rows.push(
+        `${theme} ${label} ${width}px | selector before ${JSON.stringify(before)} | selector after ${JSON.stringify(after)} | effective ${JSON.stringify(effective)} | notice ${JSON.stringify(noticeBox)}`,
+      );
+    }
+    await testInfo.attach("layout-table", { body: rows.join("\n"), contentType: "text/plain" });
+  });
+}

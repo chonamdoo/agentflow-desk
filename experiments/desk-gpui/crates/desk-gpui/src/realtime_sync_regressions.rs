@@ -401,7 +401,7 @@ fn ws_events_map_to_live_gpui_refresh_backend_messages() {
 
 #[test]
 fn deep_drill_mentions_match_the_name_and_insert_the_registered_slug() {
-    let view = crate::bot_summary_to_view(desk_protocol::BotSummary {
+    let view = crate::bots_pane::BotListItemView::from_summary(desk_protocol::BotSummary {
         bot_id: "deep-bot".to_string(),
         slug: "deep-drill".to_string(),
         display_name: "딥 드릴".to_string(),

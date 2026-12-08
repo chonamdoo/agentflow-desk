@@ -48,6 +48,7 @@ import {
   type LiveComputerFrame,
   type WorkspaceLinkItem,
 } from "@/components/bots/bot-workspace";
+import { readEffectiveWriteScope } from "@/components/bots/bot-write-scope";
 import {
   approveAndCommitPackInstall,
   type BotChatMessageRow,
@@ -66,6 +67,7 @@ import {
   fetchBotsInitialHydration,
   mapApiBotToRosterItem,
   mergeBotDetailIntoRosterItem,
+  normalizeBotWriteMode,
   patchBot,
   patchBotRoutine,
   postBotMessage,
@@ -340,6 +342,7 @@ export function BotsPage({
   const recentBotEventsRef = useRef(new Map<string, number>());
   const liveRefreshQueuedRef = useRef(false);
   const hydrationSeqRef = useRef(0);
+  const writeModeSeqRef = useRef(new Map<string, number>());
   const hydrationAbortRef = useRef<AbortController | null>(null);
   const botScopeSeqRef = useRef(0);
   const prevSelectedBotIdRef = useRef(effectiveSelectedBotId);
@@ -409,6 +412,7 @@ export function BotsPage({
                     status: nextItem.status,
                     autonomyLevel: nextItem.autonomyLevel,
                     writeMode: nextItem.writeMode ?? existing.writeMode ?? "read_only",
+                    effectiveWriteScope: nextItem.effectiveWriteScope,
                     soulSha256: nextItem.soulSha256 || existing.soulSha256,
                   }
                 : nextItem;
@@ -986,12 +990,29 @@ export function BotsPage({
   const handleWriteModeChange = useCallback(
     (botId: string, writeMode: BotWriteMode) => {
       setDispatchError(null);
+      const seq = (writeModeSeqRef.current.get(botId) ?? 0) + 1;
+      writeModeSeqRef.current.set(botId, seq);
       setBots((prev) => prev.map((b) => (b.botId === botId ? { ...b, writeMode } : b)));
       void patchBot(botId, { writeMode }).then((result) => {
+        if (!mountedRef.current || writeModeSeqRef.current.get(botId) !== seq) return;
         if (!result.ok) {
           setDispatchError(result.error);
           triggerRefresh();
+          return;
         }
+        const updated = result.bot;
+        if (!updated) {
+          triggerRefresh();
+          return;
+        }
+        const confirmed = normalizeBotWriteMode(updated.writeMode);
+        const effectiveWriteScope = readEffectiveWriteScope(updated.effectiveWriteScope, confirmed);
+        setBots((prev) =>
+          prev.map((b) =>
+            b.botId === botId ? { ...b, writeMode: confirmed, effectiveWriteScope } : b,
+          ),
+        );
+        triggerRefresh();
       });
     },
     [triggerRefresh],

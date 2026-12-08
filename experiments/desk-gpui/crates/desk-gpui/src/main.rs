@@ -78,7 +78,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Result, bail};
 use clap::Parser;
 use desk_protocol::{
-    AbortTarget, AccountAuthState, BotChatMessage, BotRunSummary, BotSummary, ConnectionState,
+    AbortTarget, AccountAuthState, BotChatMessage, BotRunSummary, ConnectionState,
     ConnectorGateState, DeskState, DiffScope, ExternalConnectorKind, ExternalConnectorStatus,
     HostMode, InboxItemStatus, ProjectRemoveBlocker, ProviderAccountWithStatus,
     ResumableSessionEntry, StartSessionOutcome, TokenCountsSummary, UsageReportResponse,
@@ -7436,7 +7436,7 @@ impl DeskApp {
                     self.last_workspace_mode = CenterMode::Bots;
                     self.pending_bot_focus = true;
                     let subagent_config = created.subagent_config.clone();
-                    let view = bot_summary_to_view(*created);
+                    let view = BotListItemView::from_summary(*created);
                     let candidate = bot_mention_candidate(&view);
                     self.thread_pane.update(cx, |pane, cx| {
                         pane.upsert_mention_candidate(candidate.clone(), cx);
@@ -8374,8 +8374,10 @@ impl DeskApp {
                     .filter(|b| b.instructions_md.is_some())
                     .map(|b| b.bot_id.clone())
                     .collect();
-                let incoming_views: Vec<BotListItemView> =
-                    bots.into_iter().map(bot_summary_to_view).collect();
+                let incoming_views: Vec<BotListItemView> = bots
+                    .into_iter()
+                    .map(BotListItemView::from_summary)
+                    .collect();
                 let existing_views = self.bots_pane.read(cx).bots().to_vec();
                 let views = merge_bot_views_preserving_recent_patches(
                     incoming_views,
@@ -11721,37 +11723,6 @@ fn room_summary_to_sidebar_item(room: &desk_protocol::RoomSummary) -> RoomSideba
         member_count: member_ids.len(),
         standup_next_index: room.standup_next_index,
         member_avatars: member_ids.into_iter().map(|id| (id, None)).collect(),
-    }
-}
-
-fn bot_summary_to_view(bot: BotSummary) -> BotListItemView {
-    let is_primary = bot.is_primary();
-    let name = if !bot.display_name.trim().is_empty() {
-        bot.display_name
-    } else if !bot.slug.trim().is_empty() {
-        bot.slug.clone()
-    } else {
-        bot.bot_id.clone()
-    };
-    BotListItemView {
-        bot_id: bot.bot_id,
-        slug: bot.slug,
-        execution_mode: bot.execution_mode,
-        name,
-        role: bot.role,
-        origin_template_id: bot.origin_template_id,
-        conversation_id: bot.conversation_id,
-        avatar_seed: bot.avatar_seed,
-        exec_host_id: bot.exec_host_id,
-        state: bot.state,
-        autonomy_level: bot.autonomy_level,
-        approval_mode: bot.approval_mode,
-        write_mode: bot.write_mode,
-        exec_tier: bot.exec_tier,
-        policy_epoch: bot.policy_epoch,
-        soul_sha256: bot.soul_sha256,
-        instructions_md: bot.instructions_md.filter(|s| !s.trim().is_empty()),
-        is_primary,
     }
 }
 
@@ -19468,6 +19439,7 @@ mod tests {
                 autonomy_level,
                 approval_mode: Some(approval_mode.to_string()),
                 write_mode: None,
+                effective_write_scope: None,
                 exec_tier: 1,
                 policy_epoch: 1,
                 soul_sha256: None,
@@ -19568,6 +19540,7 @@ mod tests {
                 autonomy_level,
                 approval_mode: Some(approval_mode.to_string()),
                 write_mode: None,
+                effective_write_scope: None,
                 exec_tier: 1,
                 policy_epoch: 1,
                 soul_sha256: None,

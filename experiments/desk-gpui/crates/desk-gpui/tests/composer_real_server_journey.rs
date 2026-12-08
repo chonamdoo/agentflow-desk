@@ -491,40 +491,6 @@ fn hydrate_from_real_server(
     (fixture, server_guard)
 }
 
-fn bot_summary_to_view(bot: &BotSummary) -> BotListItemView {
-    let name = if !bot.display_name.trim().is_empty() {
-        bot.display_name.clone()
-    } else if !bot.slug.trim().is_empty() {
-        bot.slug.clone()
-    } else {
-        bot.bot_id.clone()
-    };
-    BotListItemView {
-        bot_id: bot.bot_id.clone(),
-        slug: bot.slug.clone(),
-        execution_mode: bot.execution_mode.clone(),
-        name,
-        role: bot.role.clone(),
-        origin_template_id: bot.origin_template_id.clone(),
-        conversation_id: bot.conversation_id.clone(),
-        avatar_seed: bot.avatar_seed.clone(),
-        exec_host_id: bot.exec_host_id.clone(),
-        state: bot.state.clone(),
-        autonomy_level: bot.autonomy_level,
-        approval_mode: bot.approval_mode.clone(),
-        write_mode: bot.write_mode.clone(),
-        exec_tier: bot.exec_tier,
-        policy_epoch: bot.policy_epoch,
-        soul_sha256: bot.soul_sha256.clone(),
-        instructions_md: bot
-            .instructions_md
-            .as_ref()
-            .filter(|s| !s.trim().is_empty())
-            .cloned(),
-        is_primary: bot.is_primary(),
-    }
-}
-
 fn sample_picker_providers() -> Vec<PickerProvider> {
     vec![PickerProvider {
         id: "claude".to_string(),
@@ -1421,7 +1387,7 @@ fn main() {
         let bots_probe: LayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
         let thread_probe: LayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
 
-        let bot_view = bot_summary_to_view(&fixture.bot);
+        let bot_view = BotListItemView::from_summary(fixture.bot.clone());
         let bot_id = fixture.bot.bot_id.clone();
         let room = fixture.room.clone();
         let room_id = room.room_id.clone();
