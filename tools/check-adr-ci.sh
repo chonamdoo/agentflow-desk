@@ -143,6 +143,25 @@ SERVER_TEST_TARGETS_SUMMARY="$(join_by '+' ${SERVER_TEST_TARGETS[@]+"${SERVER_TE
 SERVER_LIB_TEST_FILTERS_SUMMARY="$(join_by '+' ${SERVER_LIB_TEST_FILTERS[@]+"${SERVER_LIB_TEST_FILTERS[@]}"})"
 STAGE10_PKGS_SUMMARY="$(join_stage10_pkgs ${STAGE10_CARGO_TEST_SPECS[@]+"${STAGE10_CARGO_TEST_SPECS[@]}"})"
 
+build_ci_test_runs() {
+  local target spec pkg extra_flags flags_scope
+  CI_TEST_RUNS=("${SERVER_MANIFEST_REL}|${ADR_LINT_PKG}|all")
+  for target in "${SERVER_TEST_TARGETS[@]}"; do
+    CI_TEST_RUNS+=("${SERVER_MANIFEST_REL}|${DESK_SERVER_PKG}|test:${target}")
+  done
+  CI_TEST_RUNS+=("${SERVER_MANIFEST_REL}|${DESK_SERVER_PKG}|lib-filtered")
+  for spec in "${STAGE10_CARGO_TEST_SPECS[@]}"; do
+    IFS='|' read -r pkg extra_flags <<< "$spec"
+    flags_scope="all"
+    if [ -n "$extra_flags" ]; then
+      flags_scope="flags:${extra_flags// /+}"
+    fi
+    CI_TEST_RUNS+=("${SERVER_MANIFEST_REL}|${pkg}|${flags_scope}")
+  done
+  CI_TEST_RUNS+=("${SERVER_MANIFEST_REL}|${DESK_SERVER_PKG}|test:${G1_WIRING_TEST_TARGET}")
+  CI_TEST_RUNS+=("${GPUI_MANIFEST_REL}|${DESK_PROTOCOL_PKG}|test:${DESK_PROTOCOL_E2E_TEST_TARGET}")
+}
+
 CI_STAGE_INVENTORY=(
   "1|af_adr_lint|run_stage_1|af-adr-lint Rust self-test suite|${SERVER_MANIFEST_REL}:${ADR_LINT_PKG}"
   "2|adr_diff_lint|run_stage_2|ADR diff + manifest lint|${LINT_DIFF_REL}"
@@ -523,6 +542,11 @@ main() {
     local entry
     for entry in "${CI_STAGE_INVENTORY[@]}"; do
       echo "STAGE|${entry}"
+    done
+    build_ci_test_runs
+    local run
+    for run in "${CI_TEST_RUNS[@]}"; do
+      echo "TEST|${run}"
     done
     exit 0
   fi

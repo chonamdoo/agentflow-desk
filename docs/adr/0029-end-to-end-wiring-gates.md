@@ -85,6 +85,15 @@ G1(배선 실패)과 G3(미소비 설정 필드)의 초기 허용목록은 [`ADR
 3. **수정 시 동시 제거:** 어떤 `G-id` 결함을 수정하면 같은 PR에서 해당 `G-id`를 허용목록에서 제거해야 한다. 이미 통과하는 항목이 허용목록에 남아 있어도 실패한다.
 4. **종료 목표 (0건):** 병행 유령 기능 해소 작업이 마무리되는 시점의 최종 감사에서 G1·G3 허용목록 모두 **0건**이 되어야 한다.
 
+### 3.1 CI에서 돌지 않는 시험 목록 (`unrun-tests-shrink-only`)
+
+`tools/ci-unrun-tests-pending.txt`는 `server-rs` 워크스페이스와 `desk-protocol`의 시험 대상 가운데 `tools/check-adr-ci.sh`의 어느 CI 단계도 돌리지 않는 것을 한 줄에 하나씩 적는다. 줄 형식은 통합 시험이 `<크레이트 경로>/tests/<파일>`, 단위 시험이 `<크레이트 경로>#unit`이다. CI가 도는 시험의 집합은 `bash tools/check-adr-ci.sh --print-ssot`의 `TEST|` 줄에서 읽는다. 이 줄은 `STAGE10_CARGO_TEST_SPECS`, `SERVER_TEST_TARGETS` 같은 단계 배열에서 만들어 낸다.
+
+1. 존재하는 시험 대상이 CI 단계에도 목록에도 없으면 실패한다. 새 시험은 CI 단계에 붙인다. 목록에 올리는 길은 없다.
+2. 목록에 줄을 더하면 실패한다. 목록 파일을 지우거나 이름을 바꾸거나 바이너리 diff로 바꿔도 실패한다.
+3. 목록의 대상을 CI 단계가 이미 돌리거나 대상 파일이 없어졌는데 줄이 남아 있어도 실패한다.
+4. 분류: 규칙은 Class A 영구 검사다. 목록의 내용은 이행기 자료이고 목표는 0줄이다.
+
 ---
 
 ## 4. Class A / Class B 경계 및 실행·CI 전환 (`ADR-0002` §2.3, `ADR-0023`)
@@ -95,6 +104,7 @@ G1(배선 실패)과 G3(미소비 설정 필드)의 초기 허용목록은 [`ADR
 | `G1`의 UI 차단 기능 표지(`ADR-0027` `capability::gate()`, `snapshot.capabilities`, `capabilityState()`) | **Class A (영구 코어)** | [`ADR-0027`](0027-desk-capability-flags-and-fail-closed-gate.md) §3을 따른다(관문·집합은 영구, 개별 `not_built` 고정 답은 구현 시 제거) |
 | `G1` UI 숨김·비활성화 증명에 사용하는 GPUI 화면 갤러리(`ADR-0026`) | **Class B (삭제 가능 하네스)** | [`ADR-0026`](0026-gpui-screen-gallery-and-layout-gate.md) §3–§4를 따른다. 갤러리가 Unship되더라도 G1 관문 자체(Class A)는 유지하며, UI 숨김·비활성화 증명은 단위·컴포넌트 시험으로 계속 강제한다 |
 | `G1`·`G3` 축소 전용 허용목록 파일의 항목 목록 | **임시 (이행기)** | 유령 기능 해소 완료 시 0건으로 비운다. 단, "허용목록 추가 금지·미등록 항목 0건" 규칙 자체는 Class A 영구 검사로 유지한다 |
+| CI에서 돌지 않는 시험 축소 전용 목록 파일의 항목 (`tools/ci-unrun-tests-pending.txt`) | **임시 (이행기)** | 목록의 모든 시험이 CI 단계에 붙으면 0줄로 비운다. `unrun-tests-shrink-only` 규칙 자체는 Class A 영구 검사로 유지한다 |
 
 ### 로컬 실행 우선과 향후 CI 배선
 

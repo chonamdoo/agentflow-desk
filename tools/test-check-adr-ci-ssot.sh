@@ -33,6 +33,18 @@ STAGE|8|provider_conformance|run_stage_8|provider conformance + bot permission e
 STAGE|9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|server-rs/Cargo.toml:af-arch-lint,.agent-flow/arch-rules.toml
 STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner+af-protocol,app/apps/web/src/generated/contracts,design/model/Cargo.toml:check_model_drift
 STAGE|11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + bots write-scope real-server e2e|server-rs/Cargo.toml:af-desk-server::g1_wiring_gate+af-desk-tools,experiments/desk-gpui/Cargo.toml:desk-protocol::bots_write_scope_real_server_e2e
+TEST|server-rs/Cargo.toml|af-adr-lint|all
+TEST|server-rs/Cargo.toml|af-desk-server|test:provider_conformance
+TEST|server-rs/Cargo.toml|af-desk-server|test:agy_ro_failclosed_e2e
+TEST|server-rs/Cargo.toml|af-desk-server|test:bot_resume_reseed_e2e
+TEST|server-rs/Cargo.toml|af-desk-server|test:bot_write_scope_e2e
+TEST|server-rs/Cargo.toml|af-desk-server|test:af_delegation_and_room_reply_target_e2e
+TEST|server-rs/Cargo.toml|af-desk-server|lib-filtered
+TEST|server-rs/Cargo.toml|af-desk-tools|all
+TEST|server-rs/Cargo.toml|af-journey-runner|flags:--lib+--bins
+TEST|server-rs/Cargo.toml|af-protocol|all
+TEST|server-rs/Cargo.toml|af-desk-server|test:g1_wiring_gate
+TEST|experiments/desk-gpui/Cargo.toml|desk-protocol|test:bots_write_scope_real_server_e2e
 EOF
 )
   if [ "$SSOT_OUT" != "$EXPECTED_SSOT" ]; then

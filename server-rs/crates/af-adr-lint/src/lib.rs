@@ -28,6 +28,7 @@ use crate::rejection_pairing::check_rejection_test_pairing;
 use crate::repo_guards::{RepoGuardConfig, check_repo_guards};
 use crate::rules::{
     RuleContext, check_file_diff, check_g1_pending_list, check_gallery_pending_list,
+    check_unrun_tests_list_diff, check_unrun_tests_repo,
 };
 use crate::token_baseline::check_design_tokens;
 use crate::w7b1_ratchets::{
@@ -94,6 +95,8 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
             contents.push(content);
         }
         check_gallery_pending_list(&file_diffs, &mut violations);
+        check_unrun_tests_list_diff(&file_diffs, &mut violations);
+        check_unrun_tests_repo(&config.repo_root, &mut violations);
         check_g1_pending_list(&file_diffs, &mut violations);
         check_g3_pending_diff(&file_diffs, &mut violations);
         let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs
@@ -207,6 +210,7 @@ pub fn lint_diff_text_with_files(
         contents.push(content);
     }
     check_gallery_pending_list(&file_diffs, &mut violations);
+    check_unrun_tests_list_diff(&file_diffs, &mut violations);
     check_g1_pending_list(&file_diffs, &mut violations);
     check_g3_pending_diff(&file_diffs, &mut violations);
     let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs
