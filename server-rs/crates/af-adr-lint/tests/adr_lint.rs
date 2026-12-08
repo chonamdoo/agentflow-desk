@@ -1551,7 +1551,11 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
         "server-rs/target/release/af-desk-tools",
         "#!/bin/sh\nexit 0\n",
     );
-    sandbox.write("bin/cargo", "#!/bin/sh\nexit 0\n");
+    sandbox.write(
+        "server-rs/target/release/af-desk-server",
+        "#!/bin/sh\nexit 0\n",
+    );
+    sandbox.write("bin/cargo", "#!/bin/sh\necho mock_test: test\nexit 0\n");
     sandbox.write("bin/rustfmt", "#!/bin/sh\nexit 0\n");
     sandbox.write(
         "bin/git",
@@ -1565,6 +1569,7 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
             "tools/check-adr-ci.sh",
             "tools/lint-diff.sh",
             "server-rs/target/release/af-desk-tools",
+            "server-rs/target/release/af-desk-server",
             "bin/cargo",
             "bin/rustfmt",
             "bin/git",
