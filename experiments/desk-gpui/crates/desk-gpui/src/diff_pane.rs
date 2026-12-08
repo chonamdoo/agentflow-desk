@@ -364,6 +364,27 @@ impl DiffPane {
         self.files_error = None;
     }
 
+    pub fn set_browser_backend_context(
+        &mut self,
+        client_slot: Arc<std::sync::Mutex<Option<desk_protocol::DeskClient>>>,
+        runtime: Arc<tokio::runtime::Runtime>,
+        cx: &mut Context<Self>,
+    ) {
+        self.browser.update(cx, |browser, _| {
+            browser.set_backend_context(client_slot, runtime);
+        });
+    }
+
+    pub fn set_capabilities(
+        &mut self,
+        capabilities: Option<desk_protocol::Capabilities>,
+        cx: &mut Context<Self>,
+    ) {
+        self.browser.update(cx, |browser, cx| {
+            browser.set_capabilities(capabilities, cx);
+        });
+    }
+
     pub fn clear_session(&mut self) {
         self.session_id = None;
         self.displayed_session_id = None;

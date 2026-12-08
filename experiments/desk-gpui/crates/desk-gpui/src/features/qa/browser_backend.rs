@@ -38,6 +38,8 @@ pub enum BrowserUpdate {
         browsers: Result<QaBrowserSessionsResponse, String>,
         devices: Result<QaMobileDevicesResponse, String>,
     },
+    WebInventory(Result<QaBrowserSessionsResponse, String>),
+    MobileInventory(Result<QaMobileDevicesResponse, String>),
     Session(QaBrowserSessionSummary),
     Closed(String),
     Assertion(QaBrowserAssertResponse),
@@ -50,62 +52,87 @@ pub enum BrowserUpdate {
     },
 }
 
-impl BrowserCommand {
-    pub async fn execute(self, client: &DeskClient) -> Result<BrowserUpdate, String> {
-        match self {
-            Self::Discover => {
-                let (browsers, devices) = tokio::join!(
-                    client.list_qa_browser_sessions(),
-                    client.list_qa_mobile_devices()
-                );
-                Ok(BrowserUpdate::Inventory {
-                    browsers: browsers.map_err(|err| err.to_string()),
-                    devices: devices.map_err(|err| err.to_string()),
-                })
-            }
-            Self::Start(request) => client
-                .create_qa_browser_session(&request)
-                .await
-                .map(|response| BrowserUpdate::Session(response.session))
-                .map_err(|err| err.to_string()),
-            Self::Web(id, action) => action.execute(client, &id).await,
-            Self::DeviceInput(platform, id, request) => {
-                let response = client
-                    .send_qa_mobile_input(platform, &id, &request)
-                    .await
-                    .map_err(|err| err.to_string())?;
-                if !response.ok {
-                    return Err("기기가 입력을 처리하지 못했어요.".to_string());
-                }
-                Ok(BrowserUpdate::DeviceInputAccepted)
-            }
-            Self::BootDevice(platform, id) => {
-                let response = client
-                    .boot_mobile_device(platform, &id)
-                    .await
-                    .map_err(|_| {
-                        "기기를 부팅하지 못했어요. 잠시 후 다시 시도해 주세요.".to_string()
-                    })?;
-                if !response.ok {
-                    return Err("기기를 부팅하지 못했어요.".to_string());
-                }
-                Ok(BrowserUpdate::DeviceBootRequested)
-            }
-            Self::ShutdownDevice(platform, id) => {
-                let response = client
-                    .shutdown_mobile_device(platform, &id)
-                    .await
-                    .map_err(|_| {
-                        "기기를 종료하지 못했어요. 잠시 후 다시 시도해 주세요.".to_string()
-                    })?;
-                if !response.ok {
-                    return Err("기기를 종료하지 못했어요.".to_string());
-                }
-                Ok(BrowserUpdate::DeviceShutdownRequested(platform, id))
-            }
-            Self::Poll(target, previous) => Ok(poll_preview(client, target, previous).await),
-        }
+pub async fn execute_web_discover(client: &DeskClient) -> BrowserUpdate {
+    BrowserUpdate::WebInventory(
+        client
+            .list_qa_browser_sessions()
+            .await
+            .map_err(|err| err.to_string()),
+    )
+}
+
+pub async fn execute_mobile_discover(client: &DeskClient) -> BrowserUpdate {
+    BrowserUpdate::MobileInventory(
+        client
+            .list_qa_mobile_devices()
+            .await
+            .map_err(|err| err.to_string()),
+    )
+}
+
+pub async fn execute_web_start(
+    client: &DeskClient,
+    request: QaBrowserCreateRequest,
+) -> Result<BrowserUpdate, String> {
+    client
+        .create_qa_browser_session(&request)
+        .await
+        .map(|response| BrowserUpdate::Session(response.session))
+        .map_err(|err| err.to_string())
+}
+
+pub async fn execute_mobile_input(
+    client: &DeskClient,
+    platform: QaPlatform,
+    id: &str,
+    request: QaMobileInput,
+) -> Result<BrowserUpdate, String> {
+    let response = client
+        .send_qa_mobile_input(platform, id, &request)
+        .await
+        .map_err(|err| err.to_string())?;
+    if !response.ok {
+        return Err("기기가 입력을 처리하지 못했어요.".to_string());
     }
+    Ok(BrowserUpdate::DeviceInputAccepted)
+}
+
+pub async fn execute_mobile_boot(
+    client: &DeskClient,
+    platform: QaPlatform,
+    id: &str,
+) -> Result<BrowserUpdate, String> {
+    let response = client
+        .boot_mobile_device(platform, id)
+        .await
+        .map_err(|_| "기기를 부팅하지 못했어요. 잠시 후 다시 시도해 주세요.".to_string())?;
+    if !response.ok {
+        return Err("기기를 부팅하지 못했어요.".to_string());
+    }
+    Ok(BrowserUpdate::DeviceBootRequested)
+}
+
+pub async fn execute_mobile_shutdown(
+    client: &DeskClient,
+    platform: QaPlatform,
+    id: String,
+) -> Result<BrowserUpdate, String> {
+    let response = client
+        .shutdown_mobile_device(platform, &id)
+        .await
+        .map_err(|_| "기기를 종료하지 못했어요. 잠시 후 다시 시도해 주세요.".to_string())?;
+    if !response.ok {
+        return Err("기기를 종료하지 못했어요.".to_string());
+    }
+    Ok(BrowserUpdate::DeviceShutdownRequested(platform, id))
+}
+
+pub async fn execute_web_action(
+    client: &DeskClient,
+    id: &str,
+    action: BrowserAction,
+) -> Result<BrowserUpdate, String> {
+    action.execute(client, id).await
 }
 
 impl BrowserAction {
@@ -148,26 +175,30 @@ impl BrowserAction {
     }
 }
 
-async fn poll_preview(
+pub async fn execute_web_poll(
     client: &DeskClient,
-    target: BrowserTarget,
+    id: &str,
     previous: Option<Arc<[u8]>>,
 ) -> BrowserUpdate {
-    let (bytes, diagnostics) = match target {
-        BrowserTarget::Web(id) => {
-            let (bytes, diagnostics) = tokio::join!(
-                client.get_qa_browser_screenshot(&id),
-                client.get_qa_browser_diagnostics(&id)
-            );
-            (bytes, Some(diagnostics.map_err(|err| err.to_string())))
-        }
-        BrowserTarget::Device(platform, id) => {
-            (client.get_qa_mobile_screenshot(platform, &id).await, None)
-        }
-    };
+    let shot_fut = client.get_qa_browser_screenshot(id);
+    let diag_fut = client.get_qa_browser_diagnostics(id);
+    let (bytes, diagnostics) = tokio::join!(shot_fut, diag_fut);
     BrowserUpdate::Preview {
         frame: decode_preview(bytes, previous).await,
-        diagnostics,
+        diagnostics: Some(diagnostics.map_err(|err| err.to_string())),
+    }
+}
+
+pub async fn execute_mobile_poll(
+    client: &DeskClient,
+    platform: QaPlatform,
+    id: &str,
+    previous: Option<Arc<[u8]>>,
+) -> BrowserUpdate {
+    let bytes = client.get_qa_mobile_screenshot(platform, id).await;
+    BrowserUpdate::Preview {
+        frame: decode_preview(bytes, previous).await,
+        diagnostics: None,
     }
 }
 

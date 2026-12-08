@@ -207,14 +207,14 @@ fn count_pending_entries(root: &Path, rel: &str) -> usize {
 }
 
 #[test]
-fn live_workspace_release_audit_passes_pre_release_and_blocks_release_until_pending_zero() {
+fn live_workspace_release_audit_passes_pre_and_release_with_zero_pending() {
     let ws = workspace_root();
     let expected_g1 = count_pending_entries(&ws, "tools/g1-wiring-pending.txt");
     let expected_g3 = count_pending_entries(&ws, "tools/g3-settings-pending.txt");
-    let expected_total = expected_g1 + expected_g3;
-    assert!(
-        expected_total > 0,
-        "expected active pending items before full release"
+    assert_eq!(
+        expected_g1 + expected_g3,
+        0,
+        "expected g1 and g3 pending items to be resolved"
     );
 
     let pre = check_repo(&ws, Some("HEAD"), false);
@@ -224,11 +224,11 @@ fn live_workspace_release_audit_passes_pre_release_and_blocks_release_until_pend
     assert!(pre.g4_ok);
     assert_eq!(pre.executed_journey_tests, 2);
     assert_eq!(pre.capability_gated_count, 5);
-    assert_eq!(pre.g1_pending_count, Some(expected_g1));
+    assert_eq!(pre.g1_pending_count, Some(0));
     assert_eq!(pre.g2_pending_count, 0);
-    assert_eq!(pre.g3_pending_count, expected_g3);
+    assert_eq!(pre.g3_pending_count, 0);
     assert_eq!(pre.g5_pending_count, 0);
-    assert_eq!(pre.total_ungated_non_works, expected_total);
+    assert_eq!(pre.total_ungated_non_works, 0);
 
     let rel = check_repo_with_options(
         &ws,
@@ -239,16 +239,12 @@ fn live_workspace_release_audit_passes_pre_release_and_blocks_release_until_pend
         },
     );
     assert!(
-        !rel.ok,
-        "release mode must fail while {expected_total} pending remain"
-    );
-    assert!(
-        rel.errors.iter().any(|e| e.contains(&format!(
-            "release blocked: {expected_total} ungated non-WORKS item(s) remain"
-        ))),
-        "errors={:?}",
+        rel.ok,
+        "release mode must pass with 0 pending, got {:?}",
         rel.errors
     );
+    assert_eq!(rel.total_ungated_non_works, 0);
+    assert!(rel.errors.is_empty(), "errors={:?}", rel.errors);
 }
 
 #[test]
