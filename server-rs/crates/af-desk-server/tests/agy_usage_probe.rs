@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,13 +18,58 @@ use af_desk_server::providers::agy_usage_probe::{
     AGY_PROBE_USAGE_JSON_ARGS, AGY_PROBE_VERSION_ARGS, AGY_USAGE_PROBE_ALLOW_ISOLATED_ACCOUNTS,
     AGY_USAGE_PROBE_CACHE_TTL, AGY_USAGE_PROBE_ENABLED, AGY_USAGE_PROBE_MIN_VERSION,
     AGY_USAGE_PROBE_TIMEOUT, AgyProbeCommand, AgyQuotaCacheKey, AgyQuotaProbeCache,
-    AgyUsageProbeOptions, AgyUsageProbeOutcome, extract_agy_usage_windows, is_class_b_off_value,
-    is_parent_session_env_key, meets_min_usage_probe_version, parse_agy_usage_probe_output,
-    parse_semver_triple,
+    AgyUsageProbeOptions, AgyUsageProbeOutcome, UNSHIP_TRIGGER, extract_agy_usage_windows,
+    is_class_b_off, is_class_b_off_value, is_parent_session_env_key, meets_min_usage_probe_version,
+    parse_agy_usage_probe_output, parse_semver_triple,
 };
 use af_desk_server::publish_credential::always_stripped_publish_env_keys;
 use af_desk_server::setup_status::{SetupProbeEnv, SetupStatusCache};
-use serde_json::json;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+struct ChildServerGuard {
+    child: Child,
+}
+
+impl Drop for ChildServerGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn http_get(port: u16, token: &str, path: &str) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {token}"))
+        .body(Full::new(bytes::Bytes::new()))
+        .expect("build request");
+    let res = sender.send_request(req).await.expect("send request");
+    let status = res.status();
+    let raw = res
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status, parsed)
+}
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -68,10 +114,11 @@ fn pgid_is_alive(pgid: &str) -> bool {
 }
 
 #[tokio::test]
-async fn default_production_switch_is_off_with_dedicated_15s_timeout_and_never_spawns_agy() {
+async fn default_production_switch_is_on_with_dedicated_15s_timeout_and_respects_class_b_off() {
     const {
-        assert!(!AGY_USAGE_PROBE_ENABLED);
+        assert!(AGY_USAGE_PROBE_ENABLED);
         assert!(!AGY_USAGE_PROBE_ALLOW_ISOLATED_ACCOUNTS);
+        assert!(!UNSHIP_TRIGGER.is_empty());
     }
     assert_eq!(AGY_USAGE_PROBE_MIN_VERSION, (1, 5, 22));
     assert_eq!(AGY_USAGE_PROBE_CACHE_TTL, Duration::from_secs(300));
@@ -82,33 +129,47 @@ async fn default_production_switch_is_off_with_dedicated_15s_timeout_and_never_s
         &AGY_PROBE_USAGE_JSON_ARGS
     );
     let prod_opts = AgyUsageProbeOptions::production();
-    assert!(!prod_opts.is_active());
+    assert!(prod_opts.enabled);
+    assert_eq!(prod_opts.is_active(), !is_class_b_off());
+    assert!(prod_opts.with_class_b_off(false).is_active());
+    assert!(!prod_opts.with_class_b_off(true).is_active());
     assert!(!prod_opts.allow_isolated_accounts);
     assert_eq!(prod_opts.timeout, Duration::from_secs(15));
+    assert_eq!(prod_opts.cache_ttl, Duration::from_secs(300));
 
-    let root = unique_temp_dir("default-off");
+    let root = unique_temp_dir("default-on");
     let bin_dir = root.join("bin");
     let home_dir = root.join("home");
     fs::create_dir_all(&home_dir).expect("home");
-    let spawned_marker = root.join("spawned.marker");
+    let argv_log = root.join("argv.log");
 
     write_fake_agy(
         &bin_dir,
         &format!(
-            "#!/bin/sh\necho spawned >> '{}'\nexit 0\n",
-            spawned_marker.display()
+            "#!/bin/sh\n\
+printf '%s\\n' \"$*\" >> '{}'\n\
+if [ \"$1\" = \"--version\" ]; then\n\
+  echo 'agy 1.5.25'\n\
+  exit 0\n\
+fi\n\
+if [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then\n\
+  echo '{{\"status\":\"SUCCESS\",\"command\":{{\"name\":\"usage\",\"data\":{{\"groups\":[{{\"name\":\"gemini\",\"buckets\":[{{\"id\":\"gemini-5h\",\"window\":\"5h\",\"remaining_fraction\":0.7}}]}}]}}}}}}'\n\
+  exit 0\n\
+fi\n\
+exit 99\n",
+            argv_log.display()
         ),
     );
 
     let prod_env = SetupProbeEnv::for_production(&root);
-    assert!(!prod_env.agy_usage_probe_enabled);
+    assert!(prod_env.agy_usage_probe_enabled);
     assert_eq!(prod_env.command_timeout, Duration::from_secs(5));
     assert_eq!(prod_env.agy_usage_probe_timeout, Duration::from_secs(15));
 
     let isolated_env =
         SetupProbeEnv::for_isolated_path(bin_dir.clone(), home_dir.clone(), Duration::from_secs(2))
             .with_class_b_off(false);
-    assert!(!isolated_env.agy_usage_probe_enabled);
+    assert!(isolated_env.agy_usage_probe_enabled);
 
     let cache = SetupStatusCache::default();
     cache.configure_for_test(Some(isolated_env), Some(Duration::from_secs(300)));
@@ -120,17 +181,39 @@ async fn default_production_switch_is_off_with_dedicated_15s_timeout_and_never_s
         .find(|c| c.id == "agy")
         .expect("agy check");
     assert!(agy.installed);
-    assert_eq!(agy.state, "unknown");
-    assert_eq!(agy.logged_in, None);
-    assert!(agy.login_deferred_to_session);
-    assert_eq!(agy.message, "세션 시작 시 확인");
-    assert!(!spawned_marker.exists());
+    assert_eq!(agy.version.as_deref(), Some("1.5.25"));
+    assert_eq!(agy.state, "ok");
+    assert_eq!(agy.logged_in, Some(true));
+    assert!(!agy.login_deferred_to_session);
+    assert_eq!(agy.message, "로그인됨");
 
-    let quota = SupportedProvider::Agy
-        .probe_quota(&root, &home_dir, Some(&bin_dir.display().to_string()), None)
-        .await;
-    assert_eq!(quota, None);
-    assert!(!spawned_marker.exists());
+    let mut quota_opts = AgyUsageProbeOptions::production().with_class_b_off(false);
+    quota_opts.allow_system_dirs = false;
+    let quota_cache = AgyQuotaProbeCache::default();
+    let windows = probe_agy_quota_with_options(
+        &quota_cache,
+        &root,
+        &home_dir,
+        Some(&bin_dir.display().to_string()),
+        None,
+        &quota_opts,
+        true,
+    )
+    .await
+    .expect("quota windows");
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].window_id, "gemini-5h");
+    assert!((windows[0].used_percent.expect("used") - 30.0).abs() < 1e-6);
+
+    let argv_lines: Vec<String> = fs::read_to_string(&argv_log)
+        .expect("argv log")
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        argv_lines,
+        vec!["--version", "usage --json", "--version", "usage --json"]
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -145,7 +228,11 @@ async fn class_b_off_disables_probe_even_when_opted_in() {
     let root = unique_temp_dir("class-b-off");
     let bin_dir = root.join("bin");
     let home_dir = root.join("home");
+    let data_dir = root.join("data");
+    let lock_home = root.join("lock");
     fs::create_dir_all(&home_dir).expect("home");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_home).expect("lock");
     let spawned_marker = root.join("spawned.marker");
 
     write_fake_agy(
@@ -155,6 +242,20 @@ async fn class_b_off_disables_probe_even_when_opted_in() {
             spawned_marker.display()
         ),
     );
+
+    let default_env_suppressed =
+        SetupProbeEnv::for_isolated_path(bin_dir.clone(), home_dir.clone(), Duration::from_secs(2))
+            .with_class_b_off(true);
+    assert!(default_env_suppressed.agy_usage_probe_enabled);
+    let default_check = SupportedProvider::Agy
+        .probe_setup(&default_env_suppressed)
+        .await;
+    assert!(default_check.installed);
+    assert_eq!(default_check.state, "unknown");
+    assert_eq!(default_check.logged_in, None);
+    assert!(default_check.login_deferred_to_session);
+    assert_eq!(default_check.message, "세션 시작 시 확인");
+    assert!(!spawned_marker.exists());
 
     let env =
         SetupProbeEnv::for_isolated_path(bin_dir.clone(), home_dir.clone(), Duration::from_secs(2))
@@ -169,6 +270,20 @@ async fn class_b_off_disables_probe_even_when_opted_in() {
     assert!(!spawned_marker.exists());
 
     let quota_cache = AgyQuotaProbeCache::default();
+    let prod_suppressed = AgyUsageProbeOptions::production().with_class_b_off(true);
+    let quota_prod = probe_agy_quota_with_options(
+        &quota_cache,
+        &root,
+        &home_dir,
+        Some(&bin_dir.display().to_string()),
+        None,
+        &prod_suppressed,
+        true,
+    )
+    .await;
+    assert_eq!(quota_prod, None);
+    assert!(!spawned_marker.exists());
+
     let opts =
         AgyUsageProbeOptions::for_test(true, Duration::from_secs(2), Duration::from_secs(300))
             .with_class_b_off(true);
@@ -185,6 +300,61 @@ async fn class_b_off_disables_probe_even_when_opted_in() {
     assert_eq!(quota, None);
     assert!(!spawned_marker.exists());
 
+    let token = "agy-class-b-off-probe-token-0123456789";
+    let token_path = root.join("token.txt");
+    fs::write(&token_path, format!("{token}\n")).expect("write token");
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
+        .env("AFDESK_B_OFF", "1")
+        .env(
+            "AFDESK_MIGRATIONS_DIR",
+            af_desk_db::test_support::migrations_dir(),
+        )
+        .env("HOME", &home_dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().expect("token path"),
+            "--lock-home",
+            lock_home.to_str().expect("lock path"),
+            "--data-dir",
+            data_dir.to_str().expect("data path"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn af-desk-server");
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let _guard = ChildServerGuard { child };
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    let n = reader.read_line(&mut ready_line).expect("ready line");
+    assert!(n > 0, "server exited before ready line");
+    let ready: Value = serde_json::from_str(ready_line.trim()).expect("parse ready");
+    let port = ready["port"].as_u64().expect("ready port") as u16;
+
+    let (st, setup_body) = http_get(port, token, "/api/setup/status?refresh=1").await;
+    assert_eq!(st, StatusCode::OK, "body={setup_body}");
+    let agy_http = setup_body["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|c| c["id"] == "agy")
+        .expect("agy check");
+    assert_eq!(agy_http["installed"], json!(true));
+    assert_eq!(agy_http["state"], "unknown");
+    assert_eq!(agy_http["loggedIn"], Value::Null);
+    assert_eq!(agy_http["loginDeferredToSession"], json!(true));
+    assert_eq!(agy_http["message"], "세션 시작 시 확인");
+    assert!(!spawned_marker.exists());
+
+    drop(_guard);
     let _ = fs::remove_dir_all(&root);
 }
 

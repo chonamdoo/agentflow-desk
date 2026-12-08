@@ -404,7 +404,7 @@ async fn t_d1_status_usability_matrix_and_degraded_kit_fallback() {
     assert_eq!(ready["required"], json!(2));
     assert_eq!(ready["supportsEffort"]["claude"], json!(true));
     assert_eq!(ready["supportsEffort"]["codex"], json!(true));
-    assert_eq!(ready["supportsEffort"]["agy"], json!(false));
+    assert_eq!(ready["supportsEffort"]["agy"], json!(true));
     let claude_ready = ready["units"]
         .as_array()
         .expect("units")
