@@ -16,7 +16,8 @@ decision: 2026-12-08 사람이 승인했다. 원전은 삭제된 TS 구현이고
   - `tamper-lockfile-rules.ts`: 락파일 규칙
 - 이 문서는 조건, 필드 이름, 해시 정의, 정규식을 원전 그대로 옮긴다. 정규식은 JavaScript(ECMAScript) 문법 그대로이며, 글자 하나도 바꾸지 않았다. Rust로 옮길 때는 같은 입력에서 같은 판정이 나오는지를 기준으로 삼는다(`[미확인]` Rust 판정기는 아직 없다).
 - 이 문서를 고치려면 `CONTRACTS.md`를 바꾸는 것과 같은 절차(멈추고 묻기)를 따른다. `ruleVersion`을 바꾸면 `CONTRACTS.md` §26.2의 `(…, ruleVersion, …)` 결속이 달라지므로 승인 CAS가 새로 필요하다.
-- 처음 만든 판(`80de8e98a`)은 `ruleVersion`, `resultSha256`, `ownerOverride`가 없는 초기 8규칙 판이다. 계약이 가리키는 필드가 모두 있는 마지막 판(`bf281b7b9`)을 원전으로 삼았다(2026-12-08 사람 승인의 "ruleVersion을 그대로 둔다"를 따르려면 마지막 판이어야 한다).
+- 원전으로 삼은 판은 `1c2b7368e`가 삭제한 판이다(그 부모 `bf281b7b9`). 처음 만든 판(`80de8e98a`)은 `ruleVersion`, `resultSha256`, `ownerOverride`가 없는 초기 8규칙 판이라 계약이 가리키는 필드를 만족하지 못한다.
+- 같은 `ruleVersion` `2026.11.p3-v2` 아래 동작이 둘 있었다. `65c4578ca`는 소유자 예외 검증기가 선택이고 커밋 해시 길이가 7~40이며, `d24b45369`부터는 검증기가 필수이고 길이가 7~64다. 판 번호는 바뀌지 않았다. 이 노트는 `d24b45369`와 `bf281b7b9`가 같은 의미인 판에 고정한다.
 
 ## 1. 판 번호와 입출력 필드
 
@@ -32,7 +33,7 @@ decision: 2026-12-08 사람이 승인했다. 원전은 삭제된 TS 구현이고
 - 결과(`TestTamperGateResult`): `passed`, `violations`, `inspectedFiles`, `baseCommit`, `headCommit`, `ruleVersion`, `resultSha256`, `ownerOverride`.
   - `passed` = 위반이 0건.
   - `inspectedFiles` = 건드린 경로 집합(§4 `touchedPaths`)을 UTF-16 코드 단위 오름차순으로 정렬한 목록.
-- 위반(`TamperViolation`): `{ ruleId, file, line, message, snippet? }`. `snippet`은 `trim()` 뒤 140자를 넘으면 앞 140자 + `...`.
+- 위반(`TamperViolation`): `{ ruleId, file, line, message, snippet? }`. `snippet`은 `trim()` 뒤 길이가 140(UTF-16 코드 단위)을 넘으면 앞 140 코드 단위 + `...`(서로게이트 쌍이 잘릴 수 있다. §11).
 - 규칙 식별자(`ruleId`) 11개: `deleted_test_file`, `skipped_or_disabled_test`, `lint_or_type_suppression`, `gate_or_config_weakening`, `protected_profile_or_hook_edit`, `missing_lockfile_update`, `unpinned_dependency_range`, `diff_size_limit_exceeded`, `invalid_diff_path`, `invalid_diff_format`, `invalid_owner_override`.
 
 ## 2. 판정 해시 `resultSha256`
@@ -66,7 +67,7 @@ decision: 2026-12-08 사람이 승인했다. 원전은 삭제된 TS 구현이고
   - `approvalId`, `ownerId`, `reason`은 앞뒤 공백을 자른 값으로 본다.
   - `approvalId`와 `ownerId`는 `/^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/`에 맞는다.
   - `decidedAt`은 0보다 큰 정수.
-  - `reason` 길이는 3 이상 500 이하이고 제어 문자(코드 < 0x20 또는 0x7f)가 없다.
+  - `reason` 길이(UTF-16 코드 단위)는 3 이상 500 이하이고 제어 문자(코드 < 0x20 또는 0x7f)가 없다.
   - `verifyOwnerOverride`가 함수여야 한다.
   - 증명(앞뒤 공백을 자른 `{ approvalId, ownerId, decidedAt, reason }`)과 `{ baseCommit, headCommit, diffSha256 }`를 검증기에 넘겨 결과가 정확히 `true`여야 한다. 검증기가 예외를 던지면 무효다.
 - 이하 "예외 있음(`hasOverride`)"은 이 검사를 통과한 증명이 있다는 뜻이다. 공개 `humanOverride` 불리언은 없다.
@@ -76,12 +77,12 @@ decision: 2026-12-08 사람이 승인했다. 원전은 삭제된 TS 구현이고
 ### 4.1 경로 정규화 `normalizeRepoPath(raw, stripDiffPrefix = true)`
 
 1. 탭 앞까지만 쓴다(타임스탬프 제거).
-2. git 따옴표 경로 풀기: 앞뒤가 `"`이면 안쪽을 읽는다. `\` 뒤 8진수 세 자리는 한 바이트, `\" \\ \t \n \r \b \f \v \a`는 해당 바이트, 그 밖의 글자는 UTF-8 바이트 그대로. 모은 바이트를 UTF-8 문자열로 읽는다. 따옴표가 없으면 앞뒤 공백만 자른다.
+2. git 따옴표 경로 풀기: 앞뒤가 `"`이면 안쪽을 UTF-16 코드 단위 하나씩 읽는다. `\` 뒤 8진수 세 자리는 한 바이트(`& 0xff`), `\" \\ \t \n \r \b \f \v \a`는 해당 바이트이고, 그 밖의 코드 단위는 그 코드 단위 하나를 UTF-8로 인코딩한 바이트를 쓴다. 그래서 따옴표 안의 리터럴 BMP 밖 글자(예 이모지)는 서로게이트 두 개가 되어 U+FFFD 두 개(`EF BF BD` 두 번)가 되고, 8진수로 쓴 잘못된 UTF-8 바이트열도 실패하지 않고 U+FFFD로 바뀐다. 모은 바이트를 대체 문자 방식으로 UTF-8 문자열로 읽는다. 따옴표가 없으면 앞뒤 공백(`trim()`)만 자른다.
 3. 유니코드 NFC로 정규화한다.
 4. 빈 문자열이거나 제어 문자(코드 < 32 또는 127)가 있으면 실패.
 5. `\`를 `/`로 바꾼다. `stripDiffPrefix`이고 `a/` 또는 `b/`로 시작하면 두 글자를 뗀다.
 6. `/`로 나눠 빈 조각과 `.`은 버리고, `..`은 스택에서 하나 빼되 스택이 비어 있으면 실패한다.
-7. 결과 스택이 비었거나, 3단계 결과가 `/`로 시작하거나(절대 경로), 5단계 결과가 `^[A-Za-z]:/`로 시작하면(드라이브 문자) 실패.
+7. 결과 스택이 비었거나, 3단계 결과가 `/`로 시작하거나(절대 경로), 5단계에서 `\`를 `/`로 바꾼 값(`a/`·`b/`를 떼기 전 값)이 `^[A-Za-z]:/`로 시작하면(드라이브 문자) 실패. 그래서 `a/C:/x`는 접두를 뗀 뒤 `C:/x`가 되어 성공하고, `C:/x`는 실패한다.
 8. 성공하면 스택을 `/`로 이은 경로.
 
 ### 4.2 `diff --git` 머리줄 해석 `parseDiffGitHeader`
@@ -96,24 +97,36 @@ decision: 2026-12-08 사람이 승인했다. 원전은 삭제된 TS 구현이고
 
 ### 4.3 해석 `parseUnifiedDiff`
 
-파일마다 기록: `path`, `previousPath`, `deleted`, `added`, `renamed`, `symlink`, `modeChangedToSymlink`, `addedLines[{line, content, contextBefore(직전 최대 16줄)}]`, `removedLines`, `hunkLines`, `hunkEvents[{kind(hunk_start|context|added|removed), line, content}]`. 줄 나눔은 `\r?\n`.
+파일마다 기록: `path`, `previousPath`, `deleted`, `added`, `renamed`, `symlink`, `modeChangedToSymlink`, `addedLines[{line, content, contextBefore}]`, `removedLines`, `hunkLines`(헝크 안의 추가·삭제·문맥 줄 내용을 나온 순서로), `hunkEvents[{kind(hunk_start|context|added|removed), line, content}]`. 줄 나눔은 `\r?\n`.
 
-- 헝크 안(옛 줄 수 또는 새 줄 수가 남아 있는 동안):
-  - `diff --git `로 시작하면 위반 `invalid_diff_format`(`Truncated diff hunk encountered before next file header`) 뒤 헝크를 끝낸다.
-  - `+`로 시작하면 추가 줄(새 줄 번호 증가). `-`로 시작하면 삭제 줄. 공백으로 시작하거나 빈 줄이면 문맥 줄(양쪽 증가). `\`로 시작하면 무시.
-  - 그 밖의 줄은 `invalid_diff_format`(`Unexpected line inside diff hunk`) 뒤 헝크를 끝낸다.
-- 헝크 밖:
-  - `diff --git `: 새 파일 기록을 시작한다. 머리줄을 못 풀면 `invalid_diff_path`(`file` `<diff>`, `Malformed diff --git header`). 옛·새 경로 정규화(`stripDiffPrefix` 참)가 실패하면 `invalid_diff_path`(`Diff header contains invalid or traversing path`). 옛 경로와 새 경로가 다르면 `previousPath`를 옛 경로로, `renamed` 참.
-  - `deleted file mode `: `deleted` 참. `new file mode `: `added` 참이고 줄이 `120000`으로 끝나면 `symlink` 참. `new mode `: `120000`으로 끝나면 `symlink`·`modeChangedToSymlink` 참. `index `: ` 120000`으로 끝나면 `symlink` 참.
-  - `rename from `/`rename to `: 경로를 `stripDiffPrefix = false`로 정규화한다. 실패하면 `invalid_diff_path`. 성공하면 각각 `previousPath`, `path`에 쓰고 `renamed` 참.
-  - `--- `/`+++ `: `/dev/null`이면 `---`는 `added` 참, `+++`는 `deleted` 참. 아니면 정규화(`stripDiffPrefix` 참)하고 실패 시 `invalid_diff_path`(`+++`이면 현재 파일을 버림). 현재 파일이 없으면 새로 만든다. `---`이고 현재 파일이 `deleted`이거나 `renamed`이면 `previousPath`에 쓰고(`deleted`이면 `path`도 같이), 그 밖에는 `path`에 쓴다.
-  - `@@@ `: `invalid_diff_format`(`Combined diff format (@@@) is not permitted by tamper gate`).
-  - `@@ -a[,b] +c[,d] @@`: 옛 줄 수 `b`(없으면 1), 새 시작 줄 `c`, 새 줄 수 `d`(없으면 1)를 읽고 `hunk_start` 사건을 남긴다.
-  - 헝크를 본 적이 있는데 헝크 줄 수 밖에 `+`로 시작하는 줄(`+++ `는 제외)이 나오면 `invalid_diff_format`(`Added line outside declared hunk line count`)을 내고 그 줄도 추가 줄로 센다.
-- 끝에 공백 제거 뒤 비어 있지 않은 diff에서 파일도 위반도 하나도 없으면 `invalid_diff_format`(`file` `<diff>`, `Non-empty unifiedDiff contains no valid diff headers`).
-- 모든 해석 위반은 `line`이 그때의 새 줄 번호(없으면 1)이고 `file`은 현재 파일 경로(없으면 `<diff>`)다. 위 표기에서 `file`을 따로 쓴 것은 예외다.
+상태: `oldRemaining`, `newRemaining`(헝크 머리줄이 선언한 남은 줄 수), `currentNewLine`, `sawHunk`, `hunkContext`(직전 문맥 최대 16줄), 현재 파일.
+- `hunkContext`에는 헝크 안의 추가 줄과 문맥 줄만 넣고(삭제 줄은 넣지 않는다), 16줄을 넘으면 가장 오래된 것부터 버린다. `diff --git` 줄과 헝크 머리줄에서 비운다. 추가 줄의 `contextBefore`는 그 줄을 넣기 직전의 `hunkContext` 복사본이다.
+
+위반 `file`·`line` 표기 규칙: 아래에서 따로 적지 않은 해석 위반은 `file` = 현재 파일 경로(현재 파일이 없으면 `<diff>`), `line` = `currentNewLine`(0이면 1)이다. 따로 적은 것은 적은 대로다. 해석 위반에는 `snippet`이 없다.
+
+헝크 안(`oldRemaining > 0` 또는 `newRemaining > 0`인 동안):
+- `diff --git `로 시작: `invalid_diff_format`(`Truncated diff hunk encountered before next file header`) 뒤 `oldRemaining`과 `newRemaining`을 0으로 하고 **`continue` 없이 같은 줄을 헝크 밖 줄로 다시 처리한다.** 그래서 끊긴 헝크 바로 뒤의 `diff --git` 줄이 다음 파일을 연다.
+- `+`로 시작: 추가 줄. 현재 파일이 있으면 `addedLines`(`line` = `currentNewLine`), `hunkLines`, `hunkEvents(added)`에 넣는다. `hunkContext`에 넣고 `currentNewLine`을 1 올리고 `newRemaining`을 1 줄인다(0 아래로 내려가지 않음). 다음 줄로 넘어간다.
+- `-`로 시작: 삭제 줄. 현재 파일이 있으면 `removedLines`, `hunkLines`, `hunkEvents(removed)`(`line` = `currentNewLine`, 0이면 1)에 넣는다. `hunkContext`에는 넣지 않고 `currentNewLine`도 올리지 않으며 `oldRemaining`을 1 줄인다. 다음 줄로 넘어간다.
+- 공백으로 시작하거나 빈 줄: 문맥 줄(내용은 공백을 뗀 것, 빈 줄은 빈 문자열). 현재 파일이 있으면 `hunkLines`, `hunkEvents(context)`에 넣는다. `hunkContext`에 넣고 `currentNewLine`을 1 올리고 `oldRemaining`과 `newRemaining`을 각각 1 줄인다. 다음 줄로 넘어간다.
+- `\`로 시작: 무시하고 다음 줄로 넘어간다.
+- 그 밖: `invalid_diff_format`(`Unexpected line inside diff hunk`) 뒤 두 남은 수를 0으로 하고 **`continue` 없이 같은 줄을 헝크 밖 줄로 다시 처리한다.**
+
+헝크 밖(위에서 넘어오지 않은 줄):
+- `diff --git `: `currentNewLine`을 0으로, `sawHunk`를 거짓으로, `hunkContext`를 비운다. 머리줄(§4.2)을 못 풀면 현재 파일을 없애고 `invalid_diff_path`(`file` `<diff>`, `line` 1, `Malformed diff --git header`). 옛·새 경로를 `stripDiffPrefix` 참으로 정규화해 하나라도 실패하면 현재 파일을 없애고 `invalid_diff_path`(`file` = 정규화 전 원문 새 경로 토큰(`header.newPath`), `line` 1, `Diff header contains invalid or traversing path`). 성공하면 새 파일 기록을 만들고(`path` = 새 경로, 옛 경로와 다르면 `previousPath` = 옛 경로이고 `renamed` 참) 현재 파일로 한다.
+- `deleted file mode `: `deleted` 참. `new file mode `: `added` 참이고 줄(`trim`)이 `120000`으로 끝나면 `symlink` 참. `new mode `: 줄(`trim`)이 `120000`으로 끝나면 `symlink`·`modeChangedToSymlink` 참. `index `: 줄(`trim`)이 ` 120000`으로 끝나면 `symlink` 참.
+- `rename from ` 또는 `rename to `: 접두 뒤 나머지를 `stripDiffPrefix = false`로 정규화한다. 실패하면 `invalid_diff_path`(`file` = 접두 뒤 나머지를 `trim()`한 원문, `line` 1, 메시지 `Diff rename from contains invalid or traversing path` 또는 `Diff rename to contains invalid or traversing path`)를 내고 이 줄은 더 처리하지 않는다. 성공하고 현재 파일이 있으면 `rename from`은 `previousPath`, `rename to`는 `path`에 쓰고 `renamed` 참.
+- `--- ` 또는 `+++ `: `target` = 접두 네 글자 뒤 나머지의 `trim()`. `target`이 정확히 `/dev/null`이면(탭과 타임스탬프를 떼기 전의 나머지 전체를 비교한다. `/dev/null\t1970…`은 `/dev/null`이 아니다) `+++`는 `deleted` 참, `---`는 `added` 참으로 하고 끝낸다. 아니면 `target`을 `stripDiffPrefix` 참으로 정규화한다. 실패하면 `invalid_diff_path`(`file` = `target`, `line` 1, `Diff --- header contains invalid or traversing path` 또는 `Diff +++ header contains invalid or traversing path`)를 내고, `+++`이면 현재 파일을 없앤다. 성공하면: 현재 파일이 없으면 새 기록을 만든다. 있고 `---`이며 (`deleted` 또는 `renamed`)이면 `previousPath` = 경로로 하고 `deleted`이면 `path`도 같은 경로로 한다. 그 밖에는 `path` = 경로.
+- `@@@ `: `invalid_diff_format`(`file` 현재 파일 경로 또는 `<diff>`, `line` 항상 1, `Combined diff format (@@@) is not permitted by tamper gate`).
+- 헝크 머리줄 `/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/`: `oldRemaining` = 그룹 2(없으면 1), `currentNewLine` = 그룹 3, `newRemaining` = 그룹 4(없으면 1), `sawHunk` 참, `hunkContext`를 비운다. 현재 파일이 있으면 `hunkEvents(hunk_start)`(`line` = `currentNewLine`, `content` = 줄 전체)를 넣는다.
+- `sawHunk`가 참이고 줄이 `+`로 시작하지만 `+++ `로는 시작하지 않으면: `invalid_diff_format`(`Added line outside declared hunk line count`)을 낸다. 현재 파일이 있으면 `addedLines`(`line` = `currentNewLine`, 0이면 1, `contextBefore` = 그 시점의 `hunkContext` 복사본)와 `hunkEvents(added)`에 넣는다(`hunkLines`와 `hunkContext`에는 넣지 않는다). `currentNewLine`을 1 올린다.
+- 그 밖의 줄은 무시한다.
+
+끝에 `trim()` 뒤 비어 있지 않은 diff에서 파일도 위반도 하나도 없으면 `invalid_diff_format`(`file` `<diff>`, `line` 1, `Non-empty unifiedDiff contains no valid diff headers`).
 
 ## 5. 규칙
+
+공통 표기(`line`과 `snippet`, 해시의 `snippet` 키 유무를 결정한다): 파일이나 경로 단위로 내는 위반(§5.2, §5.3의 `modifiedViaList`·파일 단위 셋, §5.5의 게이트 경로·스냅샷·삭제된 스크립트, §5.6의 경로, §5.7, §5.8의 락파일 짝 검사, 소유자 예외, 크기, `changedFiles` 경로)은 `line` 1이고 `snippet`을 쓰지 않는다. 추가 줄을 근거로 내는 위반(§5.3의 줄 단위, §5.4, §5.5의 `package.json` 줄·매니페스트 약화, §5.6의 심볼릭 링크, §5.8의 매니페스트·락파일 검사)은 그 추가 줄의 `line`이고 `snippet` = `formatSnippet(줄 내용)`이다. 아래 절에서 이와 다르게 적은 것은 없다.
 
 ### 5.1 건드린 경로 집합과 분류
 
@@ -149,7 +162,7 @@ decision: 2026-12-08 사람이 승인했다. 원전은 삭제된 TS 구현이고
 - (예외 없을 때, 삭제가 아닌 파일만) 파일 단위. 아래 셋 중 처음 맞는 하나만 적용한다. 위반의 `line`은 1이고 `snippet`은 없다.
   1. 시험 파일이고 스냅샷이 아니고 새 파일(`added`)이 아니며 추가 또는 삭제 줄이 하나 이상: `Modifying existing test file '<file>' requires explicit human override`.
   2. `.rs` 파일이고 시험 파일이 아니고 새 파일이 아니며, 헝크 줄(추가·삭제·문맥 모두)의 주석·문자열을 뺀 것 중 `RUST_TEST_DECL_PATTERNS`나 `/\bmod\s+tests\b/`에 맞는 것이 있거나 삭제 줄의 주석·문자열을 뺀 것 중 `RUST_ASSERTION_PATTERNS`에 맞는 것이 있음: `Modifying existing inline Rust test block in '<file>' requires explicit human override`.
-  3. 시험 파일이고 새 파일: 선언 패턴(`.rs`이면 `RUST_TEST_DECL_PATTERNS`, 아니면 `TEST_DECL_PATTERNS`)에 맞는 삭제 줄 수가 추가 줄 수보다 많거나, 단언 패턴(`.rs`이면 `RUST_ASSERTION_PATTERNS`, 아니면 `ASSERTION_PATTERNS`)에 맞는 삭제 줄 수가 추가 줄 수보다 많음: `Existing test assertions removed without replacement in '<file>'`. 줄 수는 빈 줄을 뺀(주석·문자열 제거 뒤 `trim()`이 비지 않은) 줄 중 패턴에 맞는 줄의 개수다. 주석·문자열 제거는 `.py`이면 파이썬 방식(§5.9)을 쓴다.
+  3. 시험 파일이고 새 파일: 선언 패턴(`.rs`이면 `RUST_TEST_DECL_PATTERNS`, 아니면 `TEST_DECL_PATTERNS`)에 맞는 삭제 줄 수가 추가 줄 수보다 많거나, 단언 패턴(`.rs`이면 `RUST_ASSERTION_PATTERNS`, 아니면 `ASSERTION_PATTERNS`)에 맞는 삭제 줄 수가 추가 줄 수보다 많음: `Existing test assertions removed without replacement in '<file>'`. 줄 수는 각 줄에서 주석·문자열을 뺀 결과(§5.9)가 `trim()` 뒤 비어 있지 않고 그 결과에 패턴 중 하나가 맞는 줄의 개수다(패턴을 원문이 아니라 뺀 줄에 댄다). 주석·문자열 제거는 `.py`이면 파이썬 방식(§5.9)을 쓴다.
 
 ### 5.4 `lint_or_type_suppression` (예외가 있어도 적용)
 
@@ -181,7 +194,7 @@ decision: 2026-12-08 사람이 승인했다. 원전은 삭제된 TS 구현이고
 
 ### 5.9 주석·문자열 제거 `stripCodeCommentsAndStrings(줄, isPython)`
 
-한 줄을 왼쪽부터 읽는다. 따옴표 `"`, `'`, `` ` `` 안은 모두 지우고(따옴표 자리는 공백 한 칸) 안에서 `\` 뒤 한 글자는 건너뛴다. 따옴표 밖에서 파이썬이 아니면 `//`부터 줄 끝까지, `/* … */`(같은 줄에서 닫히지 않으면 줄 끝까지)를 지운다. 파이썬이면 `#`부터 줄 끝까지를 지운다. 닫히지 않은 따옴표는 줄 끝까지 지운다. 남은 글자를 이어 붙인 것이 결과다.
+한 줄을 왼쪽부터 읽는다. 따옴표 `"`, `'`, `` ` `` 안은 모두 지우고(따옴표 자리는 공백 한 칸) 안에서 `\` 뒤 한 글자는 건너뛴다. 따옴표 밖에서 파이썬이 아니면 `//`부터 줄 끝까지, `/* … */`는 같은 줄에서 닫히면 공백 한 칸으로 바꾸고(지우지 않는다. `mod/**/tests`가 `mod tests`가 되어야 한다), 같은 줄에서 닫히지 않으면 줄 끝까지 지운다. 파이썬이면 `#`부터 줄 끝까지를 지운다. 닫히지 않은 따옴표는 줄 끝까지 지운다. 남은 글자를 이어 붙인 것이 결과다.
 
 ## 6. 매니페스트 규칙
 
@@ -252,7 +265,7 @@ PYPROJECT_GATE_KEY_RE = /\b(?:addopts|testpaths|norecursedirs|python_files)\s*=|
 `CARGO_DEP_TABLE_RE = /^(?:(?:workspace|target\.[^.]+)\.)?(?:dev-|build-)?dependencies(?:\.|$)|^patch\./`
 
 `Cargo.toml`
-- 추가 줄마다 현재 표를 §6.3의 `pyproject.toml`과 같은 방식으로 갱신하고, `rev = "<7~40자 16진수>"`(`/\brev\s*=\s*"[0-9a-fA-F]{7,40}"/`)가 있고 한 줄 인라인 표(`/\{[^}]*\brev\s*=/`)가 아니면 그 표를 "rev 고정됨" 집합에 넣는다. 추가 줄의 문맥 줄에서도 같은 방식으로 `rev`가 있는 표를 집합에 넣는다.
+- 추가 줄마다 현재 표를 §6.3의 `pyproject.toml`과 같은 방식으로 갱신하고, `rev = "<7~40자 16진수>"`(`/\brev\s*=\s*"[0-9a-fA-F]{7,40}"/`)가 있고 한 줄 인라인 표(`/\{[^}]*\brev\s*=/`)가 아니면 그 표를 "rev 고정됨" 집합에 넣는다. 추가 줄마다 별도로 문맥 줄(`contextBefore`)을 앞에서부터 보며 현재 문맥 표 이름을 `""`에서 다시 시작해, 표 머리줄이면 이름을 바꾸고, 아니고 문맥 표 이름이 비어 있지 않으며 그 줄이 `/\brev\s*=\s*"[0-9a-fA-F]{7,40}"/`에 맞으면(인라인 표 제외 조건은 없다) 그 표를 집합에 넣는다.
 - 추가 줄마다 아래 순서로 본다.
   - `/^\s*([A-Za-z0-9_.-]+)\s*=\s*"\s*(\*|latest)\s*"/`에 맞으면 `Unpinned Cargo dependency range '<*|latest>' for '<이름>'`을 내고 그 줄은 여기서 끝.
   - `/\bversion\s*=\s*"\s*(\*|latest)\s*"/`에 맞으면 `Unpinned Cargo dependency range '<*|latest>'`.
@@ -350,12 +363,12 @@ SAFE_LOCKFILE_VERSION_PROTOCOLS = npm, workspace
 - `parseYarnHeaderDescriptors(줄)`: 줄을 `trim`하고 끝의 `:`와 앞뒤 따옴표를 뗀 뒤 `,`로 나눠(빈 조각 제거) 각 조각의 따옴표를 떼고 패키지 이름을 얻는다. 이름을 못 얻는 조각이 있거나, 이름 뒤 부분이 `/^npm:[^@\s]+@/i`이거나, 조각마다 이름이 서로 다르면 "섞임 또는 별칭"(`mixedOrAliased` 참, 이름 `null`). 아니면 첫 이름.
 - `extractBunExpectedPkg(키)`: 키에 `/@`가 있으면 마지막 `/@` 뒤 `@`부터, 없고 `@`로 시작하면 키 전체, 아니면 마지막 `/` 뒤.
 - `extractNpmTarballPackage(URL)`: 호스트가 `registry.npmjs.org` 또는 `registry.yarnpkg.com`이고 경로에 `/-/`가 둘째 글자 이후에 있으면 경로의 첫 `/` 뒤부터 `/-/` 앞까지(퍼센트 해제)가 패키지 이름. 아니면 `null`.
-- `isAllowedLockfileHttpsUrl(값, 기대 패키지, 짝 머리줄 필수)`: 값(`trim`)이 `registry+https://`로 시작하면 `registry+`를 뗀다. `https://`로 시작하지 않으면 `Lockfile source '<값>' is not an allowlisted HTTPS registry URL`. URL로 읽을 수 없으면 `Malformed dependency URL '<값>' in lockfile`. 호스트(소문자)가 허용 목록에 없으면 `Lockfile URL host '<호스트>' is outside the allowed registry allowlist`. 타르볼 패키지 이름이 있고 짝 머리줄이 필수일 때: 기대 패키지가 `null`이면 `Lockfile tarball URL for '<이름>' modified without enclosing package header in diff context`, 다르면 `Lockfile tarball package '<이름>' does not match entry '<기대>'`.
+- `isAllowedLockfileHttpsUrl(값, 기대 패키지, 짝 머리줄 필수)`: 값(`trim`)이 `registry+https://`로 시작하면 `registry+`를 뗀다. `https://`로 시작하지 않으면 `Lockfile source '<값>' is not an allowlisted HTTPS registry URL`. URL로 읽을 수 없으면(WHATWG `new URL`이 실패하거나, 타르볼 패키지 이름의 퍼센트 해제 `decodeURIComponent`가 예외를 던지는 경우도 같다) `Malformed dependency URL '<값>' in lockfile`. 호스트(소문자)가 허용 목록에 없으면 `Lockfile URL host '<호스트>' is outside the allowed registry allowlist`. 타르볼 패키지 이름이 있고 짝 머리줄이 필수일 때: 기대 패키지가 `null`이면 `Lockfile tarball URL for '<이름>' modified without enclosing package header in diff context`, 다르면 `Lockfile tarball package '<이름>' does not match entry '<기대>'`.
 
 파일 종류: `package-lock.json`·`npm-shrinkwrap.json`은 npm JSON, `bun.lock`은 bun, `pnpm-lock.yaml`은 pnpm, `yarn.lock`은 yarn. npm JSON·bun은 JSON 계열, pnpm·yarn은 YAML 계열. 짝 머리줄 필수는 npm JSON, pnpm, yarn.
 
 진행: 파일의 `hunkEvents`를 차례로 본다. `hunk_start`이면 모든 추적 상태(활성 항목 패키지, 문맥 별칭 이름, npm 중괄호 깊이, bun 항목 패키지, bun 첫 항목 대기)를 비운다. `removed`는 건너뛴다. 나머지 사건(문맥·추가)에서 먼저 상태를 갱신한다.
-- npm JSON: 줄이 `NPM_NODE_MODULES_OPEN_RE`에 맞으면 마지막 `node_modules/` 뒤를 활성 항목 패키지로 하고 깊이를 `max(1, countBraceDelta)`로. 아니면 활성 항목이 있을 때, 문맥 줄이고 깊이가 1이면 `NPM_NAME_FIELD_RE`의 마지막 이름을 문맥 별칭으로 기억하고, 깊이에 `countBraceDelta`를 더해 0 이하가 되면 활성 항목을 지운다.
+- npm JSON: 줄이 `NPM_NODE_MODULES_OPEN_RE`에 맞으면 마지막 `node_modules/` 뒤를 활성 항목 패키지로 하고 깊이를 `max(1, countBraceDelta)`로 하고 문맥 별칭 이름을 비운다. 아니면 활성 항목이 있을 때, 문맥 줄이고 깊이가 1이면 `NPM_NAME_FIELD_RE`의 마지막 이름을 문맥 별칭으로 기억하고, 깊이에 `countBraceDelta`를 더해 0 이하가 되면 활성 항목과 문맥 별칭 이름을 비우고 깊이를 0으로 한다.
 - yarn: 줄이 공백·`#`로 시작하지 않고 `:`로 끝나면 `parseYarnHeaderDescriptors`로 활성 항목 패키지를 정한다. "섞임 또는 별칭"이고 사건이 추가이면 `Yarn lockfile header mixes distinct package names or embeds an npm alias in '<path>'`를 내고 그 줄은 끝.
 - pnpm: 줄이 `PNPM_PKG_HEADER_RE`에 맞으면 그 스펙의 패키지 이름이 활성 항목 패키지.
 - 사건이 추가가 아니면(문맥) bun에서만: 줄이 `BUN_ARRAY_OPEN_RE`에 맞으면 항목 패키지를 `extractBunExpectedPkg(키)`로, 같은 줄 나머지에 첫 문자열이 없으면 첫 항목 대기 참. 아니고 첫 항목 대기이고 줄이 `BUN_FIRST_STRING_RE`에 맞으면 대기 해제. 그 뒤 이 사건은 끝.
@@ -493,12 +506,27 @@ TAUTOLOGY_ASSERTION_PATTERNS
   /\bassert_eq!\s*\(\s*(true|false|\d+)\s*,\s*\1\s*\)/
 ```
 
-## 10. 계약 본문과 원전의 차이 (바꾸지 않고 기록한 것)
+## 10. 계약 본문과 원전의 차이 (기록만 하고 풀지 않았다 — 사람이 정한다)
 
 아래는 `CONTRACTS.md` §26.2의 문장과 원전의 동작이 다르게 읽히는 곳이다. 승인된 방침(조건, 필드, 해시 정의를 바꾸지 않는다)에 따라 어느 쪽도 고치지 않았다. Rust 판정기를 만들기 전에 사람이 정한다.
 
-1. **예외 범위.** `CONTRACTS.md` §26.2는 `protected_profile_or_hook_edit`를 "결코 우회 불가"라고 쓴다. 원전은 유효한 소유자 예외 증명이 있으면 이 규칙(§5.6)을 건너뛴다. 반대로 `missing_lockfile_update`(§5.7)는 예외가 있어도 적용하고, `unpinned_dependency_range` 중 매니페스트 줄 검사(§5.8)도 예외가 있어도 적용한다. 계약의 "lockfile 규칙 두 가지에 한해 예외" 문장과 원전의 예외 적용 범위(§5.3, §5.5, §5.6, §5.8의 "예외 없을 때만" 항목 전부)는 일치하지 않는다.
-2. **`snippet` 직렬화.** `CONTRACTS.md`는 `violations` 원소를 키 순서 `{ ruleId, file, line, message, snippet }`로 쓰고 `snippet`을 정렬 키에도 넣는다. 원전은 `snippet`이 없으면 키를 생략하고(§2), 정렬에 `snippet`을 쓰지 않는다(§8). 중복 제거 때문에 정렬 결과는 같다.
-3. **정렬 키의 `message`.** 계약은 정렬을 `(file, line, ruleId, message, snippet)`으로 쓰고, 원전은 `(file, line, ruleId, message)`다(§8).
-4. **`humanOverride`.** 원전은 `humanOverride` 불리언이 없고 `ownerOverride` 증명과 검증기만 받는다. 계약의 "공개 `humanOverride` 불리언 금지"와 같다. 단, 계약이 말하는 `(approvalId, ownerId, decidedAt, baseCommit, headCommit, ruleVersion, payloadSha256, policyEpoch)` 결속과 `bot_approvals` CAS 소비는 원전의 검증기 `verifyOwnerOverride`가 있던 호출 쪽 책임이다. 원전은 검증기에 `baseCommit`, `headCommit`, `diffSha256`만 넘긴다.
-5. **언어 의존.** 정규식은 ECMAScript 문법이다. 뒤돌아보기, 역참조(`\1`), 대소문자 무시 `i`, 전역 `g` 반복의 상태 같은 동작이 Rust `regex` 크레이트에는 없다(역참조와 부정 선행 `(?!…)`는 `fancy-regex` 등이 필요). 같은 판정을 내는지는 Rust 쪽에서 확인할 일이다.
+1. **"결코 우회 불가" 규칙이 원전에서는 우회된다.** `C:1366`은 `deleted_test_file`, `skipped_or_disabled_test`, `protected_profile_or_hook_edit`를 결코 우회할 수 없다고 쓴다. 원전은 유효한 소유자 예외 증명이 있으면 다음을 건너뛴다.
+   - `protected_profile_or_hook_edit` 전부(§5.6).
+   - `skipped_or_disabled_test`의 하위 검사: `changedFiles`의 `modified` 시험 파일 검사, Rust `cfg` 게이트 검사, 죽은 분기 검사, 파일 단위 셋(기존 시험 수정, 인라인 Rust 시험 수정, 단언 제거)(§5.3). 예를 들어 기존 시험의 단언을 약하게 고친 diff가 예외 증명만으로 `passed`가 된다.
+   - `gate_or_config_weakening` 전부(§5.5). 이 규칙은 `C:1366`의 예외 목록에도 금지 목록에도 없다.
+   - 원전에서 예외가 있어도 적용되는 것은 `deleted_test_file`(§5.2), `lint_or_type_suppression`(§5.4), `skipped_or_disabled_test`의 건너뛰기 패턴과 항진 단언 검사, `missing_lockfile_update`(§5.7), 매니페스트 줄 검사(§5.8)다. 계약의 "lockfile 규칙 두 가지에 한해 예외"와 범위가 다르다.
+2. **`snippet`.** 계약은 `violations` 원소를 키 순서 `{ ruleId, file, line, message, snippet }`로 쓰고 `snippet`을 정렬 키에도 넣는다. 원전은 `snippet`이 없으면 키를 생략하고(§2) 정렬에 `snippet`을 쓰지 않는다(§8). 중복 제거 키에 `message`가 있으므로 정렬 결과는 같다.
+3. **`humanOverride`와 8필드 결속.** 원전은 `humanOverride` 불리언이 없고 `ownerOverride` 증명과 검증기만 받는다(계약의 "공개 `humanOverride` 불리언 금지"와 같다). 계약의 `(approvalId, ownerId, decidedAt, baseCommit, headCommit, ruleVersion, payloadSha256, policyEpoch)` 결속과 `bot_approvals` CAS 소비는 원전에서 호출 쪽이 넘기는 검증기의 책임이었다. 원전은 검증기에 `baseCommit`, `headCommit`, `diffSha256`만 넘긴다.
+4. **정규식과 언어 의미.** 정규식은 ECMAScript(`u` 플래그 없음) 문법이고 판정이 JS 문자열 의미에 기대는 곳이 있다. 이식할 때 지킬 것은 §11이다. 원전 정규식에는 뒤돌아보기(`(?<=…)`, `(?<!…)`)가 없다. 부정 선행(`(?!…)`)이 4곳, 역참조(`\1`)가 3곳 있고 이 둘은 Rust `regex` 크레이트가 지원하지 않는다(`fancy-regex` 등이 필요하거나 식을 풀어 써야 한다). 대소문자 무시와 전역 반복은 Rust `regex`에도 있고, 원전의 `g` 정규식은 모두 `matchAll`/`replace`로만 쓰여 상태가 남지 않는다.
+
+## 11. 이식 의무 (JS 런타임 의미)
+
+원전은 JavaScript로 돌았다. 같은 입력에서 같은 위반과 같은 해시를 내려면 다음을 지킨다.
+
+1. **길이는 UTF-16 코드 단위다.** `snippet`의 140, `reason`의 3~500, 문자열 자르기(`slice`)가 모두 코드 단위 기준이다. 코드 단위로 자르면 서로게이트 쌍이 갈라질 수 있고, 그 뒤 `JSON.stringify`는 짝 없는 서로게이트를 `\udXXX`로 쓴다. 크기 한도 검사는 UTF-8 바이트 수(`Buffer.byteLength`, 짝 없는 서로게이트는 3바이트)다.
+2. **`trim()`.** ECMAScript의 WhiteSpace(탭, VT, FF, 공백, NBSP, U+FEFF, 유니코드 `Zs`)와 LineTerminator(LF, CR, U+2028, U+2029)를 모두 지운다. U+FEFF를 지우는 점이 Rust `str::trim`과 다르다.
+3. **`u` 플래그 없는 정규식.** `\b`, `\w`, `\d`는 ASCII 기준이고 `\s`는 위 WhiteSpace·LineTerminator 집합(U+FEFF 포함)이다. `.`은 LF, CR, U+2028, U+2029를 맞추지 않는다. `^`·`$`는 줄이 아니라 문자열 전체의 처음과 끝이다(`m` 플래그 없음). 대소문자 무시(`i`)는 `u` 없는 JS 방식이다. Rust `regex`의 기본 Unicode 클래스를 그대로 쓰면 판정이 달라진다(예: `/\bif\s+false\b/`가 `éif false`에 맞고, `/^\s*x/`가 `\uFEFFx`에 맞는다).
+4. **문자열 비교와 정렬**은 UTF-16 코드 단위 순서다(§8). 정규화는 NFC다.
+5. **URL.** `new URL`은 WHATWG URL 해석이다(호스트 소문자화, 퍼센트·IDNA 처리 포함). 퍼센트 해제 `decodeURIComponent`의 예외는 `Malformed dependency URL`이 된다(§7.3).
+6. **숫자 직렬화.** `decidedAt`은 `Number.isInteger`이고 0보다 큰 `number`이며, JSON에서는 ECMAScript `Number::toString`으로 쓴다(`1e21`은 `1e+21`). 실제 값(밀리초 시각)에서는 지수 표기가 나오지 않는다.
+7. **`JSON.stringify`** 직렬화는 §2에 적었다.
