@@ -1,6 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Read as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -8,18 +12,27 @@ use thiserror::Error;
 /// Top-level repository directories permanently blocked from swarm slice ownership.
 pub const PROTECTED_ROOT_DIRS: [&str; 5] = [".git", ".agent-flow", ".claude", ".codex", ".gemini"];
 
-/// Recommended default board-wide frozen paths (lockfiles, migrations, generated outputs, contracts).
+/// Recommended default board-wide frozen paths (monorepo lockfiles, migrations, generated outputs, contracts).
 pub const DEFAULT_FROZEN_PATHS: [&str; 9] = [
-    "Cargo.lock",
-    "package-lock.json",
-    "pnpm-lock.yaml",
-    "yarn.lock",
-    "bun.lock",
-    "bun.lockb",
+    "**/Cargo.lock",
+    "**/package-lock.json",
+    "**/pnpm-lock.yaml",
+    "**/yarn.lock",
+    "**/bun.lock",
+    "**/bun.lockb",
     "design/SPEC/CONTRACTS.md",
     "server-rs/crates/af-desk-db/migrations/**",
     "app/apps/web/src/generated/**",
 ];
+
+/// Maximum byte length accepted for a declared scope pattern.
+pub const MAX_SCOPE_PATTERN_BYTES: usize = 512;
+
+/// Maximum wildcard tokens (`**`, `*`, `?`) accepted in a declared scope pattern.
+pub const MAX_SCOPE_PATTERN_WILDCARDS: usize = 16;
+
+/// Default wall-clock timeout for sterile git inspection commands.
+pub const DEFAULT_STERILE_GIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Reason a declared slice scope pattern or batch is rejected before admission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
@@ -29,6 +42,8 @@ pub enum ScopeRejectReason {
     EmptyPattern,
     #[error("scope pattern contains invalid characters: {pattern}")]
     InvalidPath { pattern: String },
+    #[error("scope pattern exceeds complexity limits ({detail}): {pattern}")]
+    PatternTooComplex { pattern: String, detail: String },
     #[error("scope pattern escapes repository root: {pattern}")]
     PathEscape { pattern: String },
     #[error("scope pattern is too broad for parallel ownership: {pattern}")]
@@ -59,11 +74,18 @@ pub enum ScopeRejectReason {
 pub enum ScopeGitError {
     #[error("invalid git base_oid: {0}")]
     InvalidBaseOid(String),
+    #[error("path '{path}' is not the git worktree root (toplevel: '{toplevel}')")]
+    NotWorktreeRoot { path: String, toplevel: String },
     #[error("failed to execute git {subcommand}: {source}")]
     Spawn {
         subcommand: &'static str,
         #[source]
         source: std::io::Error,
+    },
+    #[error("git {subcommand} timed out after {timeout_ms}ms")]
+    Timeout {
+        subcommand: &'static str,
+        timeout_ms: u64,
     },
     #[error("git {subcommand} failed (status {status}): {stderr}")]
     CommandFailed {
@@ -129,6 +151,7 @@ pub struct RuntimeConflict {
     pub run_a: String,
     pub run_b: String,
     pub overlapping_paths: Vec<String>,
+    pub declared_overlaps: Vec<(String, String)>,
 }
 
 /// Aggregated result of evaluating runtime scope drift, recovered leases, and pairwise conflicts.
@@ -139,26 +162,68 @@ pub struct RuntimeOverlapReport {
     pub effective_leases: Vec<ActiveLease>,
 }
 
-/// Normalizes a repository-relative path or glob pattern and rejects escapes or unbounded wildcards.
+fn collapse_segment_stars(seg: &str) -> String {
+    if seg == "**" {
+        return "**".to_string();
+    }
+    let mut out = String::with_capacity(seg.len());
+    let mut prev_star = false;
+    for ch in seg.chars() {
+        if ch == '*' {
+            if !prev_star {
+                out.push(ch);
+            }
+            prev_star = true;
+        } else {
+            prev_star = false;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn count_pattern_wildcards(segments: &[String]) -> usize {
+    let mut count = 0usize;
+    for seg in segments {
+        if seg == "**" {
+            count += 1;
+        } else {
+            count += seg.bytes().filter(|b| matches!(b, b'*' | b'?')).count();
+        }
+    }
+    count
+}
+
+/// Normalizes a repository-relative declared scope pattern and rejects escapes, unbounded wildcards, or DoS patterns.
 pub fn normalize_scope_pattern(raw: &str) -> Result<String, ScopeRejectReason> {
     if raw.contains('\0') || raw.chars().any(char::is_control) {
         return Err(ScopeRejectReason::InvalidPath {
             pattern: raw.to_string(),
         });
     }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return Err(ScopeRejectReason::EmptyPattern);
     }
-    if trimmed.starts_with('/') || trimmed.contains('\\') || has_windows_drive_prefix(trimmed) {
+    if raw != raw.trim() {
+        return Err(ScopeRejectReason::InvalidPath {
+            pattern: raw.to_string(),
+        });
+    }
+    if raw.len() > MAX_SCOPE_PATTERN_BYTES {
+        return Err(ScopeRejectReason::PatternTooComplex {
+            pattern: raw.chars().take(64).collect(),
+            detail: format!("exceeds {MAX_SCOPE_PATTERN_BYTES} bytes"),
+        });
+    }
+    if raw.starts_with('/') || raw.contains('\\') || has_windows_drive_prefix(raw) {
         return Err(ScopeRejectReason::PathEscape {
             pattern: raw.to_string(),
         });
     }
 
-    let trailing_slash = trimmed.ends_with('/');
-    let mut segments: Vec<&str> = Vec::new();
-    for seg in trimmed.split('/') {
+    let trailing_slash = raw.ends_with('/');
+    let mut segments: Vec<String> = Vec::new();
+    for seg in raw.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
@@ -167,15 +232,26 @@ pub fn normalize_scope_pattern(raw: &str) -> Result<String, ScopeRejectReason> {
                 pattern: raw.to_string(),
             });
         }
-        segments.push(seg);
+        let collapsed = collapse_segment_stars(seg);
+        if collapsed == "**" && segments.last().is_some_and(|prev| prev == "**") {
+            continue;
+        }
+        segments.push(collapsed);
     }
     if segments.is_empty() {
         return Err(ScopeRejectReason::WildcardTooBroad {
             pattern: raw.to_string(),
         });
     }
-    if trailing_slash && segments.last() != Some(&"**") {
-        segments.push("**");
+    if trailing_slash && segments.last().is_none_or(|last| last != "**") {
+        segments.push("**".to_string());
+    }
+
+    if count_pattern_wildcards(&segments) > MAX_SCOPE_PATTERN_WILDCARDS {
+        return Err(ScopeRejectReason::PatternTooComplex {
+            pattern: segments.join("/"),
+            detail: format!("exceeds {MAX_SCOPE_PATTERN_WILDCARDS} wildcards"),
+        });
     }
 
     let normalized = segments.join("/");
@@ -187,24 +263,23 @@ pub fn normalize_scope_pattern(raw: &str) -> Result<String, ScopeRejectReason> {
     Ok(normalized)
 }
 
-/// Normalizes a concrete repository-relative file path from git output.
+/// Normalizes a concrete repository-relative file path from git output without stripping whitespace or legal Unix bytes.
 pub fn normalize_concrete_path(raw: &str) -> Result<String, ScopeRejectReason> {
-    if raw.contains('\0') || raw.chars().any(char::is_control) {
+    if raw.contains('\0') {
         return Err(ScopeRejectReason::InvalidPath {
             pattern: raw.to_string(),
         });
     }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.is_empty() {
         return Err(ScopeRejectReason::EmptyPattern);
     }
-    if trimmed.starts_with('/') || trimmed.contains('\\') || has_windows_drive_prefix(trimmed) {
+    if raw.starts_with('/') {
         return Err(ScopeRejectReason::PathEscape {
             pattern: raw.to_string(),
         });
     }
     let mut segments: Vec<&str> = Vec::new();
-    for seg in trimmed.split('/') {
+    for seg in raw.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
@@ -226,8 +301,10 @@ fn has_windows_drive_prefix(s: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-fn is_unbounded_wildcard(segments: &[&str]) -> bool {
-    segments.iter().all(|seg| matches!(*seg, "**" | "*"))
+fn is_unbounded_wildcard(segments: &[String]) -> bool {
+    segments
+        .iter()
+        .all(|seg| matches!(seg.as_str(), "**" | "*"))
 }
 
 fn has_glob_meta(segment: &str) -> bool {
@@ -242,92 +319,91 @@ fn literal_prefix_segments(pattern: &str) -> Vec<&str> {
         .collect()
 }
 
-fn pattern_has_glob(pattern: &str) -> bool {
-    pattern.split('/').any(has_glob_meta)
-}
-
-fn char_bracket_matches(bracket_bytes: &[u8], target: u8, case_insensitive: bool) -> bool {
-    let (negated, body) = match bracket_bytes.first() {
-        Some(b'!' | b'^') => (true, &bracket_bytes[1..]),
-        _ => (false, bracket_bytes),
-    };
-    let fold = |b: u8| {
-        if case_insensitive {
-            b.to_ascii_lowercase()
-        } else {
-            b
-        }
-    };
-    let t = fold(target);
-    let mut matched = false;
-    let mut i = 0usize;
-    while i < body.len() {
-        if i + 2 < body.len() && body[i + 1] == b'-' {
-            let lo = fold(body[i]);
-            let hi = fold(body[i + 2]);
-            if lo <= t && t <= hi {
-                matched = true;
+fn prefix_segments_eq(a: &[&str], b: &[&str], case_insensitive: bool) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            if case_insensitive {
+                x.eq_ignore_ascii_case(y)
+            } else {
+                x == y
             }
-            i += 3;
-        } else {
-            if fold(body[i]) == t {
-                matched = true;
-            }
-            i += 1;
-        }
-    }
-    if negated { !matched } else { matched }
+        })
 }
 
 fn glob_segment_matches_inner(p: &[u8], n: &[u8], case_insensitive: bool) -> bool {
-    match (p.first(), n.first()) {
-        (None, None) => true,
-        (Some(b'*'), _) => {
-            glob_segment_matches_inner(&p[1..], n, case_insensitive)
-                || (!n.is_empty() && glob_segment_matches_inner(p, &n[1..], case_insensitive))
-        }
-        (Some(b'?'), Some(_)) => glob_segment_matches_inner(&p[1..], &n[1..], case_insensitive),
-        (Some(b'['), Some(&nc)) => {
-            if let Some(close) = p[1..].iter().position(|&b| b == b']') {
-                let bracket_slice = &p[1..1 + close];
-                if !bracket_slice.is_empty()
-                    && char_bracket_matches(bracket_slice, nc, case_insensitive)
-                {
-                    return glob_segment_matches_inner(&p[2 + close..], &n[1..], case_insensitive);
-                }
-                return false;
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ni = 0usize;
+
+    while ni < n.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            while pi < p.len() && p[pi] == b'*' {
+                pi += 1;
             }
-            if nc == b'[' {
-                glob_segment_matches_inner(&p[1..], &n[1..], case_insensitive)
-            } else {
-                false
-            }
+            star_pi = Some(pi);
+            star_ni = ni;
+        } else if pi < p.len()
+            && (p[pi] == b'?'
+                || if case_insensitive {
+                    p[pi].eq_ignore_ascii_case(&n[ni])
+                } else {
+                    p[pi] == n[ni]
+                })
+        {
+            pi += 1;
+            ni += 1;
+        } else if let Some(sp) = star_pi {
+            star_ni += 1;
+            ni = star_ni;
+            pi = sp;
+        } else {
+            return false;
         }
-        (Some(&a), Some(&b)) => {
-            let eq = if case_insensitive {
-                a.eq_ignore_ascii_case(&b)
-            } else {
-                a == b
-            };
-            eq && glob_segment_matches_inner(&p[1..], &n[1..], case_insensitive)
-        }
-        _ => false,
     }
+
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
-fn glob_parts_matches(pattern: &[&str], path: &[&str]) -> bool {
-    match pattern.split_first() {
-        None => path.is_empty(),
-        Some((&"**", rest)) => (0..=path.len()).any(|skip| glob_parts_matches(rest, &path[skip..])),
-        Some((head, rest)) => path.split_first().is_some_and(|(p, tail)| {
-            glob_segment_matches_inner(head.as_bytes(), p.as_bytes(), false)
-                && glob_parts_matches(rest, tail)
-        }),
+fn glob_parts_matches(pattern: &[&str], path: &[&str], case_insensitive: bool) -> bool {
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ni = 0usize;
+
+    while ni < path.len() {
+        if pi < pattern.len() && pattern[pi] == "**" {
+            while pi < pattern.len() && pattern[pi] == "**" {
+                pi += 1;
+            }
+            star_pi = Some(pi);
+            star_ni = ni;
+        } else if pi < pattern.len()
+            && glob_segment_matches_inner(
+                pattern[pi].as_bytes(),
+                path[ni].as_bytes(),
+                case_insensitive,
+            )
+        {
+            pi += 1;
+            ni += 1;
+        } else if let Some(sp) = star_pi {
+            star_ni += 1;
+            ni = star_ni;
+            pi = sp;
+        } else {
+            return false;
+        }
     }
+
+    while pi < pattern.len() && pattern[pi] == "**" {
+        pi += 1;
+    }
+    pi == pattern.len()
 }
 
-/// Returns `true` when repository-relative `path` matches glob `pattern`.
-pub fn glob_matches(pattern: &str, path: &str) -> bool {
+fn glob_matches_with_case(pattern: &str, path: &str, case_insensitive: bool) -> bool {
     let expanded = match pattern.strip_suffix('/') {
         Some(dir) => format!("{dir}/**"),
         None => pattern.to_owned(),
@@ -337,16 +413,22 @@ pub fn glob_matches(pattern: &str, path: &str) -> bool {
     if pat_parts.is_empty() || path_parts.is_empty() {
         return false;
     }
-    glob_parts_matches(&pat_parts, &path_parts)
+    glob_parts_matches(&pat_parts, &path_parts, case_insensitive)
 }
 
-/// Returns the first protected root touched by a normalized pattern or concrete path, if any.
+/// Returns `true` when repository-relative `path` matches glob `pattern` (`*`, `?`, `**`, literal `[`).
+pub fn glob_matches(pattern: &str, path: &str) -> bool {
+    glob_matches_with_case(pattern, path, false)
+}
+
+/// Returns the first protected root touched by a pattern or concrete path, if any.
 pub fn find_protected_root_hit(pattern_or_path: &str) -> Option<&'static str> {
     let parts: Vec<&str> = pattern_or_path
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
     let first = *parts.first()?;
+
     for &protected in &PROTECTED_ROOT_DIRS {
         if parts.iter().any(|seg| seg.eq_ignore_ascii_case(protected)) {
             return Some(protected);
@@ -355,11 +437,48 @@ pub fn find_protected_root_hit(pattern_or_path: &str) -> Option<&'static str> {
         {
             return Some(protected);
         }
+        if parts.iter().any(|seg| {
+            *seg != "**"
+                && *seg != "*"
+                && glob_segment_matches_inner(seg.as_bytes(), protected.as_bytes(), true)
+        }) {
+            return Some(protected);
+        }
+        let probes = [
+            protected.to_string(),
+            format!("{protected}/config"),
+            format!("{protected}/settings.json"),
+            format!("{protected}/settings.local.json"),
+            format!("{protected}/a/b"),
+        ];
+        if probes
+            .iter()
+            .any(|probe| glob_matches_with_case(pattern_or_path, probe, true))
+        {
+            return Some(protected);
+        }
     }
     None
 }
 
-/// Checks whether two patterns overlap by literal prefix containment or tracked-tree match.
+fn overlaps_normalized_with_case(
+    a: &str,
+    b: &str,
+    tracked_files: &[String],
+    case_insensitive: bool,
+) -> bool {
+    let pa = literal_prefix_segments(a);
+    let pb = literal_prefix_segments(b);
+    let n = pa.len().min(pb.len());
+    prefix_segments_eq(&pa[..n], &pb[..n], case_insensitive)
+        || tracked_files.iter().any(|file| {
+            let concrete = normalize_concrete_path(file).unwrap_or_else(|_| file.clone());
+            glob_matches_with_case(a, &concrete, case_insensitive)
+                && glob_matches_with_case(b, &concrete, case_insensitive)
+        })
+}
+
+/// Checks conservative overlap matching `agentFlow/crates/af-cli/src/plan.rs:383-390`.
 pub fn overlaps_on_tracked_tree(a: &str, b: &str, tracked_files: &[String]) -> bool {
     let Ok(na) = normalize_scope_pattern(a) else {
         return false;
@@ -367,66 +486,114 @@ pub fn overlaps_on_tracked_tree(a: &str, b: &str, tracked_files: &[String]) -> b
     let Ok(nb) = normalize_scope_pattern(b) else {
         return false;
     };
-    overlaps_normalized(&na, &nb, tracked_files)
+    overlaps_normalized_with_case(&na, &nb, tracked_files, false)
 }
 
-fn overlaps_normalized(a: &str, b: &str, tracked_files: &[String]) -> bool {
-    if tracked_files.iter().any(|file| {
-        let normalized = normalize_concrete_path(file).unwrap_or_else(|_| file.clone());
-        glob_matches(a, &normalized) && glob_matches(b, &normalized)
-    }) {
-        return true;
-    }
-
-    let a_glob = pattern_has_glob(a);
-    let b_glob = pattern_has_glob(b);
-    let pa = literal_prefix_segments(a);
-    let pb = literal_prefix_segments(b);
-
-    match (a_glob, b_glob) {
-        (false, false) => {
-            let n = pa.len().min(pb.len());
-            n > 0 && pa[..n] == pb[..n]
-        }
-        (true, false) => concrete_overlaps_glob(b, &pb, a, &pa),
-        (false, true) => concrete_overlaps_glob(a, &pa, b, &pb),
-        (true, true) => {
-            if !pa.is_empty() && !pb.is_empty() {
-                let n = pa.len().min(pb.len());
-                return pa[..n] == pb[..n];
+/// Expands `**/` frozen templates against `tracked_files` into concrete paths suitable for `af` plans.
+pub fn resolve_frozen_paths_for_tree(
+    frozen_templates: &[String],
+    tracked_files: &[String],
+) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for raw in frozen_templates {
+        let Ok(norm) = normalize_scope_pattern(raw) else {
+            if !raw.is_empty() {
+                out.insert(raw.clone());
             }
-            wildcard_leading_overlap(a, &pa, b, &pb)
+            continue;
+        };
+        if norm.starts_with("**/") {
+            for file in tracked_files {
+                let concrete = normalize_concrete_path(file).unwrap_or_else(|_| file.clone());
+                if glob_matches_with_case(&norm, &concrete, true) {
+                    out.insert(concrete);
+                }
+            }
+        } else {
+            out.insert(norm);
         }
     }
+    out.into_iter().collect()
 }
 
-fn concrete_overlaps_glob(
-    concrete: &str,
-    concrete_parts: &[&str],
-    glob_pat: &str,
-    glob_prefix: &[&str],
+fn scope_overlaps_frozen_template(
+    normalized_scope: &str,
+    frozen_raw: &str,
+    tracked_files: &[String],
 ) -> bool {
-    if glob_matches(glob_pat, concrete) {
-        return true;
+    let Ok(norm_frozen) = normalize_scope_pattern(frozen_raw) else {
+        return match normalize_concrete_path(frozen_raw) {
+            Ok(concrete) => {
+                glob_matches_with_case(normalized_scope, &concrete, true)
+                    || concrete.eq_ignore_ascii_case(normalized_scope)
+                    || overlaps_normalized_with_case(
+                        normalized_scope,
+                        &concrete,
+                        tracked_files,
+                        true,
+                    )
+            }
+            Err(_) => true,
+        };
+    };
+
+    if let Some(tail) = norm_frozen.strip_prefix("**/")
+        && !tail.contains('/')
+    {
+        if tracked_files.iter().any(|file| {
+            let concrete = normalize_concrete_path(file).unwrap_or_else(|_| file.clone());
+            glob_matches_with_case(normalized_scope, &concrete, true)
+                && glob_matches_with_case(&norm_frozen, &concrete, true)
+        }) {
+            return true;
+        }
+        if glob_matches_with_case(&norm_frozen, normalized_scope, true)
+            || glob_matches_with_case(normalized_scope, tail, true)
+        {
+            return true;
+        }
+        if let Some(last_seg) = normalized_scope.rsplit('/').next()
+            && last_seg != "**"
+            && last_seg != "*"
+            && glob_segment_matches_inner(last_seg.as_bytes(), tail.as_bytes(), true)
+        {
+            return true;
+        }
+        return false;
     }
-    !glob_prefix.is_empty()
-        && concrete_parts.len() <= glob_prefix.len()
-        && glob_prefix[..concrete_parts.len()] == *concrete_parts
+
+    overlaps_normalized_with_case(normalized_scope, &norm_frozen, tracked_files, true)
 }
 
-fn wildcard_leading_overlap(a: &str, pa: &[&str], b: &str, pb: &[&str]) -> bool {
-    let a_first = a.split('/').next().unwrap_or("");
-    let b_first = b.split('/').next().unwrap_or("");
-    if a_first == "**" || b_first == "**" {
-        return true;
+fn scope_overlaps_lease_entry(
+    normalized_scope: &str,
+    lease_entry: &str,
+    recovered_from_orphan: bool,
+    tracked_files: &[String],
+) -> bool {
+    if recovered_from_orphan {
+        let concrete =
+            normalize_concrete_path(lease_entry).unwrap_or_else(|_| lease_entry.to_string());
+        if concrete.is_empty() {
+            return true;
+        }
+        if glob_matches_with_case(normalized_scope, &concrete, true)
+            || concrete.eq_ignore_ascii_case(normalized_scope)
+        {
+            return true;
+        }
+        let pa = literal_prefix_segments(normalized_scope);
+        let pb: Vec<&str> = concrete.split('/').filter(|s| !s.is_empty()).collect();
+        let n = pa.len().min(pb.len());
+        return prefix_segments_eq(&pa[..n], &pb[..n], true);
     }
-    if pa.is_empty() && !pb.is_empty() {
-        return glob_segment_matches_inner(a_first.as_bytes(), pb[0].as_bytes(), false);
+
+    match normalize_scope_pattern(lease_entry) {
+        Ok(norm_lease) => {
+            overlaps_normalized_with_case(normalized_scope, &norm_lease, tracked_files, true)
+        }
+        Err(_) => true,
     }
-    if pb.is_empty() && !pa.is_empty() {
-        return glob_segment_matches_inner(b_first.as_bytes(), pa[0].as_bytes(), false);
-    }
-    true
 }
 
 /// Validates a single declared slice pattern against normalization, protected paths, and `frozen[]`.
@@ -443,8 +610,8 @@ pub fn validate_scope_pattern(
         });
     }
     if let Some(protected) = tracked_files.iter().find_map(|file| {
-        let concrete = normalize_concrete_path(file).ok()?;
-        if glob_matches(&normalized, &concrete) {
+        let concrete = normalize_concrete_path(file).unwrap_or_else(|_| file.clone());
+        if glob_matches_with_case(&normalized, &concrete, true) {
             find_protected_root_hit(&concrete)
         } else {
             None
@@ -457,13 +624,10 @@ pub fn validate_scope_pattern(
     }
 
     for frozen in frozen_paths {
-        let Ok(norm_frozen) = normalize_scope_pattern(frozen) else {
-            continue;
-        };
-        if overlaps_normalized(&normalized, &norm_frozen, tracked_files) {
+        if scope_overlaps_frozen_template(&normalized, frozen, tracked_files) {
             return Err(ScopeRejectReason::FrozenPath {
                 pattern: normalized,
-                frozen: norm_frozen,
+                frozen: frozen.clone(),
             });
         }
     }
@@ -488,14 +652,16 @@ pub fn validate_candidate_slices(
             let norm = validate_scope_pattern(raw, frozen_paths, tracked_files)?;
             for lease in active_leases {
                 for lease_pat in &lease.patterns {
-                    let Ok(norm_lease) = normalize_scope_pattern(lease_pat) else {
-                        continue;
-                    };
-                    if overlaps_normalized(&norm, &norm_lease, tracked_files) {
+                    if scope_overlaps_lease_entry(
+                        &norm,
+                        lease_pat,
+                        lease.recovered_from_orphan,
+                        tracked_files,
+                    ) {
                         return Err(ScopeRejectReason::OverlapsActiveLease {
                             pattern: norm,
                             lease_id: lease.lease_id.clone(),
-                            lease_pattern: norm_lease,
+                            lease_pattern: lease_pat.clone(),
                         });
                     }
                 }
@@ -512,7 +678,7 @@ pub fn validate_candidate_slices(
         for j in (i + 1)..normalized_slices.len() {
             for pat_a in &normalized_slices[i].owned_paths {
                 for pat_b in &normalized_slices[j].owned_paths {
-                    if overlaps_normalized(pat_a, pat_b, tracked_files) {
+                    if overlaps_normalized_with_case(pat_a, pat_b, tracked_files, true) {
                         return Err(ScopeRejectReason::OverlapsSiblingSlice {
                             slice_a: normalized_slices[i].slice_id.clone(),
                             pattern_a: pat_a.clone(),
@@ -536,16 +702,22 @@ fn validate_base_oid(base_oid: &str) -> Result<&str, ScopeGitError> {
     Ok(trimmed)
 }
 
-fn run_sterile_git(
+fn run_sterile_git_with_timeout(
     worktree: &Path,
     subcommand: &'static str,
     args: &[&str],
+    timeout: Duration,
 ) -> Result<Vec<u8>, ScopeGitError> {
     let mut cmd = Command::new("git");
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_CEILING_DIRECTORIES")
         .arg("-C")
         .arg(worktree)
         .args([
@@ -560,17 +732,82 @@ fn run_sterile_git(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let output = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|source| ScopeGitError::Spawn { subcommand, source })?;
-    if !output.status.success() {
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(ScopeGitError::Timeout {
+                        subcommand,
+                        timeout_ms: timeout.as_millis() as u64,
+                    });
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(source) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(ScopeGitError::Spawn { subcommand, source });
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+
+    if !status.success() {
         return Err(ScopeGitError::CommandFailed {
             subcommand,
-            status: output.status.code().unwrap_or(-1),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            status: status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
         });
     }
-    Ok(output.stdout)
+    Ok(stdout)
+}
+
+fn verify_worktree_root(worktree: &Path, timeout: Duration) -> Result<(), ScopeGitError> {
+    let stdout =
+        run_sterile_git_with_timeout(worktree, "rev-parse", &["--show-toplevel"], timeout)?;
+    let toplevel_raw = String::from_utf8_lossy(&stdout);
+    let toplevel_str = toplevel_raw.trim_end_matches(['\r', '\n']);
+    let canon_worktree = fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+    let canon_toplevel = fs::canonicalize(Path::new(toplevel_str))
+        .unwrap_or_else(|_| Path::new(toplevel_str).to_path_buf());
+    if canon_worktree != canon_toplevel {
+        return Err(ScopeGitError::NotWorktreeRoot {
+            path: canon_worktree.display().to_string(),
+            toplevel: canon_toplevel.display().to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn parse_nul_path_list(bytes: &[u8]) -> BTreeSet<String> {
@@ -581,7 +818,9 @@ fn parse_nul_path_list(bytes: &[u8]) -> BTreeSet<String> {
         }
         let raw = String::from_utf8_lossy(entry);
         let normalized = normalize_concrete_path(&raw).unwrap_or_else(|_| raw.into_owned());
-        out.insert(normalized);
+        if !normalized.is_empty() {
+            out.insert(normalized);
+        }
     }
     out
 }
@@ -615,32 +854,70 @@ fn parse_porcelain_v1_z(bytes: &[u8]) -> BTreeSet<String> {
     out
 }
 
-/// Lists tracked repository paths at `base_oid` using sterile git.
+fn protected_non_git_pathspecs() -> Vec<&'static str> {
+    PROTECTED_ROOT_DIRS
+        .iter()
+        .copied()
+        .filter(|dir| *dir != ".git")
+        .collect()
+}
+
+/// Lists tracked repository paths at `base_oid` using sterile git with `--full-tree` and bounded timeout.
+pub fn list_tracked_files_at_oid_with_timeout(
+    repo: &Path,
+    base_oid: &str,
+    timeout: Duration,
+) -> Result<Vec<String>, ScopeGitError> {
+    let oid = validate_base_oid(base_oid)?;
+    let stdout = run_sterile_git_with_timeout(
+        repo,
+        "ls-tree",
+        &["-r", "--full-tree", "--name-only", "-z", oid],
+        timeout,
+    )?;
+    Ok(parse_nul_path_list(&stdout).into_iter().collect())
+}
+
+/// Lists tracked repository paths at `base_oid` using sterile git (`DEFAULT_STERILE_GIT_TIMEOUT`).
 pub fn list_tracked_files_at_oid(
     repo: &Path,
     base_oid: &str,
 ) -> Result<Vec<String>, ScopeGitError> {
-    let oid = validate_base_oid(base_oid)?;
-    let stdout = run_sterile_git(repo, "ls-tree", &["-r", "--name-only", "-z", oid])?;
-    Ok(parse_nul_path_list(&stdout).into_iter().collect())
+    list_tracked_files_at_oid_with_timeout(repo, base_oid, DEFAULT_STERILE_GIT_TIMEOUT)
 }
 
-/// Measures committed (`base_oid..HEAD`) and uncommitted (`status --porcelain=v1 -z -uall`) paths via sterile git.
-pub fn detect_worktree_dirty_paths(
+/// Measures committed, uncommitted, and gitignored protected-dir paths via sterile git with bounded timeout.
+pub fn detect_worktree_dirty_paths_with_timeout(
     worktree: &Path,
     base_oid: &str,
+    timeout: Duration,
 ) -> Result<WorktreeDirtyPaths, ScopeGitError> {
     let oid = validate_base_oid(base_oid)?;
+    verify_worktree_root(worktree, timeout)?;
+
     let rev_range = format!("{oid}..HEAD");
-    let diff_stdout = run_sterile_git(
+    let diff_stdout = run_sterile_git_with_timeout(
         worktree,
         "diff",
         &["--name-only", "--no-renames", "-z", &rev_range],
+        timeout,
     )?;
-    let status_stdout = run_sterile_git(worktree, "status", &["--porcelain=v1", "-z", "-uall"])?;
+    let status_stdout = run_sterile_git_with_timeout(
+        worktree,
+        "status",
+        &["--porcelain=v1", "-z", "-uall"],
+        timeout,
+    )?;
+
+    let protected_specs = protected_non_git_pathspecs();
+    let mut ignored_args = vec!["--porcelain=v1", "-z", "--ignored=matching", "-uall", "--"];
+    ignored_args.extend(protected_specs);
+    let ignored_stdout = run_sterile_git_with_timeout(worktree, "status", &ignored_args, timeout)?;
 
     let committed_set = parse_nul_path_list(&diff_stdout);
-    let uncommitted_set = parse_porcelain_v1_z(&status_stdout);
+    let mut uncommitted_set = parse_porcelain_v1_z(&status_stdout);
+    uncommitted_set.extend(parse_porcelain_v1_z(&ignored_stdout));
+
     let mut all_set = BTreeSet::new();
     all_set.extend(committed_set.iter().cloned());
     all_set.extend(uncommitted_set.iter().cloned());
@@ -652,32 +929,55 @@ pub fn detect_worktree_dirty_paths(
     })
 }
 
+/// Measures committed and uncommitted (including gitignored protected-dir) paths via sterile git.
+pub fn detect_worktree_dirty_paths(
+    worktree: &Path,
+    base_oid: &str,
+) -> Result<WorktreeDirtyPaths, ScopeGitError> {
+    detect_worktree_dirty_paths_with_timeout(worktree, base_oid, DEFAULT_STERILE_GIT_TIMEOUT)
+}
+
+fn path_matches_frozen_runtime(path: &str, frozen_raw: &str) -> bool {
+    match normalize_scope_pattern(frozen_raw) {
+        Ok(norm_frozen) => glob_matches_with_case(&norm_frozen, path, true),
+        Err(_) => match normalize_concrete_path(frozen_raw) {
+            Ok(concrete) => concrete.eq_ignore_ascii_case(path),
+            Err(_) => true,
+        },
+    }
+}
+
 /// Evaluates runtime scope drifts, orphan-run lease recovery, and pairwise active-run conflicts.
 pub fn evaluate_runtime_overlaps(
     runs: &[ActiveRunScopeSnapshot],
     frozen_paths: &[String],
     tracked_files: &[String],
 ) -> RuntimeOverlapReport {
-    let normalized_frozen: Vec<String> = frozen_paths
-        .iter()
-        .filter_map(|p| normalize_scope_pattern(p).ok())
-        .collect();
-
     let mut drift_set: BTreeSet<ScopeDrift> = BTreeSet::new();
     let mut effective_leases: Vec<ActiveLease> = Vec::with_capacity(runs.len());
     let mut per_run_dirty: Vec<BTreeSet<String>> = Vec::with_capacity(runs.len());
+    let mut per_run_dirty_folded: Vec<BTreeMap<String, String>> = Vec::with_capacity(runs.len());
     let mut per_run_declared: Vec<Option<Vec<String>>> = Vec::with_capacity(runs.len());
 
     for run in runs {
-        let dirty: BTreeSet<String> = run
-            .dirty_paths
-            .iter()
-            .filter_map(|p| normalize_concrete_path(p).ok())
-            .collect();
+        let mut dirty = BTreeSet::new();
+        let mut dirty_folded = BTreeMap::new();
+        for raw_path in &run.dirty_paths {
+            if raw_path.is_empty() {
+                continue;
+            }
+            let normalized = normalize_concrete_path(raw_path).unwrap_or_else(|_| raw_path.clone());
+            dirty_folded
+                .entry(normalized.to_ascii_lowercase())
+                .or_insert_with(|| normalized.clone());
+            dirty.insert(normalized);
+        }
+
         let declared: Option<Vec<String>> = run.declared_owned_paths.as_ref().map(|paths| {
             paths
                 .iter()
-                .filter_map(|p| normalize_scope_pattern(p).ok())
+                .filter(|p| !p.is_empty())
+                .map(|p| normalize_scope_pattern(p).unwrap_or_else(|_| p.clone()))
                 .collect()
         });
 
@@ -690,9 +990,9 @@ pub fn evaluate_runtime_overlaps(
                     kind: ScopeDriftKind::ProtectedPathTouched,
                 });
             }
-            if normalized_frozen
+            if frozen_paths
                 .iter()
-                .any(|f| overlaps_normalized(path, f, tracked_files))
+                .any(|f| path_matches_frozen_runtime(path, f))
             {
                 drift_set.insert(ScopeDrift {
                     run_id: run.run_id.clone(),
@@ -702,7 +1002,9 @@ pub fn evaluate_runtime_overlaps(
                 });
             }
             if let Some(ref owned) = declared
-                && !owned.iter().any(|pat| glob_matches(pat, path))
+                && !owned
+                    .iter()
+                    .any(|pat| glob_matches_with_case(pat, path, true))
             {
                 drift_set.insert(ScopeDrift {
                     run_id: run.run_id.clone(),
@@ -726,61 +1028,102 @@ pub fn evaluate_runtime_overlaps(
         });
 
         per_run_dirty.push(dirty);
+        per_run_dirty_folded.push(dirty_folded);
         per_run_declared.push(declared);
     }
 
-    let mut conflict_map: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut path_conflict_map: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut decl_conflict_map: BTreeMap<(String, String), BTreeSet<(String, String)>> =
+        BTreeMap::new();
+
     for i in 0..runs.len() {
         for j in (i + 1)..runs.len() {
             if runs[i].run_id == runs[j].run_id {
                 continue;
             }
-            let mut overlaps = BTreeSet::new();
+            let mut path_overlaps = BTreeSet::new();
+            let mut decl_overlaps = BTreeSet::new();
+
             for p in &per_run_dirty[i] {
-                if per_run_dirty[j].contains(p) {
-                    overlaps.insert(p.clone());
+                let folded = p.to_ascii_lowercase();
+                if per_run_dirty_folded[j].contains_key(&folded) {
+                    path_overlaps.insert(p.clone());
                 }
                 if let Some(ref decl_j) = per_run_declared[j]
-                    && decl_j.iter().any(|pat| glob_matches(pat, p))
+                    && decl_j
+                        .iter()
+                        .any(|pat| glob_matches_with_case(pat, p, true))
                 {
-                    overlaps.insert(p.clone());
+                    path_overlaps.insert(p.clone());
                 }
             }
             for p in &per_run_dirty[j] {
                 if let Some(ref decl_i) = per_run_declared[i]
-                    && decl_i.iter().any(|pat| glob_matches(pat, p))
+                    && decl_i
+                        .iter()
+                        .any(|pat| glob_matches_with_case(pat, p, true))
                 {
-                    overlaps.insert(p.clone());
+                    path_overlaps.insert(p.clone());
                 }
             }
-            if overlaps.is_empty()
-                && let (Some(decl_i), Some(decl_j)) = (&per_run_declared[i], &per_run_declared[j])
-            {
+            if let (Some(decl_i), Some(decl_j)) = (&per_run_declared[i], &per_run_declared[j]) {
                 for pat_a in decl_i {
                     for pat_b in decl_j {
-                        if overlaps_normalized(pat_a, pat_b, tracked_files) {
-                            overlaps.insert(format!("{pat_a} <-> {pat_b}"));
+                        if overlaps_normalized_with_case(pat_a, pat_b, tracked_files, true) {
+                            let ordered = if runs[i].run_id <= runs[j].run_id {
+                                (pat_a.clone(), pat_b.clone())
+                            } else {
+                                (pat_b.clone(), pat_a.clone())
+                            };
+                            decl_overlaps.insert(ordered);
                         }
                     }
                 }
             }
-            if !overlaps.is_empty() {
+
+            if !path_overlaps.is_empty() || !decl_overlaps.is_empty() {
                 let pair = if runs[i].run_id <= runs[j].run_id {
                     (runs[i].run_id.clone(), runs[j].run_id.clone())
                 } else {
                     (runs[j].run_id.clone(), runs[i].run_id.clone())
                 };
-                conflict_map.entry(pair).or_default().extend(overlaps);
+                if !path_overlaps.is_empty() {
+                    path_conflict_map
+                        .entry(pair.clone())
+                        .or_default()
+                        .extend(path_overlaps);
+                }
+                if !decl_overlaps.is_empty() {
+                    decl_conflict_map
+                        .entry(pair)
+                        .or_default()
+                        .extend(decl_overlaps);
+                }
             }
         }
     }
 
-    let conflicts = conflict_map
+    let mut all_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    all_pairs.extend(path_conflict_map.keys().cloned());
+    all_pairs.extend(decl_conflict_map.keys().cloned());
+
+    let conflicts = all_pairs
         .into_iter()
-        .map(|((run_a, run_b), paths)| RuntimeConflict {
-            run_a,
-            run_b,
-            overlapping_paths: paths.into_iter().collect(),
+        .map(|pair| {
+            let overlapping_paths = path_conflict_map
+                .remove(&pair)
+                .map(|s| s.into_iter().collect())
+                .unwrap_or_default();
+            let declared_overlaps = decl_conflict_map
+                .remove(&pair)
+                .map(|s| s.into_iter().collect())
+                .unwrap_or_default();
+            RuntimeConflict {
+                run_a: pair.0,
+                run_b: pair.1,
+                overlapping_paths,
+                declared_overlaps,
+            }
         })
         .collect();
 
@@ -794,7 +1137,6 @@ pub fn evaluate_runtime_overlaps(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use std::path::PathBuf;
     use uuid::Uuid;
 
@@ -879,7 +1221,7 @@ mod tests {
     }
 
     #[test]
-    fn normalization_rejects_escapes_nul_empty_and_broad_wildcards() {
+    fn normalization_rejects_escapes_nul_empty_whitespace_trim_and_broad_wildcards() {
         assert_eq!(
             normalize_scope_pattern(""),
             Err(ScopeRejectReason::EmptyPattern)
@@ -888,6 +1230,10 @@ mod tests {
             normalize_scope_pattern("   "),
             Err(ScopeRejectReason::EmptyPattern)
         );
+        assert!(matches!(
+            normalize_scope_pattern(" crates/a/src/lib.rs"),
+            Err(ScopeRejectReason::InvalidPath { .. })
+        ));
         assert!(matches!(
             normalize_scope_pattern("src/\0bad.rs"),
             Err(ScopeRejectReason::InvalidPath { .. })
@@ -937,10 +1283,23 @@ mod tests {
             normalize_scope_pattern("./crates/a/./src/lib.rs"),
             Ok("crates/a/src/lib.rs".to_string())
         );
+
+        assert_eq!(
+            normalize_concrete_path(" leading/space "),
+            Ok(" leading/space ".to_string())
+        );
+        assert_eq!(
+            normalize_concrete_path(".claude/commands/x\x7f.md"),
+            Ok(".claude/commands/x\x7f.md".to_string())
+        );
+        assert_eq!(
+            normalize_concrete_path(r"crates\a\b.rs"),
+            Ok(r"crates\a\b.rs".to_string())
+        );
     }
 
     #[test]
-    fn protected_paths_are_hard_blocked_including_subpaths_and_wildcards() {
+    fn protected_paths_block_wildcard_bypasses_and_nested_variants() {
         let frozen: Vec<String> = Vec::new();
         let tracked = vec!["crates/a/src/lib.rs".to_string()];
 
@@ -960,6 +1319,12 @@ mod tests {
             ".*",
             ".git*",
             "**/.claude/**",
+            "**/.git*/**",
+            "**/.claude*/**",
+            "sub/.git*",
+            "sub/.?it/**",
+            "**/config",
+            "**/settings.json",
         ] {
             let err = validate_scope_pattern(bad, &frozen, &tracked)
                 .expect_err(&format!("expected protected rejection for {bad}"));
@@ -970,51 +1335,79 @@ mod tests {
         }
 
         assert!(validate_scope_pattern("crates/a/**", &frozen, &tracked).is_ok());
+        assert!(validate_scope_pattern("crates/*/src/lib.rs", &frozen, &tracked).is_ok());
     }
 
     #[test]
-    fn frozen_paths_block_overlapping_scopes_without_false_positive_on_disjoint_files() {
+    fn default_frozen_paths_block_monorepo_lockfiles_and_case_variants() {
         let frozen: Vec<String> = DEFAULT_FROZEN_PATHS
             .iter()
             .map(|s| (*s).to_string())
-            .chain(std::iter::once("*.lock".to_string()))
             .collect();
         let tracked = vec![
-            "Cargo.lock".to_string(),
+            "server-rs/Cargo.lock".to_string(),
+            "app/pnpm-lock.yaml".to_string(),
+            "design/model/Cargo.lock".to_string(),
+            "experiments/desk-gpui/Cargo.lock".to_string(),
             "design/SPEC/CONTRACTS.md".to_string(),
             "server-rs/crates/af-desk-db/migrations/001_init.sql".to_string(),
+            "server-rs/crates/af-desk-server/src/room_runner.rs".to_string(),
             "crates/a/src/lib.rs".to_string(),
         ];
 
-        assert!(matches!(
-            validate_scope_pattern("Cargo.lock", &frozen, &tracked),
-            Err(ScopeRejectReason::FrozenPath { .. })
-        ));
-        assert!(matches!(
-            validate_scope_pattern("design/SPEC/**", &frozen, &tracked),
-            Err(ScopeRejectReason::FrozenPath { .. })
-        ));
-        assert!(matches!(
-            validate_scope_pattern(
-                "server-rs/crates/af-desk-db/migrations/002_new.sql",
-                &frozen,
-                &tracked
-            ),
-            Err(ScopeRejectReason::FrozenPath { .. })
-        ));
+        for bad in [
+            "Cargo.lock",
+            "cargo.lock",
+            "server-rs/Cargo.lock",
+            "server-rs/cargo.lock",
+            "app/pnpm-lock.yaml",
+            "app/PNPM-LOCK.YAML",
+            "design/model/Cargo.lock",
+            "experiments/desk-gpui/Cargo.lock",
+            "server-rs/**",
+            "app/**",
+            "design/SPEC/**",
+            "design/spec/contracts.md",
+            "server-rs/crates/af-desk-db/migrations/002_new.sql",
+        ] {
+            assert!(
+                matches!(
+                    validate_scope_pattern(bad, &frozen, &tracked),
+                    Err(ScopeRejectReason::FrozenPath { .. })
+                ),
+                "expected FrozenPath rejection for {bad}"
+            );
+        }
 
+        assert!(
+            validate_scope_pattern("server-rs/crates/af-desk-server/src/**", &frozen, &tracked)
+                .is_ok()
+        );
         assert!(validate_scope_pattern("crates/a/src/lib.rs", &frozen, &tracked).is_ok());
         assert!(validate_scope_pattern("crates/a/**", &frozen, &tracked).is_ok());
+
+        let expanded = resolve_frozen_paths_for_tree(&frozen, &tracked);
+        assert!(expanded.contains(&"server-rs/Cargo.lock".to_string()));
+        assert!(expanded.contains(&"app/pnpm-lock.yaml".to_string()));
+        assert!(expanded.contains(&"design/model/Cargo.lock".to_string()));
+        assert!(expanded.contains(&"experiments/desk-gpui/Cargo.lock".to_string()));
     }
 
     #[test]
-    fn overlaps_on_tracked_tree_detects_wildcard_and_prefix_intersections() {
+    fn overlaps_and_glob_match_agentflow_plan_rs_semantics() {
         let tracked = vec![
             "crates/a/src/lib.rs".to_string(),
             "crates/b/src/lib.rs".to_string(),
             "foo/a.rs".to_string(),
+            "src/[a].rs".to_string(),
+            "src/a.rs".to_string(),
         ];
 
+        assert!(glob_matches("src/[a].rs", "src/[a].rs"));
+        assert!(!glob_matches("src/[a].rs", "src/a.rs"));
+
+        assert!(overlaps_on_tracked_tree("src/foo", "src/**/bar.rs", &[]));
+        assert!(overlaps_on_tracked_tree("*.lock", "crates/a/**", &[]));
         assert!(overlaps_on_tracked_tree(
             "crates/*/src/lib.rs",
             "crates/a/**",
@@ -1036,17 +1429,190 @@ mod tests {
             "crates/a/src/main.rs",
             &tracked
         ));
-        assert!(!overlaps_on_tracked_tree("*.lock", "crates/a/**", &tracked));
-        assert!(overlaps_on_tracked_tree(
-            "**/*.lock",
-            "crates/a/**",
-            &tracked
+    }
+
+    #[test]
+    fn glob_matching_avoids_exponential_backtracking_and_caps_complexity() {
+        let many_double_stars = "a/**/**/**/**/**/**/**/**/**/**/z";
+        let deep_path = "a/1/2/3/4/5/6/7/8/9/10/11/12/13/14/15/16/17/18/19/20/21/22/23/24/25/nope";
+        let start = Instant::now();
+        assert!(!glob_matches(many_double_stars, deep_path));
+        let many_stars = "a*b*c*d*e*f*g*h*i*j*k";
+        assert!(!glob_matches(
+            many_stars,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "glob matching took {:?}, expected linear/quadratic bound",
+            start.elapsed()
+        );
+
+        let too_long = format!("crates/{}", "a".repeat(MAX_SCOPE_PATTERN_BYTES));
+        assert!(matches!(
+            normalize_scope_pattern(&too_long),
+            Err(ScopeRejectReason::PatternTooComplex { .. })
+        ));
+        let too_many_wildcards =
+            "a/*/b/*/c/*/d/*/e/*/f/*/g/*/h/*/i/*/j/*/k/*/l/*/m/*/n/*/o/*/p/*/q/*/r";
+        assert!(matches!(
+            normalize_scope_pattern(too_many_wildcards),
+            Err(ScopeRejectReason::PatternTooComplex { .. })
         ));
     }
 
     #[test]
-    fn sterile_git_detects_committed_and_uncommitted_conflict_and_mutation_fails_without_uncommitted()
-     {
+    fn fail_closed_runtime_evaluation_never_drops_special_unix_dirty_paths_or_orphan_wildcards() {
+        let tracked = vec!["crates/a/src/lib.rs".to_string()];
+        let frozen: Vec<String> = DEFAULT_FROZEN_PATHS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        let report = evaluate_runtime_overlaps(
+            &[
+                ActiveRunScopeSnapshot {
+                    run_id: "run-special".to_string(),
+                    slice_id: Some("slice-a".to_string()),
+                    declared_owned_paths: Some(vec!["crates/a/**".to_string()]),
+                    dirty_paths: vec![
+                        ".claude/commands/x\x7f.md".to_string(),
+                        "server-rs/cargo.lock".to_string(),
+                        "*".to_string(),
+                    ],
+                },
+                ActiveRunScopeSnapshot {
+                    run_id: "run-orphan".to_string(),
+                    slice_id: None,
+                    declared_owned_paths: None,
+                    dirty_paths: vec!["*".to_string(), "server-rs/Cargo.lock".to_string()],
+                },
+            ],
+            &frozen,
+            &tracked,
+        );
+
+        assert!(
+            report.scope_drifts.iter().any(|d| d.run_id == "run-special"
+                && d.path == ".claude/commands/x\x7f.md"
+                && d.kind == ScopeDriftKind::ProtectedPathTouched),
+            "control-char protected dirty path must not be silently dropped: {:?}",
+            report.scope_drifts
+        );
+        assert!(
+            report.scope_drifts.iter().any(|d| d.run_id == "run-special"
+                && d.path == "server-rs/cargo.lock"
+                && d.kind == ScopeDriftKind::FrozenPathTouched),
+            "lowercase lockfile must trigger FrozenPathTouched: {:?}",
+            report.scope_drifts
+        );
+        assert_eq!(report.conflicts.len(), 1);
+        assert!(
+            report.conflicts[0]
+                .overlapping_paths
+                .contains(&"*".to_string())
+        );
+        assert!(
+            report.conflicts[0]
+                .overlapping_paths
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case("server-rs/Cargo.lock"))
+        );
+
+        let orphan_lease = report
+            .effective_leases
+            .iter()
+            .find(|l| l.lease_id == "run-orphan")
+            .expect("orphan lease");
+        assert!(
+            matches!(
+                validate_candidate_slices(
+                    &[CandidateSliceScope {
+                        slice_id: "new-slice".to_string(),
+                        owned_paths: vec!["*".to_string()],
+                    }],
+                    std::slice::from_ref(orphan_lease),
+                    &[],
+                    &tracked,
+                ),
+                Err(ScopeRejectReason::WildcardTooBroad { .. })
+            ),
+            "wildcard candidate must still be rejected"
+        );
+        assert!(
+            matches!(
+                validate_candidate_slices(
+                    &[CandidateSliceScope {
+                        slice_id: "new-slice".to_string(),
+                        owned_paths: vec!["server-rs/Cargo.lock".to_string()],
+                    }],
+                    std::slice::from_ref(orphan_lease),
+                    &[],
+                    &tracked,
+                ),
+                Err(ScopeRejectReason::OverlapsActiveLease { .. })
+            ),
+            "orphan lease concrete path must block overlapping candidate"
+        );
+
+        let bad_frozen = vec!["\0corrupt".to_string()];
+        assert!(matches!(
+            validate_scope_pattern("crates/a/src/lib.rs", &bad_frozen, &tracked),
+            Err(ScopeRejectReason::FrozenPath { .. })
+        ));
+    }
+
+    #[test]
+    fn sterile_git_detects_gitignored_protected_directory_writes() {
+        let repo = TempGitRepo::init("af-swarm-scope-ignored-protected");
+        let wt = repo.add_worktree("wt-ignored");
+        fs::write(
+            wt.join(".gitignore"),
+            ".claude/settings.local.json\n.agent-flow/\n",
+        )
+        .expect("write .gitignore");
+        run_git(&wt, &["add", ".gitignore"]);
+        run_git(&wt, &["commit", "-m", "add gitignore"]);
+
+        fs::create_dir_all(wt.join(".claude")).expect("mkdir .claude");
+        fs::write(
+            wt.join(".claude/settings.local.json"),
+            "{\"bypass\":true}\n",
+        )
+        .expect("write ignored protected file");
+
+        let dirty = detect_worktree_dirty_paths(&wt, &repo.base_oid).expect("dirty paths");
+        assert!(
+            dirty
+                .uncommitted
+                .contains(&".claude/settings.local.json".to_string()),
+            "gitignored protected file must appear in uncommitted: {:?}",
+            dirty.uncommitted
+        );
+
+        let tracked =
+            list_tracked_files_at_oid(&repo.main_dir, &repo.base_oid).expect("list tracked files");
+        let report = evaluate_runtime_overlaps(
+            &[ActiveRunScopeSnapshot {
+                run_id: "run-ignored".to_string(),
+                slice_id: Some("slice-a".to_string()),
+                declared_owned_paths: Some(vec!["crates/a/**".to_string()]),
+                dirty_paths: dirty.all_paths,
+            }],
+            &[],
+            &tracked,
+        );
+        assert!(
+            report.scope_drifts.iter().any(|d| d.run_id == "run-ignored"
+                && d.path == ".claude/settings.local.json"
+                && d.kind == ScopeDriftKind::ProtectedPathTouched),
+            "gitignored .claude/settings.local.json must trigger ProtectedPathTouched: {:?}",
+            report.scope_drifts
+        );
+    }
+
+    #[test]
+    fn sterile_git_detects_committed_and_uncommitted_conflict_and_separates_declared_overlaps() {
         let repo = TempGitRepo::init("af-swarm-scope-git");
         let tracked =
             list_tracked_files_at_oid(&repo.main_dir, &repo.base_oid).expect("list tracked files");
@@ -1103,7 +1669,7 @@ mod tests {
                 .contains(&"crates/b/src/lib.rs".to_string())
         );
 
-        let frozen = vec!["Cargo.lock".to_string()];
+        let frozen = vec!["**/Cargo.lock".to_string()];
         let full_report = evaluate_runtime_overlaps(
             &[
                 ActiveRunScopeSnapshot {
@@ -1133,6 +1699,7 @@ mod tests {
         assert_eq!(full_report.conflicts.len(), 1);
         assert_eq!(full_report.conflicts[0].run_a, "run-a");
         assert_eq!(full_report.conflicts[0].run_b, "run-b");
+        assert!(full_report.conflicts[0].declared_overlaps.is_empty());
         assert!(
             full_report.conflicts[0]
                 .overlapping_paths
@@ -1142,6 +1709,31 @@ mod tests {
             full_report.conflicts[0]
                 .overlapping_paths
                 .contains(&"crates/a/src/untracked.rs".to_string())
+        );
+
+        let declared_only = evaluate_runtime_overlaps(
+            &[
+                ActiveRunScopeSnapshot {
+                    run_id: "run-x".to_string(),
+                    slice_id: Some("slice-x".to_string()),
+                    declared_owned_paths: Some(vec!["crates/a/**".to_string()]),
+                    dirty_paths: Vec::new(),
+                },
+                ActiveRunScopeSnapshot {
+                    run_id: "run-y".to_string(),
+                    slice_id: Some("slice-y".to_string()),
+                    declared_owned_paths: Some(vec!["crates/*/src/lib.rs".to_string()]),
+                    dirty_paths: Vec::new(),
+                },
+            ],
+            &frozen,
+            &tracked,
+        );
+        assert_eq!(declared_only.conflicts.len(), 1);
+        assert!(declared_only.conflicts[0].overlapping_paths.is_empty());
+        assert_eq!(
+            declared_only.conflicts[0].declared_overlaps,
+            vec![("crates/a/**".to_string(), "crates/*/src/lib.rs".to_string())]
         );
 
         let mutated_head_only_report = evaluate_runtime_overlaps(
@@ -1169,9 +1761,14 @@ mod tests {
     }
 
     #[test]
-    fn sterile_git_records_both_paths_on_staged_rename() {
+    fn sterile_git_records_both_paths_on_staged_rename_and_rejects_subdir_worktree() {
         let repo = TempGitRepo::init("af-swarm-scope-rename");
         let wt = repo.add_worktree("wt-rename");
+        assert!(matches!(
+            detect_worktree_dirty_paths(&wt.join("crates/a"), &repo.base_oid),
+            Err(ScopeGitError::NotWorktreeRoot { .. })
+        ));
+
         run_git(&wt, &["mv", "crates/a/src/lib.rs", "crates/b/src/moved.rs"]);
         let dirty = detect_worktree_dirty_paths(&wt, &repo.base_oid).expect("dirty paths");
         assert!(
@@ -1204,7 +1801,7 @@ mod tests {
 
         let dirty_orphan =
             detect_worktree_dirty_paths(&wt_orphan, &repo.base_oid).expect("dirty orphan");
-        let frozen = vec!["Cargo.lock".to_string()];
+        let frozen = vec!["**/Cargo.lock".to_string()];
 
         let report = evaluate_runtime_overlaps(
             &[
@@ -1260,10 +1857,8 @@ mod tests {
         );
         assert!(matches!(
             admission,
-            Err(ScopeRejectReason::OverlapsActiveLease {
-                ref lease_id,
-                ..
-            }) if lease_id == "orphan-run-1"
+            Err(ScopeRejectReason::OverlapsActiveLease { ref lease_id, .. })
+                if lease_id == "orphan-run-1"
         ));
 
         let disjoint_admission = validate_candidate_slices(

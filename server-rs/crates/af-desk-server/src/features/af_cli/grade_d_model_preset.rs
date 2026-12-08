@@ -21,12 +21,20 @@ pub struct GradeDModelSpec {
     pub effort: Option<String>,
 }
 
-/// Resolved K27 `--exec-arg` payload for an `af start` invocation.
+/// Pinned K27 `--exec-arg` payload for an `af start` invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GradeDExecArgs {
     pub raw_args: Vec<String>,
     pub exec_arg_pairs: Vec<String>,
-    pub bypassed_by_class_b_off: bool,
+}
+
+/// Explicit compile-time resolution forcing callers to handle `AFDESK_B_OFF=1` without silent model substitution.
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum GradeDExecResolution {
+    Pinned(GradeDExecArgs),
+    BypassedByClassBOff,
 }
 
 /// Validation and provider-support errors for Grade D model preset resolution.
@@ -187,21 +195,17 @@ fn wrap_exec_arg_pairs(raw_args: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Converts a Grade D `(provider, model, effort)` spec into K27 `--exec-arg` pairs with explicit Class B toggle.
+/// Resolves a Grade D `(provider, model, effort)` spec into an explicit `GradeDExecResolution`.
 pub fn build_grade_d_exec_args_with_class_b_off(
     spec: &GradeDModelSpec,
     class_b_off: bool,
-) -> Result<GradeDExecArgs, GradeDPresetError> {
+) -> Result<GradeDExecResolution, GradeDPresetError> {
     let provider = parse_af_coding_provider(&spec.provider)?;
     let model = validate_model(&spec.model)?;
     let effort = validate_effort(spec.effort.as_deref())?;
 
     if class_b_off {
-        return Ok(GradeDExecArgs {
-            raw_args: Vec::new(),
-            exec_arg_pairs: Vec::new(),
-            bypassed_by_class_b_off: true,
-        });
+        return Ok(GradeDExecResolution::BypassedByClassBOff);
     }
 
     let raw_args = match provider {
@@ -223,17 +227,16 @@ pub fn build_grade_d_exec_args_with_class_b_off(
         }
     };
     let exec_arg_pairs = wrap_exec_arg_pairs(&raw_args);
-    Ok(GradeDExecArgs {
+    Ok(GradeDExecResolution::Pinned(GradeDExecArgs {
         raw_args,
         exec_arg_pairs,
-        bypassed_by_class_b_off: false,
-    })
+    }))
 }
 
-/// Converts a Grade D `(provider, model, effort)` spec into K27 `--exec-arg` pairs reading `AFDESK_B_OFF`.
+/// Resolves a Grade D `(provider, model, effort)` spec reading `AFDESK_B_OFF`.
 pub fn build_grade_d_exec_args(
     spec: &GradeDModelSpec,
-) -> Result<GradeDExecArgs, GradeDPresetError> {
+) -> Result<GradeDExecResolution, GradeDPresetError> {
     build_grade_d_exec_args_with_class_b_off(spec, is_class_b_off())
 }
 
@@ -275,9 +278,12 @@ mod tests {
             model: "claude-opus-4-6".to_string(),
             effort: Some("high".to_string()),
         };
-        let out = build_grade_d_exec_args_with_class_b_off(&with_effort, false)
-            .expect("claude preset with effort");
-        assert!(!out.bypassed_by_class_b_off);
+        let GradeDExecResolution::Pinned(out) =
+            build_grade_d_exec_args_with_class_b_off(&with_effort, false)
+                .expect("claude preset with effort")
+        else {
+            panic!("expected Pinned resolution");
+        };
         assert_eq!(
             out.raw_args,
             vec!["--model", "claude-opus-4-6", "--effort", "high"]
@@ -301,8 +307,12 @@ mod tests {
             model: "claude-sonnet-4-5".to_string(),
             effort: None,
         };
-        let out_only = build_grade_d_exec_args_with_class_b_off(&model_only, false)
-            .expect("claude preset without effort");
+        let GradeDExecResolution::Pinned(out_only) =
+            build_grade_d_exec_args_with_class_b_off(&model_only, false)
+                .expect("claude preset without effort")
+        else {
+            panic!("expected Pinned resolution");
+        };
         assert_eq!(out_only.raw_args, vec!["--model", "claude-sonnet-4-5"]);
         assert_eq!(
             out_only.exec_arg_pairs,
@@ -317,9 +327,12 @@ mod tests {
             model: "gpt-5.4".to_string(),
             effort: Some("xhigh".to_string()),
         };
-        let out = build_grade_d_exec_args_with_class_b_off(&with_effort, false)
-            .expect("codex preset with effort");
-        assert!(!out.bypassed_by_class_b_off);
+        let GradeDExecResolution::Pinned(out) =
+            build_grade_d_exec_args_with_class_b_off(&with_effort, false)
+                .expect("codex preset with effort")
+        else {
+            panic!("expected Pinned resolution");
+        };
         assert_eq!(
             out.raw_args,
             vec!["-m", "gpt-5.4", "-c", "model_reasoning_effort=\"xhigh\""]
@@ -343,8 +356,12 @@ mod tests {
             model: "o3-mini".to_string(),
             effort: Some(String::new()),
         };
-        let out_only = build_grade_d_exec_args_with_class_b_off(&model_only, false)
-            .expect("codex preset with empty effort");
+        let GradeDExecResolution::Pinned(out_only) =
+            build_grade_d_exec_args_with_class_b_off(&model_only, false)
+                .expect("codex preset with empty effort")
+        else {
+            panic!("expected Pinned resolution");
+        };
         assert_eq!(out_only.raw_args, vec!["-m", "o3-mini"]);
     }
 
@@ -374,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn class_b_off_bypasses_exec_arg_injection_for_valid_supported_providers() {
+    fn class_b_off_returns_explicit_bypassed_variant_without_empty_args() {
         assert!(parse_class_b_off_env(Some("1")));
         assert!(parse_class_b_off_env(Some(" 1 ")));
         assert!(!parse_class_b_off_env(Some("0")));
@@ -385,11 +402,9 @@ mod tests {
             model: "claude-opus-4-6".to_string(),
             effort: Some("high".to_string()),
         };
-        let out =
-            build_grade_d_exec_args_with_class_b_off(&spec, true).expect("class_b_off passthrough");
-        assert!(out.bypassed_by_class_b_off);
-        assert!(out.raw_args.is_empty());
-        assert!(out.exec_arg_pairs.is_empty());
+        let resolution =
+            build_grade_d_exec_args_with_class_b_off(&spec, true).expect("class_b_off resolution");
+        assert_eq!(resolution, GradeDExecResolution::BypassedByClassBOff);
     }
 
     #[test]

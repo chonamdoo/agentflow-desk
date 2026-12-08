@@ -366,6 +366,16 @@ async fn room_bot_turn_attaches_skill_mcp_index_and_af_skills_server() {
         instructions.contains(SKILL_MCP_INDEX_RULE),
         "room turn instructions must include SKILL_MCP_INDEX_RULE: {instructions}"
     );
+    assert!(
+        !instructions.contains("## Seams — where tests go"),
+        "progressive skill MCP loading must not inline full tdd SKILL.md body: {instructions}"
+    );
+    assert!(
+        !instructions.contains(
+            "Tests verify behavior through public interfaces, not implementation details."
+        ),
+        "progressive skill MCP loading must not inline tdd SKILL.md prose: {instructions}"
+    );
 
     let af_skills = &capture["mcpServers"][SKILL_MCP_SERVER_NAME];
     assert!(
