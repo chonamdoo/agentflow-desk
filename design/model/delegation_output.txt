@@ -1,0 +1,28 @@
+== 모델 16: 위임 종결(승인 소비, request-id, estop, 세 조건, 영수증 봉인) ==
+설계(모든 장치 켬)                                  상태     1004  전이      3288  반례 0
+-- 변이: 지정한 성질의 반례가 나와야 한다
+drop_cond_board 조건 1(board·summary) 빠짐       상태     1020  전이      3356  반례: V1
+    기대 성질 V1: 나옴
+drop_cond_run_done 조건 2(run.done 줄) 빠짐       상태     1036  전이      3420  반례: V1, V2
+    기대 성질 V1: 나옴
+drop_cond_tamper 조건 3(변조 판정) 빠짐              상태      884  전이      2890  반례: T1, V1
+    기대 성질 V1,T1: 나옴
+done_without_run_done_hash 해시 없이 종결 허용       상태     1004  전이      3312  반례: V2
+    기대 성질 V2: 나옴
+    나오면 안 되는 성질 V1: 안 나옴
+approval_reuse 승인 CAS의 1회 소비 끔               상태     1604  전이      5868  반례: A1
+    기대 성질 A1: 나옴
+submit_after_estop 영속 뒤 estop 재확인 끔          상태     1796  전이      6876  반례: E1
+    기대 성질 E1: 나옴
+fresh_request_id_on_retry 재시도마다 새 request-id 상태     2596  전이      9717  반례: S1
+    기대 성질 S1: 나옴
+reseal_terminal 끝 상태에서도 폴러가 다시 봉인            상태     1388  전이      4908  반례: R1
+    기대 성질 R1: 나옴
+estop_aborts_af estop이 af run에 중단을 보냄        상태     1076  전이      3434  반례: E2
+    기대 성질 E2: 나옴
+reconcile_unchecked 조정 때 조건 확인 끔             상태     1044  전이      3474  반례: T1, V1
+    기대 성질 V1: 나옴
+override_any_rule 소유자 예외가 모든 규칙에 통함          상태     1076  전이      3562  반례: T1, V1
+    기대 성질 T1: 나옴
+변이 검출: 11 / 11
+결과: 기대대로
