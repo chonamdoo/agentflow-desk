@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { entryLabel } from "@/components/thread/work/tool-meta";
-import { outputSummary, SUMMARY_MAX } from "@/components/thread/work/tool-summary";
+import { entryLabel, toolErrorSummary } from "@/components/thread/work/tool-meta";
+import {
+  errorSummaryFromOutput,
+  outputSummary,
+  SUMMARY_MAX,
+} from "@/components/thread/work/tool-summary";
 import type { WorkEntry } from "@/lib/transcript/timeline";
 
 describe("outputSummary", () => {
@@ -79,5 +83,53 @@ describe("entryLabel for MCP tools", () => {
     const json = JSON.stringify({ issue: { number: 3, title: "Ship it", url: "https://x" } });
     expect(entryLabel(mcp(json))).toEqual({ verb: "codeden: triage_issue", meta: "Ship it" });
     expect(entryLabel(mcp()).meta).toBeUndefined();
+  });
+});
+
+describe("toolErrorSummary and errorSummaryFromOutput", () => {
+  it("prefers error lines in multi-line output logs", () => {
+    expect(
+      errorSummaryFromOutput("> pkg@1.0 test\nrunning checks\nzsh:1: command not found: foo\n"),
+    ).toBe("zsh:1: command not found: foo");
+    expect(
+      errorSummaryFromOutput('{"isError":true,"content":[{"type":"text","text":"Missing id"}]}'),
+    ).toBe("Missing id");
+  });
+
+  it("extracts inline error summaries for failed tool calls without requiring expansion", () => {
+    const withError: WorkEntry = {
+      id: "e1",
+      kind: "tool_call",
+      toolKind: "mcp",
+      status: "failed",
+      toolName: "mcp__docs__fetch",
+      server: "docs",
+      tool: "fetch",
+      error: { code: "unauthorized", message: "Token expired\nRe-authenticate" },
+    };
+    expect(toolErrorSummary(withError)).toBe("unauthorized: Token expired");
+
+    const cmdNonZero: WorkEntry = {
+      id: "e2",
+      kind: "tool_call",
+      toolKind: "command",
+      status: "failed",
+      toolName: "Bash",
+      command: "false",
+      exitCode: 2,
+    };
+    expect(toolErrorSummary(cmdNonZero)).toBe("Exited with code 2");
+
+    const completed: WorkEntry = {
+      id: "e3",
+      kind: "tool_call",
+      toolKind: "command",
+      status: "completed",
+      toolName: "Bash",
+      command: "echo ok",
+      exitCode: 0,
+      output: { text: "ok", truncated: false },
+    };
+    expect(toolErrorSummary(completed)).toBeNull();
   });
 });

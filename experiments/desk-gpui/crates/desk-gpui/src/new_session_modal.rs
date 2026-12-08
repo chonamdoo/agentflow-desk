@@ -15,7 +15,8 @@ use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::model_picker::{
     ModelSelection, PickerProvider, READ_ONLY_UNSUPPORTED_BADGE_KO, READ_ONLY_UNSUPPORTED_INFO_KO,
     format_picker_trigger_label, normalize_selection, render_model_picker_anchored_overlay,
-    render_model_picker_fallback_overlay, render_model_picker_popover, render_model_picker_trigger,
+    render_model_picker_fallback_overlay, render_model_picker_popover_with_connect,
+    render_model_picker_trigger,
 };
 use crate::provider_accounts_view::is_provider_in_disabled_list;
 use crate::theme::{
@@ -412,9 +413,11 @@ pub struct NewSessionModal {
     model_picker_open: bool,
     model_picker_tab_provider: Option<String>,
     model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    auth_needed_providers: std::collections::HashSet<String>,
     on_submit: SubmitSessionHandler,
     on_close: CloseModalHandler,
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub on_connect_provider: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 impl NewSessionModal {
@@ -435,9 +438,22 @@ impl NewSessionModal {
             model_picker_open: false,
             model_picker_tab_provider: None,
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
+            auth_needed_providers: std::collections::HashSet::new(),
             on_submit,
             on_close,
             on_refresh_models: None,
+            on_connect_provider: None,
+        }
+    }
+
+    pub fn set_auth_needed_providers(
+        &mut self,
+        providers: std::collections::HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.auth_needed_providers != providers {
+            self.auth_needed_providers = providers;
+            cx.notify();
         }
     }
 
@@ -490,7 +506,12 @@ impl NewSessionModal {
                 Arc::new(move |pid, _, _| cb(pid));
             handler
         });
-        render_model_picker_popover(
+        let on_connect = self.on_connect_provider.clone().map(|cb| {
+            let handler: crate::model_picker::ModelTabSwitchHandler =
+                Arc::new(move |pid, _, _| cb(pid));
+            handler
+        });
+        render_model_picker_popover_with_connect(
             "new-session-model-popover",
             &self.state.picker_providers,
             current_sel.as_ref(),
@@ -515,6 +536,8 @@ impl NewSessionModal {
                 });
             }),
             on_refresh,
+            on_connect,
+            Some(&self.auth_needed_providers),
         )
     }
 
@@ -1123,7 +1146,8 @@ impl Render for NewSessionModal {
                                     ))
                                     .when(
                                         self.model_picker_open
-                                            && !self.state.picker_providers.is_empty()
+                                            && (!self.state.picker_providers.is_empty()
+                                                || self.on_connect_provider.is_some())
                                             && self
                                                 .model_picker_trigger_bounds
                                                 .lock()
@@ -1261,7 +1285,7 @@ impl Render for NewSessionModal {
         );
 
         if self.model_picker_open
-            && !self.state.picker_providers.is_empty()
+            && (!self.state.picker_providers.is_empty() || self.on_connect_provider.is_some())
             && let Some(bounds) = self
                 .model_picker_trigger_bounds
                 .lock()

@@ -6,7 +6,7 @@ import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
 import { CommandOutput } from "./command-output";
 import { useShownOutput } from "./cut-output";
-import { entryIcon, entryLabel } from "./tool-meta";
+import { entryIcon, entryLabel, toolErrorSummary } from "./tool-meta";
 
 export const MAX_TOOL_INPUT_PREVIEW_CHARS = 32_768;
 
@@ -46,14 +46,21 @@ function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) 
   switch (entry.toolKind) {
     case "command":
       return (
-        <CommandOutput
-          command={entry.command}
-          output={shown.text}
-          running={entry.status === "in_progress"}
-          exitCode={entry.exitCode}
-          cwd={entry.cwd}
-          notice={shown.notice}
-        />
+        <div>
+          <CommandOutput
+            command={entry.command}
+            output={shown.text}
+            running={entry.status === "in_progress"}
+            exitCode={entry.exitCode}
+            cwd={entry.cwd}
+            notice={shown.notice}
+          />
+          {entry.error && (
+            <p className="mt-1.5 font-mono text-[11.5px] text-status-failed">
+              {entry.error.message}
+            </p>
+          )}
+        </div>
       );
     case "file_edit":
       return (
@@ -80,6 +87,11 @@ function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) 
               <span className="text-diff-del tabular-nums">−{c.deletions ?? 0}</span>
             </div>
           ))}
+          {entry.error && (
+            <p className="border-t border-border px-3 py-1.5 font-mono text-2xs text-status-failed">
+              {entry.error.message}
+            </p>
+          )}
           <button
             type="button"
             onClick={() => openTab("diff")}
@@ -138,7 +150,17 @@ function ToolRowView({ sessionId, entry, defaultOpen = false }: ToolRowProps) {
   const Icon = entryIcon(entry);
   const { verb, target, meta } = entryLabel(entry);
   const running = entry.status === "in_progress";
-  const failed = entry.status === "failed" || entry.status === "declined";
+  const errorSummary = toolErrorSummary(entry);
+  const failed = entry.status === "failed" || entry.status === "declined" || Boolean(errorSummary);
+  const nonZeroExit =
+    !running &&
+    entry.kind === "tool_call" &&
+    entry.toolKind === "command" &&
+    entry.exitCode !== undefined &&
+    entry.exitCode !== null &&
+    entry.exitCode !== 0
+      ? entry.exitCode
+      : null;
   const ms = entry.kind === "tool_call" ? entry.durationMs : undefined;
   const showDetails =
     open || (running && entry.kind === "tool_call" && entry.toolKind === "command");
@@ -188,6 +210,11 @@ function ToolRowView({ sessionId, entry, defaultOpen = false }: ToolRowProps) {
           </span>
         )}
         <span className="col-start-6 flex items-center gap-1.5 pl-2">
+          {nonZeroExit !== null && (
+            <span className="rounded bg-status-failed/12 px-1.5 py-px font-mono text-3xs font-medium text-status-failed tabular-nums">
+              exit {nonZeroExit}
+            </span>
+          )}
           {ms !== undefined && !running && (
             <span className="text-3xs text-muted-foreground/60 tabular-nums">{duration(ms)}</span>
           )}
@@ -199,6 +226,15 @@ function ToolRowView({ sessionId, entry, defaultOpen = false }: ToolRowProps) {
           />
         </span>
       </button>
+      {errorSummary && !showDetails && (
+        <div
+          data-testid="tool-call-error-inline"
+          role="note"
+          className="mt-1 mb-1.5 ml-6 rounded-md border border-status-failed/25 bg-status-failed/[0.06] px-2.5 py-1.5 font-mono text-2xs leading-snug text-status-failed"
+        >
+          <p className="line-clamp-2 break-words">{errorSummary}</p>
+        </div>
+      )}
       {showDetails && (
         <div className="mt-1 mb-2 ml-6">
           <Details sessionId={sessionId} entry={entry} />
