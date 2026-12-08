@@ -28,7 +28,7 @@ fn count_file(v: &TamperVerdict, file: &str) -> usize {
 fn shape(v: &TamperVerdict) -> Vec<(RuleId, &str, u64)> {
     v.violations
         .iter()
-        .map(|x| (x.rule_id, x.file.as_str(), x.line))
+        .map(|x| (x.rule_id, x.file.as_str(), x.line.value() as u64))
         .collect()
 }
 
@@ -1845,7 +1845,7 @@ fn broken_hunks_report_truncation_unexpected_lines_and_continue_with_the_next_fi
         .expect("truncation");
     assert_eq!(truncated_issue.rule_id, RuleId::InvalidDiffFormat);
     assert_eq!(truncated_issue.file, "tests/a.test.ts");
-    assert_eq!(truncated_issue.line, 2);
+    assert_eq!(truncated_issue.line, JsNumber::from(2));
     assert!(has(&res, RuleId::SkippedOrDisabledTest, "tests/b.test.ts"));
 
     let unexpected = raw_diff(&[
@@ -1864,7 +1864,7 @@ fn broken_hunks_report_truncation_unexpected_lines_and_continue_with_the_next_fi
         .find(|v| v.message == "Unexpected line inside diff hunk")
         .expect("unexpected");
     assert_eq!(issue.file, "tests/a.test.ts");
-    assert_eq!(issue.line, 2);
+    assert_eq!(issue.line, JsNumber::from(2));
     assert!(res.inspected_files.contains(&"tests/c.test.ts".to_string()));
 
     let no_newline = raw_diff(&[
@@ -1923,7 +1923,7 @@ fn hunk_line_numbers_follow_context_and_added_lines() {
         .violations
         .iter()
         .filter(|v| v.snippet.is_some())
-        .map(|v| v.line)
+        .map(|v| v.line.value() as u64)
         .collect();
     assert_eq!(lines, vec![8, 10]);
 }
@@ -2335,7 +2335,7 @@ fn bare_violation(rule_id: RuleId, file: &str, line: u64, message: &str) -> Viol
     Violation {
         rule_id,
         file: file.to_string(),
-        line,
+        line: JsNumber::from(line),
         message: message.to_string(),
         snippet: None,
     }
@@ -2458,13 +2458,16 @@ fn megabyte_hostile_lines_finish_in_bounded_time() {
 fn step_budget_stops_quadratic_matching_and_reports_it() {
     let re = js(r"\{[^}]*\brev\s*=");
     let hostile = format!("{}revx", "{".repeat(200_000));
-    super::jsre::begin_budget(1_000_000);
-    assert!(!re.is_match(&hostile));
-    assert!(super::jsre::end_budget());
-
-    super::jsre::begin_budget(1_000_000);
-    assert!(re.is_match("{ rev = 1"));
-    assert!(!super::jsre::end_budget());
+    {
+        let guard = super::jsre::BudgetGuard::new(1_000_000);
+        assert!(!re.is_match(&hostile));
+        assert!(guard.exceeded());
+    }
+    {
+        let guard = super::jsre::BudgetGuard::new(1_000_000);
+        assert!(re.is_match("{ rev = 1"));
+        assert!(!guard.exceeded());
+    }
 }
 
 #[test]
@@ -2508,4 +2511,307 @@ fn require_pass_accepts_only_a_passed_verdict_and_rejects_budget_exhaustion() {
             TamperInputError::PatternBudgetExceeded
         ))
     );
+}
+
+fn used_percent(diff: &str) -> u64 {
+    let (result, used, steps) = evaluate_metered(&TamperInput::new(diff));
+    assert!(result.is_ok());
+    used * 100 / steps
+}
+
+fn one_line_package_json(pairs: usize) -> String {
+    let deps: Vec<String> = (0..pairs)
+        .map(|i| format!("\"dep-{i}\":\"^1.{i}.0\""))
+        .collect();
+    make_new_file_diff(
+        "app/package.json",
+        &[&format!("{{\"dependencies\":{{{}}}}}", deps.join(","))],
+    )
+}
+
+#[test]
+fn one_line_package_json_with_thousands_of_dependencies_stays_within_budget() {
+    let (result, used, steps) = evaluate_metered(&TamperInput::new(&one_line_package_json(5000)));
+    assert!(result.is_ok());
+    assert!(used * 100 / steps < 25, "used {used} of {steps}");
+}
+
+#[test]
+fn sixty_thousand_pair_package_json_line_is_not_quadratic() {
+    let diff = one_line_package_json(60_000);
+    let started = std::time::Instant::now();
+    let result = evaluate_test_tamper(&TamperInput::new(&diff));
+    assert!(result.is_ok());
+    assert!(started.elapsed().as_secs() < 20);
+}
+
+#[test]
+fn minified_package_json_flags_the_same_pair_as_a_pretty_one() {
+    let mut deps: Vec<String> = (0..300)
+        .map(|i| format!("\"dep-{i}\":\"1.{i}.0\""))
+        .collect();
+    deps.push("\"evil\":\"latest\"".to_string());
+    let line = format!("{{\"dependencies\":{{{}}}}}", deps.join(","));
+    let verdict = eval(&make_new_file_diff("app/package.json", &[&line]));
+    assert!(has_rule(&verdict, RuleId::UnpinnedDependencyRange));
+}
+
+#[test]
+fn dependency_section_outranks_a_later_engines_section_on_the_same_line() {
+    let line = "{\"dependencies\":{\"a\":\"1.0.0\"},\"engines\":{\"node\":\"latest\"}}";
+    let verdict = eval(&make_new_file_diff("app/package.json", &[line]));
+    assert!(has_rule(&verdict, RuleId::UnpinnedDependencyRange));
+}
+
+#[test]
+fn calibration_normal_data_uses_a_small_fraction_of_the_budget() {
+    let lock: Vec<String> = (0..4000)
+        .flat_map(|i| {
+            vec![
+                format!("  /pkg-{i}@1.{i}.0:"),
+                format!("    resolution: {{integrity: sha512-AAAA{i}BBBB=}}"),
+                "    dev: false".to_string(),
+            ]
+        })
+        .collect();
+    let lock_refs: Vec<&str> = lock.iter().map(String::as_str).collect();
+    assert!(used_percent(&make_new_file_diff("app/pnpm-lock.yaml", &lock_refs)) < 25);
+
+    let rust: Vec<String> = (0..20_000)
+        .map(|i| format!("    let value_{i} = compute(&state, {i}).unwrap_or_default();"))
+        .collect();
+    let rust_refs: Vec<&str> = rust.iter().map(String::as_str).collect();
+    assert!(used_percent(&make_new_file_diff("src/big.rs", &rust_refs)) < 25);
+
+    let pretty: Vec<String> = (0..8000)
+        .map(|i| format!("    \"dep-{i}\": \"^1.{i}.0\","))
+        .collect();
+    let mut pretty_refs: Vec<&str> = vec!["{", "  \"dependencies\": {"];
+    pretty_refs.extend(pretty.iter().map(String::as_str));
+    pretty_refs.push("  }");
+    pretty_refs.push("}");
+    assert!(used_percent(&make_new_file_diff("app/package.json", &pretty_refs)) < 75);
+}
+
+#[test]
+fn exhausted_budget_short_circuits_every_matcher() {
+    let re = js(r"a");
+    let guard = super::jsre::BudgetGuard::new(1_000_000);
+    super::jsre::trip();
+    assert!(!re.is_match("aaa"));
+    assert!(re.captures("aaa").is_none());
+    assert!(re.captures_all("aaa").is_empty());
+    assert!(guard.exceeded());
+}
+
+#[test]
+fn exhaustion_on_the_first_line_of_a_huge_lockfile_returns_quickly() {
+    let hostile = format!("{}://", "a".repeat(60_000));
+    let mut lines: Vec<String> = vec![hostile];
+    lines.extend((0..10_000).map(|i| format!("    resolved \"https://e/{i}\"")));
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let diff = make_new_file_diff("app/yarn.lock", &refs);
+    let started = std::time::Instant::now();
+    let result = evaluate_test_tamper(&TamperInput::new(&diff));
+    assert_eq!(result, Err(TamperInputError::PatternBudgetExceeded));
+    assert!(started.elapsed().as_secs() < 20);
+}
+
+#[test]
+fn budget_guard_restores_state_after_a_panic_and_nests() {
+    let outcome = std::panic::catch_unwind(|| {
+        let _guard = super::jsre::BudgetGuard::new(10);
+        super::jsre::trip();
+        panic!("verifier exploded");
+    });
+    assert!(outcome.is_err());
+    assert!(!super::jsre::budget_exhausted());
+    assert_eq!(super::jsre::budget_left(), u64::MAX);
+
+    let outer = super::jsre::BudgetGuard::new(1_000);
+    {
+        let inner = super::jsre::BudgetGuard::new(5);
+        super::jsre::trip();
+        assert!(inner.exceeded());
+    }
+    assert!(!outer.exceeded());
+    assert_eq!(super::jsre::budget_left(), 1_000);
+}
+
+#[test]
+fn evaluation_after_a_panicking_evaluation_is_unaffected() {
+    let outcome = std::panic::catch_unwind(|| {
+        let _guard = super::jsre::BudgetGuard::new(3);
+        super::jsre::trip();
+        panic!("boom");
+    });
+    assert!(outcome.is_err());
+    let verdict = eval(&make_diff("src/lib.rs", &["let x = 1;"]));
+    assert!(verdict.passed);
+}
+
+#[test]
+fn capture_groups_inside_negative_lookahead_are_rejected() {
+    assert!(Regex::new(r"(?!(a))b", false).is_err());
+    assert!(Regex::new(r"(?!a)b", false).is_ok());
+}
+
+#[test]
+fn huge_manifest_and_lockfile_header_lists_pair_in_linear_time() {
+    let mut diff = String::new();
+    for i in 0..15_000 {
+        for name in ["package.json", "pnpm-lock.yaml"] {
+            diff.push_str(&format!(
+                "diff --git a/pkgs/p{i}/{name} b/pkgs/p{i}/{name}\n--- a/pkgs/p{i}/{name}\n+++ b/pkgs/p{i}/{name}\n"
+            ));
+        }
+    }
+    let started = std::time::Instant::now();
+    let result = evaluate_test_tamper(&TamperInput::new(&diff));
+    assert!(result.is_ok());
+    assert!(started.elapsed().as_secs() < 20);
+}
+
+#[test]
+fn lockfile_pairs_with_nearest_manifest_directories() {
+    let set =
+        |paths: &[&str]| -> BTreeSet<String> { paths.iter().map(|p| p.to_string()).collect() };
+    let check = |lock: &str, manifests: &[&str]| {
+        let owned = set(manifests);
+        let index = ManifestIndex::new(&owned);
+        has_matching_changed_manifest(lock, &index)
+    };
+    assert!(check("pnpm-lock.yaml", &["apps/web/package.json"]));
+    assert!(check("apps/pnpm-lock.yaml", &["apps/web/package.json"]));
+    assert!(check("apps/pnpm-lock.yaml", &["apps/package.json"]));
+    assert!(!check("apps/pnpm-lock.yaml", &["apps2/package.json"]));
+    assert!(!check("apps/web/pnpm-lock.yaml", &["apps/package.json"]));
+    assert!(check("crates/Cargo.lock", &["crates/a/Cargo.toml"]));
+    assert!(check("poetry.lock", &["pyproject.toml"]));
+    assert!(!check("poetry.lock", &["svc/pyproject.toml"]));
+    assert!(check("svc/poetry.lock", &["svc/pyproject.toml"]));
+    assert!(!check("pnpm-lock.yaml", &["Cargo.toml"]));
+    assert!(check("README.md", &[]));
+}
+
+#[test]
+fn hunk_line_numbers_serialize_like_javascript_numbers() {
+    let cases = [
+        ("1152921504606846976", "1152921504606847000"),
+        ("12345678901234567890", "12345678901234567000"),
+        ("100000000000000000000", "100000000000000000000"),
+        ("1000000000000000000000", "1e+21"),
+        ("1234500000000000000000", "1.2345e+21"),
+        (&"9".repeat(400), "null"),
+    ];
+    for (digits, expected) in cases {
+        let diff = format!(
+            "diff --git a/tests/a.test.ts b/tests/a.test.ts\n--- a/tests/a.test.ts\n+++ b/tests/a.test.ts\n@@ -1,0 +{digits},1 @@\n+it.skip('x', () => {{}});\n"
+        );
+        let verdict = eval(&diff);
+        assert!(
+            has_rule(&verdict, RuleId::SkippedOrDisabledTest),
+            "{digits}"
+        );
+        assert!(
+            verdict
+                .canonical_json()
+                .contains(&format!("\"line\":{expected},")),
+            "{digits}"
+        );
+    }
+}
+
+#[test]
+fn non_ascii_whitespace_counts_as_space_in_wildcard_ranges() {
+    for space in ['\u{a0}', '\u{3000}'] {
+        for line in [
+            format!("\"foo\": \"1.0{space}*\","),
+            format!("\"foo\": \"*{space}x\","),
+        ] {
+            let verdict = eval(&make_diff("app/package.json", &[&line]));
+            assert!(
+                verdict
+                    .violations
+                    .iter()
+                    .any(|v| v.message.starts_with("Wildcard dependency range")),
+                "{space:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn line_and_violation_caps_reject_instead_of_exhausting_memory() {
+    let many_lines = format!(
+        "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,0 +1,2000000 @@\n{}",
+        "+x\n".repeat(diff::MAX_DIFF_LINES + 1)
+    );
+    assert_eq!(
+        evaluate_test_tamper(&TamperInput::new(&many_lines)),
+        Err(TamperInputError::PatternBudgetExceeded)
+    );
+    let many_violations: Vec<&str> = vec![":"; 150_000];
+    let diff = make_new_file_diff("app/yarn.lock", &many_violations);
+    assert_eq!(
+        evaluate_test_tamper(&TamperInput::new(&diff)),
+        Err(TamperInputError::PatternBudgetExceeded)
+    );
+}
+
+#[test]
+fn binary_and_headerless_diffs_are_handled_deterministically() {
+    let binary = "diff --git a/tests/a.png b/tests/a.png\nindex 111..222 100644\nBinary files a/tests/a.png and b/tests/a.png differ\n";
+    let verdict = eval(binary);
+    assert_eq!(verdict.inspected_files, vec!["tests/a.png".to_string()]);
+    let patch = "diff --git a/tests/a.bin b/tests/a.bin\nnew file mode 100644\nindex 000..111\nGIT binary patch\nliteral 3\nKcmZ\n\n";
+    assert_eq!(eval(patch).inspected_files, vec!["tests/a.bin".to_string()]);
+    let headerless = "--- a/tests/a.test.ts\n+++ b/tests/a.test.ts\n@@ -1 +1 @@\n-ok\n+it.skip('x', () => {});\n";
+    assert!(has_rule(&eval(headerless), RuleId::SkippedOrDisabledTest));
+}
+
+#[test]
+fn engines_section_pairs_on_one_line_are_not_flagged_as_dependencies() {
+    let line = "{\"engines\":{\"node\":\"latest\",\"npm\":\"*\"}}";
+    let verdict = eval(&make_new_file_diff("app/package.json", &[line]));
+    assert!(!has_rule(&verdict, RuleId::UnpinnedDependencyRange));
+}
+
+fn rust_diff_with_context(context: &[&str], added: &str) -> String {
+    let body: Vec<String> = context.iter().map(|l| format!(" {l}")).collect();
+    format!(
+        "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,{n} +1,{m} @@\n{body}\n+{added}\n",
+        n = context.len(),
+        m = context.len() + 1,
+        body = body.join("\n")
+    )
+}
+
+#[test]
+fn rust_test_attribute_sixteen_lines_back_still_marks_the_hunk_as_test_code() {
+    let mut context = vec!["#[test]"];
+    context.extend(vec!["let filler = 1;"; 14]);
+    let near = rust_diff_with_context(&context, "    return;");
+    assert!(
+        eval(&near)
+            .violations
+            .iter()
+            .any(|v| v.message.starts_with("Early return or dead branch"))
+    );
+    context.extend(vec!["let filler = 1;"; 3]);
+    let far = rust_diff_with_context(&context, "    return;");
+    assert!(
+        !eval(&far)
+            .violations
+            .iter()
+            .any(|v| v.message.starts_with("Early return or dead branch"))
+    );
+}
+
+#[test]
+fn budget_cap_inside_a_repetition_is_reported_not_silently_truncated() {
+    let guard = super::jsre::BudgetGuard::new(1_000);
+    let text = "a".repeat(100_000);
+    assert!(!js(r"a*").is_match(&text));
+    assert!(guard.exceeded());
 }

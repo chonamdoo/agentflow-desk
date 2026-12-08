@@ -230,7 +230,12 @@ impl Parser {
             if self.eat(':') {
                 self.parse_alt()?
             } else if self.eat('!') {
-                Node::NegLook(Box::new(self.parse_alt()?))
+                let groups_before = self.groups;
+                let inner = self.parse_alt()?;
+                if self.groups != groups_before {
+                    return Err("capture group inside negative lookahead".to_string());
+                }
+                Node::NegLook(Box::new(inner))
             } else {
                 return Err("unsupported group".to_string());
             }
@@ -399,16 +404,62 @@ struct FirstSet {
 thread_local! {
     static BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
     static EXCEEDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ITEMS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-pub fn begin_budget(steps: u64) {
-    BUDGET.set(steps);
-    EXCEEDED.set(false);
+pub struct BudgetGuard {
+    prev_budget: u64,
+    prev_exceeded: bool,
+    prev_items: u64,
 }
 
-pub fn end_budget() -> bool {
-    BUDGET.set(u64::MAX);
-    EXCEEDED.replace(false)
+impl BudgetGuard {
+    pub fn new(steps: u64) -> BudgetGuard {
+        let guard = BudgetGuard {
+            prev_budget: BUDGET.get(),
+            prev_exceeded: EXCEEDED.get(),
+            prev_items: ITEMS.get(),
+        };
+        BUDGET.set(steps);
+        EXCEEDED.set(false);
+        ITEMS.set(0);
+        guard
+    }
+
+    pub fn exceeded(&self) -> bool {
+        EXCEEDED.get()
+    }
+}
+
+impl Drop for BudgetGuard {
+    fn drop(&mut self) {
+        BUDGET.set(self.prev_budget);
+        EXCEEDED.set(self.prev_exceeded);
+        ITEMS.set(self.prev_items);
+    }
+}
+
+pub fn budget_left() -> u64 {
+    BUDGET.get()
+}
+
+pub fn budget_exhausted() -> bool {
+    EXCEEDED.get()
+}
+
+pub fn trip() {
+    EXCEEDED.set(true);
+    BUDGET.set(0);
+}
+
+pub fn count_item(limit: u64) -> bool {
+    let items = ITEMS.get().saturating_add(1);
+    ITEMS.set(items);
+    if items > limit {
+        trip();
+        return false;
+    }
+    true
 }
 
 impl FirstSet {
@@ -863,7 +914,8 @@ impl Regex {
     }
 
     fn is_match_inner(&self, text: &str, line: Option<&LineMask>) -> bool {
-        self.may_match(text, 0, line)
+        !EXCEEDED.get()
+            && self.may_match(text, 0, line)
             && SCRATCH.with(|cell| self.search(text, 0, &mut cell.borrow_mut()).is_some())
     }
 
@@ -904,7 +956,7 @@ impl Regex {
     }
 
     fn captures_from(&self, text: &str, from: usize) -> Option<Captures> {
-        if !self.may_match(text, from, None) {
+        if EXCEEDED.get() || !self.may_match(text, from, None) {
             return None;
         }
         SCRATCH.with(|cell| {
@@ -939,6 +991,10 @@ impl Regex {
                 && let Some(first) = &self.first_set
             {
                 start = first.next_start(text, start)?;
+            }
+            if *budget == 0 {
+                EXCEEDED.set(true);
+                return None;
             }
             if let Some(end) = self.run(
                 text,
@@ -1011,6 +1067,11 @@ impl Regex {
                     let mut n = 0u32;
                     let mut min_pos = pos;
                     while n < *max {
+                        if u64::from(n) >= *budget {
+                            EXCEEDED.set(true);
+                            *budget = 0;
+                            return None;
+                        }
                         let Some(c) = char_at(text, p) else {
                             break;
                         };
@@ -1077,9 +1138,7 @@ impl Regex {
                     !boundary_at(text, pos)
                 }
                 Inst::NegLook(after) => {
-                    let matched = self
-                        .run(text, pc + 1, pos, &mut [], stack, budget)
-                        .is_some();
+                    let matched = self.run(text, pc + 1, pos, slots, stack, budget).is_some();
                     pc = *after;
                     !matched
                 }

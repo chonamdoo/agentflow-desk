@@ -1,11 +1,13 @@
+use super::JsNumber;
 use super::diff::{AddedLine, DiffFile};
-use super::jstext::{basename_of, trim};
+use super::jsre;
+use super::jstext::{basename_of, trim, trim_end, trim_start};
 use super::lockfile::{MANIFEST_TO_LOCKFILES, is_disallowed_json_structure_line};
 use super::patterns::{REQUIREMENTS_TXT_RE, js_re, js_rei};
 use std::collections::HashSet;
 
 pub struct Finding<'a> {
-    pub line: u64,
+    pub line: JsNumber,
     pub reason: String,
     pub content: &'a str,
 }
@@ -213,54 +215,87 @@ fn classify_key(key: &str) -> Option<Section> {
     }
 }
 
-fn infer_json_section(context_before: &[&str], current_line: &str) -> Section {
-    let mut state = Section::Unknown;
-    let mut pending_key: Option<String> = None;
-    let lines = context_before
-        .iter()
-        .map(|l| &**l)
-        .chain(std::iter::once(current_line));
-    for line in lines {
-        let mut saw = [false; 4];
-        for caps in SECTION_OPEN_RE.captures_all(line) {
-            let key = caps.get(line, 1).unwrap_or("");
-            if GATE_SECTIONS.contains(&key) {
-                saw[0] = true;
-            } else if DEP_SECTIONS.contains(&key) {
-                saw[1] = true;
-            } else if key == "scripts" {
-                saw[2] = true;
-            } else if NON_DEP_SECTIONS.contains(&key) {
-                saw[3] = true;
-            }
-        }
-        if saw[0] {
-            state = Section::Gate;
-            pending_key = None;
-        } else if saw[1] {
-            state = Section::Dep;
-            pending_key = None;
-        } else if saw[2] {
-            state = Section::Scripts;
-            pending_key = None;
-        } else if saw[3] {
-            state = Section::NonDep;
-            pending_key = None;
-        } else if let Some(caps) = KEY_ONLY_RE.captures(line) {
-            if let Some(key) = caps.get(line, 1).filter(|k| !k.is_empty()) {
-                pending_key = Some(key.to_string());
-            }
-        } else if pending_key.is_some() && OPEN_BRACE_ONLY_RE.is_match(line) {
-            if let Some(section) = pending_key.as_deref().and_then(classify_key) {
-                state = section;
-            }
-            pending_key = None;
-        } else if CLOSE_BRACE_RE.is_match(line) {
-            state = Section::Unknown;
-            pending_key = None;
+struct JsonState {
+    state: Section,
+    pending: Option<String>,
+}
+
+fn section_class(key: &str) -> Option<usize> {
+    if GATE_SECTIONS.contains(&key) {
+        Some(0)
+    } else if DEP_SECTIONS.contains(&key) {
+        Some(1)
+    } else if key == "scripts" {
+        Some(2)
+    } else if NON_DEP_SECTIONS.contains(&key) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+fn section_opens(line: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for caps in SECTION_OPEN_RE.captures_all(line) {
+        if let Some(class) = section_class(caps.get(line, 1).unwrap_or("")) {
+            out.push((caps.end(), class));
         }
     }
-    state
+    out
+}
+
+fn apply_json_line(st: &mut JsonState, saw: [bool; 4], line: &str) {
+    const SECTIONS: [Section; 4] = [
+        Section::Gate,
+        Section::Dep,
+        Section::Scripts,
+        Section::NonDep,
+    ];
+    if let Some(class) = saw.iter().position(|s| *s) {
+        st.state = SECTIONS[class];
+        st.pending = None;
+        return;
+    }
+    if trim_end(line).ends_with(':')
+        && let Some(caps) = KEY_ONLY_RE.captures(line)
+    {
+        if let Some(key) = caps.get(line, 1).filter(|k| !k.is_empty()) {
+            st.pending = Some(key.to_string());
+        }
+    } else if st.pending.is_some() && trim(line) == "{" && OPEN_BRACE_ONLY_RE.is_match(line) {
+        if let Some(section) = st.pending.as_deref().and_then(classify_key) {
+            st.state = section;
+        }
+        st.pending = None;
+    } else if trim_start(line).starts_with('}') && CLOSE_BRACE_RE.is_match(line) {
+        st.state = Section::Unknown;
+        st.pending = None;
+    }
+}
+
+fn json_context_state(context: &[&str]) -> JsonState {
+    let mut st = JsonState {
+        state: Section::Unknown,
+        pending: None,
+    };
+    for line in context {
+        let mut saw = [false; 4];
+        for (_, class) in section_opens(line) {
+            saw[class] = true;
+        }
+        apply_json_line(&mut st, saw, line);
+    }
+    st
+}
+
+fn infer_json_section(context: &[&str], current_line: &str) -> Section {
+    let mut st = json_context_state(context);
+    let mut saw = [false; 4];
+    for (_, class) in section_opens(current_line) {
+        saw[class] = true;
+    }
+    apply_json_line(&mut st, saw, current_line);
+    st.state
 }
 
 pub fn is_package_json_non_dep_only_diff(file: &DiffFile) -> bool {
@@ -268,7 +303,7 @@ pub fn is_package_json_non_dep_only_diff(file: &DiffFile) -> bool {
         return false;
     }
     file.added_lines.iter().all(|added| {
-        let section = infer_json_section(&added.context_before, added.content);
+        let section = infer_json_section(file.context(added), added.content);
         section == Section::Scripts || section == Section::NonDep
     })
 }
@@ -277,13 +312,13 @@ fn is_non_script_pre_post_key(key: &str) -> bool {
     NON_SCRIPT_PRE_POST_KEYS.contains(&key.to_lowercase().as_str())
 }
 
-pub fn detect_package_json_gate_edit(added: &AddedLine) -> Option<String> {
+pub fn detect_package_json_gate_edit(file: &DiffFile, added: &AddedLine) -> Option<String> {
     if let Some(json_err) = is_disallowed_json_structure_line(added.content) {
         return Some(format!(
             "{json_err} in package.json requires explicit human override"
         ));
     }
-    let section = infer_json_section(&added.context_before, added.content);
+    let section = infer_json_section(file.context(added), added.content);
     if section == Section::Gate {
         return Some(
             "Test/linter/override config section modified inside package.json requires explicit human override"
@@ -363,7 +398,7 @@ pub fn detect_manifest_gate_weakening<'a>(file: &DiffFile<'a>) -> Vec<Finding<'a
     } else if name == "pyproject.toml" {
         let mut active_table = String::new();
         for added in &file.added_lines {
-            active_table = resolve_toml_table(&added.context_before, active_table);
+            active_table = resolve_toml_table(file.context(added), active_table);
             if let Some(header) = toml_header(added.content) {
                 active_table = header;
             }
@@ -401,12 +436,25 @@ fn check_npm_alias(key: &str, value: &str) -> Option<String> {
     None
 }
 
-fn check_package_json_line(added: &AddedLine) -> Vec<String> {
+fn check_package_json_line(file: &DiffFile, added: &AddedLine) -> Vec<String> {
     let mut reasons = Vec::new();
     let content: &str = added.content;
+    let base = json_context_state(file.context(added));
+    let opens = section_opens(content);
+    let mut next_open = 0;
+    let mut saw = [false; 4];
     for caps in KEY_VALUE_PAIR_RE.captures_all(content) {
-        let prefix = &content[..caps.start()];
-        let section = infer_json_section(&added.context_before, prefix);
+        let start = caps.start();
+        while next_open < opens.len() && opens[next_open].0 <= start {
+            saw[opens[next_open].1] = true;
+            next_open += 1;
+        }
+        let mut st = JsonState {
+            state: base.state,
+            pending: base.pending.clone(),
+        };
+        apply_json_line(&mut st, saw, &content[..start]);
+        let section = st.state;
         if matches!(section, Section::Scripts | Section::NonDep | Section::Gate) {
             continue;
         }
@@ -466,7 +514,10 @@ fn check_cargo_toml_file<'a>(file: &DiffFile<'a>) -> Vec<Finding<'a>> {
     let mut active_table = String::new();
 
     for added in &file.added_lines {
-        active_table = resolve_toml_table(&added.context_before, active_table);
+        if jsre::budget_exhausted() {
+            break;
+        }
+        active_table = resolve_toml_table(file.context(added), active_table);
         if let Some(header) = toml_header(added.content) {
             active_table = header;
         }
@@ -475,7 +526,7 @@ fn check_cargo_toml_file<'a>(file: &DiffFile<'a>) -> Vec<Finding<'a>> {
             table_rev_set.insert(active_table.clone());
         }
         let mut ctx_table = String::new();
-        for ctx in &added.context_before {
+        for ctx in file.context(added) {
             if let Some(header) = toml_header(ctx) {
                 ctx_table = header;
             } else if !ctx_table.is_empty() && REV_PIN_RE.is_match(ctx) {
@@ -540,7 +591,7 @@ fn check_cargo_toml_file<'a>(file: &DiffFile<'a>) -> Vec<Finding<'a>> {
     out
 }
 
-fn check_pyproject_toml_line(added: &AddedLine) -> Vec<String> {
+fn check_pyproject_toml_line(file: &DiffFile, added: &AddedLine) -> Vec<String> {
     let mut reasons = Vec::new();
     let content: &str = added.content;
     if PYPROJECT_INDEX_OVERRIDE_RE.is_match(content) {
@@ -573,8 +624,8 @@ fn check_pyproject_toml_line(added: &AddedLine) -> Vec<String> {
         ));
         return reasons;
     }
-    if added
-        .context_before
+    if file
+        .context(added)
         .iter()
         .any(|line| DEPENDENCIES_OPEN_RE.is_match(line))
         && let Some(caps) = BARE_PKG_RE.captures(content)
@@ -627,10 +678,13 @@ pub fn inspect_manifest_file<'a>(file: &DiffFile<'a>) -> Vec<Finding<'a>> {
     }
     let mut out = Vec::new();
     for added in &file.added_lines {
+        if jsre::budget_exhausted() {
+            break;
+        }
         let reasons = if name == "package.json" {
-            check_package_json_line(added)
+            check_package_json_line(file, added)
         } else if name == "pyproject.toml" {
-            check_pyproject_toml_line(added)
+            check_pyproject_toml_line(file, added)
         } else if REQUIREMENTS_TXT_RE.is_match(name) {
             check_requirements_txt_line(added)
         } else {

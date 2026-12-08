@@ -1,10 +1,12 @@
+use super::JsNumber;
 use super::diff::{DiffFile, HunkKind};
+use super::jsre;
 use super::jstext::{
     basename_of, decode_uri_component, dirname_of, index_of_after_first_char, trim, trim_end,
 };
 use super::manifest::Finding;
 use super::patterns::{js_re, js_rei};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use url::Url;
 
 pub const MANIFEST_TO_LOCKFILES: &[(&str, &[&str])] = &[
@@ -285,28 +287,57 @@ pub fn has_matching_updated_lockfile(manifest_path: &str, updated: &BTreeSet<Str
     false
 }
 
-pub fn has_matching_changed_manifest(lockfile_path: &str, manifests: &BTreeSet<String>) -> bool {
+pub struct ManifestIndex<'a> {
+    by_name: HashMap<&'static str, BTreeSet<&'a str>>,
+}
+
+impl<'a> ManifestIndex<'a> {
+    pub fn new(manifests: &'a BTreeSet<String>) -> ManifestIndex<'a> {
+        let mut by_name: HashMap<&'static str, BTreeSet<&'a str>> = HashMap::new();
+        for manifest in manifests {
+            let base = basename_of(manifest);
+            if let Some((_, name)) = LOCKFILE_TO_MANIFEST.iter().find(|(_, name)| *name == base) {
+                by_name.entry(name).or_default().insert(manifest.as_str());
+            }
+        }
+        ManifestIndex { by_name }
+    }
+}
+
+pub fn has_matching_changed_manifest(lockfile_path: &str, index: &ManifestIndex<'_>) -> bool {
     let base = basename_of(lockfile_path);
     let Some((_, expected_manifest)) = LOCKFILE_TO_MANIFEST.iter().find(|(lock, _)| *lock == base)
     else {
         return true;
     };
+    let Some(set) = index.by_name.get(expected_manifest) else {
+        return false;
+    };
     let lock_dir = dirname_of(lockfile_path);
-    for manifest in manifests {
-        if basename_of(manifest) != *expected_manifest {
-            continue;
-        }
-        let manifest_dir = dirname_of(manifest);
-        if manifest_dir == lock_dir {
-            return true;
-        }
-        if (*expected_manifest == "Cargo.toml" || *expected_manifest == "package.json")
-            && (lock_dir.is_empty() || manifest_dir.starts_with(&format!("{lock_dir}/")))
-        {
-            return true;
-        }
+    let mut sibling = String::with_capacity(lock_dir.len() + expected_manifest.len() + 1);
+    sibling.push_str(lock_dir);
+    if !lock_dir.is_empty() {
+        sibling.push('/');
     }
-    false
+    sibling.push_str(expected_manifest);
+    if set.contains(sibling.as_str()) {
+        return true;
+    }
+    if *expected_manifest != "Cargo.toml" && *expected_manifest != "package.json" {
+        return false;
+    }
+    if lock_dir.is_empty() {
+        return true;
+    }
+    sibling.clear();
+    sibling.push_str(lock_dir);
+    sibling.push('/');
+    set.range::<str, _>((
+        std::ops::Bound::Included(sibling.as_str()),
+        std::ops::Bound::Unbounded,
+    ))
+    .next()
+    .is_some_and(|first| first.starts_with(sibling.as_str()))
 }
 
 fn count_brace_delta(line: &str) -> i64 {
@@ -523,7 +554,8 @@ impl<'a> Inspector<'a> {
         self.bun_expect_first_item = false;
     }
 
-    fn flag(&mut self, line: u64, reason: String, raw: &'a str) {
+    fn flag(&mut self, line: JsNumber, reason: String, raw: &'a str) {
+        jsre::count_item(super::MAX_VIOLATIONS);
         self.out.push(Finding {
             line,
             reason,
@@ -782,7 +814,7 @@ impl<'a> Inspector<'a> {
         None
     }
 
-    fn inspect_added(&mut self, raw: &'a str, line: u64) {
+    fn inspect_added(&mut self, raw: &'a str, line: JsNumber) {
         let scrubbed = CARGO_OFFICIAL_INDEX_QUOTED_RE.replace_all(raw, "\"\"");
         let reason = self
             .structural_reason(&scrubbed)
@@ -815,6 +847,9 @@ pub fn inspect_lockfile_file<'a>(file: &'a DiffFile<'a>) -> Vec<Finding<'a>> {
         bun_expect_first_item: false,
     };
     for ev in &file.hunk_events {
+        if jsre::budget_exhausted() {
+            break;
+        }
         match ev.kind {
             HunkKind::HunkStart => {
                 inspector.reset();

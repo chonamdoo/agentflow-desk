@@ -522,6 +522,9 @@ TAUTOLOGY_ASSERTION_PATTERNS
 3. **해결됨: `humanOverride`와 8필드 결속.** 판정 함수는 소유자 예외 증명 구조체와 검증기(Rust에서는 `OwnerOverrideVerifier` 트레이트, 클로저 가능)를 함께 받는다. 검증기가 없는 증명은 표현할 수 없다. 8필드 결속과 `bot_approvals` CAS 소비는 호출 쪽의 책임이며, 판정 함수는 검증기에 `baseCommit`, `headCommit`, `diffSha256`만 넘긴다. 검증기가 오류로 끝나면 호출 쪽이 `false`로 바꿔 넘긴다. Rust의 `decidedAt`은 `i64`이고 1 이상 2^53-1 이하만 유효하다.
 4. **정규식과 언어 의미(구현 지침).** 정규식은 ECMAScript(`u` 플래그 없음) 문법이고 판정이 JS 문자열 의미에 기대는 곳이 있다. 이식할 때 지킬 것은 §11이다. 원전 정규식에는 뒤돌아보기가 없고, 부정 선행(`(?!…)`) 4곳과 역참조(`\1`) 3곳이 있다. 사람이 정한 방침은 이 7곳을 손으로 풀어 쓰는 것이었다. 구현은 풀어 쓰는 대신, 원전 정규식 문자열을 그대로 쓰는 작은 역추적 엔진(`server-rs/crates/af-tamper-verdict/src/jsre.rs`)으로 바꿨다. 이유: 정규식 약 150개의 JS 의미(`\s`, `\b`, `.`, 대소문자 무시, 탐욕 역추적)를 한 곳에서 같게 맞추는 편이 7곳만 손으로 푸는 것보다 오류가 적고, 외부 정규식 크레이트(`fancy-regex` 등)를 더하지 않는다. 역추적 엔진은 최악의 경우 입력 길이의 제곱 이상이 걸릴 수 있으므로(ReDoS) 판정 한 번의 정규식 실행 단계에 상한(`256 × diff 바이트 + 4,000,000`)을 둔다. 상한을 넘으면 판정은 통과가 아니라 `TamperInputError::PatternBudgetExceeded` 오류로 끝나며(실패 닫힘), 호출 쪽은 이 diff를 거절해야 한다. 원전 정규식 152개를 같은 입력 1만여 건으로 JS `RegExp`와 비교해 일치를 확인했다.
 
+5. **자원 상한과 숫자(`2026.12.p1`).** 판정은 입력 바이트당 256단계와 기본 4,000,000단계의 정규식 단계 예산 안에서 끝나야 하고, 넘으면 통과가 아니라 `TamperInputError::PatternBudgetExceeded`로 거절한다. 같은 이유로 diff 줄 수 1,000,000과 위반 수 100,000을 넘는 입력도 거절한다(원전은 무제한이라 16 MiB diff가 GB 단위 메모리를 썼다). 정상 자료(락파일, 큰 Rust 파일, 한 줄 `package.json`)의 예산 사용은 4분의 1 미만이다. 헝크 줄 번호는 JS `Number`처럼 f64로 읽고 `Number::toString`으로 쓴다(`1e21` 이상은 `1e+21`, 무한대는 `null`).
+6. **이진 diff와 호출 지침(WP-13 2부).** `Binary files … differ`와 `GIT binary patch` 본문은 줄 검사를 받지 않으므로 이진 변조는 이 판정기만으로는 볼 수 없다. 호출 쪽은 `git diff --text`로 서버가 계산한 base..head diff를 평가하고 `changed_files`를 항상 넘기며 CAS 소비는 `passed` 확인 뒤에 한다.
+
 ## 11. 이식 의무 (JS 런타임 의미)
 
 원전은 JavaScript로 돌았다. 같은 입력에서 같은 위반과 같은 해시를 내려면 다음을 지킨다.

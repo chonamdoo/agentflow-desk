@@ -1,6 +1,6 @@
-use super::RuleId;
 use super::jstext::{has_control_char, nfc, split_lines, trim, trim_start};
 use super::patterns::js_re;
+use super::{JsNumber, RuleId, jsre};
 
 js_re!(
     HUNK_HEADER_RE,
@@ -9,11 +9,13 @@ js_re!(
 js_re!(DRIVE_LETTER_RE, r##"^[A-Za-z]:/"##);
 
 const CONTEXT_LIMIT: usize = 16;
+pub const MAX_DIFF_LINES: usize = 1_000_000;
 
 pub struct AddedLine<'a> {
-    pub line: u64,
+    pub line: JsNumber,
     pub content: &'a str,
-    pub context_before: Vec<&'a str>,
+    pub ctx_start: usize,
+    pub ctx_len: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,11 +28,12 @@ pub enum HunkKind {
 
 pub struct HunkEvent<'a> {
     pub kind: HunkKind,
-    pub line: u64,
+    pub line: JsNumber,
     pub content: &'a str,
 }
 
 pub struct DiffFile<'a> {
+    pub context_pool: Vec<&'a str>,
     pub path: String,
     pub previous_path: Option<String>,
     pub deleted: bool,
@@ -47,6 +50,7 @@ pub struct DiffFile<'a> {
 impl<'a> DiffFile<'a> {
     fn new(path: String, previous_path: Option<String>, renamed: bool) -> DiffFile<'a> {
         DiffFile {
+            context_pool: Vec::new(),
             path,
             previous_path,
             deleted: false,
@@ -65,7 +69,7 @@ impl<'a> DiffFile<'a> {
 pub struct ParseIssue {
     pub rule_id: RuleId,
     pub file: String,
-    pub line: u64,
+    pub line: JsNumber,
     pub message: String,
 }
 
@@ -260,12 +264,16 @@ fn number(text: &str) -> f64 {
     text.parse::<f64>().unwrap_or(0.0)
 }
 
-fn as_line(value: f64) -> u64 {
-    value as u64
+fn as_line(value: f64) -> JsNumber {
+    JsNumber::new(value)
 }
 
-fn nonzero_line(value: f64) -> u64 {
-    if value == 0.0 { 1 } else { as_line(value) }
+fn nonzero_line(value: f64) -> JsNumber {
+    if value == 0.0 {
+        JsNumber::new(1.0)
+    } else {
+        as_line(value)
+    }
 }
 
 struct State<'a> {
@@ -276,22 +284,37 @@ struct State<'a> {
     old_remaining: f64,
     new_remaining: f64,
     saw_hunk: bool,
-    hunk_context: Vec<&'a str>,
+    ctx_len: usize,
+    orphan: Vec<&'a str>,
 }
 
 impl<'a> State<'a> {
     fn push_context(&mut self, text: &'a str) {
-        self.hunk_context.push(text);
-        if self.hunk_context.len() > CONTEXT_LIMIT {
-            self.hunk_context.remove(0);
+        match self.current {
+            Some(i) => self.files[i].context_pool.push(text),
+            None => {
+                self.orphan.push(text);
+                if self.orphan.len() > CONTEXT_LIMIT {
+                    self.orphan.remove(0);
+                }
+            }
         }
+        self.ctx_len = (self.ctx_len + 1).min(CONTEXT_LIMIT);
     }
 
-    fn fail(&mut self, rule_id: RuleId, file: String, line: u64, message: &str) {
+    fn context_tail(&self) -> Vec<&'a str> {
+        let pool = match self.current {
+            Some(i) => &self.files[i].context_pool,
+            None => &self.orphan,
+        };
+        pool[pool.len() - self.ctx_len.min(pool.len())..].to_vec()
+    }
+
+    fn fail(&mut self, rule_id: RuleId, file: String, line: impl Into<JsNumber>, message: &str) {
         self.issues.push(ParseIssue {
             rule_id,
             file,
-            line,
+            line: line.into(),
             message: message.to_string(),
         });
     }
@@ -309,7 +332,8 @@ impl<'a> State<'a> {
         self.fail(RuleId::InvalidDiffFormat, file, line, message);
     }
 
-    fn start_file(&mut self, file: DiffFile<'a>) {
+    fn start_file(&mut self, mut file: DiffFile<'a>) {
+        file.context_pool = self.context_tail();
         self.files.push(file);
         self.current = Some(self.files.len() - 1);
     }
@@ -325,12 +349,14 @@ impl<'a> State<'a> {
             let text: &'a str = text;
             let line = as_line(self.current_new_line);
             if let Some(i) = self.current {
-                let context_before = self.hunk_context.clone();
                 let file = &mut self.files[i];
+                let ctx_len = self.ctx_len.min(file.context_pool.len());
+                let ctx_start = file.context_pool.len() - ctx_len;
                 file.added_lines.push(AddedLine {
                     line,
                     content: text,
-                    context_before,
+                    ctx_start,
+                    ctx_len,
                 });
                 file.hunk_lines.push(text);
                 file.hunk_events.push(HunkEvent {
@@ -390,7 +416,8 @@ impl<'a> State<'a> {
     fn diff_git_line(&mut self, raw: &str) {
         self.current_new_line = 0.0;
         self.saw_hunk = false;
-        self.hunk_context.clear();
+        self.ctx_len = 0;
+        self.orphan.clear();
         let Some(header) = parse_diff_git_header(raw) else {
             self.current = None;
             self.fail(
@@ -547,7 +574,8 @@ impl<'a> State<'a> {
             self.current_new_line = caps.get(raw, 3).map_or(0.0, number);
             self.new_remaining = caps.get(raw, 4).map_or(1.0, number);
             self.saw_hunk = true;
-            self.hunk_context.clear();
+            self.ctx_len = 0;
+            self.orphan.clear();
             let line = as_line(self.current_new_line);
             if let Some(i) = self.current {
                 self.files[i].hunk_events.push(HunkEvent {
@@ -563,12 +591,14 @@ impl<'a> State<'a> {
             let text: &'a str = &raw[1..];
             let line = nonzero_line(self.current_new_line);
             if let Some(i) = self.current {
-                let context_before = self.hunk_context.clone();
                 let file = &mut self.files[i];
+                let ctx_len = self.ctx_len.min(file.context_pool.len());
+                let ctx_start = file.context_pool.len() - ctx_len;
                 file.added_lines.push(AddedLine {
                     line,
                     content: text,
-                    context_before,
+                    ctx_start,
+                    ctx_len,
                 });
                 file.hunk_events.push(HunkEvent {
                     kind: HunkKind::Added,
@@ -590,9 +620,16 @@ pub fn parse_unified_diff(unified_diff: &str) -> ParsedDiff<'_> {
         old_remaining: 0.0,
         new_remaining: 0.0,
         saw_hunk: false,
-        hunk_context: Vec::new(),
+        ctx_len: 0,
+        orphan: Vec::new(),
     };
+    let mut lines_seen = 0usize;
     for raw in split_lines(unified_diff) {
+        lines_seen += 1;
+        if lines_seen > MAX_DIFF_LINES {
+            jsre::trip();
+            break;
+        }
         if (state.old_remaining > 0.0 || state.new_remaining > 0.0) && state.in_hunk(raw) {
             continue;
         }
@@ -609,5 +646,11 @@ pub fn parse_unified_diff(unified_diff: &str) -> ParsedDiff<'_> {
     ParsedDiff {
         files: state.files,
         issues: state.issues,
+    }
+}
+
+impl<'a> DiffFile<'a> {
+    pub fn context(&self, added: &AddedLine<'a>) -> &[&'a str] {
+        &self.context_pool[added.ctx_start..added.ctx_start + added.ctx_len]
     }
 }

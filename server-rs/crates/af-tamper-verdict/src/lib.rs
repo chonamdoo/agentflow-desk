@@ -11,8 +11,8 @@ mod tests;
 use self::diff::{normalize_repo_path, parse_unified_diff};
 use self::jstext::{basename_of, cmp_utf16, has_control_char, trim, utf16_len};
 use self::lockfile::{
-    expected_lockfile_label, has_matching_changed_manifest, has_matching_updated_lockfile,
-    inspect_lockfile_file, is_tracked_lockfile,
+    ManifestIndex, expected_lockfile_label, has_matching_changed_manifest,
+    has_matching_updated_lockfile, inspect_lockfile_file, is_tracked_lockfile,
 };
 use self::manifest::{
     detect_manifest_gate_weakening, detect_package_json_gate_edit, detect_removed_package_scripts,
@@ -98,11 +98,76 @@ impl Snippet {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct JsNumber(f64);
+
+impl JsNumber {
+    pub fn new(value: f64) -> JsNumber {
+        JsNumber(value)
+    }
+
+    pub fn value(self) -> f64 {
+        self.0
+    }
+
+    pub fn to_js_string(self) -> String {
+        let value = self.0;
+        if !value.is_finite() {
+            return "null".to_string();
+        }
+        if value == 0.0 {
+            return "0".to_string();
+        }
+        if value.abs() >= 1e21 {
+            return format!("{value:e}").replacen('e', "e+", 1);
+        }
+        format!("{value}")
+    }
+}
+
+impl PartialEq for JsNumber {
+    fn eq(&self, other: &JsNumber) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for JsNumber {}
+
+impl PartialOrd for JsNumber {
+    fn partial_cmp(&self, other: &JsNumber) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for JsNumber {
+    fn cmp(&self, other: &JsNumber) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl std::fmt::Display for JsNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.to_js_string())
+    }
+}
+
+impl From<i32> for JsNumber {
+    fn from(value: i32) -> JsNumber {
+        JsNumber(f64::from(value))
+    }
+}
+
+impl From<u64> for JsNumber {
+    fn from(value: u64) -> JsNumber {
+        JsNumber(value as f64)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Violation {
     pub rule_id: RuleId,
     pub file: String,
-    pub line: u64,
+    pub line: JsNumber,
     pub message: String,
     pub snippet: Option<Snippet>,
 }
@@ -190,6 +255,7 @@ pub enum TamperInputError {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct TamperVerdict {
     pub passed: bool,
     pub violations: Vec<Violation>,
@@ -304,7 +370,8 @@ fn push_json_violation(out: &mut String, violation: &Violation) {
     push_json_str(out, violation.rule_id.as_str());
     out.push_str(",\"file\":");
     push_json_str(out, &violation.file);
-    let _ = write!(out, ",\"line\":{}", violation.line);
+    out.push_str(",\"line\":");
+    out.push_str(&violation.line.to_js_string());
     out.push_str(",\"message\":");
     push_json_str(out, &violation.message);
     if let Some(snippet) = &violation.snippet {
@@ -391,11 +458,17 @@ fn clamp_max_diff_bytes(value: Option<u64>) -> u64 {
     }
 }
 
-fn new_violation(rule_id: RuleId, file: &str, line: u64, message: String) -> Violation {
+fn new_violation(
+    rule_id: RuleId,
+    file: &str,
+    line: impl Into<JsNumber>,
+    message: String,
+) -> Violation {
+    jsre::count_item(MAX_VIOLATIONS);
     Violation {
         rule_id,
         file: file.to_string(),
-        line,
+        line: line.into(),
         message,
         snippet: None,
     }
@@ -404,14 +477,15 @@ fn new_violation(rule_id: RuleId, file: &str, line: u64, message: String) -> Vio
 fn snippet_violation(
     rule_id: RuleId,
     file: &str,
-    line: u64,
+    line: impl Into<JsNumber>,
     message: String,
     content: &str,
 ) -> Violation {
+    jsre::count_item(MAX_VIOLATIONS);
     Violation {
         rule_id,
         file: file.to_string(),
-        line,
+        line: line.into(),
         message,
         snippet: Some(Snippet::from_line(content)),
     }
@@ -587,6 +661,7 @@ fn collect_paths(
 }
 
 fn path_rules(sets: &PathSets, violations: &mut Vec<Violation>, waivable: &mut Vec<Violation>) {
+    let manifest_index = ManifestIndex::new(&sets.manifests_needing_lockfile);
     for file in &sets.deleted {
         if is_test_file_path(file) || is_snapshot_path(file) {
             violations.push(new_violation(
@@ -665,9 +740,7 @@ fn path_rules(sets: &PathSets, violations: &mut Vec<Violation>, waivable: &mut V
                 format!("Modifying test snapshot '{file}' requires explicit human override"),
             ));
         }
-        if is_tracked_lockfile(file)
-            && !has_matching_changed_manifest(file, &sets.manifests_needing_lockfile)
-        {
+        if is_tracked_lockfile(file) && !has_matching_changed_manifest(file, &manifest_index) {
             waivable.push(new_violation(
                 RuleId::UnpinnedDependencyRange,
                 file,
@@ -689,6 +762,9 @@ fn added_line_rules(file: &diff::DiffFile, violations: &mut Vec<Violation>) {
     let check_test_or_gate = is_test_or_gate_path(path);
 
     for added in &file.added_lines {
+        if jsre::budget_exhausted() {
+            return;
+        }
         let content: &str = added.content;
         if file.symlink && is_protected_symlink_target(path, content) {
             violations.push(snippet_violation(
@@ -776,8 +852,8 @@ fn added_line_rules(file: &diff::DiffFile, violations: &mut Vec<Violation>) {
 
         if (is_test_file
             || (is_rust
-                && added
-                    .context_before
+                && file
+                    .context(added)
                     .iter()
                     .any(|l| RUST_TEST_ATTR_RE.is_match(l))))
             && any_match(&DEAD_TEST_BRANCH_PATTERNS, &code_only)
@@ -792,7 +868,7 @@ fn added_line_rules(file: &diff::DiffFile, violations: &mut Vec<Violation>) {
         }
 
         if file_name == "package.json"
-            && let Some(message) = detect_package_json_gate_edit(added)
+            && let Some(message) = detect_package_json_gate_edit(file, added)
         {
             violations.push(snippet_violation(
                 RuleId::GateOrConfigWeakening,
@@ -920,17 +996,25 @@ fn dependency_rules(
 
 const BUDGET_STEPS_PER_BYTE: u64 = 256;
 const BUDGET_STEPS_BASE: u64 = 4_000_000;
+pub(crate) const MAX_VIOLATIONS: u64 = 100_000;
 
 pub fn evaluate_test_tamper(input: &TamperInput<'_>) -> Result<TamperVerdict, TamperInputError> {
+    evaluate_metered(input).0
+}
+
+fn evaluate_metered(
+    input: &TamperInput<'_>,
+) -> (Result<TamperVerdict, TamperInputError>, u64, u64) {
     let steps = (input.unified_diff.len() as u64)
         .saturating_mul(BUDGET_STEPS_PER_BYTE)
         .saturating_add(BUDGET_STEPS_BASE);
-    jsre::begin_budget(steps);
+    let guard = jsre::BudgetGuard::new(steps);
     let result = evaluate_within_budget(input);
-    if jsre::end_budget() {
-        return Err(TamperInputError::PatternBudgetExceeded);
+    let used = steps.saturating_sub(jsre::budget_left());
+    if guard.exceeded() {
+        return (Err(TamperInputError::PatternBudgetExceeded), used, steps);
     }
-    result
+    (result, used, steps)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1008,6 +1092,9 @@ fn evaluate_within_budget(input: &TamperInput<'_>) -> Result<TamperVerdict, Tamp
     let mut waivable = Vec::new();
     path_rules(&sets, &mut violations, &mut waivable);
     for file in &parsed.files {
+        if jsre::budget_exhausted() {
+            break;
+        }
         added_line_rules(file, &mut violations);
         if !file.deleted {
             file_level_rules(file, &mut violations);
