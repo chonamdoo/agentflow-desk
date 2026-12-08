@@ -726,21 +726,13 @@ async fn mcp_estop(h: &Harness, enabled: bool) {
     assert_ne!(out["result"]["isError"], json!(true), "{out}");
 }
 
-fn report_project_drained(h: &Harness, project_id: &str) {
+fn report_project_degraded(h: &Harness, project_id: &str) {
     let now = std::time::Instant::now();
     h.server.orchestration().fleet.with_projector(|p| {
         p.register_project(project_id, now);
         p.apply_poll_result(
             project_id,
-            af_desk_server::orchestration::fleet_projector::ProjectPollResult::Ok(
-                af_desk_server::orchestration::fleet_projector::ProjectBoardSnapshot {
-                    project_id: project_id.to_string(),
-                    live_runs: 0,
-                    queued_runs: 0,
-                    live_run_refs: Vec::new(),
-                    exceptions: Vec::new(),
-                },
-            ),
+            af_desk_server::orchestration::fleet_projector::ProjectPollResult::TimedOut,
             now,
         );
     });
@@ -760,7 +752,7 @@ async fn estop_set_and_release_over_http_and_mcp_drive_the_pm_admission_hold() {
 
     set_estop_on(&h).await;
     assert!(hold_active(), "HTTP engage must raise the hold gate");
-    report_project_drained(&h, &project_id);
+    report_project_degraded(&h, &project_id);
     let (st, off) = h
         .req(
             Method::POST,
@@ -771,16 +763,16 @@ async fn estop_set_and_release_over_http_and_mcp_drive_the_pm_admission_hold() {
     assert_eq!(st, StatusCode::OK, "{off}");
     assert!(
         !hold_active(),
-        "HTTP release must clear the drained hold gate"
+        "HTTP release must lift the pause hold without drain confirmation"
     );
 
     mcp_estop(&h, true).await;
     assert!(hold_active(), "MCP engage must raise the hold gate");
-    report_project_drained(&h, &project_id);
+    report_project_degraded(&h, &project_id);
     mcp_estop(&h, false).await;
     assert!(
         !hold_active(),
-        "MCP release must clear the drained hold gate"
+        "MCP release must lift the pause hold without drain confirmation"
     );
 
     h.finish().await;

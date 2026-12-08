@@ -488,7 +488,7 @@ where
     delivered
 }
 
-/// Mirrors the persisted E-STOP flag onto the Class A global hold gate so PM slice admission refuses while it is set.
+/// Mirrors the persisted E-STOP flag onto the Class A global hold gate: engaging (or re-engaging under a newer epoch) activates a fresh generation, releasing lifts it as a `pause` hold without drain confirmation.
 pub async fn sync_global_hold_with_estop(db: &Arc<DeskDb>, fleet: &SharedFleetProjector) {
     let (active, _, epoch) = match run_db(db, |db| db.get_estop_state()).await {
         Ok(state) => state,
@@ -497,18 +497,21 @@ pub async fn sync_global_hold_with_estop(db: &Arc<DeskDb>, fleet: &SharedFleetPr
             return;
         }
     };
+    let epoch = u64::try_from(epoch).unwrap_or(0);
     fleet.with_projector(|projector| {
-        if active && !projector.hold_gate().is_active() {
-            let generation = u64::try_from(epoch)
-                .unwrap_or(0)
-                .max(projector.hold_gate().last_generation().saturating_add(1));
-            if let Err(err) = projector.activate_global_hold(generation) {
-                eprintln!("E-STOP global hold activation failed: {err}");
+        let gate = projector.hold_gate();
+        if !active {
+            if gate.is_active() {
+                projector.release_pause_hold();
             }
+            return;
         }
-        projector.confirm_idle_projects_drained();
-        if !active && let Some(generation) = projector.hold_gate().generation() {
-            projector.clear_global_hold(generation).ok();
+        if gate.is_active() && epoch <= gate.last_generation() {
+            return;
+        }
+        let generation = epoch.max(gate.last_generation().saturating_add(1));
+        if let Err(err) = projector.activate_global_hold(generation) {
+            eprintln!("E-STOP global hold activation failed: {err}");
         }
     });
 }
@@ -994,42 +997,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn released_estop_keeps_the_hold_until_every_project_has_drained() {
+    async fn released_estop_lifts_the_pause_hold_despite_live_runs_and_degraded_projects() {
         let db = Arc::new(
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
         );
         let rt = runtime(false);
         let snaps = vec![ProjectCapacitySnapshot::healthy("p1")];
         poll_live(&rt, "p1", 1);
+        let now = Instant::now();
+        rt.fleet.with_projector(|p| {
+            p.register_project("p-not-af", now);
+            p.apply_poll_result("p-not-af", ProjectPollResult::TimedOut, now);
+        });
         db.set_estop(true).expect("engage");
-        sync_global_hold_with_estop(&db, &rt.fleet).await;
-        poll_live(&rt, "p1", 1);
-        db.set_estop(false).expect("release");
         sync_global_hold_with_estop(&db, &rt.fleet).await;
         assert_eq!(
             admit_pm_slice(&rt, &snaps, "p1", "claude"),
             AdmissionVerdict::Denied(GateDenyReason::GlobalHoldActive)
         );
-        poll_live(&rt, "p1", 0);
+        db.set_estop(false).expect("release");
         sync_global_hold_with_estop(&db, &rt.fleet).await;
         assert!(admit_pm_slice(&rt, &snaps, "p1", "claude").is_allowed());
     }
 
     #[tokio::test]
-    async fn a_snapshot_polled_before_the_hold_never_confirms_drain() {
+    async fn re_engaging_estop_before_a_sync_activates_a_newer_hold_generation() {
         let db = Arc::new(
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
         );
         let rt = runtime(false);
-        let snaps = vec![ProjectCapacitySnapshot::healthy("p1")];
-        poll_live(&rt, "p1", 0);
         db.set_estop(true).expect("engage");
         sync_global_hold_with_estop(&db, &rt.fleet).await;
-        db.set_estop(false).expect("release");
+        let first = rt
+            .fleet
+            .with_projector(|p| p.hold_gate().generation())
+            .expect("first hold");
         sync_global_hold_with_estop(&db, &rt.fleet).await;
         assert_eq!(
-            admit_pm_slice(&rt, &snaps, "p1", "claude"),
-            AdmissionVerdict::Denied(GateDenyReason::GlobalHoldActive)
+            rt.fleet.with_projector(|p| p.hold_gate().generation()),
+            Some(first)
         );
+        db.set_estop(false).expect("release");
+        db.set_estop(true).expect("re-engage");
+        sync_global_hold_with_estop(&db, &rt.fleet).await;
+        let second = rt
+            .fleet
+            .with_projector(|p| p.hold_gate().generation())
+            .expect("second hold");
+        assert!(second > first, "{second} must exceed {first}");
     }
 }

@@ -773,30 +773,19 @@ fn fit_prefix<T>(
 }
 
 fn shrink_text_to_json_len(text: &str, max_json_len: usize) -> String {
-    if text.is_empty() {
-        return String::new();
-    }
     let fits = |end: usize| json_len(&Value::String(text[..end].to_string())) <= max_json_len;
     if fits(text.len()) {
         return text.to_string();
     }
-    let mut lo = 0usize;
-    let mut hi = text.len() - 1;
-    while lo < hi {
-        let mut end = lo + (hi - lo).div_ceil(2);
-        while !text.is_char_boundary(end) {
-            end += 1;
-        }
-        if end > hi {
-            break;
-        }
-        if fits(end) {
-            lo = end;
-        } else {
-            hi = end - 1;
-        }
+    let boundaries: Vec<usize> = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain([text.len()])
+        .collect();
+    match boundaries.partition_point(|&end| fits(end)) {
+        0 => String::new(),
+        count => text[..boundaries[count - 1]].to_string(),
     }
-    text[..lo].to_string()
 }
 
 fn status_row_value(row: &PmStatusRow, summary: &str) -> Value {
@@ -2881,17 +2870,27 @@ mod tests {
 
     #[test]
     fn shrink_text_keeps_the_longest_char_boundary_prefix_that_fits() {
-        let text = "é".repeat(500);
-        for max in [0usize, 1, 2, 3, 4, 5, 100, 1001, 1002] {
-            let shrunk = shrink_text_to_json_len(&text, max);
-            assert!(text.starts_with(&shrunk));
-            if max >= 2 {
+        let long = "é".repeat(500);
+        for text in [long.as_str(), "a한", "a가b", "ab🚀", "a𝄞b", "한🚀a"] {
+            let full = json_len(&Value::String(text.to_string()));
+            for max in 0..=full + 1 {
+                let shrunk = shrink_text_to_json_len(text, max);
+                assert!(text.starts_with(&shrunk), "{text:?} max {max}");
+                if max < 2 {
+                    continue;
+                }
                 assert!(json_len(&Value::String(shrunk.clone())) <= max);
-                let next = format!("{shrunk}é");
-                if shrunk.len() < text.len() {
-                    assert!(json_len(&Value::String(next)) > max, "max {max}");
+                if let Some(next) = text[shrunk.len()..].chars().next() {
+                    let longer = format!("{shrunk}{next}");
+                    assert!(
+                        json_len(&Value::String(longer)) > max,
+                        "{text:?} max {max} kept {shrunk:?}"
+                    );
                 }
             }
         }
+        assert_eq!(shrink_text_to_json_len("a한", 5), "a");
+        assert_eq!(shrink_text_to_json_len("ab🚀", 7), "ab");
+        assert_eq!(shrink_text_to_json_len("a𝄞b", 6), "a");
     }
 }

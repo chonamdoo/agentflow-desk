@@ -238,8 +238,8 @@ impl GlobalHoldGate {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn force_clear_unchecked_for_test(&mut self) {
+    /// Releases the active hold as a `pause` hold, which lifts without drain confirmation; `cancel` holds keep going through [`Self::clear`].
+    pub fn release_pause(&mut self) {
         self.active_generation = None;
         self.drained_projects.clear();
     }
@@ -574,7 +574,6 @@ pub struct FleetProjector {
     config: FleetProjectorConfig,
     projects: BTreeMap<String, ProjectedProjectState>,
     hold_gate: GlobalHoldGate,
-    hold_activated_at: Option<Instant>,
     watch_stream_errors: u64,
     #[cfg(test)]
     guards: ProjectorGuards,
@@ -587,7 +586,6 @@ impl FleetProjector {
             config,
             projects: BTreeMap::new(),
             hold_gate: GlobalHoldGate::default(),
-            hold_activated_at: None,
             watch_stream_errors: 0,
             #[cfg(test)]
             guards: ProjectorGuards::default(),
@@ -614,9 +612,7 @@ impl FleetProjector {
 
     /// Activates a monotonic Class A global hold generation (`G5`).
     pub fn activate_global_hold(&mut self, generation: u64) -> Result<(), HoldGateError> {
-        self.hold_gate.activate(generation)?;
-        self.hold_activated_at = Some(Instant::now());
-        Ok(())
+        self.hold_gate.activate(generation)
     }
 
     /// Records `hold.drained` for a registered project using its authoritative projector health (`G5`).
@@ -640,28 +636,9 @@ impl FleetProjector {
         self.hold_gate.clear(generation, &authoritative)
     }
 
-    /// Records `hold.drained` for every healthy project whose snapshot, polled after the active hold began, shows no live runs (`G5`).
-    pub fn confirm_idle_projects_drained(&mut self) {
-        let (Some(generation), Some(since)) = (self.hold_gate.generation(), self.hold_activated_at)
-        else {
-            return;
-        };
-        let idle: Vec<String> = self
-            .projects
-            .values()
-            .filter(|state| {
-                !state.health.is_degraded()
-                    && state.last_polled_at.is_some_and(|at| at >= since)
-                    && state
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|snapshot| snapshot.live_runs == 0)
-            })
-            .map(|state| state.project_id.clone())
-            .collect();
-        for project_id in idle {
-            self.mark_project_drained(generation, &project_id).ok();
-        }
+    /// Lifts the active global hold as a `pause` hold when the E-STOP flag is released, without drain confirmation.
+    pub fn release_pause_hold(&mut self) {
+        self.hold_gate.release_pause();
     }
 
     /// Registers a project so it participates in independent polling immediately at `now`.

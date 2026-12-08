@@ -2775,6 +2775,7 @@ async fn drain_next_queued_turn(
     else {
         return;
     };
+    let turn_wake = state.take_queued_turn_wake(&turn_id);
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(db),
         state: Arc::clone(state),
@@ -2786,7 +2787,7 @@ async fn drain_next_queued_turn(
         prompt,
         attachments,
         is_queued_recovery: true,
-        turn_wake: None,
+        turn_wake,
     });
 }
 
@@ -6175,6 +6176,11 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         if let Ok(active_guard) = params.state.active_turns.lock()
             && active_guard.contains_key(&params.session.id)
         {
+            if let Some(wake) = params.turn_wake.take() {
+                params
+                    .state
+                    .park_queued_turn_wake(params.turn_id.clone(), wake);
+            }
             return;
         }
         if let Ok(Some((thread_id, turn_id, prompt, raw_attachments))) = params
@@ -6182,7 +6188,12 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             .next_queued_session_turn_with_attachments(&params.session.id)
         {
             if params.turn_id != turn_id {
-                params.turn_wake = None;
+                if let Some(wake) = params.turn_wake.take() {
+                    params
+                        .state
+                        .park_queued_turn_wake(params.turn_id.clone(), wake);
+                }
+                params.turn_wake = params.state.take_queued_turn_wake(&turn_id);
             }
             params.thread_id = thread_id;
             params.turn_id = turn_id;

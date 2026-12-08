@@ -1221,7 +1221,7 @@ mod tests {
         registry.insert("p1".to_string(), ProjectSyncHealth::Healthy);
 
         if clear_before_drain {
-            hold.force_clear_unchecked_for_test();
+            hold.release_pause();
         }
         if !hold.is_active() {
             return Err("G5 violated: cleared global hold before all projects drained".to_string());

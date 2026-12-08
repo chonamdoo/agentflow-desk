@@ -63,6 +63,7 @@ pub struct Batch3State {
     pub active_turns: Mutex<HashMap<String, ActiveTurnHandle>>,
     pub session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub session_limit_retry_epochs: Mutex<HashMap<String, u64>>,
+    pub queued_turn_wakes: Mutex<HashMap<String, crate::orchestration::role_wake::TurnWake>>,
     pub active_room_runs: Mutex<HashMap<String, ActiveRoomRunHandle>>,
     pub room_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub card_commit_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
@@ -132,6 +133,29 @@ impl Batch3State {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.get(session_id).copied().unwrap_or(0)
+    }
+
+    /// Keeps the wake of a turn queued behind a running turn in memory so the queue drain can restore it; a restart drops it (fail-closed).
+    pub fn park_queued_turn_wake(
+        &self,
+        turn_id: String,
+        wake: crate::orchestration::role_wake::TurnWake,
+    ) {
+        self.queued_turn_wakes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(turn_id, wake);
+    }
+
+    /// Removes and returns the wake parked for queued turn `turn_id`.
+    pub fn take_queued_turn_wake(
+        &self,
+        turn_id: &str,
+    ) -> Option<crate::orchestration::role_wake::TurnWake> {
+        self.queued_turn_wakes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(turn_id)
     }
 
     /// Returns the per-room async mutex used to serialize multi-bot chain execution and cancellation.

@@ -108,6 +108,16 @@ if "afdesk_pm" in servers:
         while not os.path.exists(os.path.join(log, "go")) and time.time() < deadline:
             time.sleep(0.05)
         pm.append(["start_after_estop", pm_tool("start_session", start_args("req-estop-1"))])
+    elif scenario == "queued":
+        if not os.path.exists(os.path.join(log, "first-done")):
+            open(os.path.join(log, "first-done"), "w").write("1")
+            open(os.path.join(log, "ready"), "w").write("1")
+            deadline = time.time() + 20
+            while not os.path.exists(os.path.join(log, "go")) and time.time() < deadline:
+                time.sleep(0.05)
+            pm.append(["first", {}])
+        else:
+            pm.append(["start_queued", pm_tool("start_session", start_args("req-queued-1"))])
     elif scenario == "budget":
         for i in range(7):
             pm.append(["status_%d" % i, pm_tool("get_project_status", {})])
@@ -766,6 +776,50 @@ async fn estop_set_mid_turn_refuses_start_session_with_zero_af_starts() {
         .list_pm_swarm_slices(&seeded.project_id)
         .expect("slices");
     assert!(slices.iter().all(|s| s.af_run_id.is_none()), "{slices:?}");
+}
+
+#[tokio::test]
+async fn user_message_queued_behind_a_running_pm_turn_keeps_afdesk_pm_after_the_drain() {
+    let fx = Fx::start("queued", &[]).await;
+    let seeded = fx.seed().await;
+    fx.set_scenario("queued");
+    fx.clear_records();
+    let path = format!("/api/sessions/{}/messages", seeded.pm_session);
+    let (st, out) = fx
+        .api(Method::POST, &path, Some(json!({ "text": "first" })))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    tokio::time::timeout(TIMEOUT, async {
+        while !fx.sub("logs").join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("first turn running");
+    let (st, queued) = fx
+        .api(
+            Method::POST,
+            &path,
+            Some(json!({ "text": "start a worker" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{queued}");
+    fs::write(fx.sub("logs").join("go"), "1").expect("go");
+    let record = fx
+        .wait_record("queued turn record", |r| {
+            r["pm"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row[0] == "start_queued"))
+        })
+        .await;
+    let servers = record["servers"].as_array().expect("servers");
+    assert!(servers.iter().any(|n| n == "afdesk_pm"), "{record}");
+    assert_ok_envelope(
+        pm_entry(&record, "start_queued"),
+        "afdesk.pm-start-session/1",
+    );
+    fx.wait_idle(&seeded.pm_session, 3).await;
+    assert_eq!(fx.af_start_lines().len(), 1, "{:?}", fx.af_start_lines());
 }
 
 #[tokio::test]
