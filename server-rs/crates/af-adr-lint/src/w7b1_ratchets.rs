@@ -366,7 +366,7 @@ pub fn check_vertical_slice_dod(
                 rule: VERTICAL_SLICE_DOD_RULE,
                 path: path.to_string(),
                 line,
-                message: "user-facing UI or route PR must include non-mocked af-journey-runner or e2e/ test coverage (ADR-0029 G4 / REVIEW.md §8)".to_string(),
+                message: "user-facing UI or route PR must include non-mocked af-journey-runner, e2e/, or desk-gpui/tests real-server journey (spawns af-desk-server) coverage (ADR-0029 G4 / REVIEW.md §8)".to_string(),
             });
         }
     }
@@ -488,12 +488,19 @@ fn is_qualifying_journey_or_e2e(
     let is_gpui_real_e2e = path.starts_with("experiments/desk-gpui/crates/desk-protocol/tests/")
         && path.ends_with(".rs")
         && (path.contains("real_server_e2e") || path.contains("journey"));
+    let is_gpui_ui_real_server = is_gpui_ui_real_server_journey(path, content);
     let is_web_e2e =
         path.starts_with("app/apps/web/e2e/") && (path.ends_with(".ts") || path.ends_with(".tsx"));
     let is_mobile_e2e = (path.starts_with("mobile/android/") && path.contains("/e2e/"))
         || (path.starts_with("mobile/ios/") && path.contains("/UITests/"));
 
-    if !is_journey_runner && !is_server_e2e && !is_gpui_real_e2e && !is_web_e2e && !is_mobile_e2e {
+    if !is_journey_runner
+        && !is_server_e2e
+        && !is_gpui_real_e2e
+        && !is_gpui_ui_real_server
+        && !is_web_e2e
+        && !is_mobile_e2e
+    {
         return false;
     }
 
@@ -512,6 +519,27 @@ fn is_qualifying_journey_or_e2e(
         has_non_comment_code = true;
     }
     has_non_comment_code
+}
+
+fn is_gpui_ui_real_server_journey(path: &str, content: Option<&str>) -> bool {
+    let Some(name) = path.strip_prefix("experiments/desk-gpui/crates/desk-gpui/tests/") else {
+        return false;
+    };
+    if name.contains('/')
+        || !name.ends_with(".rs")
+        || !(name.contains("real_server") || name.contains("journey") || name.contains("e2e"))
+    {
+        return false;
+    }
+    let Some(src) = content else {
+        return false;
+    };
+    let code = lex_source(Language::Rust, src).code_only;
+    (code.contains("AF_DESK_SERVER_BIN") || code.contains("af-desk-server"))
+        && code.contains("Command::new")
+        && code.contains(".spawn(")
+        && !contains_mocked_own_server_marker(&code)
+        && !is_skipped_test_marker(&code)
 }
 
 fn contains_mocked_own_server_marker(line: &str) -> bool {

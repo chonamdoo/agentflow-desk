@@ -36,6 +36,7 @@ public struct SchedulesView: View {
     @State private var showCreateSheet = false
     @State private var editingRoutine: BotRoutineSummary?
     @State private var pendingDeleteRoutine: BotRoutineSummary?
+    @State private var pendingRunRoutine: BotRoutineSummary?
 
     public init(
         botRepo: any BotRepository,
@@ -201,6 +202,19 @@ public struct SchedulesView: View {
         } message: {
             Text("'\(pendingDeleteRoutine?.displayTitleKo ?? "")' 스케줄을 삭제할까요?")
         }
+        .alert("예약 스케줄 지금 실행", isPresented: Binding(
+            get: { pendingRunRoutine != nil },
+            set: { if !$0 { pendingRunRoutine = nil } }
+        )) {
+            Button("취소", role: .cancel) { pendingRunRoutine = nil }
+            Button("지금 실행") {
+                guard let target = pendingRunRoutine else { return }
+                pendingRunRoutine = nil
+                Task { await runNow(target) }
+            }
+        } message: {
+            Text(preRunNoticeMessage(for: pendingRunRoutine))
+        }
     }
 
     private func upcomingRow(_ item: ScheduleUpcomingItem, palette: AgentFlowPalette) -> some View {
@@ -362,7 +376,7 @@ public struct SchedulesView: View {
                 VStack(spacing: 8) {
                     HStack(spacing: 8) {
                         Button(busy ? "처리 중…" : "지금 실행") {
-                            Task { await runNow(routine) }
+                            pendingRunRoutine = routine
                         }
                         .frame(maxWidth: .infinity)
                         .buttonStyle(.borderedProminent)
@@ -489,6 +503,21 @@ public struct SchedulesView: View {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    private func preRunNoticeMessage(for routine: BotRoutineSummary?) -> String {
+        guard let routine else { return "" }
+        var lines: [String] = []
+        let header = routine.botName.isEmpty ? routine.displayTitleKo : "\(routine.botName) · \(routine.displayTitleKo)"
+        lines.append(header)
+        lines.append("데스크톱 호스트에서 즉시 1회 실행되며 기존 정기 예약 일정은 그대로 유지됩니다.")
+        if routine.deepDrill {
+            lines.append("딥 드릴이 켜져 있어 1단계 전문가 재작성 뒤 2단계 심층 분석을 실행합니다.")
+        }
+        if routine.isPaused {
+            lines.append("현재 일시 멈춤 상태지만 1회 즉시 실행은 진행됩니다.")
+        }
+        return lines.joined(separator: "\n")
     }
 
     private func runNow(_ routine: BotRoutineSummary) async {

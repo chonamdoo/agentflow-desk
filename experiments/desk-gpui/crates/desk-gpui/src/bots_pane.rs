@@ -71,7 +71,8 @@ use crate::media_preview::{
 use crate::model_picker::{
     ModelSelection, PickerProvider, effort_label_ko, format_picker_trigger_label,
     normalize_selection, render_model_picker_anchored_overlay,
-    render_model_picker_fallback_overlay, render_model_picker_popover, render_model_picker_trigger,
+    render_model_picker_fallback_overlay, render_model_picker_popover_with_connect,
+    render_model_picker_trigger,
 };
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
@@ -2501,6 +2502,7 @@ pub struct BotsPane {
     connected: bool,
     registry: ProviderRegistry,
     picker_providers: Vec<PickerProvider>,
+    auth_needed_providers: HashSet<String>,
     model_picker_open: bool,
     model_picker_tab_provider: Option<String>,
     pub model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
@@ -2527,6 +2529,7 @@ pub struct BotsPane {
     pub on_summarize_room_chain: Option<Arc<dyn Fn(String, bool) + Send + Sync>>,
     pub on_delete_room_queue_item: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub on_connect_provider: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_save_subagent_config: Option<Arc<dyn Fn(String, BotSubagentConfig) + Send + Sync>>,
     pub on_computer_takeover: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_computer_stop: Option<Arc<dyn Fn(String) + Send + Sync>>,
@@ -2686,6 +2689,7 @@ impl BotsPane {
             connected: true,
             registry: ProviderRegistry::default(),
             picker_providers: Vec::new(),
+            auth_needed_providers: HashSet::new(),
             model_picker_open: false,
             model_picker_tab_provider: None,
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
@@ -2712,6 +2716,7 @@ impl BotsPane {
             on_summarize_room_chain: None,
             on_delete_room_queue_item: None,
             on_refresh_models: None,
+            on_connect_provider: None,
             on_save_subagent_config: None,
             on_computer_takeover: None,
             on_computer_stop: None,
@@ -5444,6 +5449,17 @@ impl BotsPane {
         }
     }
 
+    pub fn set_auth_needed_providers(
+        &mut self,
+        providers: HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.auth_needed_providers != providers {
+            self.auth_needed_providers = providers;
+            cx.notify();
+        }
+    }
+
     pub fn set_bot_subagent_config(
         &mut self,
         bot_id: &str,
@@ -5983,7 +5999,12 @@ impl BotsPane {
                 Arc::new(move |pid, _, _| cb(pid));
             handler
         });
-        render_model_picker_popover(
+        let on_connect = self.on_connect_provider.clone().map(|cb| {
+            let handler: crate::model_picker::ModelTabSwitchHandler =
+                Arc::new(move |pid, _, _| cb(pid));
+            handler
+        });
+        render_model_picker_popover_with_connect(
             "bots-model-popover",
             &self.picker_providers,
             current_sel.as_ref(),
@@ -6009,6 +6030,8 @@ impl BotsPane {
                 });
             }),
             on_refresh,
+            on_connect,
+            Some(&self.auth_needed_providers),
         )
     }
 
@@ -8672,7 +8695,7 @@ impl Render for BotsPane {
         }
 
         if self.model_picker_open
-            && !self.picker_providers.is_empty()
+            && (!self.picker_providers.is_empty() || self.on_connect_provider.is_some())
             && let Some(bounds) = self
                 .model_picker_trigger_bounds
                 .lock()

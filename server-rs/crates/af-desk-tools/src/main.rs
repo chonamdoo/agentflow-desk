@@ -4,13 +4,12 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+const SUBCOMMANDS: &str = "Subcommands: contract-parity-gate, gen-third-party-notices, gen-ts-contracts, journey, release-audit-gate, run-outcomes, settings-effect-gate, size-speed-gate";
+
 fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let Some((command, rest)) = args.split_first() else {
         let _ = writeln!(stderr, "Usage: af-desk-tools <subcommand> [args...]");
-        let _ = writeln!(
-            stderr,
-            "Subcommands: contract-parity-gate, gen-third-party-notices, gen-ts-contracts, journey, release-audit-gate, settings-effect-gate, size-speed-gate"
-        );
+        let _ = writeln!(stderr, "{SUBCOMMANDS}");
         return 2;
     };
     match command.as_str() {
@@ -23,24 +22,19 @@ fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
         "gen-ts-contracts" => af_desk_tools::ts_contracts::run_cli(rest, stdout, stderr),
         "journey" => af_desk_tools::journey::run_cli(rest, stderr),
         "release-audit-gate" => af_desk_tools::release_audit_gate::run_cli(rest, stdout, stderr),
+        "run-outcomes" => af_desk_tools::run_outcomes::run_cli(rest, stdout, stderr),
         "settings-effect-gate" => {
             af_desk_tools::settings_effect_gate::run_cli(rest, stdout, stderr)
         }
         "size-speed-gate" => af_desk_tools::size_speed_gate::run_cli(rest, stdout, stderr),
         "-h" | "--help" => {
             let _ = writeln!(stdout, "Usage: af-desk-tools <subcommand> [args...]");
-            let _ = writeln!(
-                stdout,
-                "Subcommands: contract-parity-gate, gen-third-party-notices, gen-ts-contracts, journey, release-audit-gate, settings-effect-gate, size-speed-gate"
-            );
+            let _ = writeln!(stdout, "{SUBCOMMANDS}");
             0
         }
         other => {
             let _ = writeln!(stderr, "ERROR: unknown subcommand: {other}");
-            let _ = writeln!(
-                stderr,
-                "Subcommands: contract-parity-gate, gen-third-party-notices, gen-ts-contracts, journey, release-audit-gate, settings-effect-gate, size-speed-gate"
-            );
+            let _ = writeln!(stderr, "{SUBCOMMANDS}");
             2
         }
     }

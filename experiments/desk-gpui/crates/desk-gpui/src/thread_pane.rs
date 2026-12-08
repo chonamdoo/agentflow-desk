@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use desk_protocol::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, GenUiField, GenUiKind,
-    McpPreviewServer, ResumableSessionEntry, SendMessageModelSelection, SessionWorkItem,
-    SlashCommand, StartSessionRequest,
+    McpPreviewServer, ResumableSessionEntry, SendMessageModelSelection, SessionTranscriptExport,
+    SessionWorkItem, SlashCommand, StartSessionRequest,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
@@ -52,13 +52,13 @@ use crate::media_preview::{
 use crate::model_picker::{
     ModelSelection, PickerProvider, format_picker_trigger_label, normalize_selection,
     render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
-    render_model_picker_popover, render_model_picker_trigger,
+    render_model_picker_popover_with_connect, render_model_picker_trigger,
 };
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
     SharedChatTextSelection, context_menu_container, context_menu_divider, context_menu_header,
     context_menu_item, context_menu_section_label, excerpt_for_followup, make_block_id,
-    matches_chat_search, render_copy_chip, selection_highlight_color,
+    matches_chat_search, render_copy_chip, render_labeled_copy_chip, selection_highlight_color,
 };
 use crate::task_pane::normalize_session_title;
 use crate::theme::{
@@ -159,6 +159,7 @@ pub struct ThreadItemView {
     pub role_kind: ThreadRoleKind,
     pub body: String,
     pub meta: Option<String>,
+    pub error_summary: Option<String>,
     pub file_evidence: Option<Arc<desk_protocol::file_evidence::FileEvidence>>,
 }
 
@@ -1393,6 +1394,7 @@ struct ThreadModelPickerController {
     on_change_model: Option<ModelChangeHandler>,
     provider_registry: desk_protocol::ProviderRegistry,
     picker_providers: Vec<PickerProvider>,
+    auth_needed_providers: HashSet<String>,
     model_selection: Option<ModelSelection>,
     model_picker_open: bool,
     model_picker_tab_provider: Option<String>,
@@ -1525,6 +1527,14 @@ pub type SideChatHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
 
 /// Callback invoked when the user triggers `/compact` from the thread composer.
 pub type CompactSessionHandler = Arc<dyn Fn(String) + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadExportFormat {
+    Markdown,
+    Json,
+}
+
+pub type ExportThreadHandler = Arc<dyn Fn(String, ThreadExportFormat) + Send + Sync>;
 
 /// Returns the plain-Korean SSOT status badge specification for a work-item status.
 pub fn work_item_status_badge_spec(status: &str) -> StatusBadgeSpec {
@@ -1782,6 +1792,7 @@ pub struct ThreadPane {
     workflow_btw_priority: bool,
     on_side_chat: Option<SideChatHandler>,
     on_compact_session: Option<CompactSessionHandler>,
+    on_export_thread: Option<ExportThreadHandler>,
     working_started_at: Option<Instant>,
     working_last_activity_at: Option<Instant>,
     working_final_elapsed_ms: Option<u64>,
@@ -1810,6 +1821,7 @@ pub struct ThreadPane {
     on_resume_recovery: Option<Arc<dyn Fn(String) + Send + Sync>>,
     on_dismiss_recovery: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub on_connect_provider: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_open_image_preview: Option<OpenImagePreviewHandler>,
     pub on_open_loopback_url: Option<OpenLoopbackUrlHandler>,
     pub workspace_root: Option<PathBuf>,
@@ -1954,6 +1966,7 @@ impl ThreadPane {
             workflow_btw_priority: false,
             on_side_chat: None,
             on_compact_session: None,
+            on_export_thread: None,
             working_started_at: None,
             working_last_activity_at: None,
             working_final_elapsed_ms: None,
@@ -1982,6 +1995,7 @@ impl ThreadPane {
             on_resume_recovery: None,
             on_dismiss_recovery: None,
             on_refresh_models: None,
+            on_connect_provider: None,
             on_open_image_preview: None,
             on_open_loopback_url: None,
             workspace_root: None,
@@ -2786,6 +2800,10 @@ impl ThreadPane {
         self.on_compact_session = Some(handler);
     }
 
+    pub fn set_on_export_thread(&mut self, handler: ExportThreadHandler) {
+        self.on_export_thread = Some(handler);
+    }
+
     fn has_completed_reply(&self) -> bool {
         self.items.iter().any(|it| {
             it.role_kind == ThreadRoleKind::Assistant && it.meta.as_deref() != Some("작성 중…")
@@ -2923,6 +2941,17 @@ impl ThreadPane {
         }
     }
 
+    pub fn set_auth_needed_providers(
+        &mut self,
+        providers: HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model_picker.auth_needed_providers != providers {
+            self.model_picker.auth_needed_providers = providers;
+            cx.notify();
+        }
+    }
+
     fn toggle_model_picker(&mut self, cx: &mut Context<Self>) {
         self.model_picker.toggle();
         cx.notify();
@@ -2959,7 +2988,12 @@ impl ThreadPane {
                 Arc::new(move |pid, _, _| cb(pid));
             handler
         });
-        render_model_picker_popover(
+        let on_connect = self.on_connect_provider.clone().map(|cb| {
+            let handler: crate::model_picker::ModelTabSwitchHandler =
+                Arc::new(move |pid, _, _| cb(pid));
+            handler
+        });
+        render_model_picker_popover_with_connect(
             "thread-model-popover",
             &self.model_picker.picker_providers,
             self.model_picker.model_selection.as_ref(),
@@ -2984,6 +3018,8 @@ impl ThreadPane {
                 });
             }),
             on_refresh,
+            on_connect,
+            Some(&self.model_picker.auth_needed_providers),
         )
     }
 
@@ -3932,7 +3968,12 @@ impl ThreadPane {
         }
     }
 
-    fn copy_text_with_feedback(&mut self, item_id: String, text: String, cx: &mut Context<Self>) {
+    pub(crate) fn copy_text_with_feedback(
+        &mut self,
+        item_id: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
         if text.is_empty() {
             return;
         }
@@ -3953,6 +3994,63 @@ impl ThreadPane {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn resolve_session_export_payload(
+        format: ThreadExportFormat,
+        result: Result<SessionTranscriptExport, String>,
+    ) -> Result<(&'static str, String), String> {
+        let export = result.map_err(|err| format!("대화 내보내기 실패: {err}"))?;
+        match format {
+            ThreadExportFormat::Markdown => Ok(("export:md", export.markdown)),
+            ThreadExportFormat::Json => {
+                let value = export
+                    .json
+                    .ok_or_else(|| "대화 내보내기 JSON 데이터가 비어 있습니다.".to_string())?;
+                let pretty = serde_json::to_string_pretty(&value)
+                    .map_err(|err| format!("대화 내보내기 JSON 직렬화 실패: {err}"))?;
+                Ok(("export:json", pretty))
+            }
+        }
+    }
+
+    pub(crate) fn apply_session_export_result(
+        &mut self,
+        format: ThreadExportFormat,
+        result: Result<SessionTranscriptExport, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match Self::resolve_session_export_payload(format, result) {
+            Ok((feedback_id, payload)) => {
+                self.error_message = None;
+                self.copy_text_with_feedback(feedback_id.to_string(), payload, cx);
+            }
+            Err(err) => {
+                self.copied_item_id = None;
+                self.error_message = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn trigger_thread_export(
+        &mut self,
+        format: ThreadExportFormat,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        if let (Some(session_id), Some(handler)) =
+            (self.session_id.clone(), self.on_export_thread.clone())
+        {
+            self.error_message = None;
+            handler(session_id, format);
+            cx.notify();
+            return;
+        }
+        self.copied_item_id = None;
+        self.error_message =
+            Some("서버에 연결된 상태에서만 전체 대화를 내보낼 수 있습니다.".to_string());
+        cx.notify();
     }
 
     fn format_transcript(&self) -> String {
@@ -5861,7 +5959,50 @@ impl Render for ThreadPane {
                                     .flex_shrink_0()
                                     .child(status_badge(palette, status_spec)),
                             ),
-                    ),
+                    )
+                    .when(self.session_id.is_some() && !self.items.is_empty(), |row| {
+                        let md_copied = self.copied_item_id.as_deref() == Some("export:md");
+                        let json_copied = self.copied_item_id.as_deref() == Some("export:json");
+                        let pane_md = cx.entity().clone();
+                        let pane_json = cx.entity().clone();
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S1U))
+                                .child(render_labeled_copy_chip(
+                                    "thread-export-md-btn",
+                                    "MD 복사",
+                                    "✓ MD 복사됨",
+                                    md_copied,
+                                    palette,
+                                    move |_, cx| {
+                                        pane_md.update(cx, |this, cx| {
+                                            this.trigger_thread_export(
+                                                ThreadExportFormat::Markdown,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                ))
+                                .child(render_labeled_copy_chip(
+                                    "thread-export-json-btn",
+                                    "JSON 복사",
+                                    "✓ JSON 복사됨",
+                                    json_copied,
+                                    palette,
+                                    move |_, cx| {
+                                        pane_json.update(cx, |this, cx| {
+                                            this.trigger_thread_export(
+                                                ThreadExportFormat::Json,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                )),
+                        )
+                    }),
             );
         }
 
@@ -6692,10 +6833,11 @@ impl Render for ThreadPane {
                                             ))
                                             .when(
                                                 self.model_picker.model_picker_open
-                                                    && !self
+                                                    && (!self
                                                         .model_picker
                                                         .picker_providers
                                                         .is_empty()
+                                                        || self.on_connect_provider.is_some())
                                                     && self
                                                         .model_picker_trigger_bounds
                                                         .lock()
@@ -7075,6 +7217,36 @@ impl Render for ThreadPane {
                 ));
             }
 
+            {
+                let p = pane_entity.clone();
+                popover = popover.child(context_menu_item(
+                    "thread-ctx-export-md",
+                    "전체 대화 Markdown 복사",
+                    None,
+                    palette,
+                    move |_, cx| {
+                        p.update(cx, |this, cx| {
+                            this.trigger_thread_export(ThreadExportFormat::Markdown, cx);
+                        });
+                    },
+                ));
+            }
+
+            {
+                let p = pane_entity.clone();
+                popover = popover.child(context_menu_item(
+                    "thread-ctx-export-json",
+                    "전체 대화 JSON 복사",
+                    None,
+                    palette,
+                    move |_, cx| {
+                        p.update(cx, |this, cx| {
+                            this.trigger_thread_export(ThreadExportFormat::Json, cx);
+                        });
+                    },
+                ));
+            }
+
             popover = popover
                 .child(context_menu_divider(palette))
                 .child(context_menu_section_label("대화 · 작업", palette));
@@ -7180,7 +7352,8 @@ impl Render for ThreadPane {
         }
 
         if self.model_picker.model_picker_open
-            && !self.model_picker.picker_providers.is_empty()
+            && (!self.model_picker.picker_providers.is_empty()
+                || self.on_connect_provider.is_some())
             && let Some(bounds) = self
                 .model_picker_trigger_bounds
                 .lock()
@@ -8080,6 +8253,22 @@ where
         .child(div().size(px(10.0)).rounded(px(2.0)).bg(square_fg))
 }
 
+pub(crate) fn tool_row_error_state(item: &ThreadItemView) -> (bool, Option<&str>) {
+    let error_summary = item
+        .error_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_failed = error_summary.is_some()
+        || item.meta.as_deref().is_some_and(|m| {
+            let trimmed = m.trim();
+            trimmed.starts_with("실패")
+                || trimmed.starts_with("오류")
+                || trimmed.starts_with("거절")
+        });
+    (is_failed, error_summary)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_tool_row(
     ix: usize,
@@ -8094,13 +8283,75 @@ fn render_tool_row(
     let ctx_body = item.body.clone();
     let ctx_id = item.id.clone();
     let pane_for_ctx = pane.clone();
+    let (is_failed, error_summary_ref) = tool_row_error_state(item);
+    let error_summary = error_summary_ref.map(ToOwned::to_owned);
+
+    let mut top_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(space::S2U))
+        .child(div().flex_shrink_0().child(icon_svg(
+            if is_failed {
+                IconName::Alert
+            } else {
+                IconName::Terminal
+            },
+            type_scale::UI,
+            Hsla::from(rgb(if is_failed {
+                palette.failed
+            } else {
+                palette.running
+            })),
+        )))
+        .child(
+            div()
+                .flex_shrink_0()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg2))
+                .whitespace_nowrap()
+                .child(item.badge.clone()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_family(crate::theme::MONO_FONT_FAMILY)
+                .text_color(rgb(if is_failed { palette.fg2 } else { palette.fg3 }))
+                .child(SelectableText::new(
+                    make_block_id(ix, 3, 0),
+                    StyledText::new(item.body.clone()),
+                    selection.clone(),
+                    focus_handle.clone(),
+                    palette.mode,
+                )),
+        );
+
+    if let Some(meta) = &item.meta
+        && !meta.is_empty()
+    {
+        top_row = top_row.child(
+            div()
+                .flex_shrink_0()
+                .font_family(crate::theme::MONO_FONT_FAMILY)
+                .text_size(px(type_scale::legacy::T10_5))
+                .text_color(rgb(if is_failed {
+                    palette.failed
+                } else {
+                    palette.fg4
+                }))
+                .whitespace_nowrap()
+                .child(meta.clone()),
+        );
+    }
+
     let mut strip = div()
         .id(("thread-tool", ix))
         .relative()
         .w_full()
         .min_w_0()
-        .px_3()
-        .py_1p5()
+        .px(px(space::S3U))
+        .py(px(space::S1_5U))
         .rounded(px(radius::MD))
         .bg(rgb(palette.s1))
         .hover(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_2()))
@@ -8108,14 +8359,16 @@ fn render_tool_row(
         .border_1()
         .border_color(if is_selected {
             palette.active_border()
+        } else if is_failed {
+            palette.danger_border()
         } else {
             rgba(palette.line)
         })
         .shadow(palette.lift_1())
         .flex()
-        .items_center()
-        .gap_2()
-        .text_size(px(11.5))
+        .flex_col()
+        .gap(px(space::S1_5U))
+        .text_size(px(type_scale::legacy::T11_5))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
             cx.stop_propagation();
@@ -8143,49 +8396,34 @@ fn render_tool_row(
                 cx.notify();
             });
         })
-        .child(div().flex_shrink_0().child(icon_svg(
-            IconName::Terminal,
-            12.5,
-            Hsla::from(rgb(palette.running)),
-        )))
-        .child(
+        .child(top_row);
+
+    if let Some(err_text) = error_summary {
+        strip = strip.child(
             div()
-                .flex_shrink_0()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(palette.fg2))
-                .whitespace_nowrap()
-                .child(item.badge.clone()),
-        )
-        .child(
-            div()
-                .flex_1()
+                .w_full()
                 .min_w_0()
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .rounded(px(radius::SM))
+                .bg(palette.danger_bg())
+                .border_1()
+                .border_color(palette.danger_border())
                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_color(rgb(palette.fg3))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.failed))
                 .child(SelectableText::new(
-                    make_block_id(ix, 3, 0),
-                    StyledText::new(item.body.clone()),
+                    make_block_id(ix, 3, 1),
+                    StyledText::new(err_text),
                     selection,
                     focus_handle,
                     palette.mode,
                 )),
         );
-
-    if let Some(meta) = &item.meta
-        && !meta.is_empty()
-    {
-        strip = strip.child(
-            div()
-                .flex_shrink_0()
-                .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(10.5))
-                .text_color(rgb(palette.fg4))
-                .whitespace_nowrap()
-                .child(meta.clone()),
-        );
     }
 
-    centered_reading_row(div().w_full().py_1().child(strip)).into_any_element()
+    centered_reading_row(div().w_full().py(px(space::S1U)).child(strip)).into_any_element()
 }
 
 fn render_error_row(
@@ -9500,6 +9738,7 @@ mod tests {
                 role_kind: ThreadRoleKind::User,
                 body: "로그인 오류 고쳐 줘".to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -9508,6 +9747,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "src/auth/login.tsx".to_string(),
                 meta: Some("142줄".to_string()),
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -9516,6 +9756,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "cargo test --workspace".to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             },
         ];
@@ -9605,6 +9846,7 @@ mod tests {
                 role_kind: ThreadRoleKind::User,
                 body: "설명해 줘".to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -9613,6 +9855,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Assistant,
                 body: "**굵은** 답변을 스트리밍 중입니다.".to_string(),
                 meta: Some("작성 중…".to_string()),
+                error_summary: None,
                 file_evidence: None,
             },
         ];
@@ -9693,6 +9936,7 @@ mod tests {
                 role_kind: ThreadRoleKind::User,
                 body: "빌드 확인해 줘".to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -9701,6 +9945,7 @@ mod tests {
                 role_kind: ThreadRoleKind::HookSummary,
                 body: "훅 실행 완료: PreToolUse".to_string(),
                 meta: Some("12ms".to_string()),
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -9709,6 +9954,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "cargo test".to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -9717,6 +9963,7 @@ mod tests {
                 role_kind: ThreadRoleKind::HookSummary,
                 body: "훅 실행 완료: PostToolUse".to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -9725,6 +9972,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Assistant,
                 body: "테스트가 모두 통과했습니다.".to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             },
         ];
@@ -9811,6 +10059,7 @@ mod tests {
                 role_kind: ThreadRoleKind::User,
                 body: "테스트 실행".to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -9819,6 +10068,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "cargo test".to_string(),
                 meta: Some("실패".to_string()),
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -9827,6 +10077,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "false".to_string(),
                 meta: Some("실패 (exit 1)".to_string()),
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -9835,6 +10086,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "src/main.rs".to_string(),
                 meta: Some("취소됨".to_string()),
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -9843,6 +10095,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "cargo check".to_string(),
                 meta: Some("실행 중".to_string()),
+                error_summary: None,
                 file_evidence: None,
             },
         ];
@@ -9882,6 +10135,7 @@ mod tests {
                 role_kind: ThreadRoleKind::User,
                 body: "프로젝트 진행해 줘".to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -9890,6 +10144,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "{}".to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -9898,6 +10153,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "{\"projectId\":\"p1\"}".to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -9906,6 +10162,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "src/lib.rs".to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -9914,6 +10171,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "PM에게 전달".to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -9922,6 +10180,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "cargo check".to_string(),
                 meta: Some("실행 중".to_string()),
+                error_summary: None,
                 file_evidence: None,
             },
         ];
@@ -10033,6 +10292,7 @@ mod tests {
                     role_kind: ThreadRoleKind::Assistant,
                     body: format!("답변 {idx}"),
                     meta: None,
+                    error_summary: None,
                     file_evidence: None,
                 })
                 .collect::<Vec<_>>()
@@ -11598,6 +11858,7 @@ mod tests {
                 role_kind: ThreadRoleKind::User,
                 body: "first".to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -11606,6 +11867,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Assistant,
                 body: "second".to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             },
             ThreadItemView {
@@ -11614,6 +11876,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Assistant,
                 body: "third in thread B".to_string(),
                 meta: None,
+                error_summary: None,
                 file_evidence: None,
             },
         ];
@@ -11761,5 +12024,91 @@ mod tests {
         md_cache.entries.clear();
         assert_eq!(md_cache.entries.len(), 0);
         let _ = ThreadPane::offscreen_cache_counts;
+    }
+
+    #[test]
+    fn tool_row_error_state_detects_inline_errors_and_failed_meta() {
+        let with_summary = ThreadItemView {
+            id: "tool-err".to_string(),
+            badge: "명령 실행".to_string(),
+            role_kind: ThreadRoleKind::Tool,
+            body: "cargo test".to_string(),
+            meta: Some("실패 (exit 101)".to_string()),
+            error_summary: Some("error[E0425]: cannot find value `x`".to_string()),
+            file_evidence: None,
+        };
+        assert_eq!(
+            tool_row_error_state(&with_summary),
+            (true, Some("error[E0425]: cannot find value `x`"))
+        );
+
+        let failed_meta_only = ThreadItemView {
+            id: "tool-meta".to_string(),
+            badge: "Bash".to_string(),
+            role_kind: ThreadRoleKind::Tool,
+            body: "false".to_string(),
+            meta: Some("실패".to_string()),
+            error_summary: Some("   ".to_string()),
+            file_evidence: None,
+        };
+        assert_eq!(tool_row_error_state(&failed_meta_only), (true, None));
+
+        let ok = ThreadItemView {
+            id: "tool-ok".to_string(),
+            badge: "Bash".to_string(),
+            role_kind: ThreadRoleKind::Tool,
+            body: "echo ok".to_string(),
+            meta: Some("12ms".to_string()),
+            error_summary: None,
+            file_evidence: None,
+        };
+        assert_eq!(tool_row_error_state(&ok), (false, None));
+    }
+
+    #[test]
+    fn thread_pane_export_payload_fails_closed_without_unredacted_fallback() {
+        let export = desk_protocol::SessionTranscriptExport {
+            file_name: "session.md".to_string(),
+            markdown: "# Demo\n\n[REDACTED]".to_string(),
+            json_file_name: Some("session.json".to_string()),
+            json: Some(serde_json::json!({
+                "schemaVersion": 1,
+                "session": { "id": "sess-export-1" },
+                "items": []
+            })),
+        };
+        let (md_key, md_body) = ThreadPane::resolve_session_export_payload(
+            ThreadExportFormat::Markdown,
+            Ok(export.clone()),
+        )
+        .expect("markdown export succeeds");
+        assert_eq!(md_key, "export:md");
+        assert!(md_body.contains("[REDACTED]"));
+
+        let (json_key, json_body) =
+            ThreadPane::resolve_session_export_payload(ThreadExportFormat::Json, Ok(export))
+                .expect("json export succeeds");
+        assert_eq!(json_key, "export:json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_body).expect("valid json");
+        assert_eq!(parsed["schemaVersion"], 1);
+        assert_eq!(parsed["session"]["id"], "sess-export-1");
+
+        let missing_json = desk_protocol::SessionTranscriptExport {
+            file_name: "session.md".to_string(),
+            markdown: "# Demo".to_string(),
+            json_file_name: None,
+            json: None,
+        };
+        assert!(
+            ThreadPane::resolve_session_export_payload(ThreadExportFormat::Json, Ok(missing_json),)
+                .is_err()
+        );
+        assert!(
+            ThreadPane::resolve_session_export_payload(
+                ThreadExportFormat::Markdown,
+                Err("network error".to_string()),
+            )
+            .is_err()
+        );
     }
 }

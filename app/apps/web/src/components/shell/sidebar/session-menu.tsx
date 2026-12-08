@@ -3,12 +3,13 @@ import {
   ArchiveRestore,
   ClipboardCopy,
   ExternalLink,
+  FileCode2,
   FileDown,
   Link2,
   Pencil,
   Square,
 } from "lucide-react";
-import { MARKDOWN_HINT, type SessionActions } from "@/lib/session-actions";
+import { EXPORT_HINT, type SessionActions } from "@/lib/session-actions";
 import type { RowMenuEntry } from "./row-menu";
 
 /**
@@ -25,15 +26,27 @@ export function sessionMenuEntries(
     { label: "Copy link", icon: <Link2 />, onSelect: () => void actions.copyLink() },
     {
       label: "Copy as Markdown",
-      hint: MARKDOWN_HINT,
+      hint: EXPORT_HINT,
       icon: <ClipboardCopy />,
       onSelect: actions.copyMarkdown,
     },
     {
       label: "Download as Markdown",
-      hint: MARKDOWN_HINT,
+      hint: EXPORT_HINT,
       icon: <FileDown />,
       onSelect: actions.downloadMarkdown,
+    },
+    {
+      label: "Copy as JSON",
+      hint: EXPORT_HINT,
+      icon: <FileCode2 />,
+      onSelect: actions.copyJson,
+    },
+    {
+      label: "Download as JSON",
+      hint: EXPORT_HINT,
+      icon: <FileDown />,
+      onSelect: actions.downloadJson,
     },
   ];
   if (actions.canStop) entries.push({ label: "Stop", icon: <Square />, onSelect: actions.stop });

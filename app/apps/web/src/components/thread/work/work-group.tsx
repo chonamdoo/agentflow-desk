@@ -6,7 +6,7 @@ import { duration, plural } from "@/lib/format";
 import { summarizeWork, type WorkEntry, type WorkStep } from "@/lib/transcript/timeline";
 import { cn } from "@/lib/utils";
 import { isInternalOrchestrationTool } from "../working-card";
-import { entryLabel, imageArtifacts } from "./tool-meta";
+import { entryLabel, imageArtifacts, toolErrorSummary } from "./tool-meta";
 import { ToolRow } from "./tool-row";
 
 const isEntry = (s: WorkStep): s is WorkEntry =>
@@ -79,7 +79,17 @@ export function WorkGroup({
     );
   }
   const current = live ? [...work].reverse().find((e) => e.status === "in_progress") : undefined;
-  const failed = work.filter((e) => e.status === "failed").length;
+  const failed = work.filter(
+    (e) => e.status === "failed" || e.status === "declined" || Boolean(toolErrorSummary(e)),
+  ).length;
+  const lastFailed =
+    !open && !current && failed > 0
+      ? [...work]
+          .reverse()
+          .find(
+            (e) => e.status === "failed" || e.status === "declined" || Boolean(toolErrorSummary(e)),
+          )
+      : undefined;
   const total = work.reduce((ms, e) => ms + (e.kind === "tool_call" ? (e.durationMs ?? 0) : 0), 0);
   const meta = [plural(work.length, "step"), ...(total > 0 ? [duration(total)] : [])].join(" · ");
 
@@ -115,13 +125,17 @@ export function WorkGroup({
         <div className="relative mt-0.5 ml-[13px] border-l border-border pl-2.5">
           <Steps sessionId={sessionId} entries={work} />
         </div>
+      ) : current ? (
+        <div
+          className="relative mt-0.5 ml-[13px] border-l border-border pl-2.5"
+          title={`Now: ${entryLabel(current).verb}`}
+        >
+          <ToolRow sessionId={sessionId} entry={current} />
+        </div>
       ) : (
-        current && (
-          <div
-            className="relative mt-0.5 ml-[13px] border-l border-border pl-2.5"
-            title={`Now: ${entryLabel(current).verb}`}
-          >
-            <ToolRow sessionId={sessionId} entry={current} />
+        lastFailed && (
+          <div className="relative mt-0.5 ml-[13px] border-l border-status-failed/40 pl-2.5">
+            <ToolRow sessionId={sessionId} entry={lastFailed} />
           </div>
         )
       )}

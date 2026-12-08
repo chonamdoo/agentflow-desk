@@ -417,3 +417,100 @@ describe("ModelPicker favourites", () => {
     expect(within(picker).getByText(/No favourites yet/)).toBeTruthy();
   });
 });
+
+describe("ModelPicker provider connect shortcuts", () => {
+  it("shows an inline connect shortcut when a provider has no models and navigates to provider settings", async () => {
+    const client = createMockClient();
+    const status = await client.getSetupStatus();
+    const okChecks = status.checks.map((c) => ({ ...c, state: "ok" as const, loggedIn: true }));
+    const emptyCodex = providers.map((p) => (p.id === "codex" ? { ...p, models: [] } : p));
+
+    const { trigger } = await setup(
+      {
+        initial: { provider: "codex", model: null, effort: null },
+        providers: emptyCodex,
+      },
+      {
+        ...client,
+        getSetupStatus: async () => ({ ...status, checks: okChecks }),
+      },
+    );
+    const picker = await openPicker(trigger);
+    const shortcut = within(picker).getByTestId("model-picker-connect-shortcut");
+    expect(shortcut.textContent).toContain("Connect Codex");
+    expect(within(picker).getByRole("button", { name: /Open setup/ })).toBeTruthy();
+
+    fireEvent.click(shortcut);
+    await waitFor(() => expect(screen.queryByTestId("model-picker")).toBeNull());
+  });
+
+  it("shows an inline reconnect shortcut when provider accounts require authentication", async () => {
+    const client = createMockClient();
+    const status = await client.getSetupStatus();
+    const okChecks = status.checks.map((c) => ({ ...c, state: "ok" as const, loggedIn: true }));
+    const { trigger } = await setup(
+      {
+        initial: { provider: "claude", model: "opus", effort: null },
+        accounts: [
+          {
+            account: {
+              id: "acct-claude-expired",
+              providerKind: "claude",
+              label: "Work",
+              authMode: "subscription_cli",
+              profileIsolation: "isolated_dir",
+              profileDir: null,
+              vaultSecretRef: null,
+              endpointUrl: null,
+              enabled: true,
+              priority: 0,
+              defaultModel: null,
+              defaultEffort: null,
+              createdAt: "2026-12-08T00:00:00Z",
+              updatedAt: "2026-12-08T00:00:00Z",
+              archivedAt: null,
+            },
+            status: {
+              accountId: "acct-claude-expired",
+              authState: "needs_login",
+              accountEmail: null,
+              loginExpiresAt: null,
+              quotaSnapshot: {
+                windows: [],
+                worstRemainingPercent: null,
+                status: "ok",
+                resetsAt: null,
+              },
+              cooldownUntil: null,
+              lastCheckedAt: null,
+              hostCompatibility: "local_only",
+              errorMessage: "OAuth session expired",
+            },
+          },
+        ],
+      },
+      {
+        ...client,
+        getSetupStatus: async () => ({ ...status, checks: okChecks }),
+      },
+    );
+    const picker = await openPicker(trigger);
+    expect(within(picker).getByText("OAuth session expired")).toBeTruthy();
+    const shortcut = within(picker).getByTestId("model-picker-connect-shortcut");
+    expect(shortcut.textContent).toContain("Reconnect account");
+    fireEvent.click(shortcut);
+    await waitFor(() => expect(screen.queryByTestId("model-picker")).toBeNull());
+  });
+
+  it("shows an inline connect shortcut when no providers are available", async () => {
+    const { trigger } = await setup({
+      initial: null,
+      providers: [],
+    });
+    const picker = await openPicker(trigger);
+    const shortcut = within(picker).getByTestId("model-picker-connect-shortcut");
+    expect(shortcut.textContent).toContain("Connect provider");
+    fireEvent.click(shortcut);
+    await waitFor(() => expect(screen.queryByTestId("model-picker")).toBeNull());
+  });
+});

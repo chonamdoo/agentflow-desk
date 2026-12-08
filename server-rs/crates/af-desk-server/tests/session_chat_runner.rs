@@ -1910,7 +1910,7 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
         .find(|p| p["id"] == "agy")
         .expect("agy provider in snapshot");
     assert_eq!(agy_entry["displayName"], "Antigravity");
-    assert_eq!(agy_entry["capabilities"]["reasoningEffort"], false);
+    assert_eq!(agy_entry["capabilities"]["reasoningEffort"], true);
     assert_eq!(agy_entry["capabilities"]["discoveryStatus"], "live");
     assert_eq!(agy_entry["models"].as_array().expect("agy models").len(), 1);
     assert_eq!(agy_entry["models"][0]["id"], "gemini-4-neon-high");

@@ -957,11 +957,14 @@ mod tests {
 
         let cache = SetupStatusCache::default();
         cache.configure_for_test(
-            Some(SetupProbeEnv::for_isolated_path(
-                bin_dir,
-                home_dir,
-                Duration::from_secs(2),
-            )),
+            Some(
+                SetupProbeEnv::for_isolated_path(
+                    bin_dir.clone(),
+                    home_dir.clone(),
+                    Duration::from_secs(2),
+                )
+                .with_class_b_off(true),
+            ),
             Some(Duration::from_secs(60)),
         );
 
@@ -988,6 +991,22 @@ mod tests {
         let refreshed = cache.get_status(&root, false, true).await;
         assert!(!agy_marker.exists());
         assert!(refreshed.ready);
+
+        write_fake_bin(
+            &bin_dir,
+            "agy",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.5.25'; exit 0; fi\nif [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then echo '{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[]}}}'; exit 0; fi\nexit 1\n",
+        );
+        let default_env =
+            SetupProbeEnv::for_isolated_path(bin_dir, home_dir, Duration::from_secs(2))
+                .with_class_b_off(false);
+        assert!(default_env.agy_usage_probe_enabled);
+        cache.configure_for_test(Some(default_env), Some(Duration::from_secs(60)));
+        let probed = cache.get_status(&root, false, true).await;
+        let probed_agy = probed.checks.iter().find(|c| c.id == "agy").expect("agy");
+        assert_eq!(probed_agy.state, "ok");
+        assert_eq!(probed_agy.logged_in, Some(true));
+        assert!(!probed_agy.login_deferred_to_session);
 
         let _ = fs::remove_dir_all(&root);
     }

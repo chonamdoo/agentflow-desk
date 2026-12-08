@@ -171,7 +171,7 @@ Jediah Katz 발표 정리(HTML `459–479`, `515–541`, `587–613`, `620–729
 
 1. **거짓말하는 테스트(Lying Tests) 차단 원칙:**
    - 기존 통합 테스트 ~98%(~700건)를 통과하고도 실트래픽 일치율이 ~24%에 그쳤던 원인(코드와 함께 테스트를 이식하며 assertion 100건 이상이 약화됨 + 옵션 조합 폭발)을 차단한다.
-   - [`AGENTS.md §3`](../../../AGENTS.md) 및 [`test-tamper-gate.ts`](../../../app/apps/server/src/security/test-tamper-gate.ts)에 따라 기존 테스트의 assertion 완화·삭제·`skip`/`xfail`을 금지하며, **코드 수정 전에 기준선 스냅샷을 먼저 실행·박제**해 수정 후 동일 명령 묶음의 회귀 0건을 비교 증명한다.
+   - [`AGENTS.md §3`](../../../AGENTS.md) 및 [`test-tamper-rules.md`](test-tamper-rules.md)에 따라 기존 테스트의 assertion 완화·삭제·`skip`/`xfail`을 금지하며, **코드 수정 전에 기준선 스냅샷을 먼저 실행·박제**해 수정 후 동일 명령 묶음의 회귀 0건을 비교 증명한다.
 2. **모델 출력 리플레이 + 차등 그림자 검증 (Model-Output Replay & Differential Shadow Verification):**
    - LLM 응답의 비결정성으로 인한 diff 노이즈를 제거하기 위해 **입력(프롬프트·`argv`·envelope)과 1회 고정/녹화된 모델 출력 스트림**을 구 경로(`AFDESK_B_OFF=1` 또는 수정 전 코드)와 신 경로(Class B 확장 또는 수정 후 코드)에 동시 재생(replay)한다.
    - 각 경계 단계(`envelope`, `capability-gate`, `shim-report`, `delegation`, UI 판정)의 출력 지문(fingerprint)을 바이트·상태 단위로 대조해, 의도된 변경 지점 외 동작 발산 0건을 증명한다.

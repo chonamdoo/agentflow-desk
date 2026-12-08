@@ -623,7 +623,7 @@ async fn w7c_1a_multi_provider_custom_workflow_claude_agy_codex_e2e() {
                             },
                             "work": {
                                 "provider": "agy",
-                                "model": "gemini-4-neon-high",
+                                "model": "gemini-4-neon",
                                 "effort": "medium"
                             },
                             "review": {
@@ -690,7 +690,7 @@ async fn w7c_1a_multi_provider_custom_workflow_claude_agy_codex_e2e() {
             "low",
             "CLAUDE_PLAN_OK",
         ),
-        ("work", "agy", "gemini-4-neon-high", "medium", "AGY_WORK_OK"),
+        ("work", "agy", "gemini-4-neon", "medium", "AGY_WORK_OK"),
         ("review", "codex", "gpt-5.4", "high", "CODEX_REVIEW_OK"),
     ];
     for (step_id, expected_prov, expected_model, expected_effort, expected_reply) in
