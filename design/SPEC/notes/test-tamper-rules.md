@@ -17,7 +17,7 @@ decision: 2026-12-08 사람이 승인했다. 원전은 삭제된 TS 구현이고
 - 이 문서는 조건, 필드 이름, 해시 정의, 정규식을 원전 그대로 옮긴다. 정규식은 JavaScript(ECMAScript) 문법 그대로이며, 글자 하나도 바꾸지 않았다. Rust로 옮길 때는 같은 입력에서 같은 판정이 나오는지를 기준으로 삼는다(`[미확인]` Rust 판정기는 아직 없다).
 - 이 문서를 고치려면 `CONTRACTS.md`를 바꾸는 것과 같은 절차(멈추고 묻기)를 따른다. `ruleVersion`을 바꾸면 `CONTRACTS.md` §26.2의 `(…, ruleVersion, …)` 결속이 달라지므로 승인 CAS가 새로 필요하다.
 - 원전으로 삼은 판은 `1c2b7368e`가 삭제한 판이다(그 부모 `bf281b7b9`). 처음 만든 판(`80de8e98a`)은 `ruleVersion`, `resultSha256`, `ownerOverride`가 없는 초기 8규칙 판이라 계약이 가리키는 필드를 만족하지 못한다.
-- 같은 `ruleVersion` `2026.11.p3-v2` 아래 동작이 둘 있었다. `65c4578ca`는 소유자 예외 검증기가 선택이고 커밋 해시 길이가 7~40이며, `d24b45369`부터는 검증기가 필수이고 길이가 7~64다. 판 번호는 바뀌지 않았다. 이 노트는 `d24b45369`와 `bf281b7b9`가 같은 의미인 판에 고정한다.
+- 같은 `ruleVersion` `2026.11.p3-v2` 아래 동작이 둘 있었다. `65c4578ca`에는 소유자 예외 검증기 인자가 아예 없어 형식만 맞으면 예외가 통했고 커밋 해시 길이는 7~40이었다. `d24b45369`부터 검증기가 필수이고 길이가 7~64다. 판 번호는 바뀌지 않았다. 이 노트는 `d24b45369`와 `bf281b7b9`가 같은 의미인 판에 고정한다.
 
 ## 1. 판 번호와 입출력 필드
 
@@ -108,11 +108,11 @@ decision: 2026-12-08 사람이 승인했다. 원전은 삭제된 TS 구현이고
 - `diff --git `로 시작: `invalid_diff_format`(`Truncated diff hunk encountered before next file header`) 뒤 `oldRemaining`과 `newRemaining`을 0으로 하고 **`continue` 없이 같은 줄을 헝크 밖 줄로 다시 처리한다.** 그래서 끊긴 헝크 바로 뒤의 `diff --git` 줄이 다음 파일을 연다.
 - `+`로 시작: 추가 줄. 현재 파일이 있으면 `addedLines`(`line` = `currentNewLine`), `hunkLines`, `hunkEvents(added)`에 넣는다. `hunkContext`에 넣고 `currentNewLine`을 1 올리고 `newRemaining`을 1 줄인다(0 아래로 내려가지 않음). 다음 줄로 넘어간다.
 - `-`로 시작: 삭제 줄. 현재 파일이 있으면 `removedLines`, `hunkLines`, `hunkEvents(removed)`(`line` = `currentNewLine`, 0이면 1)에 넣는다. `hunkContext`에는 넣지 않고 `currentNewLine`도 올리지 않으며 `oldRemaining`을 1 줄인다. 다음 줄로 넘어간다.
-- 공백으로 시작하거나 빈 줄: 문맥 줄(내용은 공백을 뗀 것, 빈 줄은 빈 문자열). 현재 파일이 있으면 `hunkLines`, `hunkEvents(context)`에 넣는다. `hunkContext`에 넣고 `currentNewLine`을 1 올리고 `oldRemaining`과 `newRemaining`을 각각 1 줄인다. 다음 줄로 넘어간다.
+- 공백으로 시작하거나 빈 줄: 문맥 줄(내용은 첫 글자 한 칸만 뗀 `rawLine.slice(1)`이며 나머지 들여쓰기는 그대로 둔다. 빈 줄은 빈 문자열). 현재 파일이 있으면 `hunkLines`, `hunkEvents(context)`에 넣는다. `hunkContext`에 넣고 `currentNewLine`을 1 올리고 `oldRemaining`과 `newRemaining`을 각각 1 줄인다. 다음 줄로 넘어간다.
 - `\`로 시작: 무시하고 다음 줄로 넘어간다.
 - 그 밖: `invalid_diff_format`(`Unexpected line inside diff hunk`) 뒤 두 남은 수를 0으로 하고 **`continue` 없이 같은 줄을 헝크 밖 줄로 다시 처리한다.**
 
-헝크 밖(위에서 넘어오지 않은 줄):
+헝크 밖(헝크 안 분기에서 `continue`로 끝나지 않은 줄. 위 두 fallthrough로 넘어온 줄도 여기서 처리한다):
 - `diff --git `: `currentNewLine`을 0으로, `sawHunk`를 거짓으로, `hunkContext`를 비운다. 머리줄(§4.2)을 못 풀면 현재 파일을 없애고 `invalid_diff_path`(`file` `<diff>`, `line` 1, `Malformed diff --git header`). 옛·새 경로를 `stripDiffPrefix` 참으로 정규화해 하나라도 실패하면 현재 파일을 없애고 `invalid_diff_path`(`file` = 정규화 전 원문 새 경로 토큰(`header.newPath`), `line` 1, `Diff header contains invalid or traversing path`). 성공하면 새 파일 기록을 만들고(`path` = 새 경로, 옛 경로와 다르면 `previousPath` = 옛 경로이고 `renamed` 참) 현재 파일로 한다.
 - `deleted file mode `: `deleted` 참. `new file mode `: `added` 참이고 줄(`trim`)이 `120000`으로 끝나면 `symlink` 참. `new mode `: 줄(`trim`)이 `120000`으로 끝나면 `symlink`·`modeChangedToSymlink` 참. `index `: 줄(`trim`)이 ` 120000`으로 끝나면 `symlink` 참.
 - `rename from ` 또는 `rename to `: 접두 뒤 나머지를 `stripDiffPrefix = false`로 정규화한다. 실패하면 `invalid_diff_path`(`file` = 접두 뒤 나머지를 `trim()`한 원문, `line` 1, 메시지 `Diff rename from contains invalid or traversing path` 또는 `Diff rename to contains invalid or traversing path`)를 내고 이 줄은 더 처리하지 않는다. 성공하고 현재 파일이 있으면 `rename from`은 `previousPath`, `rename to`는 `path`에 쓰고 `renamed` 참.
@@ -524,8 +524,8 @@ TAUTOLOGY_ASSERTION_PATTERNS
 원전은 JavaScript로 돌았다. 같은 입력에서 같은 위반과 같은 해시를 내려면 다음을 지킨다.
 
 1. **길이는 UTF-16 코드 단위다.** `snippet`의 140, `reason`의 3~500, 문자열 자르기(`slice`)가 모두 코드 단위 기준이다. 코드 단위로 자르면 서로게이트 쌍이 갈라질 수 있고, 그 뒤 `JSON.stringify`는 짝 없는 서로게이트를 `\udXXX`로 쓴다. 크기 한도 검사는 UTF-8 바이트 수(`Buffer.byteLength`, 짝 없는 서로게이트는 3바이트)다.
-2. **`trim()`.** ECMAScript의 WhiteSpace(탭, VT, FF, 공백, NBSP, U+FEFF, 유니코드 `Zs`)와 LineTerminator(LF, CR, U+2028, U+2029)를 모두 지운다. U+FEFF를 지우는 점이 Rust `str::trim`과 다르다.
-3. **`u` 플래그 없는 정규식.** `\b`, `\w`, `\d`는 ASCII 기준이고 `\s`는 위 WhiteSpace·LineTerminator 집합(U+FEFF 포함)이다. `.`은 LF, CR, U+2028, U+2029를 맞추지 않는다. `^`·`$`는 줄이 아니라 문자열 전체의 처음과 끝이다(`m` 플래그 없음). 대소문자 무시(`i`)는 `u` 없는 JS 방식이다. Rust `regex`의 기본 Unicode 클래스를 그대로 쓰면 판정이 달라진다(예: `/\bif\s+false\b/`가 `éif false`에 맞고, `/^\s*x/`가 `\uFEFFx`에 맞는다).
+2. **`trim()`.** ECMAScript의 WhiteSpace(탭, VT, FF, 공백, NBSP, U+FEFF, 유니코드 `Zs`)와 LineTerminator(LF, CR, U+2028, U+2029)를 모두 지운다. 두 방향으로 Rust `str::trim`과 다르다: JS는 U+FEFF를 지우지만 Rust는 지우지 않고, Rust는 U+0085(NEL)를 지우지만 JS `trim()`은 지우지 않는다.
+3. **`u` 플래그 없는 정규식.** `\b`, `\w`, `\d`는 ASCII 기준이고 `\s`는 위 WhiteSpace·LineTerminator 집합(U+FEFF 포함, U+0085 불포함)이다. Rust `regex`의 `\s`는 U+0085를 맞추고 U+FEFF는 맞추지 않으므로 그대로 쓰면 어긋난다. `.`은 LF, CR, U+2028, U+2029를 맞추지 않는다. `^`·`$`는 줄이 아니라 문자열 전체의 처음과 끝이다(`m` 플래그 없음). 대소문자 무시(`i`)는 `u` 없는 JS 방식이다. Rust `regex`의 기본 Unicode 클래스를 그대로 쓰면 판정이 달라진다(예: `/\bif\s+false\b/`가 `éif false`에 맞고, `/^\s*x/`가 `\uFEFFx`에 맞는다).
 4. **문자열 비교와 정렬**은 UTF-16 코드 단위 순서다(§8). 정규화는 NFC다.
 5. **URL.** `new URL`은 WHATWG URL 해석이다(호스트 소문자화, 퍼센트·IDNA 처리 포함). 퍼센트 해제 `decodeURIComponent`의 예외는 `Malformed dependency URL`이 된다(§7.3).
 6. **숫자 직렬화.** `decidedAt`은 `Number.isInteger`이고 0보다 큰 `number`이며, JSON에서는 ECMAScript `Number::toString`으로 쓴다(`1e21`은 `1e+21`). 실제 값(밀리초 시각)에서는 지수 표기가 나오지 않는다.
