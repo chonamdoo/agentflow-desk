@@ -5,8 +5,8 @@ use std::process::Command;
 
 use crate::Violation;
 use crate::diff::{FileDiff, FileStatus};
-use crate::json::{Json, parse_json};
 use crate::lexer::{Language, lex_source};
+use serde_json::Value;
 
 pub const UNRUN_TESTS_RULE: &str = "unrun-tests-shrink-only";
 pub const UNRUN_TESTS_LIST: &str = "tools/ci-unrun-tests-pending.txt";
@@ -29,7 +29,9 @@ pub struct TestTarget {
     pub manifest: String,
     pub package: String,
     pub kind: TargetKind,
-    pub enabled: bool,
+    pub runnable: bool,
+    pub required_features: Vec<String>,
+    pub features: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +48,9 @@ struct Cover {
     bins: Vec<String>,
     all_tests: bool,
     tests: Vec<String>,
+    no_default_features: bool,
+    all_features: bool,
+    features: Vec<String>,
 }
 
 fn cover_of(tokens: &[String]) -> Cover {
@@ -70,15 +75,17 @@ fn cover_of(tokens: &[String]) -> Cover {
                 targeted = true;
             }
             "--bin" => {
-                if let Some(name) = iter.next() {
-                    cover.bins.push(name.clone());
-                }
+                let Some(name) = iter.next() else {
+                    return Cover::default();
+                };
+                cover.bins.push(name.clone());
                 targeted = true;
             }
             "--test" => {
-                if let Some(name) = iter.next() {
-                    cover.tests.push(name.clone());
-                }
+                let Some(name) = iter.next() else {
+                    return Cover::default();
+                };
+                cover.tests.push(name.clone());
                 targeted = true;
             }
             "--tests" | "--all-targets" => {
@@ -87,7 +94,28 @@ fn cover_of(tokens: &[String]) -> Cover {
                 cover.all_tests = true;
                 targeted = true;
             }
-            _ => {}
+            "--doc" | "--examples" | "--benches" => targeted = true,
+            "--example" | "--bench" => {
+                if iter.next().is_none() {
+                    return Cover::default();
+                }
+                targeted = true;
+            }
+            "--features" | "-F" => {
+                let Some(list) = iter.next() else {
+                    return Cover::default();
+                };
+                cover.features.extend(
+                    list.split([',', ' '])
+                        .filter(|f| !f.is_empty())
+                        .map(str::to_string),
+                );
+            }
+            "--no-default-features" => cover.no_default_features = true,
+            "--all-features" => cover.all_features = true,
+            "--locked" | "--offline" | "--frozen" | "--release" | "--quiet" | "-q"
+            | "--no-fail-fast" => {}
+            _ => return Cover::default(),
         }
     }
     if !targeted {
@@ -96,6 +124,37 @@ fn cover_of(tokens: &[String]) -> Cover {
         cover.all_tests = true;
     }
     cover
+}
+
+fn feature_closure(map: &BTreeMap<String, Vec<String>>, seeds: Vec<String>) -> BTreeSet<String> {
+    let mut enabled = BTreeSet::new();
+    let mut pending = seeds;
+    while let Some(name) = pending.pop() {
+        if !enabled.insert(name.clone()) {
+            continue;
+        }
+        for entry in map.get(&name).into_iter().flatten() {
+            if !entry.contains('/') && !entry.starts_with("dep:") {
+                pending.push(entry.clone());
+            }
+        }
+    }
+    enabled
+}
+
+fn features_enabled(cover: &Cover, target: &TestTarget) -> bool {
+    if cover.all_features {
+        return true;
+    }
+    let mut seeds = cover.features.clone();
+    if !cover.no_default_features {
+        seeds.push("default".to_string());
+    }
+    let enabled = feature_closure(&target.features, seeds);
+    target
+        .required_features
+        .iter()
+        .all(|feature| enabled.contains(feature))
 }
 
 pub fn parse_ci_runs(ssot: &str) -> (Vec<CiRun>, Vec<String>) {
@@ -131,17 +190,18 @@ pub fn parse_ci_runs(ssot: &str) -> (Vec<CiRun>, Vec<String>) {
 }
 
 pub fn target_is_run(runs: &[CiRun], target: &TestTarget) -> bool {
-    target.enabled
+    target.runnable
         && runs
             .iter()
             .filter(|run| run.manifest == target.manifest && run.package == target.package)
             .any(|run| {
                 let cover = cover_of(&run.tokens);
-                match &target.kind {
+                let selected = match &target.kind {
                     TargetKind::Lib => cover.lib,
                     TargetKind::Bin(name) => cover.all_bins || cover.bins.contains(name),
                     TargetKind::Integration(name) => cover.all_tests || cover.tests.contains(name),
-                }
+                };
+                selected && features_enabled(&cover, target)
             })
 }
 
@@ -177,40 +237,120 @@ fn script_violation(message: String) -> Violation {
 }
 
 struct NewTargets {
-    files: BTreeSet<String>,
+    exact: BTreeSet<String>,
     prefixes: Vec<String>,
+}
+
+fn is_autodiscovered_test_path(crate_dir: &str, id: &str) -> bool {
+    let Some(rest) = id
+        .strip_prefix(crate_dir)
+        .and_then(|r| r.strip_prefix("/tests/"))
+    else {
+        return false;
+    };
+    match rest.split('/').collect::<Vec<_>>().as_slice() {
+        [file] => file.ends_with(".rs"),
+        [_, "main.rs"] => true,
+        _ => false,
+    }
+}
+
+fn quoted_value(text: &str, key: &str) -> Option<String> {
+    let rest = text
+        .trim()
+        .strip_prefix(key)?
+        .trim_start()
+        .strip_prefix('=')?;
+    let rest = rest.trim().strip_prefix('"')?;
+    Some(rest.split('"').next()?.to_string())
+}
+
+fn new_test_entries(crate_dir: &str, file_diff: &FileDiff) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut open = false;
+    let mut name: Option<String> = None;
+    let mut path: Option<String> = None;
+    let flush = |name: &mut Option<String>, path: &mut Option<String>, ids: &mut Vec<String>| {
+        let id = match (path.take(), name.take()) {
+            (Some(path), _) => Some(format!("{crate_dir}/{}", path.trim_start_matches("./"))),
+            (None, Some(name)) => Some(format!("{crate_dir}/tests/{name}.rs")),
+            (None, None) => None,
+        };
+        ids.extend(id);
+    };
+    for (_, text) in file_diff.added_lines() {
+        let trimmed = text.trim();
+        if trimmed.starts_with('[') {
+            if open {
+                flush(&mut name, &mut path, &mut ids);
+            }
+            open = trimmed == "[[test]]";
+            continue;
+        }
+        if !open {
+            continue;
+        }
+        if let Some(value) = quoted_value(trimmed, "name") {
+            name = Some(value);
+        } else if let Some(value) = quoted_value(trimmed, "path") {
+            path = Some(value);
+        }
+    }
+    if open {
+        flush(&mut name, &mut path, &mut ids);
+    }
+    ids.retain(|id| !is_autodiscovered_test_path(crate_dir, id));
+    ids
 }
 
 impl NewTargets {
     fn from_diffs(file_diffs: &[FileDiff]) -> Self {
-        let mut files = BTreeSet::new();
+        let mut exact = BTreeSet::new();
         let mut prefixes = Vec::new();
         for file_diff in file_diffs {
             let Some(path) = file_diff.new_path.as_deref() else {
                 continue;
             };
-            if file_diff.status == FileStatus::Added {
-                files.insert(path.to_string());
+            let added = file_diff.status == FileStatus::Added;
+            if added {
+                exact.insert(path.to_string());
             }
-            let Some(crate_dir) = path.strip_suffix("/Cargo.toml") else {
+            if let Some(crate_dir) = path.strip_suffix("/Cargo.toml") {
+                if added {
+                    prefixes.push(format!("{crate_dir}#"));
+                    prefixes.push(format!("{crate_dir}/"));
+                } else {
+                    exact.extend(new_test_entries(crate_dir, file_diff));
+                }
+                continue;
+            }
+            let Some((crate_dir, in_src)) = path.split_once("/src/") else {
                 continue;
             };
-            if file_diff.status == FileStatus::Added {
-                prefixes.push(format!("{crate_dir}#"));
-                prefixes.push(format!("{crate_dir}/"));
-            } else if file_diff
+            if !path.ends_with(".rs") {
+                continue;
+            }
+            let is_bin = in_src == "main.rs" || in_src.starts_with("bin/");
+            if added && is_bin {
+                prefixes.push(format!("{crate_dir}#bin:"));
+            }
+            if file_diff
                 .added_lines()
                 .iter()
-                .any(|(_, text)| text.trim() == "[[test]]")
+                .any(|(_, text)| has_test_marker(text))
             {
-                prefixes.push(format!("{crate_dir}/"));
+                if is_bin {
+                    prefixes.push(format!("{crate_dir}#bin:"));
+                } else {
+                    exact.insert(format!("{crate_dir}#lib"));
+                }
             }
         }
-        Self { files, prefixes }
+        Self { exact, prefixes }
     }
 
     fn admits(&self, id: &str) -> bool {
-        self.files.contains(id)
+        self.exact.contains(id)
             || self
                 .prefixes
                 .iter()
@@ -420,26 +560,33 @@ struct MetaTarget {
     kinds: Vec<String>,
     src_path: PathBuf,
     required_features: Vec<String>,
+    harness_test: bool,
 }
 
-fn enabled_default_features(package: &Json) -> BTreeSet<String> {
-    let features = package.get("features");
-    let mut enabled = BTreeSet::new();
-    let mut pending = vec!["default".to_string()];
-    while let Some(name) = pending.pop() {
-        if !enabled.insert(name.clone()) {
-            continue;
-        }
-        let Some(entries) = features.and_then(|f| f.get(&name)) else {
-            continue;
-        };
-        for entry in entries.as_array().iter().filter_map(Json::as_str) {
-            if !entry.contains('/') && !entry.starts_with("dep:") {
-                pending.push(entry.to_string());
-            }
-        }
-    }
-    enabled
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn feature_map(package: &Value) -> BTreeMap<String, Vec<String>> {
+    package
+        .get("features")
+        .and_then(Value::as_object)
+        .map(|features| {
+            features
+                .iter()
+                .map(|(name, entries)| (name.clone(), string_list(Some(entries))))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn relative_id(repo_root: &Path, path: &Path) -> String {
@@ -451,16 +598,20 @@ fn relative_id(repo_root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
+fn is_lib_kind(kind: &str) -> bool {
+    matches!(kind, "lib" | "rlib" | "dylib" | "cdylib" | "staticlib")
+}
+
 fn collect_package_targets(
     repo_root: &Path,
     manifest: &str,
-    package: &Json,
+    package: &Value,
     targets: &mut BTreeMap<String, TestTarget>,
 ) {
-    let Some(package_name) = package.get("name").and_then(Json::as_str) else {
+    let Some(package_name) = package.get("name").and_then(Value::as_str) else {
         return;
     };
-    let Some(manifest_path) = package.get("manifest_path").and_then(Json::as_str) else {
+    let Some(manifest_path) = package.get("manifest_path").and_then(Value::as_str) else {
         return;
     };
     let crate_dir_path = Path::new(manifest_path)
@@ -468,33 +619,20 @@ fn collect_package_targets(
         .map(Path::to_path_buf)
         .unwrap_or_default();
     let crate_dir = relative_id(repo_root, &crate_dir_path);
-    let default_features = enabled_default_features(package);
+    let features = feature_map(package);
     let meta: Vec<MetaTarget> = package
         .get("targets")
-        .map(|t| t.as_array())
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
         .unwrap_or(&[])
         .iter()
         .filter_map(|target| {
             Some(MetaTarget {
                 name: target.get("name")?.as_str()?.to_string(),
-                kinds: target
-                    .get("kind")?
-                    .as_array()
-                    .iter()
-                    .filter_map(Json::as_str)
-                    .map(str::to_string)
-                    .collect(),
+                kinds: string_list(target.get("kind")),
                 src_path: PathBuf::from(target.get("src_path")?.as_str()?),
-                required_features: target
-                    .get("required-features")
-                    .map(|f| {
-                        f.as_array()
-                            .iter()
-                            .filter_map(Json::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                required_features: string_list(target.get("required-features")),
+                harness_test: target.get("test").and_then(Value::as_bool).unwrap_or(true),
             })
         })
         .collect();
@@ -504,27 +642,11 @@ fn collect_package_targets(
         .filter(|t| t.kinds.iter().any(|k| k == "bin"))
         .map(|t| t.src_path.as_path())
         .collect();
-    let has_lib = meta.iter().any(|t| {
-        t.kinds.iter().any(|k| {
-            matches!(
-                k.as_str(),
-                "lib" | "rlib" | "dylib" | "cdylib" | "staticlib"
-            )
-        })
-    });
+    let has_lib = meta.iter().any(|t| t.kinds.iter().any(|k| is_lib_kind(k)));
 
     for target in &meta {
-        let enabled = target
-            .required_features
-            .iter()
-            .all(|feature| default_features.contains(feature));
         let is_bin = target.kinds.iter().any(|k| k == "bin");
-        let is_lib = target.kinds.iter().any(|k| {
-            matches!(
-                k.as_str(),
-                "lib" | "rlib" | "dylib" | "cdylib" | "staticlib"
-            )
-        });
+        let is_lib = target.kinds.iter().any(|k| is_lib_kind(k));
         let is_test = target.kinds.iter().any(|k| k == "test");
         let src_dir = target.src_path.parent().map(Path::to_path_buf);
         let (id, kind) = if is_test {
@@ -557,10 +679,8 @@ fn collect_package_targets(
                     },
                     &mut files,
                 );
-                files.push(target.src_path.clone());
-            } else {
-                files.push(target.src_path.clone());
             }
+            files.push(target.src_path.clone());
             if !any_file_has_test_marker(&files) {
                 continue;
             }
@@ -577,13 +697,15 @@ fn collect_package_targets(
                 manifest: manifest.to_string(),
                 package: package_name.to_string(),
                 kind,
-                enabled,
+                runnable: target.harness_test,
+                required_features: target.required_features.clone(),
+                features: features.clone(),
             },
         );
     }
 }
 
-fn cargo_metadata(repo_root: &Path, manifest: &str) -> Result<Json, String> {
+fn cargo_metadata(repo_root: &Path, manifest: &str) -> Result<Value, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
         .args([
@@ -605,7 +727,7 @@ fn cargo_metadata(repo_root: &Path, manifest: &str) -> Result<Json, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    parse_json(&String::from_utf8_lossy(&output.stdout))
+    serde_json::from_slice(&output.stdout)
         .map_err(|err| format!("cargo metadata output for {manifest} is not valid JSON: {err}"))
 }
 
@@ -625,10 +747,11 @@ pub fn enumerate_test_targets(repo_root: &Path) -> Result<BTreeMap<String, TestT
         let metadata = cargo_metadata(repo_root, manifest)?;
         for package in metadata
             .get("packages")
-            .map(|p| p.as_array())
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
             .unwrap_or(&[])
         {
-            let name = package.get("name").and_then(Json::as_str).unwrap_or("");
+            let name = package.get("name").and_then(Value::as_str).unwrap_or("");
             if only.is_some_and(|names| !names.contains(&name)) {
                 continue;
             }
@@ -733,7 +856,9 @@ mod tests {
             manifest: "server-rs/Cargo.toml".to_string(),
             package: "af-x".to_string(),
             kind,
-            enabled: true,
+            runnable: true,
+            required_features: Vec::new(),
+            features: BTreeMap::new(),
         }
     }
 
@@ -838,13 +963,71 @@ mod tests {
         assert!(hits.is_empty());
     }
 
+    fn gated(name: &str) -> (String, TestTarget) {
+        let (id, mut gated) = integration(name);
+        gated.required_features = vec!["gated".to_string()];
+        gated.features = BTreeMap::from([
+            ("default".to_string(), vec![]),
+            ("gated".to_string(), vec![]),
+        ]);
+        (id, gated)
+    }
+
     #[test]
     fn a_target_whose_required_features_are_off_is_not_run() {
-        let (id, mut gated) = integration("alpha");
-        gated.enabled = false;
-        let hits = state_hits(vec![(id, gated)], &[run(&[])], Some(""));
+        let hits = state_hits(vec![gated("alpha")], &[run(&[])], Some(""));
         assert_eq!(hits.len(), 1);
         assert!(hits[0].message.contains("neither run by a CI stage"));
+    }
+
+    #[test]
+    fn stage_feature_flags_turn_required_features_on_or_off() {
+        let (_, target) = gated("alpha");
+        assert!(target_is_run(&[run(&["--features", "gated"])], &target));
+        assert!(target_is_run(&[run(&["--all-features"])], &target));
+        assert!(!target_is_run(&[run(&["--no-default-features"])], &target));
+        let (_, mut default_on) = gated("alpha");
+        default_on
+            .features
+            .insert("default".to_string(), vec!["gated".to_string()]);
+        assert!(target_is_run(&[run(&[])], &default_on));
+        assert!(!target_is_run(
+            &[run(&["--no-default-features"])],
+            &default_on
+        ));
+    }
+
+    #[test]
+    fn a_target_cargo_does_not_run_is_not_run() {
+        let (id, mut skipped) = integration("alpha");
+        skipped.runnable = false;
+        let hits = state_hits(vec![(id, skipped)], &[run(&[])], Some(""));
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn unrecognized_or_narrowing_tokens_cover_nothing() {
+        let alpha = target(TargetKind::Integration("alpha".to_string()));
+        let unit_lib = target(TargetKind::Lib);
+        for tokens in [
+            vec!["--no-run"],
+            vec!["--unknown-flag"],
+            vec!["alpha"],
+            vec!["--test=alpha"],
+            vec!["--lib", "--package=af-x"],
+            vec!["--test"],
+            vec!["--doc"],
+            vec!["--examples"],
+            vec!["--benches"],
+            vec!["--example", "demo"],
+        ] {
+            assert!(!target_is_run(&[run(&tokens)], &alpha), "{tokens:?}");
+            assert!(!target_is_run(&[run(&tokens)], &unit_lib), "{tokens:?}");
+        }
+        assert!(target_is_run(
+            &[run(&["--locked", "--no-fail-fast", "--tests"])],
+            &alpha
+        ));
     }
 
     #[test]
@@ -949,14 +1132,51 @@ mod tests {
         assert_eq!(diff_hits(&(added_file_diff(&new_test) + &other)), vec![2]);
     }
 
-    #[test]
-    fn listing_a_target_of_a_new_test_section_is_allowed() {
+    fn cargo_diff(body: &str) -> String {
         let manifest = format!("{CRATE}/Cargo.toml");
-        let section = format!(
-            "diff --git a/{manifest} b/{manifest}\nindex 1111111..2222222 100644\n--- a/{manifest}\n+++ b/{manifest}\n@@ -1,1 +1,3 @@\n a\n+[[test]]\n+name = \"old\"\n"
+        format!(
+            "diff --git a/{manifest} b/{manifest}\nindex 1111111..2222222 100644\n--- a/{manifest}\n+++ b/{manifest}\n{body}"
+        )
+    }
+
+    #[test]
+    fn gating_an_existing_test_behind_a_test_section_and_listing_it_fails() {
+        let gating = cargo_diff(
+            "@@ -1,1 +1,5 @@\n a\n+[[test]]\n+name = \"old\"\n+required-features = [\"gated\"]\n",
         );
         let list = modified_diff("@@ -1,1 +1,2 @@\n a.rs\n+server-rs/crates/af-x/tests/old.rs\n");
-        assert!(diff_hits(&(section + &list)).is_empty());
+        assert_eq!(diff_hits(&(gating + &list)), vec![2]);
+    }
+
+    #[test]
+    fn listing_the_exact_target_of_a_new_custom_path_test_section_is_allowed() {
+        let section = cargo_diff(
+            "@@ -1,1 +1,4 @@\n a\n+[[test]]\n+name = \"custom\"\n+path = \"checks/custom.rs\"\n",
+        );
+        let list = modified_diff(&format!(
+            "@@ -1,1 +1,3 @@\n a.rs\n+{CRATE}/checks/custom.rs\n+{CRATE}/tests/other.rs\n"
+        ));
+        assert_eq!(diff_hits(&(section + &list)), vec![3]);
+    }
+
+    #[test]
+    fn listing_a_unit_target_the_same_diff_introduces_is_allowed() {
+        let lib_edit = format!(
+            "diff --git a/{CRATE}/src/lib.rs b/{CRATE}/src/lib.rs\nindex 1111111..2222222 100644\n--- a/{CRATE}/src/lib.rs\n+++ b/{CRATE}/src/lib.rs\n@@ -1,1 +1,3 @@\n pub fn x() {{}}\n+#[test]\n+fn t() {{}}\n"
+        );
+        let list = modified_diff(&format!("@@ -1,1 +1,2 @@\n a.rs\n+{CRATE}#lib\n"));
+        assert!(diff_hits(&(lib_edit.clone() + &list)).is_empty());
+        let other = modified_diff(&format!("@@ -1,1 +1,2 @@\n a.rs\n+{CRATE}#bin:tool\n"));
+        assert_eq!(diff_hits(&(lib_edit + &other)), vec![2]);
+        let new_bin = added_file_diff(&format!("{CRATE}/src/bin/tool.rs"));
+        assert!(diff_hits(&(new_bin + &other)).is_empty());
+    }
+
+    #[test]
+    fn listing_the_unit_target_of_a_new_crate_is_allowed() {
+        let manifest = added_file_diff(&format!("{CRATE}/Cargo.toml"));
+        let list = modified_diff(&format!("@@ -1,1 +1,2 @@\n a.rs\n+{CRATE}#lib\n"));
+        assert!(diff_hits(&(manifest + &list)).is_empty());
     }
 
     #[test]

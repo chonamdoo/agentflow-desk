@@ -3,7 +3,6 @@
 pub mod comments;
 pub mod design_values;
 pub mod diff;
-pub mod json;
 pub mod lexer;
 pub mod manifests;
 pub mod rejection_pairing;

@@ -25,7 +25,7 @@ impl TempRepo {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp dir");
         let repo = Self(path);
-        repo.git(&["init", "-q"]);
+        repo.git(&["init", "-q", "-b", "main"]);
         repo.git(&["config", "user.email", "t@example.com"]);
         repo.git(&["config", "user.name", "t"]);
         repo.write(
@@ -46,6 +46,8 @@ impl TempRepo {
             "#!/bin/sh\necho 'TEST|server-rs/Cargo.toml|af-x|flags:--test+alpha'\n",
         );
         repo.write(LIST, "");
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-q", "-m", "base"]);
         repo
     }
 
@@ -250,4 +252,16 @@ fn pathdiff(target: &Path, base: &Path) -> PathBuf {
         out.push(component);
     }
     out
+}
+
+#[test]
+fn a_test_target_with_test_false_in_the_manifest_must_be_listed() {
+    let repo = TempRepo::new();
+    repo.write(
+        "server-rs/crates/af-x/Cargo.toml",
+        "[package]\nname = \"af-x\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[test]]\nname = \"alpha\"\ntest = false\n",
+    );
+    let hits = repo.pending_zero();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits[0].message.contains("tests/alpha.rs"));
 }
