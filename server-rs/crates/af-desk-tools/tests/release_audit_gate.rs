@@ -223,7 +223,7 @@ fn live_workspace_release_audit_passes_pre_and_release_with_zero_pending() {
     assert!(pre.g3_ok);
     assert!(pre.g4_ok);
     assert_eq!(pre.executed_journey_tests, 2);
-    assert_eq!(pre.capability_gated_count, 5);
+    assert_eq!(pre.capability_gated_count, 0);
     assert_eq!(pre.g1_pending_count, Some(0));
     assert_eq!(pre.g2_pending_count, 0);
     assert_eq!(pre.g3_pending_count, 0);

@@ -42,9 +42,8 @@ const EXCUSES: &str = "do not remove|don't remove|too risky|fine for now|tempora
 const NARRATING: &str = "increment|decrement|return the result|return result|return the value|return value|loop over|loop through|check if|import |helper function|end of ";
 const CODE_KW: &str =
     "const|let|var|return|import|export|function|class|if|for|while|switch|try|catch|await";
-const ALLOWED_FILES: &str = "apps/server/src/af/invoke.ts|scripts/lint-af-boundaries.mjs";
-const AF_OWNED: &str =
-    "apps/server/src/routes/body-limit.ts|scripts/desk-metrics.mjs|scripts/lint-af-boundaries.mjs";
+const ALLOWED_FILES: &str = "apps/server/src/af/invoke.ts";
+const AF_OWNED: &str = "apps/server/src/routes/body-limit.ts|scripts/desk-metrics.mjs";
 
 struct Ctx<'a> {
     rel: &'a str,
