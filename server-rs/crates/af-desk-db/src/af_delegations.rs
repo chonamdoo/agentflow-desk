@@ -77,7 +77,7 @@ pub struct UpdateAfDelegationStatusInput {
 }
 
 pub fn af_delegate_payload_sha256(repo_id: &str, raw_task: &str) -> String {
-    let tuple = json!([repo_id, raw_task, ""]);
+    let tuple = json!([repo_id.trim(), raw_task, ""]);
     sha256_lower_hex(tuple.to_string().as_bytes())
 }
 
@@ -756,6 +756,103 @@ mod tests {
             .expect("list delegations");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].delegation_id, created.delegation_id);
+    }
+
+    #[test]
+    fn delegation_approval_consumption_requires_every_binding_value() {
+        let db =
+            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        db.create_bot(&json!({
+            "botId": "bot-bind",
+            "slug": "bot-bind",
+            "displayName": "Bind",
+            "kind": "specialist",
+            "role": "coding"
+        }))
+        .expect("create bot");
+        let payload = af_delegate_payload_sha256("proj-bind", "task");
+        let created = db
+            .create_bot_approval_bound(crate::write_bots::CreateBotApprovalBoundInput {
+                bot_id: "bot-bind",
+                run_id: "run-bind",
+                action_id: "step-bind",
+                action_class: "af_delegate",
+                reversible: false,
+                tainted: false,
+                payload_sha256: &payload,
+                ttl_sec: 600,
+                channel: None,
+            })
+            .expect("create approval");
+        let approval_id = created["approvalId"].as_str().expect("id").to_string();
+        let epoch = created["policyEpoch"].as_i64().expect("epoch");
+        db.approve_bot_approval_only("bot-bind", &approval_id, "local-human")
+            .expect("approve");
+        let attempt =
+            |run: Option<&str>, step: Option<&str>, sha: Option<&str>, ep: Option<i64>| {
+                db.with_conn(|conn| {
+                    crate::write::with_write_tx(conn, |tx| {
+                        DeskDb::consume_bot_approval_on_tx(
+                            tx,
+                            &ConsumeBotApprovalInput {
+                                bot_id: "bot-bind",
+                                approval_id: &approval_id,
+                                decision: "approve",
+                                run_id: run,
+                                step_id: step,
+                                expected_payload_sha256: sha,
+                                expected_policy_epoch: ep,
+                                channel: None,
+                                actor: "local-human",
+                            },
+                            None,
+                            true,
+                        )
+                    })
+                })
+            };
+        for (run, step, sha, ep) in [
+            (None, Some("step-bind"), Some(payload.as_str()), Some(epoch)),
+            (Some("run-bind"), None, Some(payload.as_str()), Some(epoch)),
+            (Some("run-bind"), Some("step-bind"), None, Some(epoch)),
+            (
+                Some("run-bind"),
+                Some("step-bind"),
+                Some(payload.as_str()),
+                None,
+            ),
+        ] {
+            let err = attempt(run, step, sha, ep).expect_err("incomplete binding");
+            assert!(
+                matches!(
+                    err,
+                    DbError::InvalidInput {
+                        code: "approval_binding_incomplete",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+        }
+        let status: String = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                    [&approval_id],
+                    |r| r.get(0),
+                )
+                .map_err(DbError::from)
+            })
+            .expect("status");
+        assert_eq!(status, "approved");
+        attempt(
+            Some("run-bind"),
+            Some("step-bind"),
+            Some(payload.as_str()),
+            Some(epoch),
+        )
+        .expect("complete binding")
+        .expect("consumed");
     }
 
     #[test]

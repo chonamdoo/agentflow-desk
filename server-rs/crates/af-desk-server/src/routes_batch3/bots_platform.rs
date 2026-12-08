@@ -2093,13 +2093,13 @@ async fn handle_room_delegate_af(
             "Cannot delegate af run from an archived room",
         );
     }
-    let task_raw = body
+    let raw_task = body
         .get("task")
         .or_else(|| body.get("prompt"))
         .or_else(|| body.get("message"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.trim().is_empty());
+    let task_raw = raw_task.map(str::trim);
     let Some(task_str) = task_raw else {
         return ctx.err(
             StatusCode::BAD_REQUEST,
@@ -2257,7 +2257,7 @@ async fn handle_room_delegate_af(
         body,
         ctx.actor,
         resolved_project.as_ref().map_or("", |p| p.id.as_str()),
-        task_str,
+        raw_task.unwrap_or_default(),
     ) {
         Ok(binding) => binding,
         Err(msg) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_request", msg),
@@ -3381,7 +3381,38 @@ async fn handle_room_card_commit(
                         .and_then(Value::as_str)
                         .map(ToString::to_string)
                 })
+                .unwrap_or_default();
+            if origin_bot_id.is_empty() {
+                return ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "bot_id_required",
+                    "A card delegation needs a target bot to evaluate the delegation policy",
+                );
+            }
+            let policy_bot_id = origin_bot_id.clone();
+            let policy_repo = resolved_project
+                .as_ref()
+                .map(|p| p.id.clone())
                 .unwrap_or_else(|| format!("room:{room_id}"));
+            let policy_check = run_db(ctx.db, move |db| {
+                let bot = db.get_bot(&policy_bot_id)?;
+                let canonical_bot_id = bot["botId"].as_str().unwrap_or(&policy_bot_id).to_string();
+                let decision = db.evaluate_af_delegation_policy(
+                    &canonical_bot_id,
+                    &policy_repo,
+                    room_tainted,
+                    None,
+                )?;
+                Ok((canonical_bot_id, decision))
+            })
+            .await;
+            let (policy_bot, decision) = match policy_check {
+                Ok(res) => res,
+                Err(err) => return db_error_response(err, &b1),
+            };
+            if decision.effect == DecisionEffect::Deny {
+                return delegation_policy_denied(ctx, &policy_bot, &decision.reason_code);
+            }
             let project_ref = resolved_project
                 .as_ref()
                 .map(|p| p.id.as_str())
@@ -4711,13 +4742,13 @@ async fn handle_bot_subroute(
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         let canonical_bot_id = bot["botId"].as_str().unwrap_or(&bot_id).to_string();
-        let task_raw = body
+        let raw_task = body
             .get("task")
             .or_else(|| body.get("prompt"))
             .or_else(|| body.get("message"))
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.trim().is_empty());
+        let task_raw = raw_task.map(str::trim);
         let Some(task_str) = task_raw else {
             return Some(ctx.err(
                 StatusCode::BAD_REQUEST,
@@ -4801,7 +4832,7 @@ async fn handle_bot_subroute(
             &body,
             ctx.actor,
             resolved_project.as_ref().map_or("", |p| p.id.as_str()),
-            task_str,
+            raw_task.unwrap_or_default(),
         ) {
             Ok(binding) => binding,
             Err(msg) => {

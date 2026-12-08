@@ -3070,3 +3070,176 @@ async fn bot_delegate_route_enforces_policy_and_approval_binding() {
 async fn room_delegate_route_enforces_policy_and_approval_binding() {
     assert_delegate_route_enforces_policy_and_approval(HttpRoute { bot_path: false }).await;
 }
+
+async fn assert_route_hashes_the_task_exactly_as_sent(route: HttpRoute) {
+    let rig = HttpRig::new().await;
+    let task = "  Implement exactly\n\tas typed  \n";
+    let (st, created) = rig
+        .fixture
+        .request(
+            Method::POST,
+            "/api/bots/bot-ask/approvals",
+            json!({
+                "runId": "run-raw",
+                "stepId": "step-raw",
+                "actionClass": "af_delegate",
+                "repoId": "proj-http",
+                "task": task
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let approval_id = created["approvalId"]
+        .as_str()
+        .expect("approvalId")
+        .to_string();
+    let (st, approved) = rig
+        .fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/bot-ask/approvals/{approval_id}/approve"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+
+    let (st, ok) = rig
+        .post(
+            &route,
+            "bot-ask",
+            with_binding(
+                delegate_body("proj-http", task),
+                &(
+                    approval_id.clone(),
+                    created["policyEpoch"].as_i64().expect("epoch"),
+                ),
+                "run-raw",
+                "step-raw",
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ok}");
+    assert_eq!(ok["delegated"], true, "{ok}");
+    assert_eq!(rig.approval_status(&approval_id), "consumed");
+}
+
+#[tokio::test]
+async fn bot_delegate_route_hashes_the_untrimmed_task() {
+    assert_route_hashes_the_task_exactly_as_sent(HttpRoute { bot_path: true }).await;
+}
+
+#[tokio::test]
+async fn room_delegate_route_hashes_the_untrimmed_task() {
+    assert_route_hashes_the_task_exactly_as_sent(HttpRoute { bot_path: false }).await;
+}
+
+impl HttpRig {
+    fn card(&self, room_id: &str, bot_id: Option<&str>) -> String {
+        let card = self
+            .db
+            .create_p4_room_action_proposal_card(
+                room_id,
+                None,
+                bot_id,
+                &RoomActionProposalInsert {
+                    reason: "card gate".to_string(),
+                    prompt: Some("Implement through the card".to_string()),
+                    options_json: r#"[{"optionId":"opt-1","actionKind":"start_coding_new_branch","label":"go"}]"#.to_string(),
+                    evidence_json: None,
+                    expires_at: Some(af_desk_db::write::now_millis() + 60_000),
+                },
+            )
+            .expect("create card");
+        card["cardId"].as_str().expect("card id").to_string()
+    }
+
+    async fn commit(
+        &self,
+        room_id: &str,
+        card_id: &str,
+        bot_id: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut params = json!({
+            "projectId": "proj-http",
+            "branchName": "feat/card-gate",
+            "task": "Implement through the card"
+        });
+        if let Some(bot_id) = bot_id {
+            params["botId"] = json!(bot_id);
+        }
+        self.fixture
+            .request(
+                Method::POST,
+                &format!("/api/bots/rooms/{room_id}/cards/{card_id}/commit"),
+                json!({ "actionKind": "start_coding_new_branch", "params": params }),
+            )
+            .await
+    }
+}
+
+#[tokio::test]
+async fn card_commit_evaluates_the_delegation_policy_of_the_target_bot() {
+    let rig = HttpRig::new().await;
+
+    let ask_card = rig.card("room-http", Some("bot-ask"));
+    let (st, ask) = rig.commit("room-http", &ask_card, Some("bot-ask")).await;
+    assert_eq!(st, StatusCode::OK, "{ask}");
+    assert_eq!(ask["execution"]["delegated"], true, "{ask}");
+    assert_eq!(read_lines(&rig.start_log).len(), 1);
+
+    rig.db
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_guards (bot_id, guard, mode, daily_cap, per_action_cap_minor, tz) \
+                 VALUES ('bot-allow', 'af_delegate', 'deny', NULL, NULL, 'UTC')",
+                [],
+            )
+            .map_err(af_desk_db::DbError::from)
+        })
+        .expect("deny guard");
+    let denied_card = rig.card("room-http", Some("bot-allow"));
+    let (st, denied) = rig
+        .commit("room-http", &denied_card, Some("bot-allow"))
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["error"]["code"], "af_delegate_denied");
+    assert_eq!(read_lines(&rig.start_log).len(), 1);
+
+    rig.db
+        .update_bot("bot-allow", &json!({ "state": "paused" }))
+        .expect("pause");
+    let (st, paused) = rig
+        .commit("room-http", &denied_card, Some("bot-allow"))
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{paused}");
+    assert_eq!(paused["error"]["code"], "bot_not_active");
+    assert_eq!(read_lines(&rig.start_log).len(), 1);
+
+    let (st, retried) = rig.commit("room-http", &denied_card, Some("bot-ask")).await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "a refused card must stay uncommitted: {retried}"
+    );
+    assert_eq!(retried["execution"]["delegated"], true);
+    assert_eq!(read_lines(&rig.start_log).len(), 2);
+}
+
+#[tokio::test]
+async fn card_commit_without_any_target_bot_is_rejected_before_af() {
+    let rig = HttpRig::new().await;
+    rig.db
+        .create_or_upsert_p4_room(&json!({
+            "roomId": "room-http-empty",
+            "name": "empty",
+            "mode": "coordinator",
+            "members": [],
+            "autoRun": false
+        }))
+        .expect("create room");
+    let card = rig.card("room-http-empty", None);
+    let (st, rejected) = rig.commit("room-http-empty", &card, None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "bot_id_required");
+    assert!(read_lines(&rig.start_log).is_empty());
+}

@@ -2908,6 +2908,16 @@ impl DeskDb {
         let act_by = input.actor.to_string();
         let now = now_millis();
 
+        if require_approved
+            && (rid.is_none() || sid.is_none() || exp_sha.is_none() || exp_epoch.is_none())
+        {
+            return Err(DbError::InvalidInput {
+                code: "approval_binding_incomplete",
+                message: "runId, stepId, payloadSha256 and policyEpoch are all required"
+                    .to_string(),
+            });
+        }
+
         if let Some(spec) = intent_spec {
             inspect_text_clean(spec.turn_key)?;
             inspect_text_clean(spec.tool_name)?;
@@ -7217,6 +7227,29 @@ impl DeskDb {
                     }
                     DecisionEffect::Ask => {
                         ensure_not_estopped_on_conn(tx)?;
+                        let payload_sha = if eff_class == ActionClass::AfDelegate {
+                            let arg = |key: &str| {
+                                input
+                                    .args
+                                    .get(key)
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                            };
+                            match (arg("repoId"), arg("task")) {
+                                (Some(repo_id), Some(task)) => {
+                                    crate::af_delegations::af_delegate_payload_sha256(repo_id, task)
+                                }
+                                _ => {
+                                    return Err(DbError::InvalidInput {
+                                        code: "invalid_args",
+                                        message: "af_delegate approvals require args.repoId and args.task"
+                                            .to_string(),
+                                    });
+                                }
+                            }
+                        } else {
+                            payload_sha
+                        };
                         let step_id = ensure_tool_step_on_conn(
                             tx,
                             EnsureToolStepSpec {
