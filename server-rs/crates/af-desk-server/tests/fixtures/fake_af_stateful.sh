@@ -5,7 +5,6 @@ st="$(cd "$(dirname "$0")" && pwd)/fake-af-state"
 mkdir -p "$st/runs" "$st/wt"
 
 HOST_ID="0190a1b2-c3d4-7e5f-8a9b-00000000f00d"
-DONE_SHA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 HEAD_SHA="0123456789abcdef0123456789abcdef01234567"
 UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 
@@ -67,9 +66,6 @@ run_json() {
     if [ -n "$wk" ]; then
       extra=$(printf '%s,"waiting":{"kind":"%s"}' "$extra" "$wk")
     fi
-  fi
-  if [ "$desired" = done ]; then
-    extra=$(printf '%s,"run_done_event_sha256":"%s","summary":{"sha":"%s","run_done_event_sha256":"%s"}' "$extra" "$DONE_SHA" "$HEAD_SHA" "$DONE_SHA")
   fi
   printf '{"run":"%s","origin":"%s","host":%s,"provider":"%s","desired":"%s","card_state":"%s","attempt":{"task":"t1","n":%s},"turns":%s,"worktree":"%s","branch":"af/%s","exec_args":%s%s}' \
     "$1" "$(cat "$d/origin")" "$(host_json_of "$1")" "$provider" "$desired" "$(card_state_of "$1")" \
@@ -194,13 +190,15 @@ case "$cmd" in
     exit 0
     ;;
   status)
-    all=0; run=""; summary=0
+    all=0; run=""; summary=0; watch=0; project=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --all) all=1; shift ;;
         --run) run="$2"; shift 2 ;;
-        --project|--after-seq) shift 2 ;;
+        --project) project="$2"; shift 2 ;;
+        --after-seq) shift 2 ;;
         --summary) summary=1; shift ;;
+        --watch) watch=1; shift ;;
         *) shift ;;
       esac
     done
@@ -217,13 +215,24 @@ case "$cmd" in
     fi
     if [ "$summary" -eq 1 ]; then
       if [ "$(read_file "$st/runs/$run/desired" live)" = done ]; then
-        printf '{"summary":{"sha":"%s","run_done_event_sha256":"%s","verify":[]}}\n' "$HEAD_SHA" "$DONE_SHA"
+        printf '{"summary":{"sha":"%s","verify":[]}}\n' "$HEAD_SHA"
       else
         printf '{"summary":null}\n'
       fi
       exit 0
     fi
-    printf '{"schema":"af-board/1","runs":[%s],"cards":[%s]}\n' "$(run_json "$run")" "$(card_json "$run")"
+    if [ "$watch" -eq 1 ]; then
+      printf '{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"run.created","time":"2026-12-01T00:00:01Z","attributes":{"agent_flow.run_id":"%s","agent_flow.seq":1,"agent_flow.record.hash":"3ae8c66ad0605c0c743fe32c32ffcce2ac4dc45ec2ef3b812e265447012d9152","agent_flow.actor.kind":"controller","agent_flow.span.kind":"run"}}\n' "$run"
+      if [ "$(read_file "$st/runs/$run/desired" live)" = done ]; then
+        printf '{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"run.done","time":"2026-12-01T00:00:06Z","attributes":{"agent_flow.run_id":"%s","agent_flow.seq":6,"agent_flow.record.hash":"ad2898a21d861217333ec21ef4e8c074a281534d0f83ee3d8ff7e45ece0ae65b","agent_flow.actor.kind":"controller","agent_flow.span.kind":"run"}}\n' "$run"
+      fi
+      exit 0
+    fi
+    project_json=""
+    if [ -n "$project" ]; then
+      project_json=$(printf '"project":{"id":"%s","registered":true},' "$project")
+    fi
+    printf '{"schema":"af-board/1",%s"runs":[%s],"cards":[%s]}\n' "$project_json" "$(run_json "$run")" "$(card_json "$run")"
     exit 0
     ;;
   abort)

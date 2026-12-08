@@ -26,6 +26,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -299,13 +300,31 @@ async fn p0_1_poller_pauses_clock_during_needs_you_and_keeps_tracking_live_run_p
     }))
     .expect("create bot");
 
-    let done_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let run_done_line = r#"{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"run.done","time":"2026-12-01T00:00:06Z","attributes":{"agent_flow.run_id":"af-run-live","agent_flow.seq":6,"agent_flow.record.hash":"ad2898a21d861217333ec21ef4e8c074a281534d0f83ee3d8ff7e45ece0ae65b","agent_flow.actor.kind":"controller","agent_flow.span.kind":"run"}}"#;
+    let done_sha = format!("{:x}", Sha256::digest(run_done_line.as_bytes()));
     let count_file = root.join("poll-count.txt");
     let fake_af = root.join("fake-af-poller.sh");
     let script = format!(
         r#"#!/bin/sh
 set -eu
-COUNT_FILE="{}"
+proj=""
+prev=""
+mode=board
+for a in "$@"; do
+  if [ "$prev" = "--project" ]; then proj="$a"; fi
+  if [ "$a" = "--summary" ]; then mode=summary; fi
+  if [ "$a" = "--watch" ]; then mode=watch; fi
+  prev="$a"
+done
+if [ "$mode" = summary ]; then
+  printf '{{"summary":{{"sha":"0123456789abcdef0123456789abcdef01234567","verify":[]}}}}\n'
+  exit 0
+fi
+if [ "$mode" = watch ]; then
+  printf '%s\n' '{1}'
+  exit 0
+fi
+COUNT_FILE="{0}"
 N=0
 if [ -f "$COUNT_FILE" ]; then
   N=$(cat "$COUNT_FILE")
@@ -313,15 +332,15 @@ fi
 N=$((N + 1))
 printf '%s' "$N" > "$COUNT_FILE"
 if [ "$N" -le 5 ]; then
-  printf '{{"schema":"af-board/1","runs":[{{"run":"af-run-live","desired":"live","card_state":"NEEDS_YOU","waiting_on":"user"}}]}}\n'
+  printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"af-run-live","desired":"live","card_state":"NEEDS_YOU","waiting_on":"user"}}]}}\n' "$proj"
 elif [ "$N" -le 11 ]; then
-  printf '{{"schema":"af-board/1","runs":[{{"run":"af-run-live","desired":"live","card_state":"RUNNING","waiting_on":"none"}}]}}\n'
+  printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"af-run-live","desired":"live","card_state":"RUNNING","waiting_on":"none"}}]}}\n' "$proj"
 else
-  printf '{{"schema":"af-board/1","runs":[{{"run":"af-run-live","desired":"done","branch":"af/live","worktree":"/tmp/wt-live","run_done_event_sha256":"{}","summary":{{"sha":"0123456789abcdef0123456789abcdef01234567"}}}}]}}\n'
+  printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"af-run-live","desired":"done","branch":"af/live","worktree":"/tmp/wt-live"}}]}}\n' "$proj"
 fi
 "#,
         count_file.display(),
-        done_sha
+        run_done_line
     );
     fs::write(&fake_af, script).expect("write fake af");
     fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
@@ -376,6 +395,7 @@ fi
             },
             Duration::from_millis(20),
             Duration::from_millis(60),
+            Duration::from_secs(120),
         ),
     )
     .await
@@ -385,7 +405,10 @@ fi
         .get_af_delegation(&del.delegation_id)
         .expect("get final delegation");
     assert_eq!(final_rec.status, AF_DELEGATION_STATUS_DONE_VERIFIED);
-    assert_eq!(final_rec.run_done_event_sha256.as_deref(), Some(done_sha));
+    assert_eq!(
+        final_rec.run_done_event_sha256.as_deref(),
+        Some(done_sha.as_str())
+    );
 }
 
 #[tokio::test]
@@ -473,6 +496,7 @@ async fn p0_1_poller_terminates_cleanly_when_af_run_is_permanently_missing() {
             },
             Duration::from_millis(15),
             Duration::from_millis(40),
+            Duration::from_secs(120),
         ),
     )
     .await
@@ -518,13 +542,31 @@ async fn p0_1_poller_survives_brief_transient_outage_after_max_wait_and_complete
     }))
     .expect("create bot");
 
-    let done_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    let run_done_line = r#"{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"run.done","time":"2026-12-01T00:00:06Z","attributes":{"agent_flow.run_id":"af-run-blip","agent_flow.seq":6,"agent_flow.record.hash":"ad2898a21d861217333ec21ef4e8c074a281534d0f83ee3d8ff7e45ece0ae65b","agent_flow.actor.kind":"controller","agent_flow.span.kind":"run"}}"#;
+    let done_sha = format!("{:x}", Sha256::digest(run_done_line.as_bytes()));
     let count_file = root.join("blip-count.txt");
     let fake_af = root.join("fake-af-blip.sh");
     let script = format!(
         r#"#!/bin/sh
 set -eu
-COUNT_FILE="{}"
+proj=""
+prev=""
+mode=board
+for a in "$@"; do
+  if [ "$prev" = "--project" ]; then proj="$a"; fi
+  if [ "$a" = "--summary" ]; then mode=summary; fi
+  if [ "$a" = "--watch" ]; then mode=watch; fi
+  prev="$a"
+done
+if [ "$mode" = summary ]; then
+  printf '{{"summary":{{"sha":"0123456789abcdef0123456789abcdef01234567","verify":[]}}}}\n'
+  exit 0
+fi
+if [ "$mode" = watch ]; then
+  printf '%s\n' '{1}'
+  exit 0
+fi
+COUNT_FILE="{0}"
 N=0
 if [ -f "$COUNT_FILE" ]; then
   N=$(cat "$COUNT_FILE")
@@ -532,15 +574,15 @@ fi
 N=$((N + 1))
 printf '%s' "$N" > "$COUNT_FILE"
 if [ "$N" -le 30 ]; then
-  printf '{{"schema":"af-board/1","runs":[{{"run":"af-run-blip","desired":"live","card_state":"RUNNING","waiting_on":"none"}}]}}\n'
+  printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"af-run-blip","desired":"live","card_state":"RUNNING","waiting_on":"none"}}]}}\n' "$proj"
 elif [ "$N" -le 35 ]; then
   exit 1
 else
-  printf '{{"schema":"af-board/1","runs":[{{"run":"af-run-blip","desired":"done","branch":"af/blip","worktree":"/tmp/wt-blip","run_done_event_sha256":"{}","summary":{{"sha":"0123456789abcdef0123456789abcdef01234567"}}}}]}}\n'
+  printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"af-run-blip","desired":"done","branch":"af/blip","worktree":"/tmp/wt-blip"}}]}}\n' "$proj"
 fi
 "#,
         count_file.display(),
-        done_sha
+        run_done_line
     );
     fs::write(&fake_af, script).expect("write fake af");
     fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
@@ -595,6 +637,7 @@ fi
             },
             Duration::from_millis(10),
             Duration::from_millis(450),
+            Duration::from_secs(120),
         ),
     )
     .await
@@ -607,7 +650,10 @@ fi
         final_rec.status, AF_DELEGATION_STATUS_DONE_VERIFIED,
         "brief transient outage after max_wait must not falsely fail live run: {final_rec:?}"
     );
-    assert_eq!(final_rec.run_done_event_sha256.as_deref(), Some(done_sha));
+    assert_eq!(
+        final_rec.run_done_event_sha256.as_deref(),
+        Some(done_sha.as_str())
+    );
 }
 
 #[tokio::test]
