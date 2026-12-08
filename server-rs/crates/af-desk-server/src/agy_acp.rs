@@ -898,16 +898,14 @@ fn removal_root_holds_protected_entry(root: &Path, seen: &mut usize) -> bool {
 
 fn removal_targets_hold_protected_entry(targets: &[PathBuf], base_cwd: &Path) -> bool {
     let mut roots: Vec<PathBuf> = Vec::new();
-    let mut identities: Vec<PathBuf> = Vec::new();
     for target in targets {
         let Some(target_roots) = removal_walk_roots(target, base_cwd) else {
             return true;
         };
         for root in target_roots {
-            let identity = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-            if !identities.contains(&identity) {
-                identities.push(identity);
-                roots.push(root);
+            let resolved = std::fs::canonicalize(&root).unwrap_or(root);
+            if !roots.contains(&resolved) {
+                roots.push(resolved);
             }
         }
     }
@@ -7711,7 +7709,14 @@ done
                 "reject",
                 "{kind} literal workspace root via link"
             );
-            for linked in ["lnk", "lnk/", "plain/to_vendor", "plain/to_vendor/"] {
+            for linked in [
+                "lnk",
+                "lnk/",
+                "plain/to_vendor",
+                "plain/to_vendor/",
+                "node_modules/foo/../../lnk",
+                "node_modules/foo/../../lnk/",
+            ] {
                 assert_eq!(
                     outcome(kind, linked),
                     "reject",
@@ -7740,6 +7745,17 @@ done
                 outcome(kind, "plain"),
                 "allow",
                 "{kind} links inside a plain directory are not followed"
+            );
+        }
+        for pair in [
+            ["node_modules/foo/../../lnk", "vendor"],
+            ["node_modules/foo/../../lnk", "lnk"],
+            ["lnk", "vendor"],
+        ] {
+            let targets: Vec<PathBuf> = pair.iter().map(PathBuf::from).collect();
+            assert!(
+                removal_targets_hold_protected_entry(&targets, &workspace),
+                "multi-target {pair:?} must walk the linked directory"
             );
         }
         let _ = std::fs::remove_dir_all(&root);
