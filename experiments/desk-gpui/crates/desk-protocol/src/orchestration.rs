@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::sessions::SendMessageModelSelection;
 use crate::transcript::WhenBusy;
 
 /// Request payload for `POST /api/orchestration/home/project-request`.
@@ -20,16 +21,19 @@ pub struct HomeProjectRequestBody {
     pub request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when_busy: Option<WhenBusy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<SendMessageModelSelection>,
 }
 
 /// Request payload for `POST /api/orchestration/home/project-request/{binding_id}/confirm`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfirmHomeProjectRequestBody {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: String,
     pub target_project_id: String,
     pub target_epoch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<SendMessageModelSelection>,
 }
 
 /// Candidate project option returned when a Home project request target is ambiguous.

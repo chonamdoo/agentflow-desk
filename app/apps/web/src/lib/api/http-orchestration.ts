@@ -151,12 +151,14 @@ export function confirmHomeProjectRequest(
   }
   const targetProjectId = req.targetProjectId.trim();
   const targetEpoch = req.targetEpoch.trim();
+  const content = req.content.trim();
+  if (!content) {
+    return Promise.reject(new Error("Message content is required"));
+  }
   if (!targetProjectId || !targetEpoch) {
     return Promise.reject(new Error("targetProjectId and targetEpoch are required"));
   }
-  const body: Record<string, unknown> = { targetProjectId, targetEpoch };
-  const content = req.content?.trim();
-  if (content) body.content = content;
+  const body: Record<string, unknown> = { content, targetProjectId, targetEpoch };
   return http.post(
     `/orchestration/home/project-request/${enc(cleanBindingId)}/confirm`,
     body,

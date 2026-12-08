@@ -18,6 +18,10 @@ import {
 } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
 import { toast } from "sonner";
+import {
+  formatHomeProjectRequestError,
+  type HomeProjectInterceptDecision,
+} from "@/components/orchestration/home-project-request-controller";
 import { Button } from "@/components/ui/button";
 import { type SendMode, useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
@@ -297,7 +301,8 @@ export function SessionComposer({
   allowSideChat,
   compact = false,
   onMessageSent,
-  shouldInterceptSend,
+  checkInterceptSend,
+  onInterceptBlocked,
   onInterceptSend,
   interceptSending = false,
 }: {
@@ -309,7 +314,8 @@ export function SessionComposer({
   allowSideChat?: boolean;
   compact?: boolean;
   onMessageSent?: () => void;
-  shouldInterceptSend?: (input: UserInputInit) => boolean;
+  checkInterceptSend?: (input: UserInputInit) => HomeProjectInterceptDecision;
+  onInterceptBlocked?: (targetLabel: string, content: string, message: string) => void;
   onInterceptSend?: (input: UserInputInit) => Promise<unknown>;
   interceptSending?: boolean;
 }) {
@@ -369,7 +375,23 @@ export function SessionComposer({
       if (context?.snapshot.attachments.length) {
         addAttachments(session.id, context.snapshot.attachments);
       }
+<<<<<<< HEAD
       toast.error(t("role.sendError"), { description: e.message });
+=======
+      toast.error("Message not sent", { description: formatHomeProjectRequestError(e) });
+    },
+  });
+  const sideChat = useMutation({
+    mutationFn: ({ question }: { question: string; rawText: string }) =>
+      client.startSideChat(session.id, question ? { question } : {}),
+    onMutate: () => clear(session.id),
+    onSuccess: (res) => {
+      openSideChat(session.id, res.sessionId);
+    },
+    onError: (e, { rawText }) => {
+      setText(session.id, rawText);
+      toast.error(t("composer.sideChatStartError"), { description: e.message });
+>>>>>>> b9b7a71bf (fix(home): resolve Round 1 review findings for Web and GPUI Home project requests)
     },
   });
   const stop = useMutation({
@@ -446,7 +468,17 @@ export function SessionComposer({
                   .finally(() => setSideChatPending(false));
                 return;
               }
-              if (onInterceptSend && shouldInterceptSend?.(input)) {
+              const interceptDecision = checkInterceptSend?.(input);
+              if (interceptDecision?.kind === "blocked") {
+                onInterceptBlocked?.(
+                  interceptDecision.targetLabel,
+                  interceptDecision.content,
+                  interceptDecision.message,
+                );
+                toast.error(interceptDecision.message);
+                return;
+              }
+              if (onInterceptSend && interceptDecision?.kind === "send") {
                 interceptedSend.mutate(input);
                 return;
               }
@@ -459,7 +491,17 @@ export function SessionComposer({
                 toast.error(sideChatDisabledReason ?? t("composer.sideChatNested"));
                 return;
               }
-              if (onInterceptSend && shouldInterceptSend?.(input)) {
+              const interceptDecision = checkInterceptSend?.(input);
+              if (interceptDecision?.kind === "blocked") {
+                onInterceptBlocked?.(
+                  interceptDecision.targetLabel,
+                  interceptDecision.content,
+                  interceptDecision.message,
+                );
+                toast.error(interceptDecision.message);
+                return;
+              }
+              if (onInterceptSend && interceptDecision?.kind === "send") {
                 interceptedSend.mutate(input);
                 return;
               }

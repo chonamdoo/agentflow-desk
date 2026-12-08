@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use desk_protocol::{
     ConfirmHomeProjectRequestBody, HomeProjectCandidate, HomeProjectRequestResponse,
+    SendMessageModelSelection,
 };
 use gpui::{
     Div, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString, Styled, div,
@@ -10,6 +11,11 @@ use gpui::{
 
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{StatusTone, ThemePalette, radius, type_scale};
+
+pub(crate) const HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MSG: &str = "PM 직접 요청에는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼고 보내거나 프로젝트 PM 대화에서 보내 주세요.";
+
+pub(crate) const MAX_VISIBLE_HOME_TARGET_CHIPS: usize = 6;
+const TARGET_CHIP_LABEL_MAX_WIDTH_PX: f32 = 150.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HomeProjectTarget {
@@ -36,6 +42,7 @@ pub(crate) enum HomeProjectRequestUiState {
         binding_id: String,
         reason: String,
         content: String,
+        model_selection: Option<SendMessageModelSelection>,
         candidates: Vec<HomeProjectCandidate>,
         confirming_project_id: Option<String>,
         error: Option<String>,
@@ -66,6 +73,7 @@ impl HomeProjectRequestUiState {
         &mut self,
         target_label: String,
         content: String,
+        model_selection: Option<SendMessageModelSelection>,
         result: Result<HomeProjectRequestResponse, String>,
         resolve_project_name: impl Fn(&str) -> Option<String>,
     ) {
@@ -95,6 +103,7 @@ impl HomeProjectRequestUiState {
                     binding_id,
                     reason,
                     content,
+                    model_selection,
                     candidates,
                     confirming_project_id: None,
                     error: None,
@@ -117,6 +126,7 @@ impl HomeProjectRequestUiState {
         let Self::Ambiguous {
             binding_id,
             content,
+            model_selection,
             candidates,
             confirming_project_id,
             error,
@@ -134,9 +144,10 @@ impl HomeProjectRequestUiState {
         Some((
             binding_id.clone(),
             ConfirmHomeProjectRequestBody {
-                content: Some(content.clone()),
+                content: content.clone(),
                 target_project_id: candidate.project_id.clone(),
                 target_epoch: candidate.target_epoch.clone(),
+                model_selection: model_selection.clone(),
             },
         ))
     }
@@ -150,6 +161,7 @@ impl HomeProjectRequestUiState {
         let Self::Ambiguous {
             binding_id: current_binding,
             content,
+            model_selection,
             candidates,
             confirming_project_id,
             error,
@@ -162,6 +174,7 @@ impl HomeProjectRequestUiState {
             return;
         }
         let original_content = content.clone();
+        let preserved_model = model_selection.clone();
         match result {
             Ok(HomeProjectRequestResponse::DirectRouted {
                 binding_id: next_binding_id,
@@ -193,6 +206,7 @@ impl HomeProjectRequestUiState {
                     binding_id: next_binding_id,
                     reason,
                     content: original_content,
+                    model_selection: preserved_model,
                     candidates: next_candidates,
                     confirming_project_id: None,
                     error: None,
@@ -212,10 +226,13 @@ impl HomeProjectRequestUiState {
 
 pub(crate) fn parse_home_project_directive(text: &str) -> Option<ParsedHomeProjectDirective> {
     let trimmed = text.trim();
-    let rest = trimmed
-        .strip_prefix("/pm ")
-        .or_else(|| trimmed.strip_prefix("/project "))?
-        .trim();
+    let after_cmd = trimmed
+        .strip_prefix("/pm")
+        .or_else(|| trimmed.strip_prefix("/project"))?;
+    if !after_cmd.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let rest = after_cmd.trim_start();
     if rest.is_empty() {
         return None;
     }
@@ -245,6 +262,29 @@ pub(crate) fn parse_home_project_directive(text: &str) -> Option<ParsedHomeProje
     })
 }
 
+pub(crate) fn select_visible_home_targets<'a>(
+    targets: &'a [HomeProjectTarget],
+    selected_project_id: Option<&str>,
+    max_visible: usize,
+) -> (Vec<&'a HomeProjectTarget>, usize) {
+    if max_visible == 0 || targets.is_empty() {
+        return (Vec::new(), targets.len());
+    }
+    if targets.len() <= max_visible {
+        return (targets.iter().collect(), 0);
+    }
+    let mut visible: Vec<&'a HomeProjectTarget> = targets.iter().take(max_visible).collect();
+    if let Some(selected_id) = selected_project_id
+        && !visible.iter().any(|t| t.project_id == selected_id)
+        && let Some(selected) = targets.iter().find(|t| t.project_id == selected_id)
+        && let Some(last) = visible.last_mut()
+    {
+        *last = selected;
+    }
+    let overflow = targets.len().saturating_sub(visible.len());
+    (visible, overflow)
+}
+
 pub(crate) fn ambiguity_reason_label_ko(reason: &str) -> &'static str {
     match reason {
         "multiple_matches" => {
@@ -265,14 +305,28 @@ pub(crate) fn format_home_project_request_error_ko(raw: &str) -> String {
         return "프로젝트 상태가 바뀌어 요청을 전달하지 못했어요. 목록을 확인한 뒤 다시 시도해 주세요."
             .to_string();
     }
-    if lower.contains("binding_already_consumed") || lower.contains("binding_not_pending") {
+    if lower.contains("binding_already_consumed")
+        || lower.contains("binding_not_pending")
+        || lower.contains("request_id_reused")
+        || lower.contains("home_message_already_bound")
+    {
         return "이미 처리된 요청이에요. 새 요청을 다시 보내 주세요.".to_string();
+    }
+    if lower.contains("binding_not_found") {
+        return "요청 정보를 찾지 못했어요. 새 요청을 다시 보내 주세요.".to_string();
     }
     if lower.contains("raw_sha256_mismatch") {
         return "원래 요청 내용과 달라 확인하지 못했어요. 다시 요청해 주세요.".to_string();
     }
     if lower.contains("target_not_candidate") {
         return "선택한 프로젝트가 후보 목록에 없어요. 후보 중에서 다시 선택해 주세요.".to_string();
+    }
+    if lower.contains("target_required") {
+        return "요청을 보낼 프로젝트를 선택하거나 이름을 입력해 주세요.".to_string();
+    }
+    if lower.contains("turn_budget_exhausted") {
+        return "이 요청의 자동 전달 한도에 도달했어요. 프로젝트 PM 대화에서 이어서 진행해 주세요."
+            .to_string();
     }
     if lower.contains("project_not_found") {
         return "대상 프로젝트를 찾지 못했어요. 활성 프로젝트인지 확인해 주세요.".to_string();
@@ -340,7 +394,10 @@ pub(crate) fn render_home_target_bar(
             .child("홈 전체"),
     );
 
-    for (ix, target) in targets.iter().enumerate() {
+    let (visible_targets, overflow_count) =
+        select_visible_home_targets(targets, selected_project_id, MAX_VISIBLE_HOME_TARGET_CHIPS);
+
+    for (ix, target) in visible_targets.into_iter().enumerate() {
         let is_selected = selected_project_id == Some(target.project_id.as_str());
         let (fg, bg, border) = if is_selected {
             palette.badge_colors(StatusTone::Running)
@@ -357,7 +414,6 @@ pub(crate) fn render_home_target_bar(
             div()
                 .id(("home-pm-target-chip", ix))
                 .flex_shrink_0()
-                .whitespace_nowrap()
                 .flex()
                 .items_center()
                 .gap(px(4.5))
@@ -380,7 +436,31 @@ pub(crate) fn render_home_target_bar(
                     }
                 })
                 .child(icon_svg(IconName::Folder, 11.0, fg))
-                .child(SharedString::from(target.project_name.clone())),
+                .child(
+                    div()
+                        .max_w(px(TARGET_CHIP_LABEL_MAX_WIDTH_PX))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(SharedString::from(target.project_name.clone())),
+                ),
+        );
+    }
+
+    if overflow_count > 0 {
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(radius::PILL))
+                .bg(rgb(palette.s1))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_size(px(type_scale::XS3))
+                .text_color(rgb(palette.fg3))
+                .child(format!("+{overflow_count}개 · /pm 이름으로 지정")),
         );
     }
 
@@ -562,7 +642,6 @@ pub(crate) fn render_home_project_request_card(
                     let mut btn = div()
                         .id(("home-project-candidate-btn", ix))
                         .flex_shrink_0()
-                        .whitespace_nowrap()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
@@ -584,7 +663,14 @@ pub(crate) fn render_home_project_request_card(
                             11.5,
                             Hsla::from(rgb(palette.fg2)),
                         ))
-                        .child(SharedString::from(label));
+                        .child(
+                            div()
+                                .max_w(px(220.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(SharedString::from(label)),
+                        );
                     if !busy {
                         let pid = candidate.project_id.clone();
                         let confirm_cb = Arc::clone(&on_confirm);
@@ -644,6 +730,8 @@ pub(crate) fn render_home_project_request_card(
                             .gap(px(8.0))
                             .child(
                                 div()
+                                    .min_w(px(200.0))
+                                    .flex_1()
                                     .flex()
                                     .items_center()
                                     .flex_wrap()
@@ -663,8 +751,8 @@ pub(crate) fn render_home_project_request_card(
                                     )
                                     .child(
                                         div()
-                                            .flex_shrink_0()
-                                            .whitespace_nowrap()
+                                            .min_w(px(160.0))
+                                            .flex_1()
                                             .text_size(px(type_scale::UI))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.fg))
@@ -752,9 +840,12 @@ pub(crate) fn render_home_project_request_card(
                             .flex()
                             .items_center()
                             .justify_between()
+                            .flex_wrap()
                             .gap(px(8.0))
                             .child(
                                 div()
+                                    .min_w(px(200.0))
+                                    .flex_1()
                                     .flex()
                                     .items_center()
                                     .flex_wrap()
@@ -774,8 +865,8 @@ pub(crate) fn render_home_project_request_card(
                                     )
                                     .child(
                                         div()
-                                            .flex_shrink_0()
-                                            .whitespace_nowrap()
+                                            .min_w(px(160.0))
+                                            .flex_1()
                                             .text_size(px(type_scale::UI))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.fg))
@@ -821,7 +912,7 @@ mod tests {
     use crate::theme::ThemeMode;
 
     #[test]
-    fn parses_pm_and_project_directives_including_quoted_names() {
+    fn parses_pm_and_project_directives_including_quoted_names_and_whitespace() {
         assert_eq!(
             parse_home_project_directive("/pm storefront Ship checkout fix"),
             Some(ParsedHomeProjectDirective {
@@ -830,18 +921,26 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_home_project_directive("/project \"My Core App\" Check CI status"),
+            parse_home_project_directive("/pm\tstorefront\nShip checkout fix"),
+            Some(ParsedHomeProjectDirective {
+                project_name: "storefront".into(),
+                content: "Ship checkout fix".into(),
+            })
+        );
+        assert_eq!(
+            parse_home_project_directive("/project\n\"My Core App\"\tCheck CI status"),
             Some(ParsedHomeProjectDirective {
                 project_name: "My Core App".into(),
                 content: "Check CI status".into(),
             })
         );
+        assert_eq!(parse_home_project_directive("/pmx foo bar"), None);
         assert_eq!(parse_home_project_directive("/pm storefront"), None);
         assert_eq!(parse_home_project_directive("normal home chat"), None);
     }
 
     #[test]
-    fn ambiguity_reason_labels_never_leak_raw_protocol_codes() {
+    fn ambiguity_reason_and_error_labels_never_leak_raw_protocol_codes() {
         for raw in ["multiple_matches", "released_name", "no_match"] {
             let label = ambiguity_reason_label_ko(raw);
             assert!(!label.contains(raw));
@@ -852,8 +951,13 @@ mod tests {
             "target_epoch_mismatch",
             "binding_already_consumed",
             "binding_not_pending",
+            "binding_not_found",
+            "request_id_reused",
+            "home_message_already_bound",
             "raw_sha256_mismatch",
             "target_not_candidate",
+            "target_required",
+            "turn_budget_exhausted",
             "project_not_found",
         ] {
             let formatted = format_home_project_request_error_ko(code);
@@ -863,14 +967,22 @@ mod tests {
     }
 
     #[test]
-    fn state_machine_enforces_single_click_confirm_guard_and_recovers_on_error() {
+    fn state_machine_enforces_single_click_confirm_guard_preserves_model_and_recovers() {
         let mut state = HomeProjectRequestUiState::Idle;
         state.begin_send("dup".into(), "Fix flaky test".into());
         assert!(matches!(state, HomeProjectRequestUiState::Sending { .. }));
 
+        let selection = SendMessageModelSelection {
+            provider: Some("claude".into()),
+            model: "claude-opus-5-5".into(),
+            effort: Some("high".into()),
+            account_id: "acct-1".into(),
+        };
+
         state.apply_request_result(
             "dup".into(),
             "Fix flaky test".into(),
+            Some(selection.clone()),
             Ok(HomeProjectRequestResponse::AmbiguousProjectTarget {
                 binding_id: "hb-1".into(),
                 home_message_id: "hm-1".into(),
@@ -898,7 +1010,8 @@ mod tests {
         assert_eq!(binding_id, "hb-1");
         assert_eq!(req.target_project_id, "p-a");
         assert_eq!(req.target_epoch, "ep-a");
-        assert_eq!(req.content.as_deref(), Some("Fix flaky test"));
+        assert_eq!(req.content, "Fix flaky test");
+        assert_eq!(req.model_selection, Some(selection.clone()));
 
         assert_eq!(state.begin_confirm("p-a"), None);
         assert_eq!(state.begin_confirm("p-b"), None);
@@ -909,7 +1022,9 @@ mod tests {
         state.apply_confirm_result("hb-1", Err("일시적인 네트워크 오류".into()), |_| None);
         let retry = state.begin_confirm("p-b");
         assert!(retry.is_some());
-        assert_eq!(retry.unwrap().1.target_project_id, "p-b");
+        let (_, retry_req) = retry.unwrap();
+        assert_eq!(retry_req.target_project_id, "p-b");
+        assert_eq!(retry_req.model_selection, Some(selection));
 
         state.apply_confirm_result(
             "hb-1",
@@ -936,35 +1051,62 @@ mod tests {
     }
 
     #[test]
-    fn renders_home_target_bar_and_cards_under_dark_and_light_palettes() {
-        let targets = vec![HomeProjectTarget {
-            project_id: "p-1".into(),
-            project_name: "Alpha".into(),
-            target_epoch: Some("ep-1".into()),
-        }];
-        let ambig = HomeProjectRequestUiState::Ambiguous {
-            binding_id: "hb-1".into(),
-            reason: "multiple_matches".into(),
-            content: "Fix test".into(),
-            candidates: vec![HomeProjectCandidate {
-                project_id: "p-1".into(),
-                project_name: "Alpha".into(),
-                target_epoch: "ep-1".into(),
-            }],
-            confirming_project_id: None,
-            error: None,
+    fn bounds_visible_target_chips_for_fifty_projects_and_keeps_selected_visible() {
+        let targets: Vec<HomeProjectTarget> = (0..50)
+            .map(|i| HomeProjectTarget {
+                project_id: format!("p-{i:02}"),
+                project_name: format!("very-long-project-name-{i:02}-{}", "alpha".repeat(8)),
+                target_epoch: Some(format!("ep-{i:02}")),
+            })
+            .collect();
+
+        let (visible, overflow) =
+            select_visible_home_targets(&targets, None, MAX_VISIBLE_HOME_TARGET_CHIPS);
+        assert_eq!(visible.len(), MAX_VISIBLE_HOME_TARGET_CHIPS);
+        assert_eq!(overflow, 50 - MAX_VISIBLE_HOME_TARGET_CHIPS);
+
+        let (visible_with_tail, overflow_tail) =
+            select_visible_home_targets(&targets, Some("p-49"), MAX_VISIBLE_HOME_TARGET_CHIPS);
+        assert_eq!(visible_with_tail.len(), MAX_VISIBLE_HOME_TARGET_CHIPS);
+        assert_eq!(overflow_tail, 50 - MAX_VISIBLE_HOME_TARGET_CHIPS);
+        assert!(visible_with_tail.iter().any(|t| t.project_id == "p-49"));
+
+        let long_name = "매우긴프로젝트이름테스트용문자열".repeat(4);
+        let delivered = HomeProjectRequestUiState::Delivered {
+            binding_id: "hb-long".into(),
+            project_id: "p-49".into(),
+            project_name: long_name.clone(),
+            session_id: "sess-pm-49".into(),
+            content: "상태를 확인해 주세요".into(),
+        };
+        let failed = HomeProjectRequestUiState::Failed {
+            target_label: long_name,
+            content: "상태를 확인해 주세요".into(),
+            message: HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MSG.into(),
         };
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let palette = ThemePalette::for_mode(mode);
-            let _bar = render_home_target_bar(&targets, Some("p-1"), palette, Arc::new(|_| {}));
-            let card = render_home_project_request_card(
-                &ambig,
-                palette,
-                Arc::new(|_| {}),
-                Arc::new(|| {}),
-                Arc::new(|_| {}),
+            let _bar = render_home_target_bar(&targets, Some("p-49"), palette, Arc::new(|_| {}));
+            assert!(
+                render_home_project_request_card(
+                    &delivered,
+                    palette,
+                    Arc::new(|_| {}),
+                    Arc::new(|| {}),
+                    Arc::new(|_| {}),
+                )
+                .is_some()
             );
-            assert!(card.is_some());
+            assert!(
+                render_home_project_request_card(
+                    &failed,
+                    palette,
+                    Arc::new(|_| {}),
+                    Arc::new(|| {}),
+                    Arc::new(|_| {}),
+                )
+                .is_some()
+            );
         }
     }
 }

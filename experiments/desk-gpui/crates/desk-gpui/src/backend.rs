@@ -235,11 +235,14 @@ pub enum BackendMsg {
         content: String,
     },
     HomeProjectRequestFinished {
+        generation: u64,
         target_label: String,
         content: String,
+        model_selection: Option<desk_protocol::SendMessageModelSelection>,
         result: Result<desk_protocol::HomeProjectRequestResponse, String>,
     },
     HomeProjectConfirmFinished {
+        generation: u64,
         binding_id: String,
         result: Result<desk_protocol::HomeProjectRequestResponse, String>,
     },
@@ -2741,13 +2744,22 @@ impl BackendController {
     }
 
     pub fn send_home_project_request(
-        &self,
+        self: &Arc<Self>,
+        generation: u64,
         chat_request_id: Option<u64>,
         target_label: String,
         req: desk_protocol::HomeProjectRequestBody,
     ) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let err_msg = "Desk 서버에 연결되지 않았습니다.".to_string();
+        let cycle = {
+            let slot = self.client_slot.lock().expect("client");
+            slot.as_ref()
+                .filter(|client| {
+                    self.connection_generation() == generation && !client.gate().is_revoked()
+                })
+                .map(|client| client.gate().connection_cycle())
+        };
+        let Some(cycle) = cycle else {
+            let err_msg = "서버 연결이 바뀌어 요청을 보내지 않았어요.".to_string();
             if let Some(request) = chat_request_id {
                 let _ = self.ui_tx.try_send(BackendMsg::ChatSendFinished {
                     request,
@@ -2755,20 +2767,67 @@ impl BackendController {
                 });
             }
             let _ = self.ui_tx.try_send(BackendMsg::HomeProjectRequestFinished {
+                generation,
                 target_label,
                 content: req.content,
+                model_selection: req.model_selection,
                 result: Err(err_msg),
             });
             return;
         };
-        let tx = self.ui_tx.clone();
-        let rt_slot = self.realtime_slot.clone();
+        let backend = Arc::clone(self);
         self.runtime.spawn(async move {
             let content = req.content.clone();
+            let model_selection = req.model_selection.clone();
+            let client = {
+                let slot = backend.client_slot.lock().expect("client");
+                slot.as_ref()
+                    .filter(|client| {
+                        backend.connection_generation() == generation
+                            && client.gate().connection_cycle() == cycle
+                            && !client.gate().is_revoked()
+                    })
+                    .cloned()
+            };
+            let Some(client) = client else {
+                let err_msg = "서버 연결이 바뀌어 요청을 보내지 않았어요.".to_string();
+                if let Some(request) = chat_request_id {
+                    let _ = backend
+                        .ui_tx
+                        .send(BackendMsg::ChatSendFinished {
+                            request,
+                            result: Err(
+                                crate::thread_pane::chat_send::SendFailure::ConnectionChanged,
+                            ),
+                        })
+                        .await;
+                }
+                let _ = backend
+                    .ui_tx
+                    .send(BackendMsg::HomeProjectRequestFinished {
+                        generation,
+                        target_label,
+                        content,
+                        model_selection,
+                        result: Err(err_msg),
+                    })
+                    .await;
+                return;
+            };
             let result = match client.send_home_project_request(&req).await {
                 Ok(resp) => {
-                    if matches!(resp, desk_protocol::HomeProjectRequestResponse::DirectRouted { .. }) {
-                        refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    if matches!(
+                        resp,
+                        desk_protocol::HomeProjectRequestResponse::DirectRouted { .. }
+                    ) && let Some(active_client) = backend.client_for_view(generation)
+                    {
+                        refresh_connection_snapshot(
+                            &active_client,
+                            &backend.realtime_slot,
+                            &backend.ui_tx,
+                            Some((&backend.realtime_gen, generation)),
+                        )
+                        .await;
                     }
                     Ok(resp)
                 }
@@ -2781,17 +2840,21 @@ impl BackendController {
                         msg.clone(),
                     )),
                 };
-                let _ = tx
+                let _ = backend
+                    .ui_tx
                     .send(BackendMsg::ChatSendFinished {
                         request,
                         result: send_result,
                     })
                     .await;
             }
-            let _ = tx
+            let _ = backend
+                .ui_tx
                 .send(BackendMsg::HomeProjectRequestFinished {
+                    generation,
                     target_label,
                     content,
+                    model_selection,
                     result,
                 })
                 .await;
@@ -2799,31 +2862,76 @@ impl BackendController {
     }
 
     pub fn confirm_home_project_request(
-        &self,
+        self: &Arc<Self>,
+        generation: u64,
         binding_id: String,
         req: desk_protocol::ConfirmHomeProjectRequestBody,
     ) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let cycle = {
+            let slot = self.client_slot.lock().expect("client");
+            slot.as_ref()
+                .filter(|client| {
+                    self.connection_generation() == generation && !client.gate().is_revoked()
+                })
+                .map(|client| client.gate().connection_cycle())
+        };
+        let Some(cycle) = cycle else {
             let _ = self.ui_tx.try_send(BackendMsg::HomeProjectConfirmFinished {
+                generation,
                 binding_id,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                result: Err("서버 연결이 바뀌어 요청을 보내지 않았어요.".to_string()),
             });
             return;
         };
-        let tx = self.ui_tx.clone();
-        let rt_slot = self.realtime_slot.clone();
+        let backend = Arc::clone(self);
         self.runtime.spawn(async move {
+            let client = {
+                let slot = backend.client_slot.lock().expect("client");
+                slot.as_ref()
+                    .filter(|client| {
+                        backend.connection_generation() == generation
+                            && client.gate().connection_cycle() == cycle
+                            && !client.gate().is_revoked()
+                    })
+                    .cloned()
+            };
+            let Some(client) = client else {
+                let _ = backend
+                    .ui_tx
+                    .send(BackendMsg::HomeProjectConfirmFinished {
+                        generation,
+                        binding_id,
+                        result: Err("서버 연결이 바뀌어 요청을 보내지 않았어요.".to_string()),
+                    })
+                    .await;
+                return;
+            };
             let result = match client.confirm_home_project_request(&binding_id, &req).await {
                 Ok(resp) => {
-                    if matches!(resp, desk_protocol::HomeProjectRequestResponse::DirectRouted { .. }) {
-                        refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    if matches!(
+                        resp,
+                        desk_protocol::HomeProjectRequestResponse::DirectRouted { .. }
+                    ) && let Some(active_client) = backend.client_for_view(generation)
+                    {
+                        refresh_connection_snapshot(
+                            &active_client,
+                            &backend.realtime_slot,
+                            &backend.ui_tx,
+                            Some((&backend.realtime_gen, generation)),
+                        )
+                        .await;
                     }
                     Ok(resp)
                 }
                 Err(err) => Err(err.to_string()),
             };
-            let _ = tx
-                .send(BackendMsg::HomeProjectConfirmFinished { binding_id, result })
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::HomeProjectConfirmFinished {
+                    generation,
+                    binding_id,
+                    result,
+                })
                 .await;
         });
     }

@@ -1462,6 +1462,11 @@ impl DeskClient {
         req: &ConfirmHomeProjectRequestBody,
     ) -> Result<HomeProjectRequestResponse, DeskError> {
         let clean_binding_id = validate_home_binding_id(binding_id)?;
+        if req.content.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "content must not be empty".to_string(),
+            ));
+        }
         let _ = validate_orchestration_project_id(&req.target_project_id)?;
         if req.target_epoch.trim().is_empty() {
             return Err(DeskError::InvalidConfig(
@@ -3743,9 +3748,24 @@ mod tests {
                 .confirm_home_project_request(
                     "../bad",
                     &ConfirmHomeProjectRequestBody {
-                        content: Some("hello".into()),
+                        content: "hello".into(),
                         target_project_id: "p-a".into(),
                         target_epoch: "ep-a".into(),
+                        model_selection: None,
+                    },
+                )
+                .await,
+            Err(DeskError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            client
+                .confirm_home_project_request(
+                    "hb-1",
+                    &ConfirmHomeProjectRequestBody {
+                        content: "   ".into(),
+                        target_project_id: "p-a".into(),
+                        target_epoch: "ep-a".into(),
+                        model_selection: None,
                     },
                 )
                 .await,
@@ -3798,9 +3818,10 @@ mod tests {
             .confirm_home_project_request(
                 &binding_id,
                 &ConfirmHomeProjectRequestBody {
-                    content: Some("Fix flaky test".into()),
+                    content: "Fix flaky test".into(),
                     target_project_id: "p-a".into(),
                     target_epoch: "ep-a".into(),
+                    model_selection: None,
                 },
             )
             .await

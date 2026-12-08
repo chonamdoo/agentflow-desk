@@ -1,6 +1,11 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { RoleChat } from "@/components/orchestration/role-chat";
+import {
+  formatHomeProjectRequestError,
+  HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MESSAGE,
+  useHomeProjectRequestController,
+} from "@/components/orchestration/home-project-request-controller";
+import { RoleChat, roleDraftKey } from "@/components/orchestration/role-chat";
 import {
   HomeProjectRequestCard,
   homeProjectAmbiguityMessage,
@@ -14,12 +19,44 @@ import type {
 import { createFetcher } from "@/lib/api/http";
 import { httpOrchestrationApi } from "@/lib/api/http-orchestration";
 import { createMockClient } from "@/lib/api/mock";
-import { useComposerStore } from "@/stores/composer";
+import { getDraft, useComposerStore } from "@/stores/composer";
 import { renderWithClient } from "./utils";
 
 beforeEach(() => {
   useComposerStore.setState({ drafts: {} });
 });
+
+function StaleConfirmHarness() {
+  const ctrl = useHomeProjectRequestController();
+  return (
+    <div>
+      <span data-testid="phase">
+        {ctrl.state.phase === "ambiguous" ? ctrl.state.bindingId : ctrl.state.phase}
+      </span>
+      <button
+        type="button"
+        data-testid="send-a"
+        onClick={() => void ctrl.sendTargeted({ text: "/pm dup Request A", attachments: [] })}
+      />
+      <button
+        type="button"
+        data-testid="confirm-a"
+        onClick={() =>
+          void ctrl.confirmCandidate({
+            projectId: "p-a",
+            projectName: "Alpha",
+            targetEpoch: "ep-a",
+          })
+        }
+      />
+      <button
+        type="button"
+        data-testid="send-b"
+        onClick={() => void ctrl.sendTargeted({ text: "/pm other Request B", attachments: [] })}
+      />
+    </div>
+  );
+}
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -169,10 +206,18 @@ describe("httpOrchestrationApi home project request", () => {
     );
     await expect(
       api.confirmHomeProjectRequest("../escape", {
+        content: "hi",
         targetProjectId: "p1",
         targetEpoch: "ep-1",
       }),
     ).rejects.toThrow("Invalid bindingId");
+    await expect(
+      api.confirmHomeProjectRequest("hb-1", {
+        content: "   ",
+        targetProjectId: "p1",
+        targetEpoch: "ep-1",
+      }),
+    ).rejects.toThrow("Message content is required");
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
@@ -191,11 +236,29 @@ describe("Home project request directive and ambiguity labels", () => {
     expect(parseHomeProjectDirective("regular home message")).toBeNull();
   });
 
-  it("formats ambiguity reasons in plain Korean without leaking raw protocol codes", () => {
+  it("formats ambiguity reasons and WP-S2 error codes in plain Korean without leaking raw codes", () => {
     for (const reason of ["multiple_matches", "released_name", "no_match"]) {
       const label = homeProjectAmbiguityMessage(reason);
       expect(label).not.toContain(reason);
       expect(label.length).toBeGreaterThan(10);
+    }
+    for (const code of [
+      "estop_active",
+      "target_epoch_mismatch",
+      "binding_already_consumed",
+      "binding_not_pending",
+      "binding_not_found",
+      "request_id_reused",
+      "home_message_already_bound",
+      "raw_sha256_mismatch",
+      "target_not_candidate",
+      "target_required",
+      "turn_budget_exhausted",
+      "project_not_found",
+    ]) {
+      const label = formatHomeProjectRequestError(new Error(code));
+      expect(label).not.toContain(code);
+      expect(label.length).toBeGreaterThan(8);
     }
   });
 });
@@ -414,5 +477,271 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
 
     expect(await screen.findByTestId("home-project-request-delivered")).toBeTruthy();
     expect(confirmHomeProjectRequest).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses targeted Home send with attachments and preserves draft text and files", async () => {
+    const baseClient = createMockClient();
+    const sendHomeProjectRequest = vi.fn();
+    const sendOrchestrator = vi.fn();
+    const client = {
+      ...baseClient,
+      getSnapshot: async () => {
+        const s = await baseClient.getSnapshot();
+        return {
+          ...s,
+          sessions: s.sessions.filter((x) => x.role === "agent"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+      orchestration: {
+        ...baseClient.orchestration,
+        send: sendOrchestrator,
+        sendHomeProjectRequest,
+      },
+    };
+
+    renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
+
+    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "p-storefront" } });
+
+    const key = roleDraftKey("orchestrator", null);
+    act(() => {
+      useComposerStore.getState().setText(key, "Inspect attached screenshot");
+      useComposerStore.getState().addAttachments(key, [
+        {
+          id: "att-1",
+          type: "image",
+          mediaType: "image/png",
+          name: "shot.png",
+          data: "AAAA",
+          previewUrl: "data:image/png;base64,AAAA",
+        },
+      ]);
+    });
+
+    const box = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    const errCard = await screen.findByTestId("home-project-request-error");
+    expect(errCard.textContent).toContain(HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MESSAGE);
+    expect(sendHomeProjectRequest).not.toHaveBeenCalled();
+    expect(sendOrchestrator).not.toHaveBeenCalled();
+
+    const keptDraft = getDraft(useComposerStore.getState(), key);
+    expect(keptDraft.text).toBe("Inspect attached screenshot");
+    expect(keptDraft.attachments).toHaveLength(1);
+  });
+
+  it("prevents stale confirm resolution from overwriting a newer ambiguity card", async () => {
+    const baseClient = createMockClient();
+    const confirmDeferred = Promise.withResolvers<HomeProjectRequestResult>();
+    const sendHomeProjectRequest = vi
+      .fn<(req: HomeProjectRequestInput) => Promise<HomeProjectRequestResult>>()
+      .mockResolvedValueOnce({
+        kind: "ambiguous_project_target",
+        bindingId: "hb-card-a",
+        homeMessageId: "hm-card-a",
+        reason: "multiple_matches",
+        candidates: [
+          { projectId: "p-storefront", projectName: "Storefront", targetEpoch: "ep-store" },
+        ],
+        wakes: 0,
+      })
+      .mockResolvedValueOnce({
+        kind: "ambiguous_project_target",
+        bindingId: "hb-card-b",
+        homeMessageId: "hm-card-b",
+        reason: "no_match",
+        candidates: [{ projectId: "p-billing", projectName: "Billing", targetEpoch: "ep-bill" }],
+        wakes: 0,
+      });
+    const confirmHomeProjectRequest = vi.fn(() => confirmDeferred.promise);
+
+    const client = {
+      ...baseClient,
+      getSnapshot: async () => {
+        const s = await baseClient.getSnapshot();
+        return {
+          ...s,
+          sessions: s.sessions.filter((x) => x.role === "agent"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+      orchestration: {
+        ...baseClient.orchestration,
+        sendHomeProjectRequest,
+        confirmHomeProjectRequest,
+      },
+    };
+
+    renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
+
+    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
+    const box = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "/pm dup Card A request" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    expect(await screen.findByTestId("home-project-ambiguity-card")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("home-project-candidate-p-storefront"));
+    expect(confirmHomeProjectRequest).toHaveBeenCalledTimes(1);
+
+    expect(select.disabled).toBe(true);
+
+    confirmDeferred.resolve({
+      kind: "delivered",
+      bindingId: "hb-card-a",
+      homeMessageId: "hm-card-a",
+      projectId: "p-storefront",
+      sessionId: "sess-pm-storefront",
+    });
+
+    expect(await screen.findByTestId("home-project-request-delivered")).toBeTruthy();
+    expect(select.disabled).toBe(false);
+
+    fireEvent.change(box, { target: { value: "/pm unknown Card B request" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(await screen.findByTestId("home-project-candidate-p-billing")).toBeTruthy();
+  });
+
+  it("intercepts project-targeted requests in SessionComposer when orchestrator session exists", async () => {
+    const baseClient = createMockClient();
+    const snapshot = await baseClient.getSnapshot();
+    const orchSession = snapshot.sessions.find((s) => s.role === "orchestrator" && !s.archivedAt);
+    expect(orchSession).toBeTruthy();
+
+    const sendMessageSpy = vi.fn(baseClient.sendMessage);
+    const sendHomeProjectRequest = vi.fn(
+      async (req: HomeProjectRequestInput): Promise<HomeProjectRequestResult> => ({
+        kind: "delivered",
+        bindingId: "hb-active-1",
+        homeMessageId: "hm-active-1",
+        projectId: req.targetProjectId ?? "p-storefront",
+        sessionId: "sess-pm-storefront",
+      }),
+    );
+
+    const client = {
+      ...baseClient,
+      sendMessage: sendMessageSpy,
+      orchestration: {
+        ...baseClient.orchestration,
+        sendHomeProjectRequest,
+      },
+    };
+
+    renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client, {
+      withRouter: true,
+    });
+
+    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "p-storefront" } });
+
+    const box = await screen.findByLabelText("Message");
+    fireEvent.change(box, { target: { value: "Run release check" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(1));
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+    expect(await screen.findByTestId("home-project-request-delivered")).toBeTruthy();
+  });
+
+  it("enforces one-time CAS, candidate, and epoch checks in mock orchestration client", async () => {
+    const client = createMockClient();
+    const snapshot = await client.getSnapshot();
+    const activeProject = snapshot.projects.find((p) => !p.archivedAt);
+    if (!activeProject) {
+      throw new Error("expected at least one active mock project");
+    }
+
+    const ambig = await client.orchestration.sendHomeProjectRequest({
+      content: "Check mock CAS",
+      projectName: "nonexistent-project",
+    });
+    expect(ambig.kind).toBe("ambiguous_project_target");
+    if (ambig.kind !== "ambiguous_project_target") return;
+
+    await expect(
+      client.orchestration.confirmHomeProjectRequest(ambig.bindingId, {
+        content: "Tampered text",
+        targetProjectId: activeProject.id,
+        targetEpoch: activeProject.createdAt,
+      }),
+    ).rejects.toThrow("raw_sha256_mismatch");
+
+    await expect(
+      client.orchestration.confirmHomeProjectRequest(ambig.bindingId, {
+        content: "Check mock CAS",
+        targetProjectId: activeProject.id,
+        targetEpoch: "wrong-epoch",
+      }),
+    ).rejects.toThrow("target_epoch_mismatch");
+
+    const delivered = await client.orchestration.confirmHomeProjectRequest(ambig.bindingId, {
+      content: "Check mock CAS",
+      targetProjectId: activeProject.id,
+      targetEpoch: activeProject.createdAt,
+    });
+    expect(delivered.kind).toBe("delivered");
+
+    await expect(
+      client.orchestration.confirmHomeProjectRequest(ambig.bindingId, {
+        content: "Check mock CAS",
+        targetProjectId: activeProject.id,
+        targetEpoch: activeProject.createdAt,
+      }),
+    ).rejects.toThrow("binding_not_pending");
+  });
+
+  it("ignores late confirmCandidate resolution when bindingId no longer matches active state", async () => {
+    const baseClient = createMockClient();
+    const confirmDeferred = Promise.withResolvers<HomeProjectRequestResult>();
+    const sendHomeProjectRequest = vi
+      .fn<(req: HomeProjectRequestInput) => Promise<HomeProjectRequestResult>>()
+      .mockResolvedValueOnce({
+        kind: "ambiguous_project_target",
+        bindingId: "hb-old",
+        homeMessageId: "hm-old",
+        reason: "multiple_matches",
+        candidates: [{ projectId: "p-a", projectName: "Alpha", targetEpoch: "ep-a" }],
+        wakes: 0,
+      })
+      .mockResolvedValueOnce({
+        kind: "ambiguous_project_target",
+        bindingId: "hb-new",
+        homeMessageId: "hm-new",
+        reason: "no_match",
+        candidates: [{ projectId: "p-b", projectName: "Beta", targetEpoch: "ep-b" }],
+        wakes: 0,
+      });
+    const confirmHomeProjectRequest = vi.fn(() => confirmDeferred.promise);
+    const client = {
+      ...baseClient,
+      orchestration: {
+        ...baseClient.orchestration,
+        sendHomeProjectRequest,
+        confirmHomeProjectRequest,
+      },
+    };
+
+    renderWithClient(<StaleConfirmHarness />, client);
+    fireEvent.click(screen.getByTestId("send-a"));
+    await waitFor(() => expect(screen.getByTestId("phase").textContent).toBe("hb-old"));
+
+    fireEvent.click(screen.getByTestId("confirm-a"));
+    expect(confirmHomeProjectRequest).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId("send-b"));
+    await waitFor(() => expect(screen.getByTestId("phase").textContent).toBe("hb-new"));
+
+    confirmDeferred.resolve({
+      kind: "delivered",
+      bindingId: "hb-old",
+      homeMessageId: "hm-old",
+      projectId: "p-a",
+      sessionId: "sess-old",
+    });
+
+    await waitFor(() => expect(screen.getByTestId("phase").textContent).toBe("hb-new"));
   });
 });

@@ -5,6 +5,7 @@ import { MessageCircleQuestion, Sparkles, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { SessionComposer } from "@/components/composer/composer";
+import type { HomeProjectInterceptDecision } from "@/components/orchestration/home-project-request-controller";
 import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/start-fresh";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -93,7 +94,8 @@ export function ThreadView({
   focusItemId,
   aboveComposer,
   composerExtraOptions,
-  shouldInterceptSend,
+  checkInterceptSend,
+  onInterceptBlocked,
   onInterceptSend,
   interceptSending,
 }: {
@@ -102,7 +104,8 @@ export function ThreadView({
   focusItemId?: string;
   aboveComposer?: React.ReactNode;
   composerExtraOptions?: React.ReactNode;
-  shouldInterceptSend?: (input: UserInputInit) => boolean;
+  checkInterceptSend?: (input: UserInputInit) => HomeProjectInterceptDecision;
+  onInterceptBlocked?: (targetLabel: string, content: string, message: string) => void;
   onInterceptSend?: (input: UserInputInit) => Promise<unknown>;
   interceptSending?: boolean;
 }) {
@@ -278,7 +281,8 @@ export function ThreadView({
                 running={running}
                 checking={checking}
                 extraOptions={composerExtraOptions}
-                shouldInterceptSend={shouldInterceptSend}
+                checkInterceptSend={checkInterceptSend}
+                onInterceptBlocked={onInterceptBlocked}
                 onInterceptSend={onInterceptSend}
                 interceptSending={interceptSending}
                 onMessageSent={() => setScrollSignal((n) => n + 1)}

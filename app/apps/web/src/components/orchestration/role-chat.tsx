@@ -118,7 +118,7 @@ export function StartComposer({
       if (context?.snapshot.attachments.length) {
         addAttachments(key, context.snapshot.attachments);
       }
-      toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
+      toast.error(t("role.sendError"), { description: e.message });
     },
   });
   const sendHomeProject = useMutation({
@@ -150,7 +150,13 @@ export function StartComposer({
       text: draft.text.trim(),
       attachments: toInputAttachments(draft.attachments),
     };
-    if (activeHomeController?.shouldIntercept(input)) {
+    const decision = activeHomeController?.checkIntercept(input);
+    if (decision?.kind === "blocked") {
+      activeHomeController?.reportBlocked(decision.targetLabel, decision.content, decision.message);
+      toast.error(decision.message);
+      return;
+    }
+    if (decision?.kind === "send") {
       sendHomeProject.mutate(input);
       return;
     }
@@ -359,7 +365,8 @@ export function RoleChat({
             />
           ) : undefined
         }
-        shouldInterceptSend={isHome ? homeController.shouldIntercept : undefined}
+        checkInterceptSend={isHome ? homeController.checkIntercept : undefined}
+        onInterceptBlocked={isHome ? homeController.reportBlocked : undefined}
         onInterceptSend={isHome ? homeController.sendTargeted : undefined}
         interceptSending={isHome ? homeController.isBusy : undefined}
       />

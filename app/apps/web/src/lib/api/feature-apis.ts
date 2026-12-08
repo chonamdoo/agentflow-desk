@@ -201,9 +201,9 @@ export interface HomeProjectRequestInput {
 }
 
 export interface ConfirmHomeProjectRequestInput {
+  content: string;
   targetProjectId: string;
   targetEpoch: string;
-  content?: string;
 }
 
 export interface HomeProjectCandidate {

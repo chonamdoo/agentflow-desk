@@ -2487,41 +2487,83 @@ impl DeskApp {
             let mut pane = ThreadPane::new(
                 cx,
                 Arc::new(move |intent| {
-                    if home_mode_for_send.load(Ordering::Acquire) {
+                    if home_mode_for_send.load(Ordering::Acquire)
+                        && intent.content.start.is_none()
+                    {
                         let raw_text = intent.content.text.trim();
-                        if !raw_text.is_empty() {
-                            let explicit_target = home_target_for_send
-                                .lock()
-                                .expect("home_project_target")
-                                .clone();
-                            let routed = if let Some(target) = explicit_target {
-                                Some((
-                                    target.project_name.clone(),
-                                    desk_protocol::HomeProjectRequestBody {
-                                        content: raw_text.to_string(),
-                                        target_project_id: Some(target.project_id),
-                                        project_name: None,
-                                        target_epoch: target.target_epoch,
-                                        home_message_id: None,
-                                        request_id: Some(format!(
-                                            "gpui-home-{}-{}",
-                                            chrono::Utc::now().timestamp_millis(),
-                                            intent.id
-                                        )),
-                                        when_busy: None,
-                                    },
-                                ))
-                            } else {
+                        let explicit_target = home_target_for_send
+                            .lock()
+                            .expect("home_project_target")
+                            .clone();
+                        let directive = (!raw_text.is_empty() && explicit_target.is_none())
+                            .then(|| {
                                 ui_components::home_project_request::parse_home_project_directive(
                                     raw_text,
                                 )
-                                .map(|directive| {
+                            })
+                            .flatten();
+                        if explicit_target.is_some() || directive.is_some() {
+                            if !intent.content.files.is_empty() {
+                                let target_label = explicit_target
+                                    .as_ref()
+                                    .map(|t| t.project_name.clone())
+                                    .or_else(|| directive.as_ref().map(|d| d.project_name.clone()))
+                                    .unwrap_or_default();
+                                let content = directive
+                                    .as_ref()
+                                    .map(|d| d.content.clone())
+                                    .unwrap_or_else(|| raw_text.to_string());
+                                let err_msg = ui_components::home_project_request::HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MSG
+                                    .to_string();
+                                let _ = backend_for_send.ui_tx.try_send(
+                                    BackendMsg::ChatSendFinished {
+                                        request: intent.id,
+                                        result: Err(
+                                            thread_pane::chat_send::SendFailure::Rejected(
+                                                err_msg.clone(),
+                                            ),
+                                        ),
+                                    },
+                                );
+                                let _ = backend_for_send.ui_tx.try_send(
+                                    BackendMsg::HomeProjectRequestFinished {
+                                        generation: intent.generation,
+                                        target_label,
+                                        content,
+                                        model_selection: intent.content.model_selection.clone(),
+                                        result: Err(err_msg),
+                                    },
+                                );
+                                return;
+                            }
+                            let routed = if let Some(target) = explicit_target {
+                                (!raw_text.is_empty()).then(|| {
                                     (
-                                        directive.project_name.clone(),
+                                        target.project_name.clone(),
                                         desk_protocol::HomeProjectRequestBody {
-                                            content: directive.content,
+                                            content: raw_text.to_string(),
+                                            target_project_id: Some(target.project_id),
+                                            project_name: None,
+                                            target_epoch: target.target_epoch,
+                                            home_message_id: None,
+                                            request_id: Some(format!(
+                                                "gpui-home-{}-{}",
+                                                chrono::Utc::now().timestamp_millis(),
+                                                intent.id
+                                            )),
+                                            when_busy: None,
+                                            model_selection: intent.content.model_selection.clone(),
+                                        },
+                                    )
+                                })
+                            } else {
+                                directive.map(|d| {
+                                    (
+                                        d.project_name.clone(),
+                                        desk_protocol::HomeProjectRequestBody {
+                                            content: d.content,
                                             target_project_id: None,
-                                            project_name: Some(directive.project_name),
+                                            project_name: Some(d.project_name),
                                             target_epoch: None,
                                             home_message_id: None,
                                             request_id: Some(format!(
@@ -2530,6 +2572,7 @@ impl DeskApp {
                                                 intent.id
                                             )),
                                             when_busy: None,
+                                            model_selection: intent.content.model_selection.clone(),
                                         },
                                     )
                                 })
@@ -2542,6 +2585,7 @@ impl DeskApp {
                                     },
                                 );
                                 backend_for_send.send_home_project_request(
+                                    intent.generation,
                                     Some(intent.id),
                                     target_label,
                                     req,
@@ -6617,10 +6661,15 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::HomeProjectRequestFinished {
+                generation,
                 target_label,
                 content,
+                model_selection,
                 result,
             } => {
+                if generation != self.backend.connection_generation() {
+                    return;
+                }
                 let names: HashMap<String, String> = self
                     .projects
                     .iter()
@@ -6629,12 +6678,20 @@ impl DeskApp {
                 self.home_project_request_state.apply_request_result(
                     target_label,
                     content,
+                    model_selection,
                     result,
                     |pid| names.get(pid).cloned(),
                 );
                 cx.notify();
             }
-            BackendMsg::HomeProjectConfirmFinished { binding_id, result } => {
+            BackendMsg::HomeProjectConfirmFinished {
+                generation,
+                binding_id,
+                result,
+            } => {
+                if generation != self.backend.connection_generation() {
+                    return;
+                }
                 let names: HashMap<String, String> = self
                     .projects
                     .iter()
@@ -6655,7 +6712,9 @@ impl DeskApp {
                 if let Some((binding_id, body)) =
                     self.home_project_request_state.begin_confirm(&project_id)
                 {
-                    self.backend.confirm_home_project_request(binding_id, body);
+                    let generation = self.backend.connection_generation();
+                    self.backend
+                        .confirm_home_project_request(generation, binding_id, body);
                     cx.notify();
                 }
             }
@@ -15151,8 +15210,10 @@ impl DeskApp {
         viewport_width: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        self.home_mode_active_slot
-            .store(self.center_mode == CenterMode::Home, Ordering::Release);
+        self.home_mode_active_slot.store(
+            self.center_mode == CenterMode::Home && !self.new_task_draft_mode,
+            Ordering::Release,
+        );
         let center = match self.center_mode {
             CenterMode::Home => self.render_home_body(palette, confirm_count, cx),
             CenterMode::Setup => {

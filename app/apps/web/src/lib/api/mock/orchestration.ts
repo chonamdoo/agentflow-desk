@@ -128,6 +128,10 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
     if (!found) throw new Error(`No PR ${id}`);
     return live(found);
   };
+  const pendingHomeBindings = new Map<
+    string,
+    { homeMessageId: string; content: string; candidates: string[]; consumed: boolean }
+  >();
 
   return {
     async updateSession(id, patch) {
@@ -209,6 +213,12 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
           });
         }
         const candidatePool = matches.length > 1 ? matches : activeProjects;
+        pendingHomeBindings.set(bindingId, {
+          homeMessageId,
+          content: req.content.trim(),
+          candidates: candidatePool.map((p) => p.id),
+          consumed: false,
+        });
         return delay({
           kind: "ambiguous_project_target" as const,
           bindingId,
@@ -223,18 +233,27 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
         });
       },
       async confirmHomeProjectRequest(bindingId, req) {
+        const pending = pendingHomeBindings.get(bindingId);
+        if (!pending) throw new Error("binding_not_found");
+        if (pending.consumed) throw new Error("binding_not_pending");
+        if (pending.content !== req.content.trim()) throw new Error("raw_sha256_mismatch");
+        if (!pending.candidates.includes(req.targetProjectId)) {
+          throw new Error("target_not_candidate");
+        }
         const project = world.snapshot.projects.find(
           (p) => !p.archivedAt && p.id === req.targetProjectId,
         );
-        if (!project) throw new Error("Target project is not registered or has been released.");
-        const session = ensure("pm", project.id);
-        if (req.content?.trim()) {
-          await deps.sendMessage(session.id, { text: req.content }, "queue");
+        if (!project) throw new Error("project_not_found");
+        if (project.createdAt !== req.targetEpoch) {
+          throw new Error("target_epoch_mismatch");
         }
+        pending.consumed = true;
+        const session = ensure("pm", project.id);
+        await deps.sendMessage(session.id, { text: req.content.trim() }, "queue");
         return delay({
           kind: "delivered" as const,
           bindingId,
-          homeMessageId: uid("hm"),
+          homeMessageId: pending.homeMessageId,
           projectId: project.id,
           sessionId: session.id,
         });
