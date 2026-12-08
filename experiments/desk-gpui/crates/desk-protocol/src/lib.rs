@@ -140,6 +140,7 @@ pub use bots::{
 pub use client::{
     DeskClient, FactorySettings, SelfImprovementLesson, SelfImprovementProjectState,
     SelfImprovementProposal, SelfImprovementProposalExport, SelfImprovementSettings,
+    SessionTranscriptExport,
 };
 pub use computer::{
     ActiveComputerSessionDto, BotComputerEventStream, BotComputerStreamEvent,

@@ -1149,3 +1149,23 @@ fn project_deserializes_factory_limits_and_handles_missing_or_null() {
     .expect("project with null factoryLimits");
     assert_eq!(null_limits.factory_limits, None);
 }
+
+#[test]
+fn session_transcript_export_deserializes_markdown_and_json() {
+    let parsed: desk_protocol::SessionTranscriptExport = serde_json::from_value(json!({
+        "fileName": "export-demo-2026-12-08.md",
+        "markdown": "# Export Demo\n",
+        "jsonFileName": "export-demo-2026-12-08.json",
+        "json": {
+            "schemaVersion": 1,
+            "turns": []
+        }
+    }))
+    .expect("session transcript export");
+    assert_eq!(parsed.file_name, "export-demo-2026-12-08.md");
+    assert_eq!(
+        parsed.json_file_name.as_deref(),
+        Some("export-demo-2026-12-08.json")
+    );
+    assert_eq!(parsed.json.as_ref().unwrap()["schemaVersion"], json!(1));
+}

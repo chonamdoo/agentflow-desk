@@ -40,20 +40,20 @@ use desk_protocol::{
     RoomProgressEvent, RoomSummary, RuntimeResponse, ScheduleCalendarResponse, SecretsListResponse,
     SelfImprovementProjectState, SelfImprovementProposalExport, SelfImprovementSettings,
     SendExecuteRequest, SendRoomMessageRequest, ServerTranscriptSearchQuery,
-    ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus, SessionWorkItem,
-    SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse,
-    SetupLoginCommandResponse, SetupStatusResponse, SlashCommand, StartSessionOutcome,
-    StartSessionRequest, StartSideChatRequest, TailscalePairRequest, TailscalePairResponse,
-    TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields, ToolOutputBlobResponse, TurnStatus,
-    UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
-    UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UploadBotToneRequest,
-    UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse,
-    UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
-    UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
-    VoiceInventoryResponse, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
-    WorkflowRunStepsResponse, classify_project_remove_blocker, classify_project_remove_op,
-    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
-    parse_project_remove_http_blocker,
+    ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus, SessionTranscriptExport,
+    SessionWorkItem, SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument,
+    SetupCompleteResponse, SetupLoginCommandResponse, SetupStatusResponse, SlashCommand,
+    StartSessionOutcome, StartSessionRequest, StartSideChatRequest, TailscalePairRequest,
+    TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields,
+    ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse, UpdateNotesResponse,
+    UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse,
+    UploadBotToneRequest, UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest,
+    UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary,
+    UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
+    UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
+    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
+    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -73,7 +73,7 @@ use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::NewSessionSubmit;
 use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote_desk};
 use crate::server_host::{ManagedDeskServer, ServerLaunchOptions, ensure_local_desk_running};
-use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
+use crate::thread_pane::{ThreadExportFormat, ThreadItemView, ThreadRoleKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionMode {
@@ -224,6 +224,11 @@ pub enum BackendMsg {
     SessionCompacted {
         session_id: String,
         result: Result<(), String>,
+    },
+    SessionExported {
+        session_id: String,
+        format: ThreadExportFormat,
+        result: Result<SessionTranscriptExport, String>,
     },
     SelectSession(String),
     JumpToSearchHit {
@@ -2358,6 +2363,31 @@ impl BackendController {
             };
             let _ = tx
                 .send(BackendMsg::SessionCompacted { session_id, result })
+                .await;
+        });
+    }
+
+    pub fn export_session(&self, session_id: String, format: ThreadExportFormat) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionExported {
+                session_id,
+                format,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .export_session(&session_id)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::SessionExported {
+                    session_id,
+                    format,
+                    result,
+                })
                 .await;
         });
     }

@@ -2471,6 +2471,7 @@ impl DeskApp {
         let backend_for_recovery = backend.clone();
         let backend_for_side_chat = backend.clone();
         let backend_for_compact = backend.clone();
+        let backend_for_export = backend.clone();
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
                 cx,
@@ -2560,6 +2561,9 @@ impl DeskApp {
             }));
             pane.set_on_compact_session(Arc::new(move |sid| {
                 backend_for_compact.compact_session(sid);
+            }));
+            pane.set_on_export_thread(Arc::new(move |sid, format| {
+                backend_for_export.export_session(sid, format);
             }));
             pane.set_on_transition_work_item(Arc::new(
                 move |sid, item_id, status, evidence_ref| {
@@ -6494,6 +6498,18 @@ impl DeskApp {
                             });
                         }
                     }
+                }
+                cx.notify();
+            }
+            BackendMsg::SessionExported {
+                session_id,
+                format,
+                result,
+            } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.apply_session_export_result(format, result, cx);
+                    });
                 }
                 cx.notify();
             }

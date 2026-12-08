@@ -418,6 +418,8 @@ describe("session row menu", () => {
     copyLink: vi.fn(async () => {}),
     copyMarkdown: vi.fn(),
     downloadMarkdown: vi.fn(),
+    copyJson: vi.fn(),
+    downloadJson: vi.fn(),
     canMakeAutomation: true,
     makeAutomation: vi.fn(),
     canStop: false,
@@ -444,6 +446,8 @@ describe("session row menu", () => {
       "Copy link",
       "Copy as Markdown",
       "Download as Markdown",
+      "Copy as JSON",
+      "Download as JSON",
       "Stop",
       "—",
       "Archive",
@@ -454,20 +458,28 @@ describe("session row menu", () => {
       "Copy link",
       "Copy as Markdown",
       "Download as Markdown",
+      "Copy as JSON",
+      "Download as JSON",
       "—",
       "Archive",
     ]);
   });
 
-  it("copies and downloads the transcript as Markdown, saying secrets are redacted", () => {
+  it("copies and downloads the transcript as Markdown and JSON, saying secrets are redacted", () => {
     const actions = fake({});
     const entries = sessionMenuEntries(actions, vi.fn());
     action(entries, "Copy as Markdown")?.onSelect();
     expect(actions.copyMarkdown).toHaveBeenCalled();
     action(entries, "Download as Markdown")?.onSelect();
     expect(actions.downloadMarkdown).toHaveBeenCalled();
+    action(entries, "Copy as JSON")?.onSelect();
+    expect(actions.copyJson).toHaveBeenCalled();
+    action(entries, "Download as JSON")?.onSelect();
+    expect(actions.downloadJson).toHaveBeenCalled();
     expect(action(entries, "Copy as Markdown")?.hint).toBe("Secrets redacted");
     expect(action(entries, "Download as Markdown")?.hint).toBe("Secrets redacted");
+    expect(action(entries, "Copy as JSON")?.hint).toBe("Secrets redacted");
+    expect(action(entries, "Download as JSON")?.hint).toBe("Secrets redacted");
   });
 
   it("offers Unarchive for archived sessions and keeps focus for Rename", () => {

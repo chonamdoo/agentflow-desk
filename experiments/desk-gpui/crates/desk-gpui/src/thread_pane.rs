@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use desk_protocol::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, GenUiField, GenUiKind,
-    McpPreviewServer, ResumableSessionEntry, SendMessageModelSelection, SessionWorkItem,
-    SlashCommand, StartSessionRequest,
+    McpPreviewServer, ResumableSessionEntry, SendMessageModelSelection, SessionTranscriptExport,
+    SessionWorkItem, SlashCommand, StartSessionRequest,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
@@ -58,7 +58,7 @@ use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
     SharedChatTextSelection, context_menu_container, context_menu_divider, context_menu_header,
     context_menu_item, context_menu_section_label, excerpt_for_followup, make_block_id,
-    matches_chat_search, render_copy_chip, selection_highlight_color,
+    matches_chat_search, render_copy_chip, render_labeled_copy_chip, selection_highlight_color,
 };
 use crate::task_pane::normalize_session_title;
 use crate::theme::{
@@ -1528,6 +1528,14 @@ pub type SideChatHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
 /// Callback invoked when the user triggers `/compact` from the thread composer.
 pub type CompactSessionHandler = Arc<dyn Fn(String) + Send + Sync>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadExportFormat {
+    Markdown,
+    Json,
+}
+
+pub type ExportThreadHandler = Arc<dyn Fn(String, ThreadExportFormat) + Send + Sync>;
+
 /// Returns the plain-Korean SSOT status badge specification for a work-item status.
 pub fn work_item_status_badge_spec(status: &str) -> StatusBadgeSpec {
     match status {
@@ -1784,6 +1792,7 @@ pub struct ThreadPane {
     workflow_btw_priority: bool,
     on_side_chat: Option<SideChatHandler>,
     on_compact_session: Option<CompactSessionHandler>,
+    on_export_thread: Option<ExportThreadHandler>,
     working_started_at: Option<Instant>,
     working_last_activity_at: Option<Instant>,
     working_final_elapsed_ms: Option<u64>,
@@ -1957,6 +1966,7 @@ impl ThreadPane {
             workflow_btw_priority: false,
             on_side_chat: None,
             on_compact_session: None,
+            on_export_thread: None,
             working_started_at: None,
             working_last_activity_at: None,
             working_final_elapsed_ms: None,
@@ -2788,6 +2798,10 @@ impl ThreadPane {
 
     pub fn set_on_compact_session(&mut self, handler: CompactSessionHandler) {
         self.on_compact_session = Some(handler);
+    }
+
+    pub fn set_on_export_thread(&mut self, handler: ExportThreadHandler) {
+        self.on_export_thread = Some(handler);
     }
 
     fn has_completed_reply(&self) -> bool {
@@ -3954,7 +3968,12 @@ impl ThreadPane {
         }
     }
 
-    fn copy_text_with_feedback(&mut self, item_id: String, text: String, cx: &mut Context<Self>) {
+    pub(crate) fn copy_text_with_feedback(
+        &mut self,
+        item_id: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
         if text.is_empty() {
             return;
         }
@@ -3975,6 +3994,63 @@ impl ThreadPane {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn resolve_session_export_payload(
+        format: ThreadExportFormat,
+        result: Result<SessionTranscriptExport, String>,
+    ) -> Result<(&'static str, String), String> {
+        let export = result.map_err(|err| format!("대화 내보내기 실패: {err}"))?;
+        match format {
+            ThreadExportFormat::Markdown => Ok(("export:md", export.markdown)),
+            ThreadExportFormat::Json => {
+                let value = export
+                    .json
+                    .ok_or_else(|| "대화 내보내기 JSON 데이터가 비어 있습니다.".to_string())?;
+                let pretty = serde_json::to_string_pretty(&value)
+                    .map_err(|err| format!("대화 내보내기 JSON 직렬화 실패: {err}"))?;
+                Ok(("export:json", pretty))
+            }
+        }
+    }
+
+    pub(crate) fn apply_session_export_result(
+        &mut self,
+        format: ThreadExportFormat,
+        result: Result<SessionTranscriptExport, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match Self::resolve_session_export_payload(format, result) {
+            Ok((feedback_id, payload)) => {
+                self.error_message = None;
+                self.copy_text_with_feedback(feedback_id.to_string(), payload, cx);
+            }
+            Err(err) => {
+                self.copied_item_id = None;
+                self.error_message = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn trigger_thread_export(
+        &mut self,
+        format: ThreadExportFormat,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        if let (Some(session_id), Some(handler)) =
+            (self.session_id.clone(), self.on_export_thread.clone())
+        {
+            self.error_message = None;
+            handler(session_id, format);
+            cx.notify();
+            return;
+        }
+        self.copied_item_id = None;
+        self.error_message =
+            Some("서버에 연결된 상태에서만 전체 대화를 내보낼 수 있습니다.".to_string());
+        cx.notify();
     }
 
     fn format_transcript(&self) -> String {
@@ -5883,7 +5959,50 @@ impl Render for ThreadPane {
                                     .flex_shrink_0()
                                     .child(status_badge(palette, status_spec)),
                             ),
-                    ),
+                    )
+                    .when(self.session_id.is_some() && !self.items.is_empty(), |row| {
+                        let md_copied = self.copied_item_id.as_deref() == Some("export:md");
+                        let json_copied = self.copied_item_id.as_deref() == Some("export:json");
+                        let pane_md = cx.entity().clone();
+                        let pane_json = cx.entity().clone();
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S1U))
+                                .child(render_labeled_copy_chip(
+                                    "thread-export-md-btn",
+                                    "MD 복사",
+                                    "✓ MD 복사됨",
+                                    md_copied,
+                                    palette,
+                                    move |_, cx| {
+                                        pane_md.update(cx, |this, cx| {
+                                            this.trigger_thread_export(
+                                                ThreadExportFormat::Markdown,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                ))
+                                .child(render_labeled_copy_chip(
+                                    "thread-export-json-btn",
+                                    "JSON 복사",
+                                    "✓ JSON 복사됨",
+                                    json_copied,
+                                    palette,
+                                    move |_, cx| {
+                                        pane_json.update(cx, |this, cx| {
+                                            this.trigger_thread_export(
+                                                ThreadExportFormat::Json,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                )),
+                        )
+                    }),
             );
         }
 
@@ -7093,6 +7212,36 @@ impl Render for ThreadPane {
                                 cx.write_to_clipboard(ClipboardItem::new_string(transcript));
                             }
                             cx.notify();
+                        });
+                    },
+                ));
+            }
+
+            {
+                let p = pane_entity.clone();
+                popover = popover.child(context_menu_item(
+                    "thread-ctx-export-md",
+                    "전체 대화 Markdown 복사",
+                    None,
+                    palette,
+                    move |_, cx| {
+                        p.update(cx, |this, cx| {
+                            this.trigger_thread_export(ThreadExportFormat::Markdown, cx);
+                        });
+                    },
+                ));
+            }
+
+            {
+                let p = pane_entity.clone();
+                popover = popover.child(context_menu_item(
+                    "thread-ctx-export-json",
+                    "전체 대화 JSON 복사",
+                    None,
+                    palette,
+                    move |_, cx| {
+                        p.update(cx, |this, cx| {
+                            this.trigger_thread_export(ThreadExportFormat::Json, cx);
                         });
                     },
                 ));
@@ -11914,5 +12063,52 @@ mod tests {
             file_evidence: None,
         };
         assert_eq!(tool_row_error_state(&ok), (false, None));
+    }
+
+    #[test]
+    fn thread_pane_export_payload_fails_closed_without_unredacted_fallback() {
+        let export = desk_protocol::SessionTranscriptExport {
+            file_name: "session.md".to_string(),
+            markdown: "# Demo\n\n[REDACTED]".to_string(),
+            json_file_name: Some("session.json".to_string()),
+            json: Some(serde_json::json!({
+                "schemaVersion": 1,
+                "session": { "id": "sess-export-1" },
+                "items": []
+            })),
+        };
+        let (md_key, md_body) = ThreadPane::resolve_session_export_payload(
+            ThreadExportFormat::Markdown,
+            Ok(export.clone()),
+        )
+        .expect("markdown export succeeds");
+        assert_eq!(md_key, "export:md");
+        assert!(md_body.contains("[REDACTED]"));
+
+        let (json_key, json_body) =
+            ThreadPane::resolve_session_export_payload(ThreadExportFormat::Json, Ok(export))
+                .expect("json export succeeds");
+        assert_eq!(json_key, "export:json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_body).expect("valid json");
+        assert_eq!(parsed["schemaVersion"], 1);
+        assert_eq!(parsed["session"]["id"], "sess-export-1");
+
+        let missing_json = desk_protocol::SessionTranscriptExport {
+            file_name: "session.md".to_string(),
+            markdown: "# Demo".to_string(),
+            json_file_name: None,
+            json: None,
+        };
+        assert!(
+            ThreadPane::resolve_session_export_payload(ThreadExportFormat::Json, Ok(missing_json),)
+                .is_err()
+        );
+        assert!(
+            ThreadPane::resolve_session_export_payload(
+                ThreadExportFormat::Markdown,
+                Err("network error".to_string()),
+            )
+            .is_err()
+        );
     }
 }
