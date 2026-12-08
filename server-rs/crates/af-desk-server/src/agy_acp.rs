@@ -861,24 +861,26 @@ fn removal_target_has_glob_component(target: &Path, base_cwd: &Path) -> bool {
     })
 }
 
-fn removal_walk_roots(target: &Path, base_cwd: &Path) -> Option<[PathBuf; 2]> {
-    if removal_target_has_glob_component(target, base_cwd) {
-        return None;
-    }
+fn literal_path_within_workspace(target: &Path, base_cwd: &Path) -> Option<PathBuf> {
     let literal = lexically_normalized(&if target.is_absolute() {
         target.to_path_buf()
     } else {
         base_cwd.join(target)
     });
-    let within_literal_base = literal.starts_with(lexically_normalized(base_cwd))
+    let within = literal.starts_with(lexically_normalized(base_cwd))
         || std::fs::canonicalize(base_cwd)
             .ok()
             .is_some_and(|canon_base| literal.starts_with(canon_base));
-    if !within_literal_base {
+    within.then_some(literal)
+}
+
+fn removal_walk_roots(target: &Path, base_cwd: &Path) -> Option<[PathBuf; 2]> {
+    if removal_target_has_glob_component(target, base_cwd) {
         return None;
     }
+    let literal = literal_path_within_workspace(target, base_cwd)?;
     let canonical = resolve_path_for_containment(target, base_cwd)?;
-    Some([literal, canonical])
+    Some([canonical, literal])
 }
 
 fn removal_root_holds_protected_entry(root: &Path, seen: &mut usize) -> bool {
@@ -1150,6 +1152,7 @@ pub fn permission_outcome_for_policy_with_context(
             let all_contained = !target_paths.is_empty()
                 && target_paths.iter().all(|target| {
                     path_is_within_root(target, base_cwd, base_cwd)
+                        && literal_path_within_workspace(target, base_cwd).is_some()
                         && !path_has_protected_component(target, base_cwd)
                 })
                 && !(matches!(kind, "delete" | "move")
@@ -7663,6 +7666,7 @@ done
         std::os::unix::fs::symlink("../vendor", workspace.join("plain/to_vendor"))
             .expect("link to vendor");
         std::os::unix::fs::symlink("../plain", workspace.join("holder/.git")).expect(".git link");
+        std::os::unix::fs::symlink("vendor", workspace.join("lnk")).expect("lnk");
         let options = json!([
             { "optionId": "allow", "kind": "allow_once" },
             { "optionId": "reject", "kind": "reject_once" }
@@ -7689,6 +7693,13 @@ done
                 .unwrap_or_default()
                 .to_string()
         };
+        for kind in ["delete", "move", "edit", "write"] {
+            assert_eq!(
+                outcome(kind, "node_modules/foo/../../../outside.txt"),
+                "reject",
+                "{kind} literal path escaping the workspace through a link"
+            );
+        }
         for kind in ["delete", "move"] {
             assert_eq!(
                 outcome(kind, "node_modules/foo/../../vendor"),
@@ -7700,6 +7711,13 @@ done
                 "reject",
                 "{kind} literal workspace root via link"
             );
+            for linked in ["lnk", "lnk/", "plain/to_vendor", "plain/to_vendor/"] {
+                assert_eq!(
+                    outcome(kind, linked),
+                    "reject",
+                    "{kind} link {linked} whose target holds a nested .git"
+                );
+            }
             for glob in [
                 "vendor/*",
                 "*/pkg",
