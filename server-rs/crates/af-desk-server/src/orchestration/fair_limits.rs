@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
+
+use super::fleet_projector::{GlobalHoldGate, ProjectSyncHealth};
 
 /// Environment variable disabling Class B global/provider/project capacity caps while preserving Class A global hold enforcement.
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
@@ -29,7 +30,7 @@ pub fn is_class_b_disabled() -> bool {
     is_class_b_disabled_value(std::env::var(CLASS_B_OFF_ENV).ok().as_deref())
 }
 
-/// Stable `af-board/1` waiting classification governing whether a live run occupies a capacity slot.
+/// Stable `af-board/1` waiting classification governing whether a live run occupies an admission slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WaitingKind {
@@ -37,16 +38,16 @@ pub enum WaitingKind {
     None,
     /// Waiting for controller progression tick; occupies a slot.
     Controller,
-    /// Waiting for human input; does not occupy a slot (`G3`).
+    /// Waiting for human input; does not occupy an admission slot (`G3`).
     Human,
-    /// Waiting on provider backoff; does not occupy a slot (`G3`).
+    /// Waiting on provider backoff; does not occupy an admission slot (`G3`).
     ProviderBackoff,
-    /// Waiting on CI checks; does not occupy a slot (`G3`).
+    /// Waiting on CI checks; does not occupy an admission slot (`G3`).
     Ci,
 }
 
 impl WaitingKind {
-    /// Returns true when a live run in this waiting state occupies global, provider, and project capacity.
+    /// Returns true when a live run in this waiting state occupies admission capacity.
     pub fn occupies_capacity(self) -> bool {
         !matches!(self, Self::Human | Self::ProviderBackoff | Self::Ci)
     }
@@ -71,12 +72,12 @@ impl ProjectHealth {
     }
 }
 
-impl From<super::fleet_projector::ProjectSyncHealth> for ProjectHealth {
-    fn from(health: super::fleet_projector::ProjectSyncHealth) -> Self {
+impl From<ProjectSyncHealth> for ProjectHealth {
+    fn from(health: ProjectSyncHealth) -> Self {
         match health {
-            super::fleet_projector::ProjectSyncHealth::Healthy => Self::Healthy,
-            super::fleet_projector::ProjectSyncHealth::Stale => Self::Stale,
-            super::fleet_projector::ProjectSyncHealth::LockStuck => Self::LockStuck,
+            ProjectSyncHealth::Healthy => Self::Healthy,
+            ProjectSyncHealth::Stale => Self::Stale,
+            ProjectSyncHealth::LockStuck => Self::LockStuck,
         }
     }
 }
@@ -179,11 +180,14 @@ pub struct QueuedAdmission {
 pub struct LiveRunSlot {
     /// Run identifier.
     pub run_id: String,
+    /// Optional request identifier linking this live run back to its in-flight admission reservation.
+    #[serde(default)]
+    pub request_id: Option<String>,
     /// Provider running or assigned to this run.
     pub provider: String,
     /// True when a host worker process is currently attached to this run.
     pub attached: bool,
-    /// Current waiting classification for capacity accounting.
+    /// Current waiting classification for admission capacity accounting.
     pub waiting: WaitingKind,
 }
 
@@ -230,45 +234,17 @@ impl ProjectCapacitySnapshot {
     }
 }
 
-/// Class A global hold drain gate state (`G5`).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct GlobalHoldGate {
-    active_generation: Option<u64>,
-    drained_projects: BTreeSet<String>,
-}
-
-impl GlobalHoldGate {
-    /// Returns true while a global hold is active and admissions/attaches are blocked.
-    pub fn is_active(&self) -> bool {
-        self.active_generation.is_some()
-    }
-
-    /// Returns the active global hold generation if set.
-    pub fn generation(&self) -> Option<u64> {
-        self.active_generation
-    }
-
-    /// Returns the set of projects that have reported `hold.drained` for the active generation.
-    pub fn drained_projects(&self) -> &BTreeSet<String> {
-        &self.drained_projects
-    }
-}
-
-/// Errors returned when managing the Class A global hold drain gate (`G5`).
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum HoldGateError {
-    /// Attempted to record drain or clear hold when no global hold is active.
-    #[error("global hold is not active")]
-    HoldNotActive,
-    /// Attempted to mark a degraded project as drained while its repository lock/snapshot is stuck.
-    #[error("project {project_id} is degraded ({health:?}) and cannot be marked drained")]
-    DegradedProject {
-        project_id: String,
-        health: ProjectHealth,
-    },
-    /// Attempted to clear a global hold before every registered project emitted `hold.drained`.
-    #[error("cannot clear global hold before all projects are drained: {missing:?}")]
-    UndrainedProjects { missing: Vec<String> },
+/// In-flight capacity reservation recorded immediately upon admission until reflected in a snapshot or released.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InFlightReservation {
+    /// Unique admitted request identifier.
+    pub request_id: String,
+    /// Project owning this admitted request.
+    pub project_id: String,
+    /// Provider reserved for this admitted request.
+    pub provider: String,
+    /// Monotonic admission sequence assigned at admission time.
+    pub admit_seq: u64,
 }
 
 /// Reason why admission or attach was denied.
@@ -279,6 +255,10 @@ pub enum GateDenyReason {
     GlobalHoldActive,
     /// No queued slices exist across any eligible project.
     NoQueuedWork,
+    /// Every queued slice is already held as an in-flight admission reservation.
+    AllQueuedReserved,
+    /// Target project was absent from the authoritative snapshot list (fail-closed).
+    UnknownProject,
     /// Target project is `Stale` or `LockStuck` and cannot admit or attach.
     ProjectDegraded,
     /// Global live run capacity (`G1`) is saturated.
@@ -309,7 +289,7 @@ pub struct AdmittedSlice {
 /// Outcome of an admission gate evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdmissionDecision {
-    /// Next slice selected for admission.
+    /// Next slice selected and reserved for admission.
     Admitted(AdmittedSlice),
     /// No slice may be admitted right now.
     Denied(GateDenyReason),
@@ -327,18 +307,21 @@ pub enum AttachDecision {
 /// Fleet-wide capacity summary derived by the fair scheduler.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetCapacitySummary {
-    /// Total admission-counted occupancy across all projects (`view` sum).
+    /// Total admission-counted occupancy across all projects plus unreflected in-flight reservations.
     pub global_usage: usize,
-    /// Total currently attached live worker processes across all projects (`procs` sum).
+    /// Total currently attached live worker OS processes across all projects (`procs` sum).
     pub live_worker_processes: usize,
-    /// Per-provider admission-counted occupancy.
+    /// Per-provider admission-counted occupancy including unreflected in-flight reservations.
     pub provider_usage: BTreeMap<String, usize>,
-    /// Per-provider currently attached live worker processes.
+    /// Per-provider currently attached live worker OS processes.
     pub provider_live_processes: BTreeMap<String, usize>,
     /// Count of degraded (`Stale` or `LockStuck`) projects accounted via host `live_children`.
     pub degraded_projects: usize,
+    /// Number of unreflected in-flight admission reservations currently occupying capacity.
+    pub active_reservations: usize,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
 struct PolicyGuards {
     no_global_cap: bool,
@@ -350,16 +333,17 @@ struct PolicyGuards {
     no_last_seq_tiebreak: bool,
     waiting_non_occupying_holds_slot: bool,
     admit_ignores_hold: bool,
-    clear_before_drain: bool,
+    no_inflight_reservation: bool,
 }
 
-/// Stateful Class B fair scheduler with Class A global hold drain enforcement.
+/// Stateful Class B fair scheduler consuming the Class A `GlobalHoldGate` and reserving in-flight admissions.
 #[derive(Debug, Clone)]
 pub struct FairScheduler {
     config: FairLimitsConfig,
     next_admit_seq: u64,
     last_admitted_seq: BTreeMap<String, u64>,
-    hold_gate: GlobalHoldGate,
+    in_flight_reservations: BTreeMap<String, InFlightReservation>,
+    #[cfg(test)]
     guards: PolicyGuards,
 }
 
@@ -370,7 +354,8 @@ impl FairScheduler {
             config,
             next_admit_seq: 0,
             last_admitted_seq: BTreeMap::new(),
-            hold_gate: GlobalHoldGate::default(),
+            in_flight_reservations: BTreeMap::new(),
+            #[cfg(test)]
             guards: PolicyGuards::default(),
         }
     }
@@ -385,14 +370,9 @@ impl FairScheduler {
         &self.config
     }
 
-    /// Updates the scheduler configuration while preserving fairness sequence history and hold state.
+    /// Updates the scheduler configuration while preserving fairness sequence history and active reservations.
     pub fn set_config(&mut self, config: FairLimitsConfig) {
         self.config = config;
-    }
-
-    /// Returns the Class A global hold gate state.
-    pub fn hold_gate(&self) -> &GlobalHoldGate {
-        &self.hold_gate
     }
 
     /// Returns the last monotonic admission sequence recorded for `project_id`, or `0` if never admitted.
@@ -400,76 +380,35 @@ impl FairScheduler {
         self.last_admitted_seq.get(project_id).copied().unwrap_or(0)
     }
 
-    /// Activates a Class A global hold generation, resetting per-project drain confirmations (`G5`).
-    pub fn activate_global_hold(&mut self, generation: u64) {
-        self.hold_gate.active_generation = Some(generation);
-        self.hold_gate.drained_projects.clear();
+    /// Returns all currently active in-flight admission reservations keyed by `request_id`.
+    pub fn in_flight_reservations(&self) -> &BTreeMap<String, InFlightReservation> {
+        &self.in_flight_reservations
     }
 
-    /// Marks `project_id` as drained for the active global hold generation (`hold.drained`).
-    pub fn mark_project_drained(
-        &mut self,
-        project_id: impl Into<String>,
-        health: ProjectHealth,
-    ) -> Result<(), HoldGateError> {
-        if !self.hold_gate.is_active() {
-            return Err(HoldGateError::HoldNotActive);
-        }
-        let pid = project_id.into();
-        if health.is_degraded() {
-            return Err(HoldGateError::DegradedProject {
-                project_id: pid,
-                health,
-            });
-        }
-        self.hold_gate.drained_projects.insert(pid);
-        Ok(())
+    /// Releases an in-flight admission reservation when `af start` fails, cancels, or completes.
+    pub fn release_reservation(&mut self, request_id: &str) -> Option<InFlightReservation> {
+        self.in_flight_reservations.remove(request_id)
     }
 
-    /// Returns true only when a global hold is active and every registered project has reported `hold.drained`.
-    pub fn all_projects_drained<'a, I>(&self, registered_projects: I) -> bool
-    where
-        I: IntoIterator<Item = &'a str>,
-    {
-        if !self.hold_gate.is_active() {
-            return false;
-        }
-        registered_projects
-            .into_iter()
-            .all(|pid| self.hold_gate.drained_projects.contains(pid))
+    /// Drops in-flight reservations that are now reflected as live runs in healthy project snapshots.
+    pub fn reconcile_reservations(&mut self, snapshots: &[ProjectCapacitySnapshot]) -> usize {
+        let observed = observed_healthy_request_ids(snapshots);
+        let before = self.in_flight_reservations.len();
+        self.in_flight_reservations
+            .retain(|req_id, _| !observed.contains(req_id));
+        before.saturating_sub(self.in_flight_reservations.len())
     }
 
-    /// Clears the active Class A global hold only after every registered project has reported `hold.drained` (`G5`).
-    pub fn clear_global_hold<'a, I>(&mut self, registered_projects: I) -> Result<(), HoldGateError>
-    where
-        I: IntoIterator<Item = &'a str>,
-    {
-        if !self.hold_gate.is_active() {
-            return Err(HoldGateError::HoldNotActive);
-        }
-        if !self.guards.clear_before_drain {
-            let missing: Vec<String> = registered_projects
-                .into_iter()
-                .filter(|pid| !self.hold_gate.drained_projects.contains(*pid))
-                .map(ToOwned::to_owned)
-                .collect();
-            if !missing.is_empty() {
-                return Err(HoldGateError::UndrainedProjects { missing });
-            }
-        }
-        self.hold_gate.active_generation = None;
-        self.hold_gate.drained_projects.clear();
-        Ok(())
-    }
-
-    /// Computes fleet-wide admission and attach occupancy across all project snapshots.
+    /// Computes fleet-wide admission and live worker process occupancy across all snapshots and unreflected reservations.
     pub fn summarize(&self, snapshots: &[ProjectCapacitySnapshot]) -> FleetCapacitySummary {
+        let observed = observed_healthy_request_ids(snapshots);
         let mut summary = FleetCapacitySummary {
             global_usage: 0,
             live_worker_processes: 0,
             provider_usage: BTreeMap::new(),
             provider_live_processes: BTreeMap::new(),
             degraded_projects: 0,
+            active_reservations: 0,
         };
 
         for project in snapshots {
@@ -480,7 +419,7 @@ impl FairScheduler {
 
             if project.health.is_degraded() {
                 summary.degraded_projects += 1;
-                if !self.guards.stale_counts_as_zero && !self.guards.stale_snapshot_counted {
+                if !self.guard_stale_counts_as_zero() && !self.guard_stale_snapshot_counted() {
                     for child in &project.host_live_children {
                         *summary
                             .provider_usage
@@ -500,7 +439,7 @@ impl FairScheduler {
                             .entry(run.provider.clone())
                             .or_insert(0) += 1;
                     }
-                    if run.attached && self.run_occupies_slot(run) {
+                    if run.attached {
                         *summary
                             .provider_live_processes
                             .entry(run.provider.clone())
@@ -510,20 +449,35 @@ impl FairScheduler {
             }
         }
 
+        if !self.guard_no_inflight_reservation() {
+            for res in self.in_flight_reservations.values() {
+                if observed.contains(&res.request_id) {
+                    continue;
+                }
+                summary.active_reservations += 1;
+                summary.global_usage = summary.global_usage.saturating_add(1);
+                *summary
+                    .provider_usage
+                    .entry(res.provider.clone())
+                    .or_insert(0) += 1;
+            }
+        }
+
         summary
     }
 
-    /// Selects and records the next fair admission across all projects (`G1`–`G5`, `FL-L1`).
+    /// Selects and reserves the next fair admission across all projects (`G1`–`G5`, `FL-L1`).
     pub fn select_next_admission(
         &mut self,
+        hold_gate: &GlobalHoldGate,
         snapshots: &[ProjectCapacitySnapshot],
     ) -> AdmissionDecision {
-        if self.hold_gate.is_active() && !self.guards.admit_ignores_hold {
+        if hold_gate.is_active() && !self.guard_admit_ignores_hold() {
             return AdmissionDecision::Denied(GateDenyReason::GlobalHoldActive);
         }
 
         let summary = self.summarize(snapshots);
-        if !self.guards.no_global_cap
+        if !self.guard_no_global_cap()
             && let Some(global_cap) = self.config.effective_global_cap()
             && summary.global_usage >= global_cap
         {
@@ -533,7 +487,11 @@ impl FairScheduler {
             });
         }
 
+        let observed = observed_healthy_request_ids(snapshots);
+        let unreflected_by_project = self.unreflected_reservations_by_project(&observed);
+
         let mut saw_any_queued = false;
+        let mut saw_unreserved_queued = false;
         let mut saw_project_cap_block = false;
         let mut last_provider_block: Option<(String, usize, usize)> = None;
         let mut base_candidates: Vec<(&ProjectCapacitySnapshot, &QueuedAdmission, usize, usize)> =
@@ -547,7 +505,15 @@ impl FairScheduler {
             if project.health.is_degraded() {
                 continue;
             }
-            let counted = self.project_counted_healthy(project);
+
+            let pending_for_project = unreflected_by_project
+                .get(&project.project_id)
+                .copied()
+                .unwrap_or(0);
+            let counted = self
+                .project_counted_healthy(project)
+                .saturating_add(pending_for_project);
+
             if let Some(proj_cap) = self
                 .config
                 .effective_project_cap(project.project_cap_override)
@@ -559,6 +525,12 @@ impl FairScheduler {
 
             let mut chosen_req: Option<&QueuedAdmission> = None;
             for req in &project.queued {
+                if !self.guard_no_inflight_reservation()
+                    && self.in_flight_reservations.contains_key(&req.request_id)
+                {
+                    continue;
+                }
+                saw_unreserved_queued = true;
                 if let Some(prov_cap) = self.config.effective_provider_cap(&req.provider) {
                     let prov_used = summary
                         .provider_usage
@@ -593,11 +565,14 @@ impl FairScheduler {
             if saw_project_cap_block {
                 return AdmissionDecision::Denied(GateDenyReason::ProjectCapacityFull);
             }
+            if !saw_unreserved_queued {
+                return AdmissionDecision::Denied(GateDenyReason::AllQueuedReserved);
+            }
             return AdmissionDecision::Denied(GateDenyReason::ProjectDegraded);
         }
 
         let burst_filtered: Vec<(&ProjectCapacitySnapshot, &QueuedAdmission, usize, usize)> =
-            if !self.guards.no_burst_cap
+            if !self.guard_no_burst_cap()
                 && let Some(burst) = self.config.burst_cap()
             {
                 let any_under_burst = base_candidates
@@ -615,7 +590,7 @@ impl FairScheduler {
                 base_candidates
             };
 
-        let selected = if self.guards.fifo_order {
+        let selected = if self.guard_fifo_order() {
             burst_filtered.into_iter().min_by_key(|(_, _, _, idx)| *idx)
         } else {
             burst_filtered
@@ -623,7 +598,7 @@ impl FairScheduler {
                 .min_by(|(p_a, _, c_a, idx_a), (p_b, _, c_b, idx_b)| {
                     c_a.cmp(c_b)
                         .then_with(|| {
-                            if self.guards.no_last_seq_tiebreak {
+                            if self.guard_no_last_seq_tiebreak() {
                                 idx_a.cmp(idx_b)
                             } else {
                                 self.last_admitted_seq(&p_a.project_id)
@@ -640,45 +615,61 @@ impl FairScheduler {
 
         self.next_admit_seq = self.next_admit_seq.saturating_add(1);
         let admit_seq = self.next_admit_seq;
-        self.last_admitted_seq
-            .insert(project.project_id.clone(), admit_seq);
+        let project_id = project.project_id.clone();
+        let request_id = req.request_id.clone();
+        let provider = req.provider.clone();
+        self.last_admitted_seq.insert(project_id.clone(), admit_seq);
+
+        if !self.guard_no_inflight_reservation() {
+            self.in_flight_reservations.insert(
+                request_id.clone(),
+                InFlightReservation {
+                    request_id: request_id.clone(),
+                    project_id: project_id.clone(),
+                    provider: provider.clone(),
+                    admit_seq,
+                },
+            );
+        }
 
         AdmissionDecision::Admitted(AdmittedSlice {
-            project_id: project.project_id.clone(),
-            request_id: req.request_id.clone(),
-            provider: req.provider.clone(),
+            project_id,
+            request_id,
+            provider,
             admit_seq,
         })
     }
 
-    /// Validates whether attaching a live worker process for `(project_id, provider)` preserves `G1` and `G5`.
+    /// Validates whether attaching a live worker process for `(project_id, provider)` preserves `G1`, `G5`, and fail-closed project checks.
     pub fn check_attach(
         &self,
+        hold_gate: &GlobalHoldGate,
         snapshots: &[ProjectCapacitySnapshot],
         project_id: &str,
         provider: &str,
     ) -> AttachDecision {
-        if self.hold_gate.is_active() {
+        if hold_gate.is_active() {
             return AttachDecision::Denied(GateDenyReason::GlobalHoldActive);
         }
 
-        if let Some(project) = snapshots.iter().find(|p| p.project_id == project_id) {
-            if project.health.is_degraded() {
-                return AttachDecision::Denied(GateDenyReason::ProjectDegraded);
-            }
-            if !self.guards.no_global_cap
-                && !self.guards.attach_unchecked
-                && let Some(proj_cap) = self
-                    .config
-                    .effective_project_cap(project.project_cap_override)
-                && self.project_live_processes(project) >= proj_cap
-            {
-                return AttachDecision::Denied(GateDenyReason::ProjectCapacityFull);
-            }
+        let Some(project) = snapshots.iter().find(|p| p.project_id == project_id) else {
+            return AttachDecision::Denied(GateDenyReason::UnknownProject);
+        };
+
+        if project.health.is_degraded() {
+            return AttachDecision::Denied(GateDenyReason::ProjectDegraded);
         }
 
-        if self.guards.no_global_cap || self.guards.attach_unchecked {
+        if self.guard_no_global_cap() || self.guard_attach_unchecked() {
             return AttachDecision::Allowed;
+        }
+
+        if let Some(proj_cap) = self
+            .config
+            .effective_project_cap(project.project_cap_override)
+            && self.project_live_processes(project) >= proj_cap
+        {
+            return AttachDecision::Denied(GateDenyReason::ProjectCapacityFull);
         }
 
         let summary = self.summarize(snapshots);
@@ -709,8 +700,25 @@ impl FairScheduler {
         AttachDecision::Allowed
     }
 
+    fn unreflected_reservations_by_project(
+        &self,
+        observed: &BTreeSet<String>,
+    ) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        if self.guard_no_inflight_reservation() {
+            return counts;
+        }
+        for res in self.in_flight_reservations.values() {
+            if observed.contains(&res.request_id) {
+                continue;
+            }
+            *counts.entry(res.project_id.clone()).or_insert(0) += 1;
+        }
+        counts
+    }
+
     fn run_occupies_slot(&self, run: &LiveRunSlot) -> bool {
-        if self.guards.waiting_non_occupying_holds_slot {
+        if self.guard_waiting_non_occupying_holds_slot() {
             true
         } else {
             run.waiting.occupies_capacity()
@@ -727,9 +735,9 @@ impl FairScheduler {
 
     fn project_view_usage(&self, project: &ProjectCapacitySnapshot) -> usize {
         if project.health.is_degraded() {
-            if self.guards.stale_counts_as_zero {
+            if self.guard_stale_counts_as_zero() {
                 0
-            } else if self.guards.stale_snapshot_counted {
+            } else if self.guard_stale_snapshot_counted() {
                 project
                     .frozen_snapshot_counted
                     .unwrap_or_else(|| self.project_counted_healthy(project))
@@ -743,19 +751,141 @@ impl FairScheduler {
 
     fn project_live_processes(&self, project: &ProjectCapacitySnapshot) -> usize {
         if project.health.is_degraded() {
-            if self.guards.stale_counts_as_zero {
+            if self.guard_stale_counts_as_zero() {
                 0
             } else {
                 project.host_live_children.len()
             }
         } else {
-            project
-                .live_runs
-                .iter()
-                .filter(|run| run.attached && self.run_occupies_slot(run))
-                .count()
+            project.live_runs.iter().filter(|run| run.attached).count()
         }
     }
+
+    fn guard_no_global_cap(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.guards.no_global_cap
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn guard_attach_unchecked(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.guards.attach_unchecked
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn guard_stale_counts_as_zero(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.guards.stale_counts_as_zero
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn guard_stale_snapshot_counted(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.guards.stale_snapshot_counted
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn guard_fifo_order(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.guards.fifo_order
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn guard_no_burst_cap(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.guards.no_burst_cap
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn guard_no_last_seq_tiebreak(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.guards.no_last_seq_tiebreak
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn guard_waiting_non_occupying_holds_slot(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.guards.waiting_non_occupying_holds_slot
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn guard_admit_ignores_hold(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.guards.admit_ignores_hold
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn guard_no_inflight_reservation(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.guards.no_inflight_reservation
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+}
+
+fn observed_healthy_request_ids(snapshots: &[ProjectCapacitySnapshot]) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for project in snapshots {
+        if project.health.is_degraded() {
+            continue;
+        }
+        for run in &project.live_runs {
+            ids.insert(run.run_id.clone());
+            if let Some(req_id) = &run.request_id {
+                ids.insert(req_id.clone());
+            }
+        }
+    }
+    ids
 }
 
 /// Thread-safe handle wrapping `FairScheduler` for concurrent multi-project callers.
@@ -784,12 +914,14 @@ impl SharedFairScheduler {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fleet_projector::HoldGateError;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn make_run(id: &str, provider: &str, attached: bool, waiting: WaitingKind) -> LiveRunSlot {
         LiveRunSlot {
             run_id: id.to_string(),
+            request_id: Some(id.to_string()),
             provider: provider.to_string(),
             attached,
             waiting,
@@ -811,6 +943,7 @@ mod tests {
     }
 
     fn verify_g1_global_cap(guards: PolicyGuards) -> Result<(), String> {
+        let hold = GlobalHoldGate::default();
         let mut sched = FairScheduler::new(FairLimitsConfig {
             max_global_live_runs: 2,
             default_provider_cap: 2,
@@ -828,7 +961,7 @@ mod tests {
         p1.queued.push(make_req("q1", "claude"));
 
         let snaps = vec![p0, p1];
-        if let AdmissionDecision::Admitted(slice) = sched.select_next_admission(&snaps) {
+        if let AdmissionDecision::Admitted(slice) = sched.select_next_admission(&hold, &snaps) {
             return Err(format!(
                 "G1 violated: admitted {} while global cap 2/2 full",
                 slice.request_id
@@ -844,7 +977,7 @@ mod tests {
         r_p1.live_runs
             .push(make_run("r2", "claude", false, WaitingKind::None));
         let attach_snaps = vec![r_p0, r_p1];
-        if sched.check_attach(&attach_snaps, "p1", "claude") == AttachDecision::Allowed {
+        if sched.check_attach(&hold, &attach_snaps, "p1", "claude") == AttachDecision::Allowed {
             return Err(
                 "G1 violated: allowed attach while live worker processes 2/2 full".to_string(),
             );
@@ -857,16 +990,47 @@ mod tests {
         let mut p2 = ProjectCapacitySnapshot::healthy("p2");
         p2.queued.push(make_req("q2", "claude"));
         let stale_snaps = vec![stale_p0, p2];
-        if let AdmissionDecision::Admitted(slice) = sched.select_next_admission(&stale_snaps) {
+        if let AdmissionDecision::Admitted(slice) = sched.select_next_admission(&hold, &stale_snaps)
+        {
             return Err(format!(
                 "G1 violated: admitted {} ignoring stale project's 2 host live_children",
                 slice.request_id
             ));
         }
+
+        let mut repeat_sched = FairScheduler::new(FairLimitsConfig {
+            max_global_live_runs: 2,
+            default_provider_cap: 2,
+            default_project_max_live_runs: 2,
+            ..FairLimitsConfig::default()
+        });
+        repeat_sched.guards = guards;
+        let mut q_p0 = ProjectCapacitySnapshot::healthy("p0");
+        q_p0.queued.push(make_req("dup-req-1", "claude"));
+        q_p0.queued.push(make_req("dup-req-2", "claude"));
+        q_p0.queued.push(make_req("dup-req-3", "claude"));
+        let repeat_snaps = vec![q_p0];
+        let d1 = repeat_sched.select_next_admission(&hold, &repeat_snaps);
+        let d2 = repeat_sched.select_next_admission(&hold, &repeat_snaps);
+        let d3 = repeat_sched.select_next_admission(&hold, &repeat_snaps);
+        match (d1, d2, d3) {
+            (
+                AdmissionDecision::Admitted(s1),
+                AdmissionDecision::Admitted(s2),
+                AdmissionDecision::Denied(_),
+            ) if s1.request_id != s2.request_id => {}
+            other => {
+                return Err(format!(
+                    "G1 violated between polls: expected 2 distinct reservations then denial, got {other:?}"
+                ));
+            }
+        }
+
         Ok(())
     }
 
     fn verify_g2_and_fl_l1_fairness(guards: PolicyGuards) -> Result<(), String> {
+        let hold = GlobalHoldGate::default();
         let mut sched = FairScheduler::new(FairLimitsConfig {
             max_global_live_runs: 4,
             default_provider_cap: 4,
@@ -888,7 +1052,7 @@ mod tests {
         p1.queued.push(make_req("q1", "claude"));
 
         let snaps = vec![p0, p1];
-        match sched.select_next_admission(&snaps) {
+        match sched.select_next_admission(&hold, &snaps) {
             AdmissionDecision::Admitted(slice) if slice.project_id == "p1" => {}
             other => {
                 return Err(format!(
@@ -910,25 +1074,43 @@ mod tests {
         a.queued.push(make_req("qa2", "claude"));
         let mut b = ProjectCapacitySnapshot::healthy("p1");
         b.queued.push(make_req("qb1", "claude"));
+        b.queued.push(make_req("qb2", "claude"));
         let mut c = ProjectCapacitySnapshot::healthy("p2");
         c.queued.push(make_req("qc1", "claude"));
 
         let first_snaps = vec![a.clone(), b.clone()];
-        let d1 = rr_sched.select_next_admission(&first_snaps);
-        let d2 = rr_sched.select_next_admission(&first_snaps);
-        let picked_first_two: Vec<String> = [d1, d2]
+        let d1 = rr_sched.select_next_admission(&hold, &first_snaps);
+        let d2 = rr_sched.select_next_admission(&hold, &first_snaps);
+        let picked_first_two: Vec<(String, String)> = [d1, d2]
             .into_iter()
             .filter_map(|d| match d {
-                AdmissionDecision::Admitted(s) => Some(s.project_id),
+                AdmissionDecision::Admitted(s) => Some((s.project_id, s.request_id)),
                 _ => None,
             })
             .collect();
-        if picked_first_two != vec!["p0".to_string(), "p1".to_string()] {
+        if picked_first_two.len() != 2
+            || picked_first_two[0].0 != "p0"
+            || picked_first_two[1].0 != "p1"
+        {
             return Err(format!("FL-L1 violated on round 1: {picked_first_two:?}"));
         }
 
+        if let AdmissionDecision::Admitted(extra) =
+            rr_sched.select_next_admission(&hold, &first_snaps)
+        {
+            return Err(format!(
+                "G1 violated: admitted {} when 2/2 slots reserved",
+                extra.request_id
+            ));
+        }
+
+        rr_sched.release_reservation(&picked_first_two[0].1);
+        rr_sched.release_reservation(&picked_first_two[1].1);
+        a.queued.retain(|q| q.request_id != picked_first_two[0].1);
+        b.queued.retain(|q| q.request_id != picked_first_two[1].1);
+
         let third_snaps = vec![a, b, c];
-        match rr_sched.select_next_admission(&third_snaps) {
+        match rr_sched.select_next_admission(&hold, &third_snaps) {
             AdmissionDecision::Admitted(slice) if slice.project_id == "p2" => Ok(()),
             other => Err(format!(
                 "FL-L1 violated: latecomer p2 (last_seq=0) bypassed by previously admitted project: {other:?}"
@@ -937,6 +1119,7 @@ mod tests {
     }
 
     fn verify_g3_waiting_non_occupancy(guards: PolicyGuards) -> Result<(), String> {
+        let hold = GlobalHoldGate::default();
         let mut sched = FairScheduler::new(FairLimitsConfig {
             max_global_live_runs: 2,
             default_provider_cap: 2,
@@ -945,20 +1128,26 @@ mod tests {
         });
         sched.guards = guards;
 
-        for waiting in [
+        for (idx, waiting) in [
             WaitingKind::Human,
             WaitingKind::ProviderBackoff,
             WaitingKind::Ci,
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut p0 = ProjectCapacitySnapshot::healthy("p0");
             p0.live_runs.push(make_run("r0", "claude", false, waiting));
             p0.live_runs.push(make_run("r1", "claude", false, waiting));
             let mut p1 = ProjectCapacitySnapshot::healthy("p1");
-            p1.queued.push(make_req("q1", "claude"));
+            let req_id = format!("q1-{idx}");
+            p1.queued.push(make_req(&req_id, "claude"));
 
             let snaps = vec![p0, p1];
-            match sched.select_next_admission(&snaps) {
-                AdmissionDecision::Admitted(slice) if slice.project_id == "p1" => {}
+            match sched.select_next_admission(&hold, &snaps) {
+                AdmissionDecision::Admitted(slice) if slice.project_id == "p1" => {
+                    sched.release_reservation(&slice.request_id);
+                }
                 other => {
                     return Err(format!(
                         "G3 violated: waiting={waiting:?} blocked admission: {other:?}"
@@ -970,6 +1159,7 @@ mod tests {
     }
 
     fn verify_g4_stale_live_children_no_deadlock(guards: PolicyGuards) -> Result<(), String> {
+        let hold = GlobalHoldGate::default();
         let mut sched = FairScheduler::new(FairLimitsConfig {
             max_global_live_runs: 2,
             default_provider_cap: 2,
@@ -993,7 +1183,7 @@ mod tests {
         p1.queued.push(make_req("q1", "claude"));
 
         let snaps = vec![stale_p0, p1];
-        match sched.select_next_admission(&snaps) {
+        match sched.select_next_admission(&hold, &snaps) {
             AdmissionDecision::Admitted(slice) if slice.project_id == "p1" => Ok(()),
             other => Err(format!(
                 "G4 violated: stale frozen snapshot deadlocked healthy project p1: {other:?}"
@@ -1001,38 +1191,50 @@ mod tests {
         }
     }
 
-    fn verify_g5_global_hold_drain(guards: PolicyGuards) -> Result<(), String> {
+    fn verify_g5_global_hold_drain(
+        guards: PolicyGuards,
+        clear_before_drain: bool,
+    ) -> Result<(), String> {
+        let mut hold = GlobalHoldGate::default();
         let mut sched = FairScheduler::new(FairLimitsConfig::default());
         sched.guards = guards;
-        sched.activate_global_hold(1);
+        hold.activate(1).map_err(|e| e.to_string())?;
 
         let mut p0 = ProjectCapacitySnapshot::healthy("p0");
         p0.queued.push(make_req("q0", "claude"));
         let snaps = vec![p0];
 
-        if let AdmissionDecision::Admitted(slice) = sched.select_next_admission(&snaps) {
+        if let AdmissionDecision::Admitted(slice) = sched.select_next_admission(&hold, &snaps) {
             return Err(format!(
                 "G5 violated: admitted {} during active global hold",
                 slice.request_id
             ));
         }
 
-        if sched.clear_global_hold(["p0", "p1"]).is_ok() {
+        let mut registry = BTreeMap::new();
+        registry.insert("p0".to_string(), ProjectSyncHealth::Healthy);
+        registry.insert("p1".to_string(), ProjectSyncHealth::Healthy);
+
+        if clear_before_drain {
+            hold.force_clear_unchecked_for_test();
+        }
+        if !hold.is_active() {
             return Err("G5 violated: cleared global hold before all projects drained".to_string());
         }
 
-        sched
-            .mark_project_drained("p0", ProjectHealth::Healthy)
+        if hold.clear(1, &registry).is_ok() {
+            return Err("G5 violated: cleared global hold before all projects drained".to_string());
+        }
+
+        hold.mark_project_drained(1, "p0", ProjectSyncHealth::Healthy)
             .map_err(|e| e.to_string())?;
-        if sched.clear_global_hold(["p0", "p1"]).is_ok() {
+        if hold.clear(1, &registry).is_ok() {
             return Err("G5 violated: cleared global hold with p1 still undrained".to_string());
         }
 
-        sched
-            .mark_project_drained("p1", ProjectHealth::Healthy)
+        hold.mark_project_drained(1, "p1", ProjectSyncHealth::Healthy)
             .map_err(|e| e.to_string())?;
-        sched
-            .clear_global_hold(["p0", "p1"])
+        hold.clear(1, &registry)
             .map_err(|e| format!("G5 unexpected clear error after all drained: {e}"))?;
         Ok(())
     }
@@ -1044,7 +1246,7 @@ mod tests {
         verify_g2_and_fl_l1_fairness(clean).expect("G2 and FL-L1 must pass");
         verify_g3_waiting_non_occupancy(clean).expect("G3 must pass");
         verify_g4_stale_live_children_no_deadlock(clean).expect("G4 must pass");
-        verify_g5_global_hold_drain(clean).expect("G5 must pass");
+        verify_g5_global_hold_drain(clean, false).expect("G5 must pass");
     }
 
     #[test]
@@ -1066,6 +1268,13 @@ mod tests {
         assert!(
             verify_g1_global_cap(PolicyGuards {
                 stale_counts_as_zero: true,
+                ..PolicyGuards::default()
+            })
+            .is_err()
+        );
+        assert!(
+            verify_g1_global_cap(PolicyGuards {
+                no_inflight_reservation: true,
                 ..PolicyGuards::default()
             })
             .is_err()
@@ -1100,23 +1309,21 @@ mod tests {
             .is_err()
         );
         assert!(
-            verify_g5_global_hold_drain(PolicyGuards {
-                admit_ignores_hold: true,
-                ..PolicyGuards::default()
-            })
+            verify_g5_global_hold_drain(
+                PolicyGuards {
+                    admit_ignores_hold: true,
+                    ..PolicyGuards::default()
+                },
+                false,
+            )
             .is_err()
         );
-        assert!(
-            verify_g5_global_hold_drain(PolicyGuards {
-                clear_before_drain: true,
-                ..PolicyGuards::default()
-            })
-            .is_err()
-        );
+        assert!(verify_g5_global_hold_drain(PolicyGuards::default(), true).is_err());
     }
 
     #[test]
-    fn fifty_project_round_robin_fairness_and_latecomer_priority() {
+    fn fifty_project_round_robin_fairness_and_latecomer_priority_with_cap_enforcement() {
+        let hold = GlobalHoldGate::default();
         let mut sched = FairScheduler::new(FairLimitsConfig {
             max_global_live_runs: 8,
             default_provider_cap: 6,
@@ -1135,14 +1342,43 @@ mod tests {
             .collect();
 
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for _ in 0..49 {
-            match sched.select_next_admission(&projects) {
+        let mut active_wave: Vec<(String, String)> = Vec::new();
+        let mut admitted_total = 0usize;
+
+        while admitted_total < 49 {
+            match sched.select_next_admission(&hold, &projects) {
                 AdmissionDecision::Admitted(slice) => {
-                    *counts.entry(slice.project_id).or_insert(0) += 1;
+                    *counts.entry(slice.project_id.clone()).or_insert(0) += 1;
+                    active_wave.push((slice.project_id, slice.request_id));
+                    admitted_total += 1;
+                    assert!(active_wave.len() <= 8);
+                    if active_wave.len() == 8 && admitted_total < 49 {
+                        assert!(matches!(
+                            sched.select_next_admission(&hold, &projects),
+                            AdmissionDecision::Denied(GateDenyReason::GlobalCapacityFull {
+                                used: 8,
+                                cap: 8,
+                            })
+                        ));
+                        for (pid, rid) in active_wave.drain(..) {
+                            sched.release_reservation(&rid);
+                            if let Some(proj) = projects.iter_mut().find(|p| p.project_id == pid) {
+                                proj.queued.retain(|q| q.request_id != rid);
+                            }
+                        }
+                    }
                 }
-                other => panic!("expected admission for 49-project sweep, got {other:?}"),
+                other => panic!("unexpected denial before wave full: {other:?}"),
             }
         }
+
+        for (pid, rid) in active_wave.drain(..) {
+            sched.release_reservation(&rid);
+            if let Some(proj) = projects.iter_mut().find(|p| p.project_id == pid) {
+                proj.queued.retain(|q| q.request_id != rid);
+            }
+        }
+
         assert_eq!(counts.len(), 49);
         assert!(counts.values().all(|&c| c == 1));
 
@@ -1150,7 +1386,7 @@ mod tests {
         latecomer.queued.push(make_req("req-49-late", "claude"));
         projects.push(latecomer);
 
-        match sched.select_next_admission(&projects) {
+        match sched.select_next_admission(&hold, &projects) {
             AdmissionDecision::Admitted(slice) => {
                 assert_eq!(slice.project_id, "proj-49-late");
                 assert_eq!(slice.admit_seq, 50);
@@ -1160,7 +1396,76 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_request_id_and_reconcile_prevent_over_admission_and_double_counting() {
+        let hold = GlobalHoldGate::default();
+        let mut sched = FairScheduler::new(FairLimitsConfig {
+            max_global_live_runs: 2,
+            default_provider_cap: 2,
+            default_project_max_live_runs: 2,
+            ..FairLimitsConfig::default()
+        });
+
+        let mut p0 = ProjectCapacitySnapshot::healthy("p0");
+        p0.queued.push(make_req("req-only", "claude"));
+        let mut snaps = vec![p0];
+
+        let first = sched.select_next_admission(&hold, &snaps);
+        assert!(matches!(first, AdmissionDecision::Admitted(_)));
+        assert_eq!(
+            sched.select_next_admission(&hold, &snaps),
+            AdmissionDecision::Denied(GateDenyReason::AllQueuedReserved)
+        );
+        assert_eq!(sched.summarize(&snaps).global_usage, 1);
+
+        snaps[0].queued.clear();
+        snaps[0]
+            .live_runs
+            .push(make_run("req-only", "claude", true, WaitingKind::None));
+        assert_eq!(sched.summarize(&snaps).global_usage, 1);
+        assert_eq!(sched.reconcile_reservations(&snaps), 1);
+        assert!(sched.in_flight_reservations().is_empty());
+    }
+
+    #[test]
+    fn attached_waiting_worker_counts_toward_g1_attach_and_unknown_project_fails_closed() {
+        let hold = GlobalHoldGate::default();
+        let sched = FairScheduler::new(FairLimitsConfig {
+            max_global_live_runs: 2,
+            default_provider_cap: 2,
+            default_project_max_live_runs: 2,
+            ..FairLimitsConfig::default()
+        });
+
+        let mut p0 = ProjectCapacitySnapshot::healthy("p0");
+        p0.live_runs
+            .push(make_run("r0", "claude", true, WaitingKind::Human));
+        p0.live_runs
+            .push(make_run("r1", "claude", true, WaitingKind::ProviderBackoff));
+        let p1 = ProjectCapacitySnapshot::healthy("p1");
+        let snaps = vec![p0, p1];
+
+        let summary = sched.summarize(&snaps);
+        assert_eq!(summary.global_usage, 0);
+        assert_eq!(summary.live_worker_processes, 2);
+        assert_eq!(
+            sched.check_attach(&hold, &snaps, "p1", "claude"),
+            AttachDecision::Denied(GateDenyReason::GlobalCapacityFull { used: 2, cap: 2 })
+        );
+        assert_eq!(
+            sched.check_attach(&hold, &snaps, "unregistered-proj", "claude"),
+            AttachDecision::Denied(GateDenyReason::UnknownProject)
+        );
+
+        let passthrough = FairScheduler::new(FairLimitsConfig::from_env_value(Some("1")));
+        assert_eq!(
+            passthrough.check_attach(&hold, &snaps, "unregistered-proj", "claude"),
+            AttachDecision::Denied(GateDenyReason::UnknownProject)
+        );
+    }
+
+    #[test]
     fn per_provider_cap_and_non_hol_provider_fallback() {
+        let hold = GlobalHoldGate::default();
         let mut sched = FairScheduler::new(FairLimitsConfig {
             max_global_live_runs: 8,
             default_provider_cap: 6,
@@ -1183,7 +1488,7 @@ mod tests {
         mixed.queued.push(make_req("req-codex", "codex"));
         snapshots.push(mixed);
 
-        match sched.select_next_admission(&snapshots) {
+        match sched.select_next_admission(&hold, &snapshots) {
             AdmissionDecision::Admitted(slice) => {
                 assert_eq!(slice.project_id, "mixed");
                 assert_eq!(slice.provider, "codex");
@@ -1193,7 +1498,7 @@ mod tests {
         }
 
         assert_eq!(
-            sched.check_attach(&snapshots, "mixed", "claude"),
+            sched.check_attach(&hold, &snapshots, "mixed", "claude"),
             AttachDecision::Denied(GateDenyReason::ProviderCapacityFull {
                 provider: "claude".to_string(),
                 used: 6,
@@ -1201,7 +1506,7 @@ mod tests {
             })
         );
         assert_eq!(
-            sched.check_attach(&snapshots, "mixed", "codex"),
+            sched.check_attach(&hold, &snapshots, "mixed", "codex"),
             AttachDecision::Allowed
         );
     }
@@ -1220,6 +1525,7 @@ mod tests {
         assert_eq!(cfg.effective_project_cap(Some(2)), None);
         assert_eq!(cfg.burst_cap(), None);
 
+        let mut hold = GlobalHoldGate::default();
         let mut sched = FairScheduler::new(cfg);
         let mut p0 = ProjectCapacitySnapshot::healthy("p0");
         for i in 0..12 {
@@ -1230,43 +1536,47 @@ mod tests {
                 WaitingKind::None,
             ));
         }
-        p0.queued.push(make_req("q-over-cap", "claude"));
+        p0.queued.push(make_req("q-over-cap-1", "claude"));
+        p0.queued.push(make_req("q-over-cap-2", "claude"));
         let snaps = vec![p0];
 
         assert!(matches!(
-            sched.select_next_admission(&snaps),
+            sched.select_next_admission(&hold, &snaps),
             AdmissionDecision::Admitted(_)
         ));
         assert_eq!(
-            sched.check_attach(&snaps, "p0", "claude"),
+            sched.check_attach(&hold, &snaps, "p0", "claude"),
             AttachDecision::Allowed
         );
 
-        sched.activate_global_hold(42);
+        hold.activate(42).expect("activate hold");
         assert_eq!(
-            sched.select_next_admission(&snaps),
+            sched.select_next_admission(&hold, &snaps),
             AdmissionDecision::Denied(GateDenyReason::GlobalHoldActive)
         );
         assert_eq!(
-            sched.check_attach(&snaps, "p0", "claude"),
+            sched.check_attach(&hold, &snaps, "p0", "claude"),
             AttachDecision::Denied(GateDenyReason::GlobalHoldActive)
         );
+
+        let mut registry = BTreeMap::new();
+        registry.insert("p0".to_string(), ProjectSyncHealth::Healthy);
         assert!(matches!(
-            sched.clear_global_hold(["p0"]),
+            hold.clear(42, &registry),
             Err(HoldGateError::UndrainedProjects { .. })
         ));
-        sched
-            .mark_project_drained("p0", ProjectHealth::Healthy)
+        hold.mark_project_drained(42, "p0", ProjectSyncHealth::Healthy)
             .expect("drain p0");
-        sched.clear_global_hold(["p0"]).expect("clear after drain");
+        hold.clear(42, &registry).expect("clear after drain");
         assert!(matches!(
-            sched.select_next_admission(&snaps),
+            sched.select_next_admission(&hold, &snaps),
             AdmissionDecision::Admitted(_)
         ));
     }
 
     #[test]
     fn burst_cap_prevents_monopoly_but_remains_work_conserving() {
+        let hold = GlobalHoldGate::default();
         let cfg = FairLimitsConfig::default();
         assert_eq!(cfg.burst_cap(), Some(4));
 
@@ -1290,20 +1600,24 @@ mod tests {
         light.queued.push(make_req("l-next", "codex"));
 
         let both = vec![heavy.clone(), light];
-        match sched.select_next_admission(&both) {
-            AdmissionDecision::Admitted(slice) => assert_eq!(slice.project_id, "light"),
+        match sched.select_next_admission(&hold, &both) {
+            AdmissionDecision::Admitted(slice) => {
+                assert_eq!(slice.project_id, "light");
+                sched.release_reservation(&slice.request_id);
+            }
             other => panic!("expected light project under burst cap to win, got {other:?}"),
         }
 
         let alone = vec![heavy];
-        match sched.select_next_admission(&alone) {
+        match sched.select_next_admission(&hold, &alone) {
             AdmissionDecision::Admitted(slice) => assert_eq!(slice.project_id, "heavy"),
             other => panic!("expected work-conserving admission when alone, got {other:?}"),
         }
     }
 
     #[test]
-    fn concurrent_shared_scheduler_respects_global_cap() {
+    fn concurrent_shared_scheduler_respects_global_cap_even_with_stale_snapshots() {
+        let hold = GlobalHoldGate::default();
         let shared = SharedFairScheduler::new(FairLimitsConfig {
             max_global_live_runs: 8,
             default_provider_cap: 8,
@@ -1311,7 +1625,7 @@ mod tests {
             ..FairLimitsConfig::default()
         });
 
-        let fleet: Arc<Mutex<Vec<ProjectCapacitySnapshot>>> = Arc::new(Mutex::new(
+        let snaps: Arc<Vec<ProjectCapacitySnapshot>> = Arc::new(
             (0..20)
                 .map(|i| {
                     let mut p = ProjectCapacitySnapshot::healthy(format!("p-{i:02}"));
@@ -1319,35 +1633,25 @@ mod tests {
                     p
                 })
                 .collect(),
-        ));
+        );
         let admitted_total = Arc::new(AtomicUsize::new(0));
+        let seen_ids: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
 
         std::thread::scope(|scope| {
             for _ in 0..16 {
                 let sched = shared.clone();
-                let fleet = Arc::clone(&fleet);
+                let snaps = Arc::clone(&snaps);
                 let counter = Arc::clone(&admitted_total);
+                let ids = Arc::clone(&seen_ids);
+                let hold_ref = &hold;
                 scope.spawn(move || {
                     for _ in 0..4 {
-                        let decision = sched.with_scheduler(|s| {
-                            let mut snaps = fleet.lock().expect("fleet lock");
-                            let d = s.select_next_admission(&snaps);
-                            if let AdmissionDecision::Admitted(ref slice) = d
-                                && let Some(p) =
-                                    snaps.iter_mut().find(|p| p.project_id == slice.project_id)
-                            {
-                                p.queued.retain(|q| q.request_id != slice.request_id);
-                                p.live_runs.push(make_run(
-                                    &slice.request_id,
-                                    &slice.provider,
-                                    true,
-                                    WaitingKind::None,
-                                ));
-                            }
-                            d
-                        });
-                        if matches!(decision, AdmissionDecision::Admitted(_)) {
+                        let decision =
+                            sched.with_scheduler(|s| s.select_next_admission(hold_ref, &snaps));
+                        if let AdmissionDecision::Admitted(slice) = decision {
                             counter.fetch_add(1, Ordering::SeqCst);
+                            let inserted = ids.lock().expect("ids lock").insert(slice.request_id);
+                            assert!(inserted, "duplicate request_id admitted concurrently");
                         }
                     }
                 });
@@ -1355,27 +1659,14 @@ mod tests {
         });
 
         assert_eq!(admitted_total.load(Ordering::SeqCst), 8);
-        let snaps = fleet.lock().expect("fleet lock");
-        let total_live: usize = snaps.iter().map(|p| p.live_runs.len()).sum();
-        assert_eq!(total_live, 8);
+        assert_eq!(seen_ids.lock().expect("ids lock").len(), 8);
         assert!(!UNSHIP_TRIGGER.is_empty());
     }
 
     #[test]
-    fn hold_gate_rejects_degraded_drain_and_attach_enforces_project_cap() {
-        let mut sched = FairScheduler::new(FairLimitsConfig::default());
-        sched.activate_global_hold(7);
-        assert!(matches!(
-            sched.mark_project_drained("p-stuck", ProjectHealth::LockStuck),
-            Err(HoldGateError::DegradedProject {
-                health: ProjectHealth::LockStuck,
-                ..
-            })
-        ));
-        sched
-            .mark_project_drained("p-ok", ProjectHealth::Healthy)
-            .expect("healthy drain");
-        sched.clear_global_hold(["p-ok"]).expect("clear hold");
+    fn attach_enforces_project_cap_and_health_conversion() {
+        let hold = GlobalHoldGate::default();
+        let sched = FairScheduler::new(FairLimitsConfig::default());
 
         let mut p = ProjectCapacitySnapshot::healthy("p-ok");
         p.live_runs
@@ -1386,11 +1677,11 @@ mod tests {
             .push(make_run("r3", "codex", false, WaitingKind::None));
         let snaps = vec![p];
         assert_eq!(
-            sched.check_attach(&snaps, "p-ok", "codex"),
+            sched.check_attach(&hold, &snaps, "p-ok", "codex"),
             AttachDecision::Denied(GateDenyReason::ProjectCapacityFull)
         );
         assert_eq!(
-            ProjectHealth::from(super::super::fleet_projector::ProjectSyncHealth::Stale),
+            ProjectHealth::from(ProjectSyncHealth::Stale),
             ProjectHealth::Stale
         );
     }

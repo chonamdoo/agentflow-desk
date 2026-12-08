@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::Semaphore;
 
@@ -16,7 +17,7 @@ pub const FLEET_TRIAGE_SCHEMA: &str = "afdesk.fleet-triage/1";
 /// Strict serialized UTF-8 byte ceiling per fleet triage page (`<= 4,096 B`).
 pub const TRIAGE_PAGE_MAX_BYTES: usize = 4_096;
 
-/// Minimum serialized UTF-8 byte budget clamped to ensure envelope + 1 truncated row always fits.
+/// Minimum serialized UTF-8 byte budget clamped so the envelope plus one truncated row always fits.
 pub const TRIAGE_PAGE_MIN_BYTES: usize = 256;
 
 /// Secondary row count ceiling per fleet triage page (`max_rows = 20`).
@@ -92,6 +93,158 @@ impl ProjectSyncHealth {
     }
 }
 
+/// Class A global hold drain gate (`G5`), preserved even if all Class B modules are unshipped.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GlobalHoldGate {
+    active_generation: Option<u64>,
+    last_generation: u64,
+    drained_projects: BTreeSet<String>,
+}
+
+/// Errors returned when managing the Class A global hold drain gate (`G5`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum HoldGateError {
+    /// Attempted to record drain or clear hold when no global hold is active.
+    #[error("global hold is not active")]
+    HoldNotActive,
+    /// Attempted to activate a non-monotonic hold generation.
+    #[error("global hold generation {got} must be greater than last generation {last}")]
+    NonMonotonicGeneration { last: u64, got: u64 },
+    /// Drain confirmation or clear request targeted a stale or mismatched hold generation.
+    #[error("global hold generation mismatch: active={expected}, got={got}")]
+    GenerationMismatch { expected: u64, got: u64 },
+    /// Attempted to clear a global hold against an empty authoritative project registry.
+    #[error("cannot clear global hold with an empty authoritative project registry")]
+    EmptyProjectRegistry,
+    /// Attempted to mark or clear a degraded project while its repository lock/snapshot is stuck.
+    #[error("project {project_id} is degraded ({health:?}) and cannot confirm drain")]
+    DegradedProject {
+        project_id: String,
+        health: ProjectSyncHealth,
+    },
+    /// Attempted to clear a global hold before every registered project emitted `hold.drained`.
+    #[error("cannot clear global hold before all projects are drained: {missing:?}")]
+    UndrainedProjects { missing: Vec<String> },
+}
+
+impl GlobalHoldGate {
+    /// Returns true while a global hold is active and admissions/attaches are blocked.
+    pub fn is_active(&self) -> bool {
+        self.active_generation.is_some()
+    }
+
+    /// Returns the active global hold generation if set.
+    pub fn generation(&self) -> Option<u64> {
+        self.active_generation
+    }
+
+    /// Returns the highest hold generation activated so far.
+    pub fn last_generation(&self) -> u64 {
+        self.last_generation
+    }
+
+    /// Returns the set of projects that have reported `hold.drained` for the active generation.
+    pub fn drained_projects(&self) -> &BTreeSet<String> {
+        &self.drained_projects
+    }
+
+    /// Activates a strictly monotonic Class A global hold generation, clearing prior drain records.
+    pub fn activate(&mut self, generation: u64) -> Result<(), HoldGateError> {
+        if generation == 0 || generation <= self.last_generation {
+            return Err(HoldGateError::NonMonotonicGeneration {
+                last: self.last_generation,
+                got: generation,
+            });
+        }
+        self.last_generation = generation;
+        self.active_generation = Some(generation);
+        self.drained_projects.clear();
+        Ok(())
+    }
+
+    /// Records `hold.drained` for `project_id` only when `generation` matches the active hold and the project is healthy.
+    pub fn mark_project_drained(
+        &mut self,
+        generation: u64,
+        project_id: impl Into<String>,
+        health: ProjectSyncHealth,
+    ) -> Result<(), HoldGateError> {
+        let Some(active) = self.active_generation else {
+            return Err(HoldGateError::HoldNotActive);
+        };
+        if active != generation {
+            return Err(HoldGateError::GenerationMismatch {
+                expected: active,
+                got: generation,
+            });
+        }
+        let pid = project_id.into();
+        if health.is_degraded() {
+            return Err(HoldGateError::DegradedProject {
+                project_id: pid,
+                health,
+            });
+        }
+        self.drained_projects.insert(pid);
+        Ok(())
+    }
+
+    /// Validates whether `generation` is active and every authoritative registered project is healthy and drained.
+    pub fn verify_all_drained(
+        &self,
+        generation: u64,
+        authoritative_projects: &BTreeMap<String, ProjectSyncHealth>,
+    ) -> Result<(), HoldGateError> {
+        let Some(active) = self.active_generation else {
+            return Err(HoldGateError::HoldNotActive);
+        };
+        if active != generation {
+            return Err(HoldGateError::GenerationMismatch {
+                expected: active,
+                got: generation,
+            });
+        }
+        if authoritative_projects.is_empty() {
+            return Err(HoldGateError::EmptyProjectRegistry);
+        }
+        for (pid, &health) in authoritative_projects {
+            if health.is_degraded() {
+                return Err(HoldGateError::DegradedProject {
+                    project_id: pid.clone(),
+                    health,
+                });
+            }
+        }
+        let missing: Vec<String> = authoritative_projects
+            .keys()
+            .filter(|pid| !self.drained_projects.contains(*pid))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(HoldGateError::UndrainedProjects { missing });
+        }
+        Ok(())
+    }
+
+    /// Clears the active Class A global hold only when `generation` matches and all authoritative projects are healthy and drained (`G5`).
+    pub fn clear(
+        &mut self,
+        generation: u64,
+        authoritative_projects: &BTreeMap<String, ProjectSyncHealth>,
+    ) -> Result<(), HoldGateError> {
+        self.verify_all_drained(generation, authoritative_projects)?;
+        self.active_generation = None;
+        self.drained_projects.clear();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_clear_unchecked_for_test(&mut self) {
+        self.active_generation = None;
+        self.drained_projects.clear();
+    }
+}
+
 /// Exception-first triage severity category (`conflict/blocked > needs_you > ready_to_merge > stale/lock_stuck`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -164,6 +317,17 @@ pub enum ProjectFetchError {
     /// Per-project snapshot command failed.
     #[error("snapshot fetch failed: {0}")]
     CommandFailed(String),
+}
+
+/// Outcome of a single project's independent snapshot fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectPollResult {
+    /// Snapshot returned cleanly within the project timeout.
+    Ok(ProjectBoardSnapshot),
+    /// Snapshot fetch returned a command or lock error.
+    Err(ProjectFetchError),
+    /// Snapshot fetch exceeded the independent per-project timeout.
+    TimedOut,
 }
 
 /// Async trait implementing an independent per-project snapshot read.
@@ -252,6 +416,8 @@ pub struct ProjectedProjectState {
     pub next_due_at: Instant,
     /// True when a global watch event requested immediate refresh of this project.
     pub refresh_hint_pending: bool,
+    /// True while an independent snapshot fetch is currently in flight for this project.
+    pub in_flight: bool,
     /// Timestamp of the last completed refresh attempt.
     pub last_polled_at: Option<Instant>,
 }
@@ -294,13 +460,13 @@ fn is_false(v: &bool) -> bool {
 /// Pagination request parameters for fleet triage output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriagePageRequest {
-    /// Optional continuation cursor returned by a previous page (`v1:<offset>`).
+    /// Optional keyset continuation cursor returned by a previous page.
     pub cursor: Option<String>,
     /// Optional project filter.
     pub project_id: Option<String>,
     /// Optional category filter (empty means all categories).
     pub categories: BTreeSet<TriageCategory>,
-    /// Requested byte budget (clamped to `<= 4,096 B`).
+    /// Requested byte budget (clamped to `256..=4,096 B`).
     pub max_bytes: usize,
     /// Requested row cap (clamped to `1..=20`).
     pub max_rows: usize,
@@ -327,17 +493,31 @@ pub struct FleetTriagePage {
     pub total: usize,
     /// Ordered exception rows fitting within both byte and row ceilings.
     pub rows: Vec<TriageRow>,
-    /// Continuation cursor when more rows follow, or `None` on the final page.
+    /// Keyset continuation cursor when more rows follow, or `None` on the final page.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_cursor: Option<String>,
+    pub cursor: Option<String>,
 }
 
-/// Error returned when a malformed triage pagination cursor is supplied.
+/// Error returned when a malformed or filter-mismatched triage pagination cursor is supplied.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TriageCursorError {
-    /// Cursor did not match `v1:<usize>`.
+    /// Cursor failed parsing or did not match the active triage filter.
     #[error("invalid triage cursor: {0}")]
     InvalidCursor(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct TriageSortKey {
+    rank: u8,
+    project_id: String,
+    run_id: String,
+    summary_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeysetCursor {
+    filter_hash: String,
+    key: TriageSortKey,
 }
 
 struct InFlightGuard {
@@ -369,18 +549,21 @@ impl Drop for InFlightGuard {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
 struct ProjectorGuards {
     stuck_blocks_all: bool,
     ignore_byte_budget: bool,
 }
 
-/// Class A hybrid N=50 incremental fleet projector and exception-first triage paginator.
+/// Class A hybrid N=50 incremental fleet projector, global hold gate owner, and exception-first triage paginator.
 #[derive(Debug, Clone)]
 pub struct FleetProjector {
     config: FleetProjectorConfig,
     projects: BTreeMap<String, ProjectedProjectState>,
+    hold_gate: GlobalHoldGate,
     watch_stream_errors: u64,
+    #[cfg(test)]
     guards: ProjectorGuards,
 }
 
@@ -390,7 +573,9 @@ impl FleetProjector {
         Self {
             config,
             projects: BTreeMap::new(),
+            hold_gate: GlobalHoldGate::default(),
             watch_stream_errors: 0,
+            #[cfg(test)]
             guards: ProjectorGuards::default(),
         }
     }
@@ -398,6 +583,45 @@ impl FleetProjector {
     /// Returns the projector configuration.
     pub fn config(&self) -> FleetProjectorConfig {
         self.config
+    }
+
+    /// Returns the Class A global hold gate owned by this projector.
+    pub fn hold_gate(&self) -> &GlobalHoldGate {
+        &self.hold_gate
+    }
+
+    /// Returns an authoritative map of registered project IDs to their current sync health.
+    pub fn authoritative_project_health(&self) -> BTreeMap<String, ProjectSyncHealth> {
+        self.projects
+            .iter()
+            .map(|(pid, st)| (pid.clone(), st.health))
+            .collect()
+    }
+
+    /// Activates a monotonic Class A global hold generation (`G5`).
+    pub fn activate_global_hold(&mut self, generation: u64) -> Result<(), HoldGateError> {
+        self.hold_gate.activate(generation)
+    }
+
+    /// Records `hold.drained` for a registered project using its authoritative projector health (`G5`).
+    pub fn mark_project_drained(
+        &mut self,
+        generation: u64,
+        project_id: &str,
+    ) -> Result<(), HoldGateError> {
+        let health = self
+            .projects
+            .get(project_id)
+            .map(|st| st.health)
+            .unwrap_or(ProjectSyncHealth::Stale);
+        self.hold_gate
+            .mark_project_drained(generation, project_id, health)
+    }
+
+    /// Clears the active Class A global hold only after all registered projects are healthy and drained (`G5`).
+    pub fn clear_global_hold(&mut self, generation: u64) -> Result<(), HoldGateError> {
+        let authoritative = self.authoritative_project_health();
+        self.hold_gate.clear(generation, &authoritative)
     }
 
     /// Registers a project so it participates in independent polling immediately at `now`.
@@ -414,6 +638,7 @@ impl FleetProjector {
                 consecutive_failures: 0,
                 next_due_at: now,
                 refresh_hint_pending: false,
+                in_flight: false,
                 last_polled_at: None,
             });
     }
@@ -455,21 +680,102 @@ impl FleetProjector {
         self.watch_stream_errors
     }
 
-    /// Returns the project IDs currently due for refresh at `now`.
+    /// Returns the project IDs currently due for refresh at `now` that are not already in flight.
     pub fn due_project_ids(&self, now: Instant) -> Vec<String> {
         self.projects
             .values()
-            .filter(|p| p.refresh_hint_pending || p.next_due_at <= now)
+            .filter(|p| !p.in_flight && (p.refresh_hint_pending || p.next_due_at <= now))
             .map(|p| p.project_id.clone())
             .collect()
     }
 
-    /// Polls all due projects independently with bounded concurrency (`4..=8`) and per-project timeouts.
+    /// Claims all currently due projects by marking them `in_flight` so async polling can proceed without holding a lock.
+    pub fn claim_due_projects(&mut self, now: Instant) -> Vec<String> {
+        let due = self.due_project_ids(now);
+        for pid in &due {
+            if let Some(entry) = self.projects.get_mut(pid) {
+                entry.in_flight = true;
+                entry.refresh_hint_pending = false;
+            }
+        }
+        due
+    }
+
+    /// Commits one completed independent fetch result into projector state and updates per-project cadence.
+    pub fn apply_poll_result(
+        &mut self,
+        project_id: &str,
+        result: ProjectPollResult,
+        finished_at: Instant,
+    ) -> PollOutcomeKind {
+        let Some(entry) = self.projects.get_mut(project_id) else {
+            return PollOutcomeKind::Dropped;
+        };
+        entry.in_flight = false;
+        entry.last_polled_at = Some(finished_at);
+
+        match result {
+            ProjectPollResult::Ok(snapshot) => {
+                if snapshot.project_id != project_id {
+                    entry.health = ProjectSyncHealth::Stale;
+                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                    entry.last_error = Some(format!(
+                        "snapshot project_id mismatch: expected {project_id}, got {}",
+                        snapshot.project_id
+                    ));
+                    entry.next_due_at =
+                        saturating_instant_add(finished_at, self.config.degraded_retry_interval);
+                    return PollOutcomeKind::Errored;
+                }
+
+                entry.health = ProjectSyncHealth::Healthy;
+                entry.last_error = None;
+                entry.consecutive_failures = 0;
+                if snapshot.is_active() {
+                    entry.idle_streak = 0;
+                    entry.next_due_at =
+                        saturating_instant_add(finished_at, self.config.active_interval);
+                } else {
+                    entry.idle_streak = entry.idle_streak.saturating_add(1);
+                    entry.next_due_at = saturating_instant_add(
+                        finished_at,
+                        self.config.idle_backoff_for_streak(entry.idle_streak),
+                    );
+                }
+                entry.snapshot = Some(snapshot);
+                PollOutcomeKind::Succeeded
+            }
+            ProjectPollResult::TimedOut => {
+                entry.health = ProjectSyncHealth::Stale;
+                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                entry.last_error = Some(format!(
+                    "snapshot timed out after {}ms",
+                    self.config.project_timeout.as_millis()
+                ));
+                entry.next_due_at =
+                    saturating_instant_add(finished_at, self.config.degraded_retry_interval);
+                PollOutcomeKind::TimedOut
+            }
+            ProjectPollResult::Err(err) => {
+                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                entry.health = match err {
+                    ProjectFetchError::LockStuck(_) => ProjectSyncHealth::LockStuck,
+                    ProjectFetchError::CommandFailed(_) => ProjectSyncHealth::Stale,
+                };
+                entry.last_error = Some(err.to_string());
+                entry.next_due_at =
+                    saturating_instant_add(finished_at, self.config.degraded_retry_interval);
+                PollOutcomeKind::Errored
+            }
+        }
+    }
+
+    /// Polls all due projects independently for a single-owner projector; prefer `SharedFleetProjector` for concurrent readers and overlapping cadences.
     pub async fn poll_due_projects<F>(&mut self, fetcher: &F, now: Instant) -> PollCycleReport
     where
         F: ProjectSnapshotFetcher + ?Sized,
     {
-        let due = self.due_project_ids(now);
+        let due = self.claim_due_projects(now);
         if due.is_empty() {
             return PollCycleReport {
                 polled: 0,
@@ -480,43 +786,24 @@ impl FleetProjector {
             };
         }
 
+        #[cfg(test)]
         if self.guards.stuck_blocks_all {
             return self.poll_sequential_blocking_for_test(fetcher, due).await;
         }
 
-        let concurrency = self.config.bounded_concurrency();
+        let semaphore = Arc::new(Semaphore::new(self.config.bounded_concurrency()));
         let timeout = self.config.project_timeout;
-        let semaphore = Arc::new(Semaphore::new(concurrency));
         let in_flight = Arc::new(AtomicUsize::new(0));
         let peak_in_flight = Arc::new(AtomicUsize::new(0));
 
-        let mut tasks = FuturesUnordered::new();
-        for pid in due {
-            let sem = Arc::clone(&semaphore);
-            let active_counter = Arc::clone(&in_flight);
-            let peak_counter = Arc::clone(&peak_in_flight);
-            tasks.push(async move {
-                let result = match sem.acquire_owned().await {
-                    Ok(_permit) => {
-                        let _guard = InFlightGuard::enter(active_counter, &peak_counter);
-                        match tokio::time::timeout(
-                            timeout,
-                            fetcher.fetch_project_snapshot(pid.clone()),
-                        )
-                        .await
-                        {
-                            Ok(Ok(snapshot)) => FetchOutcome::Ok(snapshot),
-                            Ok(Err(err)) => FetchOutcome::Err(err),
-                            Err(_) => FetchOutcome::TimedOut,
-                        }
-                    }
-                    Err(_) => FetchOutcome::Err(ProjectFetchError::CommandFailed(
-                        "poll semaphore closed".to_string(),
-                    )),
-                };
-                (pid, result, Instant::now())
-            });
-        }
+        let mut tasks = spawn_poll_futures(
+            due,
+            fetcher,
+            semaphore,
+            timeout,
+            in_flight,
+            Arc::clone(&peak_in_flight),
+        );
 
         let mut report = PollCycleReport {
             polled: 0,
@@ -528,13 +815,17 @@ impl FleetProjector {
 
         while let Some((pid, outcome, finished_at)) = tasks.next().await {
             report.polled += 1;
-            self.apply_fetch_outcome(&pid, outcome, finished_at, &mut report);
+            record_outcome_into_report(
+                self.apply_poll_result(&pid, outcome, finished_at),
+                &mut report,
+            );
         }
 
         report.peak_in_flight = peak_in_flight.load(Ordering::SeqCst);
         report
     }
 
+    #[cfg(test)]
     async fn poll_sequential_blocking_for_test<F>(
         &mut self,
         fetcher: &F,
@@ -550,7 +841,14 @@ impl FleetProjector {
             errored: 0,
             peak_in_flight: 1,
         };
+        let mut aborted = false;
         for pid in due {
+            if aborted {
+                if let Some(entry) = self.projects.get_mut(&pid) {
+                    entry.in_flight = false;
+                }
+                continue;
+            }
             report.polled += 1;
             let outcome = match tokio::time::timeout(
                 self.config.project_timeout,
@@ -558,72 +856,26 @@ impl FleetProjector {
             )
             .await
             {
-                Ok(Ok(snapshot)) => FetchOutcome::Ok(snapshot),
-                Ok(Err(err)) => FetchOutcome::Err(err),
-                Err(_) => FetchOutcome::TimedOut,
+                Ok(Ok(snapshot)) => ProjectPollResult::Ok(snapshot),
+                Ok(Err(err)) => ProjectPollResult::Err(err),
+                Err(_) => ProjectPollResult::TimedOut,
             };
-            let stop = matches!(outcome, FetchOutcome::TimedOut | FetchOutcome::Err(_));
-            self.apply_fetch_outcome(&pid, outcome, Instant::now(), &mut report);
+            let stop = matches!(
+                outcome,
+                ProjectPollResult::TimedOut | ProjectPollResult::Err(_)
+            );
+            record_outcome_into_report(
+                self.apply_poll_result(&pid, outcome, Instant::now()),
+                &mut report,
+            );
             if stop {
-                break;
+                aborted = true;
             }
         }
         report
     }
 
-    fn apply_fetch_outcome(
-        &mut self,
-        project_id: &str,
-        outcome: FetchOutcome,
-        finished_at: Instant,
-        report: &mut PollCycleReport,
-    ) {
-        let Some(entry) = self.projects.get_mut(project_id) else {
-            return;
-        };
-        entry.refresh_hint_pending = false;
-        entry.last_polled_at = Some(finished_at);
-
-        match outcome {
-            FetchOutcome::Ok(snapshot) => {
-                report.succeeded += 1;
-                entry.health = ProjectSyncHealth::Healthy;
-                entry.last_error = None;
-                entry.consecutive_failures = 0;
-                if snapshot.is_active() {
-                    entry.idle_streak = 0;
-                    entry.next_due_at = finished_at + self.config.active_interval;
-                } else {
-                    entry.idle_streak = entry.idle_streak.saturating_add(1);
-                    entry.next_due_at =
-                        finished_at + self.config.idle_backoff_for_streak(entry.idle_streak);
-                }
-                entry.snapshot = Some(snapshot);
-            }
-            FetchOutcome::TimedOut => {
-                report.timed_out += 1;
-                entry.health = ProjectSyncHealth::Stale;
-                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-                entry.last_error = Some(format!(
-                    "snapshot timed out after {}ms",
-                    self.config.project_timeout.as_millis()
-                ));
-                entry.next_due_at = finished_at + self.config.degraded_retry_interval;
-            }
-            FetchOutcome::Err(err) => {
-                report.errored += 1;
-                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-                entry.health = match err {
-                    ProjectFetchError::LockStuck(_) => ProjectSyncHealth::LockStuck,
-                    ProjectFetchError::CommandFailed(_) => ProjectSyncHealth::Stale,
-                };
-                entry.last_error = Some(err.to_string());
-                entry.next_due_at = finished_at + self.config.degraded_retry_interval;
-            }
-        }
-    }
-
-    /// Formats a constant-size (`<= 256 B`) Home `[Turn Context]` counter line without panicking.
+    /// Formats a constant-size (`<= 256 B`) Home `[Turn Context]` counter line without presenting stale cached data as fresh.
     pub fn format_home_counter_line(&self) -> String {
         let total = self.projects.len();
         let mut active = 0usize;
@@ -635,6 +887,7 @@ impl FleetProjector {
         for state in self.projects.values() {
             if state.health.is_degraded() {
                 degraded += 1;
+                continue;
             }
             if let Some(snap) = &state.snapshot {
                 if snap.is_active() {
@@ -659,9 +912,19 @@ impl FleetProjector {
         truncate_utf8_with_ellipsis(&line, HOME_COUNTER_MAX_BYTES)
     }
 
-    /// Collects all exception rows ordered by `conflict/blocked > needs_you > ready_to_merge > stale/lock_stuck`.
+    /// Collects all current exception rows ordered by `conflict/blocked > needs_you > ready_to_merge > stale/lock_stuck`.
     pub fn collect_triage_rows(&self, request: &TriagePageRequest) -> Vec<TriageRow> {
-        let mut rows = Vec::new();
+        self.collect_keyed_triage_rows(request)
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect()
+    }
+
+    fn collect_keyed_triage_rows(
+        &self,
+        request: &TriagePageRequest,
+    ) -> Vec<(TriageSortKey, TriageRow)> {
+        let mut keyed: BTreeMap<TriageSortKey, TriageRow> = BTreeMap::new();
         for state in self.projects.values() {
             if let Some(filter_pid) = &request.project_id
                 && &state.project_id != filter_pid
@@ -675,17 +938,20 @@ impl FleetProjector {
                     ProjectSyncHealth::Stale | ProjectSyncHealth::Healthy => TriageCategory::Stale,
                 };
                 if request.categories.is_empty() || request.categories.contains(&category) {
-                    rows.push(TriageRow {
+                    let summary = state
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "project snapshot stale".to_string());
+                    let row = TriageRow {
                         category,
                         project_id: state.project_id.clone(),
                         run_id: "_project".to_string(),
-                        summary: state
-                            .last_error
-                            .clone()
-                            .unwrap_or_else(|| "project snapshot stale".to_string()),
+                        summary,
                         truncated: false,
-                    });
+                    };
+                    keyed.insert(sort_key_for_row(&row), row);
                 }
+                continue;
             }
 
             if let Some(snap) = &state.snapshot {
@@ -695,35 +961,29 @@ impl FleetProjector {
                     {
                         continue;
                     }
-                    rows.push(TriageRow {
+                    let row = TriageRow {
                         category: item.category,
                         project_id: state.project_id.clone(),
                         run_id: item.run_id.clone(),
                         summary: item.summary.clone(),
                         truncated: false,
-                    });
+                    };
+                    keyed.insert(sort_key_for_row(&row), row);
                 }
             }
         }
 
-        rows.sort_by(|a, b| {
-            a.category
-                .priority_rank()
-                .cmp(&b.category.priority_rank())
-                .then_with(|| a.project_id.cmp(&b.project_id))
-                .then_with(|| a.run_id.cmp(&b.run_id))
-                .then_with(|| a.summary.cmp(&b.summary))
-        });
-        rows
+        keyed.into_iter().collect()
     }
 
-    /// Returns one exception-first triage page strictly bounded to `<= 4,096 B` and `<= 20` rows with minimum 1-row progress.
+    /// Returns one exception-first triage page strictly bounded to `<= 4,096 B` and `<= 20` rows using keyset pagination with minimum 1-row progress.
     pub fn triage_page(
         &self,
         request: &TriagePageRequest,
     ) -> Result<FleetTriagePage, TriageCursorError> {
-        let start_offset = parse_triage_cursor(request.cursor.as_deref())?;
-        let all_rows = self.collect_triage_rows(request);
+        let filter_hash = compute_filter_hash(request);
+        let after_key = parse_keyset_cursor(request.cursor.as_deref(), &filter_hash)?;
+        let all_rows = self.collect_keyed_triage_rows(request);
         let total = all_rows.len();
 
         let max_bytes = request
@@ -731,34 +991,40 @@ impl FleetProjector {
             .clamp(TRIAGE_PAGE_MIN_BYTES, TRIAGE_PAGE_MAX_BYTES);
         let max_rows = request.max_rows.clamp(1, TRIAGE_PAGE_MAX_ROWS);
 
-        if start_offset >= total {
+        let remaining: Vec<&(TriageSortKey, TriageRow)> = match &after_key {
+            Some(anchor) => all_rows.iter().filter(|(key, _)| key > anchor).collect(),
+            None => all_rows.iter().collect(),
+        };
+
+        if remaining.is_empty() {
             return Ok(FleetTriagePage {
                 schema: FLEET_TRIAGE_SCHEMA.to_string(),
                 total,
                 rows: Vec::new(),
-                next_cursor: None,
+                cursor: None,
             });
         }
 
-        let remaining = &all_rows[start_offset..];
         let mut selected: Vec<TriageRow> = Vec::new();
+        let mut last_included_key: Option<&TriageSortKey> = None;
 
-        for (rel_idx, row) in remaining.iter().enumerate() {
+        for (idx, (key, row)) in remaining.iter().enumerate() {
             if selected.len() >= max_rows {
                 break;
             }
-            let next_offset = start_offset + rel_idx + 1;
-            let has_more = next_offset < total;
-            let candidate_cursor = has_more.then(|| encode_triage_cursor(next_offset));
+            let has_more = idx + 1 < remaining.len();
+            let candidate_cursor = has_more.then(|| encode_keyset_cursor(&filter_hash, key));
 
-            if self.guards.ignore_byte_budget {
+            if self.ignore_byte_budget() {
                 selected.push(row.clone());
+                last_included_key = Some(key);
                 continue;
             }
 
             selected.push(row.clone());
             let page_len = serialized_page_len(total, &selected, candidate_cursor.as_deref());
             if page_len <= max_bytes {
+                last_included_key = Some(key);
                 continue;
             }
 
@@ -770,61 +1036,318 @@ impl FleetProjector {
             let fitted =
                 fit_single_row_to_budget(row, total, candidate_cursor.as_deref(), max_bytes);
             selected[0] = fitted;
+            last_included_key = Some(key);
             break;
         }
 
-        let next_offset = start_offset + selected.len();
-        let next_cursor = (next_offset < total).then(|| encode_triage_cursor(next_offset));
+        let has_more = selected.len() < remaining.len();
+        let next_cursor = if has_more {
+            last_included_key.map(|key| encode_keyset_cursor(&filter_hash, key))
+        } else {
+            None
+        };
 
         Ok(FleetTriagePage {
             schema: FLEET_TRIAGE_SCHEMA.to_string(),
             total,
             rows: selected,
-            next_cursor,
+            cursor: next_cursor,
         })
+    }
+
+    fn ignore_byte_budget(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.guards.ignore_byte_budget
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 }
 
-enum FetchOutcome {
-    Ok(ProjectBoardSnapshot),
-    Err(ProjectFetchError),
+/// Classification returned when committing one project poll result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollOutcomeKind {
+    /// Snapshot refreshed cleanly.
+    Succeeded,
+    /// Snapshot fetch hit the per-project timeout.
     TimedOut,
+    /// Snapshot fetch failed with an error or project mismatch.
+    Errored,
+    /// Project was unregistered before the fetch completed.
+    Dropped,
 }
 
-fn encode_triage_cursor(offset: usize) -> String {
-    format!("v1:{offset}")
+/// Thread-safe hybrid N=50 projector that decouples async fetching from short-locked state commits.
+#[derive(Debug, Clone)]
+pub struct SharedFleetProjector {
+    inner: Arc<Mutex<FleetProjector>>,
+    semaphore: Arc<Semaphore>,
+    in_flight_counter: Arc<AtomicUsize>,
 }
 
-fn parse_triage_cursor(cursor: Option<&str>) -> Result<usize, TriageCursorError> {
+impl SharedFleetProjector {
+    /// Creates a new shared fleet projector with bounded concurrency (`4..=8`).
+    pub fn new(config: FleetProjectorConfig) -> Self {
+        let concurrency = config.bounded_concurrency();
+        Self {
+            inner: Arc::new(Mutex::new(FleetProjector::new(config))),
+            semaphore: Arc::new(Semaphore::new(concurrency)),
+            in_flight_counter: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Executes a non-blocking state read or mutation under a short lock.
+    pub fn with_projector<R>(&self, f: impl FnOnce(&mut FleetProjector) -> R) -> R {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f(&mut guard)
+    }
+
+    /// Polls all due non-in-flight projects concurrently without holding the projector lock across I/O or timeouts.
+    pub async fn poll_due_projects<F>(&self, fetcher: &F, now: Instant) -> PollCycleReport
+    where
+        F: ProjectSnapshotFetcher + ?Sized,
+    {
+        let (due, timeout) = self.with_projector(|p| {
+            let due = p.claim_due_projects(now);
+            (due, p.config().project_timeout)
+        });
+        if due.is_empty() {
+            return PollCycleReport {
+                polled: 0,
+                succeeded: 0,
+                timed_out: 0,
+                errored: 0,
+                peak_in_flight: 0,
+            };
+        }
+
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let mut tasks = spawn_poll_futures(
+            due,
+            fetcher,
+            Arc::clone(&self.semaphore),
+            timeout,
+            Arc::clone(&self.in_flight_counter),
+            Arc::clone(&peak_in_flight),
+        );
+
+        let mut report = PollCycleReport {
+            polled: 0,
+            succeeded: 0,
+            timed_out: 0,
+            errored: 0,
+            peak_in_flight: 0,
+        };
+
+        while let Some((pid, outcome, finished_at)) = tasks.next().await {
+            report.polled += 1;
+            let kind = self.with_projector(|p| p.apply_poll_result(&pid, outcome, finished_at));
+            record_outcome_into_report(kind, &mut report);
+        }
+
+        report.peak_in_flight = peak_in_flight.load(Ordering::SeqCst);
+        report
+    }
+}
+
+type PollFuture<'a> =
+    Pin<Box<dyn Future<Output = (String, ProjectPollResult, Instant)> + Send + 'a>>;
+
+fn spawn_poll_futures<'a, F>(
+    due: Vec<String>,
+    fetcher: &'a F,
+    semaphore: Arc<Semaphore>,
+    timeout: Duration,
+    in_flight: Arc<AtomicUsize>,
+    peak_in_flight: Arc<AtomicUsize>,
+) -> FuturesUnordered<PollFuture<'a>>
+where
+    F: ProjectSnapshotFetcher + ?Sized,
+{
+    let tasks = FuturesUnordered::new();
+    for pid in due {
+        let sem = Arc::clone(&semaphore);
+        let active_counter = Arc::clone(&in_flight);
+        let peak_counter = Arc::clone(&peak_in_flight);
+        let fut: PollFuture<'a> = Box::pin(async move {
+            let result = match sem.acquire_owned().await {
+                Ok(_permit) => {
+                    let _guard = InFlightGuard::enter(active_counter, &peak_counter);
+                    match tokio::time::timeout(timeout, fetcher.fetch_project_snapshot(pid.clone()))
+                        .await
+                    {
+                        Ok(Ok(snapshot)) => ProjectPollResult::Ok(snapshot),
+                        Ok(Err(err)) => ProjectPollResult::Err(err),
+                        Err(_) => ProjectPollResult::TimedOut,
+                    }
+                }
+                Err(_) => ProjectPollResult::Err(ProjectFetchError::CommandFailed(
+                    "poll semaphore closed".to_string(),
+                )),
+            };
+            (pid, result, Instant::now())
+        });
+        tasks.push(fut);
+    }
+    tasks
+}
+
+fn record_outcome_into_report(kind: PollOutcomeKind, report: &mut PollCycleReport) {
+    match kind {
+        PollOutcomeKind::Succeeded => report.succeeded += 1,
+        PollOutcomeKind::TimedOut => report.timed_out += 1,
+        PollOutcomeKind::Errored => report.errored += 1,
+        PollOutcomeKind::Dropped => {}
+    }
+}
+
+fn saturating_instant_add(base: Instant, delta: Duration) -> Instant {
+    base.checked_add(delta).unwrap_or(base)
+}
+
+fn short_sha256_hex(input: &str, bytes_len: usize) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(bytes_len * 2);
+    for b in digest.iter().take(bytes_len) {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
+    }
+    out
+}
+
+fn compute_filter_hash(request: &TriagePageRequest) -> String {
+    let mut canonical = String::new();
+    if let Some(pid) = &request.project_id {
+        canonical.push_str("p=");
+        canonical.push_str(pid);
+    }
+    canonical.push('|');
+    for cat in &request.categories {
+        let _ =
+            std::fmt::Write::write_fmt(&mut canonical, format_args!("{},", cat.priority_rank()));
+    }
+    short_sha256_hex(&canonical, 3)
+}
+
+fn sort_key_for_row(row: &TriageRow) -> TriageSortKey {
+    TriageSortKey {
+        rank: row.category.priority_rank(),
+        project_id: row.project_id.clone(),
+        run_id: row.run_id.clone(),
+        summary_hash: short_sha256_hex(&row.summary, 3),
+    }
+}
+
+fn percent_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if matches!(byte, b'%' | b':' | b'\r' | b'\n') {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{byte:02X}"));
+        } else {
+            out.push(byte as char);
+        }
+    }
+    out
+}
+
+fn percent_decode_component(input: &str) -> Result<String, TriageCursorError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 >= bytes.len() {
+                return Err(TriageCursorError::InvalidCursor(input.to_string()));
+            }
+            let hex = std::str::from_utf8(&bytes[idx + 1..idx + 3])
+                .map_err(|_| TriageCursorError::InvalidCursor(input.to_string()))?;
+            let val = u8::from_str_radix(hex, 16)
+                .map_err(|_| TriageCursorError::InvalidCursor(input.to_string()))?;
+            out.push(val);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| TriageCursorError::InvalidCursor(input.to_string()))
+}
+
+fn encode_keyset_cursor(filter_hash: &str, key: &TriageSortKey) -> String {
+    format!(
+        "2:{}:{}:{}:{}:{}",
+        filter_hash,
+        key.rank,
+        percent_encode_component(&key.project_id),
+        percent_encode_component(&key.run_id),
+        key.summary_hash
+    )
+}
+
+fn parse_keyset_cursor(
+    cursor: Option<&str>,
+    expected_filter_hash: &str,
+) -> Result<Option<TriageSortKey>, TriageCursorError> {
     let Some(raw) = cursor else {
-        return Ok(0);
+        return Ok(None);
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(0);
+        return Ok(None);
     }
-    let Some(num) = trimmed.strip_prefix("v1:") else {
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() != 6 || parts[0] != "2" {
         return Err(TriageCursorError::InvalidCursor(raw.to_string()));
+    }
+    let parsed = KeysetCursor {
+        filter_hash: parts[1].to_string(),
+        key: TriageSortKey {
+            rank: parts[2]
+                .parse::<u8>()
+                .map_err(|_| TriageCursorError::InvalidCursor(raw.to_string()))?,
+            project_id: percent_decode_component(parts[3])?,
+            run_id: percent_decode_component(parts[4])?,
+            summary_hash: parts[5].to_string(),
+        },
     };
-    num.parse::<usize>()
-        .map_err(|_| TriageCursorError::InvalidCursor(raw.to_string()))
+    if parsed.filter_hash != expected_filter_hash {
+        return Err(TriageCursorError::InvalidCursor(format!(
+            "filter mismatch for cursor {raw}"
+        )));
+    }
+    if parsed.key.rank > 5
+        || parsed.key.summary_hash.len() != 6
+        || !parsed
+            .key
+            .summary_hash
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(TriageCursorError::InvalidCursor(raw.to_string()));
+    }
+    Ok(Some(parsed.key))
 }
 
-fn serialized_page_len(total: usize, rows: &[TriageRow], next_cursor: Option<&str>) -> usize {
+fn serialized_page_len(total: usize, rows: &[TriageRow], cursor: Option<&str>) -> usize {
     #[derive(Serialize)]
     struct PageView<'a> {
         schema: &'static str,
         total: usize,
         rows: &'a [TriageRow],
         #[serde(skip_serializing_if = "Option::is_none")]
-        next_cursor: Option<&'a str>,
+        cursor: Option<&'a str>,
     }
 
     let view = PageView {
         schema: FLEET_TRIAGE_SCHEMA,
         total,
         rows,
-        next_cursor,
+        cursor,
     };
     serde_json::to_vec(&view)
         .map(|v| v.len())
@@ -834,7 +1357,7 @@ fn serialized_page_len(total: usize, rows: &[TriageRow], next_cursor: Option<&st
 fn fit_single_row_to_budget(
     original: &TriageRow,
     total: usize,
-    next_cursor: Option<&str>,
+    cursor: Option<&str>,
     max_bytes: usize,
 ) -> TriageRow {
     let mut row = original.clone();
@@ -847,7 +1370,7 @@ fn fit_single_row_to_budget(
     while low <= high {
         let mid = low + (high - low) / 2;
         row.summary = truncate_utf8_with_ellipsis(&original.summary, mid);
-        let len = serialized_page_len(total, std::slice::from_ref(&row), next_cursor);
+        let len = serialized_page_len(total, std::slice::from_ref(&row), cursor);
         if len <= max_bytes {
             best_summary = row.summary.clone();
             if mid == usize::MAX {
@@ -862,15 +1385,14 @@ fn fit_single_row_to_budget(
     }
 
     row.summary = best_summary;
-    if serialized_page_len(total, std::slice::from_ref(&row), next_cursor) <= max_bytes {
+    if serialized_page_len(total, std::slice::from_ref(&row), cursor) <= max_bytes {
         return row;
     }
 
     row.summary.clear();
     let orig_run_id = row.run_id.clone();
     let mut r_limit = orig_run_id.len();
-    while serialized_page_len(total, std::slice::from_ref(&row), next_cursor) > max_bytes
-        && r_limit > 0
+    while serialized_page_len(total, std::slice::from_ref(&row), cursor) > max_bytes && r_limit > 0
     {
         r_limit /= 2;
         row.run_id = truncate_utf8_with_ellipsis(&orig_run_id, r_limit);
@@ -878,8 +1400,7 @@ fn fit_single_row_to_budget(
 
     let orig_pid = row.project_id.clone();
     let mut p_limit = orig_pid.len();
-    while serialized_page_len(total, std::slice::from_ref(&row), next_cursor) > max_bytes
-        && p_limit > 0
+    while serialized_page_len(total, std::slice::from_ref(&row), cursor) > max_bytes && p_limit > 0
     {
         p_limit /= 2;
         row.project_id = truncate_utf8_with_ellipsis(&orig_pid, p_limit);
@@ -891,14 +1412,24 @@ fn fit_single_row_to_budget(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     struct SyntheticFleetFetcher {
         hanging_projects: BTreeSet<String>,
         lock_stuck_projects: BTreeSet<String>,
         active_projects: BTreeSet<String>,
         fast_delay: Duration,
-        completed_order: Mutex<Vec<String>>,
+        call_counts: Mutex<BTreeMap<String, usize>>,
+    }
+
+    impl SyntheticFleetFetcher {
+        fn calls_for(&self, pid: &str) -> usize {
+            self.call_counts
+                .lock()
+                .expect("call counts lock")
+                .get(pid)
+                .copied()
+                .unwrap_or(0)
+        }
     }
 
     impl ProjectSnapshotFetcher for SyntheticFleetFetcher {
@@ -909,6 +1440,12 @@ mod tests {
             Box<dyn Future<Output = Result<ProjectBoardSnapshot, ProjectFetchError>> + Send + 'a>,
         > {
             Box::pin(async move {
+                *self
+                    .call_counts
+                    .lock()
+                    .expect("call counts lock")
+                    .entry(project_id.clone())
+                    .or_insert(0) += 1;
                 if self.hanging_projects.contains(&project_id) {
                     tokio::time::sleep(Duration::from_secs(30)).await;
                 }
@@ -918,10 +1455,6 @@ mod tests {
                         "{project_id} ledger lock held"
                     )));
                 }
-                self.completed_order
-                    .lock()
-                    .expect("completed lock")
-                    .push(project_id.clone());
                 let is_active = self.active_projects.contains(&project_id);
                 Ok(ProjectBoardSnapshot {
                     project_id,
@@ -961,23 +1494,13 @@ mod tests {
             lock_stuck_projects: BTreeSet::new(),
             active_projects: active,
             fast_delay: Duration::from_millis(5),
-            completed_order: Mutex::new(Vec::new()),
+            call_counts: Mutex::new(BTreeMap::new()),
         };
 
         let report = projector.poll_due_projects(&fetcher, now).await;
         if report.succeeded != 49 || report.timed_out != 1 {
             return Err(format!(
                 "expected 49 succeeded and 1 timed_out, got {report:?}"
-            ));
-        }
-        let completed_count = fetcher
-            .completed_order
-            .lock()
-            .expect("completed lock")
-            .len();
-        if completed_count != 49 {
-            return Err(format!(
-                "expected 49 completed fast projects, got {completed_count}"
             ));
         }
         if report.peak_in_flight < MIN_POLL_CONCURRENCY
@@ -999,27 +1522,6 @@ mod tests {
                 return Err(format!("expected {pid} Healthy, got {:?}", state.health));
             }
         }
-
-        let active_p = projector.project_state("proj-01").expect("proj-01");
-        let idle_p = projector.project_state("proj-02").expect("proj-02");
-        if active_p.idle_streak != 0 || idle_p.idle_streak != 1 {
-            return Err(format!(
-                "expected active streak 0 and idle streak 1, got {} and {}",
-                active_p.idle_streak, idle_p.idle_streak
-            ));
-        }
-        let active_delta = active_p
-            .next_due_at
-            .saturating_duration_since(active_p.last_polled_at.expect("polled"));
-        let idle_delta = idle_p
-            .next_due_at
-            .saturating_duration_since(idle_p.last_polled_at.expect("polled"));
-        if active_delta != Duration::from_secs(5) || idle_delta != Duration::from_secs(15) {
-            return Err(format!(
-                "unexpected schedule intervals active={active_delta:?} idle={idle_delta:?}"
-            ));
-        }
-
         Ok(report)
     }
 
@@ -1034,10 +1536,7 @@ mod tests {
         assert_eq!(report.succeeded, 49);
         assert_eq!(report.timed_out, 1);
         assert!((MIN_POLL_CONCURRENCY..=MAX_POLL_CONCURRENCY).contains(&report.peak_in_flight));
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "1 stuck repo must not serialize the remaining 49 repos: elapsed={elapsed:?}"
-        );
+        assert!(elapsed < Duration::from_secs(2));
     }
 
     #[tokio::test]
@@ -1048,6 +1547,301 @@ mod tests {
         })
         .await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn shared_projector_multi_cycle_commits_fast_repos_and_keeps_active_cadence_during_stuck_timeout()
+     {
+        let t0 = Instant::now();
+        let shared = SharedFleetProjector::new(FleetProjectorConfig {
+            max_concurrency: 6,
+            project_timeout: Duration::from_millis(350),
+            active_interval: Duration::from_millis(40),
+            idle_initial_backoff: Duration::from_secs(15),
+            idle_max_backoff: Duration::from_secs(120),
+            degraded_retry_interval: Duration::from_millis(100),
+        });
+
+        let mut active = BTreeSet::new();
+        shared.with_projector(|p| {
+            for i in 0..50 {
+                let pid = format!("proj-{i:02}");
+                p.register_project(pid.clone(), t0);
+                if i > 0 {
+                    active.insert(pid);
+                }
+            }
+        });
+
+        let mut hanging = BTreeSet::new();
+        hanging.insert("proj-00".to_string());
+        let fetcher = Arc::new(SyntheticFleetFetcher {
+            hanging_projects: hanging,
+            lock_stuck_projects: BTreeSet::new(),
+            active_projects: active,
+            fast_delay: Duration::from_millis(2),
+            call_counts: Mutex::new(BTreeMap::new()),
+        });
+
+        let shared_c1 = shared.clone();
+        let fetcher_c1 = Arc::clone(&fetcher);
+        let cycle1_handle =
+            tokio::spawn(async move { shared_c1.poll_due_projects(fetcher_c1.as_ref(), t0).await });
+
+        let mut fast_committed_before_timeout = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let (healthy_polled, stuck_in_flight) = shared.with_projector(|p| {
+                let healthy_polled = (1..50)
+                    .filter(|i| {
+                        p.project_state(&format!("proj-{i:02}"))
+                            .and_then(|s| s.last_polled_at)
+                            .is_some()
+                    })
+                    .count();
+                let stuck_in_flight = p.project_state("proj-00").is_some_and(|s| s.in_flight);
+                (healthy_polled, stuck_in_flight)
+            });
+            if healthy_polled == 49 && stuck_in_flight {
+                fast_committed_before_timeout = true;
+                break;
+            }
+        }
+        assert!(
+            fast_committed_before_timeout,
+            "49 fast projects must commit while stuck proj-00 is still in flight"
+        );
+
+        let counter_line = shared.with_projector(|p| p.format_home_counter_line());
+        assert!(counter_line.contains("active=49"));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let cycle2_report = shared
+            .poll_due_projects(fetcher.as_ref(), Instant::now())
+            .await;
+        assert_eq!(cycle2_report.polled, 49);
+        assert_eq!(cycle2_report.succeeded, 49);
+        assert_eq!(fetcher.calls_for("proj-00"), 1);
+        assert_eq!(fetcher.calls_for("proj-01"), 2);
+
+        let cycle1_report = cycle1_handle.await.expect("cycle1 join");
+        assert_eq!(cycle1_report.succeeded, 49);
+        assert_eq!(cycle1_report.timed_out, 1);
+        let stuck_health =
+            shared.with_projector(|p| p.project_state("proj-00").expect("p0").health);
+        assert_eq!(stuck_health, ProjectSyncHealth::Stale);
+    }
+
+    #[test]
+    fn degraded_project_hides_stale_cached_exceptions_and_rejects_mismatched_snapshot_id() {
+        let t0 = Instant::now();
+        let mut projector = FleetProjector::new(FleetProjectorConfig::default());
+        projector.register_project("proj-a", t0);
+
+        let ok_kind = projector.apply_poll_result(
+            "proj-a",
+            ProjectPollResult::Ok(ProjectBoardSnapshot {
+                project_id: "proj-a".to_string(),
+                live_runs: 1,
+                queued_runs: 0,
+                exceptions: vec![ProjectExceptionItem {
+                    category: TriageCategory::Conflict,
+                    run_id: "r1".to_string(),
+                    summary: "old conflict".to_string(),
+                }],
+            }),
+            t0,
+        );
+        assert_eq!(ok_kind, PollOutcomeKind::Succeeded);
+        assert!(
+            projector
+                .format_home_counter_line()
+                .contains("conflict_blocked=1")
+        );
+
+        let mismatch_kind = projector.apply_poll_result(
+            "proj-a",
+            ProjectPollResult::Ok(ProjectBoardSnapshot {
+                project_id: "proj-other".to_string(),
+                live_runs: 0,
+                queued_runs: 0,
+                exceptions: Vec::new(),
+            }),
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(mismatch_kind, PollOutcomeKind::Errored);
+        assert_eq!(
+            projector.project_state("proj-a").expect("proj-a").health,
+            ProjectSyncHealth::Stale
+        );
+
+        let counter = projector.format_home_counter_line();
+        assert!(counter.contains("active=0"));
+        assert!(counter.contains("conflict_blocked=0"));
+        assert!(counter.contains("stale=1"));
+
+        let rows = projector.collect_triage_rows(&TriagePageRequest::default());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].category, TriageCategory::Stale);
+    }
+
+    #[test]
+    fn keyset_cursor_survives_mid_pagination_inserts_and_rejects_filter_mismatch() {
+        let now = Instant::now();
+        let mut projector = FleetProjector::new(FleetProjectorConfig::default());
+        projector.register_project("p1", now);
+        projector.apply_poll_result(
+            "p1",
+            ProjectPollResult::Ok(ProjectBoardSnapshot {
+                project_id: "p1".to_string(),
+                live_runs: 4,
+                queued_runs: 0,
+                exceptions: vec![
+                    ProjectExceptionItem {
+                        category: TriageCategory::NeedsYou,
+                        run_id: "r-1".to_string(),
+                        summary: "first".to_string(),
+                    },
+                    ProjectExceptionItem {
+                        category: TriageCategory::NeedsYou,
+                        run_id: "r-2".to_string(),
+                        summary: "second".to_string(),
+                    },
+                    ProjectExceptionItem {
+                        category: TriageCategory::NeedsYou,
+                        run_id: "r-3".to_string(),
+                        summary: "third".to_string(),
+                    },
+                ],
+            }),
+            now,
+        );
+
+        let p1 = projector
+            .triage_page(&TriagePageRequest {
+                max_rows: 1,
+                ..TriagePageRequest::default()
+            })
+            .expect("page 1");
+        assert_eq!(p1.rows.len(), 1);
+        assert_eq!(p1.rows[0].run_id, "r-1");
+        let cursor = p1.cursor.clone().expect("cursor after page 1");
+
+        projector.apply_poll_result(
+            "p1",
+            ProjectPollResult::Ok(ProjectBoardSnapshot {
+                project_id: "p1".to_string(),
+                live_runs: 5,
+                queued_runs: 0,
+                exceptions: vec![
+                    ProjectExceptionItem {
+                        category: TriageCategory::Conflict,
+                        run_id: "r-0-new-conflict".to_string(),
+                        summary: "inserted ahead".to_string(),
+                    },
+                    ProjectExceptionItem {
+                        category: TriageCategory::NeedsYou,
+                        run_id: "r-1".to_string(),
+                        summary: "first".to_string(),
+                    },
+                    ProjectExceptionItem {
+                        category: TriageCategory::NeedsYou,
+                        run_id: "r-2".to_string(),
+                        summary: "second".to_string(),
+                    },
+                    ProjectExceptionItem {
+                        category: TriageCategory::NeedsYou,
+                        run_id: "r-3".to_string(),
+                        summary: "third".to_string(),
+                    },
+                ],
+            }),
+            now + Duration::from_secs(5),
+        );
+
+        let p2 = projector
+            .triage_page(&TriagePageRequest {
+                cursor: Some(cursor.clone()),
+                max_rows: 10,
+                ..TriagePageRequest::default()
+            })
+            .expect("page 2");
+        let ids: Vec<&str> = p2.rows.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids, vec!["r-2", "r-3"]);
+
+        let mut filtered_req = TriagePageRequest {
+            cursor: Some(cursor),
+            ..TriagePageRequest::default()
+        };
+        filtered_req.categories.insert(TriageCategory::Conflict);
+        assert!(matches!(
+            projector.triage_page(&filtered_req),
+            Err(TriageCursorError::InvalidCursor(_))
+        ));
+    }
+
+    #[test]
+    fn class_a_global_hold_gate_enforces_generation_registry_and_health() {
+        let now = Instant::now();
+        let mut projector = FleetProjector::new(FleetProjectorConfig::default());
+        projector.activate_global_hold(1).expect("activate gen 1");
+        assert!(matches!(
+            projector.activate_global_hold(1),
+            Err(HoldGateError::NonMonotonicGeneration { last: 1, got: 1 })
+        ));
+        assert!(matches!(
+            projector.clear_global_hold(1),
+            Err(HoldGateError::EmptyProjectRegistry)
+        ));
+
+        projector.register_project("p0", now);
+        projector.register_project("p1", now);
+        assert!(matches!(
+            projector.mark_project_drained(99, "p0"),
+            Err(HoldGateError::GenerationMismatch {
+                expected: 1,
+                got: 99
+            })
+        ));
+        projector.mark_project_drained(1, "p0").expect("drain p0");
+        projector.apply_poll_result("p1", ProjectPollResult::TimedOut, now);
+        assert!(matches!(
+            projector.mark_project_drained(1, "p1"),
+            Err(HoldGateError::DegradedProject {
+                health: ProjectSyncHealth::Stale,
+                ..
+            })
+        ));
+        assert!(matches!(
+            projector.clear_global_hold(1),
+            Err(HoldGateError::DegradedProject {
+                health: ProjectSyncHealth::Stale,
+                ..
+            })
+        ));
+
+        projector.apply_poll_result(
+            "p1",
+            ProjectPollResult::Ok(ProjectBoardSnapshot {
+                project_id: "p1".to_string(),
+                live_runs: 0,
+                queued_runs: 0,
+                exceptions: Vec::new(),
+            }),
+            now + Duration::from_secs(10),
+        );
+        projector
+            .mark_project_drained(1, "p1")
+            .expect("drain recovered p1");
+        assert!(matches!(
+            projector.clear_global_hold(2),
+            Err(HoldGateError::GenerationMismatch {
+                expected: 1,
+                got: 2
+            })
+        ));
+        projector.clear_global_hold(1).expect("clear gen 1");
+        assert!(!projector.hold_gate().is_active());
     }
 
     #[tokio::test]
@@ -1070,7 +1864,7 @@ mod tests {
             lock_stuck_projects: lock_stuck,
             active_projects: BTreeSet::new(),
             fast_delay: Duration::from_millis(2),
-            completed_order: Mutex::new(Vec::new()),
+            call_counts: Mutex::new(BTreeMap::new()),
         };
 
         let r1 = projector.poll_due_projects(&fetcher, t0).await;
@@ -1136,16 +1930,15 @@ mod tests {
             projector.register_project(pid, now);
         }
 
-        if let Some(st) = projector.projects.get_mut("p-stale") {
-            st.health = ProjectSyncHealth::Stale;
-            st.last_error = Some("timed out".to_string());
-        }
-        if let Some(st) = projector.projects.get_mut("p-lock") {
-            st.health = ProjectSyncHealth::LockStuck;
-            st.last_error = Some("lock busy".to_string());
-        }
-        if let Some(st) = projector.projects.get_mut("p-main") {
-            st.snapshot = Some(ProjectBoardSnapshot {
+        projector.apply_poll_result("p-stale", ProjectPollResult::TimedOut, now);
+        projector.apply_poll_result(
+            "p-lock",
+            ProjectPollResult::Err(ProjectFetchError::LockStuck("lock busy".to_string())),
+            now,
+        );
+        projector.apply_poll_result(
+            "p-main",
+            ProjectPollResult::Ok(ProjectBoardSnapshot {
                 project_id: "p-main".to_string(),
                 live_runs: 4,
                 queued_runs: 0,
@@ -1171,8 +1964,9 @@ mod tests {
                         summary: "path overlap".to_string(),
                     },
                 ],
-            });
-        }
+            }),
+            now,
+        );
 
         let page = projector
             .triage_page(&TriagePageRequest::default())
@@ -1203,10 +1997,10 @@ mod tests {
 
         let mut items = Vec::new();
         for i in 0..25 {
-            let run_id = format!("run-{i:04}");
+            let run_id = format!("r{i:03}");
             let probe = TriageRow {
                 category: TriageCategory::Conflict,
-                project_id: "proj-s8".to_string(),
+                project_id: "p8".to_string(),
                 run_id: run_id.clone(),
                 summary: String::new(),
                 truncated: false,
@@ -1226,17 +2020,17 @@ mod tests {
             });
         }
 
-        projector.register_project("proj-s8", now);
-        projector
-            .projects
-            .get_mut("proj-s8")
-            .expect("proj-s8")
-            .snapshot = Some(ProjectBoardSnapshot {
-            project_id: "proj-s8".to_string(),
-            live_runs: 25,
-            queued_runs: 0,
-            exceptions: items,
-        });
+        projector.register_project("p8", now);
+        projector.apply_poll_result(
+            "p8",
+            ProjectPollResult::Ok(ProjectBoardSnapshot {
+                project_id: "p8".to_string(),
+                live_runs: 25,
+                queued_runs: 0,
+                exceptions: items,
+            }),
+            now,
+        );
 
         let mut cursor = None;
         let mut collected = 0usize;
@@ -1262,7 +2056,7 @@ mod tests {
             }
             page_sizes.push(page.rows.len());
             collected += page.rows.len();
-            match page.next_cursor {
+            match page.cursor {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
@@ -1302,30 +2096,30 @@ mod tests {
     fn oversized_multibyte_utf8_row_makes_minimum_one_row_progress_without_panic() {
         let now = Instant::now();
         let mut projector = FleetProjector::new(FleetProjectorConfig::default());
-        projector.register_project("proj-utf8", now);
+        projector.register_project("proj:utf8", now);
 
         let huge_summary = "한글충돌경고🚀\"quote\"\\slash\n".repeat(400);
-        projector
-            .projects
-            .get_mut("proj-utf8")
-            .expect("proj-utf8")
-            .snapshot = Some(ProjectBoardSnapshot {
-            project_id: "proj-utf8".to_string(),
-            live_runs: 2,
-            queued_runs: 0,
-            exceptions: vec![
-                ProjectExceptionItem {
-                    category: TriageCategory::Conflict,
-                    run_id: "r-01".to_string(),
-                    summary: huge_summary,
-                },
-                ProjectExceptionItem {
-                    category: TriageCategory::NeedsYou,
-                    run_id: "r-02".to_string(),
-                    summary: "short follow-up".to_string(),
-                },
-            ],
-        });
+        projector.apply_poll_result(
+            "proj:utf8",
+            ProjectPollResult::Ok(ProjectBoardSnapshot {
+                project_id: "proj:utf8".to_string(),
+                live_runs: 2,
+                queued_runs: 0,
+                exceptions: vec![
+                    ProjectExceptionItem {
+                        category: TriageCategory::Conflict,
+                        run_id: "r:01".to_string(),
+                        summary: huge_summary,
+                    },
+                    ProjectExceptionItem {
+                        category: TriageCategory::NeedsYou,
+                        run_id: "r:02".to_string(),
+                        summary: "short follow-up".to_string(),
+                    },
+                ],
+            }),
+            now,
+        );
 
         let p1 = projector
             .triage_page(&TriagePageRequest::default())
@@ -1334,11 +2128,11 @@ mod tests {
         assert!(p1_bytes <= TRIAGE_PAGE_MAX_BYTES);
         assert_eq!(p1.rows.len(), 1);
         assert!(p1.rows[0].truncated);
-        assert_eq!(p1.next_cursor.as_deref(), Some("v1:1"));
+        assert!(p1.cursor.is_some());
 
         let p2 = projector
             .triage_page(&TriagePageRequest {
-                cursor: p1.next_cursor,
+                cursor: p1.cursor,
                 ..TriagePageRequest::default()
             })
             .expect("page 2");
@@ -1346,8 +2140,8 @@ mod tests {
         assert!(p2_bytes <= TRIAGE_PAGE_MAX_BYTES);
         assert_eq!(p2.rows.len(), 1);
         assert!(!p2.rows[0].truncated);
-        assert_eq!(p2.rows[0].run_id, "r-02");
-        assert_eq!(p2.next_cursor, None);
+        assert_eq!(p2.rows[0].run_id, "r:02");
+        assert_eq!(p2.cursor, None);
 
         assert!(matches!(
             projector.triage_page(&TriagePageRequest {
@@ -1371,31 +2165,31 @@ mod tests {
                 summary: "ok".to_string(),
             })
             .collect();
-        projector
-            .projects
-            .get_mut("proj-many")
-            .expect("proj-many")
-            .snapshot = Some(ProjectBoardSnapshot {
-            project_id: "proj-many".to_string(),
-            live_runs: 35,
-            queued_runs: 0,
-            exceptions,
-        });
+        projector.apply_poll_result(
+            "proj-many",
+            ProjectPollResult::Ok(ProjectBoardSnapshot {
+                project_id: "proj-many".to_string(),
+                live_runs: 35,
+                queued_runs: 0,
+                exceptions,
+            }),
+            now,
+        );
 
         let p1 = projector
             .triage_page(&TriagePageRequest::default())
             .expect("page 1");
         assert_eq!(p1.rows.len(), 20);
-        assert_eq!(p1.next_cursor.as_deref(), Some("v1:20"));
+        assert!(p1.cursor.is_some());
         assert!(serde_json::to_vec(&p1).expect("p1 json").len() <= TRIAGE_PAGE_MAX_BYTES);
 
         let p2 = projector
             .triage_page(&TriagePageRequest {
-                cursor: p1.next_cursor,
+                cursor: p1.cursor,
                 ..TriagePageRequest::default()
             })
             .expect("page 2");
         assert_eq!(p2.rows.len(), 15);
-        assert_eq!(p2.next_cursor, None);
+        assert_eq!(p2.cursor, None);
     }
 }

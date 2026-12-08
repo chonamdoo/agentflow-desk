@@ -111,7 +111,7 @@ pub enum WakeAction {
 pub struct WakeCoalesceConfig {
     /// Coalescing window duration per project (default 30s).
     pub window: Duration,
-    /// Maximum individual transition events retained per project bucket.
+    /// Maximum individual transition events and distinct run IDs retained per project bucket.
     pub max_retained_events: usize,
     /// UTF-8 byte ceiling for generated coalesced summaries.
     pub summary_max_bytes: usize,
@@ -165,8 +165,10 @@ struct ProjectWakeBucket {
     events: Vec<TransitionEvent>,
     latest_by_run: BTreeMap<String, (Option<String>, String)>,
     overflow_runs: BTreeSet<String>,
+    overflow_runs_capped: bool,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
 struct CoalesceGuards {
     coalesce_user_wakes: bool,
@@ -179,6 +181,7 @@ struct CoalesceGuards {
 pub struct WakeCoalescer {
     config: WakeCoalesceConfig,
     buckets: BTreeMap<String, ProjectWakeBucket>,
+    #[cfg(test)]
     guards: CoalesceGuards,
 }
 
@@ -188,6 +191,7 @@ impl WakeCoalescer {
         Self {
             config,
             buckets: BTreeMap::new(),
+            #[cfg(test)]
             guards: CoalesceGuards::default(),
         }
     }
@@ -222,13 +226,13 @@ impl WakeCoalescer {
         }
 
         match request.provenance {
-            WakeProvenance::User if !self.guards.coalesce_user_wakes => {
+            WakeProvenance::User if !self.guard_coalesce_user_wakes() => {
                 WakeAction::Immediate(build_immediate_wake(request, self.config.summary_max_bytes))
             }
             WakeProvenance::System => {
                 WakeAction::Immediate(build_immediate_wake(request, self.config.summary_max_bytes))
             }
-            WakeProvenance::TransitionNotice if self.guards.disable_transition_coalescing => {
+            WakeProvenance::TransitionNotice if self.guard_disable_transition_coalescing() => {
                 WakeAction::Immediate(build_immediate_wake(request, self.config.summary_max_bytes))
             }
             WakeProvenance::TransitionNotice | WakeProvenance::User => {
@@ -285,7 +289,7 @@ impl WakeCoalescer {
         });
         let max_retained = self.config.max_retained_events.max(1);
         let window = self.config.window;
-        let sliding = self.guards.sliding_window_reset;
+        let sliding = self.guard_sliding_window_reset();
 
         let bucket = self
             .buckets
@@ -296,7 +300,7 @@ impl WakeCoalescer {
                     existing.last_observed_at = request.received_at;
                 }
                 if sliding {
-                    existing.flush_at = request.received_at + window;
+                    existing.flush_at = saturating_instant_add(request.received_at, window);
                 }
                 if existing.latest_by_run.contains_key(&event.run_id)
                     || existing.latest_by_run.len() < max_retained
@@ -305,8 +309,11 @@ impl WakeCoalescer {
                         event.run_id.clone(),
                         (event.from_state.clone(), event.to_state.clone()),
                     );
-                } else {
+                } else if existing.overflow_runs.contains(&event.run_id) {
+                } else if existing.overflow_runs.len() < max_retained {
                     existing.overflow_runs.insert(event.run_id.clone());
+                } else {
+                    existing.overflow_runs_capped = true;
                 }
                 if existing.events.len() < max_retained {
                     existing.events.push(event.clone());
@@ -323,11 +330,12 @@ impl WakeCoalescer {
                 ProjectWakeBucket {
                     first_observed_at: request.received_at,
                     last_observed_at: request.received_at,
-                    flush_at: request.received_at + window,
+                    flush_at: saturating_instant_add(request.received_at, window),
                     total_events: 1,
                     events: vec![event],
                     latest_by_run,
                     overflow_runs: BTreeSet::new(),
+                    overflow_runs_capped: false,
                 }
             });
 
@@ -335,6 +343,39 @@ impl WakeCoalescer {
             project_id: request.project_id,
             buffered_count: bucket.total_events,
             flush_at: bucket.flush_at,
+        }
+    }
+
+    fn guard_coalesce_user_wakes(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.guards.coalesce_user_wakes
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn guard_disable_transition_coalescing(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.guards.disable_transition_coalescing
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn guard_sliding_window_reset(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.guards.sliding_window_reset
+        }
+        #[cfg(not(test))]
+        {
+            false
         }
     }
 }
@@ -361,6 +402,10 @@ impl SharedWakeCoalescer {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         f(&mut guard)
     }
+}
+
+fn saturating_instant_add(base: Instant, delta: Duration) -> Instant {
+    base.checked_add(delta).unwrap_or(base)
 }
 
 fn build_immediate_wake(request: WakeRequest, summary_max_bytes: usize) -> CoalescedWake {
@@ -404,6 +449,7 @@ fn finalize_bucket(
     let summary = format_latest_by_run_summary(
         bucket.total_events,
         total_runs,
+        bucket.overflow_runs_capped,
         &bucket.latest_by_run,
         summary_max_bytes,
     );
@@ -431,19 +477,27 @@ fn format_transition_summary(
             (ev.from_state.clone(), ev.to_state.clone()),
         );
     }
-    format_latest_by_run_summary(total_events, latest_by_run.len(), &latest_by_run, max_bytes)
+    format_latest_by_run_summary(
+        total_events,
+        latest_by_run.len(),
+        false,
+        &latest_by_run,
+        max_bytes,
+    )
 }
 
 fn format_latest_by_run_summary(
     total_events: usize,
     total_runs: usize,
+    runs_capped: bool,
     latest_by_run: &BTreeMap<String, (Option<String>, String)>,
     max_bytes: usize,
 ) -> String {
     let mut out = String::new();
+    let plus = if runs_capped { "+" } else { "" };
     let _ = write!(
         out,
-        "{total_events} transition(s) across {total_runs} run(s):"
+        "{total_events} transition(s) across {total_runs}{plus} run(s):"
     );
     for (idx, (run_id, (from, to))) in latest_by_run.iter().enumerate() {
         if idx > 0 {
@@ -679,16 +733,16 @@ mod tests {
     }
 
     #[test]
-    fn summary_truncation_is_utf8_safe_and_bounded() {
+    fn summary_truncation_and_overflow_runs_stay_bounded_under_run_storm() {
         let t0 = Instant::now();
         let mut coalescer = WakeCoalescer::new(WakeCoalesceConfig {
             window: Duration::from_secs(30),
             max_retained_events: 4,
-            summary_max_bytes: 48,
+            summary_max_bytes: 64,
             class_b_off: false,
         });
 
-        for i in 0..20 {
+        for i in 0..500 {
             coalescer.submit(transition_req(
                 "proj-ko",
                 &format!("작업-{i}"),
@@ -697,11 +751,21 @@ mod tests {
             ));
         }
 
+        let bucket = coalescer.buckets.get("proj-ko").expect("proj-ko bucket");
+        assert_eq!(bucket.latest_by_run.len(), 4);
+        assert_eq!(bucket.overflow_runs.len(), 4);
+        assert!(bucket.overflow_runs_capped);
+
         let wakes = coalescer.flush_due(t0 + Duration::from_secs(30));
         assert_eq!(wakes.len(), 1);
-        assert_eq!(wakes[0].event_count, 20);
+        assert_eq!(wakes[0].event_count, 500);
         assert_eq!(wakes[0].events.len(), 4);
-        assert!(wakes[0].summary.len() <= 48);
+        assert!(
+            wakes[0]
+                .summary
+                .contains("500 transition(s) across 8+ run(s):")
+        );
+        assert!(wakes[0].summary.len() <= 64);
     }
 
     #[test]
