@@ -143,6 +143,37 @@ SERVER_TEST_TARGETS_SUMMARY="$(join_by '+' ${SERVER_TEST_TARGETS[@]+"${SERVER_TE
 SERVER_LIB_TEST_FILTERS_SUMMARY="$(join_by '+' ${SERVER_LIB_TEST_FILTERS[@]+"${SERVER_LIB_TEST_FILTERS[@]}"})"
 STAGE10_PKGS_SUMMARY="$(join_stage10_pkgs ${STAGE10_CARGO_TEST_SPECS[@]+"${STAGE10_CARGO_TEST_SPECS[@]}"})"
 
+ci_test_run() {
+  local manifest="$1" pkg="$2"
+  shift 2
+  CI_TEST_RUNS+=("${manifest}|${pkg}|flags:$(join_by '+' ${1+"$@"})")
+}
+
+build_ci_test_args() {
+  local target spec pkg extra_flags
+  local -a flag_arr
+  SERVER_TEST_ARGS=()
+  for target in "${SERVER_TEST_TARGETS[@]}"; do
+    SERVER_TEST_ARGS+=(--test "$target")
+  done
+  SERVER_LIB_TEST_ARGS=(--lib -- "${SERVER_LIB_TEST_FILTERS[@]}")
+  STAGE11_SERVER_TEST_ARGS=(--test "$G1_WIRING_TEST_TARGET")
+  STAGE11_GPUI_TEST_ARGS=(--test "$DESK_PROTOCOL_E2E_TEST_TARGET")
+
+  CI_TEST_RUNS=()
+  ci_test_run "$SERVER_MANIFEST_REL" "$ADR_LINT_PKG"
+  ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${SERVER_TEST_ARGS[@]}"
+  ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${SERVER_LIB_TEST_ARGS[@]}"
+  for spec in "${STAGE10_CARGO_TEST_SPECS[@]}"; do
+    IFS='|' read -r pkg extra_flags <<< "$spec"
+    flag_arr=()
+    read -r -a flag_arr <<< "$extra_flags"
+    ci_test_run "$SERVER_MANIFEST_REL" "$pkg" ${flag_arr[@]+"${flag_arr[@]}"}
+  done
+  ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${STAGE11_SERVER_TEST_ARGS[@]}"
+  ci_test_run "$GPUI_MANIFEST_REL" "$DESK_PROTOCOL_PKG" "${STAGE11_GPUI_TEST_ARGS[@]}"
+}
+
 CI_STAGE_INVENTORY=(
   "1|af_adr_lint|run_stage_1|af-adr-lint Rust self-test suite|${SERVER_MANIFEST_REL}:${ADR_LINT_PKG}"
   "2|adr_diff_lint|run_stage_2|ADR diff + manifest lint|${LINT_DIFF_REL}"
@@ -303,11 +334,7 @@ run_stage_7() {
 }
 
 run_stage_8() {
-  local -a test_args=()
-  local target filter listed
-  for target in "${SERVER_TEST_TARGETS[@]}"; do
-    test_args+=(--test "$target")
-  done
+  local filter listed
   for filter in "${SERVER_LIB_TEST_FILTERS[@]}"; do
     listed="$(cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --lib -- "$filter" --list)"
     case "$listed" in
@@ -318,8 +345,8 @@ run_stage_8() {
         ;;
     esac
   done
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${test_args[@]}"
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --lib -- "${SERVER_LIB_TEST_FILTERS[@]}"
+  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${SERVER_TEST_ARGS[@]}"
+  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${SERVER_LIB_TEST_ARGS[@]}"
 }
 
 run_stage_9() {
@@ -388,7 +415,7 @@ run_stage_10() {
 }
 
 run_stage_11() {
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --test "$G1_WIRING_TEST_TARGET"
+  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${STAGE11_SERVER_TEST_ARGS[@]}"
   cargo run --locked --manifest-path "$SERVER_MANIFEST" \
     -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- settings-effect-gate --repo-root "$REPO_ROOT"
   cargo run --locked --manifest-path "$SERVER_MANIFEST" \
@@ -401,7 +428,7 @@ run_stage_11() {
     exit 1
   fi
   AF_DESK_SERVER_BIN="$desk_server_bin" \
-    cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" --test "$DESK_PROTOCOL_E2E_TEST_TARGET"
+    cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" "${STAGE11_GPUI_TEST_ARGS[@]}"
 }
 
 validate_ssot_inventory() {
@@ -517,12 +544,17 @@ EOF
 
 main() {
   validate_ssot_inventory
+  build_ci_test_args
 
   if [ "$PRINT_SSOT" -eq 1 ]; then
     echo "SSOT_TOTAL_STAGES=${TOTAL_STAGES}"
     local entry
     for entry in "${CI_STAGE_INVENTORY[@]}"; do
       echo "STAGE|${entry}"
+    done
+    local run
+    for run in "${CI_TEST_RUNS[@]}"; do
+      echo "TEST|${run}"
     done
     exit 0
   fi
