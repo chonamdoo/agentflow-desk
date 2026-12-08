@@ -1,4 +1,5 @@
 pub mod af_port;
+pub mod follow_ups;
 pub mod github_gh;
 pub mod loop_task;
 pub mod ports;
@@ -201,6 +202,9 @@ pub async fn handle(
         (&Method::GET, "vision") => Some(handle_vision_get(project_id, ctx).await),
         (&Method::PUT, "vision") => Some(handle_vision_put(project_id, ctx).await),
         (&Method::POST, "factory/admit") => Some(handle_project_admit(project_id, ctx).await),
+        (&Method::POST, "factory/set-type") => {
+            Some(follow_ups::handle_set_type(project_id, ctx).await)
+        }
         (&Method::GET, "factory/scorecard") => {
             let days = q
                 .get("days")
@@ -1398,6 +1402,15 @@ async fn handle_factory_item_action(
                 Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
                 Err(err) => db_error_response(err, &b1),
             })
+        }
+        "follow-ups/file" => {
+            Some(follow_ups::handle_follow_up_file(project_id, item_id, ctx).await)
+        }
+        "follow-ups/dismiss" => {
+            Some(follow_ups::handle_follow_up_dismiss(project_id, item_id, ctx).await)
+        }
+        "spot-check/file-issue" => {
+            Some(follow_ups::handle_spot_check_file_issue(project_id, item_id, ctx).await)
         }
         _ => None,
     }

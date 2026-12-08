@@ -201,6 +201,26 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "studios.backup_verify",
     ),
     ("POST", "/api/studios/bot/command", "studios.bot_command"),
+    (
+        "POST",
+        "/api/projects/p-1/factory/set-type",
+        "factory.set_type",
+    ),
+    (
+        "POST",
+        "/api/projects/p-1/factory/items/i-1/follow-ups/file",
+        "factory.follow_ups",
+    ),
+    (
+        "POST",
+        "/api/projects/p-1/factory/items/i-1/follow-ups/dismiss",
+        "factory.follow_ups",
+    ),
+    (
+        "POST",
+        "/api/projects/p-1/factory/items/i-1/spot-check/file-issue",
+        "factory.follow_ups",
+    ),
 ];
 
 const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[

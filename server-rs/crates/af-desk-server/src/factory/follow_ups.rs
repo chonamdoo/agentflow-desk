@@ -1,0 +1,631 @@
+use af_desk_db::DbError;
+use af_desk_db::write::now_iso;
+use af_factory_core::WorkType;
+use bytes::Bytes;
+use http::StatusCode;
+use http_body_util::Full;
+use hyper::Response;
+use serde_json::{Value, json};
+
+use crate::factory::github_gh::GhCli;
+use crate::factory::ports::PortError;
+use crate::routes_batch1::{db_error_response, run_db};
+use crate::routes_batch3::Batch3Context;
+use crate::routes_wave0::json_response_opts;
+
+const FOLLOW_UP_LABEL: &str = "codeden-follow-up";
+const MAX_SET_TYPE_REASON_CHARS: usize = 500;
+const MAX_SPOT_CHECK_ISSUE_TITLE_CHARS: usize = 120;
+
+fn work_type_wire_str(wt: WorkType) -> &'static str {
+    match wt {
+        WorkType::Bug => "bug",
+        WorkType::Feature => "feature",
+        WorkType::Chore => "chore",
+        WorkType::Docs => "docs",
+        WorkType::Refactor => "refactor",
+        WorkType::Security => "security",
+    }
+}
+
+fn parse_required_json_object(
+    ctx: &Batch3Context<'_>,
+) -> Result<Value, Box<Response<Full<Bytes>>>> {
+    let body = ctx.parse_json()?;
+    if !body.is_object() {
+        return Err(Box::new(ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Expected a JSON object body",
+        )));
+    }
+    Ok(body)
+}
+
+fn parse_follow_up_index(
+    body: &Value,
+    ctx: &Batch3Context<'_>,
+) -> Result<usize, Box<Response<Full<Bytes>>>> {
+    let Some(idx_u64) = body.get("index").and_then(Value::as_u64) else {
+        return Err(Box::new(ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Field 'index' must be a non-negative integer",
+        )));
+    };
+    usize::try_from(idx_u64).map_err(|_| {
+        Box::new(ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Field 'index' is out of range",
+        ))
+    })
+}
+
+fn map_port_error_status_and_code(err: PortError) -> (StatusCode, &'static str, String) {
+    match err {
+        PortError::GhNotFound => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gh_not_found",
+            "GitHub CLI (gh) is not installed".to_string(),
+        ),
+        PortError::GhUnauthenticated(m) => (StatusCode::UNAUTHORIZED, "gh_unauthenticated", m),
+        PortError::NotFound(m) => (StatusCode::NOT_FOUND, "github_not_found", m),
+        PortError::Conflict(m) => (StatusCode::CONFLICT, "github_conflict", m),
+        PortError::InvalidInput(m) => (StatusCode::BAD_REQUEST, "invalid_request", m),
+        other => (
+            StatusCode::BAD_GATEWAY,
+            "github_cli_failed",
+            other.to_string(),
+        ),
+    }
+}
+
+fn map_port_error_response(err: PortError, ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    let (status, code, msg) = map_port_error_status_and_code(err);
+    ctx.err(status, code, &msg)
+}
+
+fn compact_title(raw: &str, max_chars: usize) -> String {
+    let first_line = raw.lines().next().unwrap_or("").trim();
+    let mut out = String::new();
+    for ch in first_line.chars().take(max_chars) {
+        out.push(ch);
+    }
+    if first_line.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    if out.is_empty() {
+        "Factory follow-up".to_string()
+    } else {
+        out
+    }
+}
+
+fn build_follow_up_issue_body(item_id: &str, item_obj: &Value, entry: &Value) -> String {
+    let item_title = item_obj
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(item_id);
+    let mut lines = vec![format!(
+        "Review follow-up from factory item `{item_id}` ({item_title})."
+    )];
+    if let Some(pr_num) = item_obj
+        .get("pr")
+        .and_then(|p| p.get("number"))
+        .and_then(Value::as_u64)
+    {
+        lines.push(format!("Source PR: #{pr_num}"));
+    }
+    if let Some(area) = entry
+        .get("area")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("Area: `{area}`"));
+    }
+    if let Some(sev) = entry
+        .get("severity")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("Severity: `{sev}`"));
+    }
+    lines.join("\n")
+}
+
+fn build_spot_check_issue_title(item_obj: &Value, note: &str) -> String {
+    let note_head = compact_title(note, 72);
+    if let Some(pr_num) = item_obj
+        .get("pr")
+        .and_then(|p| p.get("number"))
+        .and_then(Value::as_u64)
+    {
+        compact_title(
+            &format!("Spot-check follow-up (PR #{pr_num}): {note_head}"),
+            MAX_SPOT_CHECK_ISSUE_TITLE_CHARS,
+        )
+    } else {
+        compact_title(
+            &format!("Spot-check follow-up: {note_head}"),
+            MAX_SPOT_CHECK_ISSUE_TITLE_CHARS,
+        )
+    }
+}
+
+fn build_spot_check_issue_body(item_id: &str, item_obj: &Value, note: &str) -> String {
+    let mut lines = vec![format!(
+        "Problem found during human spot-check of factory item `{item_id}`."
+    )];
+    if let Some(pr_num) = item_obj
+        .get("pr")
+        .and_then(|p| p.get("number"))
+        .and_then(Value::as_u64)
+    {
+        lines.push(format!("Source PR: #{pr_num}"));
+    }
+    lines.push(String::new());
+    lines.push(note.to_string());
+    lines.join("\n")
+}
+
+fn extract_follow_ups_vec(
+    item_obj: &Value,
+    item_id: &str,
+    index: usize,
+) -> Result<Vec<Value>, DbError> {
+    let list = item_obj
+        .get("followUps")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if index >= list.len() {
+        return Err(DbError::NotFound {
+            code: "follow_up_not_found",
+            message: format!("Follow-up {index} on factory item {item_id} not found"),
+        });
+    }
+    Ok(list)
+}
+
+pub(super) async fn handle_set_type(
+    project_id: String,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    let body = match parse_required_json_object(ctx) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let item_id = match super::parse_optional_non_empty_str_field(
+        &body,
+        &["itemId"],
+        "invalid_request",
+        "Field 'itemId' must be a non-empty string",
+    ) {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Field 'itemId' must be a non-empty string",
+            );
+        }
+        Err((code, msg)) => return ctx.err(StatusCode::BAD_REQUEST, code, msg),
+    };
+    let Some(raw_type) = body.get("type").and_then(Value::as_str) else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_work_type",
+            "Field 'type' must be one of bug, feature, chore, docs, refactor, or security",
+        );
+    };
+    let Some(work_type) = super::parse_work_type_wire(raw_type) else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_work_type",
+            "Field 'type' must be one of bug, feature, chore, docs, refactor, or security",
+        );
+    };
+    let reason = match body.get("reason") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.chars().count() > MAX_SET_TYPE_REASON_CHARS {
+                return ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Field 'reason' must be at most 500 characters",
+                );
+            }
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(_) => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Field 'reason' must be a string",
+            );
+        }
+    };
+
+    let wt_str = work_type_wire_str(work_type);
+    let pid_notify = project_id.clone();
+    let res = run_db(ctx.db, move |db| {
+        db.get_project(&project_id)?;
+        let existing = db.get_factory_item(&project_id, &item_id)?;
+        let stage = existing.get("stage").and_then(Value::as_str).unwrap_or("");
+        if !matches!(stage, "candidate" | "backlog" | "queued") {
+            return Err(DbError::Conflict {
+                code: "item_already_started",
+                message: format!(
+                    "Cannot change pipeline type for factory item {item_id} in stage '{stage}'"
+                ),
+            });
+        }
+        let rationale = reason.unwrap_or_else(|| "Pipeline type corrected by user".to_string());
+        let patch = json!({
+            "type": wt_str,
+            "work_type": wt_str,
+            "classification": {
+                "type": wt_str,
+                "confidence": "high",
+                "rationale": rationale,
+                "by": "user",
+                "at": now_iso(),
+            }
+        });
+        db.update_factory_item_stage(&project_id, &item_id, stage, &patch)
+    })
+    .await;
+
+    match res {
+        Ok(updated) => {
+            if let Some(sup) = ctx.state.factory_supervisor() {
+                sup.notify_project_if_tracked(&pid_notify);
+            }
+            json_response_opts(StatusCode::OK, &updated, ctx.csp_host, ctx.skip_csp)
+        }
+        Err(err) => db_error_response(err, &b1),
+    }
+}
+
+pub(super) async fn handle_follow_up_file(
+    project_id: String,
+    item_id: String,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    let body = match parse_required_json_object(ctx) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let index = match parse_follow_up_index(&body, ctx) {
+        Ok(i) => i,
+        Err(r) => return *r,
+    };
+
+    let pid_load = project_id.clone();
+    let iid_load = item_id.clone();
+    let loaded = run_db(ctx.db, move |db| {
+        let proj = db.get_project(&pid_load)?;
+        let item = db.get_factory_item(&pid_load, &iid_load)?;
+        Ok((proj, item))
+    })
+    .await;
+    let (project, item_row) = match loaded {
+        Ok(v) => v,
+        Err(err) => return db_error_response(err, &b1),
+    };
+
+    let item_obj = item_row.get("item").cloned().unwrap_or_else(|| json!({}));
+    let list = match extract_follow_ups_vec(&item_obj, &item_id, index) {
+        Ok(v) => v,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    let entry = &list[index];
+    if entry.get("issue").is_some_and(|v| !v.is_null()) {
+        return json_response_opts(StatusCode::OK, &item_row, ctx.csp_host, ctx.skip_csp);
+    }
+
+    let Some(title) = entry
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Follow-up title is empty",
+        );
+    };
+
+    let Some(repo) = crate::factory::loop_task::resolve_project_repo(&project) else {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "github_repo_not_configured",
+            "Project has no GitHub repository configured",
+        );
+    };
+
+    let issue_body = build_follow_up_issue_body(&item_id, &item_obj, entry);
+    let labels = vec![FOLLOW_UP_LABEL.to_string()];
+    let created = match GhCli::new()
+        .create_issue(&repo, &title, Some(&issue_body), &labels)
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => return map_port_error_response(err, ctx),
+    };
+    let issue_ref = json!({
+        "number": created["number"],
+        "url": created["url"],
+    });
+
+    let res = run_db(ctx.db, move |db| {
+        let current = db.get_factory_item(&project_id, &item_id)?;
+        let stage = current
+            .get("stage")
+            .and_then(Value::as_str)
+            .unwrap_or("merged");
+        let cur_item = current.get("item").cloned().unwrap_or_else(|| json!({}));
+        let mut cur_list = extract_follow_ups_vec(&cur_item, &item_id, index)?;
+        if cur_list[index].get("issue").is_some_and(|v| !v.is_null()) {
+            return Ok(current);
+        }
+        if let Some(obj) = cur_list[index].as_object_mut() {
+            obj.insert("issue".to_string(), issue_ref);
+            obj.insert("filedAt".to_string(), Value::String(now_iso()));
+            obj.remove("dropped");
+        }
+        db.update_factory_item_stage(
+            &project_id,
+            &item_id,
+            stage,
+            &json!({ "followUps": cur_list }),
+        )
+    })
+    .await;
+
+    match res {
+        Ok(updated) => json_response_opts(StatusCode::OK, &updated, ctx.csp_host, ctx.skip_csp),
+        Err(err) => db_error_response(err, &b1),
+    }
+}
+
+pub(super) async fn handle_follow_up_dismiss(
+    project_id: String,
+    item_id: String,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    let body = match parse_required_json_object(ctx) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let index = match parse_follow_up_index(&body, ctx) {
+        Ok(i) => i,
+        Err(r) => return *r,
+    };
+
+    let res = run_db(ctx.db, move |db| {
+        db.get_project(&project_id)?;
+        let current = db.get_factory_item(&project_id, &item_id)?;
+        let stage = current
+            .get("stage")
+            .and_then(Value::as_str)
+            .unwrap_or("merged");
+        let cur_item = current.get("item").cloned().unwrap_or_else(|| json!({}));
+        let mut cur_list = extract_follow_ups_vec(&cur_item, &item_id, index)?;
+        if cur_list[index].get("issue").is_some_and(|v| !v.is_null()) {
+            return Err(DbError::Conflict {
+                code: "follow_up_filed",
+                message: format!(
+                    "Follow-up {index} on factory item {item_id} already has an issue"
+                ),
+            });
+        }
+        if let Some(obj) = cur_list[index].as_object_mut() {
+            obj.insert(
+                "dropped".to_string(),
+                json!({ "reason": "dismissed", "at": now_iso() }),
+            );
+        }
+        db.update_factory_item_stage(
+            &project_id,
+            &item_id,
+            stage,
+            &json!({ "followUps": cur_list }),
+        )
+    })
+    .await;
+
+    match res {
+        Ok(updated) => json_response_opts(StatusCode::OK, &updated, ctx.csp_host, ctx.skip_csp),
+        Err(err) => db_error_response(err, &b1),
+    }
+}
+
+pub(super) async fn handle_spot_check_file_issue(
+    project_id: String,
+    item_id: String,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    let body = match ctx.parse_json_or_empty() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    if !body.is_object() {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Expected a JSON object body",
+        );
+    }
+
+    let pid_load = project_id.clone();
+    let iid_load = item_id.clone();
+    let loaded = run_db(ctx.db, move |db| {
+        let proj = db.get_project(&pid_load)?;
+        let item = db.get_factory_item(&pid_load, &iid_load)?;
+        Ok((proj, item))
+    })
+    .await;
+    let (project, item_row) = match loaded {
+        Ok(v) => v,
+        Err(err) => return db_error_response(err, &b1),
+    };
+
+    let item_obj = item_row.get("item").cloned().unwrap_or_else(|| json!({}));
+    let Some(spot) = item_obj.get("spotCheck").filter(|v| v.is_object()) else {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "spot_check_not_problem",
+            "No spot-check verdict recorded for this item",
+        );
+    };
+    let spot_state = spot.get("state").and_then(Value::as_str);
+    if spot_state != Some("problem") {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "spot_check_not_problem",
+            "Spot-check verdict must be 'problem' to file a follow-up issue",
+        );
+    }
+    if spot.get("issue").is_some_and(|v| !v.is_null()) {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "spot_check_issue_filed",
+            "A follow-up issue has already been filed for this spot-check",
+        );
+    }
+    let Some(note) = spot
+        .get("note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Spot-check problem must include a non-empty note",
+        );
+    };
+
+    let Some(repo) = crate::factory::loop_task::resolve_project_repo(&project) else {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "github_repo_not_configured",
+            "Project has no GitHub repository configured",
+        );
+    };
+
+    let title = build_spot_check_issue_title(&item_obj, &note);
+    let issue_body = build_spot_check_issue_body(&item_id, &item_obj, &note);
+    let labels = vec![FOLLOW_UP_LABEL.to_string()];
+    let created = match GhCli::new()
+        .create_issue(&repo, &title, Some(&issue_body), &labels)
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            return json_response_opts(
+                StatusCode::OK,
+                &json!({ "item": item_row, "issueError": err.to_string() }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    };
+    let issue_ref = json!({
+        "number": created["number"],
+        "url": created["url"],
+    });
+
+    let res = run_db(ctx.db, move |db| {
+        let current = db.get_factory_item(&project_id, &item_id)?;
+        let stage = current
+            .get("stage")
+            .and_then(Value::as_str)
+            .unwrap_or("merged");
+        let cur_item = current.get("item").cloned().unwrap_or_else(|| json!({}));
+        let mut next_spot = cur_item
+            .get("spotCheck")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if next_spot.get("issue").is_some_and(|v| !v.is_null()) {
+            return Err(DbError::Conflict {
+                code: "spot_check_issue_filed",
+                message: "A follow-up issue has already been filed for this spot-check".to_string(),
+            });
+        }
+        if let Some(obj) = next_spot.as_object_mut() {
+            obj.insert("issue".to_string(), issue_ref);
+        }
+        db.update_factory_item_stage(
+            &project_id,
+            &item_id,
+            stage,
+            &json!({ "spotCheck": next_spot }),
+        )
+    })
+    .await;
+
+    match res {
+        Ok(updated) => json_response_opts(
+            StatusCode::OK,
+            &json!({ "item": updated, "issueError": Value::Null }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(err) => db_error_response(err, &b1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn port_error_mapping_covers_all_rejection_codes() {
+        assert_eq!(
+            map_port_error_status_and_code(PortError::GhNotFound).1,
+            "gh_not_found"
+        );
+        assert_eq!(
+            map_port_error_status_and_code(PortError::GhUnauthenticated("auth".into())).1,
+            "gh_unauthenticated"
+        );
+        assert_eq!(
+            map_port_error_status_and_code(PortError::NotFound("missing".into())).1,
+            "github_not_found"
+        );
+        assert_eq!(
+            map_port_error_status_and_code(PortError::Conflict("conflict".into())).1,
+            "github_conflict"
+        );
+        assert_eq!(
+            map_port_error_status_and_code(PortError::InvalidInput("bad".into())).1,
+            "invalid_request"
+        );
+        assert_eq!(
+            map_port_error_status_and_code(PortError::ParseError("oops".into())).1,
+            "github_cli_failed"
+        );
+    }
+
+    #[test]
+    fn compact_title_trims_multiline_and_caps_length() {
+        assert_eq!(compact_title("", 10), "Factory follow-up");
+        assert_eq!(compact_title("first line\nsecond", 10), "first line");
+        assert_eq!(compact_title("abcdefghijkl", 5), "abcde...");
+    }
+}
