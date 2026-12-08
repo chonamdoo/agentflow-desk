@@ -105,6 +105,7 @@ export function SessionPage({
   const forkedFrom = session?.forkedFrom;
   const everyday = session ? isEverydaySession(session) : false;
   const openChildThread = useLayoutStore((s) => s.openChildThread);
+  const setActiveSession = useTranscriptsStore((s) => s.setActiveSession);
   const focused = useFocusedTranscript(sessionId, focusThread ? undefined : focusItemId);
   const liveChildThreadId = useTranscriptsStore((s) => {
     if (focusThread || !focusItemId) return undefined;
@@ -119,8 +120,9 @@ export function SessionPage({
     liveChildThreadId;
   const childItemId = focusThread?.itemId ?? focusItemId;
   useEffect(() => {
+    setActiveSession(sessionId);
     if (childThreadId && childItemId) openChildThread(sessionId, childThreadId, childItemId);
-  }, [sessionId, childThreadId, childItemId, openChildThread]);
+  }, [sessionId, childThreadId, childItemId, openChildThread, setActiveSession]);
   return (
     <ThreadView
       key={sessionId}

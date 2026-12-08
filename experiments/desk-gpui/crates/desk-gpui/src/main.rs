@@ -11565,7 +11565,7 @@ impl DeskApp {
         self.sessions_meta = sessions_meta;
         self.side_chat_sessions = side_chat_sessions;
         *self.session_roles_slot.lock().expect("session_roles") = session_roles;
-        {
+        let pending_override_sids: HashSet<String> = {
             let pending_guard = self
                 .pending_session_model_patches
                 .lock()
@@ -11576,6 +11576,12 @@ impl DeskApp {
                     normalize_session_provider_id(&self.provider_registry, &sel.provider),
                 );
             }
+            pending_guard.keys().cloned().collect()
+        };
+        if let Ok(mut overrides) = self.explicit_model_override_sessions.lock() {
+            overrides.retain(|sid| {
+                self.sessions_meta.contains_key(sid) || pending_override_sids.contains(sid)
+            });
         }
         *self
             .session_providers_slot
