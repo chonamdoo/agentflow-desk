@@ -3426,7 +3426,7 @@ async fn handle_room_card_commit(
                     origin: DelegationOrigin::Room {
                         room_id: room_id.to_string(),
                         card_id: Some(card_id.to_string()),
-                        bot_id: origin_bot_id,
+                        bot_id: policy_bot,
                     },
                     project: resolved_project,
                     title: redact_card_artifact_text(&title_hint),

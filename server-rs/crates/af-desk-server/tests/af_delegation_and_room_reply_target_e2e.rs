@@ -3243,3 +3243,28 @@ async fn card_commit_without_any_target_bot_is_rejected_before_af() {
     assert_eq!(rejected["error"]["code"], "bot_id_required");
     assert!(read_lines(&rig.start_log).is_empty());
 }
+
+#[tokio::test]
+async fn card_commit_stores_the_canonical_bot_id_when_a_slug_is_sent() {
+    let rig = HttpRig::new().await;
+    rig.db
+        .create_bot(&json!({
+            "botId": "bot-canon",
+            "slug": "canon-slug",
+            "displayName": "canon",
+            "role": "coding",
+            "agentHarness": "codex",
+            "autonomyLevel": 0
+        }))
+        .expect("create bot");
+    let card = rig.card("room-http", Some("bot-canon"));
+    let (st, ok) = rig.commit("room-http", &card, Some("canon-slug")).await;
+    assert_eq!(st, StatusCode::OK, "{ok}");
+    assert_eq!(ok["execution"]["delegated"], true, "{ok}");
+    let rows = rig
+        .db
+        .list_af_delegations(Some("proj-http"), None)
+        .expect("list delegations");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].bot_id, "bot-canon");
+}
