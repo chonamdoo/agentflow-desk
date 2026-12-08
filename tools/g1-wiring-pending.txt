@@ -21,7 +21,6 @@ gpui POST /api/updates/install | unguarded_capability:app.self_update
 gpui POST /api/updates/restart | unguarded_capability:app.self_update
 gpui POST /api/updates/rollback | unguarded_capability:app.self_update
 web GET /api/oncall/repro-runs | unguarded_capability:oncall.repro
-web POST /api/bots/{param}/onboarding/first-chat/accept | unguarded_capability:bots.onboarding
 web POST /api/oncall/repro-plan | unguarded_capability:oncall.repro
 web POST /api/oncall/repro-runs/{param}/decision | unguarded_capability:oncall.repro
 web POST /api/updates/install | unguarded_capability:app.self_update

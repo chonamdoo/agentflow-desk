@@ -221,15 +221,16 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "/api/projects/p-1/factory/items/i-1/spot-check/file-issue",
         "factory.follow_ups",
     ),
+    ("POST", "/api/bots/backups/restore", "bots.backup_restore"),
+    (
+        "POST",
+        "/api/bots/b-1/onboarding/first-chat/accept",
+        "bots.onboarding",
+    ),
+    ("POST", "/api/bots/b-1/mcp-connectors", "bots.onboarding"),
 ];
 
 const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
-    (
-        "POST",
-        "/api/bots/backups/restore",
-        "bots.backup_restore",
-        "not_built",
-    ),
     (
         "POST",
         "/api/updates/install",
@@ -774,12 +775,7 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
             "app.self_update",
             "disabled",
         ),
-        (
-            "POST",
-            "/api/bots/backups/restore",
-            "bots.backup_restore",
-            "not_built",
-        ),
+        ("POST", "/api/af/gc", "af.gc_run", "missing_dependency"),
     ] {
         let (status, body) = request(h.port(), Some(TOKEN), method, path).await;
         assert_rejected(

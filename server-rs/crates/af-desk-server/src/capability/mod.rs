@@ -116,10 +116,6 @@ fn available(_: &ProbeCtx<'_>) -> State {
     State::Available
 }
 
-fn not_built(_: &ProbeCtx<'_>) -> State {
-    State::Unavailable(Reason::NotBuilt)
-}
-
 fn disabled(_: &ProbeCtx<'_>) -> State {
     State::Unavailable(Reason::Disabled)
 }

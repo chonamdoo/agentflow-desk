@@ -1,4 +1,5 @@
 pub mod bot_approvals;
+pub mod bot_backups_onboarding;
 pub mod bot_genui_skills;
 pub mod bot_skills_tone;
 pub mod bot_templates;
