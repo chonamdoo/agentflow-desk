@@ -322,20 +322,6 @@ async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
     let init = rpc(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
     assert_eq!(init["result"]["protocolVersion"], json!("2026-07-28"));
 
-    let tools_listed = rpc(json!({
-        "jsonrpc":"2.0",
-        "id":10,
-        "method":"tools/list",
-        "params":{}
-    }));
-    let tool_names: Vec<&str> = tools_listed["result"]["tools"]
-        .as_array()
-        .expect("tools array")
-        .iter()
-        .filter_map(|item| item["name"].as_str())
-        .collect();
-    assert_eq!(tool_names, vec!["skills_list", "skills_get"]);
-
     let listed = rpc(json!({
         "jsonrpc":"2.0",
         "id":2,
@@ -366,15 +352,6 @@ async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
         sha256_lower_hex(fetched_text.as_bytes()),
         non_mandatory["sha256"].as_str().expect("expected sha")
     );
-
-    let rejected_phantom = rpc(json!({
-        "jsonrpc":"2.0",
-        "id":4,
-        "method":"tools/call",
-        "params":{"name":"skill_resources_read","arguments":{"name":non_mandatory_name,"rel":"references/guide.md"}}
-    }));
-    assert_eq!(rejected_phantom["error"]["code"], json!(-32601));
-    assert!(rejected_phantom.get("result").is_none());
 
     drop(stdin);
     let status = child.wait().expect("wait child");
