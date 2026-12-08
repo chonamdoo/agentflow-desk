@@ -702,33 +702,33 @@ async fn g1_gate_disable_to_fail_mutation_proofs() {
     let cap_call = ClientHttpCall {
         client: "web".to_string(),
         method: "POST".to_string(),
-        path: "/api/bots/backups/restore".to_string(),
-        source_file: "app/apps/web/src/api/bots.ts".to_string(),
+        path: "/api/updates/install".to_string(),
+        source_file: "app/apps/web/src/api/updates.ts".to_string(),
         line: 1,
     };
     let cap_resp = send_probe(harness.port(), &cap_call.method, &cap_call.path)
         .await
         .expect("capability route probe");
-    assert_eq!(cap_resp.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(cap_resp.status, StatusCode::SERVICE_UNAVAILABLE);
 
     let mut guarded_files = BTreeMap::new();
     guarded_files.insert(
-        "app/apps/web/src/api/bots.ts".to_string(),
+        "app/apps/web/src/api/updates.ts".to_string(),
         r#"
-export function restoreBotBackup() {
-    return fetch(`/api/bots/backups/restore`, { method: "POST" });
+export function installAppUpdate() {
+    return fetch(`/api/updates/install`, { method: "POST" });
 }
 "#
         .to_string(),
     );
     guarded_files.insert(
-        "app/apps/web/src/components/Backups.tsx".to_string(),
+        "app/apps/web/src/components/Updates.tsx".to_string(),
         r#"
-import { restoreBotBackup } from "../api/bots";
+import { installAppUpdate } from "../api/updates";
 
-export function Backups({ caps }: Props) {
-    const ok = capabilityState(caps, "bots.backup_restore").state === "available";
-    return <div>{ok && <button onClick={() => restoreBotBackup()} />}</div>;
+export function Updates({ caps }: Props) {
+    const ok = capabilityState(caps, "app.self_update").state === "available";
+    return <div>{ok && <button onClick={() => installAppUpdate()} />}</div>;
 }
 "#
         .to_string(),
@@ -743,12 +743,12 @@ export function Backups({ caps }: Props) {
 
     let mut unguarded_files = guarded_files.clone();
     unguarded_files.insert(
-        "app/apps/web/src/components/Backups.tsx".to_string(),
+        "app/apps/web/src/components/Updates.tsx".to_string(),
         r#"
-import { restoreBotBackup } from "../api/bots";
+import { installAppUpdate } from "../api/updates";
 
-export function Backups() {
-    return <button onClick={() => restoreBotBackup()} />;
+export function Updates() {
+    return <button onClick={() => installAppUpdate()} />;
 }
 "#
         .to_string(),
@@ -759,7 +759,7 @@ export function Backups() {
         classify_probe_result(&cap_call, &cap_resp, &snapshot_caps, &|c, cid| {
             endpoint_guarded(&unguarded_inv, c, cid)
         }),
-        Some("unguarded_capability:bots.backup_restore".to_string())
+        Some("unguarded_capability:app.self_update".to_string())
     );
 
     let mut stale_pending = BTreeMap::new();

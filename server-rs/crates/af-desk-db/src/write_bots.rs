@@ -5504,6 +5504,246 @@ impl DeskDb {
             })
     }
 
+    pub fn accept_first_chat_onboarding_routine(
+        &self,
+        bot_id: &str,
+        routine_slug: &str,
+        title: &str,
+        prompt_md: &str,
+        cron: &str,
+        schedule_mode: &str,
+    ) -> Result<Value, DbError> {
+        let bot = self.get_bot(bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
+        if bot.get("state").and_then(Value::as_str) == Some("archived") {
+            return Err(DbError::Conflict {
+                code: "bot_archived",
+                message: format!("Bot {bid} is archived"),
+            });
+        }
+        let bare_id = routine_slug.trim();
+        if bare_id.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_routine_id",
+                message: "routineId is required".to_string(),
+            });
+        }
+        let scoped_id = if bare_id.starts_with(&format!("{bid}:")) {
+            bare_id.to_string()
+        } else {
+            format!("{bid}:{bare_id}")
+        };
+        let watch_id = format!("rt_{bid}_{bare_id}")
+            .chars()
+            .take(128)
+            .collect::<String>();
+        let meta = json!({
+            "catalogRoutineId": bare_id,
+            "title": title,
+            "promptMd": prompt_md,
+            "triggerKind": "cron",
+            "cron": cron,
+            "scheduleMode": schedule_mode,
+            "timeOfDay": "09:00",
+            "daysOfWeek": ["mon", "tue", "wed", "thu", "fri"]
+        });
+        let watermark_json = serde_json::to_string(&json!({ "routineMeta": meta }))?;
+        let now = now_millis();
+
+        let (already_existed, resolved_title, resolved_cron, resolved_state) =
+            self.with_conn(|conn| {
+                with_write_tx(conn, |tx| {
+                    if is_estop_on_conn(tx)? {
+                        return Err(DbError::Conflict {
+                            code: "E_ESTOP",
+                            message: "Onboarding blocked while E-Stop is active".to_string(),
+                        });
+                    }
+                    let existing: Option<(String, i64, Option<String>)> = tx
+                        .query_row(
+                            "SELECT c.watermark_json, c.watch_disabled, s.state \
+                             FROM bot_watch_cursors c \
+                             LEFT JOIN trigger_routine_state s ON s.routine_id = c.routine_id \
+                             WHERE c.bot_id = ?1 AND c.routine_id IN (?2, ?3) LIMIT 1",
+                            params![bid, scoped_id, bare_id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()?;
+                    if let Some((wm_raw, disabled, state_opt)) = existing {
+                        let parsed = serde_json::from_str::<Value>(&wm_raw).unwrap_or(Value::Null);
+                        let rm = parsed.get("routineMeta");
+                        let existing_title = rm
+                            .and_then(|m| m.get("title"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(title)
+                            .to_string();
+                        let existing_cron = rm
+                            .and_then(|m| m.get("cron"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(cron)
+                            .to_string();
+                        let state = state_opt.unwrap_or_else(|| {
+                            if disabled != 0 {
+                                "paused".to_string()
+                            } else {
+                                "enabled".to_string()
+                            }
+                        });
+                        return Ok((true, existing_title, existing_cron, state));
+                    }
+                    tx.execute(
+                        "INSERT INTO bot_watch_cursors \
+                         (watch_id, bot_id, routine_id, baseline_recorded, change_seq, last_digest_sha256, \
+                          watermark_json, consecutive_errors, needs_you_card_id, watch_disabled, updated_at) \
+                         VALUES (?1, ?2, ?3, 0, 0, NULL, ?4, 0, NULL, 1, ?5)",
+                        params![watch_id, bid, scoped_id, watermark_json, now],
+                    )?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO trigger_routine_state \
+                         (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) \
+                         VALUES (?1, ?2, NULL, 0, 'paused')",
+                        params![scoped_id, bid],
+                    )?;
+                    append_event_on_conn(
+                        tx,
+                        None,
+                        "bot.routine.created",
+                        &json!({ "botId": bid, "routineId": scoped_id }),
+                    )?;
+                    append_schedule_updated_on_conn(
+                        tx,
+                        &ScheduleUpdatedEvent {
+                            action: "routine_created",
+                            bot_id: Some(&bid),
+                            routine_id: Some(&scoped_id),
+                            run_id: None,
+                            paused: Some(true),
+                            estop: None,
+                        },
+                    )?;
+                    Ok((
+                        false,
+                        title.to_string(),
+                        cron.to_string(),
+                        "paused".to_string(),
+                    ))
+                })
+            })?;
+
+        Ok(json!({
+            "accepted": true,
+            "botId": bid,
+            "routineId": scoped_id,
+            "paused": resolved_state == "paused",
+            "state": resolved_state,
+            "cron": resolved_cron,
+            "title": resolved_title,
+            "alreadyExisted": already_existed,
+        }))
+    }
+
+    pub fn upsert_bot_mcp_connection(
+        &self,
+        bot_id: &str,
+        connector_id: &str,
+        tool_manifest_sha256: &str,
+        verified_read_only: bool,
+        vault_ref: &str,
+    ) -> Result<Value, DbError> {
+        let cid = connector_id.trim();
+        if cid.is_empty()
+            || cid.len() > 128
+            || !cid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_mcp_connector",
+                message: "connectorId must be 1..=128 characters of [a-zA-Z0-9._-]".to_string(),
+            });
+        }
+        if cid == "desk" {
+            return Err(DbError::InvalidInput {
+                code: "reserved_connector_id",
+                message: "Connector id 'desk' is reserved for the local Desk MCP server"
+                    .to_string(),
+            });
+        }
+        let sha = tool_manifest_sha256.trim();
+        if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_mcp_connector",
+                message: "toolManifestSha256 must be a 64-character lowercase hex string"
+                    .to_string(),
+            });
+        }
+        let vref = vault_ref.trim();
+        if !vref.starts_with("vault:") || vref.len() <= "vault:".len() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_mcp_connector",
+                message: "vaultRef must start with 'vault:'".to_string(),
+            });
+        }
+
+        let bot = self.get_bot(bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
+        if bot.get("state").and_then(Value::as_str) == Some("archived") {
+            return Err(DbError::Conflict {
+                code: "bot_archived",
+                message: format!("Bot {bid} is archived"),
+            });
+        }
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                if is_estop_on_conn(tx)? {
+                    return Err(DbError::Conflict {
+                        code: "E_ESTOP",
+                        message: "MCP connector registration blocked while E-Stop is active"
+                            .to_string(),
+                    });
+                }
+                tx.execute(
+                    "INSERT INTO bot_connections \
+                     (bot_id, connector_id, tool_manifest_sha256, verified_read_only, vault_ref) \
+                     VALUES (?1, ?2, ?3, ?4, ?5) \
+                     ON CONFLICT(bot_id, connector_id) DO UPDATE SET \
+                       tool_manifest_sha256 = excluded.tool_manifest_sha256, \
+                       verified_read_only = excluded.verified_read_only, \
+                       vault_ref = excluded.vault_ref",
+                    params![bid, cid, sha, i64::from(verified_read_only), vref],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.mcp_connector.registered",
+                    &json!({
+                        "botId": bid,
+                        "connectorId": cid,
+                        "verifiedReadOnly": verified_read_only,
+                    }),
+                )?;
+                Ok(())
+            })
+        })?;
+
+        Ok(json!({
+            "botId": bid,
+            "connectorId": cid,
+            "toolManifestSha256": sha,
+            "verifiedReadOnly": verified_read_only,
+            "vaultRef": vref,
+        }))
+    }
+
     pub fn patch_bot_routine(
         &self,
         bot_id: &str,

@@ -1,6 +1,4 @@
-use super::{
-    Capability, Row, Verb, available, computer_control, live_browser_available, not_built, route,
-};
+use super::{Capability, Row, Verb, available, computer_control, live_browser_available, route};
 
 pub(super) const ROWS: &[Row] = &[
     Row {
@@ -51,7 +49,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::BotsBackupRestore,
         routes: &[route(Verb::Post, "/api/bots/backups/restore")],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::BotsLibraryIndex,
@@ -64,6 +62,6 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/bots/*/onboarding/first-chat/accept"),
             route(Verb::Post, "/api/bots/*/mcp-connectors"),
         ],
-        state: not_built,
+        state: available,
     },
 ];

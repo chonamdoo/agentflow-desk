@@ -76,6 +76,88 @@ static CATALOG: LazyLock<CatalogData> = LazyLock::new(|| {
         .expect("valid bot_templates_catalog.json")
 });
 
+#[derive(Clone, Debug)]
+pub(crate) struct FirstChatProposalSpec {
+    pub(crate) template_id: String,
+    pub(crate) routine_id: String,
+    pub(crate) title: String,
+    pub(crate) prompt_md: String,
+    pub(crate) cron: String,
+    pub(crate) schedule_mode: &'static str,
+    pub(crate) when_ko: String,
+}
+
+pub(crate) fn first_chat_proposal_for_template(template_id: &str) -> Option<FirstChatProposalSpec> {
+    let needle = template_id.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let entry = CATALOG.templates.iter().find(|entry| {
+        entry
+            .listing
+            .get("templateId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id == needle)
+    })?;
+    let first_chat_trigger = entry
+        .listing
+        .get("defaultTriggers")
+        .and_then(Value::as_array)
+        .and_then(|triggers| {
+            triggers.iter().find(|t| {
+                t.get("label")
+                    .and_then(Value::as_str)
+                    .is_some_and(|lbl| lbl == "first_chat")
+            })
+        })?;
+    let title_ko = entry
+        .listing
+        .get("titleKo")
+        .and_then(Value::as_str)
+        .unwrap_or(needle);
+    let when_ko = first_chat_trigger
+        .get("whenKo")
+        .and_then(Value::as_str)
+        .unwrap_or(title_ko)
+        .to_string();
+    Some(FirstChatProposalSpec {
+        template_id: needle.to_string(),
+        routine_id: format!("{needle}_follow_up"),
+        title: format!("{title_ko} 확인 루틴"),
+        prompt_md: entry.instructions_md.clone(),
+        cron: "0 9 * * 1-5".to_string(),
+        schedule_mode: "weekly",
+        when_ko,
+    })
+}
+
+pub(crate) fn build_first_chat_proposal_payload(
+    origin_template_id: Option<&str>,
+    bot_id: &str,
+    routines: &[Value],
+) -> Option<Value> {
+    let spec = origin_template_id.and_then(first_chat_proposal_for_template)?;
+    let scoped_id = format!("{bot_id}:{}", spec.routine_id);
+    let accepted = routines.iter().any(|r| {
+        matches!(
+            r.get("routineId").and_then(Value::as_str),
+            Some(rid) if rid == scoped_id || rid == spec.routine_id
+        )
+    });
+    Some(json!({
+        "templateId": spec.template_id,
+        "routineId": spec.routine_id,
+        "title": spec.title,
+        "promptMd": spec.prompt_md,
+        "cron": spec.cron,
+        "scheduleMode": spec.schedule_mode,
+        "timeOfDay": "09:00",
+        "daysOfWeek": ["mon", "tue", "wed", "thu", "fri"],
+        "summaryKo": spec.when_ko,
+        "accepted": accepted,
+    }))
+}
+
 #[derive(Clone)]
 struct BundleFile {
     rel_path: String,

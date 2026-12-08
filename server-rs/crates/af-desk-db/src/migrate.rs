@@ -44,6 +44,7 @@ pub enum DbError {
 pub struct DeskDb {
     pub(crate) conn: Arc<Mutex<Connection>>,
     pub(crate) path: Option<PathBuf>,
+    pub(crate) migrations_dir: Option<PathBuf>,
     pub(crate) last_access_ms: Arc<AtomicI64>,
 }
 
@@ -60,6 +61,7 @@ impl DeskDb {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Some(db_path.to_path_buf()),
+            migrations_dir: migrations_dir.map(Path::to_path_buf),
             last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
         })
     }
@@ -70,6 +72,7 @@ impl DeskDb {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: None,
+            migrations_dir: migrations_dir.map(Path::to_path_buf),
             last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
         })
     }
@@ -156,7 +159,38 @@ pub fn find_migrations_dir(explicit: Option<&Path>) -> Result<PathBuf, DbError> 
     Err(DbError::MigrationsNotFound)
 }
 
-fn init_connection(
+pub(crate) fn apply_migrations_to_staging_conn(
+    conn: &Connection,
+    migrations_dir: Option<&Path>,
+) -> Result<(), DbError> {
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+    let dir = find_migrations_dir(migrations_dir)?;
+    reconcile_pre_applied_af_delegation_approval_columns(conn, &dir)?;
+    apply_drizzle_migrations(conn, &dir)?;
+    ensure_qa_and_room_schema(conn)?;
+    ensure_usage_ledger_schema(conn)?;
+    crate::self_improvement::ensure_self_improvement_schema(conn)?;
+    crate::work_items::ensure_work_items_schema(conn)?;
+    let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;")?;
+    let mut fk_rows = fk_stmt.query([])?;
+    if let Some(first) = fk_rows.next()? {
+        let table: String = first.get(0).unwrap_or_default();
+        return Err(DbError::ForeignKeyCheck(format!("table={table}")));
+    }
+    drop(fk_rows);
+    drop(fk_stmt);
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA wal_checkpoint(TRUNCATE);
+         PRAGMA journal_mode = DELETE;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn init_connection(
     conn: &Connection,
     migrations_dir: Option<&Path>,
     data_dir: Option<&Path>,

@@ -3970,18 +3970,9 @@ pub async fn handle(
             });
         }
         (&Method::GET, "/backups") => {
-            let items = ctx
-                .state
-                .bot_backups
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "backups": items }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
+            return Some(
+                crate::routes_batch3::bot_backups_onboarding::handle_list_bot_backups(ctx).await,
+            );
         }
         (&Method::POST, "/backups") => {
             let _exclusive = ctx.state.storage_gate.lock_exclusive().await;
@@ -4078,12 +4069,10 @@ pub async fn handle(
             );
         }
         (&Method::POST, "/backups/restore") => {
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "ok": true }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
+            return Some(
+                crate::routes_batch3::bot_backups_onboarding::handle_restore_bot_backup(ctx, &b1)
+                    .await,
+            );
         }
         _ => {}
     }
@@ -4179,7 +4168,35 @@ pub async fn handle(
         if *method == Method::GET {
             let res = run_db(ctx.db, move |db| db.get_bot_detail_payload(&bot_id)).await;
             return Some(match res {
-                Ok(payload) => {
+                Ok(mut payload) => {
+                    if let Some(obj) = payload.as_object_mut() {
+                        let canonical_id = obj
+                            .get("bot")
+                            .and_then(|b| b.get("botId"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let origin_tpl = obj
+                            .get("bot")
+                            .and_then(|b| b.get("originTemplateId"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let routines = obj
+                            .get("routines")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let proposal =
+                            crate::routes_batch3::bot_templates::build_first_chat_proposal_payload(
+                                origin_tpl.as_deref(),
+                                &canonical_id,
+                                &routines,
+                            );
+                        obj.insert(
+                            "firstChatProposal".to_string(),
+                            proposal.unwrap_or(Value::Null),
+                        );
+                    }
                     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => db_error_response(err, &b1),
@@ -6525,19 +6542,22 @@ async fn handle_bot_subroute(
         });
     }
 
-    if *method == Method::POST && matches!(tail, "onboarding/first-chat/accept" | "mcp-connectors")
-    {
-        let bid = bot_id.clone();
-        let res = run_db(ctx.db, move |db| db.get_bot(&bid)).await;
-        return Some(match res {
-            Ok(_) => json_response_opts(
-                StatusCode::OK,
-                &json!({ "ok": true, "botId": bot_id }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
-            Err(err) => db_error_response(err, &b1),
-        });
+    if *method == Method::POST && tail == "onboarding/first-chat/accept" {
+        return Some(
+            crate::routes_batch3::bot_backups_onboarding::handle_accept_first_chat_onboarding(
+                bot_id, ctx, &b1,
+            )
+            .await,
+        );
+    }
+
+    if *method == Method::POST && tail == "mcp-connectors" {
+        return Some(
+            crate::routes_batch3::bot_backups_onboarding::handle_register_bot_mcp_connector(
+                bot_id, ctx, &b1,
+            )
+            .await,
+        );
     }
 
     None

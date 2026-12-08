@@ -193,7 +193,7 @@ fn fsync_dir(_dir: &Path) -> Result<(), DbError> {
     Ok(())
 }
 
-fn verify_sqlite_snapshot_readonly(
+pub fn verify_sqlite_snapshot_readonly(
     target_path: &Path,
     require_incremental: bool,
 ) -> Result<VerifiedBackupMeta, DbError> {
@@ -972,6 +972,201 @@ impl DeskDb {
             Ok(meta) => Ok(meta),
             Err(err) => {
                 let _ = fs::remove_file(target_path);
+                Err(err)
+            }
+        }
+    }
+
+    /// Validates, migrates, sanitizes, and atomically swaps the live SQLite database from `backup_path`.
+    pub fn restore_from_verified_backup_staged<T>(
+        &self,
+        backup_path: &Path,
+        sanitize_staged: impl FnOnce(&Path, &Path) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        let Some(db_path) = self.path.as_deref().map(Path::to_path_buf) else {
+            return Err(DbError::InvalidInput {
+                code: "restore_requires_file_db",
+                message: "In-memory database cannot be restored from a backup file".to_string(),
+            });
+        };
+        let meta = fs::symlink_metadata(backup_path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                DbError::NotFound {
+                    code: "backup_not_found",
+                    message: "Backup file not found".to_string(),
+                }
+            } else {
+                DbError::Io(err)
+            }
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_backup_file",
+                message: "Backup path must be a regular non-symlink file".to_string(),
+            });
+        }
+
+        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
+            guard.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        if busy != 0 || log_frames != checkpointed_frames {
+            return Err(DbError::Conflict {
+                code: "wal_checkpoint_incomplete",
+                message: format!(
+                    "Incomplete WAL checkpoint before backup restore (busy={busy}, log={log_frames}, checkpointed={checkpointed_frames})"
+                ),
+            });
+        }
+
+        let file_name = db_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("agentflow.db");
+        let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+        let nonce = crate::write::new_uuid();
+        let staged_path = parent.join(format!("{file_name}.restore-{nonce}.staging"));
+        let fallback_path = parent.join(format!("{file_name}.restore-{nonce}.bak"));
+        let cleanup_staged = |path: &Path| {
+            let _ = fs::remove_file(path);
+            let wal = PathBuf::from(format!("{}-wal", path.display()));
+            let shm = PathBuf::from(format!("{}-shm", path.display()));
+            let _ = fs::remove_file(wal);
+            let _ = fs::remove_file(shm);
+        };
+        cleanup_staged(&staged_path);
+        fs::copy(backup_path, &staged_path)?;
+
+        let prep_result = (|| -> Result<T, DbError> {
+            {
+                use std::io::Read as _;
+                let mut hdr = [0u8; 16];
+                let mut f = fs::File::open(&staged_path)?;
+                if meta.len() < 16
+                    || f.read_exact(&mut hdr).is_err()
+                    || &hdr != b"SQLite format 3\0"
+                {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_backup_file",
+                        message: "Backup file is not a valid SQLite database".to_string(),
+                    });
+                }
+            }
+            verify_sqlite_snapshot_readonly(&staged_path, false).map_err(|err| match err {
+                DbError::Sqlite(sq) => DbError::Conflict {
+                    code: "backup_verification_failed",
+                    message: format!("Backup SQLite verification failed: {sq}"),
+                },
+                other => other,
+            })?;
+            {
+                let ro =
+                    Connection::open_with_flags(&staged_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                let has_bots: Option<i64> = ro
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bots' LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let has_flags: Option<i64> = ro
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'desk_flags' LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if has_bots.is_none() || has_flags.is_none() {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_backup_schema",
+                        message: "Backup database is missing required Desk tables".to_string(),
+                    });
+                }
+            }
+            {
+                let stage_conn = Connection::open(&staged_path)?;
+                crate::migrate::apply_migrations_to_staging_conn(
+                    &stage_conn,
+                    self.migrations_dir.as_deref(),
+                )?;
+            }
+            let outcome = sanitize_staged(&db_path, &staged_path)?;
+            verify_sqlite_snapshot_readonly(&staged_path, false)?;
+            fsync_file(&staged_path)?;
+            Ok(outcome)
+        })();
+
+        let outcome = match prep_result {
+            Ok(v) => v,
+            Err(err) => {
+                cleanup_staged(&staged_path);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = fs::copy(&db_path, &fallback_path).and_then(|_| {
+            fsync_file(&fallback_path).map_err(|e| match e {
+                DbError::Io(io) => io,
+                other => std::io::Error::other(other.to_string()),
+            })
+        }) {
+            cleanup_staged(&staged_path);
+            let _ = fs::remove_file(&fallback_path);
+            return Err(DbError::Io(err));
+        }
+
+        let placeholder = Connection::open_in_memory()?;
+        *guard = placeholder;
+
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = parent.join(format!("{file_name}{suffix}"));
+            if sidecar.exists() {
+                let _ = fs::remove_file(sidecar);
+            }
+        }
+        let open_and_init = |path: &Path| -> Result<Connection, DbError> {
+            let conn = Connection::open(path)?;
+            crate::migrate::init_connection(
+                &conn,
+                self.migrations_dir.as_deref(),
+                self.data_dir(),
+            )?;
+            Ok(conn)
+        };
+        if let Err(err) = fs::rename(&staged_path, &db_path) {
+            cleanup_staged(&staged_path);
+            let _ = fs::remove_file(&fallback_path);
+            if let Ok(reopened) = open_and_init(&db_path) {
+                *guard = reopened;
+            }
+            return Err(DbError::Io(err));
+        }
+        if let Err(err) = fsync_dir(parent) {
+            let _ = fs::rename(&fallback_path, &db_path);
+            if let Ok(reopened) = open_and_init(&db_path) {
+                *guard = reopened;
+            }
+            return Err(err);
+        }
+
+        match open_and_init(&db_path) {
+            Ok(new_conn) => {
+                *guard = new_conn;
+                let _ = fs::remove_file(&fallback_path);
+                self.touch_access_time();
+                Ok(outcome)
+            }
+            Err(err) => {
+                for suffix in ["-wal", "-shm"] {
+                    let sidecar = parent.join(format!("{file_name}{suffix}"));
+                    let _ = fs::remove_file(sidecar);
+                }
+                let _ = fs::rename(&fallback_path, &db_path);
+                let _ = fsync_dir(parent);
+                if let Ok(reopened) = open_and_init(&db_path) {
+                    *guard = reopened;
+                }
                 Err(err)
             }
         }

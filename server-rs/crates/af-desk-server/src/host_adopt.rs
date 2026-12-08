@@ -312,10 +312,10 @@ impl Drop for StageDirGuard {
 }
 
 #[derive(Default)]
-struct DbSafetySnapshot {
-    epochs: BTreeMap<String, i64>,
-    estop_active: bool,
-    estop_epoch: i64,
+pub(crate) struct DbSafetySnapshot {
+    pub(crate) epochs: BTreeMap<String, i64>,
+    pub(crate) estop_active: bool,
+    pub(crate) estop_epoch: i64,
 }
 
 fn absolutize_dir(path: &Path) -> PathBuf {
@@ -837,7 +837,11 @@ fn assert_quick_check_ok(conn: &Connection) -> Result<(), HostAdoptError> {
     Ok(())
 }
 
-fn read_db_safety_snapshot(db_path: &Path) -> Result<DbSafetySnapshot, HostAdoptError> {
+fn is_estop_flag_value(raw: Option<&str>) -> bool {
+    matches!(raw, Some("1" | "true" | "on"))
+}
+
+pub(crate) fn read_db_safety_snapshot(db_path: &Path) -> Result<DbSafetySnapshot, HostAdoptError> {
     let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(sqlite_stage_err)?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
@@ -877,7 +881,7 @@ fn read_db_safety_snapshot(db_path: &Path) -> Result<DbSafetySnapshot, HostAdopt
             )
             .optional()
             .map_err(sqlite_stage_err)?;
-        if estop.as_deref() == Some("1") {
+        if is_estop_flag_value(estop.as_deref()) {
             snapshot.estop_active = true;
         }
         let epoch_raw: Option<String> = conn
@@ -922,7 +926,7 @@ struct SanitizationContext<'a> {
     report: SqliteRestoreSanitizationReport,
 }
 
-fn sanitize_and_verify_restored_desk_db(
+pub(crate) fn sanitize_and_verify_restored_desk_db(
     staged_db_path: &Path,
     live_epochs: &BTreeMap<String, i64>,
     live_estop_active: bool,
@@ -1335,15 +1339,15 @@ fn sanitize_core_tables(
     if tables.contains("bot_runs") {
         require_sqlite_columns(conn, "bot_runs", &["state"])?;
         let backup_estop_active = if tables.contains("desk_flags") {
-            conn.query_row(
-                "SELECT value FROM desk_flags WHERE key = 'estop'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(sqlite_stage_err)?
-            .as_deref()
-                == Some("1")
+            let estop_val = conn
+                .query_row(
+                    "SELECT value FROM desk_flags WHERE key = 'estop'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(sqlite_stage_err)?;
+            is_estop_flag_value(estop_val.as_deref())
         } else {
             false
         };
@@ -1628,7 +1632,8 @@ fn sanitize_p45_tables(
             .and_then(|s| s.parse::<i64>().ok())
             .filter(|v| *v >= 0)
             .unwrap_or(0);
-        let merged_estop_active = ctx.live_estop_active || backup_estop.as_deref() == Some("1");
+        let merged_estop_active =
+            ctx.live_estop_active || is_estop_flag_value(backup_estop.as_deref());
         let next_estop_epoch = ctx.live_estop_epoch.max(backup_estop_epoch) + 1;
         ctx.expected_estop_active = merged_estop_active;
         ctx.expected_estop_epoch = next_estop_epoch;
