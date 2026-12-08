@@ -375,23 +375,7 @@ export function SessionComposer({
       if (context?.snapshot.attachments.length) {
         addAttachments(session.id, context.snapshot.attachments);
       }
-<<<<<<< HEAD
-      toast.error(t("role.sendError"), { description: e.message });
-=======
-      toast.error("Message not sent", { description: formatHomeProjectRequestError(e) });
-    },
-  });
-  const sideChat = useMutation({
-    mutationFn: ({ question }: { question: string; rawText: string }) =>
-      client.startSideChat(session.id, question ? { question } : {}),
-    onMutate: () => clear(session.id),
-    onSuccess: (res) => {
-      openSideChat(session.id, res.sessionId);
-    },
-    onError: (e, { rawText }) => {
-      setText(session.id, rawText);
-      toast.error(t("composer.sideChatStartError"), { description: e.message });
->>>>>>> b9b7a71bf (fix(home): resolve Round 1 review findings for Web and GPUI Home project requests)
+      toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
     },
   });
   const stop = useMutation({

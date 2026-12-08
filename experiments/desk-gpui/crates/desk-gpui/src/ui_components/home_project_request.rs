@@ -18,7 +18,7 @@ pub(crate) const MAX_VISIBLE_HOME_TARGET_CHIPS: usize = 6;
 const TARGET_CHIP_LABEL_MAX_WIDTH_PX: f32 = 150.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HomeProjectTarget {
+pub struct HomeProjectTarget {
     pub(crate) project_id: String,
     pub(crate) project_name: String,
     pub(crate) target_epoch: Option<String>,

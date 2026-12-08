@@ -537,8 +537,13 @@ async fn live_server_work_items_mcp_satisfies_triprovider_codemode_contract() {
         .expect("unknown key mcp call");
         assert_eq!(
             st_bad,
-            StatusCode::BAD_REQUEST,
-            "unknown key must be rejected for {tool_name}: {bad_resp}"
+            StatusCode::OK,
+            "unknown key must return JSON-RPC error envelope for {tool_name}: {bad_resp}"
+        );
+        assert_eq!(
+            bad_resp["error"]["code"],
+            json!(-32602),
+            "unknown key must use JSON-RPC invalid params (-32602) for {tool_name}: {bad_resp}"
         );
         assert_eq!(
             bad_resp["error"]["data"]["code"],
