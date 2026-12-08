@@ -17,7 +17,7 @@ pub const FLEET_TRIAGE_SCHEMA: &str = "afdesk.fleet-triage/1";
 /// Strict serialized UTF-8 byte ceiling per fleet triage page (`<= 4,096 B`).
 pub const TRIAGE_PAGE_MAX_BYTES: usize = 4_096;
 
-/// Minimum serialized UTF-8 byte budget clamped so the envelope plus one truncated row always fits.
+/// Minimum serialized UTF-8 byte budget clamped so the standard envelope plus one truncated row fits for normal project/run IDs (extremely long IDs should use the default `TRIAGE_PAGE_MAX_BYTES = 4,096 B`).
 pub const TRIAGE_PAGE_MIN_BYTES: usize = 256;
 
 /// Secondary row count ceiling per fleet triage page (`max_rows = 20`).
@@ -691,14 +691,34 @@ impl FleetProjector {
 
     /// Claims all currently due projects by marking them `in_flight` so async polling can proceed without holding a lock.
     pub fn claim_due_projects(&mut self, now: Instant) -> Vec<String> {
+        self.claim_due_projects_with_hints(now)
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .collect()
+    }
+
+    fn claim_due_projects_with_hints(&mut self, now: Instant) -> Vec<(String, bool)> {
         let due = self.due_project_ids(now);
-        for pid in &due {
-            if let Some(entry) = self.projects.get_mut(pid) {
+        let mut claimed = Vec::with_capacity(due.len());
+        for pid in due {
+            if let Some(entry) = self.projects.get_mut(&pid) {
+                let had_hint = entry.refresh_hint_pending;
                 entry.in_flight = true;
                 entry.refresh_hint_pending = false;
+                claimed.push((pid, had_hint));
             }
         }
-        due
+        claimed
+    }
+
+    /// Releases an unapplied `in_flight` claim (for example on task cancellation) and optionally restores a pending watch hint.
+    pub fn release_in_flight_claim(&mut self, project_id: &str, restore_hint: bool) {
+        if let Some(entry) = self.projects.get_mut(project_id) {
+            entry.in_flight = false;
+            if restore_hint {
+                entry.refresh_hint_pending = true;
+            }
+        }
     }
 
     /// Commits one completed independent fetch result into projector state and updates per-project cadence.
@@ -775,8 +795,8 @@ impl FleetProjector {
     where
         F: ProjectSnapshotFetcher + ?Sized,
     {
-        let due = self.claim_due_projects(now);
-        if due.is_empty() {
+        let claimed = self.claim_due_projects_with_hints(now);
+        if claimed.is_empty() {
             return PollCycleReport {
                 polled: 0,
                 succeeded: 0,
@@ -785,6 +805,8 @@ impl FleetProjector {
                 peak_in_flight: 0,
             };
         }
+
+        let due: Vec<String> = claimed.iter().map(|(pid, _)| pid.clone()).collect();
 
         #[cfg(test)]
         if self.guards.stuck_blocks_all {
@@ -795,6 +817,7 @@ impl FleetProjector {
         let timeout = self.config.project_timeout;
         let in_flight = Arc::new(AtomicUsize::new(0));
         let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let mut claim_guard = BorrowedInFlightClaimGuard::new(self, claimed);
 
         let mut tasks = spawn_poll_futures(
             due,
@@ -816,7 +839,7 @@ impl FleetProjector {
         while let Some((pid, outcome, finished_at)) = tasks.next().await {
             report.polled += 1;
             record_outcome_into_report(
-                self.apply_poll_result(&pid, outcome, finished_at),
+                claim_guard.complete(&pid, outcome, finished_at),
                 &mut report,
             );
         }
@@ -1113,11 +1136,11 @@ impl SharedFleetProjector {
     where
         F: ProjectSnapshotFetcher + ?Sized,
     {
-        let (due, timeout) = self.with_projector(|p| {
-            let due = p.claim_due_projects(now);
-            (due, p.config().project_timeout)
+        let (claimed, timeout) = self.with_projector(|p| {
+            let claimed = p.claim_due_projects_with_hints(now);
+            (claimed, p.config().project_timeout)
         });
-        if due.is_empty() {
+        if claimed.is_empty() {
             return PollCycleReport {
                 polled: 0,
                 succeeded: 0,
@@ -1127,6 +1150,8 @@ impl SharedFleetProjector {
             };
         }
 
+        let due: Vec<String> = claimed.iter().map(|(pid, _)| pid.clone()).collect();
+        let mut claim_guard = SharedInFlightClaimGuard::new(Arc::clone(&self.inner), claimed);
         let peak_in_flight = Arc::new(AtomicUsize::new(0));
         let mut tasks = spawn_poll_futures(
             due,
@@ -1148,11 +1173,77 @@ impl SharedFleetProjector {
         while let Some((pid, outcome, finished_at)) = tasks.next().await {
             report.polled += 1;
             let kind = self.with_projector(|p| p.apply_poll_result(&pid, outcome, finished_at));
+            claim_guard.mark_completed(&pid);
             record_outcome_into_report(kind, &mut report);
         }
 
         report.peak_in_flight = peak_in_flight.load(Ordering::SeqCst);
         report
+    }
+}
+
+struct BorrowedInFlightClaimGuard<'a> {
+    projector: &'a mut FleetProjector,
+    remaining: BTreeMap<String, bool>,
+}
+
+impl<'a> BorrowedInFlightClaimGuard<'a> {
+    fn new(projector: &'a mut FleetProjector, claimed: Vec<(String, bool)>) -> Self {
+        Self {
+            projector,
+            remaining: claimed.into_iter().collect(),
+        }
+    }
+
+    fn complete(
+        &mut self,
+        pid: &str,
+        outcome: ProjectPollResult,
+        finished_at: Instant,
+    ) -> PollOutcomeKind {
+        self.remaining.remove(pid);
+        self.projector.apply_poll_result(pid, outcome, finished_at)
+    }
+}
+
+impl Drop for BorrowedInFlightClaimGuard<'_> {
+    fn drop(&mut self) {
+        for (pid, restore_hint) in &self.remaining {
+            self.projector.release_in_flight_claim(pid, *restore_hint);
+        }
+    }
+}
+
+struct SharedInFlightClaimGuard {
+    inner: Arc<Mutex<FleetProjector>>,
+    remaining: BTreeMap<String, bool>,
+}
+
+impl SharedInFlightClaimGuard {
+    fn new(inner: Arc<Mutex<FleetProjector>>, claimed: Vec<(String, bool)>) -> Self {
+        Self {
+            inner,
+            remaining: claimed.into_iter().collect(),
+        }
+    }
+
+    fn mark_completed(&mut self, pid: &str) {
+        self.remaining.remove(pid);
+    }
+}
+
+impl Drop for SharedInFlightClaimGuard {
+    fn drop(&mut self) {
+        if self.remaining.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (pid, restore_hint) in &self.remaining {
+            guard.release_in_flight_claim(pid, *restore_hint);
+        }
     }
 }
 
@@ -1246,7 +1337,7 @@ fn sort_key_for_row(row: &TriageRow) -> TriageSortKey {
 fn percent_encode_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
-        if matches!(byte, b'%' | b':' | b'\r' | b'\n') {
+        if !byte.is_ascii() || matches!(byte, b'%' | b':' | b'\r' | b'\n') {
             let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{byte:02X}"));
         } else {
             out.push(byte as char);
@@ -2191,5 +2282,150 @@ mod tests {
             .expect("page 2");
         assert_eq!(p2.rows.len(), 15);
         assert_eq!(p2.cursor, None);
+    }
+
+    #[test]
+    fn non_ascii_utf8_project_and_run_ids_paginate_losslessly_without_loops() {
+        let now = Instant::now();
+        let mut projector = FleetProjector::new(FleetProjectorConfig::default());
+        let pid_a = "프로젝트-가:1";
+        let pid_b = "프로젝트-나:2";
+        projector.register_project(pid_a, now);
+        projector.register_project(pid_b, now);
+
+        projector.apply_poll_result(
+            pid_a,
+            ProjectPollResult::Ok(ProjectBoardSnapshot {
+                project_id: pid_a.to_string(),
+                live_runs: 2,
+                queued_runs: 0,
+                exceptions: vec![
+                    ProjectExceptionItem {
+                        category: TriageCategory::Conflict,
+                        run_id: "작업-1🚀".to_string(),
+                        summary: "충돌 1".to_string(),
+                    },
+                    ProjectExceptionItem {
+                        category: TriageCategory::Conflict,
+                        run_id: "작업-2🚀".to_string(),
+                        summary: "충돌 2".to_string(),
+                    },
+                ],
+            }),
+            now,
+        );
+        projector.apply_poll_result(
+            pid_b,
+            ProjectPollResult::Ok(ProjectBoardSnapshot {
+                project_id: pid_b.to_string(),
+                live_runs: 1,
+                queued_runs: 0,
+                exceptions: vec![ProjectExceptionItem {
+                    category: TriageCategory::Conflict,
+                    run_id: "작업-3🚀".to_string(),
+                    summary: "충돌 3".to_string(),
+                }],
+            }),
+            now,
+        );
+
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            let page = projector
+                .triage_page(&TriagePageRequest {
+                    cursor: cursor.clone(),
+                    max_rows: 1,
+                    ..TriagePageRequest::default()
+                })
+                .expect("non-ascii keyset page");
+            assert_eq!(page.rows.len(), 1);
+            seen.push((page.rows[0].project_id.clone(), page.rows[0].run_id.clone()));
+            match page.cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+
+        assert_eq!(
+            seen,
+            vec![
+                (pid_a.to_string(), "작업-1🚀".to_string()),
+                (pid_a.to_string(), "작업-2🚀".to_string()),
+                (pid_b.to_string(), "작업-3🚀".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_poll_due_projects_releases_unapplied_in_flight_claims_and_hints() {
+        let t0 = Instant::now();
+        let mut single = FleetProjector::new(FleetProjectorConfig {
+            project_timeout: Duration::from_secs(5),
+            ..FleetProjectorConfig::default()
+        });
+        single.register_project("proj-hang", t0);
+        let mut hanging = BTreeSet::new();
+        hanging.insert("proj-hang".to_string());
+        let slow_fetcher = SyntheticFleetFetcher {
+            hanging_projects: hanging.clone(),
+            lock_stuck_projects: BTreeSet::new(),
+            active_projects: BTreeSet::new(),
+            fast_delay: Duration::from_millis(2),
+            call_counts: Mutex::new(BTreeMap::new()),
+        };
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(30),
+            single.poll_due_projects(&slow_fetcher, t0),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        assert!(
+            !single
+                .project_state("proj-hang")
+                .expect("proj-hang")
+                .in_flight
+        );
+        assert_eq!(single.due_project_ids(t0), vec!["proj-hang".to_string()]);
+
+        let fast_fetcher = SyntheticFleetFetcher {
+            hanging_projects: BTreeSet::new(),
+            lock_stuck_projects: BTreeSet::new(),
+            active_projects: BTreeSet::new(),
+            fast_delay: Duration::from_millis(2),
+            call_counts: Mutex::new(BTreeMap::new()),
+        };
+        let recovered = single.poll_due_projects(&fast_fetcher, t0).await;
+        assert_eq!(recovered.succeeded, 1);
+
+        let shared = SharedFleetProjector::new(FleetProjectorConfig {
+            project_timeout: Duration::from_secs(5),
+            ..FleetProjectorConfig::default()
+        });
+        shared.with_projector(|p| {
+            p.register_project("proj-hang", t0 + Duration::from_secs(60));
+            p.apply_watch_hint(WatchRefreshHint {
+                project_id: "proj-hang".to_string(),
+                event_kind: "run.updated".to_string(),
+                received_at: t0,
+            });
+        });
+
+        let cancelled_shared = tokio::time::timeout(
+            Duration::from_millis(30),
+            shared.poll_due_projects(&slow_fetcher, t0),
+        )
+        .await;
+        assert!(cancelled_shared.is_err());
+        shared.with_projector(|p| {
+            let st = p.project_state("proj-hang").expect("proj-hang");
+            assert!(!st.in_flight);
+            assert!(st.refresh_hint_pending);
+            assert_eq!(p.due_project_ids(t0), vec!["proj-hang".to_string()]);
+        });
+
+        let recovered_shared = shared.poll_due_projects(&fast_fetcher, t0).await;
+        assert_eq!(recovered_shared.succeeded, 1);
     }
 }

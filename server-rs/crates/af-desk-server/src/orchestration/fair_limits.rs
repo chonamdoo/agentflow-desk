@@ -491,7 +491,8 @@ impl FairScheduler {
         let unreflected_by_project = self.unreflected_reservations_by_project(&observed);
 
         let mut saw_any_queued = false;
-        let mut saw_unreserved_queued = false;
+        let mut saw_reserved_skip = false;
+        let mut saw_degraded_queued = false;
         let mut saw_project_cap_block = false;
         let mut last_provider_block: Option<(String, usize, usize)> = None;
         let mut base_candidates: Vec<(&ProjectCapacitySnapshot, &QueuedAdmission, usize, usize)> =
@@ -503,6 +504,7 @@ impl FairScheduler {
             }
             saw_any_queued = true;
             if project.health.is_degraded() {
+                saw_degraded_queued = true;
                 continue;
             }
 
@@ -528,9 +530,9 @@ impl FairScheduler {
                 if !self.guard_no_inflight_reservation()
                     && self.in_flight_reservations.contains_key(&req.request_id)
                 {
+                    saw_reserved_skip = true;
                     continue;
                 }
-                saw_unreserved_queued = true;
                 if let Some(prov_cap) = self.config.effective_provider_cap(&req.provider) {
                     let prov_used = summary
                         .provider_usage
@@ -565,10 +567,13 @@ impl FairScheduler {
             if saw_project_cap_block {
                 return AdmissionDecision::Denied(GateDenyReason::ProjectCapacityFull);
             }
-            if !saw_unreserved_queued {
+            if saw_reserved_skip {
                 return AdmissionDecision::Denied(GateDenyReason::AllQueuedReserved);
             }
-            return AdmissionDecision::Denied(GateDenyReason::ProjectDegraded);
+            if saw_degraded_queued {
+                return AdmissionDecision::Denied(GateDenyReason::ProjectDegraded);
+            }
+            return AdmissionDecision::Denied(GateDenyReason::NoQueuedWork);
         }
 
         let burst_filtered: Vec<(&ProjectCapacitySnapshot, &QueuedAdmission, usize, usize)> =
@@ -1684,5 +1689,22 @@ mod tests {
             ProjectHealth::from(ProjectSyncHealth::Stale),
             ProjectHealth::Stale
         );
+    }
+
+    #[test]
+    fn degraded_only_queue_returns_project_degraded_not_all_reserved() {
+        let hold = GlobalHoldGate::default();
+        let mut sched = FairScheduler::new(FairLimitsConfig::default());
+
+        for health in [ProjectHealth::Stale, ProjectHealth::LockStuck] {
+            let mut p = ProjectCapacitySnapshot::healthy("p-degraded");
+            p.health = health;
+            p.queued.push(make_req("q-stuck", "claude"));
+            let snaps = vec![p];
+            assert_eq!(
+                sched.select_next_admission(&hold, &snaps),
+                AdmissionDecision::Denied(GateDenyReason::ProjectDegraded)
+            );
+        }
     }
 }
