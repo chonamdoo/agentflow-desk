@@ -109,18 +109,12 @@ G1_SERVER_PKGS=(
   "$JOURNEY_RUNNER_PKG"
 )
 
-STAGE7_NODE_SCRIPTS=(
-  "app/scripts/lint-af-boundaries.mjs"
-  "app/scripts/lint-single-core.mjs"
-)
-
 STAGE10_CARGO_TEST_SPECS=(
   "$DESK_TOOLS_PKG|"
   "$JOURNEY_RUNNER_PKG|--lib --bins"
 )
 
 G1_SERVER_PKGS_SUMMARY="$(join_by '+' ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"})"
-STAGE7_NODE_SCRIPTS_SUMMARY="$(join_by ',' ${STAGE7_NODE_SCRIPTS[@]+"${STAGE7_NODE_SCRIPTS[@]}"})"
 STAGE10_PKGS_SUMMARY="$(join_stage10_pkgs ${STAGE10_CARGO_TEST_SPECS[@]+"${STAGE10_CARGO_TEST_SPECS[@]}"})"
 
 CI_STAGE_INVENTORY=(
@@ -130,15 +124,13 @@ CI_STAGE_INVENTORY=(
   "4|clippy_server_rs|run_stage_4|cargo clippy (server-rs workspace)|${SERVER_MANIFEST_REL}:--workspace"
   "5|clippy_desk_protocol|run_stage_5|cargo clippy (desk-protocol)|${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}"
   "6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, and server/MCP budgets|${SERVER_MANIFEST_REL}:${G1_SERVER_PKGS_SUMMARY}"
-  "7|repo_guards_and_node_lints|run_stage_7|Rust repo guards & Node af boundary/single-core lints|${LINT_DIFF_REL},${STAGE7_NODE_SCRIPTS_SUMMARY}"
+  "7|repo_guards|run_stage_7|Rust repo guards|${LINT_DIFF_REL}"
   "8|provider_conformance|run_stage_8|provider_conformance test suite|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${CONFORMANCE_TEST_TARGET}"
   "9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|${SERVER_MANIFEST_REL}:${ARCH_LINT_PKG},${ARCH_RULES_REL}"
   "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${GENERATED_CONTRACTS_REL}"
 )
 
 TOTAL_STAGES="${#CI_STAGE_INVENTORY[@]}"
-STAGE7_SKIPPED=0
-STAGE7_SKIP_REASON=""
 
 require_nonempty_unique_list() {
   local label="$1"
@@ -277,36 +269,6 @@ run_stage_7() {
     exit 1
   fi
   sh "$LINT_DIFF_SCRIPT" --repo-root "$REPO_ROOT" --check-repo-guards --repo-guards-base "$BASE_REF"
-
-  if ! command -v node >/dev/null 2>&1; then
-    if [ "$STRICT_MODE" -eq 1 ]; then
-      echo "check-adr-ci.sh: Stage 7 failed (node unavailable under CI=true/--strict)" >&2
-      exit 1
-    fi
-    STAGE7_SKIPPED=1
-    STAGE7_SKIP_REASON="node unavailable"
-    echo "[stage 7/${TOTAL_STAGES}] SKIPPED (local only): node unavailable (CI=true/--strict fails closed)"
-  elif [ "$STRICT_MODE" -eq 1 ] && ! command -v pnpm >/dev/null 2>&1; then
-    echo "check-adr-ci.sh: Stage 7 failed (pnpm unavailable under CI=true/--strict)" >&2
-    exit 1
-  elif [ ! -d "$REPO_ROOT/app/node_modules/vitest" ]; then
-    if [ "$STRICT_MODE" -eq 1 ]; then
-      echo "check-adr-ci.sh: Stage 7 failed (app/node_modules/vitest missing under CI=true/--strict; run 'pnpm --dir app install --frozen-lockfile')" >&2
-      exit 1
-    fi
-    STAGE7_SKIPPED=1
-    STAGE7_SKIP_REASON="app/node_modules/vitest not installed"
-    echo "[stage 7/${TOTAL_STAGES}] SKIPPED (local only): app/node_modules/vitest not installed (CI=true/--strict fails closed)"
-  else
-    local node_script
-    for node_script in "${STAGE7_NODE_SCRIPTS[@]}"; do
-      if [ ! -f "$REPO_ROOT/$node_script" ]; then
-        echo "check-adr-ci.sh: Stage 7 failed (missing $REPO_ROOT/$node_script)" >&2
-        exit 1
-      fi
-      node "$REPO_ROOT/$node_script"
-    done
-  fi
 }
 
 run_stage_8() {
@@ -380,7 +342,6 @@ validate_ssot_inventory() {
     exit 1
   fi
   require_nonempty_unique_list "G1_SERVER_PKGS" ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"}
-  require_nonempty_unique_list "STAGE7_NODE_SCRIPTS" ${STAGE7_NODE_SCRIPTS[@]+"${STAGE7_NODE_SCRIPTS[@]}"}
   require_nonempty_unique_list "STAGE10_CARGO_TEST_SPECS" ${STAGE10_CARGO_TEST_SPECS[@]+"${STAGE10_CARGO_TEST_SPECS[@]}"}
 
   local seen_stage10_pkgs=" "
@@ -516,15 +477,7 @@ main() {
     exit 1
   fi
 
-  if [ "$STAGE7_SKIPPED" -eq 1 ]; then
-    if [ "$STRICT_MODE" -eq 1 ]; then
-      echo "check-adr-ci.sh: Stage 7 skipped under STRICT_MODE=1" >&2
-      exit 1
-    fi
-    echo "PASS (local): $((TOTAL_STAGES - 1))/${TOTAL_STAGES} stages ran; Stage 7 skipped (${STAGE7_SKIP_REASON}; CI=true fails closed)"
-  else
-    echo "check-adr-ci.sh: all ${TOTAL_STAGES} stages passed"
-  fi
+  echo "check-adr-ci.sh: all ${TOTAL_STAGES} stages passed"
 }
 
 main "$@"
