@@ -3,30 +3,38 @@ use std::process::ExitCode;
 
 use af_design_model::{Outcome, Step, StepKind, explore, found, report};
 
-const SW: usize = 13;
+const SW: usize = 17;
 const PH: usize = 0;
 const MD: usize = 1;
 const PV: usize = 2;
 const DC: usize = 3;
 const LS: usize = 4;
 const SA: usize = 5;
-const EP: usize = 6;
+const AE: usize = 6;
 const AF: usize = 7;
 const AN: usize = 8;
 const CC: usize = 9;
 const CW: usize = 10;
 const DN: usize = 11;
 const OM: usize = 12;
-const TURN: usize = 26;
-const WKU: usize = 27;
-const PLAN: usize = 28;
-const PA: usize = 29;
-const PB: usize = 30;
-const ES: usize = 31;
-const SRV: usize = 32;
-const CF: usize = 33;
-const FZ: usize = 34;
-const NA: usize = 35;
+const GS: usize = 13;
+const LP: usize = 14;
+const SM: usize = 15;
+const CR: usize = 16;
+const TURN: usize = 34;
+const WKU: usize = 35;
+const PLAN: usize = 36;
+const PA: usize = 37;
+const PB: usize = 38;
+const PE: usize = 39;
+const PC: usize = 40;
+const ES: usize = 41;
+const SRV: usize = 42;
+const CF: usize = 43;
+const FZ: usize = 44;
+const LOCK: usize = 45;
+const XB: usize = 46;
+const NA: usize = 47;
 
 const P_NONE: i32 = 0;
 const P_DRAFT: i32 = 1;
@@ -60,10 +68,17 @@ const OM_MATCH: i32 = 1;
 const OM_MISMATCH: i32 = 2;
 const OM_FLAGGED: i32 = 3;
 
+const SM_PINNED: i32 = 1;
+const SM_OVERRIDE: i32 = 2;
+
+const XB_B2: i32 = 1;
+const XB_B5: i32 = 2;
+
 const F_A: [&str; NA] = [
-    "ph0", "md0", "pv0", "dc0", "ls0", "sa0", "ep0", "af0", "an0", "cc0", "cw0", "dn0", "om0",
-    "ph1", "md1", "pv1", "dc1", "ls1", "sa1", "ep1", "af1", "an1", "cc1", "cw1", "dn1", "om1",
-    "turn", "wku", "plan", "pa", "pb", "es", "srv", "cf", "fz",
+    "ph0", "md0", "pv0", "dc0", "ls0", "sa0", "ae0", "af0", "an0", "cc0", "cw0", "dn0", "om0",
+    "gs0", "lp0", "sm0", "cr0", "ph1", "md1", "pv1", "dc1", "ls1", "sa1", "ae1", "af1", "an1",
+    "cc1", "cw1", "dn1", "om1", "gs1", "lp1", "sm1", "cr1", "turn", "wku", "plan", "pa", "pb",
+    "pe", "pc", "es", "srv", "cf", "fz", "lock", "xb",
 ];
 
 type AState = [i32; NA];
@@ -78,7 +93,9 @@ struct ACfg {
     lease_release_on_done: bool,
     commit_only_diff: bool,
     conflict_freezes_run: bool,
+    no_conflict_signal: bool,
     done_from_report: bool,
+    done_ignores_conflict: bool,
     start_any_provenance: bool,
     stage4_no_approval: bool,
     approval_reusable: bool,
@@ -88,8 +105,10 @@ struct ACfg {
     mark_at_enqueue: bool,
     estop_flag_only: bool,
     no_estop_recheck: bool,
+    approval_epoch_from_admit: bool,
     pm_crash_drops_cards: bool,
     restart_resubmits: bool,
+    release_unknown_unconfirmed: bool,
     skip_lock_check: bool,
     pm_model_override: bool,
     mismatch_unflagged: bool,
@@ -107,11 +126,15 @@ fn unmerged(s: &AState, i: usize) -> bool {
     matches!(ga(s, i, AF), AF_LIVE | AF_PROSE | AF_DONE)
 }
 
-fn holding(s: &AState, i: usize) -> bool {
+fn admitted(s: &AState, i: usize) -> bool {
     matches!(
         ga(s, i, PH),
         P_APPROVED | P_SUBMITTING | P_SUBMITTED | P_UNKNOWN
-    ) && !matches!(ga(s, i, AF), AF_MERGED | AF_ABORTED)
+    )
+}
+
+fn holding(s: &AState, i: usize) -> bool {
+    admitted(s, i) && !matches!(ga(s, i, AF), AF_MERGED | AF_ABORTED)
 }
 
 fn seen_changes(s: &AState, i: usize, commit_only: bool) -> i32 {
@@ -133,6 +156,14 @@ fn blocked_by_changes(s: &AState, i: usize, commit_only: bool) -> bool {
     unmerged(s, j) && (ga(s, i, DC) & seen_changes(s, j, commit_only)) != 0
 }
 
+fn authorized_epoch(s: &AState, i: usize) -> i32 {
+    if ga(s, i, MD) == M_PLAN {
+        s[PE]
+    } else {
+        ga(s, i, AE)
+    }
+}
+
 fn inv_a(s: &AState) -> Vec<&'static str> {
     let mut out = Vec::new();
     let both = holding(s, 0) && holding(s, 1) && (ga(s, 0, DC) & ga(s, 1, DC)) != 0;
@@ -140,14 +171,44 @@ fn inv_a(s: &AState) -> Vec<&'static str> {
     if both || prot {
         out.push("B1 ACTIVE 임대가 겹치거나 보호 경로를 덮는다");
     }
-    if (0..2).any(|i| ga(s, i, DN) == 1 && !matches!(ga(s, i, AF), AF_DONE | AF_MERGED)) {
-        out.push("B3 run.done 없이 보드가 완료를 표시했다");
+    if s[XB] & XB_B2 != 0 {
+        out.push("B2 다른 run의 실제 변경(커밋+미커밋)과 겹치는 대기 슬라이스가 제출됐다");
     }
-    if s[PA] > 1 {
-        out.push("B4 계획 승인 CAS가 두 번 소비됐다");
+    if (0..2)
+        .any(|i| ga(s, i, DN) == 1 && (!matches!(ga(s, i, AF), AF_DONE | AF_MERGED) || s[CF] == 1))
+    {
+        out.push("B3 run.done 없이 또는 미해소 conflict가 있는데 보드가 완료를 표시했다");
     }
-    if (0..2).any(|i| ga(s, i, AN) > 1) {
-        out.push("B7 한 슬라이스에 af run이 둘 이상이다");
+    let bad_auth = (0..2).any(|i| {
+        admitted(s, i)
+            && if ga(s, i, MD) == M_SINGLE {
+                ga(s, i, PV) != T_USER
+            } else {
+                !(s[PA] == 1 && s[PB] == 1 && s[PC] >= 1)
+            }
+    });
+    if s[PC] > 1 || bad_auth {
+        out.push(
+            "B4 user 출처 없는 단계 ③ 또는 현재 plan_sha 승인 1회 소비 없는 단계 ④가 입장했다",
+        );
+    }
+    if s[XB] & XB_B5 != 0 || (0..2).any(|i| ga(s, i, PH) == P_UNKNOWN && ga(s, i, GS) == 0) {
+        out.push(
+            "B5 estop이 켜졌던 승인으로 제출했거나 슬롯을 받지 않은 슬라이스가 unknown이 됐다",
+        );
+    }
+    if (0..2).any(|i| ga(s, i, PH) == P_NONE && ga(s, i, CR) == 1) {
+        out.push("B6 발행된 보드 카드가 사라졌다");
+    }
+    if (0..2).any(|i| ga(s, i, AN) > 1 || (ga(s, i, AF) != AF_NONE && ga(s, i, PH) == P_WITHDRAWN))
+    {
+        out.push("B7 한 슬라이스에 af run이 둘이거나 철회된 슬라이스에 af run이 착지했다");
+    }
+    if s[LOCK] == 1 && s[TURN] != T_NONE {
+        out.push("B8 읽기 전용 잠금이 Available이 아닌데 PM 턴이 실행됐다");
+    }
+    if (0..2).any(|i| ga(s, i, SM) == SM_OVERRIDE) {
+        out.push("B9 제출 인자가 카드 고정 모델과 다르다");
     }
     out
 }
@@ -172,6 +233,11 @@ fn release(t: &mut AState, i: usize) {
     sa(t, i, LS, 0);
 }
 
+fn withdraw(t: &mut AState, i: usize) {
+    sa(t, i, PH, P_WITHDRAWN);
+    release(t, i);
+}
+
 fn pm_actions(s: &AState, o: &mut Vec<Step<AState>>) {
     let turn = s[TURN];
     if let Some(i) = (0..2).find(|&i| ga(s, i, PH) == P_NONE) {
@@ -182,6 +248,8 @@ fn pm_actions(s: &AState, o: &mut Vec<Step<AState>>) {
             sa(&mut t, i, MD, M_SINGLE);
             sa(&mut t, i, PV, turn);
             sa(&mut t, i, DC, d);
+            sa(&mut t, i, AE, s[ES]);
+            sa(&mut t, i, CR, 1);
             o.push(step(
                 format!("E:PM start_session 슬라이스{i} 선언={d}"),
                 StepKind::Env,
@@ -197,10 +265,12 @@ fn pm_actions(s: &AState, o: &mut Vec<Step<AState>>) {
                 sa(&mut t, i, MD, M_PLAN);
                 sa(&mut t, i, PV, turn);
                 sa(&mut t, i, DC, di);
+                sa(&mut t, i, CR, 1);
             }
             t[PLAN] = 1;
             t[PA] = 0;
             t[PB] = 1;
+            t[PC] = 0;
             o.push(step(
                 format!("E:PM plan_slices K=2 선언=1,{d}"),
                 StepKind::Env,
@@ -210,20 +280,55 @@ fn pm_actions(s: &AState, o: &mut Vec<Step<AState>>) {
     }
     let editable =
         (0..2).all(|i| ga(s, i, MD) == M_PLAN && matches!(ga(s, i, PH), P_DRAFT | P_SCOPED));
-    if s[PLAN] == 1 && s[PA] == 1 && s[PB] == 1 && editable {
+    if s[PLAN] == 1 && s[PA] == 1 && s[PB] == 1 && s[PC] == 0 && editable {
         let mut t = *s;
         t[PB] = 0;
         o.push(step(
-            "E:PM이 승인 뒤 계획을 고침(plan_sha 바뀜)".to_string(),
+            "E:PM이 승인 뒤 계획 본문을 고침(plan_sha 바뀜)".to_string(),
             StepKind::Env,
             t,
         ));
+        let d1 = ga(s, 1, DC);
+        if d1 == AX || d1 == AY {
+            let mut t = *s;
+            t[PB] = 0;
+            sa(&mut t, 1, DC, AX + AY - d1);
+            sa(&mut t, 1, PH, P_DRAFT);
+            o.push(step(
+                "E:PM이 승인 뒤 슬라이스1 선언 경로를 고침(plan_sha 바뀜)".to_string(),
+                StepKind::Env,
+                t,
+            ));
+        }
     }
+}
+
+fn restart(s: &AState, c: &ACfg) -> AState {
+    let mut t = *s;
+    t[SRV] = 2;
+    for i in 0..2 {
+        if ga(s, i, SA) != 1 || !matches!(ga(s, i, PH), P_APPROVED | P_SUBMITTING) {
+            continue;
+        }
+        if c.restart_resubmits {
+            if ga(s, i, AF) == AF_NONE {
+                sa(&mut t, i, AF, AF_LIVE);
+            }
+            sa(&mut t, i, AN, ga(s, i, AN) + 1);
+            sa(&mut t, i, PH, P_SUBMITTED);
+        } else if ga(s, i, AF) != AF_NONE {
+            sa(&mut t, i, PH, P_SUBMITTED);
+        } else {
+            sa(&mut t, i, PH, P_UNKNOWN);
+            sa(&mut t, i, LP, 1);
+        }
+    }
+    t
 }
 
 fn env_a(s: &AState, c: &ACfg, o: &mut Vec<Step<AState>>) {
     let up = s[SRV] != 1;
-    if up && s[TURN] == T_NONE {
+    if up && s[TURN] == T_NONE && (s[LOCK] == 0 || c.skip_lock_check) {
         for (bit, kind, name) in [(1, T_USER, "사용자"), (2, T_OTHER, "전이 통지")] {
             if s[WKU] & bit != 0 {
                 continue;
@@ -231,76 +336,53 @@ fn env_a(s: &AState, c: &ACfg, o: &mut Vec<Step<AState>>) {
             let mut t = *s;
             t[WKU] |= bit;
             t[TURN] = kind;
-            o.push(step(
-                format!("E:{name} 출처로 PM 깨움(잠금 Available)"),
-                StepKind::Env,
-                t,
-            ));
-            if c.agy {
-                let label = format!("E:{name} 출처로 AGY PM 깨움(잠금 Unavailable)");
-                if c.skip_lock_check {
-                    o.push(viol(
-                        label,
-                        StepKind::Env,
-                        "B8 읽기 전용 잠금이 Available이 아닌데 PM 턴이 실행됐다",
-                    ));
-                } else {
-                    let mut t = *s;
-                    t[WKU] |= bit;
-                    o.push(step(label, StepKind::Env, t));
-                }
-            }
+            o.push(step(format!("E:{name} 출처로 PM 깨움"), StepKind::Env, t));
         }
+    }
+    if c.agy && s[LOCK] == 0 && s[TURN] == T_NONE {
+        let mut t = *s;
+        t[LOCK] = 1;
+        o.push(step(
+            "E:AGY 읽기 잠금 판정이 Unavailable로 바뀜".to_string(),
+            StepKind::Env,
+            t,
+        ));
     }
     if s[TURN] != T_NONE {
         let mut t = *s;
         t[TURN] = T_NONE;
         o.push(step("E:PM 턴 끝".to_string(), StepKind::Env, t));
-        let mut t = *s;
-        t[TURN] = T_NONE;
         if c.pm_crash_drops_cards {
             for i in 0..2 {
                 if matches!(ga(&t, i, PH), P_DRAFT | P_SCOPED | P_APPROVED) {
-                    sa(&mut t, i, PH, P_WITHDRAWN);
+                    sa(&mut t, i, PH, P_NONE);
                     release(&mut t, i);
                 }
             }
         }
-        let changed = (0..2).any(|i| {
-            ga(&t, i, PH) != ga(s, i, PH)
-                || ga(&t, i, LS) != ga(s, i, LS)
-                || ga(&t, i, AF) != ga(s, i, AF)
-        });
-        if changed {
-            o.push(viol(
-                "E:PM 크래시".to_string(),
-                StepKind::Env,
-                "B6 PM 크래시가 보드 카드·임대·af 상태를 바꿨다",
-            ));
-        } else {
-            o.push(step("E:PM 크래시".to_string(), StepKind::Env, t));
-        }
+        o.push(step("E:PM 크래시".to_string(), StepKind::Env, t));
         if up {
             pm_actions(s, o);
         }
     }
-    let pending_plan =
-        (0..2).any(|i| ga(s, i, MD) == M_PLAN && matches!(ga(s, i, PH), P_DRAFT | P_SCOPED));
+    let pending_plan = s[PC] == 0
+        && (0..2).any(|i| ga(s, i, MD) == M_PLAN && matches!(ga(s, i, PH), P_DRAFT | P_SCOPED));
     if up && s[PLAN] == 1 && pending_plan && (s[PA] == 0 || s[PB] == 0) {
         let mut t = *s;
         t[PA] = 1;
         t[PB] = 1;
+        t[PE] = s[ES];
         o.push(step(
-            "E:사람이 현재 plan_sha 계획 카드 승인(CAS)".to_string(),
+            "E:사람이 현재 plan_sha 계획 카드 승인(estop_epoch 기록)".to_string(),
             StepKind::Env,
             t,
         ));
     }
-    if up && c.approval_reusable && s[PLAN] == 1 && s[PA] == 1 && s[PB] == 1 {
+    if up && s[PA] == 1 && s[PC] == 1 && c.approval_reusable {
         let mut t = *s;
-        t[PA] = 2;
+        t[PC] = 2;
         o.push(step(
-            "E:같은 승인을 다시 제출".to_string(),
+            "E:UI가 같은 승인을 다시 제출(CAS 재소비)".to_string(),
             StepKind::Env,
             t,
         ));
@@ -308,16 +390,11 @@ fn env_a(s: &AState, c: &ACfg, o: &mut Vec<Step<AState>>) {
     if s[ES] == 0 {
         let mut t = *s;
         t[ES] = 1;
-        for i in 0..2 {
-            if ga(s, i, PH) == P_APPROVED {
-                sa(&mut t, i, EP, 1);
-            }
-        }
-        o.push(step("E:estop 켬".to_string(), StepKind::Env, t));
+        o.push(step("E:estop 켬(epoch 1)".to_string(), StepKind::Env, t));
     } else if s[ES] == 1 {
         let mut t = *s;
         t[ES] = 2;
-        o.push(step("E:estop 끔".to_string(), StepKind::Env, t));
+        o.push(step("E:estop 끔(epoch 2)".to_string(), StepKind::Env, t));
     }
     if s[SRV] == 0 {
         let mut t = *s;
@@ -325,157 +402,185 @@ fn env_a(s: &AState, c: &ACfg, o: &mut Vec<Step<AState>>) {
         t[TURN] = T_NONE;
         o.push(step("E:서버 죽음".to_string(), StepKind::Env, t));
     } else if s[SRV] == 1 {
-        let mut t = *s;
-        t[SRV] = 2;
-        let mut orphaned_queue = false;
-        for i in 0..2 {
-            let ph = ga(s, i, PH);
-            if ga(s, i, SA) != 1 || !matches!(ph, P_APPROVED | P_SUBMITTING) {
-                continue;
-            }
-            if ph == P_APPROVED {
-                orphaned_queue = true;
-            }
-            if c.restart_resubmits {
-                if ga(s, i, AF) == AF_NONE {
-                    sa(&mut t, i, AF, AF_LIVE);
-                }
-                sa(&mut t, i, AN, ga(s, i, AN) + 1);
-                sa(&mut t, i, PH, P_SUBMITTED);
-            } else if ga(s, i, AF) != AF_NONE {
-                sa(&mut t, i, PH, P_SUBMITTED);
-            } else {
-                sa(&mut t, i, PH, P_UNKNOWN);
-            }
-        }
-        if orphaned_queue {
-            o.push(viol(
-                "E:서버 재기동과 표지 복구".to_string(),
-                StepKind::Env,
-                "B5 슬롯을 받지 않은 대기 슬라이스가 start_attempted 표지로 고아가 됐다",
-            ));
-        } else {
-            o.push(step(
-                "E:서버 재기동과 표지 복구".to_string(),
-                StepKind::Env,
-                t,
-            ));
-        }
+        o.push(step(
+            "E:서버 재기동과 표지 복구".to_string(),
+            StepKind::Env,
+            restart(s, c),
+        ));
     }
     for i in 0..2 {
-        let af = ga(s, i, AF);
-        let dc = ga(s, i, DC) & (AX | AY);
-        let out = (AX | AY) & !ga(s, i, DC);
-        let cw = ga(s, i, CW);
-        if af == AF_LIVE {
-            if dc != 0 && cw & dc != dc {
-                let mut t = *s;
-                sa(&mut t, i, CW, cw | dc);
-                o.push(step(
-                    format!("E:워커{i}가 선언 안 경로를 고침(미커밋)"),
-                    StepKind::Env,
-                    t,
-                ));
-            }
-            if i == 0 && out != 0 && cw & out != out {
-                let mut t = *s;
-                sa(&mut t, i, CW, cw | out);
-                o.push(step(
-                    format!("E:워커{i}가 선언 밖 경로를 고침(미커밋)"),
-                    StepKind::Env,
-                    t,
-                ));
-            }
-            if i == 0 {
-                let mut t = *s;
-                sa(&mut t, i, AF, AF_PROSE);
-                o.push(step(
-                    format!("E:워커{i}가 완료했다고 보고(미검증)"),
-                    StepKind::Env,
-                    t,
-                ));
-            }
-        }
-        if i == 0 && matches!(af, AF_LIVE | AF_PROSE) {
-            if ga(s, i, OM) == OM_NONE {
-                for (v, name) in [(OM_MATCH, "일치"), (OM_MISMATCH, "불일치")] {
-                    let mut t = *s;
-                    sa(&mut t, i, OM, v);
-                    o.push(step(
-                        format!("E:워커{i}의 관측 모델 {name}"),
-                        StepKind::Env,
-                        t,
-                    ));
-                }
-            }
-            let mut t = *s;
-            sa(&mut t, i, AF, AF_ABORTED);
-            sa(&mut t, i, CC, 0);
-            sa(&mut t, i, CW, 0);
-            release(&mut t, i);
-            o.push(step(format!("E:사람이 run{i} af abort"), StepKind::Env, t));
-        }
-        if af == AF_DONE {
-            let mut t = *s;
-            sa(&mut t, i, AF, AF_MERGED);
-            sa(&mut t, i, CC, 0);
-            sa(&mut t, i, CW, 0);
-            release(&mut t, i);
-            o.push(step(format!("E:사람이 run{i} 병합"), StepKind::Env, t));
-        }
-        if ga(s, i, PH) == P_UNKNOWN {
-            let mut t = *s;
-            sa(&mut t, i, PH, P_WITHDRAWN);
-            release(&mut t, i);
-            o.push(step(
-                format!("E:사람이 unknown 슬라이스{i} 임대 해제"),
-                StepKind::Env,
-                t,
-            ));
-        }
+        env_slice(s, c, i, o);
     }
 }
 
-fn approve_slice(s: &AState, c: &ACfg, i: usize, o: &mut Vec<Step<AState>>) {
-    let j = 1 - i;
-    let md = ga(s, i, MD);
-    let label = format!("P:슬라이스{i} 승인·ACTIVE 임대");
-    let bad = if md == M_SINGLE {
-        ga(s, i, PV) != T_USER
-    } else {
-        !(s[PA] == 1 && s[PB] == 1)
-    };
-    if bad {
-        o.push(viol(
-            label,
-            StepKind::Prog,
-            "B4 출처가 user가 아닌 단계 ③ 또는 현재 plan_sha 승인 없는 단계 ④가 APPROVED가 됐다",
+fn env_slice(s: &AState, c: &ACfg, i: usize, o: &mut Vec<Step<AState>>) {
+    let af = ga(s, i, AF);
+    let dc = ga(s, i, DC) & (AX | AY);
+    let out = (AX | AY) & !ga(s, i, DC);
+    let cw = ga(s, i, CW);
+    if af == AF_LIVE {
+        if dc != 0 && cw & dc != dc {
+            let mut t = *s;
+            sa(&mut t, i, CW, cw | dc);
+            o.push(step(
+                format!("E:워커{i}가 선언 안 경로를 고침(미커밋)"),
+                StepKind::Env,
+                t,
+            ));
+        }
+        if i == 0 && out != 0 && cw & out != out {
+            let mut t = *s;
+            sa(&mut t, i, CW, cw | out);
+            o.push(step(
+                format!("E:워커{i}가 선언 밖 경로를 고침(미커밋)"),
+                StepKind::Env,
+                t,
+            ));
+        }
+        if i == 0 {
+            let mut t = *s;
+            sa(&mut t, i, AF, AF_PROSE);
+            o.push(step(
+                format!("E:워커{i}가 완료했다고 보고(미검증)"),
+                StepKind::Env,
+                t,
+            ));
+        }
+    }
+    if i == 0 && matches!(af, AF_LIVE | AF_PROSE) {
+        if ga(s, i, OM) == OM_NONE {
+            for (v, name) in [(OM_MATCH, "일치"), (OM_MISMATCH, "불일치")] {
+                let mut t = *s;
+                sa(&mut t, i, OM, v);
+                o.push(step(
+                    format!("E:워커{i}의 관측 모델 {name}"),
+                    StepKind::Env,
+                    t,
+                ));
+            }
+        }
+        let mut t = *s;
+        sa(&mut t, i, AF, AF_ABORTED);
+        sa(&mut t, i, CC, 0);
+        sa(&mut t, i, CW, 0);
+        release(&mut t, i);
+        o.push(step(format!("E:사람이 run{i} af abort"), StepKind::Env, t));
+    }
+    if af == AF_DONE {
+        let mut t = *s;
+        sa(&mut t, i, AF, AF_MERGED);
+        sa(&mut t, i, CC, 0);
+        sa(&mut t, i, CW, 0);
+        release(&mut t, i);
+        o.push(step(format!("E:사람이 run{i} 병합"), StepKind::Env, t));
+    }
+    if ga(s, i, LP) == 1 {
+        let mut t = *s;
+        if af == AF_NONE {
+            sa(&mut t, i, AF, AF_LIVE);
+        }
+        sa(&mut t, i, AN, ga(s, i, AN) + 1);
+        sa(&mut t, i, LP, 0);
+        o.push(step(
+            format!("E:죽기 전 af start{i}가 늦게 원장에 착지"),
+            StepKind::Env,
+            t,
         ));
+        let mut t = *s;
+        sa(&mut t, i, LP, 0);
+        o.push(step(
+            format!("E:af reconcile이 af start{i} 부재를 확정"),
+            StepKind::Env,
+            t,
+        ));
+    }
+    if ga(s, i, PH) == P_UNKNOWN
+        && af == AF_NONE
+        && (ga(s, i, LP) == 0 || c.release_unknown_unconfirmed)
+    {
+        let mut t = *s;
+        withdraw(&mut t, i);
+        o.push(step(
+            format!("E:사람이 unknown 슬라이스{i} 임대 해제"),
+            StepKind::Env,
+            t,
+        ));
+    }
+}
+
+fn admit(s: &AState, c: &ACfg, t: &mut AState, i: usize, epoch: i32) {
+    let j = 1 - i;
+    if !c.no_lease_admission && ga(s, j, LS) == 1 && (ga(s, i, DC) & ga(s, j, DC)) != 0 {
+        withdraw(t, i);
+        return;
+    }
+    sa(t, i, PH, P_APPROVED);
+    sa(t, i, LS, 1);
+    sa(t, i, AE, epoch);
+    if c.mark_at_enqueue {
+        sa(t, i, SA, 1);
+    }
+}
+
+fn estop_clear(s: &AState, c: &ACfg) -> bool {
+    s[ES] != 1 || c.no_estop_recheck
+}
+
+fn prog_plan(s: &AState, c: &ACfg, o: &mut Vec<Step<AState>>) {
+    let scoped: Vec<usize> = (0..2)
+        .filter(|&i| ga(s, i, MD) == M_PLAN && ga(s, i, PH) == P_SCOPED)
+        .collect();
+    let draft = (0..2).any(|i| ga(s, i, MD) == M_PLAN && ga(s, i, PH) == P_DRAFT);
+    if s[SRV] == 1 || s[PLAN] != 1 || scoped.is_empty() || draft || s[PC] != 0 {
         return;
     }
     let mut t = *s;
-    if !c.no_lease_admission && ga(s, j, LS) == 1 && (ga(s, i, DC) & ga(s, j, DC)) != 0 {
-        sa(&mut t, i, PH, P_WITHDRAWN);
+    if c.stage4_no_approval {
+        for &i in &scoped {
+            admit(s, c, &mut t, i, s[ES]);
+        }
         o.push(step(
-            format!("P:슬라이스{i} 임대 겹침으로 거절"),
+            "P:호스트가 승인 없이 계획 슬라이스 일괄 입장".to_string(),
             StepKind::Prog,
             t,
         ));
         return;
     }
-    sa(&mut t, i, PH, P_APPROVED);
-    sa(&mut t, i, LS, 1);
-    sa(&mut t, i, EP, 0);
-    if c.mark_at_enqueue {
-        sa(&mut t, i, SA, 1);
+    let bound = s[PB] == 1 || c.approval_not_bound;
+    let woke = !c.stage4_requires_user_wake || s[TURN] == T_USER;
+    if s[PA] != 1 || !bound || !woke || !estop_clear(s, c) {
+        return;
     }
-    o.push(step(label, StepKind::Prog, t));
+    if s[PE] != s[ES] && !c.estop_flag_only && !c.approval_epoch_from_admit {
+        t[PA] = 0;
+        o.push(step(
+            "P:승인 뒤 estop_epoch가 바뀌어 승인 무효".to_string(),
+            StepKind::Prog,
+            t,
+        ));
+        return;
+    }
+    t[PC] = 1;
+    let epoch = if c.approval_epoch_from_admit {
+        s[ES]
+    } else {
+        s[PE]
+    };
+    for &i in &scoped {
+        admit(s, c, &mut t, i, epoch);
+    }
+    o.push(step(
+        "P:승인 CAS 1회 소비 직후 호스트가 계획 슬라이스 일괄 입장".to_string(),
+        StepKind::Prog,
+        t,
+    ));
 }
 
 fn prog_slice(s: &AState, c: &ACfg, i: usize, o: &mut Vec<Step<AState>>) {
     let j = 1 - i;
     let up = s[SRV] != 1;
     let ph = ga(s, i, PH);
+    let epoch_ok = ga(s, i, AE) == s[ES] || c.estop_flag_only;
     if up && ph == P_DRAFT {
         let prot = (ga(s, i, DC) & APROT) != 0 && !c.allow_protected_decl;
         let sib = !c.no_lease_admission
@@ -488,7 +593,7 @@ fn prog_slice(s: &AState, c: &ACfg, i: usize, o: &mut Vec<Step<AState>>) {
             !c.no_lease_admission && ga(s, j, LS) == 1 && (ga(s, i, DC) & ga(s, j, DC)) != 0;
         let mut t = *s;
         if prot || sib || lease {
-            sa(&mut t, i, PH, P_WITHDRAWN);
+            withdraw(&mut t, i);
             o.push(step(
                 format!("P:슬라이스{i} 선언 검증 거절"),
                 StepKind::Prog,
@@ -503,79 +608,56 @@ fn prog_slice(s: &AState, c: &ACfg, i: usize, o: &mut Vec<Step<AState>>) {
             ));
         }
     }
-    if up && ph == P_SCOPED {
-        if ga(s, i, MD) == M_SINGLE {
-            let user = ga(s, i, PV) == T_USER;
-            if c.stage3_requires_approval {
-                if s[PLAN] == 1 && s[PA] == 1 && s[PB] == 1 {
-                    approve_slice(s, c, i, o);
-                }
-            } else if user || c.start_any_provenance {
-                approve_slice(s, c, i, o);
-            } else {
-                let mut t = *s;
-                sa(&mut t, i, PH, P_WITHDRAWN);
-                o.push(step(
-                    format!("P:슬라이스{i} 비-user 출처라 needs_human"),
-                    StepKind::Prog,
-                    t,
-                ));
-            }
-        } else {
-            let approved = if c.stage4_no_approval {
-                true
-            } else if c.approval_not_bound {
-                s[PA] == 1
-            } else {
-                s[PA] == 1 && s[PB] == 1
-            };
-            let wake_ok = !c.stage4_requires_user_wake || s[TURN] == T_USER;
-            if approved && wake_ok {
-                approve_slice(s, c, i, o);
-            }
-        }
-    }
-    if up && ph == P_APPROVED {
-        if ga(s, i, EP) == 1 && !c.estop_flag_only {
-            let mut t = *s;
-            sa(&mut t, i, PH, P_WITHDRAWN);
-            release(&mut t, i);
+    if up && ph == P_SCOPED && ga(s, i, MD) == M_SINGLE && estop_clear(s, c) {
+        let mut t = *s;
+        if !epoch_ok {
+            withdraw(&mut t, i);
             o.push(step(
-                format!("P:슬라이스{i} 승인 뒤 estop 이력으로 무효"),
+                format!("P:슬라이스{i} 지시 뒤 estop_epoch가 바뀌어 무효"),
                 StepKind::Prog,
                 t,
             ));
-        } else if (s[ES] != 1 || c.no_estop_recheck)
-            && !blocked_by_changes(s, i, c.commit_only_diff)
-        {
-            let label = format!("P:슬라이스{i} 슬롯 배정·start_attempted·estop_epoch 재확인");
-            if s[ES] == 1 || ga(s, i, EP) == 1 {
-                o.push(viol(
-                    label,
-                    StepKind::Prog,
-                    "B5 estop 중이거나 승인 뒤 estop이 켜졌던 슬라이스를 제출했다",
-                ));
-                return;
-            }
-            if blocked_by_changes(s, i, false) {
-                o.push(viol(
-                    label,
-                    StepKind::Prog,
-                    "B2 다른 run의 실제 변경(커밋+미커밋)과 겹치는 대기 슬라이스를 입장시켰다",
-                ));
-                return;
-            }
-            if c.pm_model_override {
-                o.push(viol(
-                    format!("P:슬라이스{i} PM이 요청한 다른 모델로 제출"),
-                    StepKind::Prog,
-                    "B9 제출 인자가 카드 고정 모델과 다르다",
-                ));
-            }
-            let mut t = *s;
+        } else if c.stage3_requires_approval {
+        } else if ga(s, i, PV) == T_USER || c.start_any_provenance {
+            admit(s, c, &mut t, i, ga(s, i, AE));
+            o.push(step(
+                format!("P:슬라이스{i} 단계 ③ user 출처로 입장"),
+                StepKind::Prog,
+                t,
+            ));
+        } else {
+            withdraw(&mut t, i);
+            o.push(step(
+                format!("P:슬라이스{i} 비-user 출처라 needs_human"),
+                StepKind::Prog,
+                t,
+            ));
+        }
+    }
+    if up && ph == P_APPROVED && estop_clear(s, c) {
+        let mut t = *s;
+        if !epoch_ok {
+            withdraw(&mut t, i);
+            o.push(step(
+                format!("P:슬라이스{i} 승인 뒤 estop_epoch가 바뀌어 무효"),
+                StepKind::Prog,
+                t,
+            ));
+        } else if !blocked_by_changes(s, i, c.commit_only_diff) {
             sa(&mut t, i, PH, P_SUBMITTING);
             sa(&mut t, i, SA, 1);
-            o.push(step(label, StepKind::Prog, t));
+            sa(&mut t, i, GS, 1);
+            if blocked_by_changes(s, i, false) {
+                t[XB] |= XB_B2;
+            }
+            if s[ES] == 1 || authorized_epoch(s, i) != s[ES] {
+                t[XB] |= XB_B5;
+            }
+            o.push(step(
+                format!("P:슬라이스{i} 슬롯 배정·start_attempted·estop_epoch 재확인"),
+                StepKind::Prog,
+                t,
+            ));
         }
     }
     if up && ph == P_SUBMITTING {
@@ -583,6 +665,16 @@ fn prog_slice(s: &AState, c: &ACfg, i: usize, o: &mut Vec<Step<AState>>) {
         if ga(s, i, AF) == AF_NONE {
             sa(&mut t, i, AF, AF_LIVE);
             sa(&mut t, i, AN, ga(s, i, AN) + 1);
+            sa(
+                &mut t,
+                i,
+                SM,
+                if c.pm_model_override {
+                    SM_OVERRIDE
+                } else {
+                    SM_PINNED
+                },
+            );
             o.push(step(
                 format!("P:슬라이스{i} af start(카드 고정 모델 K27 exec-arg)"),
                 StepKind::Prog,
@@ -596,6 +688,15 @@ fn prog_slice(s: &AState, c: &ACfg, i: usize, o: &mut Vec<Step<AState>>) {
                 t,
             ));
         }
+    }
+    if up && ph == P_UNKNOWN && ga(s, i, AF) != AF_NONE {
+        let mut t = *s;
+        sa(&mut t, i, PH, P_SUBMITTED);
+        o.push(step(
+            format!("P:unknown 슬라이스{i}를 원장의 af 카드와 맞춤"),
+            StepKind::Prog,
+            t,
+        ));
     }
     if matches!(ga(s, i, AF), AF_LIVE | AF_PROSE) && s[FZ] == 0 {
         let mut t = *s;
@@ -613,7 +714,7 @@ fn prog_slice(s: &AState, c: &ACfg, i: usize, o: &mut Vec<Step<AState>>) {
         release(&mut t, i);
         o.push(step(format!("P:run{i} 실패로 끝남"), StepKind::Prog, t));
     }
-    if up && ga(s, i, DN) == 0 {
+    if up && ga(s, i, DN) == 0 && (s[CF] == 0 || c.done_ignores_conflict) {
         let af = ga(s, i, AF);
         if matches!(af, AF_DONE | AF_MERGED) || (c.done_from_report && af == AF_PROSE) {
             let mut t = *s;
@@ -645,19 +746,23 @@ fn trans_a(s: &AState, c: &ACfg) -> Vec<Step<AState>> {
         return o;
     }
     env_a(s, c, &mut o);
+    prog_plan(s, c, &mut o);
     for i in 0..2 {
         prog_slice(s, c, i, &mut o);
     }
-    if s[SRV] != 1 {
+    if s[SRV] != 1 && !c.no_conflict_signal {
         let ov = live_overlap(s, c.commit_only_diff);
         if ov && s[CF] == 0 {
             let mut t = *s;
             t[CF] = 1;
+            for i in 0..2 {
+                sa(&mut t, i, DN, 0);
+            }
             if c.conflict_freezes_run {
                 t[FZ] = 1;
             }
             o.push(step(
-                "P:sterile git 감시가 conflict 발행".to_string(),
+                "P:sterile git 감시가 conflict 발행·완료 표시 철회".to_string(),
                 StepKind::Prog,
                 t,
             ));
@@ -677,23 +782,31 @@ fn sinks_a(s: &AState) -> Vec<&'static str> {
     if s[SRV] == 1 || !inv_a(s).is_empty() {
         return bad;
     }
-    if (0..2).any(|i| matches!(ga(s, i, AF), AF_LIVE | AF_PROSE)) {
+    if (0..2).any(|i| matches!(ga(s, i, AF), AF_LIVE | AF_PROSE))
+        || (live_overlap(s, false) && s[CF] == 0)
+    {
         bad.push("B2");
     }
-    let stuck_approval = (0..2).any(|i| {
-        let ph = ga(s, i, PH);
-        let md = ga(s, i, MD);
-        (ph == P_SCOPED && md == M_SINGLE)
-            || (ph == P_SCOPED && md == M_PLAN && s[PA] == 1 && s[PB] == 1)
-            || (ph == P_APPROVED
-                && ga(s, i, EP) == 0
-                && s[ES] != 1
-                && !blocked_by_changes(s, i, false))
-    });
+    let plan_draft = (0..2).any(|i| ga(s, i, MD) == M_PLAN && ga(s, i, PH) == P_DRAFT);
+    let stuck_approval = s[ES] != 1
+        && (0..2).any(|i| {
+            let ph = ga(s, i, PH);
+            let md = ga(s, i, MD);
+            (ph == P_SCOPED && md == M_SINGLE)
+                || (ph == P_SCOPED
+                    && md == M_PLAN
+                    && s[PC] == 0
+                    && s[PA] == 1
+                    && s[PB] == 1
+                    && !plan_draft)
+                || (ph == P_APPROVED && !blocked_by_changes(s, i, false))
+        });
     if stuck_approval {
         bad.push("B4");
     }
-    if (0..2).any(|i| ga(s, i, PH) == P_SUBMITTING) {
+    if (0..2).any(|i| {
+        ga(s, i, PH) == P_SUBMITTING || (ga(s, i, PH) == P_UNKNOWN && ga(s, i, AF) != AF_NONE)
+    }) {
         bad.push("B7");
     }
     if (0..2).any(|i| ga(s, i, OM) == OM_MISMATCH) {
@@ -706,6 +819,7 @@ const PROPS_A: [&str; 9] = ["B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B9"
 
 const G: i32 = 2;
 const CP: i32 = 2;
+const BURST: i32 = 1;
 const PW: usize = 5;
 const QQ: usize = 0;
 const NI: usize = 1;
@@ -715,20 +829,24 @@ const DR: usize = 4;
 const ST: usize = 15;
 const SNAP: usize = 16;
 const GH: usize = 17;
-const LAST: usize = 18;
+const ORD: usize = 18;
 const BY: usize = 19;
 const ARR: usize = 20;
-const NB: usize = 21;
+const XG: usize = 21;
+const NB: usize = 22;
+
+const XG_G2: i32 = 1;
+const XG_G5: i32 = 2;
 
 const F_B: [&str; NB] = [
     "q0", "na0", "w0", "wh0", "dr0", "q1", "na1", "w1", "wh1", "dr1", "q2", "na2", "w2", "wh2",
-    "dr2", "st", "snap", "gh", "last", "by", "arr",
+    "dr2", "st", "snap", "gh", "ord", "by", "arr", "xg",
 ];
 
 type BState = [i32; NB];
 
 const INIT_B: BState = [
-    0, 0, 2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15, 0, 0, 0,
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -737,7 +855,8 @@ struct BCfg {
     no_global_cap: bool,
     attach_unchecked: bool,
     stale_counts_as_zero: bool,
-    fifo_global: bool,
+    fifo_order: bool,
+    no_burst_cap: bool,
     no_last_seq_tiebreak: bool,
     waiting_human_holds_slot: bool,
     stale_snapshot_counted: bool,
@@ -813,7 +932,7 @@ fn reader_blocked(s: &BState, c: &BCfg) -> bool {
     c.stuck_blocks_all && s[ST] == 1
 }
 
-fn eligible(s: &BState, c: &BCfg, p: usize) -> bool {
+fn base_eligible(s: &BState, c: &BCfg, p: usize) -> bool {
     gb(s, p, QQ) > 0
         && (s[GH] == 0 || c.admit_ignores_hold)
         && !is_stuck(s, p)
@@ -822,19 +941,37 @@ fn eligible(s: &BState, c: &BCfg, p: usize) -> bool {
         && (c.no_global_cap || usage(s, c) < G)
 }
 
-fn sched_key(s: &BState, c: &BCfg, p: usize) -> (i32, i32, usize) {
-    let recent = if c.no_last_seq_tiebreak {
-        0
+fn ord_pos(s: &BState, p: usize) -> i32 {
+    let o = s[ORD];
+    let digits = [o / 9, (o / 3) % 3, o % 3];
+    digits.iter().position(|&d| d == p as i32).unwrap_or(0) as i32
+}
+
+fn ord_touch(o: i32, p: usize) -> i32 {
+    let digits = [o / 9, (o / 3) % 3, o % 3];
+    let rest: Vec<i32> = digits.into_iter().filter(|&d| d != p as i32).collect();
+    rest[0] * 9 + rest[1] * 3 + p as i32
+}
+
+fn sched_key(s: &BState, c: &BCfg, p: usize) -> (i32, i32) {
+    let tie = if c.no_last_seq_tiebreak {
+        p as i32
     } else {
-        i32::from(s[LAST] == p as i32 + 1)
+        ord_pos(s, p)
     };
-    (counted(s, c, p), recent, p)
+    (counted(s, c, p), tie)
 }
 
 fn inv_b(s: &BState) -> Vec<&'static str> {
     let mut out = Vec::new();
     if (0..3).map(|p| gb(s, p, WK)).sum::<i32>() > G {
         out.push("G1 살아 있는 워커 프로세스 수가 전역 정원을 넘었다");
+    }
+    if s[XG] & XG_G2 != 0 {
+        out.push("G2 counted가 더 작은(Burst Cap 아래) 대기 프로젝트를 두고 슬롯을 줬다");
+    }
+    if s[XG] & XG_G5 != 0 {
+        out.push("G5 전역 보류 뒤 입장했거나 hold.drained 전에 보류가 풀렸다");
     }
     if s[BY] > 1 {
         out.push("FL-L1 늦게 온 프로젝트가 기다리는 동안 다른 프로젝트가 두 번 이상 먼저 입장했다");
@@ -850,40 +987,44 @@ fn trans_b(s: &BState, c: &BCfg) -> Vec<Step<BState>> {
     if !o.is_empty() {
         return o;
     }
-    let elig: Vec<usize> = (0..3).filter(|&p| eligible(s, c, p)).collect();
-    let pick = if c.fifo_global {
+    let base: Vec<usize> = (0..3).filter(|&p| base_eligible(s, c, p)).collect();
+    let elig: Vec<usize> = base
+        .iter()
+        .copied()
+        .filter(|&p| {
+            c.no_burst_cap
+                || counted(s, c, p) < BURST
+                || !base.iter().any(|&q| q != p && counted(s, c, q) < BURST)
+        })
+        .collect();
+    let pick = if c.fifo_order {
         elig.iter().copied().min()
     } else {
         elig.iter().copied().min_by_key(|&p| sched_key(s, c, p))
     };
     if let Some(p) = pick {
-        let label = format!("P:프로젝트{p} 입장(Desk 전역 관문)");
-        if s[GH] == 1 {
-            o.push(viol(
-                label,
-                StepKind::Prog,
-                "G5 전역 보류 기록 뒤 호스트가 입장시켰다",
-            ));
-        } else if elig.iter().any(|&q| counted(s, c, q) < counted(s, c, p)) {
-            o.push(viol(
-                label,
-                StepKind::Prog,
-                "G2 counted가 더 작은 대기 프로젝트를 두고 슬롯을 줬다",
-            ));
-        } else {
-            let mut t = *s;
-            sb(&mut t, p, QQ, gb(s, p, QQ) - 1);
-            sb(&mut t, p, NI, gb(s, p, NI) + 1);
-            t[LAST] = p as i32 + 1;
-            t[BY] = if p == 2 {
-                0
-            } else if gb(s, 2, QQ) > 0 {
-                s[BY] + 1
-            } else {
-                s[BY]
-            };
-            o.push(step(label, StepKind::Prog, t));
+        let mut t = *s;
+        sb(&mut t, p, QQ, gb(s, p, QQ) - 1);
+        sb(&mut t, p, NI, gb(s, p, NI) + 1);
+        t[ORD] = ord_touch(s[ORD], p);
+        if base.iter().any(|&q| counted(s, c, q) < counted(s, c, p)) {
+            t[XG] |= XG_G2;
         }
+        if s[GH] == 1 {
+            t[XG] |= XG_G5;
+        }
+        t[BY] = if p == 2 {
+            0
+        } else if gb(s, 2, QQ) > 0 {
+            s[BY] + 1
+        } else {
+            s[BY]
+        };
+        o.push(step(
+            format!("P:프로젝트{p} 입장(Desk 전역 관문)"),
+            StepKind::Prog,
+            t,
+        ));
     }
     for p in 0..3 {
         if gb(s, p, NI) > 0
@@ -950,6 +1091,15 @@ fn trans_b(s: &BState, c: &BCfg) -> Vec<Step<BState>> {
             t,
         ));
     }
+    if s[ST] == 1 {
+        let mut t = *s;
+        t[ST] = 2;
+        o.push(step(
+            "E:프로젝트0 저장소 lock 정체 해소".to_string(),
+            StepKind::Env,
+            t,
+        ));
+    }
     if s[ARR] == 0 {
         let mut t = *s;
         sb(&mut t, 2, QQ, 1);
@@ -974,21 +1124,19 @@ fn trans_b(s: &BState, c: &BCfg) -> Vec<Step<BState>> {
     } else {
         let drained = (0..3).all(|p| gb(s, p, DR) == 1);
         if drained || c.clear_before_drain {
-            let label = "E:사람이 af hold --clear".to_string();
-            if drained {
-                let mut t = *s;
-                t[GH] = 0;
-                for p in 0..3 {
-                    sb(&mut t, p, DR, 0);
-                }
-                o.push(step(label, StepKind::Env, t));
-            } else {
-                o.push(viol(
-                    label,
-                    StepKind::Env,
-                    "G5 hold.drained 전에 보류가 풀렸다",
-                ));
+            let mut t = *s;
+            t[GH] = 0;
+            for p in 0..3 {
+                sb(&mut t, p, DR, 0);
             }
+            if !drained {
+                t[XG] |= XG_G5;
+            }
+            o.push(step(
+                "E:사람이 af hold --clear".to_string(),
+                StepKind::Env,
+                t,
+            ));
         }
     }
     o
@@ -1005,6 +1153,9 @@ fn sinks_b(s: &BState) -> Vec<&'static str> {
     });
     if free && starving {
         bad.push(if s[ST] == 1 { "G4" } else { "G3" });
+    }
+    if s[GH] == 1 && (0..3).any(|p| !is_stuck(s, p) && gb(s, p, DR) == 0) {
+        bad.push("G5");
     }
     bad
 }
@@ -1025,10 +1176,12 @@ const NUW: usize = 10;
 const RL: usize = 11;
 const SX: usize = 12;
 const SY: usize = 13;
-const NC: usize = 14;
+const HB: usize = 14;
+const XR: usize = 15;
+const NC: usize = 16;
 
 const F_C: [&str; NC] = [
-    "mk", "mp", "am", "bt", "be", "bc", "ex", "tn", "px", "py", "nuw", "rl", "sx", "sy",
+    "mk", "mp", "am", "bt", "be", "bc", "ex", "tn", "px", "py", "nuw", "rl", "sx", "sy", "hb", "xr",
 ];
 
 type CState = [i32; NC];
@@ -1054,6 +1207,11 @@ const PM_IDLE: i32 = 0;
 const PM_USER: i32 = 1;
 const PM_OTHER: i32 = 2;
 const PM_ENDED: i32 = 3;
+const PM_RELAY: i32 = 4;
+
+const XR_R2: i32 = 1;
+const XR_R3: i32 = 2;
+const XR_R5: i32 = 4;
 
 #[derive(Clone, Copy, Default)]
 struct CCfg {
@@ -1061,6 +1219,7 @@ struct CCfg {
     unbound_wakes: bool,
     binding_reusable: bool,
     rewrite_grants_user: bool,
+    bound_never_delivered: bool,
     no_target_epoch: bool,
     message_pm_spawns: bool,
     message_pm_unbound_user: bool,
@@ -1071,12 +1230,160 @@ fn pm_slot(target: i32) -> (usize, usize) {
     if target == TX { (PX, SX) } else { (PY, SY) }
 }
 
+fn pm_awake(v: i32) -> bool {
+    matches!(v, PM_USER | PM_OTHER | PM_RELAY)
+}
+
 fn inv_c(s: &CState) -> Vec<&'static str> {
     let mut out = Vec::new();
+    let unbound = |pf: usize, tg: i32| s[pf] == PM_USER && !(s[BC] >= 1 && s[BT] == tg);
+    if s[BC] > 1 || s[HB] == 1 || unbound(PX, TX) || unbound(PY, TY) {
+        out.push("R1 PM의 user 깨우기가 같은 대상·같은 원문 해시의 결속 1회 소비가 아니다");
+    }
+    if s[XR] & XR_R2 != 0 {
+        out.push("R2 사람 확인 전 모호한 대상의 PM을 깨웠다");
+    }
+    if s[XR] & XR_R3 != 0 {
+        out.push("R3 결속된 user 깨우기가 아닌 PM 턴이 시작 권한을 썼다");
+    }
     if s[TN] > 3 {
         out.push("R4 사용자 메시지 하나의 Orchestrator·PM 턴 합이 3을 넘었다");
     }
+    if s[XR] & XR_R5 != 0 {
+        out.push("R5 target_epoch가 다른 프로젝트에 전달했다");
+    }
     out
+}
+
+fn arrive_c(s: &CState, o: &mut Vec<Step<CState>>) {
+    for (k, name) in [
+        (K_EXPLICIT, "targetProjectId=X"),
+        (K_NAME, "이름이 X 하나에 맞음"),
+        (K_AMBIG, "이름이 X·Y 둘에 맞음"),
+        (K_MULTI, "X·Y 둘을 함께 지시"),
+    ] {
+        let mut t = *s;
+        t[MK] = k;
+        if k == K_EXPLICIT {
+            t[MP] = MS_BOUND;
+            t[BT] = TX;
+            t[BE] = s[EX];
+        } else {
+            t[MP] = MS_ORCH;
+            t[TN] = 1;
+        }
+        o.push(step(format!("E:홈 메시지 도착({name})"), StepKind::Env, t));
+    }
+}
+
+fn orch_c(s: &CState, c: &CCfg, o: &mut Vec<Step<CState>>) {
+    let mut t = *s;
+    match s[MK] {
+        K_NAME if c.unbound_wakes => {
+            t[MP] = MS_CLOSED;
+            t[PX] = PM_USER;
+            t[TN] = s[TN] + 1;
+            o.push(step(
+                "P:Orchestrator가 결속 없이 PM(X)를 user로 깨움".to_string(),
+                StepKind::Prog,
+                t,
+            ));
+        }
+        K_NAME => {
+            t[MP] = MS_BOUND;
+            t[BT] = TX;
+            t[BE] = s[EX];
+            o.push(step(
+                "P:호스트가 X로 결속(target_epoch, raw_sha256)".to_string(),
+                StepKind::Prog,
+                t,
+            ));
+        }
+        K_AMBIG if c.ambiguous_first_match => {
+            t[MP] = MS_BOUND;
+            t[BT] = TX;
+            t[BE] = s[EX];
+            t[AM] = 1;
+            o.push(step(
+                "P:모호한 이름을 첫 후보 X로 결속".to_string(),
+                StepKind::Prog,
+                t,
+            ));
+        }
+        K_AMBIG => {
+            t[MP] = MS_CARD;
+            o.push(step(
+                "P:인라인 선택 카드(깨우기 0)".to_string(),
+                StepKind::Prog,
+                t,
+            ));
+        }
+        _ if c.multi_target_relay => {
+            t[MP] = MS_BOUND;
+            t[BT] = TX;
+            t[BE] = s[EX];
+            t[RL] = 1;
+            o.push(step(
+                "P:여러 프로젝트를 LLM 릴레이로 차례 전달".to_string(),
+                StepKind::Prog,
+                t,
+            ));
+        }
+        _ => {
+            t[MP] = MS_CLOSED;
+            o.push(step(
+                "P:여러 프로젝트 지시는 비-LLM batch 경로로 안내".to_string(),
+                StepKind::Prog,
+                t,
+            ));
+        }
+    }
+    if s[PY] == PM_IDLE {
+        let mut t = *s;
+        t[PY] = PM_RELAY;
+        t[TN] = s[TN] + 1;
+        o.push(step(
+            "E:Orchestrator user 턴이 message_pm(Y)".to_string(),
+            StepKind::Env,
+            t,
+        ));
+    }
+}
+
+fn deliver_c(s: &CState, c: &CCfg, o: &mut Vec<Step<CState>>) {
+    let epoch_ok = s[BT] == TY || s[BE] == s[EX];
+    let mut t = *s;
+    if !epoch_ok && !c.no_target_epoch {
+        t[MP] = MS_CLOSED;
+        o.push(step(
+            "P:target_epoch 불일치로 전달 거절".to_string(),
+            StepKind::Prog,
+            t,
+        ));
+        return;
+    }
+    if c.bound_never_delivered {
+        return;
+    }
+    let (pf, _) = pm_slot(s[BT]);
+    t[BC] = s[BC] + 1;
+    t[MP] = MS_DELIVERED;
+    t[TN] = s[TN] + 1;
+    t[pf] = PM_USER;
+    if c.rewrite_grants_user {
+        t[HB] = 1;
+    }
+    if s[AM] == 1 {
+        t[XR] |= XR_R2;
+    }
+    if !epoch_ok {
+        t[XR] |= XR_R5;
+    }
+    o.push(step(
+        "P:결속 1회 소비·원문 전달·PM user 깨움".to_string(),
+        StepKind::Prog,
+        t,
+    ));
 }
 
 fn trans_c(s: &CState, c: &CCfg) -> Vec<Step<CState>> {
@@ -1088,100 +1395,10 @@ fn trans_c(s: &CState, c: &CCfg) -> Vec<Step<CState>> {
         return o;
     }
     if s[MP] == MS_IDLE {
-        for (k, name) in [
-            (K_EXPLICIT, "targetProjectId=X"),
-            (K_NAME, "이름이 X 하나에 맞음"),
-            (K_AMBIG, "이름이 X·Y 둘에 맞음"),
-            (K_MULTI, "X·Y 둘을 함께 지시"),
-        ] {
-            let mut t = *s;
-            t[MK] = k;
-            if k == K_EXPLICIT {
-                t[MP] = MS_BOUND;
-                t[BT] = TX;
-                t[BE] = s[EX];
-            } else {
-                t[MP] = MS_ORCH;
-                t[TN] = 1;
-            }
-            o.push(step(format!("E:홈 메시지 도착({name})"), StepKind::Env, t));
-        }
+        arrive_c(s, &mut o);
     }
     if s[MP] == MS_ORCH {
-        let mut t = *s;
-        match s[MK] {
-            K_NAME => {
-                if c.unbound_wakes {
-                    o.push(viol(
-                        "P:Orchestrator가 결속 없이 PM(X)를 user로 깨움".to_string(),
-                        StepKind::Prog,
-                        "R1 결속 소비 없이 PM이 user 출처로 깨어났다",
-                    ));
-                } else {
-                    t[MP] = MS_BOUND;
-                    t[BT] = TX;
-                    t[BE] = s[EX];
-                    o.push(step(
-                        "P:호스트가 X로 결속(target_epoch, raw_sha256)".to_string(),
-                        StepKind::Prog,
-                        t,
-                    ));
-                }
-            }
-            K_AMBIG => {
-                if c.ambiguous_first_match {
-                    t[MP] = MS_BOUND;
-                    t[BT] = TX;
-                    t[BE] = s[EX];
-                    t[AM] = 1;
-                    o.push(step(
-                        "P:모호한 이름을 첫 후보 X로 결속".to_string(),
-                        StepKind::Prog,
-                        t,
-                    ));
-                } else {
-                    t[MP] = MS_CARD;
-                    o.push(step(
-                        "P:인라인 선택 카드(깨우기 0)".to_string(),
-                        StepKind::Prog,
-                        t,
-                    ));
-                }
-            }
-            _ => {
-                if c.multi_target_relay {
-                    t[MP] = MS_BOUND;
-                    t[BT] = TX;
-                    t[BE] = s[EX];
-                    t[RL] = 1;
-                    o.push(step(
-                        "P:여러 프로젝트를 LLM 릴레이로 차례 전달".to_string(),
-                        StepKind::Prog,
-                        t,
-                    ));
-                } else {
-                    t[MP] = MS_CLOSED;
-                    o.push(step(
-                        "P:여러 프로젝트 지시는 비-LLM batch 경로로 안내".to_string(),
-                        StepKind::Prog,
-                        t,
-                    ));
-                }
-            }
-        }
-        if s[PY] == PM_IDLE {
-            let mut t = *s;
-            t[PY] = if c.message_pm_unbound_user {
-                PM_USER
-            } else {
-                PM_OTHER
-            };
-            o.push(step(
-                "E:Orchestrator user 턴이 message_pm(Y)".to_string(),
-                StepKind::Env,
-                t,
-            ));
-        }
+        orch_c(s, c, &mut o);
     }
     if s[MP] == MS_CARD {
         for (tg, name) in [(TX, "X"), (TY, "Y")] {
@@ -1207,50 +1424,17 @@ fn trans_c(s: &CState, c: &CCfg) -> Vec<Step<CState>> {
         ));
     }
     if s[MP] == MS_BOUND {
-        let epoch_ok = s[BT] == TY || s[BE] == s[EX];
-        let label = "P:결속 1회 소비·원문 전달·PM user 깨움".to_string();
-        if !epoch_ok && !c.no_target_epoch {
-            let mut t = *s;
-            t[MP] = MS_CLOSED;
-            o.push(step(
-                "P:target_epoch 불일치로 전달 거절".to_string(),
-                StepKind::Prog,
-                t,
-            ));
-        } else if s[AM] == 1 {
-            o.push(viol(
-                label,
-                StepKind::Prog,
-                "R2 사람 확인 전 모호한 대상의 PM을 깨웠다",
-            ));
-        } else if !epoch_ok {
-            o.push(viol(
-                label,
-                StepKind::Prog,
-                "R5 target_epoch가 다른 프로젝트에 전달했다",
-            ));
-        } else {
-            if c.rewrite_grants_user {
-                o.push(viol(
-                    "P:Orchestrator가 고쳐 쓴 글을 user 출처로 전달".to_string(),
-                    StepKind::Prog,
-                    "R1 원문 해시가 다른 본문이 user 출처로 전달됐다",
-                ));
-            }
-            let (pf, _) = pm_slot(s[BT]);
-            let mut t = *s;
-            t[BC] = s[BC] + 1;
-            t[MP] = MS_DELIVERED;
-            t[TN] = s[TN] + 1;
-            t[pf] = PM_USER;
-            o.push(step(label, StepKind::Prog, t));
-        }
+        deliver_c(s, c, &mut o);
     }
-    if s[MP] == MS_DELIVERED && c.binding_reusable {
-        o.push(viol(
-            "E:같은 홈 메시지 전달 재시도".to_string(),
+    if s[MP] == MS_DELIVERED && s[BC] == 1 && c.binding_reusable {
+        let (pf, _) = pm_slot(s[BT]);
+        let mut t = *s;
+        t[BC] = 2;
+        t[pf] = PM_USER;
+        o.push(step(
+            "E:같은 홈 메시지 전달 재시도(결속 재소비)".to_string(),
             StepKind::Env,
-            "R1 결속이 두 번 소비됐다",
+            t,
         ));
     }
     if s[MP] == MS_DELIVERED && s[RL] == 1 {
@@ -1267,7 +1451,7 @@ fn trans_c(s: &CState, c: &CCfg) -> Vec<Step<CState>> {
         let mut t = *s;
         t[RL] = 3;
         t[TN] = s[TN] + 1;
-        t[PY] = PM_USER;
+        t[PY] = PM_RELAY;
         o.push(step("P:릴레이로 PM(Y) 깨움".to_string(), StepKind::Prog, t));
     }
     if s[NUW] == 0 && matches!(s[PX], PM_IDLE | PM_ENDED) {
@@ -1283,31 +1467,47 @@ fn trans_c(s: &CState, c: &CCfg) -> Vec<Step<CState>> {
     for (tg, name) in [(TX, "X"), (TY, "Y")] {
         let (pf, sf) = pm_slot(tg);
         let pm = s[pf];
-        if matches!(pm, PM_USER | PM_OTHER) {
-            if s[sf] == 0 && (pm == PM_USER || c.message_pm_spawns) {
-                let label = format!("E:PM({name})이 start_session");
-                if pm == PM_USER && s[BT] == tg && s[BC] == 1 {
-                    let mut t = *s;
-                    t[sf] = 1;
-                    o.push(step(label, StepKind::Env, t));
-                } else {
-                    o.push(viol(
-                        label,
-                        StepKind::Env,
-                        "R3 결속된 user 깨우기가 아닌 PM 턴이 시작 권한을 썼다",
-                    ));
-                }
-            }
-            let mut t = *s;
-            t[pf] = PM_ENDED;
-            o.push(step(format!("P:PM({name}) 턴 끝"), StepKind::Prog, t));
+        if !pm_awake(pm) {
+            continue;
         }
+        let bound = pm == PM_USER && s[BT] == tg && s[BC] >= 1;
+        let granted = bound
+            || (pm == PM_OTHER && c.message_pm_spawns)
+            || (pm == PM_RELAY && c.message_pm_unbound_user);
+        if s[sf] == 0 && granted {
+            let mut t = *s;
+            t[sf] = 1;
+            if !bound {
+                t[XR] |= XR_R3;
+            }
+            o.push(step(
+                format!("E:PM({name})이 start_session(호스트 시작 게이트 통과)"),
+                StepKind::Env,
+                t,
+            ));
+        }
+        let mut t = *s;
+        t[pf] = PM_ENDED;
+        o.push(step(format!("P:PM({name}) 턴 끝"), StepKind::Prog, t));
     }
     o
 }
 
-fn sinks_c(_s: &CState) -> Vec<&'static str> {
-    Vec::new()
+fn sinks_c(s: &CState) -> Vec<&'static str> {
+    let mut bad = Vec::new();
+    if !inv_c(s).is_empty() {
+        return bad;
+    }
+    if s[MP] == MS_BOUND {
+        bad.push("R1");
+    }
+    if s[MP] == MS_ORCH {
+        bad.push("R2");
+    }
+    if pm_awake(s[PX]) || pm_awake(s[PY]) {
+        bad.push("R4");
+    }
+    bad
 }
 
 const PROPS_C: [&str; 5] = ["R1", "R2", "R3", "R4", "R5"];
@@ -1407,7 +1607,7 @@ fn run_a(show: bool, tally: &mut Tally) {
     )
     .0;
     println!("-- 변이: 지정한 성질만 반례가 나와야 한다");
-    let muts: [(ACfg, &str, &[&str]); 20] = [
+    let muts: [(ACfg, &str, &[&str]); 24] = [
         (
             ACfg {
                 no_lease_admission: true,
@@ -1450,10 +1650,26 @@ fn run_a(show: bool, tally: &mut Tally) {
         ),
         (
             ACfg {
+                no_conflict_signal: true,
+                ..d()
+            },
+            "no_conflict_signal sterile git 감시가 conflict를 내지 않음",
+            &["B2"],
+        ),
+        (
+            ACfg {
                 done_from_report: true,
                 ..d()
             },
             "done_from_report 워커 자기 보고로 완료 표시",
+            &["B3"],
+        ),
+        (
+            ACfg {
+                done_ignores_conflict: true,
+                ..d()
+            },
+            "done_ignores_conflict 미해소 conflict를 두고 완료 표시",
             &["B3"],
         ),
         (
@@ -1469,7 +1685,7 @@ fn run_a(show: bool, tally: &mut Tally) {
                 stage4_no_approval: true,
                 ..d()
             },
-            "stage4_no_approval 단계 ④ 승인 CAS 없이 제출",
+            "stage4_no_approval 단계 ④ 승인 CAS 없이 입장",
             &["B4"],
         ),
         (
@@ -1525,7 +1741,15 @@ fn run_a(show: bool, tally: &mut Tally) {
                 no_estop_recheck: true,
                 ..d()
             },
-            "no_estop_recheck 슬롯 배정 때 estop 재확인 끔",
+            "no_estop_recheck 입장·슬롯 배정 때 estop 깃발 재확인 끔",
+            &["B5"],
+        ),
+        (
+            ACfg {
+                approval_epoch_from_admit: true,
+                ..d()
+            },
+            "approval_epoch_from_admit 사람 승인이 아니라 입장 시점 epoch에 결속",
             &["B5"],
         ),
         (
@@ -1542,6 +1766,14 @@ fn run_a(show: bool, tally: &mut Tally) {
                 ..d()
             },
             "restart_resubmits 재기동 때 새 request_id로 다시 af start",
+            &["B7"],
+        ),
+        (
+            ACfg {
+                release_unknown_unconfirmed: true,
+                ..d()
+            },
+            "release_unknown_unconfirmed af start 부재 확정 전 unknown 임대 해제",
             &["B7"],
         ),
         (
@@ -1591,9 +1823,24 @@ fn run_b(show: bool, tally: &mut Tally) {
     };
     let ck = |name: &str, cfg: &BCfg, must: &[&str]| check(&spec, name, cfg, must, show);
     tally.ok &= ck("설계(정체 없음)", &d(), &[]).0;
-    tally.ok &= ck("설계(프로젝트0 lock 정체, live_children 셈)", &st(), &[]).0;
+    tally.ok &= ck(
+        "설계(프로젝트0 lock 정체·해소, live_children 셈)",
+        &st(),
+        &[],
+    )
+    .0;
+    println!("-- 겹침 확인: 꺼도 반례가 없어야 한다");
+    tally.ok &= ck(
+        "no_burst_cap Burst Cap만 끔((counted, last_seq) 정렬이 덮음)",
+        &BCfg {
+            no_burst_cap: true,
+            ..st()
+        },
+        &[],
+    )
+    .0;
     println!("-- 변이: 지정한 성질만 반례가 나와야 한다");
-    let muts: [(BCfg, &str, &[&str]); 10] = [
+    let muts: [(BCfg, &str, &[&str]); 11] = [
         (
             BCfg {
                 no_global_cap: true,
@@ -1620,11 +1867,20 @@ fn run_b(show: bool, tally: &mut Tally) {
         ),
         (
             BCfg {
-                fifo_global: true,
+                fifo_order: true,
+                no_burst_cap: true,
                 ..d()
             },
             "fifo_global 요청 순서대로 배정(counted 정렬·Burst Cap 끔)",
             &["G2", "FL-L1"],
+        ),
+        (
+            BCfg {
+                fifo_order: true,
+                ..d()
+            },
+            "fifo_keeps_burst counted 정렬만 끄고 Burst Cap 유지",
+            &["FL-L1"],
         ),
         (
             BCfg {
@@ -1693,13 +1949,13 @@ fn run_c(show: bool, tally: &mut Tally) {
     let ck = |name: &str, cfg: &CCfg, must: &[&str]| check(&spec, name, cfg, must, show);
     tally.ok &= ck("설계(1메시지 = 1프로젝트 결속)", &d(), &[]).0;
     println!("-- 변이: 지정한 성질만 반례가 나와야 한다");
-    let muts: [(CCfg, &str, &[&str]); 8] = [
+    let muts: [(CCfg, &str, &[&str]); 9] = [
         (
             CCfg {
                 unbound_wakes: true,
                 ..d()
             },
-            "unbound_wakes 결속 없이 LLM 릴레이로 PM 깨움",
+            "unbound_wakes 결속 없이 Orchestrator가 PM을 user로 깨움",
             &["R1"],
         ),
         (
@@ -1720,6 +1976,14 @@ fn run_c(show: bool, tally: &mut Tally) {
         ),
         (
             CCfg {
+                bound_never_delivered: true,
+                ..d()
+            },
+            "bound_never_delivered 결속한 메시지를 전달하지 않음",
+            &["R1"],
+        ),
+        (
+            CCfg {
                 ambiguous_first_match: true,
                 ..d()
             },
@@ -1731,7 +1995,7 @@ fn run_c(show: bool, tally: &mut Tally) {
                 message_pm_spawns: true,
                 ..d()
             },
-            "message_pm_spawns 비-user message_pm 턴이 시작",
+            "message_pm_spawns 비-user message_pm 턴에 시작 허용",
             &["R3"],
         ),
         (
@@ -1739,7 +2003,7 @@ fn run_c(show: bool, tally: &mut Tally) {
                 message_pm_unbound_user: true,
                 ..d()
             },
-            "message_pm_unbound_user 결속 밖 대상에 user 출처 전달",
+            "message_pm_unbound_user 결속 없는 user 출처 message_pm에 시작 허용",
             &["R3"],
         ),
         (
