@@ -75,14 +75,24 @@ pub fn scan_anti_slop_source(
     }
 
     let in_p5 = is_p5_scoped_path(rel_path) || strict;
+    let is_ui_inspiration_target = rel_path.starts_with("experiments/desk-gpui/")
+        || (rel_path.starts_with("mobile/")
+            && !rel_path.ends_with(".gradle.kts")
+            && !rel_path.ends_with(".gradle"));
 
     if !is_test
-        && in_p5
         && rules.is_enabled(R::NoInspirationNames)
-        && (rel_path.starts_with("app/") || rel_path.starts_with("extensions/"))
+        && ((in_p5 && (rel_path.starts_with("app/") || rel_path.starts_with("extensions/")))
+            || is_ui_inspiration_target)
         && !is_importer_source_allowlist(rel_path)
     {
         for (idx, line) in source.lines().enumerate() {
+            if lexed
+                .as_ref()
+                .is_some_and(|lex| lex.is_line_in_test(idx + 1))
+            {
+                continue;
+            }
             let lower = line.to_ascii_lowercase();
             for &name in INSPIRATION_NAMES {
                 if contains_brand_term(&lower, name, false) {
@@ -636,8 +646,18 @@ fn starts_with_word(s: &str, word: &str) -> bool {
 }
 
 pub fn is_anti_slop_test_or_fixture(rel: &str) -> bool {
-    rel.split('/')
-        .any(|s| matches!(s, "test" | "tests" | "e2e" | "fixtures" | "parity"))
+    rel.split('/').any(|s| {
+        matches!(
+            s,
+            "test" | "tests" | "androidTest" | "e2e" | "fixtures" | "parity"
+        )
+    }) || (rel.starts_with("mobile/ios/") && rel.split('/').any(|s| s.ends_with("Tests")))
+        || rel.ends_with("Test.kt")
+        || rel.ends_with("Tests.kt")
+        || rel.ends_with("Test.swift")
+        || rel.ends_with("Tests.swift")
+        || rel.ends_with("_test.rs")
+        || rel.ends_with("_tests.rs")
         || rel.rsplit_once(".test.").is_some_and(|(_, ext)| {
             matches!(
                 ext,

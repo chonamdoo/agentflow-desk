@@ -10,6 +10,7 @@ pub mod repo_guards;
 pub mod rules;
 pub mod text;
 pub mod token_baseline;
+pub mod w7b1_ratchets;
 pub mod wiring_inventory;
 
 use std::collections::BTreeMap;
@@ -29,6 +30,11 @@ use crate::rules::{
     RuleContext, check_file_diff, check_g1_pending_list, check_gallery_pending_list,
 };
 use crate::token_baseline::check_design_tokens;
+use crate::w7b1_ratchets::{
+    G1_PENDING_PATH, G1_PENDING_ZERO_RULE, G3_PENDING_PATH, G3_PENDING_ZERO_RULE,
+    NOT_BUILT_ZERO_RULE, check_capability_not_built_repo, check_class_ab_and_unship_diff,
+    check_g3_pending_diff, check_pending_file_zero, check_vertical_slice_dod,
+};
 
 pub use crate::comments::{CommentFinding, CommentLintOutcome, CommentViolationKind};
 
@@ -59,6 +65,8 @@ pub struct LintConfig {
     pub check_repo_guards: bool,
     pub repo_guards_base: Option<String>,
     pub allow_legacy_ts: bool,
+    pub check_pending_zero: bool,
+    pub check_vertical_slice: bool,
 }
 
 pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
@@ -66,8 +74,9 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
         && !config.check_manifests
         && !config.check_design_tokens
         && !config.check_repo_guards
+        && !config.check_pending_zero
     {
-        return Err("specify one of --staged, --base <ref>, --diff <range>, --diff-file <path>, --check-manifests, --check-design-tokens, or --check-repo-guards".to_string());
+        return Err("specify one of --staged, --base <ref>, --diff <range>, --diff-file <path>, --check-manifests, --check-design-tokens, --check-repo-guards, or --check-pending-zero".to_string());
     }
 
     let mut violations = Vec::new();
@@ -86,6 +95,7 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
         }
         check_gallery_pending_list(&file_diffs, &mut violations);
         check_g1_pending_list(&file_diffs, &mut violations);
+        check_g3_pending_diff(&file_diffs, &mut violations);
         let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs
             .iter()
             .zip(contents.iter())
@@ -97,10 +107,52 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
             None,
             &mut violations,
         );
+        check_class_ab_and_unship_diff(&loaded_files, &mut violations);
+        if config.check_vertical_slice
+            || matches!(
+                source,
+                DiffSource::Base(_) | DiffSource::Range(_) | DiffSource::DiffFile(_)
+            )
+        {
+            check_vertical_slice_dod(&loaded_files, &mut violations);
+        }
+        check_pending_file_zero(
+            &config.repo_root,
+            G3_PENDING_PATH,
+            G3_PENDING_ZERO_RULE,
+            false,
+            &mut violations,
+        );
     }
 
     if config.check_manifests {
         check_all_manifests(&config.repo_root, &mut violations);
+        check_capability_not_built_repo(&config.repo_root, NOT_BUILT_ZERO_RULE, &mut violations)?;
+        check_pending_file_zero(
+            &config.repo_root,
+            G3_PENDING_PATH,
+            G3_PENDING_ZERO_RULE,
+            false,
+            &mut violations,
+        );
+    }
+
+    if config.check_pending_zero {
+        check_capability_not_built_repo(&config.repo_root, NOT_BUILT_ZERO_RULE, &mut violations)?;
+        check_pending_file_zero(
+            &config.repo_root,
+            G3_PENDING_PATH,
+            G3_PENDING_ZERO_RULE,
+            true,
+            &mut violations,
+        );
+        check_pending_file_zero(
+            &config.repo_root,
+            G1_PENDING_PATH,
+            G1_PENDING_ZERO_RULE,
+            true,
+            &mut violations,
+        );
     }
 
     if config.check_design_tokens {
@@ -156,12 +208,14 @@ pub fn lint_diff_text_with_files(
     }
     check_gallery_pending_list(&file_diffs, &mut violations);
     check_g1_pending_list(&file_diffs, &mut violations);
+    check_g3_pending_diff(&file_diffs, &mut violations);
     let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs
         .iter()
         .zip(contents.iter())
         .map(|(diff, content)| (diff, content.as_deref()))
         .collect();
     check_rejection_test_pairing(None, &loaded_files, Some(files), &mut violations);
+    check_class_ab_and_unship_diff(&loaded_files, &mut violations);
     finalize_violations(&mut violations);
     violations
 }
