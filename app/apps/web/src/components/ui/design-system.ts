@@ -177,6 +177,15 @@ export {
   HoldControls,
   type HoldControlsProps,
 } from "@/components/ui/halt";
+export {
+  HomeProjectRequestCard,
+  type HomeProjectRequestUiState,
+  type HomeProjectTargetOption,
+  HomeProjectTargetPicker,
+  homeProjectAmbiguityMessage,
+  type ParsedHomeProjectDirective,
+  parseHomeProjectDirective,
+} from "@/components/ui/home-project-request-card";
 export { Input } from "@/components/ui/input";
 export {
   Select,

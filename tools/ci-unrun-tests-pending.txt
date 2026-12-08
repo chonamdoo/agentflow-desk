@@ -184,8 +184,6 @@ server-rs/crates/af-factory-eval#lib
 server-rs/crates/af-journey-runner/tests/j09_fake_cost.rs
 server-rs/crates/af-journey-runner/tests/journey_l1_core.rs
 server-rs/crates/af-journey-runner/tests/journey_l1_sandbox.rs
-server-rs/crates/af-leader-mcp#lib
-server-rs/crates/af-leader-mcp/tests/leader_mcp_e2e.rs
 server-rs/crates/af-qa-node/tests/qa_node_cli_e2e.rs
 server-rs/crates/af-redact#lib
 server-rs/crates/af-redact/tests/corpus.rs

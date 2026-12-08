@@ -709,6 +709,22 @@ impl ServerState {
                     );
                 }
             }
+            if config.host_mode == HostMode::Normal
+                && let Some(fleet_db) = &db
+            {
+                crate::orchestration::fleet_runtime::spawn_fleet_poll_loop(
+                    Arc::clone(fleet_db),
+                    dir.clone(),
+                    batch3_state.orchestration(),
+                    crate::routes_batch3::sessions_inbox_orch::EnvRoleWakePort {
+                        db: Arc::clone(fleet_db),
+                        state: Arc::clone(&batch3_state),
+                        realtime: Arc::clone(&batch4_state),
+                        data_dir: dir.clone(),
+                    },
+                    shutdown_tx.subscribe(),
+                );
+            }
             if startup_plan.allows(StartupStep::SpawnStorageMaintenance)
                 && std::env::var("AFDESK_DISABLE_STORAGE_MAINTENANCE").as_deref() != Ok("1")
                 && let Some(maint_db) = &db
@@ -1015,6 +1031,10 @@ impl RunningServer {
 
     pub fn computer_use(&self) -> &Arc<ComputerUseManager> {
         &self.state.computer_use
+    }
+
+    pub fn orchestration(&self) -> &crate::orchestration::fleet_runtime::OrchestrationRuntime {
+        self.state.batch3_state.orchestration()
     }
 
     pub fn power_gate(&self) -> &Arc<crate::power_gate::PowerGate> {
@@ -3466,6 +3486,7 @@ async fn dispatch_authenticated(
                 db,
                 realtime: &state.batch4_state,
                 computer_use: &state.computer_use,
+                batch3: &state.batch3_state,
                 install_token: &state.auth.token,
                 version: &state.config.version,
                 csp_host: csp_host_ref,

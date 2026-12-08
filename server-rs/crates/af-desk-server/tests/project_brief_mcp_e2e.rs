@@ -1328,6 +1328,7 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
             .collect(),
         mcp_config_path: Some(cfg_path.clone()),
         codex_code_mode: None,
+        pm_swarm: None,
     };
 
     let instructions = TurnInstructions::empty();
@@ -1356,13 +1357,47 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
         extra_readable_dirs: &[],
         cwd: None,
     });
+    let session_args = &claude_session.spawn_spec().args;
     assert!(
-        !claude_session
+        session_args
+            .windows(2)
+            .any(|w| w[0] == "--mcp-config" && w[1] == cfg_path.display().to_string()),
+        "Claude role session must attach only the Desk 0600 afdesk_ro config"
+    );
+    assert!(
+        !session_args.iter().any(|a| a.contains(token)),
+        "Claude session argv must never contain bearer token"
+    );
+    let claude_plain_session = SupportedProvider::Claude.launch(&TurnRequest {
+        prompt: "inspect",
+        resume_token: None,
+        model: None,
+        effort: None,
+        instructions: &instructions,
+        handoff_context: None,
+        permission: ResolvedPermission::from_parts(
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        ),
+        isolation: IsolationScope::Session,
+        account_env: &account_env,
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: None,
+        skill_mcp: None,
+        external_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: None,
+    });
+    assert!(
+        !claude_plain_session
             .spawn_spec()
             .args
             .iter()
             .any(|a| a == "--mcp-config" || a.starts_with("--mcp-config=")),
-        "Claude IsolationScope::Session must NEVER emit --mcp-config"
+        "Claude session without afdesk_ro must NEVER emit --mcp-config"
     );
 
     let claude_bot = SupportedProvider::Claude.launch(&TurnRequest {

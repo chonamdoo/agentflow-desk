@@ -13,7 +13,6 @@ members = [
     "crates/af-skill-bundle",
     "crates/af-skills-mcp",
     "crates/af-skills-sync",
-    "crates/af-leader-mcp",
     "crates/af-desk-db",
     "crates/af-desk-server",
     "crates/af-desk-tools",

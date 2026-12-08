@@ -1006,10 +1006,12 @@ mod tests {
         let realtime = Arc::new(Batch4State::default());
         let computer_use = Arc::new(ComputerUseManager::new());
         let headers = HeaderMap::new();
+        let batch3 = crate::routes_batch3::Batch3State::default();
         let ctx = Batch4HttpContext {
             db: &db,
             realtime: &realtime,
             computer_use: &computer_use,
+            batch3: &batch3,
             install_token: "test",
             version: "0.7.10",
             csp_host: None,

@@ -4,10 +4,9 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::hint::black_box;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -16,7 +15,6 @@ use sha2::{Digest, Sha256};
 use crate::journey::{JOURNEY_RUNNER_BIN_ENV, RunnerInvocation, resolve_runner_invocation};
 
 const NO_TS_HTTP_SERVER_LINE: &str = "No TS HTTP server exists in the repository (app/apps/server was removed), so af-desk-server latency is gated against its own budget rather than against Bun.";
-const MCP_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const JS_BENCH_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_SHA256_ITERATIONS: usize = 1000;
 const EVIDENCE_SHA256_REL_PATH: &str = "app/packages/contracts/src/evidence-sha256.ts";
@@ -38,13 +36,11 @@ pub struct PerfBudgets {
     pub schema_version: u32,
     pub binaries: BinaryBudgets,
     pub server: ServerBudgets,
-    pub leader_mcp: LeaderMcpBudgets,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BinaryBudgets {
     pub af_desk_server: BinarySizeBudget,
-    pub af_leader_mcp: BinarySizeBudget,
     pub desk_gpui: BinarySizeBudget,
 }
 
@@ -63,17 +59,6 @@ pub struct ServerBudgets {
     pub idle_rss_kib: u64,
     pub health_p95_ms: f64,
     pub snapshot_p95_ms: f64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct LeaderMcpBudgets {
-    pub cold_runs: usize,
-    pub warm_requests: usize,
-    pub init_p50_ms: f64,
-    pub init_p95_ms: f64,
-    pub tools_list_p95_ms: f64,
-    pub rss_kib: u64,
-    pub require_faster_than_bun_startup: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -140,12 +125,9 @@ pub fn parse_gate_args(args: &[String]) -> Result<GateArgs, String> {
                 let raw = next_arg_value(args, &mut i, f)?;
                 p.hotpath_iterations = Some(parse_positive_usize_arg(&raw, f)?);
             }
-            "--max-af-desk-server-bytes"
-            | "--max-af-leader-mcp-bytes"
-            | "--max-desk-gpui-bytes" => {
+            "--max-af-desk-server-bytes" | "--max-desk-gpui-bytes" => {
                 let bin = match f {
                     "--max-af-desk-server-bytes" => "af-desk-server",
-                    "--max-af-leader-mcp-bytes" => "af-leader-mcp",
                     _ => "desk-gpui",
                 };
                 p.max_bytes_overrides
@@ -168,8 +150,7 @@ pub fn load_budgets(path: &Path) -> Result<PerfBudgets, String> {
     if b.schema_version != 1 {
         return Err(format!("unsupported schema_version: {}", b.schema_version));
     }
-    let (s, l) = (&b.server, &b.leader_mcp);
-    if [s.cold_runs, s.warm_requests, l.cold_runs, l.warm_requests].contains(&0) {
+    if [b.server.cold_runs, b.server.warm_requests].contains(&0) {
         return Err("cold_runs and warm_requests must be >= 1".to_string());
     }
     Ok(b)
@@ -179,7 +160,6 @@ pub fn apply_cli_overrides(budgets: &mut PerfBudgets, args: &GateArgs) {
     for &(name, limit) in &args.max_bytes_overrides {
         match name {
             "af-desk-server" => budgets.binaries.af_desk_server.limit_bytes = limit,
-            "af-leader-mcp" => budgets.binaries.af_leader_mcp.limit_bytes = limit,
             "desk-gpui" => budgets.binaries.desk_gpui.limit_bytes = limit,
             _ => {}
         }
@@ -244,16 +224,6 @@ pub struct ServerMeasurements {
     pub snapshot_p95_ms: f64,
 }
 
-#[derive(Debug, Clone)]
-pub struct LeaderMcpMeasurements {
-    pub amfi_warmup_ms: f64,
-    pub init_p50_ms: f64,
-    pub init_p95_ms: f64,
-    pub tools_list_p50_ms: f64,
-    pub tools_list_p95_ms: f64,
-    pub rss_kib: u64,
-}
-
 fn check_le_f64(scope: &str, metric: &str, actual: f64, budget: f64) -> Result<(), String> {
     if !actual.is_finite() || !budget.is_finite() || actual < 0.0 || budget < 0.0 {
         return Err(format!(
@@ -296,43 +266,6 @@ pub fn validate_server_measurements(
     check_le_u64("server-gate", "idle RSS", m.idle_rss_kib, b.idle_rss_kib)
 }
 
-pub fn validate_leader_mcp_measurements(
-    m: &LeaderMcpMeasurements,
-    b: &LeaderMcpBudgets,
-    bun_startup_p50_ms: Option<f64>,
-) -> Result<(), String> {
-    for (label, actual, limit) in [
-        ("initialize p50", m.init_p50_ms, b.init_p50_ms),
-        ("initialize p95", m.init_p95_ms, b.init_p95_ms),
-        ("tools/list p95", m.tools_list_p95_ms, b.tools_list_p95_ms),
-    ] {
-        check_le_f64("mcp-gate", label, actual, limit)?;
-    }
-    if m.init_p50_ms <= 0.0 {
-        return Err(format!(
-            "mcp-gate FAIL: invalid initialize p50 ({} ms)",
-            m.init_p50_ms
-        ));
-    }
-    check_le_u64("mcp-gate", "RSS", m.rss_kib, b.rss_kib)?;
-    if b.require_faster_than_bun_startup
-        && let Some(bun_ms) = bun_startup_p50_ms
-    {
-        if !bun_ms.is_finite() || bun_ms <= 0.0 {
-            return Err(format!(
-                "mcp-gate FAIL: invalid bun --version p50 ({bun_ms} ms)"
-            ));
-        }
-        if m.init_p50_ms >= bun_ms {
-            return Err(format!(
-                "mcp-gate FAIL: initialize p50 {:.4} ms >= bun --version p50 {:.4} ms",
-                m.init_p50_ms, bun_ms
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn find_repo_root(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(root) = explicit {
         return root
@@ -364,31 +297,6 @@ fn release_bin_path(target_dir: &Path, name: &str) -> PathBuf {
     target_dir
         .join("release")
         .join(format!("{name}{}", env::consts::EXE_SUFFIX))
-}
-
-struct ChildGuard(Option<Child>);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-fn read_rss_kib(pid: u32) -> Result<u64, String> {
-    let out = Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid.to_string()])
-        .output()
-        .map_err(|e| format!("ps error: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("ps failed for pid {pid}"));
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    raw.trim()
-        .parse::<u64>()
-        .map_err(|_| format!("invalid RSS: '{}'", raw.trim()))
 }
 
 fn measure_server_via_runner(
@@ -506,156 +414,6 @@ fn host_cpu_model() -> String {
 fn format_host_line(cpu_model: &str, logical_cpus: Option<usize>) -> String {
     let cpus = logical_cpus.map_or_else(|| "unknown".to_string(), |n| n.to_string());
     format!("server-gate HOST: cpu_model={cpu_model} logical_cpus={cpus}")
-}
-
-fn spawn_line_reader(
-    stdout: ChildStdout,
-) -> (
-    mpsc::Receiver<Result<Option<String>, String>>,
-    std::thread::JoinHandle<()>,
-) {
-    let (tx, rx) = mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let msg = match reader.read_line(&mut line) {
-                Ok(0) => Ok(None),
-                Ok(_) => Ok(Some(std::mem::take(&mut line))),
-                Err(err) => Err(err.to_string()),
-            };
-            let done = !matches!(msg, Ok(Some(_)));
-            if tx.send(msg).is_err() || done {
-                break;
-            }
-        }
-    });
-    (rx, handle)
-}
-
-fn send_mcp_rpc(
-    stdin: &mut impl Write,
-    rx: &mpsc::Receiver<Result<Option<String>, String>>,
-    id: u64,
-    method: &str,
-    params: &str,
-    read_timeout: Duration,
-) -> Result<f64, String> {
-    let req = format!(
-        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}\n"
-    );
-    let t0 = Instant::now();
-    stdin
-        .write_all(req.as_bytes())
-        .and_then(|()| stdin.flush())
-        .map_err(|e| format!("write mcp {method}: {e}"))?;
-    let line = match rx.recv_timeout(read_timeout) {
-        Ok(Ok(Some(line))) => line,
-        Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-            return Err(format!("af-leader-mcp EOF during {method}"));
-        }
-        Ok(Err(e)) => return Err(format!("read mcp {method}: {e}")),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            return Err(format!("af-leader-mcp timeout during {method}"));
-        }
-    };
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let val: serde_json::Value =
-        serde_json::from_str(line.trim()).map_err(|e| format!("invalid mcp JSON: {e}"))?;
-    if val.get("id").and_then(serde_json::Value::as_u64) != Some(id) {
-        return Err(format!("af-leader-mcp id mismatch: {line}"));
-    }
-    if val.get("result").is_none() {
-        return Err(format!("af-leader-mcp missing result: {line}"));
-    }
-    Ok(elapsed_ms)
-}
-
-fn run_single_mcp_probe(
-    mcp_bin: &Path,
-    measure_warm: usize,
-    read_timeout: Duration,
-) -> Result<(f64, u64, Vec<f64>), String> {
-    let t0 = Instant::now();
-    let mut child = Command::new(mcp_bin)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn {}: {e}", mcp_bin.display()))?;
-    let mut stdin = child.stdin.take().ok_or("af-leader-mcp missing stdin")?;
-    let stdout = child.stdout.take().ok_or("af-leader-mcp missing stdout")?;
-    let mut guard = ChildGuard(Some(child));
-    let (rx, reader_handle) = spawn_line_reader(stdout);
-
-    send_mcp_rpc(
-        &mut stdin,
-        &rx,
-        1,
-        "initialize",
-        "{\"protocolVersion\":\"2025-11-25\"}",
-        read_timeout,
-    )?;
-    let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let pid = guard.0.as_ref().map(Child::id).ok_or("missing pid")?;
-    let rss_kib = read_rss_kib(pid)?;
-
-    let mut list_samples = Vec::new();
-    if measure_warm > 0 {
-        for idx in 0..(5 + measure_warm) {
-            let dt = send_mcp_rpc(
-                &mut stdin,
-                &rx,
-                (idx + 10) as u64,
-                "tools/list",
-                "{}",
-                read_timeout,
-            )?;
-            if idx >= 5 {
-                list_samples.push(dt);
-            }
-        }
-    }
-    drop(stdin);
-    if let Some(mut ch) = guard.0.take() {
-        let _ = ch.wait();
-    }
-    let _ = reader_handle.join();
-    Ok((init_ms, rss_kib, list_samples))
-}
-
-fn measure_leader_mcp_suite(
-    mcp_bin: &Path,
-    budgets: &LeaderMcpBudgets,
-) -> Result<LeaderMcpMeasurements, String> {
-    if budgets.cold_runs < 1 || budgets.warm_requests < 1 {
-        return Err("leader_mcp.cold_runs and leader_mcp.warm_requests must be >= 1".to_string());
-    }
-    let (amfi_warmup_ms, _, _) = run_single_mcp_probe(mcp_bin, 0, MCP_RPC_TIMEOUT)?;
-    let runs = budgets.cold_runs;
-    let (mut init_samples, mut rss_samples, mut list_samples) = (
-        Vec::with_capacity(runs),
-        Vec::with_capacity(runs),
-        Vec::new(),
-    );
-    for idx in 0..runs {
-        let warm = if idx == 0 { budgets.warm_requests } else { 0 };
-        let (init_ms, rss_kib, lists) = run_single_mcp_probe(mcp_bin, warm, MCP_RPC_TIMEOUT)?;
-        init_samples.push(init_ms);
-        rss_samples.push(rss_kib);
-        if idx == 0 {
-            list_samples = lists;
-        }
-    }
-    Ok(LeaderMcpMeasurements {
-        amfi_warmup_ms,
-        init_p50_ms: percentile_ms(&init_samples, 0.50).ok_or("no init samples")?,
-        init_p95_ms: percentile_ms(&init_samples, 0.95).ok_or("no init samples")?,
-        tools_list_p50_ms: percentile_ms(&list_samples, 0.50).ok_or("no tools/list samples")?,
-        tools_list_p95_ms: percentile_ms(&list_samples, 0.95).ok_or("no tools/list samples")?,
-        rss_kib: median_u64(&rss_samples).ok_or("no mcp rss samples")?,
-    })
 }
 
 fn read_all_pipe<R: Read>(mut reader: R) -> Vec<u8> {
@@ -822,15 +580,8 @@ pub fn validate_rust_faster_than_js(
     runtime: &str,
     rust_sha256_ms: f64,
     js_sha256_ms: f64,
-    rust_startup_ms: f64,
-    js_startup_ms: f64,
 ) -> Result<(), String> {
-    for (label, value) in [
-        ("rust sha256", rust_sha256_ms),
-        ("js sha256", js_sha256_ms),
-        ("af-leader-mcp initialize p50", rust_startup_ms),
-        ("js --version p50", js_startup_ms),
-    ] {
+    for (label, value) in [("rust sha256", rust_sha256_ms), ("js sha256", js_sha256_ms)] {
         if !value.is_finite() || value <= 0.0 {
             return Err(format!(
                 "js-gate FAIL: {runtime} comparison received invalid {label} timing ({value} ms)"
@@ -842,44 +593,7 @@ pub fn validate_rust_faster_than_js(
             "js-gate FAIL: rust sha256 ({rust_sha256_ms:.4} ms) is not strictly faster than {runtime} ({js_sha256_ms:.4} ms)"
         ));
     }
-    if rust_startup_ms >= js_startup_ms {
-        return Err(format!(
-            "js-gate FAIL: af-leader-mcp initialize p50 ({rust_startup_ms:.4} ms) is not strictly faster than {runtime} --version p50 ({js_startup_ms:.4} ms)"
-        ));
-    }
     Ok(())
-}
-
-fn measure_js_version_p50_ms(
-    program: &str,
-    env_map: &BTreeMap<String, String>,
-    timeout: Duration,
-) -> Result<Option<f64>, String> {
-    let mut samples = Vec::with_capacity(3);
-    for idx in 0..4 {
-        let t0 = Instant::now();
-        match run_command_with_timeout(program, &["--version"], env_map, timeout) {
-            TimedCommandOutcome::Missing if idx == 0 => return Ok(None),
-            TimedCommandOutcome::Missing => {
-                return Err(format!("{program} disappeared during probe"));
-            }
-            TimedCommandOutcome::TimedOut => {
-                return Err(format!("{program} --version timed out"));
-            }
-            TimedCommandOutcome::SpawnFailed(err) => {
-                return Err(format!("{program} --version failed: {err}"));
-            }
-            TimedCommandOutcome::Completed { status, stdout } => {
-                if !status.success() || stdout.is_empty() {
-                    return Err(format!("{program} --version failed"));
-                }
-            }
-        }
-        if idx > 0 {
-            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
-        }
-    }
-    Ok(percentile_ms(&samples, 0.50))
 }
 
 fn measure_js_sha256_ms(
@@ -890,7 +604,7 @@ fn measure_js_sha256_ms(
     expected_digest: &str,
     base_env: &BTreeMap<String, String>,
     timeout: Duration,
-) -> Result<f64, String> {
+) -> Result<Option<f64>, String> {
     let mut child_env = base_env.clone();
     child_env.insert(
         "AF_BENCH_TS_PATH".to_string(),
@@ -898,8 +612,12 @@ fn measure_js_sha256_ms(
     );
     child_env.insert("AF_BENCH_ITERS".to_string(), iterations.to_string());
     let mut samples = [0.0f64; 3];
-    for slot in &mut samples {
+    for (idx, slot) in samples.iter_mut().enumerate() {
         match run_command_with_timeout(program, args, &child_env, timeout) {
+            TimedCommandOutcome::Missing if idx == 0 => return Ok(None),
+            TimedCommandOutcome::Missing => {
+                return Err(format!("{program} disappeared during sha256 bench"));
+            }
             TimedCommandOutcome::Completed { status, stdout } if status.success() => {
                 *slot = parse_js_sha256_output(&stdout, expected_digest, program)?;
             }
@@ -911,68 +629,50 @@ fn measure_js_sha256_ms(
             }
         }
     }
-    percentile_ms(&samples, 0.50).ok_or_else(|| format!("no {program} sha256 samples"))
+    percentile_ms(&samples, 0.50)
+        .map(Some)
+        .ok_or_else(|| format!("no {program} sha256 samples"))
 }
 
-struct JsRuntimeMetrics {
-    startup_ms: f64,
-    sha256_ms: f64,
-}
-
-fn check_js_sha256_and_startup_gate_with<F>(
+fn check_js_sha256_gate_with<F>(
     parsed: &GateArgs,
     iterations: usize,
     rust_sha256_ms: f64,
-    rust_startup_p50_ms: f64,
-    bun_startup_p50_ms: Option<f64>,
     stdout: &mut dyn Write,
     mut measure_runtime: F,
 ) -> Result<(), String>
 where
-    F: FnMut(&str, &[&str], Option<f64>) -> Result<Option<JsRuntimeMetrics>, String>,
+    F: FnMut(&str, &[&str]) -> Result<Option<f64>, String>,
 {
     let bun_args = ["-e", JS_SHA256_SCRIPT];
     let node_args = ["--input-type=module", "-e", JS_SHA256_SCRIPT];
 
-    let runtimes: [(&str, &[&str], bool, Option<f64>); 2] = [
-        (
-            "bun",
-            &bun_args,
-            parsed.allow_missing_bun,
-            bun_startup_p50_ms,
-        ),
-        ("node", &node_args, parsed.allow_missing_node, None),
+    let runtimes: [(&str, &[&str], bool); 2] = [
+        ("bun", &bun_args, parsed.allow_missing_bun),
+        ("node", &node_args, parsed.allow_missing_node),
     ];
 
     let mut compared_any = false;
-    for (prog, args, allow_missing, cached_startup_ms) in runtimes {
-        let Some(metrics) = measure_runtime(prog, args, cached_startup_ms)? else {
+    for (prog, args, allow_missing) in runtimes {
+        let Some(js_sha256_ms) = measure_runtime(prog, args)? else {
             if parsed.strict || !allow_missing {
                 return Err(format!(
-                    "js-gate FAIL: {prog} unavailable to verify strict Rust < {prog} sha256 and startup"
+                    "js-gate FAIL: {prog} unavailable to verify strict Rust < {prog} sha256"
                 ));
             }
             let _ = writeln!(
                 stdout,
-                "js-gate NOTE: {prog} unavailable locally; skipped {prog} sha256/startup comparison"
+                "js-gate NOTE: {prog} unavailable locally; skipped {prog} sha256 comparison"
             );
             continue;
         };
 
         compared_any = true;
-        validate_rust_faster_than_js(
-            prog,
-            rust_sha256_ms,
-            metrics.sha256_ms,
-            rust_startup_p50_ms,
-            metrics.startup_ms,
-        )?;
-        let sha_speedup = metrics.sha256_ms / rust_sha256_ms.max(1e-9);
-        let start_speedup = metrics.startup_ms / rust_startup_p50_ms.max(1e-9);
+        validate_rust_faster_than_js(prog, rust_sha256_ms, js_sha256_ms)?;
+        let sha_speedup = js_sha256_ms / rust_sha256_ms.max(1e-9);
         let _ = writeln!(
             stdout,
-            "js-gate PASS: rust vs {prog}: sha256 {rust_sha256_ms:.4}ms < {:.4}ms ({sha_speedup:.2}x), startup {rust_startup_p50_ms:.4}ms < {:.4}ms ({start_speedup:.2}x) [iterations={iterations}]",
-            metrics.sha256_ms, metrics.startup_ms
+            "js-gate PASS: rust vs {prog}: sha256 {rust_sha256_ms:.4}ms < {js_sha256_ms:.4}ms ({sha_speedup:.2}x) [iterations={iterations}]"
         );
     }
 
@@ -985,11 +685,9 @@ where
     Ok(())
 }
 
-fn check_js_sha256_and_startup_gate(
+fn check_js_sha256_gate(
     repo_root: &Path,
     parsed: &GateArgs,
-    rust_startup_p50_ms: f64,
-    bun_startup_p50_ms: Option<f64>,
     stdout: &mut dyn Write,
 ) -> Result<(), String> {
     let evidence_ts = repo_root.join(EVIDENCE_SHA256_REL_PATH);
@@ -1002,41 +700,17 @@ fn check_js_sha256_and_startup_gate(
     let (rust_sha256_ms, expected_digest) = measure_rust_sha256_ms(iterations)?;
     let js_env = sanitized_js_env();
 
-    check_js_sha256_and_startup_gate_with(
-        parsed,
-        iterations,
-        rust_sha256_ms,
-        rust_startup_p50_ms,
-        bun_startup_p50_ms,
-        stdout,
-        |prog, args, cached_startup_ms| {
-            let startup_ms = match cached_startup_ms {
-                Some(ms) => Some(ms),
-                None => measure_js_version_p50_ms(prog, &js_env, JS_BENCH_TIMEOUT)?,
-            };
-            let Some(startup_ms) = startup_ms else {
-                return Ok(None);
-            };
-            let sha256_ms = measure_js_sha256_ms(
-                prog,
-                args,
-                &evidence_ts,
-                iterations,
-                &expected_digest,
-                &js_env,
-                JS_BENCH_TIMEOUT,
-            )?;
-            Ok(Some(JsRuntimeMetrics {
-                startup_ms,
-                sha256_ms,
-            }))
-        },
-    )
-}
-
-fn measure_bun_version_p50_ms() -> Result<Option<f64>, String> {
-    let js_env = sanitized_js_env();
-    measure_js_version_p50_ms("bun", &js_env, JS_BENCH_TIMEOUT)
+    check_js_sha256_gate_with(parsed, iterations, rust_sha256_ms, stdout, |prog, args| {
+        measure_js_sha256_ms(
+            prog,
+            args,
+            &evidence_ts,
+            iterations,
+            &expected_digest,
+            &js_env,
+            JS_BENCH_TIMEOUT,
+        )
+    })
 }
 
 fn check_sizes(
@@ -1053,16 +727,15 @@ fn check_sizes(
         args.gpui_target_dir.as_deref(),
         repo_root.join("experiments/desk-gpui/target"),
     );
-    for (name, dir, budget) in [
-        ("af-desk-server", &srv_dir, budgets.af_desk_server),
-        ("af-leader-mcp", &srv_dir, budgets.af_leader_mcp),
-    ] {
-        let path = release_bin_path(dir, name);
-        let len = fs::metadata(&path)
-            .map_err(|e| format!("size-gate FAIL: missing {} ({e})", path.display()))?
-            .len();
-        let _ = writeln!(stdout, "{}", check_binary_size_limit(name, len, budget)?);
-    }
+    let server_path = release_bin_path(&srv_dir, "af-desk-server");
+    let server_len = fs::metadata(&server_path)
+        .map_err(|e| format!("size-gate FAIL: missing {} ({e})", server_path.display()))?
+        .len();
+    let _ = writeln!(
+        stdout,
+        "{}",
+        check_binary_size_limit("af-desk-server", server_len, budgets.af_desk_server)?
+    );
     let gpui_path = release_bin_path(&gpui_dir, "desk-gpui");
     if gpui_path.is_file() {
         let len = fs::metadata(&gpui_path)
@@ -1108,10 +781,9 @@ fn run_cli_inner(args: &[String], stdout: &mut dyn Write) -> Result<(), (i32, St
             repo_root.join("server-rs/target"),
         );
         let server_bin = release_bin_path(&server_target, "af-desk-server");
-        let mcp_bin = release_bin_path(&server_target, "af-leader-mcp");
         let migrations_dir = repo_root.join("server-rs/crates/af-desk-db/migrations");
 
-        let (sb, lb) = (&budgets.server, &budgets.leader_mcp);
+        let sb = &budgets.server;
         let _ = writeln!(stdout, "{NO_TS_HTTP_SERVER_LINE}");
         let srv_m =
             measure_server_via_runner(&repo_root, &server_target, &server_bin, &migrations_dir, sb)
@@ -1124,46 +796,7 @@ fn run_cli_inner(args: &[String], stdout: &mut dyn Write) -> Result<(), (i32, St
         );
         let _ = writeln!(stdout, "{}", format_server_metrics(&srv_m, sb));
         validate_server_measurements(&srv_m, sb).map_err(|e| (1, e))?;
-
-        let mcp_m =
-            measure_leader_mcp_suite(&mcp_bin, lb).map_err(|e| (1, format!("ERROR: {e}")))?;
-        let bun_ms = if lb.require_faster_than_bun_startup {
-            match measure_bun_version_p50_ms().map_err(|e| (1, format!("ERROR: {e}")))? {
-                Some(ms) => Some(ms),
-                None if parsed.strict || !parsed.allow_missing_bun => {
-                    return Err((1, "mcp-gate FAIL: bun unavailable to verify af-leader-mcp initialize < bun --version".into()));
-                }
-                None => {
-                    let _ = writeln!(
-                        stdout,
-                        "mcp-gate NOTE: bun unavailable locally; skipped bun --version comparison"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let bun_note = bun_ms
-            .map(|ms| format!(" vs bun_version_p50={ms:.4}ms"))
-            .unwrap_or_default();
-        let _ = writeln!(
-            stdout,
-            "mcp-gate METRICS: amfi_warmup={:.2}ms init_p50={:.4}ms (<= {:.4}ms{bun_note}) init_p95={:.4}ms (<= {:.4}ms) tools_list_p50={:.4}ms tools_list_p95={:.4}ms (<= {:.4}ms) rss={}KiB (<= {}KiB)",
-            mcp_m.amfi_warmup_ms,
-            mcp_m.init_p50_ms,
-            lb.init_p50_ms,
-            mcp_m.init_p95_ms,
-            lb.init_p95_ms,
-            mcp_m.tools_list_p50_ms,
-            mcp_m.tools_list_p95_ms,
-            lb.tools_list_p95_ms,
-            mcp_m.rss_kib,
-            lb.rss_kib,
-        );
-        validate_leader_mcp_measurements(&mcp_m, lb, bun_ms).map_err(|e| (1, e))?;
-        check_js_sha256_and_startup_gate(&repo_root, &parsed, mcp_m.init_p50_ms, bun_ms, stdout)
-            .map_err(|e| (1, e))?;
+        check_js_sha256_gate(&repo_root, &parsed, stdout).map_err(|e| (1, e))?;
         hotpath_bench::check_js_hotpaths_gate(&parsed, stdout).map_err(|e| (1, e))?;
     }
     let _ = writeln!(stdout, "size-speed-gate PASS");
@@ -1174,7 +807,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
         let _ = writeln!(
             stdout,
-            "Usage: af-desk-tools size-speed-gate [--repo-root <dir>] [--budget-file <path>] [--server-target-dir <dir>] [--gpui-target-dir <dir>] [--include-gpui] [--size-only] [--bench-only] [--strict] [--allow-missing-bun] [--allow-missing-node] [--sha256-iterations <N>] [--hotpath-iterations <N>] [--max-af-desk-server-bytes <N>] [--max-af-leader-mcp-bytes <N>] [--max-desk-gpui-bytes <N>]"
+            "Usage: af-desk-tools size-speed-gate [--repo-root <dir>] [--budget-file <path>] [--server-target-dir <dir>] [--gpui-target-dir <dir>] [--include-gpui] [--size-only] [--bench-only] [--strict] [--allow-missing-bun] [--allow-missing-node] [--sha256-iterations <N>] [--hotpath-iterations <N>] [--max-af-desk-server-bytes <N>] [--max-desk-gpui-bytes <N>]"
         );
         return 0;
     }
@@ -1204,10 +837,6 @@ mod tests {
                     limit_bytes: 33_554_432,
                     strict_lt: false,
                 },
-                af_leader_mcp: BinarySizeBudget {
-                    limit_bytes: 802_816,
-                    strict_lt: false,
-                },
                 desk_gpui: BinarySizeBudget {
                     limit_bytes: 41_943_040,
                     strict_lt: false,
@@ -1221,15 +850,6 @@ mod tests {
                 idle_rss_kib: 24_576,
                 health_p95_ms: 1.0,
                 snapshot_p95_ms: 3.0,
-            },
-            leader_mcp: LeaderMcpBudgets {
-                cold_runs: 5,
-                warm_requests: 50,
-                init_p50_ms: 15.0,
-                init_p95_ms: 30.0,
-                tools_list_p95_ms: 1.0,
-                rss_kib: 8_192,
-                require_faster_than_bun_startup: true,
             },
         }
     }
@@ -1272,8 +892,8 @@ mod tests {
             limit_bytes: 802_816,
             strict_lt: false,
         };
-        assert!(check_binary_size_limit("af-leader-mcp", 802_816, inclusive).is_ok());
-        assert!(check_binary_size_limit("af-leader-mcp", 802_817, inclusive).is_err());
+        assert!(check_binary_size_limit("desk-gpui", 802_816, inclusive).is_ok());
+        assert!(check_binary_size_limit("desk-gpui", 802_817, inclusive).is_err());
     }
 
     #[test]
@@ -1281,14 +901,14 @@ mod tests {
         let mut budgets = sample_budgets();
         let parsed = parse_gate_args(&[
             "--size-only".to_string(),
-            "--max-af-leader-mcp-bytes".to_string(),
+            "--max-af-desk-server-bytes".to_string(),
             "500000".to_string(),
         ])
         .expect("parse args");
         apply_cli_overrides(&mut budgets, &parsed);
-        assert_eq!(budgets.binaries.af_leader_mcp.limit_bytes, 500_000);
+        assert_eq!(budgets.binaries.af_desk_server.limit_bytes, 500_000);
         assert!(
-            check_binary_size_limit("af-leader-mcp", 735_472, budgets.binaries.af_leader_mcp)
+            check_binary_size_limit("af-desk-server", 735_472, budgets.binaries.af_desk_server)
                 .is_err()
         );
     }
@@ -1306,31 +926,23 @@ mod tests {
             "schema_version": 1,
             "binaries": {
                 "af_desk_server": { "limit_bytes": 200, "strict_lt": false },
-                "af_leader_mcp": { "limit_bytes": 50, "strict_lt": false },
                 "desk_gpui": { "limit_bytes": 300, "strict_lt": false }
             },
             "server": {
                 "cold_runs": 5, "warm_requests": 50,
                 "cold_start_p50_ms": 200.0, "cold_start_p95_ms": 300.0,
                 "idle_rss_kib": 24576, "health_p95_ms": 1.0, "snapshot_p95_ms": 3.0
-            },
-            "leader_mcp": {
-                "cold_runs": 5, "warm_requests": 50,
-                "init_p50_ms": 15.0, "init_p95_ms": 30.0,
-                "tools_list_p95_ms": 1.0, "rss_kib": 8192,
-                "require_faster_than_bun_startup": true
             }
         });
         let budget_file = root.join(".agent-flow/perf-budgets.json");
         fs::write(&budget_file, budget_json.to_string()).expect("write budgets");
 
         let suffix = env::consts::EXE_SUFFIX;
-        for (rel, len) in [
-            ("server-rs/target/release/af-desk-server", 128),
-            ("server-rs/target/release/af-leader-mcp", 40),
-        ] {
-            fs::write(root.join(format!("{rel}{suffix}")), vec![0u8; len]).expect("write bin");
-        }
+        fs::write(
+            root.join(format!("server-rs/target/release/af-desk-server{suffix}")),
+            vec![0u8; 128],
+        )
+        .expect("write bin");
 
         let pass_args = vec![
             "--repo-root".to_string(),
@@ -1347,15 +959,15 @@ mod tests {
         assert_eq!(run_cli(&pass_args, &mut out, &mut err), 0);
 
         let mut fail_args = pass_args;
-        fail_args.push("--max-af-leader-mcp-bytes".to_string());
-        fail_args.push("39".to_string());
+        fail_args.push("--max-af-desk-server-bytes".to_string());
+        fail_args.push("127".to_string());
         let (mut out2, mut err2) = (Vec::new(), Vec::new());
         assert_eq!(run_cli(&fail_args, &mut out2, &mut err2), 1);
-        assert!(String::from_utf8_lossy(&err2).contains("violates ceiling <= 39 B"));
+        assert!(String::from_utf8_lossy(&err2).contains("violates ceiling <= 127 B"));
     }
 
     #[test]
-    fn validates_server_and_mcp_latency_and_rss_budgets() {
+    fn validates_server_latency_and_rss_budgets() {
         let budgets = sample_budgets();
         let srv_ok = ServerMeasurements {
             amfi_warmup_ms: 200.0,
@@ -1375,17 +987,6 @@ mod tests {
         srv_bad.idle_rss_kib = 24_577;
         assert!(validate_server_measurements(&srv_bad, &budgets.server).is_err());
 
-        let mcp_ok = LeaderMcpMeasurements {
-            amfi_warmup_ms: 50.0,
-            init_p50_ms: 3.1,
-            init_p95_ms: 4.5,
-            tools_list_p50_ms: 0.08,
-            tools_list_p95_ms: 0.15,
-            rss_kib: 2_176,
-        };
-        assert!(validate_leader_mcp_measurements(&mcp_ok, &budgets.leader_mcp, Some(4.0)).is_ok());
-        assert!(validate_leader_mcp_measurements(&mcp_ok, &budgets.leader_mcp, Some(3.1)).is_err());
-
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
             let err_actual = check_le_f64("server-gate", "cold start p50", bad, 200.0)
                 .expect_err("actual invalid timing must fail");
@@ -1393,45 +994,7 @@ mod tests {
             let err_budget = check_le_f64("server-gate", "cold start p50", 10.0, bad)
                 .expect_err("budget invalid timing must fail");
             assert!(err_budget.contains("invalid timing"), "err={err_budget}");
-
-            let mut bad_mcp = mcp_ok.clone();
-            bad_mcp.init_p50_ms = bad;
-            let err_mcp =
-                validate_leader_mcp_measurements(&bad_mcp, &budgets.leader_mcp, Some(4.0))
-                    .expect_err("init_p50_ms invalid timing must fail");
-            assert!(err_mcp.contains("invalid timing"), "err={err_mcp}");
-
-            let err_bun = validate_leader_mcp_measurements(&mcp_ok, &budgets.leader_mcp, Some(bad))
-                .expect_err("bun_startup_p50_ms invalid timing must fail");
-            assert!(
-                err_bun.contains("invalid bun --version p50"),
-                "err={err_bun}"
-            );
         }
-        let err_bun_zero =
-            validate_leader_mcp_measurements(&mcp_ok, &budgets.leader_mcp, Some(0.0))
-                .expect_err("bun_startup_p50_ms=0.0 must fail closed");
-        assert!(
-            err_bun_zero.contains("invalid bun --version p50"),
-            "err={err_bun_zero}"
-        );
-
-        let mut zero_mcp = mcp_ok;
-        zero_mcp.init_p50_ms = 0.0;
-        let err_init_zero_some =
-            validate_leader_mcp_measurements(&zero_mcp, &budgets.leader_mcp, Some(4.0))
-                .expect_err("init_p50_ms=0.0 with Some(bun) must fail closed");
-        assert!(
-            err_init_zero_some.contains("invalid initialize p50"),
-            "err={err_init_zero_some}"
-        );
-        let err_init_zero_none =
-            validate_leader_mcp_measurements(&zero_mcp, &budgets.leader_mcp, None)
-                .expect_err("init_p50_ms=0.0 with None must fail closed");
-        assert!(
-            err_init_zero_none.contains("invalid initialize p50"),
-            "err={err_init_zero_none}"
-        );
 
         let mut nan_srv = srv_ok;
         nan_srv.cold_p50_ms = f64::NAN;
@@ -1451,7 +1014,6 @@ mod tests {
         let path = repo_root.join(".agent-flow/perf-budgets.json");
         let loaded = load_budgets(&path).expect("load committed perf-budgets.json");
         assert_eq!(loaded.binaries.af_desk_server.limit_bytes, 28_177_157);
-        assert_eq!(loaded.binaries.af_leader_mcp.limit_bytes, 898_349);
         assert_eq!(loaded.binaries.desk_gpui.limit_bytes, 41_943_040);
         assert_eq!(loaded.server.cold_runs, 5);
         assert_eq!(loaded.server.cold_start_p50_ms, 200.0);
@@ -1552,59 +1114,37 @@ mod tests {
     }
 
     #[test]
-    fn validates_nonzero_run_counts_and_times_out_hung_mcp_stdio() {
-        let dir = TempTestDir::create("unit-timeout").expect("temp dir");
+    fn validates_nonzero_run_counts() {
+        let dir = TempTestDir::create("unit-counts").expect("temp dir");
         let bad_budget = dir.0.join("bad-budgets.json");
         let mut bad_json = serde_json::json!({
             "schema_version": 1,
             "binaries": {
                 "af_desk_server": { "limit_bytes": 200, "strict_lt": false },
-                "af_leader_mcp": { "limit_bytes": 50, "strict_lt": false },
                 "desk_gpui": { "limit_bytes": 300, "strict_lt": false }
             },
             "server": {
                 "cold_runs": 0, "warm_requests": 50,
                 "cold_start_p50_ms": 200.0, "cold_start_p95_ms": 300.0,
                 "idle_rss_kib": 24576, "health_p95_ms": 1.0, "snapshot_p95_ms": 3.0
-            },
-            "leader_mcp": {
-                "cold_runs": 5, "warm_requests": 50,
-                "init_p50_ms": 15.0, "init_p95_ms": 30.0,
-                "tools_list_p95_ms": 1.0, "rss_kib": 8192,
-                "require_faster_than_bun_startup": true
             }
         });
         fs::write(&bad_budget, bad_json.to_string()).expect("write bad budgets");
         assert!(load_budgets(&bad_budget).is_err());
 
         bad_json["server"]["cold_runs"] = serde_json::json!(1);
-        bad_json["leader_mcp"]["warm_requests"] = serde_json::json!(0);
-        fs::write(&bad_budget, bad_json.to_string()).expect("write bad mcp budgets");
+        bad_json["server"]["warm_requests"] = serde_json::json!(0);
+        fs::write(&bad_budget, bad_json.to_string()).expect("write bad warm budgets");
         assert!(load_budgets(&bad_budget).is_err());
-
-        let mut b = sample_budgets();
-        b.leader_mcp.warm_requests = 0;
-        assert!(measure_leader_mcp_suite(Path::new("/bin/sh"), &b.leader_mcp).is_err());
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let script = dir.0.join("hang-mcp.sh");
-            fs::write(&script, "#!/bin/sh\nsleep 2\n").expect("write hang script");
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
-            let err = run_single_mcp_probe(&script, 0, Duration::from_millis(50))
-                .expect_err("must timeout on hung stdio");
-            assert!(err.contains("timeout"), "unexpected err: {err}");
-        }
     }
 
     #[test]
     fn strict_js_comparison_rejects_equal_or_slower_rust() {
-        assert!(validate_rust_faster_than_js("bun", 10.0, 20.0, 2.0, 4.0).is_ok());
-        assert!(validate_rust_faster_than_js("bun", 20.0, 20.0, 2.0, 4.0).is_err());
-        assert!(validate_rust_faster_than_js("bun", 25.0, 20.0, 2.0, 4.0).is_err());
-        assert!(validate_rust_faster_than_js("node", 10.0, 20.0, 4.0, 4.0).is_err());
-        assert!(validate_rust_faster_than_js("node", 10.0, 20.0, 5.0, 4.0).is_err());
+        assert!(validate_rust_faster_than_js("bun", 10.0, 20.0).is_ok());
+        assert!(validate_rust_faster_than_js("bun", 20.0, 20.0).is_err());
+        assert!(validate_rust_faster_than_js("bun", 25.0, 20.0).is_err());
+        assert!(validate_rust_faster_than_js("node", 10.0, 10.0).is_err());
+        assert!(validate_rust_faster_than_js("node", 15.0, 10.0).is_err());
     }
 
     #[test]
@@ -1642,20 +1182,12 @@ mod tests {
     fn rejects_non_finite_and_non_positive_timings_in_js_validators() {
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
             assert!(
-                validate_rust_faster_than_js("bun", bad, 20.0, 2.0, 4.0).is_err(),
+                validate_rust_faster_than_js("bun", bad, 20.0).is_err(),
                 "rust_sha256_ms={bad} must fail"
             );
             assert!(
-                validate_rust_faster_than_js("bun", 10.0, bad, 2.0, 4.0).is_err(),
+                validate_rust_faster_than_js("bun", 10.0, bad).is_err(),
                 "js_sha256_ms={bad} must fail"
-            );
-            assert!(
-                validate_rust_faster_than_js("bun", 10.0, 20.0, bad, 4.0).is_err(),
-                "rust_startup_ms={bad} must fail"
-            );
-            assert!(
-                validate_rust_faster_than_js("bun", 10.0, 20.0, 2.0, bad).is_err(),
-                "js_startup_ms={bad} must fail"
             );
         }
 
@@ -1678,16 +1210,8 @@ mod tests {
             ..GateArgs::default()
         };
         let mut out = Vec::new();
-        let err = check_js_sha256_and_startup_gate_with(
-            &strict_args,
-            1000,
-            10.0,
-            2.0,
-            None,
-            &mut out,
-            |_, _, _| Ok(None),
-        )
-        .expect_err("--strict must fail closed even with allow-missing flags");
+        let err = check_js_sha256_gate_with(&strict_args, 1000, 10.0, &mut out, |_, _| Ok(None))
+            .expect_err("--strict must fail closed even with allow-missing flags");
         assert!(err.contains("bun unavailable"), "unexpected err: {err}");
 
         let missing_node_args = GateArgs {
@@ -1696,22 +1220,14 @@ mod tests {
             ..GateArgs::default()
         };
         let mut out2 = Vec::new();
-        let err2 = check_js_sha256_and_startup_gate_with(
-            &missing_node_args,
-            1000,
-            10.0,
-            2.0,
-            Some(5.0),
-            &mut out2,
-            |prog, _, _| match prog {
-                "bun" => Ok(Some(JsRuntimeMetrics {
-                    startup_ms: 5.0,
-                    sha256_ms: 100.0,
-                })),
-                _ => Ok(None),
-            },
-        )
-        .expect_err("missing node without --allow-missing-node must fail closed");
+        let err2 =
+            check_js_sha256_gate_with(&missing_node_args, 1000, 10.0, &mut out2, |prog, _| {
+                match prog {
+                    "bun" => Ok(Some(100.0)),
+                    _ => Ok(None),
+                }
+            })
+            .expect_err("missing node without --allow-missing-node must fail closed");
         assert!(err2.contains("node unavailable"), "unexpected err: {err2}");
 
         let both_allowed_args = GateArgs {
@@ -1720,34 +1236,24 @@ mod tests {
             ..GateArgs::default()
         };
         let mut out3 = Vec::new();
-        let err3 = check_js_sha256_and_startup_gate_with(
-            &both_allowed_args,
-            1000,
-            10.0,
-            2.0,
-            None,
-            &mut out3,
-            |_, _, _| Ok(None),
-        )
-        .expect_err("both runtimes missing with allow flags must fail closed (!compared_any)");
+        let err3 =
+            check_js_sha256_gate_with(&both_allowed_args, 1000, 10.0, &mut out3, |_, _| Ok(None))
+                .expect_err(
+                    "both runtimes missing with allow flags must fail closed (!compared_any)",
+                );
         assert!(
             err3.contains("no JS runtime (bun or node) available"),
             "unexpected err: {err3}"
         );
 
         let mut out4 = Vec::new();
-        check_js_sha256_and_startup_gate_with(
+        check_js_sha256_gate_with(
             &both_allowed_args,
             1000,
             10.0,
-            2.0,
-            None,
             &mut out4,
-            |prog, _, _| match prog {
-                "bun" => Ok(Some(JsRuntimeMetrics {
-                    startup_ms: 5.0,
-                    sha256_ms: 100.0,
-                })),
+            |prog, _| match prog {
+                "bun" => Ok(Some(100.0)),
                 _ => Ok(None),
             },
         )

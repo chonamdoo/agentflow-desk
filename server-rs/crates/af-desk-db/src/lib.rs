@@ -23,6 +23,7 @@ pub mod history_paging;
 pub mod migrate;
 pub mod mobile_push;
 pub mod models;
+pub mod pm_swarm;
 pub mod project_brief_read;
 pub mod project_config;
 pub mod projection;
@@ -94,6 +95,10 @@ pub use factory::{
 };
 pub use migrate::{DbError, DeskDb};
 pub use models::*;
+pub use pm_swarm::{
+    BindingStatus, ConsumedHomeBinding, HomeTargetBinding, NewHomeTargetBinding, NewPmSwarmSlice,
+    PmSwarmNote, PmSwarmPlan, PmSwarmSlice, RoleTurnGuard, SliceMode, SliceProvenance, SliceState,
+};
 pub use project_brief_read::{
     ProjectQaReadAccess, ScopedOpenInboxItem, ScopedProjectQaBrief, ScopedProjectQaOutcome,
     SealedAfRunReceiptInfo, resolve_bot_project_readable_ids,

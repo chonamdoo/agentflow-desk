@@ -418,6 +418,7 @@ pub struct SpawnTurnParams {
     pub prompt: String,
     pub attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     pub is_queued_recovery: bool,
+    pub turn_wake: Option<crate::orchestration::role_wake::TurnWake>,
 }
 
 /// Probes an installed provider CLI binary in enriched `PATH` directories without reading `AFDESK_TEST_PROVIDER_BIN`.
@@ -496,27 +497,6 @@ pub struct CliTurnInvocationInput<'a> {
     pub handoff_context: Option<&'a str>,
     pub tool_profile: ToolProfile,
     pub permission_policy: TurnPermissionPolicy,
-}
-
-fn format_registered_projects(projects: &[(String, String)]) -> String {
-    let listed: Vec<String> = projects
-        .iter()
-        .filter_map(|(name, path)| {
-            let clean_name = sanitize_inline_field(name);
-            let clean_path = sanitize_inline_field(path);
-            match (clean_name.is_empty(), clean_path.is_empty()) {
-                (true, true) => None,
-                (false, true) => Some(clean_name),
-                (true, false) => Some(clean_path),
-                (false, false) => Some(format!("{clean_name} ({clean_path})")),
-            }
-        })
-        .collect();
-    if listed.is_empty() {
-        " No projects are currently registered.".to_string()
-    } else {
-        format!(" Active registered projects: {}.", listed.join("; "))
-    }
 }
 
 const AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION: &str = "Never invoke external browsers (such as ego-browser) or external orchestrators (such as Orca, OpenBot, CodeDen, or Ego) behind AgentFlow's back. \
@@ -768,19 +748,22 @@ pub fn build_role_system_prompt(ctx: &RolePromptContext<'_>) -> Option<String> {
 /// Formats per-turn dynamic session context (`Current UTC date` for `pm`/`orchestrator` and active registered projects for `orchestrator`) for user-prompt injection.
 pub fn format_session_turn_context_for_date(
     role: &str,
-    projects: &[(String, String)],
+    project_names: &[String],
     utc_date: chrono::NaiveDate,
+    fleet_counter: Option<&str>,
 ) -> Option<String> {
     match role.trim().to_ascii_lowercase().as_str() {
         "pm" => Some(format!(
             "[Turn Context]\n{}",
             format_utc_date_instruction(utc_date)
         )),
-        "orchestrator" => Some(format!(
-            "[Turn Context]\n{}\n{}",
-            format_utc_date_instruction(utc_date),
-            format_registered_projects(projects).trim()
-        )),
+        "orchestrator" => Some(
+            crate::orchestration::home_binding::format_home_turn_context(
+                utc_date,
+                project_names,
+                fleet_counter,
+            ),
+        ),
         _ => None,
     }
 }
@@ -1329,6 +1312,10 @@ pub struct SessionResumeDecision {
     pub effective_resume_token: Option<String>,
     pub reseed_reason: Option<SessionReseedReason>,
     pub use_structured_handoff: bool,
+}
+
+fn is_pm_session(session: &SessionRecord) -> bool {
+    session.role.trim().eq_ignore_ascii_case("pm") && session.project_id.is_some()
 }
 
 fn is_pm_or_orchestrator_role(role: &str) -> bool {
@@ -2788,6 +2775,7 @@ async fn drain_next_queued_turn(
     else {
         return;
     };
+    let turn_wake = state.take_queued_turn_wake(&turn_id);
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(db),
         state: Arc::clone(state),
@@ -2799,6 +2787,7 @@ async fn drain_next_queued_turn(
         prompt,
         attachments,
         is_queued_recovery: true,
+        turn_wake,
     });
 }
 
@@ -4210,6 +4199,7 @@ pub async fn prepare_session_turn_context_for_permission(
     cwd: &str,
     prompt: &str,
     permission: ResolvedPermission,
+    fleet_counter: Option<String>,
 ) -> PreparedSessionTurnContext {
     prepare_session_turn_context_with_options(
         db,
@@ -4224,6 +4214,7 @@ pub async fn prepare_session_turn_context_for_permission(
             skill_mcp_permission: Some(permission),
             skill_mcp_af_bin_override: None,
             skill_mcp_class_b_off: crate::skill_mcp::is_skill_mcp_class_b_off(),
+            fleet_counter,
         },
     )
     .await
@@ -4260,6 +4251,7 @@ pub async fn prepare_session_turn_context_with_skill_mcp_options(
             skill_mcp_permission: Some(skill_mcp.permission),
             skill_mcp_af_bin_override: skill_mcp.af_bin_override,
             skill_mcp_class_b_off: skill_mcp.afdesk_b_off || skill_mcp.af_b_off,
+            fleet_counter: None,
         },
     )
     .await
@@ -4272,6 +4264,7 @@ struct TurnContextResolveOptions {
     skill_mcp_permission: Option<ResolvedPermission>,
     skill_mcp_af_bin_override: Option<PathBuf>,
     skill_mcp_class_b_off: bool,
+    fleet_counter: Option<String>,
 }
 
 async fn prepare_session_turn_context_inner(
@@ -4296,6 +4289,7 @@ async fn prepare_session_turn_context_inner(
             skill_mcp_permission: None,
             skill_mcp_af_bin_override: None,
             skill_mcp_class_b_off: crate::skill_mcp::is_skill_mcp_class_b_off(),
+            fleet_counter: None,
         },
     )
     .await
@@ -4415,18 +4409,22 @@ async fn prepare_session_turn_context_with_options(
         (None, None)
     };
 
-    let orchestrator_projects: Vec<(String, String)> = if role_lower == "orchestrator" {
+    let orchestrator_projects: Vec<String> = if role_lower == "orchestrator" {
         run_db(db, |d| d.list_projects(false))
             .await
             .unwrap_or_default()
             .into_iter()
-            .map(|p| (p.name, p.path))
+            .map(|p| p.name)
             .collect()
     } else {
         Vec::new()
     };
-    let rendered_turn_context =
-        format_session_turn_context_for_date(&role_lower, &orchestrator_projects, utc_date);
+    let rendered_turn_context = format_session_turn_context_for_date(
+        &role_lower,
+        &orchestrator_projects,
+        utc_date,
+        options.fleet_counter.as_deref(),
+    );
     let (turn_context, turn_context_delivery) = if options.dedup_turn_context {
         turn_context_dedup::resolve_session_turn_context(
             &session.id,
@@ -6152,6 +6150,23 @@ async fn persist_session_turn_usage(
 
 /// Spawns a background provider CLI task for a session turn, racing completion against cancellation and timeout.
 pub fn spawn_session_turn(mut params: SpawnTurnParams) {
+    if is_pm_or_orchestrator_role(&params.session.role)
+        && !matches!(params.db.get_estop_state(), Ok((false, _, _)))
+    {
+        if let Err(err) =
+            params
+                .db
+                .append_session_turn_message(&params.session.id, "interrupt", &json!({}))
+        {
+            eprintln!(
+                "E-STOP role turn interrupt failed for {}: {err}",
+                params.session.id
+            );
+        }
+        let (db, realtime) = (params.db, params.realtime);
+        tokio::spawn(async move { sync_db_events_and_notify(&db, &realtime).await });
+        return;
+    }
     if !params.is_queued_recovery
         && params
             .db
@@ -6161,12 +6176,25 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         if let Ok(active_guard) = params.state.active_turns.lock()
             && active_guard.contains_key(&params.session.id)
         {
+            if let Some(wake) = params.turn_wake.take() {
+                params
+                    .state
+                    .park_queued_turn_wake(params.turn_id.clone(), wake);
+            }
             return;
         }
         if let Ok(Some((thread_id, turn_id, prompt, raw_attachments))) = params
             .db
             .next_queued_session_turn_with_attachments(&params.session.id)
         {
+            if params.turn_id != turn_id {
+                if let Some(wake) = params.turn_wake.take() {
+                    params
+                        .state
+                        .park_queued_turn_wake(params.turn_id.clone(), wake);
+                }
+                params.turn_wake = params.state.take_queued_turn_wake(&turn_id);
+            }
             params.thread_id = thread_id;
             params.turn_id = turn_id;
             params.prompt = prompt;
@@ -6205,6 +6233,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             prompt,
             attachments,
             is_queued_recovery,
+            turn_wake,
         } = params;
         let slot_guard = ActiveTurnSlotGuard {
             state: Arc::clone(&state),
@@ -6479,6 +6508,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             &preferred_cwd,
             &prompt,
             permission,
+            crate::orchestration::fleet_runtime::home_counter_line(state.orchestration()),
         )
         .await;
         let prepared_project_path = prepared_turn.project_path.clone();
@@ -6560,6 +6590,60 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         } else {
             None
         };
+        let pm_read_budget = crate::orchestration::pm_mcp::SharedReadBudget::default_turn();
+        let mut session_readonly_mcp = if is_pm_or_orchestrator_role(&session.role) {
+            crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_role_session(
+                Arc::clone(&db),
+                data_dir.clone(),
+                &session.id,
+                &session.role,
+                session.project_id.as_deref(),
+                provider,
+                is_pm_session(&session).then(|| {
+                    crate::readonly_brief_mcp::TurnReadOnlyCallBudget::with_shared_reads(
+                        crate::readonly_brief_mcp::MAX_READONLY_CALLS_PER_TURN,
+                        pm_read_budget.clone(),
+                    )
+                }),
+            )
+            .await
+        } else {
+            None
+        };
+        let pm_turn_mcp = if session_readonly_mcp.is_some() && is_pm_session(&session) {
+            crate::orchestration::pm_runtime::start_pm_turn_mcp(
+                &db,
+                &state,
+                &realtime,
+                &data_dir,
+                crate::orchestration::pm_runtime::PmTurnSpec {
+                    session: &session,
+                    turn_wake: turn_wake.as_ref(),
+                    provider,
+                    read_budget: pm_read_budget.clone(),
+                },
+            )
+            .await
+        } else {
+            None
+        };
+        let pm_swarm_attachment = pm_turn_mcp
+            .as_ref()
+            .map(crate::orchestration::pm_runtime::PmTurnMcp::attachment);
+        if let Some(active) = session_readonly_mcp.as_mut() {
+            active.attachment.pm_swarm = pm_swarm_attachment.clone();
+        }
+        let role_extras = crate::orchestration::pm_runtime::RoleTurnExtras {
+            pm_swarm: pm_swarm_attachment,
+            read_budget: is_pm_session(&session).then_some(pm_read_budget),
+            role_scope: crate::orchestration::pm_runtime::RoleScopeExec::for_session(
+                cfg!(target_os = "linux"),
+                &data_dir,
+                &session.role,
+                session.project_id.as_deref(),
+                &cli.binary,
+            ),
+        };
         let session_external_mcp =
             crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
                 &db,
@@ -6614,7 +6698,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             isolation: IsolationScope::Session,
             account_env: &runtime_account_env,
             routing: None,
-            readonly_mcp: None,
+            readonly_mcp: session_readonly_mcp
+                .as_ref()
+                .map(|active| active.attachment.clone()),
             session_work_items_mcp: session_work_items_mcp
                 .as_ref()
                 .map(|active| active.attachment.clone()),
@@ -6766,9 +6852,10 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 cancel_rx: Some(acp_cancel_rx),
             };
             let activity_for_progress = Arc::clone(&activity_sink);
+            let (cli_fut_cli, cli_fut_transport) = role_extras.exec_target(&cli, &active_transport);
             let mut cli_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
-                &cli,
-                &active_transport,
+                &cli_fut_cli,
+                &cli_fut_transport,
                 handles,
                 Some(Arc::clone(&evidence_sink)),
                 tool_approval_ctx.clone(),
@@ -6822,7 +6909,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 isolation: IsolationScope::Session,
                 account_env: &runtime_account_env,
                 routing: None,
-                readonly_mcp: None,
+                readonly_mcp: session_readonly_mcp
+                    .as_ref()
+                    .map(|active| active.attachment.clone()),
                 session_work_items_mcp: session_work_items_mcp
                     .as_ref()
                     .map(|active| active.attachment.clone()),
@@ -6864,9 +6953,11 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 cancel_rx: Some(retry_acp_cancel_rx),
             };
             let activity_for_retry = Arc::clone(&activity_sink);
+            let (retry_fut_cli, retry_fut_transport) =
+                role_extras.exec_target(&cli, &active_transport);
             let mut retry_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
-                &cli,
-                &active_transport,
+                &retry_fut_cli,
+                &retry_fut_transport,
                 retry_handles,
                 Some(Arc::clone(&evidence_sink)),
                 tool_approval_ctx.clone(),
@@ -6924,7 +7015,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 isolation: IsolationScope::Session,
                 account_env: &runtime_account_env,
                 routing: None,
-                readonly_mcp: None,
+                readonly_mcp: session_readonly_mcp
+                    .as_ref()
+                    .map(|active| active.attachment.clone()),
                 session_work_items_mcp: session_work_items_mcp
                     .as_ref()
                     .map(|active| active.attachment.clone()),
@@ -6959,9 +7052,10 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 cancel_rx: Some(fb_acp_cancel_rx),
             };
             let activity_for_fb = Arc::clone(&activity_sink);
+            let (fb_fut_cli, fb_fut_transport) = role_extras.exec_target(&cli, &active_transport);
             let mut fb_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
-                &cli,
-                &active_transport,
+                &fb_fut_cli,
+                &fb_fut_transport,
                 fb_handles,
                 Some(Arc::clone(&evidence_sink)),
                 tool_approval_ctx.clone(),
@@ -7014,9 +7108,11 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                             cancel_rx: Some(fallback_cancel_rx),
                         };
                         let activity_for_fallback = Arc::clone(&activity_sink);
+                        let (fallback_fut_cli, fallback_fut_transport) =
+                            role_extras.exec_target(&cli, &fallback_transport);
                         let mut fallback_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
-                            &cli,
-                            &fallback_transport,
+                            &fallback_fut_cli,
+                            &fallback_fut_transport,
                             fallback_handles,
                             Some(Arc::clone(&evidence_sink)),
                             tool_approval_ctx.clone(),
@@ -7117,7 +7213,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     isolation: IsolationScope::Session,
                     account_env: &runtime_account_env,
                     routing: None,
-                    readonly_mcp: None,
+                    readonly_mcp: session_readonly_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
                     session_work_items_mcp: session_work_items_mcp
                         .as_ref()
                         .map(|active| active.attachment.clone()),
@@ -7159,9 +7257,11 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                         cancel_rx: Some(reseed_acp_cancel_rx),
                     };
                     let activity_for_reseed = Arc::clone(&activity_sink);
+                    let (reseed_fut_cli, reseed_fut_transport) =
+                        role_extras.exec_target(&cli, &active_transport);
                     let mut reseed_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
-                        &cli,
-                        &active_transport,
+                        &reseed_fut_cli,
+                        &reseed_fut_transport,
                         reseed_handles,
                         Some(Arc::clone(&evidence_sink)),
                         tool_approval_ctx.clone(),
@@ -7228,7 +7328,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     isolation: IsolationScope::Session,
                     account_env: &runtime_account_env,
                     routing: None,
-                    readonly_mcp: None,
+                    readonly_mcp: session_readonly_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
                     session_work_items_mcp: session_work_items_mcp
                         .as_ref()
                         .map(|active| active.attachment.clone()),
@@ -7256,9 +7358,11 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     cancel_rx: Some(tr_cancel_rx),
                 };
                 let activity_for_tr = Arc::clone(&activity_sink);
+                let (tr_fut_cli, tr_fut_transport) =
+                    role_extras.exec_target(&cli, &active_transport);
                 let mut tr_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
-                    &cli,
-                    &active_transport,
+                    &tr_fut_cli,
+                    &tr_fut_transport,
                     tr_handles,
                     Some(Arc::clone(&evidence_sink)),
                     tool_approval_ctx.clone(),
@@ -7382,6 +7486,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 data_dir: &data_dir,
                 provider,
                 cli: &cli,
+                role_extras: &role_extras,
                 preferred_cwd: &preferred_cwd,
                 thread_id: &thread_id,
                 turn_id: &turn_id,
@@ -7978,8 +8083,11 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                         &realtime,
                         &data_dir,
                         &session.id,
-                        &turn_id,
-                        reset_for_retry.as_deref(),
+                        UsageLimitRetry {
+                            failed_turn_id: &turn_id,
+                            resets_at: reset_for_retry.as_deref(),
+                            turn_wake: turn_wake.clone(),
+                        },
                     )
                     .await;
                 }
@@ -8044,15 +8152,25 @@ fn is_eligible_for_usage_limit_retry(
     Ok(consecutive <= 3)
 }
 
+struct UsageLimitRetry<'a> {
+    failed_turn_id: &'a str,
+    resets_at: Option<&'a str>,
+    turn_wake: Option<crate::orchestration::role_wake::TurnWake>,
+}
+
 async fn maybe_schedule_usage_limit_auto_retry(
     db: &Arc<DeskDb>,
     state: &Arc<Batch3State>,
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
     session_id: &str,
-    failed_turn_id: &str,
-    resets_at: Option<&str>,
+    retry: UsageLimitRetry<'_>,
 ) {
+    let UsageLimitRetry {
+        failed_turn_id,
+        resets_at,
+        turn_wake,
+    } = retry;
     if !read_sessions_settings(&read_settings_json(data_dir)).auto_retry {
         return;
     }
@@ -8164,6 +8282,7 @@ async fn maybe_schedule_usage_limit_auto_retry(
             prompt: retry_prompt,
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake,
         });
     });
 }
@@ -8227,6 +8346,7 @@ struct SessionFailoverContext<'a> {
     data_dir: &'a Path,
     provider: SupportedProvider,
     cli: &'a ProviderCli,
+    role_extras: &'a crate::orchestration::pm_runtime::RoleTurnExtras,
     preferred_cwd: &'a str,
     thread_id: &'a str,
     turn_id: &'a str,
@@ -8393,6 +8513,7 @@ async fn execute_session_failover_attempt(
         ctx.preferred_cwd,
         ctx.prompt,
         ctx.permission,
+        crate::orchestration::fleet_runtime::home_counter_line(ctx.state.orchestration()),
     )
     .await;
     let backup_skill_mcp = prepared.skill_mcp.clone();
@@ -8448,6 +8569,23 @@ async fn execute_session_failover_attempt(
         None,
     )
     .await;
+    let mut backup_readonly_mcp = if is_pm_or_orchestrator_role(&attempt_session.role) {
+        crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_role_session(
+            Arc::clone(ctx.db),
+            ctx.data_dir.to_path_buf(),
+            &attempt_session.id,
+            &attempt_session.role,
+            attempt_session.project_id.as_deref(),
+            ctx.provider,
+            ctx.role_extras.read_only_budget(),
+        )
+        .await
+    } else {
+        None
+    };
+    if let Some(active) = backup_readonly_mcp.as_mut() {
+        active.attachment.pm_swarm = ctx.role_extras.pm_swarm.clone();
+    }
     let transport = match ctx.provider.try_launch(&TurnRequest {
         prompt: &effective_prompt,
         resume_token: None,
@@ -8459,7 +8597,9 @@ async fn execute_session_failover_attempt(
         isolation: IsolationScope::Session,
         account_env: &runtime_account_env,
         routing: None,
-        readonly_mcp: None,
+        readonly_mcp: backup_readonly_mcp
+            .as_ref()
+            .map(|active| active.attachment.clone()),
         session_work_items_mcp: mcp.as_ref().map(|active| active.attachment.clone()),
         skill_mcp: backup_skill_mcp
             .as_ref()
@@ -8543,9 +8683,10 @@ async fn execute_session_failover_attempt(
                     provider: ctx.provider.id().to_string(),
                     cwd: Some(ctx.cli.cwd.clone()),
                 });
+            let (fut_cli, fut_transport) = ctx.role_extras.exec_target(ctx.cli, &transport);
             let mut fut = std::pin::pin!(run_turn_with_evidence_and_approval(
-                ctx.cli,
-                &transport,
+                &fut_cli,
+                &fut_transport,
                 handles,
                 Some(Arc::clone(&backup_evidence_sink)),
                 fo_tool_approval,
@@ -9428,30 +9569,28 @@ mod tests {
             ));
         }
 
-        let projects = vec![
-            ("Alpha".to_string(), "/work/alpha".to_string()),
-            ("Beta".to_string(), "/work/beta".to_string()),
-        ];
+        let projects = vec!["Alpha".to_string(), "Beta".to_string()];
         let today = chrono::Utc::now().date_naive();
         let expected_date = current_utc_date_instruction();
-        let pm_turn_ctx =
-            format_session_turn_context_for_date("pm", &projects, today).expect("pm turn ctx");
+        let pm_turn_ctx = format_session_turn_context_for_date("pm", &projects, today, None)
+            .expect("pm turn ctx");
         assert!(pm_turn_ctx.contains(&expected_date));
-        assert!(!pm_turn_ctx.contains("Alpha (/work/alpha)"));
+        assert!(!pm_turn_ctx.contains("Alpha"));
 
-        let orch_turn_ctx = format_session_turn_context_for_date("orchestrator", &projects, today)
-            .expect("orch turn ctx");
+        let orch_turn_ctx =
+            format_session_turn_context_for_date("orchestrator", &projects, today, None)
+                .expect("orch turn ctx");
         assert!(orch_turn_ctx.contains(&expected_date));
-        assert!(orch_turn_ctx.contains("Alpha (/work/alpha)"));
-        assert!(orch_turn_ctx.contains("Beta (/work/beta)"));
+        assert!(orch_turn_ctx.contains("Registered projects: 2 (Alpha, Beta)."));
+        assert!(!orch_turn_ctx.contains("/work/alpha"));
 
-        let orch_empty_ctx = format_session_turn_context_for_date("orchestrator", &[], today)
+        let orch_empty_ctx = format_session_turn_context_for_date("orchestrator", &[], today, None)
             .expect("orch empty turn ctx");
         assert!(orch_empty_ctx.contains(&expected_date));
-        assert!(orch_empty_ctx.contains("No projects are currently registered."));
+        assert!(orch_empty_ctx.contains("Registered projects: 0."));
 
-        assert!(format_session_turn_context_for_date("agent", &projects, today).is_none());
-        assert!(format_session_turn_context_for_date("worker", &projects, today).is_none());
+        assert!(format_session_turn_context_for_date("agent", &projects, today, None).is_none());
+        assert!(format_session_turn_context_for_date("worker", &projects, today, None).is_none());
 
         assert!(
             build_role_system_prompt(&RolePromptContext {
@@ -11070,23 +11209,19 @@ done
             turn3.effective_prompt
         );
 
-        let projects_v1 = vec![("Alpha".to_string(), "/work/alpha".to_string())];
-        let projects_v2 = vec![
-            ("Alpha".to_string(), "/work/alpha".to_string()),
-            ("Beta".to_string(), "/work/beta".to_string()),
-        ];
+        let projects_v1 = vec!["Alpha".to_string()];
+        let projects_v2 = vec!["Alpha".to_string(), "Beta".to_string()];
         let orch_ctx_day1 =
-            format_session_turn_context_for_date("orchestrator", &projects_v1, day1)
+            format_session_turn_context_for_date("orchestrator", &projects_v1, day1, None)
                 .expect("day1 ctx");
         let orch_ctx_day2 =
-            format_session_turn_context_for_date("orchestrator", &projects_v2, day2)
+            format_session_turn_context_for_date("orchestrator", &projects_v2, day2, None)
                 .expect("day2 ctx");
         assert!(orch_ctx_day1.contains("Current UTC date: 2026-11-29."));
-        assert!(orch_ctx_day1.contains("Alpha (/work/alpha)"));
-        assert!(!orch_ctx_day1.contains("Beta (/work/beta)"));
+        assert!(orch_ctx_day1.contains("(Alpha)"));
+        assert!(!orch_ctx_day1.contains("Beta"));
         assert!(orch_ctx_day2.contains("Current UTC date: 2026-11-30."));
-        assert!(orch_ctx_day2.contains("Alpha (/work/alpha)"));
-        assert!(orch_ctx_day2.contains("Beta (/work/beta)"));
+        assert!(orch_ctx_day2.contains("(Alpha, Beta)"));
 
         let pm_sys = build_role_system_prompt(&RolePromptContext {
             role: "pm",
@@ -11095,8 +11230,10 @@ done
         })
         .expect("pm static");
         assert!(!pm_sys.contains("Current UTC date:"));
-        let pm_ctx_day1 = format_session_turn_context_for_date("pm", &[], day1).expect("pm d1");
-        let pm_ctx_day2 = format_session_turn_context_for_date("pm", &[], day2).expect("pm d2");
+        let pm_ctx_day1 =
+            format_session_turn_context_for_date("pm", &[], day1, None).expect("pm d1");
+        let pm_ctx_day2 =
+            format_session_turn_context_for_date("pm", &[], day2, None).expect("pm d2");
         assert!(pm_ctx_day1.contains("Current UTC date: 2026-11-29."));
         assert!(pm_ctx_day2.contains("Current UTC date: 2026-11-30."));
 
@@ -12069,6 +12206,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "hello".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake: None,
         });
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -12247,6 +12385,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "run nightly".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake: None,
         });
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -12352,6 +12491,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "hang forever".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake: None,
         });
 
         let wait_started = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -13144,28 +13284,25 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let day2 = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).expect("day2");
         let ctx_a = format_session_turn_context_for_date(
             "orchestrator",
-            &[("Alpha".to_string(), "/work/alpha".to_string())],
+            &["Alpha".to_string()],
             day1,
+            None,
         )
         .expect("ctx_a");
         let sha_a = af_desk_db::write::sha256_lower_hex(ctx_a.as_bytes());
         let ctx_ab = format_session_turn_context_for_date(
             "orchestrator",
-            &[
-                ("Alpha".to_string(), "/work/alpha".to_string()),
-                ("Beta".to_string(), "/work/beta".to_string()),
-            ],
+            &["Alpha".to_string(), "Beta".to_string()],
             day1,
+            None,
         )
         .expect("ctx_ab");
         let sha_ab = af_desk_db::write::sha256_lower_hex(ctx_ab.as_bytes());
         let ctx_day2 = format_session_turn_context_for_date(
             "orchestrator",
-            &[
-                ("Alpha".to_string(), "/work/alpha".to_string()),
-                ("Beta".to_string(), "/work/beta".to_string()),
-            ],
+            &["Alpha".to_string(), "Beta".to_string()],
             day2,
+            None,
         )
         .expect("ctx_day2");
         let sha_day2 = af_desk_db::write::sha256_lower_hex(ctx_day2.as_bytes());
@@ -13314,7 +13451,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
     fn turn_context_dedup_is_disabled_when_class_b_off() {
         let sid = format!("s-b-off-{}", uuid::Uuid::new_v4());
         let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).expect("day");
-        let ctx = format_session_turn_context_for_date("pm", &[], day).expect("ctx");
+        let ctx = format_session_turn_context_for_date("pm", &[], day, None).expect("ctx");
 
         let (first, delivery) =
             super::turn_context_dedup::resolve_session_turn_context_with_class_b_off(
@@ -13742,6 +13879,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 prompt: text.to_string(),
                 attachments: Vec::new(),
                 is_queued_recovery: false,
+                turn_wake: None,
             });
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             while !wait_completed(&db, &sess.id, idx) {
@@ -13796,6 +13934,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "turn 3".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake: None,
         });
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while !wait_completed(&db, &sess.id, 3) {
@@ -14396,6 +14535,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 data_dir: &dir,
                 provider: crate::providers::SupportedProvider::Claude,
                 cli: &cli,
+                role_extras: &crate::orchestration::pm_runtime::RoleTurnExtras::default(),
                 preferred_cwd: "/tmp/ws",
                 thread_id: "th-1",
                 turn_id: "turn-1",
@@ -14566,6 +14706,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     skill_mcp_permission: None,
                     skill_mcp_af_bin_override: None,
                     skill_mcp_class_b_off: false,
+                    fleet_counter: None,
                 },
             )
             .await;
@@ -14597,6 +14738,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     skill_mcp_permission: None,
                     skill_mcp_af_bin_override: None,
                     skill_mcp_class_b_off: true,
+                    fleet_counter: None,
                 },
             )
             .await;
@@ -14942,6 +15084,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "Should we split?".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake: None,
         });
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -14996,6 +15139,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "hi".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake: None,
         });
 
         let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -15129,6 +15273,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 data_dir: &dir,
                 provider: crate::providers::SupportedProvider::Claude,
                 cli: &provider_cli,
+                role_extras: &crate::orchestration::pm_runtime::RoleTurnExtras::default(),
                 preferred_cwd: &dir.to_string_lossy(),
                 thread_id: &thread_id,
                 turn_id: &turn_id,
@@ -15292,6 +15437,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "Turn 2 follow-up".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake: None,
         });
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -15366,6 +15512,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "S2 follow-up".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake: None,
         });
         let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {

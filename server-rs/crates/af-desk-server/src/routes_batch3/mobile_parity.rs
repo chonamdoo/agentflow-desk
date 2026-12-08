@@ -1041,7 +1041,22 @@ async fn handle_estop_post(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         .unwrap_or(true);
     if enabled {
         let res = run_db(ctx.db, move |db| db.set_estop(true)).await;
+        if res.is_ok() {
+            crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
+                ctx.db,
+                &ctx.state.orchestration().fleet,
+            )
+            .await;
+        }
         ctx.realtime.computer_use.terminate_all_helpers().await;
+        if res.is_ok()
+            && let Err(err) =
+                crate::orchestration::role_wake::halt_role_turns(ctx.db, ctx.state, ctx.realtime)
+                    .await
+        {
+            eprintln!("E-STOP role turn halt failed: {err}");
+            return db_error_response(err, &b1);
+        }
         return match res {
             Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
@@ -1051,6 +1066,13 @@ async fn handle_estop_post(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     let mobile_device_id = verified_mobile_session_id(ctx);
     if mobile_device_id.is_none() && is_owner_approval_actor(ctx.actor) {
         let res = run_db(ctx.db, move |db| db.set_estop(false)).await;
+        if res.is_ok() {
+            crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
+                ctx.db,
+                &ctx.state.orchestration().fleet,
+            )
+            .await;
+        }
         if res.is_ok() {
             ctx.realtime.computer_use.clear_estop_state();
         }
@@ -1148,6 +1170,13 @@ async fn handle_estop_post(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let res = run_db(ctx.db, move |db| db.set_estop(false)).await;
+    if res.is_ok() {
+        crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
+            ctx.db,
+            &ctx.state.orchestration().fleet,
+        )
+        .await;
+    }
     match res {
         Ok(mut val) => {
             ctx.realtime.computer_use.clear_estop_state();
