@@ -338,6 +338,113 @@ impl RemoteAttachProgress {
             None
         }
     }
+
+    pub fn stage_revision(&self) -> u64 {
+        if self.failed_stage().is_some()
+            || matches!(self.step_verify_exchange, RemoteAttachStepState::Done)
+        {
+            5
+        } else if matches!(self.step_verify_exchange, RemoteAttachStepState::Active) {
+            4
+        } else if matches!(self.step_forward, RemoteAttachStepState::Active) {
+            3
+        } else if matches!(self.step_issue_code, RemoteAttachStepState::Active) {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+/// Ordered revision coordinate `(connection_epoch, resync_epoch, seq)` for monotonic state/status application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct RevisionStamp {
+    pub connection_epoch: u64,
+    pub resync_epoch: u64,
+    pub seq: u64,
+}
+
+impl RevisionStamp {
+    /// Creates a new revision coordinate.
+    pub const fn new(connection_epoch: u64, resync_epoch: u64, seq: u64) -> Self {
+        Self {
+            connection_epoch,
+            resync_epoch,
+            seq,
+        }
+    }
+}
+
+/// Class A monotonic revision guard dropping stale lower-revision state and status responses.
+#[derive(Debug, Clone, Default)]
+pub struct MonotonicRevisionGuard {
+    min_connection_epoch: u64,
+    last_applied: Option<RevisionStamp>,
+}
+
+impl MonotonicRevisionGuard {
+    /// Creates a new guard accepting initial state from any epoch.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a guard anchored to an initial connection epoch.
+    pub fn with_connection_epoch(connection_epoch: u64) -> Self {
+        Self {
+            min_connection_epoch: connection_epoch,
+            last_applied: None,
+        }
+    }
+
+    /// Returns the most recently accepted revision coordinate.
+    pub fn last_applied(&self) -> Option<RevisionStamp> {
+        self.last_applied
+    }
+
+    /// Advances the active connection epoch and clears prior epoch sequence state so a new server resets cleanly.
+    pub fn reset_for_connection_epoch(&mut self, connection_epoch: u64) {
+        if connection_epoch > self.min_connection_epoch {
+            self.min_connection_epoch = connection_epoch;
+        }
+        if self
+            .last_applied
+            .is_some_and(|last| last.connection_epoch < self.min_connection_epoch)
+        {
+            self.last_applied = None;
+        }
+    }
+
+    /// Advances the resync epoch within `connection_epoch` so earlier in-flight responses are superseded.
+    pub fn advance_resync_epoch(&mut self, connection_epoch: u64, resync_epoch: u64) {
+        self.accept_at_least(RevisionStamp::new(connection_epoch, resync_epoch, 0));
+    }
+
+    /// Accepts `incoming` if it belongs to the active epoch and does not regress `(connection_epoch, resync_epoch, seq)`.
+    pub fn accept_at_least(&mut self, incoming: RevisionStamp) -> bool {
+        self.accept_internal(incoming, false)
+    }
+
+    /// Accepts `incoming` only if it strictly advances beyond the last applied revision in the active epoch.
+    pub fn accept_strict(&mut self, incoming: RevisionStamp) -> bool {
+        self.accept_internal(incoming, true)
+    }
+
+    fn accept_internal(&mut self, incoming: RevisionStamp, strict: bool) -> bool {
+        if incoming.connection_epoch < self.min_connection_epoch {
+            return false;
+        }
+        let allowed = match self.last_applied {
+            None => true,
+            Some(last) if strict => incoming > last,
+            Some(last) => incoming >= last,
+        };
+        if !allowed {
+            return false;
+        }
+        self.min_connection_epoch = self.min_connection_epoch.max(incoming.connection_epoch);
+        self.last_applied = Some(incoming);
+        true
+    }
 }
 
 pub enum StartupBootstrapOutcome<Local> {
@@ -1577,5 +1684,56 @@ printf '{"code":"CODE-1","instanceId":"inst-1","version":"0.9.1"}\n'
                 }
             }
         }
+    }
+
+    #[test]
+    fn monotonic_revision_guard_drops_stale_and_allows_epoch_and_resync_resets() {
+        let mut guard = MonotonicRevisionGuard::with_connection_epoch(1);
+        assert_eq!(guard.last_applied(), None);
+
+        assert!(guard.accept_at_least(RevisionStamp::new(1, 0, 5)));
+        assert!(guard.accept_at_least(RevisionStamp::new(1, 0, 5)));
+        assert!(guard.accept_at_least(RevisionStamp::new(1, 0, 12)));
+        assert!(!guard.accept_at_least(RevisionStamp::new(1, 0, 11)));
+        assert!(!guard.accept_at_least(RevisionStamp::new(0, 99, 999)));
+        assert_eq!(guard.last_applied(), Some(RevisionStamp::new(1, 0, 12)));
+
+        assert!(guard.accept_at_least(RevisionStamp::new(1, 1, 2)));
+        assert!(!guard.accept_at_least(RevisionStamp::new(1, 0, 500)));
+        assert!(!guard.accept_at_least(RevisionStamp::new(1, 1, 1)));
+        assert!(guard.accept_at_least(RevisionStamp::new(1, 1, 3)));
+
+        guard.reset_for_connection_epoch(2);
+        assert_eq!(guard.last_applied(), None);
+        assert!(!guard.accept_at_least(RevisionStamp::new(1, 5, 999)));
+        assert!(guard.accept_at_least(RevisionStamp::new(2, 0, 1)));
+    }
+
+    #[test]
+    fn monotonic_revision_guard_strict_status_rejects_duplicates_and_pre_transition_responses() {
+        let mut guard = MonotonicRevisionGuard::with_connection_epoch(1);
+        assert!(guard.accept_strict(RevisionStamp::new(1, 0, 1)));
+        assert!(!guard.accept_strict(RevisionStamp::new(1, 0, 1)));
+        assert!(guard.accept_strict(RevisionStamp::new(1, 0, 3)));
+        assert!(!guard.accept_strict(RevisionStamp::new(1, 0, 2)));
+
+        guard.advance_resync_epoch(1, 1);
+        assert!(!guard.accept_strict(RevisionStamp::new(1, 0, 99)));
+        assert!(guard.accept_strict(RevisionStamp::new(1, 1, 1)));
+
+        let step1 = RemoteAttachProgress::checking_destination("host");
+        let step2 = RemoteAttachProgress::connecting("host");
+        let step4 = RemoteAttachProgress::verifying_exchange("host", 4327, Some(4327));
+        let done = RemoteAttachProgress::connected("host", 4327, Some(4327));
+
+        let mut progress_guard = MonotonicRevisionGuard::new();
+        progress_guard.reset_for_connection_epoch(1);
+        assert!(progress_guard.accept_strict(RevisionStamp::new(1, 0, step1.stage_revision())));
+        assert!(progress_guard.accept_strict(RevisionStamp::new(1, 0, step4.stage_revision())));
+        assert!(!progress_guard.accept_strict(RevisionStamp::new(1, 0, step2.stage_revision())));
+        assert!(progress_guard.accept_strict(RevisionStamp::new(1, 0, done.stage_revision())));
+
+        progress_guard.reset_for_connection_epoch(2);
+        assert!(progress_guard.accept_strict(RevisionStamp::new(2, 0, step1.stage_revision())));
     }
 }

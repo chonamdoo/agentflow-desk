@@ -57,6 +57,7 @@ use desk_protocol::{
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
+use tokio::sync::watch;
 
 use crate::add_bot_modal::{
     PresetBotSpec, PresetRoomProvisionPlan, match_existing_bot_id, next_available_slug_from_strs,
@@ -149,7 +150,12 @@ pub enum BackendMsg {
     HeartbeatAck,
     HeartbeatMissed,
     RealtimeConnectionChanged(ConnectionState),
-    HostStatusLoaded(Result<HostStatusResponse, String>),
+    HostStatusLoaded {
+        connection: u64,
+        resync_epoch: u64,
+        request_seq: u64,
+        result: Result<HostStatusResponse, String>,
+    },
     HostModeChanged(HostMode),
     HostResumeResult(Result<HostResumeResponse, String>),
     AbortOutcome {
@@ -797,6 +803,10 @@ impl BackendMsg {
             | Self::OpenAddAccountModal(generation)
             | Self::CloseAddAccountModal(generation)
             | Self::ServerReady { generation, .. }
+            | Self::HostStatusLoaded {
+                connection: generation,
+                ..
+            }
             | Self::SessionModelPatched {
                 connection: generation,
                 ..
@@ -958,6 +968,456 @@ impl SettingsTurn {
     }
 }
 
+pub const RECONNECT_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
+pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(60);
+const CRASH_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Class A bounded exponential backoff state (`1s -> 2s -> ... -> 60s`) with explicit reset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedReconnectBackoff {
+    initial: Duration,
+    max: Duration,
+    attempt: u32,
+}
+
+impl Default for BoundedReconnectBackoff {
+    fn default() -> Self {
+        Self::new(RECONNECT_BACKOFF_INITIAL, RECONNECT_BACKOFF_MAX)
+    }
+}
+
+impl BoundedReconnectBackoff {
+    /// Creates a bounded exponential backoff starting at `initial` and capping at `max`.
+    pub fn new(initial: Duration, max: Duration) -> Self {
+        Self {
+            initial,
+            max: max.max(initial),
+            attempt: 0,
+        }
+    }
+
+    /// Returns the delay for the current failure attempt without advancing.
+    pub fn current_delay(&self) -> Duration {
+        let shift = self.attempt.min(31);
+        self.initial.saturating_mul(1u32 << shift).min(self.max)
+    }
+
+    /// Returns the delay for the current attempt and advances the exponential counter.
+    pub fn next_delay(&mut self) -> Duration {
+        let delay = self.current_delay();
+        self.attempt = self.attempt.saturating_add(1);
+        delay
+    }
+
+    /// Resets the backoff counter back to the initial delay after recovery or manual reconnect.
+    pub fn reset(&mut self) {
+        self.attempt = 0;
+    }
+
+    /// Returns the number of consecutive failure attempts recorded since the last reset.
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+}
+
+/// Configuration for crash-restart supervision and stream reconnect loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrashRestartPolicy {
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub poll_interval: Duration,
+    pub reset_after_uptime: Duration,
+}
+
+impl Default for CrashRestartPolicy {
+    fn default() -> Self {
+        Self {
+            initial_backoff: RECONNECT_BACKOFF_INITIAL,
+            max_backoff: RECONNECT_BACKOFF_MAX,
+            poll_interval: CRASH_POLL_INTERVAL,
+            reset_after_uptime: RECONNECT_BACKOFF_MAX,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackoffWaitOutcome {
+    Elapsed,
+    ManualReset,
+    Shutdown,
+}
+
+async fn wait_backoff_or_cancel(
+    delay: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    reset_rx: &mut watch::Receiver<u64>,
+) -> BackoffWaitOutcome {
+    if *shutdown_rx.borrow() {
+        return BackoffWaitOutcome::Shutdown;
+    }
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    return BackoffWaitOutcome::Shutdown;
+                }
+            }
+            res = reset_rx.changed() => {
+                return if res.is_ok() {
+                    BackoffWaitOutcome::ManualReset
+                } else {
+                    BackoffWaitOutcome::Shutdown
+                };
+            }
+            _ = &mut sleep => {
+                return BackoffWaitOutcome::Elapsed;
+            }
+        }
+    }
+}
+
+async fn wait_poll_or_cancel(
+    interval: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    reset_rx: &mut watch::Receiver<u64>,
+) -> Option<bool> {
+    if *shutdown_rx.borrow() {
+        return None;
+    }
+    let sleep = tokio::time::sleep(interval);
+    tokio::pin!(sleep);
+    let mut manual_reset = false;
+    loop {
+        tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    return None;
+                }
+            }
+            res = reset_rx.changed() => {
+                if res.is_err() {
+                    return None;
+                }
+                manual_reset = true;
+                return Some(manual_reset);
+            }
+            _ = &mut sleep => {
+                return Some(manual_reset);
+            }
+        }
+    }
+}
+
+enum ManagedServerPoll {
+    Alive,
+    Exited,
+    Missing,
+}
+
+fn poll_managed_server_exit(slot: &Arc<Mutex<Option<ManagedDeskServer>>>) -> ManagedServerPoll {
+    let mut guard = slot.lock().expect("managed server slot");
+    let Some(server) = guard.as_mut() else {
+        return ManagedServerPoll::Missing;
+    };
+    match server.try_wait_exit() {
+        Ok(None) => ManagedServerPoll::Alive,
+        Ok(Some(_)) | Err(_) => {
+            *guard = None;
+            ManagedServerPoll::Exited
+        }
+    }
+}
+
+struct RestartedManagedDesk {
+    client: DeskClient,
+    auto_discovered: bool,
+    managed_server: Option<ManagedDeskServer>,
+    connection_mode: ConnectionMode,
+    initial_host_mode: Option<HostMode>,
+}
+
+async fn restart_local_desk_once(args: Args) -> Result<Option<RestartedManagedDesk>> {
+    if args.is_remote_mode() || args.no_autostart || args.url.is_some() {
+        return Ok(None);
+    }
+    let explicit_token = args.resolve_explicit_token()?;
+    let launch_opts = launch_options_from_args(&args);
+    let (discovered, managed_server) = ensure_local_desk_running(&launch_opts).await?;
+    match build_from_discovered(&args, explicit_token, discovered, managed_server)? {
+        ResolvedConnection::Connected(conn) => Ok(Some(RestartedManagedDesk {
+            client: conn.client,
+            auto_discovered: conn.auto_discovered,
+            managed_server: conn.managed_server,
+            connection_mode: conn.connection_mode,
+            initial_host_mode: conn.initial_host_mode,
+        })),
+        ResolvedConnection::DiscoveryFailed { error } => {
+            bail!("{error}")
+        }
+        ResolvedConnection::RemoteAttachFailed { error, .. } => {
+            bail!("{error}")
+        }
+    }
+}
+
+struct ManagedSupervisorContext {
+    managed_slot: Arc<Mutex<Option<ManagedDeskServer>>>,
+    client_slot: Arc<Mutex<Option<DeskClient>>>,
+    rt_slot: Arc<Mutex<Option<RealtimeHandle>>>,
+    rt_gen: Arc<AtomicU64>,
+    supervisor_gen: Arc<AtomicU64>,
+    expected_sup_gen: u64,
+    tx: async_channel::Sender<BackendMsg>,
+    shutdown_rx: watch::Receiver<bool>,
+    reset_rx: watch::Receiver<u64>,
+    policy: CrashRestartPolicy,
+}
+
+async fn supervise_managed_server_with_restart<F, Fut>(
+    mut ctx: ManagedSupervisorContext,
+    mut restart_fn: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<RestartedManagedDesk>>>,
+{
+    let mut backoff =
+        BoundedReconnectBackoff::new(ctx.policy.initial_backoff, ctx.policy.max_backoff);
+    let mut healthy_since = Instant::now();
+
+    loop {
+        if *ctx.shutdown_rx.borrow()
+            || ctx.supervisor_gen.load(Ordering::Acquire) != ctx.expected_sup_gen
+            || ctx.tx.is_closed()
+        {
+            return;
+        }
+
+        match poll_managed_server_exit(&ctx.managed_slot) {
+            ManagedServerPoll::Alive => {
+                if healthy_since.elapsed() >= ctx.policy.reset_after_uptime {
+                    backoff.reset();
+                }
+                let Some(manual_reset) = wait_poll_or_cancel(
+                    ctx.policy.poll_interval,
+                    &mut ctx.shutdown_rx,
+                    &mut ctx.reset_rx,
+                )
+                .await
+                else {
+                    return;
+                };
+                if manual_reset {
+                    backoff.reset();
+                }
+                continue;
+            }
+            ManagedServerPoll::Missing => return,
+            ManagedServerPoll::Exited => {}
+        }
+
+        let _ = ctx
+            .tx
+            .send(BackendMsg::RealtimeConnectionChanged(
+                ConnectionState::Disconnected,
+            ))
+            .await;
+
+        loop {
+            if *ctx.shutdown_rx.borrow()
+                || ctx.supervisor_gen.load(Ordering::Acquire) != ctx.expected_sup_gen
+                || ctx.tx.is_closed()
+            {
+                return;
+            }
+
+            let delay = backoff.next_delay();
+            match wait_backoff_or_cancel(delay, &mut ctx.shutdown_rx, &mut ctx.reset_rx).await {
+                BackoffWaitOutcome::Shutdown => return,
+                BackoffWaitOutcome::ManualReset => backoff.reset(),
+                BackoffWaitOutcome::Elapsed => {}
+            }
+
+            if *ctx.shutdown_rx.borrow()
+                || ctx.supervisor_gen.load(Ordering::Acquire) != ctx.expected_sup_gen
+                || ctx.tx.is_closed()
+            {
+                return;
+            }
+
+            let already_present = ctx
+                .managed_slot
+                .lock()
+                .expect("managed server slot")
+                .is_some();
+            if already_present {
+                return;
+            }
+
+            match restart_fn().await {
+                Ok(Some(mut restarted)) => {
+                    let cancelled = *ctx.shutdown_rx.borrow()
+                        || ctx.supervisor_gen.load(Ordering::Acquire) != ctx.expected_sup_gen
+                        || ctx.tx.is_closed();
+                    if cancelled {
+                        if let Some(mut server) = restarted.managed_server.take() {
+                            let _ = tokio::task::spawn_blocking(move || server.shutdown()).await;
+                        }
+                        return;
+                    }
+                    let has_managed = restarted.managed_server.is_some();
+                    let prev_managed = {
+                        let mut guard = ctx.managed_slot.lock().expect("managed server slot");
+                        std::mem::replace(&mut *guard, restarted.managed_server)
+                    };
+                    if let Some(mut old) = prev_managed {
+                        let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
+                    }
+                    let expected_rt_gen =
+                        install_desk_client(&ctx.client_slot, &ctx.rt_gen, &restarted.client);
+                    let old_rt = ctx.rt_slot.lock().expect("realtime slot").take();
+                    if let Some(prev) = old_rt {
+                        prev.shutdown().await;
+                    }
+                    let _ = ctx
+                        .tx
+                        .send(BackendMsg::ServerReady {
+                            generation: expected_rt_gen,
+                            auto_discovered: restarted.auto_discovered,
+                            connection_mode: restarted.connection_mode,
+                            initial_host_mode: restarted.initial_host_mode,
+                        })
+                        .await;
+                    let rt_client = restarted.client;
+                    let rt_slot_spawn = ctx.rt_slot.clone();
+                    let rt_gen_spawn = ctx.rt_gen.clone();
+                    let tx_spawn = ctx.tx.clone();
+                    tokio::spawn(async move {
+                        start_realtime_on(
+                            rt_client,
+                            rt_slot_spawn,
+                            rt_gen_spawn,
+                            expected_rt_gen,
+                            tx_spawn,
+                        )
+                        .await;
+                    });
+                    healthy_since = Instant::now();
+                    if !has_managed {
+                        return;
+                    }
+                    break;
+                }
+                Ok(None) => return,
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
+fn spawn_managed_server_supervisor(
+    runtime: &Runtime,
+    supervisor_handle: &Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    ctx: ManagedSupervisorContext,
+    args: Args,
+) {
+    let handle = runtime.spawn(async move {
+        supervise_managed_server_with_restart(ctx, move || restart_local_desk_once(args.clone()))
+            .await;
+    });
+    if let Some(old) = supervisor_handle
+        .lock()
+        .expect("managed supervisor handle")
+        .replace(handle)
+    {
+        old.abort();
+    }
+}
+
+struct BotComputerStreamLoop {
+    client: DeskClient,
+    stream_bot: String,
+    conn_gen: u64,
+    generation: Arc<AtomicU64>,
+    tx: async_channel::Sender<BackendMsg>,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    shutdown_rx: watch::Receiver<bool>,
+    reset_rx: watch::Receiver<u64>,
+}
+
+async fn run_bot_computer_stream_loop(mut params: BotComputerStreamLoop) {
+    let mut backoff = BoundedReconnectBackoff::new(params.initial_backoff, params.max_backoff);
+    loop {
+        if *params.shutdown_rx.borrow()
+            || params.generation.load(Ordering::Acquire) != params.conn_gen
+            || params.tx.is_closed()
+        {
+            break;
+        }
+        let open_outcome = tokio::select! {
+            biased;
+            res = params.shutdown_rx.changed() => {
+                if res.is_err() || *params.shutdown_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
+            res = params.client.open_bot_computer_stream(&params.stream_bot) => res,
+        };
+        match open_outcome {
+            Ok(mut sse) => {
+                backoff.reset();
+                loop {
+                    if *params.shutdown_rx.borrow()
+                        || params.generation.load(Ordering::Acquire) != params.conn_gen
+                    {
+                        return;
+                    }
+                    let next = tokio::select! {
+                        biased;
+                        res = params.shutdown_rx.changed() => {
+                            if res.is_err() || *params.shutdown_rx.borrow() {
+                                return;
+                            }
+                            continue;
+                        }
+                        ev = sse.next_event() => ev,
+                    };
+                    match next {
+                        Ok(Some(event)) => {
+                            if params
+                                .tx
+                                .send(BackendMsg::BotComputerStreamUpdate(event.to_session()))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+            Err(DeskError::SessionRevoked | DeskError::InvalidConfig(_)) => break,
+            Err(DeskError::HttpStatus {
+                status: 401 | 403 | 404,
+                ..
+            }) => break,
+            Err(_) => {}
+        }
+        let delay = backoff.next_delay();
+        match wait_backoff_or_cancel(delay, &mut params.shutdown_rx, &mut params.reset_rx).await {
+            BackoffWaitOutcome::Shutdown => return,
+            BackoffWaitOutcome::ManualReset => backoff.reset(),
+            BackoffWaitOutcome::Elapsed => {}
+        }
+    }
+}
+
 pub struct BackendController {
     pub runtime: Arc<Runtime>,
     pub ui_tx: async_channel::Sender<BackendMsg>,
@@ -966,6 +1426,8 @@ pub struct BackendController {
     realtime_gen: Arc<AtomicU64>,
     tailscale_op_gen: Arc<AtomicU64>,
     network_status_gen: Arc<AtomicU64>,
+    host_status_epoch: Arc<AtomicU64>,
+    host_status_req_seq: AtomicU64,
     factory_settings_gen: AtomicU64,
     self_improvement_settings_gen: AtomicU64,
     self_improvement_project_gen: AtomicU64,
@@ -975,6 +1437,10 @@ pub struct BackendController {
     quota_requests: QuotaRequests,
     composition_lists: Mutex<CompositionListRequests>,
     managed_server_slot: Arc<Mutex<Option<ManagedDeskServer>>>,
+    managed_supervisor_gen: Arc<AtomicU64>,
+    managed_supervisor_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    shutdown_tx: watch::Sender<bool>,
+    manual_reset_tx: watch::Sender<u64>,
     remote_tunnel_slot: Arc<Mutex<Option<ManagedSshTunnel>>>,
     active_bot_slot: Arc<Mutex<Option<String>>>,
     active_bot_conversations: Arc<Mutex<HashMap<String, String>>>,
@@ -1209,6 +1675,10 @@ impl BackendController {
         let tailscale_op_gen = Arc::new(AtomicU64::new(0));
         let network_status_gen = Arc::new(AtomicU64::new(0));
         let managed_server_slot = Arc::new(Mutex::new(None));
+        let managed_supervisor_gen = Arc::new(AtomicU64::new(0));
+        let managed_supervisor_handle = Arc::new(Mutex::new(None));
+        let (shutdown_tx, _) = watch::channel(false);
+        let (manual_reset_tx, _) = watch::channel(0);
         let remote_tunnel_slot = Arc::new(Mutex::new(None));
         let active_bot_slot = Arc::new(Mutex::new(None));
         let active_bot_conversations = Arc::new(Mutex::new(HashMap::new()));
@@ -1228,6 +1698,8 @@ impl BackendController {
             realtime_gen,
             tailscale_op_gen,
             network_status_gen,
+            host_status_epoch: Arc::new(AtomicU64::new(0)),
+            host_status_req_seq: AtomicU64::new(0),
             factory_settings_gen: AtomicU64::new(0),
             self_improvement_settings_gen: AtomicU64::new(0),
             self_improvement_project_gen: AtomicU64::new(0),
@@ -1237,6 +1709,10 @@ impl BackendController {
             quota_requests: Default::default(),
             composition_lists: Default::default(),
             managed_server_slot,
+            managed_supervisor_gen,
+            managed_supervisor_handle,
+            shutdown_tx,
+            manual_reset_tx,
             remote_tunnel_slot,
             active_bot_slot,
             active_bot_conversations,
@@ -1248,6 +1724,22 @@ impl BackendController {
             last_bot_model_patch_completed_at,
             computer_stream_slot,
         }
+    }
+
+    pub fn trigger_manual_reconnect_reset(&self) {
+        self.manual_reset_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    pub fn has_live_remote_tunnel(&self) -> bool {
+        self.remote_tunnel_slot
+            .lock()
+            .expect("remote tunnel slot")
+            .as_ref()
+            .is_some_and(|tunnel| !tunnel.gate().is_revoked())
+    }
+
+    pub(crate) fn bump_host_status_epoch(&self) -> u64 {
+        self.host_status_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub fn set_remote_tunnel(&self, tunnel: Option<ManagedSshTunnel>) {
@@ -1272,6 +1764,7 @@ impl BackendController {
     }
 
     pub fn set_managed_server(&self, server: Option<ManagedDeskServer>) {
+        self.stop_managed_server_supervisor();
         let prev = {
             let mut guard = self
                 .managed_server_slot
@@ -1284,7 +1777,50 @@ impl BackendController {
         }
     }
 
+    pub fn set_managed_server_supervised(&self, server: Option<ManagedDeskServer>, args: Args) {
+        self.set_managed_server(server);
+        let has_managed = self
+            .managed_server_slot
+            .lock()
+            .expect("managed server slot")
+            .is_some();
+        if has_managed && !args.is_remote_mode() && !args.no_autostart && args.url.is_none() {
+            let expected_sup_gen = self.managed_supervisor_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            let ctx = ManagedSupervisorContext {
+                managed_slot: self.managed_server_slot.clone(),
+                client_slot: self.client_slot.clone(),
+                rt_slot: self.realtime_slot.clone(),
+                rt_gen: self.realtime_gen.clone(),
+                supervisor_gen: self.managed_supervisor_gen.clone(),
+                expected_sup_gen,
+                tx: self.ui_tx.clone(),
+                shutdown_rx: self.shutdown_tx.subscribe(),
+                reset_rx: self.manual_reset_tx.subscribe(),
+                policy: CrashRestartPolicy::default(),
+            };
+            spawn_managed_server_supervisor(
+                &self.runtime,
+                &self.managed_supervisor_handle,
+                ctx,
+                args,
+            );
+        }
+    }
+
+    fn stop_managed_server_supervisor(&self) {
+        self.managed_supervisor_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(handle) = self
+            .managed_supervisor_handle
+            .lock()
+            .expect("managed supervisor handle")
+            .take()
+        {
+            handle.abort();
+        }
+    }
+
     pub fn shutdown_managed_server(&self) {
+        self.stop_managed_server_supervisor();
         let managed = self
             .managed_server_slot
             .lock()
@@ -1391,6 +1927,8 @@ impl BackendController {
         let rt_gen = self.realtime_gen.clone();
         self.tailscale_op_gen.fetch_add(1, Ordering::AcqRel);
         self.network_status_gen.fetch_add(1, Ordering::AcqRel);
+        self.host_status_epoch.fetch_add(1, Ordering::AcqRel);
+        self.trigger_manual_reconnect_reset();
         let tx = self.ui_tx.clone();
         let _ = tx.try_send(BackendMsg::ConnectionGenerationChanged);
 
@@ -1403,16 +1941,23 @@ impl BackendController {
     }
 
     pub fn retry_discovery(&self, args: Args) {
+        self.stop_managed_server_supervisor();
+        self.trigger_manual_reconnect_reset();
         {
             let mut slot = self.client_slot.lock().expect("client slot");
             self.realtime_gen.fetch_add(1, Ordering::AcqRel);
             slot.take();
         }
         let tx = self.ui_tx.clone();
+        let runtime_handle = self.runtime.handle().clone();
         let client_slot = self.client_slot.clone();
         let rt_slot = self.realtime_slot.clone();
         let rt_gen = self.realtime_gen.clone();
         let managed_slot = self.managed_server_slot.clone();
+        let supervisor_gen = self.managed_supervisor_gen.clone();
+        let supervisor_handle = self.managed_supervisor_handle.clone();
+        let shutdown_rx = self.shutdown_tx.subscribe();
+        let reset_rx = self.manual_reset_tx.subscribe();
         let tunnel_slot = self.remote_tunnel_slot.clone();
 
         self.runtime.spawn(async move {
@@ -1492,7 +2037,13 @@ impl BackendController {
                 }
             };
             match resolved {
-                Ok(ResolvedConnection::Connected(conn)) => {
+                Ok(ResolvedConnection::Connected(mut conn)) => {
+                    if *shutdown_rx.borrow() || shutdown_rx.has_changed().unwrap_or(false) {
+                        if let Some(mut managed) = conn.managed_server.take() {
+                            let _ = tokio::task::spawn_blocking(move || managed.shutdown()).await;
+                        }
+                        return;
+                    }
                     let ConnectedDesk {
                         client,
                         auto_discovered,
@@ -1501,6 +2052,7 @@ impl BackendController {
                         connection_mode,
                         initial_host_mode,
                     } = *conn;
+                    let has_managed = managed_server.is_some();
                     let prev_managed = {
                         let mut guard = managed_slot.lock().expect("managed server slot");
                         std::mem::replace(&mut *guard, managed_server)
@@ -1521,6 +2073,35 @@ impl BackendController {
                             initial_host_mode,
                         })
                         .await;
+                    if has_managed && !args.no_autostart && args.url.is_none() {
+                        let expected_sup_gen = supervisor_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                        let ctx = ManagedSupervisorContext {
+                            managed_slot: managed_slot.clone(),
+                            client_slot: client_slot.clone(),
+                            rt_slot: rt_slot.clone(),
+                            rt_gen: rt_gen.clone(),
+                            supervisor_gen: supervisor_gen.clone(),
+                            expected_sup_gen,
+                            tx: tx.clone(),
+                            shutdown_rx: shutdown_rx.clone(),
+                            reset_rx: reset_rx.clone(),
+                            policy: CrashRestartPolicy::default(),
+                        };
+                        let args_for_sup = args.clone();
+                        let sup_handle = runtime_handle.spawn(async move {
+                            supervise_managed_server_with_restart(ctx, move || {
+                                restart_local_desk_once(args_for_sup.clone())
+                            })
+                            .await;
+                        });
+                        if let Some(old_sup) = supervisor_handle
+                            .lock()
+                            .expect("managed supervisor handle")
+                            .replace(sup_handle)
+                        {
+                            old_sup.abort();
+                        }
+                    }
                     start_realtime_on(client, rt_slot, rt_gen, expected_gen, tx).await;
                 }
                 Ok(ResolvedConnection::DiscoveryFailed { error }) => {
@@ -3450,45 +4031,21 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         let generation = self.realtime_gen.clone();
         let stream_bot = bot_id.clone();
+        let shutdown_rx = self.shutdown_tx.subscribe();
+        let reset_rx = self.manual_reset_tx.subscribe();
         let handle = self.runtime.spawn(async move {
-            let mut backoff_ms = 1_000u64;
-            loop {
-                if generation.load(Ordering::Acquire) != conn_gen {
-                    break;
-                }
-                match client.open_bot_computer_stream(&stream_bot).await {
-                    Ok(mut sse) => {
-                        backoff_ms = 1_000;
-                        loop {
-                            if generation.load(Ordering::Acquire) != conn_gen {
-                                return;
-                            }
-                            match sse.next_event().await {
-                                Ok(Some(event)) => {
-                                    if tx
-                                        .send(BackendMsg::BotComputerStreamUpdate(
-                                            event.to_session(),
-                                        ))
-                                        .await
-                                        .is_err()
-                                    {
-                                        return;
-                                    }
-                                }
-                                Ok(None) | Err(_) => break,
-                            }
-                        }
-                    }
-                    Err(DeskError::SessionRevoked | DeskError::InvalidConfig(_)) => break,
-                    Err(DeskError::HttpStatus {
-                        status: 401 | 403 | 404,
-                        ..
-                    }) => break,
-                    Err(_) => {}
-                }
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                backoff_ms = (backoff_ms * 2).min(5_000);
-            }
+            run_bot_computer_stream_loop(BotComputerStreamLoop {
+                client,
+                stream_bot,
+                conn_gen,
+                generation,
+                tx,
+                initial_backoff: RECONNECT_BACKOFF_INITIAL,
+                max_backoff: RECONNECT_BACKOFF_MAX,
+                shutdown_rx,
+                reset_rx,
+            })
+            .await;
         });
         *guard = Some((bot_id, conn_gen, handle));
     }
@@ -5905,10 +6462,24 @@ impl BackendController {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
         };
+        let connection = self.connection_generation();
+        let resync_epoch = self.host_status_epoch.load(Ordering::Acquire);
+        let request_seq = self.host_status_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let rt_gen = self.realtime_gen.clone();
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client.get_host_status().await.map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::HostStatusLoaded(res)).await;
+            if rt_gen.load(Ordering::Acquire) != connection {
+                return;
+            }
+            let _ = tx
+                .send(BackendMsg::HostStatusLoaded {
+                    connection,
+                    resync_epoch,
+                    request_seq,
+                    result: res,
+                })
+                .await;
         });
     }
 
@@ -7447,6 +8018,8 @@ impl BackendController {
     }
 
     pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.stop_managed_server_supervisor();
         {
             let mut slot = self.client_slot.lock().expect("client slot");
             self.realtime_gen.fetch_add(1, Ordering::AcqRel);
@@ -7472,6 +8045,8 @@ impl BackendController {
 
 impl Drop for BackendController {
     fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        self.stop_managed_server_supervisor();
         if let Ok(mut guard) = self.computer_stream_slot.lock()
             && let Some((_, _, handle)) = guard.take()
         {
@@ -14278,5 +14853,351 @@ Idle: 2
         assert_eq!(mcp.badge, "search_docs");
         assert_eq!(mcp.body, "docs/search_docs");
         assert_eq!(mcp.meta.as_deref(), Some("실행 중"));
+    }
+
+    #[test]
+    fn bounded_reconnect_backoff_doubles_to_60s_cap_and_resets_cleanly() {
+        let mut backoff = BoundedReconnectBackoff::default();
+        let observed: Vec<Duration> = (0..8).map(|_| backoff.next_delay()).collect();
+        assert_eq!(
+            observed,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(16),
+                Duration::from_secs(32),
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            ]
+        );
+        assert_eq!(backoff.attempt(), 8);
+
+        backoff.reset();
+        assert_eq!(backoff.attempt(), 0);
+        assert_eq!(backoff.next_delay(), Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_server_crash_restart_applies_backoff_manual_reset_and_shutdown_cancel() {
+        use std::process::{Command, Stdio};
+
+        let spawn_exit_server = || {
+            let child = Command::new("sh")
+                .args(["-c", "exit 1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sh exit");
+            crate::server_host::ManagedDeskServer::from_child_for_test(child)
+        };
+
+        let managed_slot = Arc::new(Mutex::new(Some(spawn_exit_server())));
+        let client_slot = Arc::new(Mutex::new(None));
+        let rt_slot = Arc::new(Mutex::new(None));
+        let rt_gen = Arc::new(AtomicU64::new(0));
+        let supervisor_gen = Arc::new(AtomicU64::new(1));
+        let (tx, rx) = async_channel::unbounded();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (manual_reset_tx, reset_rx) = watch::channel(0u64);
+
+        let attempts = Arc::new(AtomicU64::new(0));
+        let attempts_cb = attempts.clone();
+        let restart_timestamps = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let ts_cb = restart_timestamps.clone();
+
+        let (hold_gate_tx, hold_gate_rx) = watch::channel(false);
+        let ctx = ManagedSupervisorContext {
+            managed_slot: managed_slot.clone(),
+            client_slot,
+            rt_slot,
+            rt_gen,
+            supervisor_gen,
+            expected_sup_gen: 1,
+            tx,
+            shutdown_rx,
+            reset_rx,
+            policy: CrashRestartPolicy {
+                initial_backoff: Duration::from_millis(25),
+                max_backoff: Duration::from_millis(120),
+                poll_interval: Duration::from_millis(5),
+                reset_after_uptime: Duration::from_secs(30),
+            },
+        };
+
+        let sup_task = tokio::spawn(async move {
+            let gate = hold_gate_rx;
+            supervise_managed_server_with_restart(ctx, move || {
+                let idx = attempts_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                ts_cb.lock().unwrap().push(Instant::now());
+                let mut gate = gate.clone();
+                async move {
+                    if idx >= 3 {
+                        let _ = gate.wait_for(|v| *v).await;
+                    }
+                    if idx <= 2 {
+                        let client = DeskClient::new(
+                            DeskConfig::new("http://127.0.0.1:1", "t".repeat(32)).unwrap(),
+                        )
+                        .unwrap();
+                        let child = Command::new("sh")
+                            .args(["-c", if idx == 2 { "sleep 5" } else { "exit 1" }])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                            .expect("spawn sh child");
+                        Ok(Some(RestartedManagedDesk {
+                            client,
+                            auto_discovered: true,
+                            managed_server: Some(
+                                crate::server_host::ManagedDeskServer::from_child_for_test(child),
+                            ),
+                            connection_mode: ConnectionMode::Local {
+                                is_standalone: true,
+                                identity: None,
+                            },
+                            initial_host_mode: None,
+                        }))
+                    } else {
+                        Err(anyhow::anyhow!("still down"))
+                    }
+                }
+            })
+            .await;
+        });
+
+        let msg1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("disconnect msg")
+            .unwrap();
+        assert!(matches!(
+            msg1,
+            BackendMsg::RealtimeConnectionChanged(ConnectionState::Disconnected)
+        ));
+
+        let ready1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("first restart ready")
+            .unwrap();
+        assert!(matches!(ready1, BackendMsg::ServerReady { .. }));
+
+        let msg2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("second disconnect msg")
+            .unwrap();
+        assert!(matches!(
+            msg2,
+            BackendMsg::RealtimeConnectionChanged(ConnectionState::Disconnected)
+        ));
+
+        let ready2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("second restart ready")
+            .unwrap();
+        assert!(matches!(ready2, BackendMsg::ServerReady { .. }));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        {
+            let guard = restart_timestamps.lock().unwrap();
+            assert_eq!(guard.len(), 2);
+            assert!(guard[1].duration_since(guard[0]) >= Duration::from_millis(40));
+        }
+
+        manual_reset_tx.send_modify(|v| *v += 1);
+        let _ = hold_gate_tx.send(true);
+        if let Some(mut running) = managed_slot.lock().unwrap().take() {
+            running.shutdown();
+        }
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), sup_task)
+            .await
+            .expect("supervisor cancels cleanly on shutdown")
+            .expect("supervisor join");
+    }
+
+    #[tokio::test]
+    async fn bot_computer_stream_reconnect_resets_on_manual_and_cancels_on_shutdown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_srv = hits.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = socket.read(&mut buf).await;
+                    let body = if idx <= 2 {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n"
+                    };
+                    let _ = socket.write_all(body.as_bytes()).await;
+                    if idx > 2 {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                });
+            }
+        });
+
+        let client = DeskClient::new(
+            DeskConfig::new(&format!("http://127.0.0.1:{port}"), "t".repeat(32)).unwrap(),
+        )
+        .unwrap();
+        let generation = Arc::new(AtomicU64::new(1));
+        let (tx, _rx) = async_channel::unbounded();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (manual_reset_tx, reset_rx) = watch::channel(0u64);
+
+        let stream_task = tokio::spawn(run_bot_computer_stream_loop(BotComputerStreamLoop {
+            client,
+            stream_bot: "bot-1".to_string(),
+            conn_gen: 1,
+            generation,
+            tx,
+            initial_backoff: Duration::from_secs(5),
+            max_backoff: Duration::from_secs(60),
+            shutdown_rx,
+            reset_rx,
+        }));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while hits.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first stream attempt");
+
+        manual_reset_tx.send_modify(|v| *v += 1);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while hits.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("manual reset wakes 5s backoff immediately");
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), stream_task)
+            .await
+            .expect("shutdown cancels active backoff wait immediately")
+            .expect("stream task join");
+        server.abort();
+    }
+
+    #[test]
+    fn backend_controller_host_status_seq_and_live_tunnel_check() {
+        let rt = Arc::new(Runtime::new().unwrap());
+        let (tx, _rx) = async_channel::unbounded();
+        let controller = BackendController::new(rt, tx);
+        assert!(!controller.has_live_remote_tunnel());
+        let e0 = controller.host_status_epoch.load(Ordering::Acquire);
+        let e1 = controller.bump_host_status_epoch();
+        assert_eq!(e1, e0 + 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_server_crash_backoff_wakes_immediately_on_manual_reset() {
+        use std::process::{Command, Stdio};
+
+        let spawn_exit_server = || {
+            let child = Command::new("sh")
+                .args(["-c", "exit 1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sh exit");
+            crate::server_host::ManagedDeskServer::from_child_for_test(child)
+        };
+
+        let managed_slot = Arc::new(Mutex::new(Some(spawn_exit_server())));
+        let client_slot = Arc::new(Mutex::new(None));
+        let rt_slot = Arc::new(Mutex::new(None));
+        let rt_gen = Arc::new(AtomicU64::new(0));
+        let supervisor_gen = Arc::new(AtomicU64::new(1));
+        let (tx, rx) = async_channel::unbounded();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (manual_reset_tx, reset_rx) = watch::channel(0u64);
+
+        let ctx = ManagedSupervisorContext {
+            managed_slot: managed_slot.clone(),
+            client_slot,
+            rt_slot,
+            rt_gen,
+            supervisor_gen,
+            expected_sup_gen: 1,
+            tx,
+            shutdown_rx,
+            reset_rx,
+            policy: CrashRestartPolicy {
+                initial_backoff: Duration::from_secs(10),
+                max_backoff: Duration::from_secs(60),
+                poll_interval: Duration::from_millis(5),
+                reset_after_uptime: Duration::from_secs(60),
+            },
+        };
+
+        let sup_task = tokio::spawn(async move {
+            supervise_managed_server_with_restart(ctx, move || async move {
+                let client =
+                    DeskClient::new(DeskConfig::new("http://127.0.0.1:1", "t".repeat(32)).unwrap())
+                        .unwrap();
+                let child = Command::new("sh")
+                    .args(["-c", "sleep 5"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn sh child");
+                Ok(Some(RestartedManagedDesk {
+                    client,
+                    auto_discovered: true,
+                    managed_server: Some(
+                        crate::server_host::ManagedDeskServer::from_child_for_test(child),
+                    ),
+                    connection_mode: ConnectionMode::Local {
+                        is_standalone: true,
+                        identity: None,
+                    },
+                    initial_host_mode: None,
+                }))
+            })
+            .await;
+        });
+
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("disconnect msg")
+            .unwrap();
+        assert!(matches!(
+            msg,
+            BackendMsg::RealtimeConnectionChanged(ConnectionState::Disconnected)
+        ));
+
+        manual_reset_tx.send_modify(|v| *v += 1);
+        let ready = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("manual reset cancels 10s backoff immediately")
+            .unwrap();
+        assert!(matches!(ready, BackendMsg::ServerReady { .. }));
+
+        if let Some(mut running) = managed_slot.lock().unwrap().take() {
+            running.shutdown();
+        }
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), sup_task).await;
     }
 }

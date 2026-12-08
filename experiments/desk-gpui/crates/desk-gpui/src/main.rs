@@ -175,7 +175,8 @@ use crate::provider_accounts_view::{
     render_provider_accounts_settings_observed_with_search,
 };
 use crate::remote_attach::{
-    RemoteAttachFailure, RemoteAttachFailureStage, RemoteAttachProgress, StartupBootstrapOutcome,
+    MonotonicRevisionGuard, RemoteAttachFailure, RemoteAttachFailureStage, RemoteAttachProgress,
+    RevisionStamp, StartupBootstrapOutcome,
 };
 use crate::reports_pane::{
     ReportProjectOption, ReportSessionOption, ReportsPane, ReportsPaneCallbacks, ReportsPaste,
@@ -1854,6 +1855,9 @@ pub struct DeskApp {
     connection_mode: ConnectionMode,
     remote_attach_progress: Option<RemoteAttachProgress>,
     remote_attach_attempt_gen: Arc<AtomicU64>,
+    remote_attach_revision_guard: MonotonicRevisionGuard,
+    state_revision_guard: MonotonicRevisionGuard,
+    host_status_revision_guard: MonotonicRevisionGuard,
     qa_verdicts_by_run: HashMap<String, OverallQaVerdict>,
     pr_sha_by_run: HashMap<String, String>,
     af_attach_blocked_by_task: HashMap<(String, String), desk_protocol::AfAttachBlocked>,
@@ -2060,6 +2064,8 @@ impl DeskApp {
             .remote_attach_attempt_gen
             .fetch_add(1, Ordering::AcqRel)
             + 1;
+        self.remote_attach_revision_guard
+            .reset_for_connection_epoch(attempt_gen);
         let mut retry_args = self.args.clone();
         if retry_args.remote_ssh.is_none()
             && let Some(dest) = self.connection_mode.remote_destination()
@@ -2157,8 +2163,12 @@ impl DeskApp {
                     }
                     match ev {
                         RemoteAttachAttemptEvent::Progress(progress) => {
-                            app.remote_attach_progress = Some(progress);
-                            cx.notify();
+                            let stamp =
+                                RevisionStamp::new(attempt_gen, 0, progress.stage_revision());
+                            if app.remote_attach_revision_guard.accept_strict(stamp) {
+                                app.remote_attach_progress = Some(progress);
+                                cx.notify();
+                            }
                             true
                         }
                         RemoteAttachAttemptEvent::Connected {
@@ -3911,6 +3921,7 @@ impl DeskApp {
         let bench_enabled = bench.lock().expect("bench").has_output_path();
         let thread_gen = Arc::new(AtomicU64::new(0));
         let initial_show_diff = args.bench_report.is_some();
+        let initial_generation = backend.connection_generation();
 
         let mut app = Self {
             args: args.clone(),
@@ -3935,6 +3946,11 @@ impl DeskApp {
             connection_mode: initial_connection_mode,
             remote_attach_progress: initial_remote_attach_progress,
             remote_attach_attempt_gen: Arc::new(AtomicU64::new(0)),
+            remote_attach_revision_guard: MonotonicRevisionGuard::new(),
+            state_revision_guard: MonotonicRevisionGuard::with_connection_epoch(initial_generation),
+            host_status_revision_guard: MonotonicRevisionGuard::with_connection_epoch(
+                initial_generation,
+            ),
             qa_verdicts_by_run: HashMap::new(),
             pr_sha_by_run: HashMap::new(),
             af_attach_blocked_by_task: HashMap::new(),
@@ -5493,6 +5509,10 @@ impl DeskApp {
         if self.quota_connection_generation.load(Ordering::Acquire) != generation {
             self.quota_connection_generation
                 .store(generation, Ordering::Release);
+            self.state_revision_guard
+                .reset_for_connection_epoch(generation);
+            self.host_status_revision_guard
+                .reset_for_connection_epoch(generation);
             self.thread_pane.update(cx, |pane, _| pane.suspend_send());
             self.thread_gen.fetch_add(1, Ordering::Relaxed);
             self.settings_document_connection
@@ -5708,6 +5728,9 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::RemoteTunnelExited { reason } => {
+                if self.backend.has_live_remote_tunnel() {
+                    return;
+                }
                 self.surface_state.on_transport_closed(reason.clone());
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
@@ -5849,8 +5872,16 @@ impl DeskApp {
                 }
                 self.refresh_health_studio_if_open(cx);
             }
-            BackendMsg::HostStatusLoaded(res) => {
-                if let Ok(st) = res {
+            BackendMsg::HostStatusLoaded {
+                connection,
+                resync_epoch,
+                request_seq,
+                result,
+            } => {
+                let stamp = RevisionStamp::new(connection, resync_epoch, request_seq);
+                if let Ok(st) = result
+                    && self.host_status_revision_guard.accept_strict(stamp)
+                {
                     self.surface_state
                         .set_host_mode(st.mode, st.headless_host, st.reason);
                     self.sync_safety_gates(cx);
@@ -5858,6 +5889,9 @@ impl DeskApp {
                 }
             }
             BackendMsg::HostModeChanged(mode) => {
+                let host_epoch = self.backend.bump_host_status_epoch();
+                self.host_status_revision_guard
+                    .advance_resync_epoch(generation, host_epoch);
                 let headless =
                     self.surface_state.host_mode.headless_host || self.connection_mode.is_remote();
                 self.surface_state.set_host_mode(mode, headless, None);
@@ -5867,6 +5901,9 @@ impl DeskApp {
             BackendMsg::HostResumeResult(res) => {
                 match res {
                     Ok(resp) => {
+                        let host_epoch = self.backend.bump_host_status_epoch();
+                        self.host_status_revision_guard
+                            .advance_resync_epoch(generation, host_epoch);
                         self.surface_state.host_mode.resume_in_flight = false;
                         self.surface_state.host_mode.resume_error = None;
                         self.surface_state.set_host_mode(
@@ -6043,6 +6080,10 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::ConnectionSnapshotUpdated(connection, state) => {
+                let stamp = RevisionStamp::new(connection, state.resync_count, state.last_seq);
+                if !self.state_revision_guard.accept_at_least(stamp) {
+                    return;
+                }
                 let bind = state.snapshot.is_some()
                     && self.thread_pane.read(cx).send_connection() != Some(connection);
                 let prior_session = bind.then(|| self.active_session_id.clone()).flatten();
@@ -6062,6 +6103,10 @@ impl DeskApp {
                 }
             }
             BackendMsg::StateUpdated(state) => {
+                let stamp = RevisionStamp::new(generation, state.resync_count, state.last_seq);
+                if !self.state_revision_guard.accept_at_least(stamp) {
+                    return;
+                }
                 self.apply_desk_state(*state, session_slot, cx);
             }
             BackendMsg::StateError(err) => {
@@ -16715,7 +16760,7 @@ pub fn main() -> Result<()> {
                     .lock()
                     .expect("bench")
                     .mark_auto_discovered(conn.auto_discovered);
-                backend.set_managed_server(conn.managed_server);
+                backend.set_managed_server_supervised(conn.managed_server, args.clone());
                 backend.set_remote_tunnel(conn.remote_tunnel);
                 backend.connect_client(conn.client);
                 (None, conn.connection_mode, conn.initial_host_mode, None)
@@ -20443,5 +20488,52 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn desk_state_and_host_status_revision_guards_handle_stale_and_resync_epochs() {
+        let mut state_guard = MonotonicRevisionGuard::with_connection_epoch(1);
+        let mk_state = |resync_count: u64, last_seq: u64| DeskState {
+            snapshot: None,
+            inbox: Vec::new(),
+            last_seq,
+            connection: ConnectionState::Open,
+            resync_count,
+            last_error: None,
+        };
+
+        let s10 = mk_state(0, 10);
+        assert!(state_guard.accept_at_least(RevisionStamp::new(1, s10.resync_count, s10.last_seq)));
+
+        let s5 = mk_state(0, 5);
+        assert!(!state_guard.accept_at_least(RevisionStamp::new(1, s5.resync_count, s5.last_seq)));
+
+        let resync = mk_state(1, 2);
+        assert!(state_guard.accept_at_least(RevisionStamp::new(
+            1,
+            resync.resync_count,
+            resync.last_seq
+        )));
+
+        let stale_pre_resync = mk_state(0, 99);
+        assert!(!state_guard.accept_at_least(RevisionStamp::new(
+            1,
+            stale_pre_resync.resync_count,
+            stale_pre_resync.last_seq
+        )));
+
+        state_guard.reset_for_connection_epoch(2);
+        let reconnect_initial = mk_state(0, 1);
+        assert!(state_guard.accept_at_least(RevisionStamp::new(
+            2,
+            reconnect_initial.resync_count,
+            reconnect_initial.last_seq
+        )));
+
+        let mut host_guard = MonotonicRevisionGuard::with_connection_epoch(2);
+        assert!(host_guard.accept_strict(RevisionStamp::new(2, 0, 1)));
+        host_guard.advance_resync_epoch(2, 1);
+        assert!(!host_guard.accept_strict(RevisionStamp::new(2, 0, 2)));
+        assert!(host_guard.accept_strict(RevisionStamp::new(2, 1, 1)));
     }
 }
