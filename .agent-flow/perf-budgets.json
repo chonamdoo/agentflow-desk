@@ -2,7 +2,7 @@
   "schema_version": 1,
   "binaries": {
     "af_desk_server": {
-      "limit_bytes": 32910807,
+      "limit_bytes": 28177157,
       "strict_lt": false
     },
     "af_leader_mcp": {

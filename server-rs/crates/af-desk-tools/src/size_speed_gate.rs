@@ -1391,7 +1391,7 @@ mod tests {
             .expect("repo root");
         let path = repo_root.join(".agent-flow/perf-budgets.json");
         let loaded = load_budgets(&path).expect("load committed perf-budgets.json");
-        assert_eq!(loaded.binaries.af_desk_server.limit_bytes, 32_910_807);
+        assert_eq!(loaded.binaries.af_desk_server.limit_bytes, 28_177_157);
         assert_eq!(loaded.binaries.af_leader_mcp.limit_bytes, 888_725);
         assert_eq!(loaded.binaries.desk_gpui.limit_bytes, 41_943_040);
     }
