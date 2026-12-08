@@ -3,7 +3,7 @@
 use crate::providers::CodexCodeModeExperiment;
 
 /// Exact upstream removal trigger and 1-commit Unship sites for this Class B module (ADR-0002, ADR-0016 §2.4).
-pub const UNSHIP_TRIGGER: &str = "Remove codex_code_mode_class_b.rs, its export in lib.rs, its single call site in providers/codex.rs, and mod codex_code_mode_class_b_tests in tests/mcp_codemode_contract_e2e.rs when `codex features list` promotes `code_mode` to stable=true, removes the `code_mode`/`code_mode_only` flags, or live benchmarks confirm negative ROI versus composite tools.";
+pub const UNSHIP_TRIGGER: &str = "Remove codex_code_mode.rs, its export in lib.rs, its single call site in providers/codex.rs, and mod codex_code_mode_class_b_tests in tests/mcp_codemode_contract_e2e.rs when `codex features list` promotes `code_mode` to stable=true, removes the `code_mode`/`code_mode_only` flags, or live benchmarks confirm negative ROI versus composite tools.";
 
 /// Primary environment variable disabling all Class B harness flags with 0-arg pass-through.
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn unship_trigger_and_guard_helper_are_explicit() {
         assert!(UNSHIP_TRIGGER.contains("codex features list"));
-        assert!(UNSHIP_TRIGGER.contains("codex_code_mode_class_b.rs"));
+        assert!(UNSHIP_TRIGGER.contains("codex_code_mode.rs"));
         assert!(UNSHIP_TRIGGER.contains("providers/codex.rs"));
         assert!(UNSHIP_TRIGGER.contains("lib.rs"));
         assert_eq!(no_daemon_guard_args(true), &[CODEX_NO_DAEMON_ARG]);

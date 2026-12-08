@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use crate::mcp_schema_compat::{
+    is_class_b_off, is_class_b_off_value as parse_class_b_off_env,
+};
 use crate::providers::SupportedProvider;
-
-/// Environment variable that disables Class B host presets (`"1"` enables passthrough).
-pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
 
 /// Unship Trigger: remove this module once `af` natively supports macOS `--managed` (`afdesk/7`) model and effort pinning.
 pub const UNSHIP_TRIGGER: &str = "Remove when af macOS --managed (afdesk/7) natively enforces worker model and effort without K27 --exec-arg.";
@@ -59,16 +59,6 @@ pub enum ModelObservationStatus {
     Matched,
     Mismatch,
     Unobserved,
-}
-
-/// Parses an explicit `AFDESK_B_OFF` value (`"1"` disables Class B preset injection).
-pub fn parse_class_b_off_env(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| v.trim() == "1")
-}
-
-/// Returns `true` when `AFDESK_B_OFF=1` disables Class B Grade D `--exec-arg` preset injection.
-pub fn is_class_b_off() -> bool {
-    parse_class_b_off_env(std::env::var(CLASS_B_OFF_ENV).ok().as_deref())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,7 +174,7 @@ fn wrap_exec_arg_pairs(raw_args: &[String]) -> Vec<String> {
 }
 
 /// Resolves a Grade D `(provider, model, effort)` spec into an explicit `GradeDExecResolution`.
-pub fn build_grade_d_exec_args_with_class_b_off(
+pub fn build_grade_d_exec_args_with_passthrough(
     spec: &GradeDModelSpec,
     class_b_off: bool,
 ) -> Result<GradeDExecResolution, GradeDPresetError> {
@@ -225,7 +215,7 @@ pub fn build_grade_d_exec_args_with_class_b_off(
 pub fn build_grade_d_exec_args(
     spec: &GradeDModelSpec,
 ) -> Result<GradeDExecResolution, GradeDPresetError> {
-    build_grade_d_exec_args_with_class_b_off(spec, is_class_b_off())
+    build_grade_d_exec_args_with_passthrough(spec, is_class_b_off())
 }
 
 /// Compares a card's pinned model string against an observed runtime model string.
@@ -267,7 +257,7 @@ mod tests {
             effort: Some("high".to_string()),
         };
         let GradeDExecResolution::Pinned(out) =
-            build_grade_d_exec_args_with_class_b_off(&with_effort, false)
+            build_grade_d_exec_args_with_passthrough(&with_effort, false)
                 .expect("claude preset with effort")
         else {
             panic!("expected Pinned resolution");
@@ -296,7 +286,7 @@ mod tests {
             effort: None,
         };
         let GradeDExecResolution::Pinned(out_only) =
-            build_grade_d_exec_args_with_class_b_off(&model_only, false)
+            build_grade_d_exec_args_with_passthrough(&model_only, false)
                 .expect("claude preset without effort")
         else {
             panic!("expected Pinned resolution");
@@ -316,7 +306,7 @@ mod tests {
             effort: Some("xhigh".to_string()),
         };
         let GradeDExecResolution::Pinned(out) =
-            build_grade_d_exec_args_with_class_b_off(&with_effort, false)
+            build_grade_d_exec_args_with_passthrough(&with_effort, false)
                 .expect("codex preset with effort")
         else {
             panic!("expected Pinned resolution");
@@ -345,7 +335,7 @@ mod tests {
             effort: Some(String::new()),
         };
         let GradeDExecResolution::Pinned(out_only) =
-            build_grade_d_exec_args_with_class_b_off(&model_only, false)
+            build_grade_d_exec_args_with_passthrough(&model_only, false)
                 .expect("codex preset with empty effort")
         else {
             panic!("expected Pinned resolution");
@@ -363,14 +353,14 @@ mod tests {
             };
             assert!(
                 matches!(
-                    build_grade_d_exec_args_with_class_b_off(&spec, false),
+                    build_grade_d_exec_args_with_passthrough(&spec, false),
                     Err(GradeDPresetError::UnsupportedAfCodingProvider { .. })
                 ),
                 "provider '{provider}' must return UnsupportedAfCodingProvider"
             );
             assert!(
                 matches!(
-                    build_grade_d_exec_args_with_class_b_off(&spec, true),
+                    build_grade_d_exec_args_with_passthrough(&spec, true),
                     Err(GradeDPresetError::UnsupportedAfCodingProvider { .. })
                 ),
                 "provider '{provider}' must still be rejected even when AFDESK_B_OFF=1"
@@ -391,7 +381,7 @@ mod tests {
             effort: Some("high".to_string()),
         };
         let resolution =
-            build_grade_d_exec_args_with_class_b_off(&spec, true).expect("class_b_off resolution");
+            build_grade_d_exec_args_with_passthrough(&spec, true).expect("class_b_off resolution");
         assert_eq!(resolution, GradeDExecResolution::BypassedByClassBOff);
     }
 
@@ -403,7 +393,7 @@ mod tests {
             effort: None,
         };
         assert_eq!(
-            build_grade_d_exec_args_with_class_b_off(&flag_model, false),
+            build_grade_d_exec_args_with_passthrough(&flag_model, false),
             Err(GradeDPresetError::InvalidInput {
                 field: "model",
                 reason: "leading '-' flag injection is disallowed",
@@ -416,7 +406,7 @@ mod tests {
             effort: Some("high --model=haiku".to_string()),
         };
         assert_eq!(
-            build_grade_d_exec_args_with_class_b_off(&split_effort, false),
+            build_grade_d_exec_args_with_passthrough(&split_effort, false),
             Err(GradeDPresetError::InvalidInput {
                 field: "effort",
                 reason: "whitespace is disallowed",
@@ -430,7 +420,7 @@ mod tests {
             effort: None,
         };
         assert_eq!(
-            build_grade_d_exec_args_with_class_b_off(&secret_model, false),
+            build_grade_d_exec_args_with_passthrough(&secret_model, false),
             Err(GradeDPresetError::SecretShapedInput { field: "model" })
         );
 
@@ -440,7 +430,7 @@ mod tests {
             effort: Some(format!("{secret_prefix}abcdef0123456789abcdef")),
         };
         assert_eq!(
-            build_grade_d_exec_args_with_class_b_off(&secret_effort, false),
+            build_grade_d_exec_args_with_passthrough(&secret_effort, false),
             Err(GradeDPresetError::SecretShapedInput { field: "effort" })
         );
 
@@ -459,7 +449,7 @@ mod tests {
             };
             assert!(
                 matches!(
-                    build_grade_d_exec_args_with_class_b_off(&spec, false),
+                    build_grade_d_exec_args_with_passthrough(&spec, false),
                     Err(GradeDPresetError::InvalidInput { field: "model", .. })
                 ),
                 "expected InvalidInput for model={bad_model:?}"
@@ -480,7 +470,7 @@ mod tests {
             };
             assert!(
                 matches!(
-                    build_grade_d_exec_args_with_class_b_off(&spec, false),
+                    build_grade_d_exec_args_with_passthrough(&spec, false),
                     Err(GradeDPresetError::InvalidInput {
                         field: "effort",
                         ..
@@ -496,7 +486,7 @@ mod tests {
             effort: None,
         };
         assert_eq!(
-            build_grade_d_exec_args_with_class_b_off(&empty_model, false),
+            build_grade_d_exec_args_with_passthrough(&empty_model, false),
             Err(GradeDPresetError::EmptyModel)
         );
     }

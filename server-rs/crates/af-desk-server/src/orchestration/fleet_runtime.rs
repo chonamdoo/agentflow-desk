@@ -646,8 +646,8 @@ mod tests {
 
     fn runtime(class_b_off: bool) -> OrchestrationRuntime {
         OrchestrationRuntime::new(
-            FairLimitsConfig::default().with_class_b_off(class_b_off),
-            WakeCoalesceConfig::default().with_class_b_off(class_b_off),
+            FairLimitsConfig::default().with_passthrough(class_b_off),
+            WakeCoalesceConfig::default().with_passthrough(class_b_off),
             FleetProjectorConfig::default(),
         )
     }

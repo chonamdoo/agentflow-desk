@@ -670,7 +670,7 @@ impl TurnLauncher for CodexAdapter {
                 }
             }
         }
-        crate::codex_code_mode_class_b::apply_codex_code_mode_args(
+        crate::codex_code_mode::apply_codex_code_mode_args(
             &mut args,
             has_internal_mcp,
             explicit_code_mode,

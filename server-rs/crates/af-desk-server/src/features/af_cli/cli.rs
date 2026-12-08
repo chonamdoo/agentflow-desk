@@ -23,7 +23,7 @@ use tokio::process::Command;
 
 use super::grade_d_model_preset::{
     GradeDExecResolution, GradeDModelSpec, GradeDPresetError,
-    build_grade_d_exec_args_with_class_b_off, is_class_b_off,
+    build_grade_d_exec_args_with_passthrough, is_class_b_off,
 };
 use crate::providers::SupportedProvider;
 use crate::publish_credential::{
@@ -1969,7 +1969,7 @@ pub(crate) fn apply_af_start_worker_pin_for_host(
     if managed || !is_macos {
         return Ok(argv);
     }
-    match build_grade_d_exec_args_with_class_b_off(spec, class_b_off)
+    match build_grade_d_exec_args_with_passthrough(spec, class_b_off)
         .map_err(grade_d_error_to_refusal)?
     {
         GradeDExecResolution::BypassedByClassBOff => Ok(argv),

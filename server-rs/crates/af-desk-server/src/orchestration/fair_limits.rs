@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use super::fleet_projector::{GlobalHoldGate, ProjectSyncHealth};
-
-/// Environment variable disabling Class B global/provider/project capacity caps while preserving Class A global hold enforcement.
-pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
+pub use crate::mcp_schema_compat::{
+    is_class_b_off as is_class_b_disabled, is_class_b_off_value as is_class_b_disabled_value,
+};
 
 /// Unship condition under which this Class B scheduler module can be deleted in a single commit.
 pub const UNSHIP_TRIGGER: &str = "Remove when af core natively owns global capacity limits, per-provider caps, and cross-project fair scheduling.";
@@ -19,16 +19,6 @@ pub const DEFAULT_PROVIDER_CAP: usize = 6;
 
 /// Default per-project concurrent live run cap (`max_live_runs`).
 pub const DEFAULT_PROJECT_MAX_LIVE_RUNS: usize = 2;
-
-/// Returns true when `raw` enables Class B pass-through mode (`"1"`).
-pub fn is_class_b_disabled_value(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| v.trim() == "1")
-}
-
-/// Returns true when `AFDESK_B_OFF=1` is set in the process environment.
-pub fn is_class_b_disabled() -> bool {
-    is_class_b_disabled_value(std::env::var(CLASS_B_OFF_ENV).ok().as_deref())
-}
 
 /// Stable `af-board/1` waiting classification governing whether a live run occupies an admission slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -112,7 +102,10 @@ impl Default for FairLimitsConfig {
 impl FairLimitsConfig {
     /// Builds configuration reading `AFDESK_B_OFF` from the environment.
     pub fn from_env() -> Self {
-        Self::from_env_value(std::env::var(CLASS_B_OFF_ENV).ok().as_deref())
+        Self {
+            class_b_off: is_class_b_disabled(),
+            ..Self::default()
+        }
     }
 
     /// Builds configuration from an explicit optional `AFDESK_B_OFF` string value.
@@ -124,7 +117,7 @@ impl FairLimitsConfig {
     }
 
     /// Returns a copy with `class_b_off` set to `off`.
-    pub fn with_class_b_off(mut self, off: bool) -> Self {
+    pub fn with_passthrough(mut self, off: bool) -> Self {
         self.class_b_off = off;
         self
     }

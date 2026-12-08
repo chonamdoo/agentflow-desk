@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-/// Environment variable disabling Class B transition-notice wake coalescing (pass-through mode).
-pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
+pub use crate::mcp_schema_compat::{
+    is_class_b_off as is_class_b_disabled, is_class_b_off_value as is_class_b_disabled_value,
+};
 
 /// Unship condition under which this Class B wake coalescing module can be deleted in a single commit.
 pub const UNSHIP_TRIGGER: &str = "Remove when af core or PM event stream natively coalesces worker transition notifications per project.";
@@ -19,16 +20,6 @@ pub const DEFAULT_MAX_RETAINED_EVENTS: usize = 64;
 
 /// Default UTF-8 byte ceiling on a rendered coalesced event summary.
 pub const DEFAULT_SUMMARY_MAX_BYTES: usize = 1_024;
-
-/// Returns true when `raw` enables Class B pass-through mode (`"1"`).
-pub fn is_class_b_disabled_value(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| v.trim() == "1")
-}
-
-/// Returns true when `AFDESK_B_OFF=1` is set in the process environment.
-pub fn is_class_b_disabled() -> bool {
-    is_class_b_disabled_value(std::env::var(CLASS_B_OFF_ENV).ok().as_deref())
-}
 
 /// Origin classification of a PM wake signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -133,7 +124,10 @@ impl Default for WakeCoalesceConfig {
 impl WakeCoalesceConfig {
     /// Builds configuration reading `AFDESK_B_OFF` from the process environment.
     pub fn from_env() -> Self {
-        Self::from_env_value(std::env::var(CLASS_B_OFF_ENV).ok().as_deref())
+        Self {
+            class_b_off: is_class_b_disabled(),
+            ..Self::default()
+        }
     }
 
     /// Builds configuration from an explicit optional `AFDESK_B_OFF` value.
@@ -145,7 +139,7 @@ impl WakeCoalesceConfig {
     }
 
     /// Returns a copy with `class_b_off` updated.
-    pub fn with_class_b_off(mut self, off: bool) -> Self {
+    pub fn with_passthrough(mut self, off: bool) -> Self {
         self.class_b_off = off;
         self
     }

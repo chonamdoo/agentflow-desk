@@ -725,7 +725,7 @@ fn class_a_six_disable_to_fail_mutation_proofs() {
 mod codex_code_mode_class_b_tests {
     use std::fs;
 
-    use af_desk_server::codex_code_mode_class_b::{
+    use af_desk_server::codex_code_mode::{
         CLASS_B_OFF_ENV, CODEX_CODE_MODE_ENV, CODEX_NO_DAEMON_ARG, UNSHIP_TRIGGER,
         apply_codex_code_mode_args_with_env, resolve_codex_code_mode_args_with_env,
     };

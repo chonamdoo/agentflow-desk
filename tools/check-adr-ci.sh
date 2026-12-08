@@ -111,6 +111,10 @@ SERVER_TEST_TARGETS=(
   "bot_resume_reseed_e2e"
   "bot_write_scope_e2e"
   "af_delegation_and_room_reply_target_e2e"
+  "mcp_codemode_contract_e2e"
+  "pm_swarm_home_routing_e2e"
+  "pm_swarm_mcp_e2e"
+  "room_skill_mcp_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
@@ -134,6 +138,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "$DESK_TOOLS_PKG|"
   "$JOURNEY_RUNNER_PKG|--lib --bins"
   "$PROTOCOL_PKG|"
+  "af-desk-db|--test pm_swarm_db --test af_delegate_tool_gate"
 )
 
 G1_SERVER_PKGS_SUMMARY="$(join_by '+' ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"})"

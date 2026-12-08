@@ -513,7 +513,7 @@ pub struct FleetTriagePage {
 /// Error returned when a malformed or filter-mismatched triage pagination cursor is supplied.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TriageCursorError {
-    /// Cursor failed parsing or did not match the active triage filter.
+    /// Pagination cursor failed parsing or did not match the active triage filter.
     #[error("invalid triage cursor: {0}")]
     InvalidCursor(String),
 }
