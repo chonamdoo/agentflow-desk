@@ -4,6 +4,10 @@ use std::path::Path;
 use crate::Violation;
 use crate::diff::parse_unified_diff;
 use crate::lexer::{CommentKind, CommentSpan, Language, LexedFile, lex_source};
+use crate::repo_guards::single_core::{
+    VarMap, app_rel, collect_expr_fragments, collect_require_names, collect_var_rhs_map,
+    eval_static_str_ctx, has_item, scan_single_core_imports,
+};
 use crate::repo_guards::ts_tok::{
     JsTok, TokKind, collect_js_module_bindings, decl_rhs_range, eval_static_str, find_expr_end,
     for_each_js_import_spec, is_plain_template, match_require_or_import, matching_close,
@@ -25,7 +29,9 @@ const WALK_SKIP: &[&str] = &[
 ];
 const CP_FNS: &str = "spawn|spawnSync|exec|execSync|execFile|execFileSync|fork";
 const HELPERS: &str = "spawnResolved|runCommand|runTool|runShell|resolveExecutable|resolveTool|findExecutable|quickLocate|execa|execaSync|execaCommand|execaCommandSync|crossSpawn";
-const FS_WRITES: &str = "writeFile|writeFileSync|appendFile|appendFileSync|rename|renameSync|rm|rmSync|unlink|unlinkSync|truncate|truncateSync|open|openSync|createWriteStream";
+const FS_WRITES: &str = "writeFile|writeFileSync|appendFile|appendFileSync|rename|renameSync|rm|rmSync|rmdir|rmdirSync|unlink|unlinkSync|truncate|truncateSync|mkdir|mkdirSync|cp|cpSync|copyFile|copyFileSync|symlink|symlinkSync|link|linkSync|chmod|chmodSync|chown|chownSync|lchown|lchownSync|utimes|utimesSync|lutimes|open|openSync|createWriteStream";
+const TWO_PATH_FS_WRITES: &str =
+    "rename|renameSync|cp|cpSync|copyFile|copyFileSync|symlink|symlinkSync|link|linkSync";
 const LEDGER: &str =
     "ledger.jsonl|control.jsonl|abort.intent|aborted.json|tools.lock.json|run.lock";
 const QA_ALLOWED: &str = "projection-db|projection-git|projection-snapshot|projection-sqlite|projection-store|projection-types|projection-validate";
@@ -53,6 +59,8 @@ impl<'a> Ctx<'a> {
             R::NoRoleInputOutsideWake => "role input outside wake.ts",
             R::NoDirectAfLedgerWrite => "direct .agent-flow ledger/control write",
             R::NoAfImportFromQa => "af invoker/mutator import from qa",
+            R::NoDirectAfImportInBots => "direct af import in bots",
+            R::NoExtensionProcessOrCoreImport => "process or core import in extension",
             R::NoFocusedTest => "focused test (.only/fit/fdescribe)",
             R::NoUnreasonedTestSkip => "skipped or todo test",
             R::NoLowValueComments => "ADR-0001 low-value comment",
@@ -81,8 +89,8 @@ impl<'a> Ctx<'a> {
     }
 }
 
-fn has_item(list: &str, s: &str) -> bool {
-    list.split('|').any(|x| x == s)
+fn is_word_b(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 fn is_cp(s: &str) -> bool {
@@ -91,14 +99,6 @@ fn is_cp(s: &str) -> bool {
 
 fn is_proc(s: &str) -> bool {
     has_item(CP_FNS, s) || has_item(HELPERS, s)
-}
-
-fn is_word_b(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn app_rel(rel: &str) -> &str {
-    rel.strip_prefix("app/").unwrap_or(rel)
 }
 
 fn before_opt(t: &[JsTok], i: usize) -> Option<usize> {
@@ -153,9 +153,11 @@ pub(crate) fn scan_af_boundaries_in_repo(
     rules: &RepoGuardRules,
     out: &mut Vec<Violation>,
 ) -> Result<(), String> {
-    let app = root.join("app");
-    if app.is_dir() {
-        scan_dir(&app, root, staged, rules, out)?;
+    for sub in ["app", "extensions"] {
+        let dir = root.join(sub);
+        if dir.is_dir() {
+            scan_dir(&dir, root, staged, rules, out)?;
+        }
     }
     Ok(())
 }
@@ -222,6 +224,7 @@ pub fn scan_af_boundaries_source(
     if rules.is_enabled(R::NoAfImportFromQa) {
         scan_qa_imports(&mut ctx, &toks);
     }
+    scan_single_core_imports(rel, &lex, &toks, rules, ctx.out);
     let l = app_rel(rel);
     if rules.is_enabled(R::NoLowValueComments)
         && (l.starts_with("apps/server/src/af/") || has_item(AF_OWNED, l))
@@ -583,50 +586,356 @@ fn scan_role_wake(c: &mut Ctx<'_>, t: &[JsTok]) {
     }
 }
 
-fn scan_direct_ledger(c: &mut Ctx<'_>, t: &[JsTok]) {
-    let src = &c.lex.normalized_source;
-    let is_fs = |s: &str| has_item("fs|node:fs|fs/promises|node:fs/promises", s);
-    let (fs_ns, raw) = collect_js_module_bindings(t, src, is_fs, |_| true);
-    let fs_calls: BTreeMap<_, _> = raw
-        .into_iter()
-        .filter(|(_, o)| has_item(FS_WRITES, o))
-        .collect();
-    let mut consts: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
-    for i in 0..t.len() {
-        if tok_ident(t, i).is_some_and(|k| has_item("const|let|var", k))
-            && let Some(n) = tok_ident(t, i + 1)
-            && let Some(rng) = decl_rhs_range(t, i + 2)
-        {
-            consts.entry(n.into()).or_default().push(rng);
-        }
-    }
-    for open in 0..t.len() {
-        let Some((close, si, root, props)) = call_chain(t, open, src) else {
+fn is_fs_spec(s: &str) -> bool {
+    has_item("fs|node:fs|fs/promises|node:fs/promises", s)
+}
+
+fn register_fs_object_pattern(
+    inner: &[JsTok],
+    fs_ns: &mut BTreeSet<String>,
+    fs_calls: &mut BTreeMap<String, String>,
+) {
+    for item in split_top_level(inner, b',') {
+        if item.is_empty() {
             continue;
-        };
-        let (label, base) = match props.as_slice() {
-            [] => match fs_calls.get(&root) {
-                Some(o) => (o.clone(), o.as_str()),
-                None => continue,
-            },
-            [p] if fs_ns.contains(&root) && has_item(FS_WRITES, p) => {
-                (format!("{root}.{p}"), p.as_str())
-            }
-            [pr, p] if pr == "promises" && fs_ns.contains(&root) && has_item(FS_WRITES, p) => {
-                (format!("{root}.promises.{p}"), p.as_str())
-            }
+        }
+        let orig = match &item[0].kind {
+            TokKind::Ident(s) | TokKind::Str(s) => s.as_str(),
             _ => continue,
         };
+        let local = if tok_punct(item, 1, b':') {
+            tok_ident(item, 2)
+        } else {
+            Some(orig)
+        };
+        let Some(local) = local else { continue };
+        if orig == "promises" {
+            fs_ns.insert(local.into());
+        } else if has_item(FS_WRITES, orig) {
+            fs_calls.insert(local.into(), orig.into());
+        }
+    }
+}
+
+fn extract_fs_module_load(
+    rhs: &[JsTok],
+    at: usize,
+    all: &[JsTok],
+    consts: &VarMap,
+    req_names: &BTreeSet<String>,
+    src: &str,
+) -> Option<String> {
+    let r0 = strip_outer_parens(rhs);
+    let r = strip_outer_parens(if tok_ident(r0, 0) == Some("await") {
+        &r0[1..]
+    } else {
+        r0
+    });
+    if let Some(spec) = match_require_or_import(r, src) {
+        return is_fs_spec(&spec).then_some(spec);
+    }
+    let check_call = |open: usize| -> Option<String> {
+        let close = matching_close(r, open)?;
+        (close + 1 == r.len()).then_some(())?;
+        let arg0 = split_top_level(&r[open + 1..close], b',')
+            .into_iter()
+            .next()?;
+        let spec = eval_static_str_ctx(arg0, at, all, consts, src, 0)?;
+        is_fs_spec(&spec).then_some(spec)
+    };
+    if let Some(name) = tok_ident(r, 0)
+        && (name == "import" || req_names.contains(name))
+    {
+        let open = if tok_punct(r, 1, b'(') {
+            Some(1)
+        } else if name == "require"
+            && r.get(1).is_some_and(|x| x.kind == TokKind::OptChain)
+            && tok_punct(r, 2, b'(')
+        {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(o) = open {
+            return check_call(o);
+        }
+    }
+    if tok_ident(r, 0).is_some()
+        && tok_dot(r, 1)
+        && matches!(tok_ident(r, 2), Some("require" | "getBuiltinModule"))
+        && tok_punct(r, 3, b'(')
+    {
+        return check_call(3);
+    }
+    let cr_open = if tok_ident(r, 0) == Some("createRequire") && tok_punct(r, 1, b'(') {
+        Some(1)
+    } else if tok_ident(r, 0).is_some()
+        && tok_dot(r, 1)
+        && tok_ident(r, 2) == Some("createRequire")
+        && tok_punct(r, 3, b'(')
+    {
+        Some(3)
+    } else {
+        None
+    };
+    if let Some(o1) = cr_open
+        && let Some(c1) = matching_close(r, o1)
+        && tok_punct(r, c1 + 1, b'(')
+    {
+        return check_call(c1 + 1);
+    }
+    None
+}
+
+fn resolve_fs_alias(
+    rhs: &[JsTok],
+    fs_ns: &BTreeSet<String>,
+    fs_calls: &BTreeMap<String, String>,
+) -> Option<String> {
+    let s = strip_outer_parens(rhs);
+    if let [tok] = s
+        && let TokKind::Ident(name) = &tok.kind
+    {
+        return fs_calls.get(name).cloned();
+    }
+    if let Some((si, root, props)) = extract_chain(s, s.len().checked_sub(1)?, "")
+        && si == 0
+    {
+        match props.as_slice() {
+            [p] if fs_ns.contains(&root) && has_item(FS_WRITES, p) => return Some(p.clone()),
+            [pr, p] if pr == "promises" && fs_ns.contains(&root) && has_item(FS_WRITES, p) => {
+                return Some(p.clone());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn strip_promises_suffix(rhs: &[JsTok]) -> &[JsTok] {
+    if rhs.len() >= 3
+        && tok_dot(rhs, rhs.len() - 2)
+        && tok_ident(rhs, rhs.len() - 1) == Some("promises")
+    {
+        &rhs[..rhs.len() - 2]
+    } else {
+        rhs
+    }
+}
+
+fn collect_extra_fs_bindings(
+    t: &[JsTok],
+    src: &str,
+    consts: &VarMap,
+    req_names: &BTreeSet<String>,
+    fs_ns: &mut BTreeSet<String>,
+    fs_calls: &mut BTreeMap<String, String>,
+) {
+    for i in 0..t.len() {
+        if tok_ident(t, i).is_some_and(|k| has_item("const|let|var", k))
+            && (i == 0 || !tok_dot(t, i - 1))
+        {
+            if let Some(name) = tok_ident(t, i + 1)
+                && let Some((rs, re)) = decl_rhs_range(t, i + 2)
+            {
+                let rhs = strip_outer_parens(&t[rs..re]);
+                let base_rhs = strip_promises_suffix(rhs);
+                if extract_fs_module_load(base_rhs, i, t, consts, req_names, src).is_some()
+                    || (rhs.len() == 3
+                        && tok_dot(rhs, 1)
+                        && tok_ident(rhs, 2) == Some("promises")
+                        && tok_ident(rhs, 0).is_some_and(|r| fs_ns.contains(r)))
+                {
+                    fs_ns.insert(name.into());
+                } else if let Some(orig) = resolve_fs_alias(rhs, fs_ns, fs_calls) {
+                    fs_calls.insert(name.into(), orig);
+                }
+            } else if tok_punct(t, i + 1, b'{')
+                && let Some(cl) = matching_close(t, i + 1)
+                && let Some((rs, re)) = decl_rhs_range(t, cl + 1)
+            {
+                let rhs = strip_outer_parens(&t[rs..re]);
+                let base_rhs = strip_promises_suffix(rhs);
+                let pat = &t[i + 2..cl];
+                let from_ns = rhs.len() == 1
+                    && tok_ident(rhs, 0).is_some_and(|r| fs_ns.contains(r))
+                    || (rhs.len() == 3
+                        && tok_dot(rhs, 1)
+                        && tok_ident(rhs, 2) == Some("promises")
+                        && tok_ident(rhs, 0).is_some_and(|r| fs_ns.contains(r)));
+                if from_ns
+                    || extract_fs_module_load(base_rhs, i, t, consts, req_names, src).is_some()
+                {
+                    register_fs_object_pattern(pat, fs_ns, fs_calls);
+                }
+            }
+        }
+        if tok_dot(t, i)
+            && tok_ident(t, i + 1) == Some("then")
+            && tok_punct(t, i + 2, b'(')
+            && let Some(cl) = matching_close(t, i + 2)
+            && i >= 1
+            && tok_punct(t, i - 1, b')')
+            && let Some(lo) = matching_open(t, i - 1)
+        {
+            let mut obj_start = lo;
+            if obj_start > 0
+                && tok_ident(t, obj_start - 1)
+                    .is_some_and(|n| n == "import" || req_names.contains(n))
+            {
+                obj_start -= 1;
+            }
+            if extract_fs_module_load(&t[obj_start..i], i, t, consts, req_names, src).is_some() {
+                let cb = split_top_level(&t[i + 3..cl], b',')
+                    .into_iter()
+                    .next()
+                    .map(strip_outer_parens)
+                    .unwrap_or(&[]);
+                let param = if tok_punct(cb, 0, b'(')
+                    && let Some(pc) = matching_close(cb, 0)
+                {
+                    &cb[1..pc]
+                } else {
+                    cb
+                };
+                if let Some(p) = tok_ident(param, 0) {
+                    fs_ns.insert(p.into());
+                } else if tok_punct(param, 0, b'{')
+                    && let Some(pc) = matching_close(param, 0)
+                {
+                    register_fs_object_pattern(&param[1..pc], fs_ns, fs_calls);
+                }
+            }
+        }
+    }
+}
+
+fn resolve_inline_fs_call(
+    t: &[JsTok],
+    open: usize,
+    src: &str,
+    consts: &VarMap,
+    req_names: &BTreeSet<String>,
+) -> Option<(usize, String, String, bool)> {
+    let mut end = before_opt(t, open)?;
+    let mut is_cab = false;
+    if end >= 2
+        && tok_dot(t, end - 1)
+        && matches!(tok_ident(t, end), Some("call" | "apply" | "bind"))
+    {
+        is_cab = true;
+        end -= 2;
+    }
+    let prop =
+        tok_ident(t, end).filter(|p| has_item(FS_WRITES, p) && end >= 2 && tok_dot(t, end - 1))?;
+    let mut recv_end = end - 2;
+    let mut has_promises = false;
+    if recv_end >= 2 && tok_dot(t, recv_end - 1) && tok_ident(t, recv_end) == Some("promises") {
+        has_promises = true;
+        recv_end -= 2;
+    }
+    if !tok_punct(t, recv_end, b')') {
+        return None;
+    }
+    let po = matching_open(t, recv_end)?;
+    let start = if po > 0
+        && tok_ident(t, po - 1).is_some_and(|n| n == "import" || req_names.contains(n))
+    {
+        po - 1
+    } else if po >= 3
+        && tok_dot(t, po - 2)
+        && matches!(tok_ident(t, po - 1), Some("require" | "getBuiltinModule"))
+        && tok_ident(t, po - 3).is_some()
+    {
+        po - 3
+    } else if po > 0
+        && tok_punct(t, po - 1, b')')
+        && let Some(o1) = matching_open(t, po - 1)
+    {
+        if o1 > 0 && tok_ident(t, o1 - 1) == Some("createRequire") {
+            o1 - 1
+        } else if o1 >= 3 && tok_dot(t, o1 - 2) && tok_ident(t, o1 - 1) == Some("createRequire") {
+            o1 - 3
+        } else {
+            return None;
+        }
+    } else {
+        po
+    };
+    extract_fs_module_load(&t[start..=recv_end], start, t, consts, req_names, src)?;
+    let label = if has_promises {
+        format!("fs.promises.{prop}")
+    } else {
+        format!("fs.{prop}")
+    };
+    Some((t[start].offset, label, prop.into(), is_cab))
+}
+
+fn scan_direct_ledger(c: &mut Ctx<'_>, t: &[JsTok]) {
+    let src = &c.lex.normalized_source;
+    let (mut fs_ns, raw) = collect_js_module_bindings(t, src, is_fs_spec, |_| true);
+    let mut fs_calls = BTreeMap::new();
+    for (local, orig) in raw {
+        if orig == "promises" {
+            fs_ns.insert(local);
+        } else if has_item(FS_WRITES, &orig) {
+            fs_calls.insert(local, orig);
+        }
+    }
+    let consts = collect_var_rhs_map(t);
+    let req_names = collect_require_names(t);
+    collect_extra_fs_bindings(t, src, &consts, &req_names, &mut fs_ns, &mut fs_calls);
+
+    for open in 0..t.len() {
+        let resolved = if let Some((close, si, root, mut props)) = call_chain(t, open, src) {
+            let is_cab = props
+                .last()
+                .is_some_and(|p| matches!(p.as_str(), "call" | "apply" | "bind"));
+            if is_cab {
+                props.pop();
+            }
+            let found = match props.as_slice() {
+                [] => fs_calls.get(&root).map(|o| (o.clone(), o.clone())),
+                [p] if fs_ns.contains(&root) && has_item(FS_WRITES, p) => {
+                    Some((format!("{root}.{p}"), p.clone()))
+                }
+                [pr, p] if pr == "promises" && fs_ns.contains(&root) && has_item(FS_WRITES, p) => {
+                    Some((format!("{root}.promises.{p}"), p.clone()))
+                }
+                _ => None,
+            };
+            found.map(|(label, base)| (close, t[si].offset, label, base, is_cab))
+        } else {
+            tok_punct(t, open, b'(')
+                .then(|| matching_close(t, open))
+                .flatten()
+                .and_then(|close| {
+                    resolve_inline_fs_call(t, open, src, &consts, &req_names)
+                        .map(|(off, label, base, is_cab)| (close, off, label, base, is_cab))
+                })
+        };
+        let Some((close, off, label, base, is_cab)) = resolved else {
+            continue;
+        };
         let args = split_top_level(&t[open + 1..close], b',');
-        if base.starts_with("open")
-            && args.get(1).and_then(|a| eval_static_str(a, src)).as_deref() == Some("r")
+        let raw_args = if is_cab {
+            args.get(1..).unwrap_or(&[])
+        } else {
+            &args[..]
+        };
+        if matches!(base.as_str(), "open" | "openSync")
+            && raw_args
+                .get(1)
+                .and_then(|a| eval_static_str_ctx(a, open, t, &consts, src, 0))
+                .as_deref()
+                == Some("r")
         {
             continue;
         }
         let mut frags = Vec::new();
-        let take = 1 + usize::from(base.starts_with("rename"));
-        for arg in args.iter().take(take) {
-            collect_frags(arg, open, t, &consts, &mut frags, 0);
+        let take = 1 + usize::from(has_item(TWO_PATH_FS_WRITES, &base));
+        for arg in raw_args.iter().take(take) {
+            collect_expr_fragments(arg, open, t, &consts, src, &mut frags, 0);
         }
         let has_any = |list: &str| {
             frags.iter().any(|r| {
@@ -641,36 +950,7 @@ fn scan_direct_ledger(c: &mut Ctx<'_>, t: &[JsTok]) {
             && !has_any("runs|kit|project.json")
             && !has_any(LEDGER);
         if !ok_comp && (has_any(".agent-flow|agent-flow") || has_any(LEDGER)) {
-            c.hit(R::NoDirectAfLedgerWrite, t[si].offset, &label);
-        }
-    }
-}
-
-type VarMap = BTreeMap<String, Vec<(usize, usize)>>;
-
-fn collect_frags(
-    sl: &[JsTok],
-    at: usize,
-    all: &[JsTok],
-    cv: &VarMap,
-    out: &mut Vec<String>,
-    d: usize,
-) {
-    if d > 5 {
-        return;
-    }
-    for (i, tok) in sl.iter().enumerate() {
-        match &tok.kind {
-            TokKind::Str(s) | TokKind::Template(s) if !s.is_empty() => out.push(s.clone()),
-            TokKind::Ident(n) if i == 0 || !tok_dot(sl, i - 1) => {
-                if let Some(rs) = cv.get(n)
-                    && let Some(&(s, e)) =
-                        rs.iter().rev().find(|(s, _)| *s < at).or_else(|| rs.last())
-                {
-                    collect_frags(&all[s..e], s, all, cv, out, d + 1);
-                }
-            }
-            _ => {}
+            c.hit(R::NoDirectAfLedgerWrite, off, &label);
         }
     }
 }

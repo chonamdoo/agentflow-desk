@@ -1,6 +1,7 @@
 pub mod af_boundaries;
 pub mod anti_slop;
 pub mod bot_walls;
+pub mod single_core;
 pub mod skill_parity;
 pub mod ts_tok;
 
@@ -31,6 +32,8 @@ pub enum RepoGuardRule {
     NoRoleInputOutsideWake,
     NoDirectAfLedgerWrite,
     NoAfImportFromQa,
+    NoDirectAfImportInBots,
+    NoExtensionProcessOrCoreImport,
     NoFocusedTest,
     NoUnreasonedTestSkip,
     NoLowValueComments,
@@ -43,7 +46,7 @@ pub enum RepoGuardRule {
 }
 
 impl RepoGuardRule {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 24] = [
         Self::NoStaticExtensionImport,
         Self::NoInspirationNames,
         Self::NoPrimaryUiForbiddenTokens,
@@ -57,6 +60,8 @@ impl RepoGuardRule {
         Self::NoRoleInputOutsideWake,
         Self::NoDirectAfLedgerWrite,
         Self::NoAfImportFromQa,
+        Self::NoDirectAfImportInBots,
+        Self::NoExtensionProcessOrCoreImport,
         Self::NoFocusedTest,
         Self::NoUnreasonedTestSkip,
         Self::NoLowValueComments,
@@ -83,6 +88,8 @@ impl RepoGuardRule {
             Self::NoRoleInputOutsideWake => "no-role-input-outside-wake",
             Self::NoDirectAfLedgerWrite => "no-direct-af-ledger-write",
             Self::NoAfImportFromQa => "no-af-import-from-qa",
+            Self::NoDirectAfImportInBots => "no-direct-af-import-in-bots",
+            Self::NoExtensionProcessOrCoreImport => "no-extension-process-or-core-import",
             Self::NoFocusedTest => "no-focused-test",
             Self::NoUnreasonedTestSkip => "no-unreasoned-test-skip",
             Self::NoLowValueComments => "no-low-value-comments",
