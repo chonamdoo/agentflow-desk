@@ -64,7 +64,7 @@ use crate::add_bot_modal::{
 };
 use crate::bot_import_views::BotImportPreviewOutcome;
 use crate::cli::Args;
-use crate::features::qa::browser_backend::{BrowserCommand, BrowserUpdate};
+use crate::features::qa::browser_backend::BrowserUpdate;
 use crate::features::workflows::af_workflow_codec::{
     AfWorkflowModelDefault, build_workflow_default_settings_patch_with_registry,
 };
@@ -1421,7 +1421,7 @@ async fn run_bot_computer_stream_loop(mut params: BotComputerStreamLoop) {
 pub struct BackendController {
     pub runtime: Arc<Runtime>,
     pub ui_tx: async_channel::Sender<BackendMsg>,
-    client_slot: Arc<Mutex<Option<DeskClient>>>,
+    pub client_slot: Arc<Mutex<Option<DeskClient>>>,
     realtime_slot: Arc<Mutex<Option<RealtimeHandle>>>,
     realtime_gen: Arc<AtomicU64>,
     tailscale_op_gen: Arc<AtomicU64>,
@@ -3885,68 +3885,6 @@ impl BackendController {
         });
     }
 
-    pub fn open_computer_permissions(&self, pane: String) {
-        let Some(client) = self.current_desk_client() else {
-            let _ = self
-                .ui_tx
-                .try_send(BackendMsg::ComputerPermissionsActionDone(Err(
-                    "Desk 서버에 연결되지 않았습니다.".to_string(),
-                )));
-            return;
-        };
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            let res = match client.open_computer_permissions(&pane).await {
-                Ok(_) => {
-                    if let Ok(status) = client.get_computer_status().await {
-                        let _ = tx.send(BackendMsg::ComputerStatusLoaded(Ok(status))).await;
-                    }
-                    let msg = match pane.as_str() {
-                        "accessibility" => "손쉬운 사용 설정 화면을 열었습니다.",
-                        "screen_recording" => "화면 기록 설정 화면을 열었습니다.",
-                        _ => "시스템 설정 화면을 열었습니다.",
-                    };
-                    Ok(msg.to_string())
-                }
-                Err(_) => Err(
-                    "시스템 설정 화면을 열지 못했습니다. macOS 시스템 설정에서 직접 확인해 주세요."
-                        .to_string(),
-                ),
-            };
-            let _ = tx
-                .send(BackendMsg::ComputerPermissionsActionDone(res))
-                .await;
-        });
-    }
-
-    pub fn reset_computer_permissions(&self) {
-        let Some(client) = self.current_desk_client() else {
-            let _ = self
-                .ui_tx
-                .try_send(BackendMsg::ComputerPermissionsActionDone(Err(
-                    "Desk 서버에 연결되지 않았습니다.".to_string(),
-                )));
-            return;
-        };
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            let res = match client.reset_computer_permissions("all").await {
-                Ok(_) => {
-                    if let Ok(status) = client.get_computer_status().await {
-                        let _ = tx.send(BackendMsg::ComputerStatusLoaded(Ok(status))).await;
-                    }
-                    Ok("컴퓨터 제어 권한을 초기화했습니다. 권한을 다시 허용해 주세요.".to_string())
-                }
-                Err(_) => {
-                    Err("권한 초기화에 실패했습니다. 잠시 후 다시 시도해 주세요.".to_string())
-                }
-            };
-            let _ = tx
-                .send(BackendMsg::ComputerPermissionsActionDone(res))
-                .await;
-        });
-    }
-
     pub fn set_bot_computer_takeover(&self, bot_id: String, mode: String) {
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotComputerActionDone(Err(
@@ -4072,59 +4010,6 @@ impl BackendController {
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::UpdateNotesLoaded(res)).await;
-        });
-    }
-
-    pub fn install_update(&self) {
-        let Some(client) = self.current_desk_client() else {
-            return;
-        };
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            let res = match client.install_update(None, None).await {
-                Ok(_) => {
-                    if let Ok(status) = client.get_updates(false).await {
-                        let _ = tx.send(BackendMsg::UpdatesStatusLoaded(Ok(status))).await;
-                    }
-                    Ok("업데이트 설치를 요청했습니다.".to_string())
-                }
-                Err(err) => Err(err.to_string()),
-            };
-            let _ = tx.send(BackendMsg::UpdateActionDone(res)).await;
-        });
-    }
-
-    pub fn restart_for_update(&self) {
-        let Some(client) = self.current_desk_client() else {
-            return;
-        };
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            let res = client
-                .restart_for_update()
-                .await
-                .map(|_| "업데이트 재시작을 요청했습니다.".to_string())
-                .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::UpdateActionDone(res)).await;
-        });
-    }
-
-    pub fn rollback_update(&self) {
-        let Some(client) = self.current_desk_client() else {
-            return;
-        };
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            let res = match client.rollback_update().await {
-                Ok(_) => {
-                    if let Ok(status) = client.get_updates(false).await {
-                        let _ = tx.send(BackendMsg::UpdatesStatusLoaded(Ok(status))).await;
-                    }
-                    Ok("이전 버전으로 롤백을 요청했습니다.".to_string())
-                }
-                Err(err) => Err(err.to_string()),
-            };
-            let _ = tx.send(BackendMsg::UpdateActionDone(res)).await;
         });
     }
 
@@ -6858,20 +6743,6 @@ impl BackendController {
                     project_id,
                     result: res,
                 })
-                .await;
-        });
-    }
-
-    pub fn request_qa_browser(&self, id: u64, command: BrowserCommand) {
-        let client = self.client_slot.lock().expect("client").clone();
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            let result = match client {
-                Some(client) => command.execute(&client).await,
-                None => Err("서버에 연결되지 않았어요.".to_string()),
-            };
-            let _ = tx
-                .send(BackendMsg::QaBrowserUpdated(id, Box::new(result)))
                 .await;
         });
     }

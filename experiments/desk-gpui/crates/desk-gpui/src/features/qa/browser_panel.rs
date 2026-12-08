@@ -1,20 +1,27 @@
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use desk_protocol::qa_browser::{
     QaBrowserAssertRequest, QaBrowserAssertResponse, QaBrowserCreateRequest, QaBrowserDiagnostics,
-    QaBrowserInput, QaBrowserInputKind, QaBrowserPreset, QaBrowserSessionSummary, QaMobileDevice,
-    QaMobileInput, QaMobileInputKind,
+    QaBrowserInput, QaBrowserInputKind, QaBrowserPreset, QaBrowserSessionSummary,
+    QaBrowserSessionsResponse, QaMobileDevice, QaMobileDevicesResponse, QaMobileInput,
+    QaMobileInputKind,
 };
+use desk_protocol::{CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, DeskClient};
 use gpui::{
     App, Bounds, Context, Div, ElementId, Entity, FocusHandle, FontWeight, KeyDownEvent,
     MouseButton, Pixels, Point, Render, ScrollHandle, SharedString, Stateful, Task, Window, div,
     prelude::*, px, rgb, rgba,
 };
+use tokio::runtime::Runtime;
 
-use super::browser_backend::{BrowserAction, BrowserCommand, BrowserTarget, BrowserUpdate};
+use super::browser_backend::{
+    BrowserAction, BrowserCommand, BrowserTarget, BrowserUpdate, execute_mobile_boot,
+    execute_mobile_discover, execute_mobile_input, execute_mobile_poll, execute_mobile_shutdown,
+    execute_web_action, execute_web_discover, execute_web_poll, execute_web_start,
+};
 use super::browser_field::{BrowserField, FieldSubmitted};
 use super::browser_frame::{BrowserFrame, map_canvas_point_to_viewport};
 use crate::icons::{IconName, icon_svg};
@@ -57,11 +64,17 @@ enum PendingEdit {
 
 pub struct QaBrowserPanel {
     request: BrowserRequestHandler,
+    client_slot: Option<Arc<Mutex<Option<DeskClient>>>>,
+    runtime: Option<Arc<Runtime>>,
+    capabilities: Option<Capabilities>,
+    queued_commands: Vec<(u64, BrowserCommand)>,
     theme: ThemeMode,
     project_id: Option<String>,
     polling: Option<Task<()>>,
     serial: u64,
     pending_discovery: Option<(u64, Option<String>)>,
+    pending_web_discovery: Option<(u64, Option<String>)>,
+    pending_mobile_discovery: Option<u64>,
     last_discovery: Option<Instant>,
     pending_action: Option<(u64, PendingEdit)>,
     pending_open_url: Option<String>,
@@ -118,11 +131,17 @@ impl QaBrowserPanel {
 
         Self {
             request,
+            client_slot: None,
+            runtime: None,
+            capabilities: None,
+            queued_commands: Vec::new(),
             theme: ThemeMode::Dark,
             project_id: None,
             polling: None,
             serial: 0,
             pending_discovery: None,
+            pending_web_discovery: None,
+            pending_mobile_discovery: None,
             last_discovery: None,
             pending_action: None,
             pending_open_url: None,
@@ -159,6 +178,55 @@ impl QaBrowserPanel {
         }
     }
 
+    pub fn set_backend_context(
+        &mut self,
+        client_slot: Arc<Mutex<Option<DeskClient>>>,
+        runtime: Arc<Runtime>,
+    ) {
+        self.client_slot = Some(client_slot);
+        self.runtime = Some(runtime);
+    }
+
+    fn spawn_browser_update<F>(&self, id: u64, cx: &mut Context<Self>, work: F)
+    where
+        F: std::future::Future<Output = Result<BrowserUpdate, String>> + Send + 'static,
+    {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        runtime.spawn(async move {
+            let outcome = work.await;
+            let _ = tx.send(outcome).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    view.apply_update(id, result, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
+        if self.capabilities != capabilities {
+            self.capabilities = capabilities;
+            self.last_discovery = None;
+            cx.notify();
+        }
+    }
+
+    fn is_capability_available(&self, id: CapabilityId) -> bool {
+        let Some(caps) = self.capabilities.as_ref() else {
+            return false;
+        };
+        if caps.schema != CAPABILITIES_SCHEMA {
+            return false;
+        }
+        matches!(caps.items.get(id.id()), Some(CapabilityState::Available))
+    }
+
     pub fn set_context(
         &mut self,
         visible: bool,
@@ -185,20 +253,22 @@ impl QaBrowserPanel {
             return;
         }
 
-        self.discover();
-        self.poll_frame();
+        self.discover(cx);
+        self.poll_frame(cx);
+        cx.notify();
         self.polling = Some(cx.spawn(async |panel, cx| {
             loop {
                 cx.background_executor().timer(FRAME_INTERVAL).await;
                 if panel
-                    .update(cx, |this, _| {
+                    .update(cx, |this, cx| {
                         if this
                             .last_discovery
                             .is_none_or(|last| last.elapsed() >= DISCOVERY_INTERVAL)
                         {
-                            this.discover();
+                            this.discover(cx);
                         }
-                        this.poll_frame();
+                        this.poll_frame(cx);
+                        cx.notify();
                     })
                     .is_err()
                 {
@@ -222,8 +292,44 @@ impl QaBrowserPanel {
                 if generation == self.preview_generation {
                     self.apply_preview(result, cx);
                 } else {
-                    self.poll_frame();
+                    self.poll_frame(cx);
                 }
+            }
+        } else if self
+            .pending_web_discovery
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == id)
+            && matches!(result, Ok(BrowserUpdate::WebInventory(..)) | Err(_))
+        {
+            let active_at_request = self
+                .pending_web_discovery
+                .take()
+                .and_then(|(_, session)| session);
+            match result {
+                Ok(BrowserUpdate::WebInventory(browsers)) => {
+                    self.apply_browsers_inventory(browsers, active_at_request.as_deref(), cx);
+                }
+                Err(error) => {
+                    self.discovery_error = Some(error.clone());
+                    if self.pending_mobile_discovery == Some(id) {
+                        self.pending_mobile_discovery = None;
+                        self.mark_devices_unavailable(error);
+                    }
+                }
+                Ok(_) => {}
+            }
+        } else if self.pending_mobile_discovery == Some(id)
+            && matches!(result, Ok(BrowserUpdate::MobileInventory(..)) | Err(_))
+        {
+            self.pending_mobile_discovery = None;
+            match result {
+                Ok(BrowserUpdate::MobileInventory(devices)) => {
+                    self.apply_devices_inventory(devices, cx);
+                }
+                Err(error) => {
+                    self.mark_devices_unavailable(error);
+                }
+                Ok(_) => {}
             }
         } else if self
             .pending_discovery
@@ -249,7 +355,7 @@ impl QaBrowserPanel {
             if let Some(queued_url) = self.pending_open_url.take() {
                 self.open_loopback_url(queued_url, cx);
             } else if self.polling.is_some() {
-                self.poll_frame();
+                self.poll_frame(cx);
             }
         } else {
             return;
@@ -272,6 +378,16 @@ impl QaBrowserPanel {
             }
             _ => return,
         };
+        self.apply_browsers_inventory(browsers, active_at_request, cx);
+        self.apply_devices_inventory(devices, cx);
+    }
+
+    fn apply_browsers_inventory(
+        &mut self,
+        browsers: Result<QaBrowserSessionsResponse, String>,
+        active_at_request: Option<&str>,
+        cx: &mut App,
+    ) {
         match browsers {
             Ok(inventory) => {
                 self.available = Some(inventory.browser_available);
@@ -294,6 +410,13 @@ impl QaBrowserPanel {
             }
             Err(error) => self.discovery_error = Some(error),
         }
+    }
+
+    fn apply_devices_inventory(
+        &mut self,
+        devices: Result<QaMobileDevicesResponse, String>,
+        cx: &mut App,
+    ) {
         match devices {
             Ok(inventory) => {
                 self.devices = inventory
@@ -325,7 +448,7 @@ impl QaBrowserPanel {
                     self.pending_open_url.is_some(),
                 ) {
                     self.select_device(Some(selected), cx);
-                    self.poll_frame();
+                    self.poll_frame(cx);
                 }
                 self.devices_error = None;
             }
@@ -359,13 +482,16 @@ impl QaBrowserPanel {
                 self.clear_session(cx);
                 self.last_discovery = None;
                 self.pending_discovery = None;
+                self.pending_web_discovery = None;
             }
             Ok(BrowserUpdate::Assertion(assertion)) => self.assertion = Some(assertion),
             Ok(BrowserUpdate::DeviceInputAccepted) => {}
             Ok(BrowserUpdate::DeviceBootRequested) => {
                 self.last_discovery = None;
                 self.pending_discovery = None;
-                self.discover();
+                self.pending_web_discovery = None;
+                self.pending_mobile_discovery = None;
+                self.discover(cx);
             }
             Ok(BrowserUpdate::DeviceShutdownRequested(platform, device_id)) => {
                 self.pending_mobile_target = None;
@@ -376,7 +502,9 @@ impl QaBrowserPanel {
                 }
                 self.last_discovery = None;
                 self.pending_discovery = None;
-                self.discover();
+                self.pending_web_discovery = None;
+                self.pending_mobile_discovery = None;
+                self.discover(cx);
             }
             Ok(_) => return,
             Err(error) => {
@@ -461,24 +589,39 @@ impl QaBrowserPanel {
         }
     }
 
-    fn send(&mut self, command: BrowserCommand) -> u64 {
+    fn send(&mut self, command: BrowserCommand, _cx: &mut App) -> u64 {
         self.serial += 1;
-        (self.request)(self.serial, command);
+        if self.client_slot.is_some() {
+            self.queued_commands.push((self.serial, command));
+        } else {
+            (self.request)(self.serial, command);
+        }
         self.serial
     }
 
-    fn discover(&mut self) {
-        if self.pending_discovery.is_none() {
+    fn discover(&mut self, cx: &mut App) {
+        if self.client_slot.is_some() {
+            if self.pending_web_discovery.is_none() && self.pending_mobile_discovery.is_none() {
+                self.last_discovery = Some(Instant::now());
+                let active = self
+                    .session
+                    .as_ref()
+                    .map(|session| session.session_id.clone());
+                let id = self.send(BrowserCommand::Discover, cx);
+                self.pending_web_discovery = Some((id, active));
+                self.pending_mobile_discovery = Some(id);
+            }
+        } else if self.pending_discovery.is_none() {
             self.last_discovery = Some(Instant::now());
             let active = self
                 .session
                 .as_ref()
                 .map(|session| session.session_id.clone());
-            self.pending_discovery = Some((self.send(BrowserCommand::Discover), active));
+            self.pending_discovery = Some((self.send(BrowserCommand::Discover, cx), active));
         }
     }
 
-    fn poll_frame(&mut self) {
+    fn poll_frame(&mut self, cx: &mut App) {
         if self.pending_frame.is_some() || self.pending_action.is_some() {
             return;
         }
@@ -493,7 +636,7 @@ impl QaBrowserPanel {
             return;
         };
         let previous = self.frame.as_ref().map(|frame| frame.png.clone());
-        let id = self.send(BrowserCommand::Poll(target, previous));
+        let id = self.send(BrowserCommand::Poll(target, previous), cx);
         self.pending_frame = Some((id, self.preview_generation));
     }
 
@@ -504,7 +647,7 @@ impl QaBrowserPanel {
         self.preview_generation += 1;
         self.action_error = None;
         self.status = None;
-        self.pending_action = Some((self.send(command), edit));
+        self.pending_action = Some((self.send(command, cx), edit));
         cx.notify();
     }
 
@@ -603,7 +746,7 @@ impl QaBrowserPanel {
             return;
         }
         self.apply_session(session, &PendingEdit::None, cx);
-        self.poll_frame();
+        self.poll_frame(cx);
         cx.notify();
     }
 
@@ -631,11 +774,11 @@ impl QaBrowserPanel {
         {
             self.pending_mobile_target = None;
             self.select_device(Some(matched), cx);
-            self.poll_frame();
+            self.poll_frame(cx);
         } else {
             self.pending_mobile_target = Some((platform, device_id));
         }
-        self.discover();
+        self.discover(cx);
         cx.notify();
     }
 
@@ -851,6 +994,8 @@ impl QaBrowserPanel {
 impl QaBrowserPanel {
     fn render_toolbar(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
         let ready = self.pending_action.is_none();
+        let web_avail = self.is_capability_available(CapabilityId::QaHeadlessBrowser);
+        let mobile_avail = self.is_capability_available(CapabilityId::QaMobileTooling);
         if let Some(device) = &self.device {
             let shutdown_device = device.clone();
             let capability = device_capability_label(device, self.devices_error.is_none());
@@ -891,19 +1036,21 @@ impl QaBrowserPanel {
                         .items_center()
                         .gap(px(space::S1U))
                         .flex_shrink_0()
-                        .when(show_shutdown, |actions| {
-                            actions.child(
-                                shutdown_control(
-                                    "qa-browser-active-device-shutdown",
-                                    shutdown_enabled,
-                                    palette,
+                        .when(mobile_avail, |actions| {
+                            actions.when(show_shutdown, |actions| {
+                                actions.child(
+                                    shutdown_control(
+                                        "qa-browser-active-device-shutdown",
+                                        shutdown_enabled,
+                                        palette,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.shutdown_device(shutdown_device.clone(), cx);
+                                        },
+                                    )),
                                 )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.shutdown_device(shutdown_device.clone(), cx);
-                                    },
-                                )),
-                            )
+                            })
                         })
                         .child(
                             control("qa-browser-web-mode", "웹 보기", ready, false, palette)
@@ -925,17 +1072,30 @@ impl QaBrowserPanel {
             .gap(px(space::S1_5U));
         if self.session.is_none() {
             return toolbar.child(self.address.clone()).child(
-                div().flex().items_center().child(
-                    control(
-                        "qa-browser-start",
-                        "브라우저 시작",
-                        ready && self.available != Some(false),
-                        true,
-                        palette,
-                    )
-                    .flex_shrink_0()
-                    .on_click(cx.listener(|this, _, _, cx| this.start_browser(cx))),
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .when(web_avail, |row| {
+                        row.child(
+                            control(
+                                "qa-browser-start",
+                                "브라우저 시작",
+                                ready && self.available != Some(false),
+                                true,
+                                palette,
+                            )
+                            .flex_shrink_0()
+                            .on_click(cx.listener(|this, _, _, cx| this.start_browser(cx))),
+                        )
+                    })
+                    .when(!web_avail, |row| {
+                        row.child(status_pill(
+                            palette,
+                            "○",
+                            "브라우저 QA 비활성화",
+                            StatusTone::Idle,
+                        ))
+                    }),
             );
         }
 
@@ -1024,6 +1184,7 @@ impl QaBrowserPanel {
     fn render_devices(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
         let ready = self.pending_action.is_none();
         let devices_ok = self.devices_error.is_none();
+        let mobile_avail = self.is_capability_available(CapabilityId::QaMobileTooling);
         let devices = self.devices.iter().enumerate().map(|(index, device)| {
             let running = is_device_running(device);
             let booting = is_device_booting(device);
@@ -1048,38 +1209,42 @@ impl QaBrowserPanel {
                         control(
                             ("qa-browser-device", index),
                             label,
-                            ready && devices_ok,
+                            mobile_avail && ready && devices_ok,
                             selected,
                             palette,
                         )
                         .child(badge)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.pending_action.is_none()
-                                && this.devices_error.is_none()
-                                && is_device_running(&select_target)
-                            {
-                                this.select_device(Some(select_target.clone()), cx);
-                                this.poll_frame();
-                                cx.notify();
-                            }
-                        })),
+                        .when(mobile_avail, |el| {
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                if this.pending_action.is_none()
+                                    && this.devices_error.is_none()
+                                    && is_device_running(&select_target)
+                                {
+                                    this.select_device(Some(select_target.clone()), cx);
+                                    this.poll_frame(cx);
+                                    cx.notify();
+                                }
+                            }))
+                        }),
                     )
-                    .when(show_shutdown, |row| {
-                        row.child(
-                            shutdown_control(
-                                ("qa-browser-device-shutdown", index),
-                                shutdown_enabled,
-                                palette,
+                    .when(mobile_avail, |row| {
+                        row.when(show_shutdown, |row| {
+                            row.child(
+                                shutdown_control(
+                                    ("qa-browser-device-shutdown", index),
+                                    shutdown_enabled,
+                                    palette,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.shutdown_device(shutdown_target.clone(), cx);
+                                    },
+                                )),
                             )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.shutdown_device(shutdown_target.clone(), cx);
-                                },
-                            )),
-                        )
+                        })
                     });
             }
-            let boot_enabled = ready && devices_ok && !booting;
+            let boot_enabled = mobile_avail && ready && devices_ok && !booting;
             div()
                 .flex()
                 .items_center()
@@ -1127,9 +1292,11 @@ impl QaBrowserPanel {
                     )
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.boot_device(device.clone(), cx);
-                    })),
+                    .when(mobile_avail, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.boot_device(device.clone(), cx);
+                        }))
+                    }),
                 )
         });
         let empty = self.devices.is_empty();
@@ -1202,7 +1369,11 @@ impl QaBrowserPanel {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if self.session.is_some() || self.device.is_some() || self.sessions.is_empty() {
+        if !self.is_capability_available(CapabilityId::QaHeadlessBrowser)
+            || self.session.is_some()
+            || self.device.is_some()
+            || self.sessions.is_empty()
+        {
             return None;
         }
         let ready = self.pending_action.is_none();
@@ -1549,7 +1720,8 @@ impl QaBrowserPanel {
     }
 
     fn render_assertion(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
-        let ready = self.session.is_some() && self.pending_action.is_none();
+        let web_avail = self.is_capability_available(CapabilityId::QaHeadlessBrowser);
+        let ready = web_avail && self.session.is_some() && self.pending_action.is_none();
         div()
             .flex()
             .flex_col()
@@ -1561,16 +1733,18 @@ impl QaBrowserPanel {
                     .flex_wrap()
                     .items_center()
                     .gap(px(space::S1_5U))
-                    .child(
-                        control(
-                            "qa-browser-run-assertion",
-                            "콘솔 오류와 텍스트 확인",
-                            ready,
-                            true,
-                            palette,
+                    .when(web_avail, |row| {
+                        row.child(
+                            control(
+                                "qa-browser-run-assertion",
+                                "콘솔 오류와 텍스트 확인",
+                                ready,
+                                true,
+                                palette,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.run_assertion(cx))),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.run_assertion(cx))),
-                    )
+                    })
                     .when_some(self.assertion.as_ref(), |row, result| {
                         let (label, glyph, tone) = if result.passed {
                             ("PASS", "✓", StatusTone::Done)
@@ -1594,6 +1768,143 @@ impl QaBrowserPanel {
 
 impl Render for QaBrowserPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let web_avail = self.is_capability_available(CapabilityId::QaHeadlessBrowser);
+        let mobile_avail = self.is_capability_available(CapabilityId::QaMobileTooling);
+        if let Some(slot) = self.client_slot.clone()
+            && self.runtime.is_some()
+        {
+            let client = slot.lock().ok().and_then(|g| g.clone());
+            for (id, cmd) in std::mem::take(&mut self.queued_commands) {
+                match cmd {
+                    BrowserCommand::Discover => {
+                        if web_avail {
+                            let client = client.clone();
+                            self.spawn_browser_update(id, cx, async move {
+                                match client {
+                                    Some(c) => Ok(execute_web_discover(&c).await),
+                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                }
+                            });
+                        } else if self
+                            .pending_web_discovery
+                            .as_ref()
+                            .is_some_and(|(p, _)| *p == id)
+                        {
+                            self.pending_web_discovery = None;
+                        }
+                        if mobile_avail {
+                            let client = client.clone();
+                            self.spawn_browser_update(id, cx, async move {
+                                match client {
+                                    Some(c) => Ok(execute_mobile_discover(&c).await),
+                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                }
+                            });
+                        } else if self.pending_mobile_discovery == Some(id) {
+                            self.pending_mobile_discovery = None;
+                        }
+                    }
+                    BrowserCommand::Start(req) => {
+                        if web_avail {
+                            let client = client.clone();
+                            self.spawn_browser_update(id, cx, async move {
+                                match client {
+                                    Some(c) => execute_web_start(&c, req).await,
+                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                }
+                            });
+                        } else if self.pending_action.as_ref().is_some_and(|(p, _)| *p == id) {
+                            self.pending_action = None;
+                        }
+                    }
+                    BrowserCommand::Web(session_id, action) => {
+                        if web_avail {
+                            let client = client.clone();
+                            self.spawn_browser_update(id, cx, async move {
+                                match client {
+                                    Some(c) => execute_web_action(&c, &session_id, action).await,
+                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                }
+                            });
+                        } else if self.pending_action.as_ref().is_some_and(|(p, _)| *p == id) {
+                            self.pending_action = None;
+                        }
+                    }
+                    BrowserCommand::Poll(BrowserTarget::Web(session_id), prev) => {
+                        if web_avail {
+                            let client = client.clone();
+                            self.spawn_browser_update(id, cx, async move {
+                                match client {
+                                    Some(c) => Ok(execute_web_poll(&c, &session_id, prev).await),
+                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                }
+                            });
+                        } else if self.pending_frame.is_some_and(|(p, _)| p == id) {
+                            self.pending_frame = None;
+                        }
+                    }
+                    BrowserCommand::BootDevice(platform, device_id) => {
+                        if mobile_avail {
+                            let client = client.clone();
+                            self.spawn_browser_update(id, cx, async move {
+                                match client {
+                                    Some(c) => execute_mobile_boot(&c, platform, &device_id).await,
+                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                }
+                            });
+                        } else if self.pending_action.as_ref().is_some_and(|(p, _)| *p == id) {
+                            self.pending_action = None;
+                        }
+                    }
+                    BrowserCommand::ShutdownDevice(platform, device_id) => {
+                        if mobile_avail {
+                            let client = client.clone();
+                            self.spawn_browser_update(id, cx, async move {
+                                match client {
+                                    Some(c) => {
+                                        execute_mobile_shutdown(&c, platform, device_id).await
+                                    }
+                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                }
+                            });
+                        } else if self.pending_action.as_ref().is_some_and(|(p, _)| *p == id) {
+                            self.pending_action = None;
+                        }
+                    }
+                    BrowserCommand::DeviceInput(platform, device_id, req) => {
+                        if mobile_avail {
+                            let client = client.clone();
+                            self.spawn_browser_update(id, cx, async move {
+                                match client {
+                                    Some(c) => {
+                                        execute_mobile_input(&c, platform, &device_id, req).await
+                                    }
+                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                }
+                            });
+                        } else if self.pending_action.as_ref().is_some_and(|(p, _)| *p == id) {
+                            self.pending_action = None;
+                        }
+                    }
+                    BrowserCommand::Poll(BrowserTarget::Device(platform, device_id), prev) => {
+                        if mobile_avail {
+                            let client = client.clone();
+                            self.spawn_browser_update(id, cx, async move {
+                                match client {
+                                    Some(c) => {
+                                        Ok(execute_mobile_poll(&c, platform, &device_id, prev)
+                                            .await)
+                                    }
+                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                }
+                            });
+                        } else if self.pending_frame.is_some_and(|(p, _)| p == id) {
+                            self.pending_frame = None;
+                        }
+                    }
+                }
+            }
+        }
         let palette = ThemePalette::for_mode(self.theme);
         let top = div()
             .w_full()

@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use desk_protocol::QaPlatform;
 use desk_protocol::qa_browser::{
     QaBrowserConsoleEntry, QaBrowserDiagnostics, QaBrowserNetworkError, QaBrowserSessionSummary,
     QaMobileDevice,
 };
+use desk_protocol::{CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, QaPlatform};
 use gpui::{AppContext, IntoElement, ParentElement, Styled, div};
 
 use super::{gallery_entries, sv};
@@ -45,6 +45,14 @@ fn build_panel(
     let theme = fx.theme;
     let panel = fx.app.new(|cx| {
         let mut panel = QaBrowserPanel::new(Arc::new(|_, _| {}), cx);
+        let caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: CapabilityId::ALL
+                .iter()
+                .map(|id| (id.id().to_string(), CapabilityState::Available))
+                .collect(),
+        };
+        panel.set_capabilities(Some(caps), cx);
         panel.set_context(false, theme, Some("proj-qa"), cx);
         configure(&mut panel, cx);
         panel

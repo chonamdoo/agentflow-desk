@@ -2,17 +2,17 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
     AfState, CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
-    CapabilityUnavailableReason, ComputerStatusDto, CustomModelEntry, GitHubConnectionResponse,
-    ImageEnginesResponse, ImageTestResponse, MAX_RESPONSE_STYLE_CUSTOM_CHARS, NetworkPutRequest,
-    NetworkSettingsResponse, Project, ProjectPatchResult, ProjectSettingsPatch, ProviderInfo,
-    RESPONSE_STYLE_PRESETS, RemoteDevice, ResponseStyleSettings, SecretsListResponse,
-    SettingsDocument, TokenSaverLevel, UpdateMode, UpdateNotesResponse, UpdateStatusResponse,
-    VoiceInventoryResponse, is_valid_http_endpoint_host, validate_network_password,
-    validate_secret_key,
+    CapabilityUnavailableReason, ComputerStatusDto, CustomModelEntry, DeskClient,
+    GitHubConnectionResponse, ImageEnginesResponse, ImageTestResponse,
+    MAX_RESPONSE_STYLE_CUSTOM_CHARS, NetworkPutRequest, NetworkSettingsResponse, Project,
+    ProjectPatchResult, ProjectSettingsPatch, ProviderInfo, RESPONSE_STYLE_PRESETS, RemoteDevice,
+    ResponseStyleSettings, SecretsListResponse, SettingsDocument, TokenSaverLevel, UpdateMode,
+    UpdateNotesResponse, UpdateStatusResponse, VoiceInventoryResponse, is_valid_http_endpoint_host,
+    validate_network_password, validate_secret_key,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -22,6 +22,7 @@ use gpui::{
     div, prelude::*, px, rgb, rgba, size,
 };
 use serde_json::{Value, json};
+use tokio::runtime::Runtime;
 
 use crate::banners::capability_reason_ko;
 use crate::composer::{ComposerBuffer, CursorBlink};
@@ -882,6 +883,8 @@ pub struct SettingsPane {
     pub field_caret_x: HashMap<SettingsTextField, Pixels>,
     cursor_blink: CursorBlink,
     pub(crate) layout_probe: Option<SettingsLayoutProbe>,
+    client_slot: Option<Arc<Mutex<Option<DeskClient>>>>,
+    runtime: Option<Arc<Runtime>>,
     callbacks: SettingsPaneCallbacks,
 }
 
@@ -943,8 +946,84 @@ impl SettingsPane {
             field_caret_x: HashMap::new(),
             cursor_blink: CursorBlink::default(),
             layout_probe: None,
+            client_slot: None,
+            runtime: None,
             callbacks,
         }
+    }
+
+    pub fn set_backend_context(
+        &mut self,
+        client_slot: Arc<Mutex<Option<DeskClient>>>,
+        runtime: Arc<Runtime>,
+    ) {
+        self.client_slot = Some(client_slot);
+        self.runtime = Some(runtime);
+    }
+
+    fn backend_client_and_runtime(&self) -> Option<(DeskClient, Arc<Runtime>)> {
+        let slot = self.client_slot.as_ref()?;
+        let runtime = self.runtime.clone()?;
+        let client = slot.lock().ok().and_then(|g| g.clone())?;
+        Some((client, runtime))
+    }
+
+    fn spawn_computer_action<F>(&self, cx: &mut Context<Self>, work: F)
+    where
+        F: std::future::Future<Output = (Option<ComputerStatusDto>, Result<String, String>)>
+            + Send
+            + 'static,
+    {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        runtime.spawn(async move {
+            let outcome = work.await;
+            let _ = tx.send(outcome).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((status_opt, res)) = rx.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(status) = status_opt {
+                        view.apply_computer_status(Ok(status), cx);
+                    }
+                    view.apply_computer_action_result(res, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn spawn_update_action<F>(&self, cx: &mut Context<Self>, work: F)
+    where
+        F: std::future::Future<Output = (Option<UpdateStatusResponse>, Result<String, String>)>
+            + Send
+            + 'static,
+    {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        runtime.spawn(async move {
+            let outcome = work.await;
+            let _ = tx.send(outcome).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((status_opt, res)) = rx.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(status) = status_opt {
+                        view.updates = Some(status);
+                    }
+                    match res {
+                        Ok(msg) => view.notice = Some((msg, false)),
+                        Err(err) => view.notice = Some((err, true)),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn probe_children(&self, tag: &'static str, el: gpui::Div) -> gpui::Div {
@@ -1186,7 +1265,7 @@ impl SettingsPane {
     pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
         if self.capabilities != capabilities {
             self.capabilities = capabilities;
-            if !self.capability_is_available(CapabilityId::ImagesConnectionTest) {
+            if !self.is_capability_available(CapabilityId::ImagesConnectionTest) {
                 self.image_test_busy = false;
             }
             cx.notify();
@@ -1197,7 +1276,7 @@ impl SettingsPane {
         resolve_pane_capability_state(self.capabilities.as_ref(), id)
     }
 
-    fn capability_is_available(&self, id: CapabilityId) -> bool {
+    fn is_capability_available(&self, id: CapabilityId) -> bool {
         matches!(self.capability_state(id), Some(CapabilityState::Available))
     }
 
@@ -2200,31 +2279,9 @@ impl SettingsPane {
             ));
         }
 
+        let computer_control_avail =
+            self.is_capability_available(CapabilityId::BotsComputerControl);
         let (reset_fg, reset_bg, reset_border) = danger_pill_colors(palette);
-        let reset_btn = div()
-            .id("settings-computer-reset")
-            .flex_shrink_0()
-            .whitespace_nowrap()
-            .px(px(space::legacy::PX11))
-            .py(px(space::legacy::PX5_5))
-            .rounded(px(radius::MD))
-            .bg(reset_bg)
-            .border_1()
-            .border_color(reset_border)
-            .hover(|s| s.shadow(palette.lift_2()))
-            .text_size(px(type_scale::legacy::T11_5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(reset_fg)
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.computer_feedback = Some((
-                    "컴퓨터 제어 권한을 초기화하고 있습니다...".to_string(),
-                    false,
-                ));
-                (this.callbacks.on_reset_computer_permissions)();
-                cx.notify();
-            }))
-            .child("권한 초기화");
 
         let actions = div()
             .w_full()
@@ -2248,27 +2305,126 @@ impl SettingsPane {
                 },
                 cx,
             ))
-            .child(Self::render_action_button(
-                "settings-computer-open-accessibility",
-                "손쉬운 사용 열기",
-                false,
-                palette,
-                |this, _, _| {
-                    (this.callbacks.on_open_computer_permissions)("accessibility".to_string());
-                },
-                cx,
-            ))
-            .child(Self::render_action_button(
-                "settings-computer-open-screen-recording",
-                "화면 기록 열기",
-                false,
-                palette,
-                |this, _, _| {
-                    (this.callbacks.on_open_computer_permissions)("screen_recording".to_string());
-                },
-                cx,
-            ))
-            .child(reset_btn);
+            .when(computer_control_avail, |row| {
+                let reset_btn = div()
+                    .id("settings-computer-reset")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::legacy::PX11))
+                    .py(px(space::legacy::PX5_5))
+                    .rounded(px(radius::MD))
+                    .bg(reset_bg)
+                    .border_1()
+                    .border_color(reset_border)
+                    .hover(|s| s.shadow(palette.lift_2()))
+                    .text_size(px(type_scale::legacy::T11_5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(reset_fg)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.computer_feedback = Some((
+                            "컴퓨터 제어 권한을 초기화하고 있습니다...".to_string(),
+                            false,
+                        ));
+                        if let Some((client, _)) = this.backend_client_and_runtime() {
+                            this.spawn_computer_action(cx, async move {
+                                match client.reset_computer_permissions("all").await {
+                                    Ok(_) => (
+                                        client.get_computer_status().await.ok(),
+                                        Ok("컴퓨터 제어 권한을 초기화했습니다. 권한을 다시 허용해 주세요.".to_string()),
+                                    ),
+                                    Err(_) => (
+                                        None,
+                                        Err("권한 초기화에 실패했습니다. 잠시 후 다시 시도해 주세요.".to_string()),
+                                    ),
+                                }
+                            });
+                        } else if this.client_slot.is_some() {
+                            this.apply_computer_action_result(
+                                Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                                cx,
+                            );
+                        } else {
+                            (this.callbacks.on_reset_computer_permissions)();
+                        }
+                        cx.notify();
+                    }))
+                    .child("권한 초기화");
+                row.child(Self::render_action_button(
+                    "settings-computer-open-accessibility",
+                    "손쉬운 사용 열기",
+                    false,
+                    palette,
+                    |this, _, cx| {
+                        if let Some((client, _)) = this.backend_client_and_runtime() {
+                            this.spawn_computer_action(cx, async move {
+                                match client.open_computer_permissions("accessibility").await {
+                                    Ok(_) => (
+                                        client.get_computer_status().await.ok(),
+                                        Ok("손쉬운 사용 설정 화면을 열었습니다.".to_string()),
+                                    ),
+                                    Err(_) => (
+                                        None,
+                                        Err("시스템 설정 화면을 열지 못했습니다. macOS 시스템 설정에서 직접 확인해 주세요.".to_string()),
+                                    ),
+                                }
+                            });
+                        } else if this.client_slot.is_some() {
+                            this.apply_computer_action_result(
+                                Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                                cx,
+                            );
+                        } else {
+                            (this.callbacks.on_open_computer_permissions)(
+                                "accessibility".to_string(),
+                            );
+                        }
+                    },
+                    cx,
+                ))
+                .child(Self::render_action_button(
+                    "settings-computer-open-screen-recording",
+                    "화면 기록 열기",
+                    false,
+                    palette,
+                    |this, _, cx| {
+                        if let Some((client, _)) = this.backend_client_and_runtime() {
+                            this.spawn_computer_action(cx, async move {
+                                match client.open_computer_permissions("screen_recording").await {
+                                    Ok(_) => (
+                                        client.get_computer_status().await.ok(),
+                                        Ok("화면 기록 설정 화면을 열었습니다.".to_string()),
+                                    ),
+                                    Err(_) => (
+                                        None,
+                                        Err("시스템 설정 화면을 열지 못했습니다. macOS 시스템 설정에서 직접 확인해 주세요.".to_string()),
+                                    ),
+                                }
+                            });
+                        } else if this.client_slot.is_some() {
+                            this.apply_computer_action_result(
+                                Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                                cx,
+                            );
+                        } else {
+                            (this.callbacks.on_open_computer_permissions)(
+                                "screen_recording".to_string(),
+                            );
+                        }
+                    },
+                    cx,
+                ))
+                .child(reset_btn)
+            })
+            .when(!computer_control_avail, |row| {
+                let reason = self.capability_unavailable_text(CapabilityId::BotsComputerControl);
+                row.child(status_pill(
+                    palette,
+                    "○",
+                    format!("권한 설정 {reason}"),
+                    StatusTone::Idle,
+                ))
+            });
 
         card = card.child(self.probe_children("computer-control-actions", actions));
 
@@ -4157,7 +4313,7 @@ impl SettingsPane {
             ))
             .child({
                 let img_test_avail =
-                    self.capability_is_available(CapabilityId::ImagesConnectionTest);
+                    self.is_capability_available(CapabilityId::ImagesConnectionTest);
                 let img_test_reason =
                     self.capability_unavailable_text(CapabilityId::ImagesConnectionTest);
                 Self::render_setting_row(
@@ -4234,7 +4390,7 @@ impl SettingsPane {
                                 palette,
                                 |this, _, cx| {
                                     if !this
-                                        .capability_is_available(CapabilityId::ImagesConnectionTest)
+                                        .is_capability_available(CapabilityId::ImagesConnectionTest)
                                     {
                                         return;
                                     }
@@ -4287,8 +4443,8 @@ impl SettingsPane {
         col = col.child(img_card);
 
         let voice = self.settings.voice.clone();
-        let voice_speech_avail = self.capability_is_available(CapabilityId::VoiceSpeech);
-        let voice_local_avail = self.capability_is_available(CapabilityId::VoiceLocalStt);
+        let voice_speech_avail = self.is_capability_available(CapabilityId::VoiceSpeech);
+        let voice_local_avail = self.is_capability_available(CapabilityId::VoiceLocalStt);
         let voice_any_avail = voice_speech_avail || voice_local_avail;
         let voice_speech_reason = self.capability_unavailable_text(CapabilityId::VoiceSpeech);
         let voice_local_reason = self.capability_unavailable_text(CapabilityId::VoiceLocalStt);
@@ -4347,8 +4503,8 @@ impl SettingsPane {
                             false,
                             palette,
                             |this, _, _| {
-                                if this.capability_is_available(CapabilityId::VoiceSpeech)
-                                    || this.capability_is_available(CapabilityId::VoiceLocalStt)
+                                if this.is_capability_available(CapabilityId::VoiceSpeech)
+                                    || this.is_capability_available(CapabilityId::VoiceLocalStt)
                                 {
                                     (this.callbacks.on_refresh_voice)();
                                 }
@@ -4566,7 +4722,7 @@ impl SettingsPane {
             .and_then(|u| u.can_restart)
             .unwrap_or(false);
 
-        let self_update_avail = self.capability_is_available(CapabilityId::AppSelfUpdate);
+        let self_update_avail = self.is_capability_available(CapabilityId::AppSelfUpdate);
         let self_update_reason = self.capability_unavailable_text(CapabilityId::AppSelfUpdate);
         let upd_mode_label = match self
             .updates
@@ -4643,47 +4799,79 @@ impl SettingsPane {
                     |this, _, _| (this.callbacks.on_fetch_update_notes)(None),
                     cx,
                 ))
-                .when(self_update_avail && avail, |d| {
-                    d.child(Self::render_action_button(
-                        "settings-upd-install",
-                        "지금 업데이트",
-                        true,
-                        palette,
-                        |this, _, _| {
-                            if this.capability_is_available(CapabilityId::AppSelfUpdate) {
-                                (this.callbacks.on_install_update)();
-                            }
-                        },
-                        cx,
-                    ))
-                })
-                .when(self_update_avail && can_restart, |d| {
-                    d.child(Self::render_action_button(
-                        "settings-upd-restart",
-                        "재시작",
-                        false,
-                        palette,
-                        |this, _, _| {
-                            if this.capability_is_available(CapabilityId::AppSelfUpdate) {
-                                (this.callbacks.on_restart_update)();
-                            }
-                        },
-                        cx,
-                    ))
-                })
-                .when(self_update_avail && can_rollback, |d| {
-                    d.child(Self::render_action_button(
-                        "settings-upd-rollback",
-                        "이전 버전 롤백",
-                        false,
-                        palette,
-                        |this, _, _| {
-                            if this.capability_is_available(CapabilityId::AppSelfUpdate) {
-                                (this.callbacks.on_rollback_update)();
-                            }
-                        },
-                        cx,
-                    ))
+                .when(self_update_avail, |d| {
+                    d.when(avail, |d| {
+                        d.child(Self::render_action_button(
+                            "settings-upd-install",
+                            "지금 업데이트",
+                            true,
+                            palette,
+                            |this, _, cx| {
+                                if let Some((client, _)) = this.backend_client_and_runtime() {
+                                    this.spawn_update_action(cx, async move {
+                                        match client.install_update(None, None).await {
+                                            Ok(_) => (
+                                                client.get_updates(false).await.ok(),
+                                                Ok("업데이트 설치를 요청했습니다.".to_string()),
+                                            ),
+                                            Err(err) => (None, Err(err.to_string())),
+                                        }
+                                    });
+                                } else if this.client_slot.is_none() {
+                                    (this.callbacks.on_install_update)();
+                                }
+                            },
+                            cx,
+                        ))
+                    })
+                    .when(can_restart, |d| {
+                        d.child(Self::render_action_button(
+                            "settings-upd-restart",
+                            "재시작",
+                            false,
+                            palette,
+                            |this, _, cx| {
+                                if let Some((client, _)) = this.backend_client_and_runtime() {
+                                    this.spawn_update_action(cx, async move {
+                                        let res = client
+                                            .restart_for_update()
+                                            .await
+                                            .map(|_| "업데이트 재시작을 요청했습니다.".to_string())
+                                            .map_err(|e| e.to_string());
+                                        (None, res)
+                                    });
+                                } else if this.client_slot.is_none() {
+                                    (this.callbacks.on_restart_update)();
+                                }
+                            },
+                            cx,
+                        ))
+                    })
+                    .when(can_rollback, |d| {
+                        d.child(Self::render_action_button(
+                            "settings-upd-rollback",
+                            "이전 버전 롤백",
+                            false,
+                            palette,
+                            |this, _, cx| {
+                                if let Some((client, _)) = this.backend_client_and_runtime() {
+                                    this.spawn_update_action(cx, async move {
+                                        match client.rollback_update().await {
+                                            Ok(_) => (
+                                                client.get_updates(false).await.ok(),
+                                                Ok("이전 버전으로 롤백을 요청했습니다."
+                                                    .to_string()),
+                                            ),
+                                            Err(err) => (None, Err(err.to_string())),
+                                        }
+                                    });
+                                } else if this.client_slot.is_none() {
+                                    (this.callbacks.on_rollback_update)();
+                                }
+                            },
+                            cx,
+                        ))
+                    })
                 })
                 .when(!self_update_avail, |d| {
                     d.child(status_pill(

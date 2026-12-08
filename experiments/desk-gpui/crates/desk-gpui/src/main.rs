@@ -3235,8 +3235,9 @@ impl DeskApp {
         let files_gen_refresh = files_gen.clone();
         let git_gen_refresh = git_status_gen.clone();
         let file_content_gen_cb = file_content_gen.clone();
-        let browser_backend = backend.clone();
+        let diff_client_slot = client_slot.clone();
         let diff_runtime = backend.runtime.clone();
+        let diff_runtime_for_browser = diff_runtime.clone();
         let initial_client = backend.current_desk_client();
         let diff_pane = cx.new(|cx| {
             let mut pane = DiffPane::new(
@@ -3244,9 +3245,7 @@ impl DeskApp {
                 initial_diff_scope,
                 diff_runtime,
                 DiffPaneCallbacks {
-                    on_browser_request: Arc::new(move |id, command| {
-                        browser_backend.request_qa_browser(id, command);
-                    }),
+                    on_browser_request: Arc::new(|_, _| {}),
                     on_reload: Arc::new(move |scope_choice, turn_id| {
                         if let Some(sid) = sid_for_diff_reload.lock().expect("sid").clone() {
                             let d_gen = diff_gen_reload.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3275,6 +3274,7 @@ impl DeskApp {
                     }),
                 },
             );
+            pane.set_browser_backend_context(diff_client_slot, diff_runtime_for_browser, cx);
             pane.set_workbench_client(initial_client, cx);
             pane
         });
@@ -5366,13 +5366,10 @@ impl DeskApp {
         let patch_connection = settings_document_connection.clone();
         let b_af_state = backend.clone();
         let b_comp_status = backend.clone();
-        let b_comp_open = backend.clone();
-        let b_comp_reset = backend.clone();
         let b_updates = backend.clone();
         let b_upd_notes = backend.clone();
-        let b_upd_install = backend.clone();
-        let b_upd_restart = backend.clone();
-        let b_upd_rollback = backend.clone();
+        let settings_client_slot = backend.client_slot.clone();
+        let settings_runtime = backend.runtime.clone();
         let b_img_engines = backend.clone();
         let b_img_test = backend.clone();
         let b_voice = backend.clone();
@@ -5384,7 +5381,7 @@ impl DeskApp {
         let b_net_dev_revoke_all = backend.clone();
         let b_wf = backend.ui_tx.clone();
         cx.new(|cx| {
-            SettingsPane::new(
+            let mut pane = SettingsPane::new(
                 cx,
                 factory_stop,
                 SettingsPaneCallbacks {
@@ -5420,27 +5417,17 @@ impl DeskApp {
                     on_refresh_computer_status: Arc::new(move || {
                         b_comp_status.refresh_computer_status();
                     }),
-                    on_open_computer_permissions: Arc::new(move |pane| {
-                        b_comp_open.open_computer_permissions(pane);
-                    }),
-                    on_reset_computer_permissions: Arc::new(move || {
-                        b_comp_reset.reset_computer_permissions();
-                    }),
+                    on_open_computer_permissions: Arc::new(|_| {}),
+                    on_reset_computer_permissions: Arc::new(|| {}),
                     on_refresh_updates: Arc::new(move |refresh| {
                         b_updates.refresh_updates(refresh);
                     }),
                     on_fetch_update_notes: Arc::new(move |ver| {
                         b_upd_notes.fetch_update_notes(ver);
                     }),
-                    on_install_update: Arc::new(move || {
-                        b_upd_install.install_update();
-                    }),
-                    on_restart_update: Arc::new(move || {
-                        b_upd_restart.restart_for_update();
-                    }),
-                    on_rollback_update: Arc::new(move || {
-                        b_upd_rollback.rollback_update();
-                    }),
+                    on_install_update: Arc::new(|| {}),
+                    on_restart_update: Arc::new(|| {}),
+                    on_rollback_update: Arc::new(|| {}),
                     on_refresh_image_engines: Arc::new(move |pid| {
                         b_img_engines.refresh_image_engines(pid);
                     }),
@@ -5475,7 +5462,9 @@ impl DeskApp {
                         });
                     }),
                 },
-            )
+            );
+            pane.set_backend_context(settings_client_slot, settings_runtime);
+            pane
         })
     }
 
@@ -10822,6 +10811,9 @@ impl DeskApp {
                 p.set_capabilities(snap_caps.clone(), cx);
             });
             self.connections_pane.update(cx, |p, cx| {
+                p.set_capabilities(snap_caps.clone(), cx);
+            });
+            self.diff_pane.update(cx, |p, cx| {
                 p.set_capabilities(snap_caps, cx);
             });
             self.agent_config_pane.update(cx, |p, cx| {
@@ -11358,6 +11350,9 @@ impl DeskApp {
             p.set_capabilities(caps_for_panes.clone(), cx);
         });
         self.connections_pane.update(cx, |p, cx| {
+            p.set_capabilities(caps_for_panes.clone(), cx);
+        });
+        self.diff_pane.update(cx, |p, cx| {
             p.set_capabilities(caps_for_panes, cx);
         });
 

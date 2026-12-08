@@ -867,6 +867,7 @@ fn measure_qa_mobile_device_rows(window: &mut Window, cx: &mut App, failures: &m
                 }),
                 cx,
             );
+            p.set_capabilities(Some(all_available_caps()), cx);
             p.layout_probe = Some(Arc::clone(&probe));
             p.set_context(true, theme, Some("proj-1"), cx);
             p
@@ -1096,6 +1097,7 @@ fn measure_qa_ios_touch_blocked_banner(
                 }),
                 cx,
             );
+            p.set_capabilities(Some(all_available_caps()), cx);
             p.layout_probe = Some(Arc::clone(&probe));
             p.set_context(true, theme, Some("proj-1"), cx);
             p
@@ -4661,6 +4663,7 @@ fn measure_settings_computer_control(
     let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
     let pane = cx.new(|cx| {
         let mut p = SettingsPane::new(cx, factory_stop.clone(), SettingsPaneCallbacks::default());
+        p.set_capabilities(Some(all_available_caps()), cx);
         p.theme_mode = theme;
         p.active_tab = SettingsTab::General;
         p
