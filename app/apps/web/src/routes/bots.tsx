@@ -75,6 +75,7 @@ import {
   postStopBotRoom,
   postToggleEstop,
   previewPackInstall,
+  readEffectiveWriteScope,
   submitBotGenUiForm,
   subscribeBotComputerStream,
 } from "@/components/bots/bots-api";
@@ -409,6 +410,7 @@ export function BotsPage({
                     status: nextItem.status,
                     autonomyLevel: nextItem.autonomyLevel,
                     writeMode: nextItem.writeMode ?? existing.writeMode ?? "read_only",
+                    effectiveWriteScope: nextItem.effectiveWriteScope,
                     soulSha256: nextItem.soulSha256 || existing.soulSha256,
                   }
                 : nextItem;
@@ -991,7 +993,12 @@ export function BotsPage({
         if (!result.ok) {
           setDispatchError(result.error);
           triggerRefresh();
+          return;
         }
+        const updated = result.bot;
+        if (!updated) return;
+        const effectiveWriteScope = readEffectiveWriteScope(updated.effectiveWriteScope);
+        setBots((prev) => prev.map((b) => (b.botId === botId ? { ...b, effectiveWriteScope } : b)));
       });
     },
     [triggerRefresh],
