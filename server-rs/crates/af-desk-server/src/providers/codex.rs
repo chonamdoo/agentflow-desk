@@ -587,6 +587,17 @@ impl TurnLauncher for CodexAdapter {
                         &wi.allowed_tool_names,
                     );
                 }
+                if let Some(ro) = &request.readonly_mcp {
+                    append_codex_mcp_server_args(
+                        &mut args,
+                        &mut env,
+                        &ro.server_name,
+                        &ro.url,
+                        READONLY_BRIEF_TOKEN_ENV_VAR,
+                        &ro.token,
+                        &ro.allowed_tool_names,
+                    );
+                }
                 if request.permission.allows_skill_mcp(IsolationScope::Session)
                     && let Some(sm) = &request.skill_mcp
                 {

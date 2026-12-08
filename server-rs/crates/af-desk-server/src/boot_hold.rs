@@ -150,6 +150,7 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
             | ["orchestration", "orchestrator"]
             | ["orchestration", "orchestrator", "messages" | "start-fresh"]
             | ["orchestration", "home", "project-request"]
+            | ["orchestration", "home", "project-request", _, "confirm"]
             | ["orchestration", "projects", _, "pm"]
             | [
                 "orchestration",

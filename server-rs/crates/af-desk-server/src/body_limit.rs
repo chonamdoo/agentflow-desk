@@ -115,6 +115,8 @@ pub fn resolve_api_body_limit(method: &Method, pathname: &str) -> usize {
                 | ["sessions", _, "queue"]
                 | ["orchestration", "orchestrator", "messages"]
                 | ["orchestration", "projects", _, "pm", "messages"]
+                | ["orchestration", "home", "project-request"]
+                | ["orchestration", "home", "project-request", _, "confirm"]
         ))
         || (*method == Method::PATCH && matches!(segments.as_slice(), ["sessions", _, "queue", _]));
 

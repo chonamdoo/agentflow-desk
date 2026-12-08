@@ -2014,6 +2014,52 @@ pub async fn desk_host_id_with_state_root(
     Some(id)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeExecRole {
+    Worker,
+    Pm,
+    Orchestrator,
+}
+
+impl ScopeExecRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::Pm => "pm",
+            Self::Orchestrator => "orchestrator",
+        }
+    }
+}
+
+pub fn role_scope_exec_argv(
+    role: ScopeExecRole,
+    project: &str,
+    status_file: Option<&Path>,
+    argv: &[String],
+) -> Option<Vec<String>> {
+    if role == ScopeExecRole::Worker {
+        return None;
+    }
+    let mut out: Vec<String> = [
+        "scope",
+        "exec",
+        "--role",
+        role.as_str(),
+        "--project",
+        project,
+    ]
+    .into_iter()
+    .map(ToString::to_string)
+    .collect();
+    if let Some(status_file) = status_file {
+        out.push("--status-file".to_string());
+        out.push(status_file.display().to_string());
+    }
+    out.push("--".to_string());
+    out.extend(argv.iter().cloned());
+    Some(out)
+}
+
 pub fn scope_exec_argv(
     run: &str,
     task: Option<&str>,
@@ -2021,10 +2067,17 @@ pub fn scope_exec_argv(
     status_file: &Path,
     argv: &[String],
 ) -> Vec<String> {
-    let mut out: Vec<String> = ["scope", "exec", "--run", run, "--role", "worker"]
-        .into_iter()
-        .map(ToString::to_string)
-        .collect();
+    let mut out: Vec<String> = [
+        "scope",
+        "exec",
+        "--run",
+        run,
+        "--role",
+        ScopeExecRole::Worker.as_str(),
+    ]
+    .into_iter()
+    .map(ToString::to_string)
+    .collect();
     if let Some(task) = task {
         out.push("--task".to_string());
         out.push(task.to_string());
@@ -2782,7 +2835,10 @@ fn read_incidents_store(data_dir: &Path) -> Value {
 mod tests {
     use serde_json::json;
 
-    use super::{build_af_op_argv, is_scope_exec_argv, parse_host_id, with_host_arg};
+    use super::{
+        ScopeExecRole, build_af_op_argv, is_scope_exec_argv, parse_host_id, role_scope_exec_argv,
+        scope_exec_argv, with_host_arg,
+    };
 
     #[test]
     fn build_af_op_argv_start_passes_flags_and_worker_model_effort() {
@@ -2881,6 +2937,91 @@ mod tests {
             "scope", "exec", "--run", "r", "--"
         ])));
         assert!(!is_scope_exec_argv(&words(&["start", "--", "w"])));
+    }
+
+    #[test]
+    fn scope_exec_role_strings_match_contract() {
+        assert_eq!(ScopeExecRole::Worker.as_str(), "worker");
+        assert_eq!(ScopeExecRole::Pm.as_str(), "pm");
+        assert_eq!(ScopeExecRole::Orchestrator.as_str(), "orchestrator");
+    }
+
+    #[test]
+    fn scope_exec_worker_argv_keeps_run_task_attempt_shape() {
+        let argv = scope_exec_argv(
+            "r1",
+            Some("t1"),
+            2,
+            std::path::Path::new("/s.json"),
+            &["w".to_string()],
+        );
+        assert_eq!(
+            argv,
+            [
+                "scope",
+                "exec",
+                "--run",
+                "r1",
+                "--role",
+                "worker",
+                "--task",
+                "t1",
+                "--attempt",
+                "2",
+                "--status-file",
+                "/s.json",
+                "--",
+                "w"
+            ]
+        );
+        assert!(is_scope_exec_argv(&argv));
+    }
+
+    #[test]
+    fn scope_exec_role_argv_uses_project_and_no_run_task_attempt() {
+        let worker = vec!["/bin/pm".to_string(), "-p".to_string()];
+        let pm = role_scope_exec_argv(ScopeExecRole::Pm, "proj-1", None, &worker)
+            .expect("pm role scope");
+        assert_eq!(
+            pm,
+            [
+                "scope",
+                "exec",
+                "--role",
+                "pm",
+                "--project",
+                "proj-1",
+                "--",
+                "/bin/pm",
+                "-p"
+            ]
+        );
+        assert!(is_scope_exec_argv(&pm));
+        let orch = role_scope_exec_argv(
+            ScopeExecRole::Orchestrator,
+            "global",
+            Some(std::path::Path::new("/s.json")),
+            &worker,
+        )
+        .expect("orchestrator role scope");
+        assert_eq!(
+            orch,
+            [
+                "scope",
+                "exec",
+                "--role",
+                "orchestrator",
+                "--project",
+                "global",
+                "--status-file",
+                "/s.json",
+                "--",
+                "/bin/pm",
+                "-p"
+            ]
+        );
+        assert!(is_scope_exec_argv(&orch));
+        assert!(role_scope_exec_argv(ScopeExecRole::Worker, "p", None, &worker).is_none());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::future::Future;
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use af_desk_db::project_brief_read::ProjectQaReadAccess;
 use af_desk_db::project_config::{diagnose_project_config, project_config_schema_summary};
 use af_desk_db::qa_summary_read::ScopedQaQueryStats;
-use af_desk_db::{DbError, DeskDb};
+use af_desk_db::{DbError, DeskDb, ProjectRecord};
 use af_skill_bundle::qa_summary::QaRequestSummary;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -350,6 +350,45 @@ fn db_err_to_source(err: DbError) -> SourceError {
     SourceError::new("db_read_error", err.to_string())
 }
 
+fn qa_read_result(
+    outcome: af_desk_db::project_brief_read::ScopedProjectQaOutcome,
+) -> ProjectQaReadResult {
+    ProjectQaReadResult {
+        access: match outcome.access {
+            ProjectQaReadAccess::Allowed => ProjectQaAccess::Allowed,
+            ProjectQaReadAccess::Forbidden => ProjectQaAccess::Forbidden,
+        },
+        brief: outcome.brief.map(|brief| ProjectQaBrief {
+            summary: brief.summary,
+            updated_at: brief.updated_at,
+            qa_all_required_pass: brief.qa_all_required_pass,
+        }),
+        stats: outcome.stats,
+    }
+}
+
+fn open_inbox_item(item: af_desk_db::project_brief_read::ScopedOpenInboxItem) -> OpenInboxItem {
+    OpenInboxItem {
+        id: item.id,
+        kind: item.kind,
+        status: item.status,
+        priority: item.priority,
+        notify: item.notify,
+        title: item.title,
+        request_id: item.request_id,
+        session_id: item.session_id,
+        updated_at: item.updated_at,
+    }
+}
+
+fn read_target(project: ProjectRecord) -> ProjectReadTarget {
+    ProjectReadTarget {
+        id: project.id,
+        name: project.name,
+        path: PathBuf::from(project.path),
+    }
+}
+
 impl ProjectBriefBackend for DeskProjectBriefBackend {
     fn check_project_readable<'a>(
         &'a self,
@@ -360,16 +399,12 @@ impl ProjectBriefBackend for DeskProjectBriefBackend {
         let bot_id = bot_id.to_string();
         let project_id = project_id.to_string();
         Box::pin(async move {
-            run_db(&db, move |db| db.check_bot_project_readable(&bot_id, &project_id))
-                .await
-                .map(|opt| {
-                    opt.map(|project| ProjectReadTarget {
-                        id: project.id,
-                        name: project.name,
-                        path: PathBuf::from(project.path),
-                    })
-                })
-                .map_err(db_err_to_source)
+            run_db(&db, move |db| {
+                db.check_bot_project_readable(&bot_id, &project_id)
+            })
+            .await
+            .map(|opt| opt.map(read_target))
+            .map_err(db_err_to_source)
         })
     }
 
@@ -386,18 +421,7 @@ impl ProjectBriefBackend for DeskProjectBriefBackend {
                 db.get_scoped_latest_project_qa_brief(&bot_id, &project_id)
             })
             .await
-            .map(|outcome| ProjectQaReadResult {
-                access: match outcome.access {
-                    ProjectQaReadAccess::Allowed => ProjectQaAccess::Allowed,
-                    ProjectQaReadAccess::Forbidden => ProjectQaAccess::Forbidden,
-                },
-                brief: outcome.brief.map(|brief| ProjectQaBrief {
-                    summary: brief.summary,
-                    updated_at: brief.updated_at,
-                    qa_all_required_pass: brief.qa_all_required_pass,
-                }),
-                stats: outcome.stats,
-            })
+            .map(qa_read_result)
             .map_err(db_err_to_source)
         })
     }
@@ -417,24 +441,7 @@ impl ProjectBriefBackend for DeskProjectBriefBackend {
                 db.list_scoped_open_inbox_items(&bot_id, &project_id, clamped)
             })
             .await
-            .map(|opt| {
-                opt.map(|items| {
-                    items
-                        .into_iter()
-                        .map(|item| OpenInboxItem {
-                            id: item.id,
-                            kind: item.kind,
-                            status: item.status,
-                            priority: item.priority,
-                            notify: item.notify,
-                            title: item.title,
-                            request_id: item.request_id,
-                            session_id: item.session_id,
-                            updated_at: item.updated_at,
-                        })
-                        .collect()
-                })
-            })
+            .map(|opt| opt.map(|items| items.into_iter().map(open_inbox_item).collect()))
             .map_err(db_err_to_source)
         })
     }
@@ -513,7 +520,10 @@ impl ProjectBriefBackend for DeskProjectBriefBackend {
                     let msg = if detail.is_empty() {
                         format!("af status --board exited with code {:?}", out.code)
                     } else {
-                        format!("af status --board exited with code {:?}: {detail}", out.code)
+                        format!(
+                            "af status --board exited with code {:?}: {detail}",
+                            out.code
+                        )
                     };
                     AfBoardReadOutcome::Failed(SourceError::new("af_exit_nonzero", msg))
                 }
@@ -533,6 +543,129 @@ impl ProjectBriefBackend for DeskProjectBriefBackend {
     }
 }
 
+pub struct RoleProjectBriefBackend {
+    inner: DeskProjectBriefBackend,
+    allowed: BTreeSet<String>,
+}
+
+impl RoleProjectBriefBackend {
+    pub fn new(db: Arc<DeskDb>, data_dir: PathBuf, allowed: BTreeSet<String>) -> Self {
+        Self {
+            inner: DeskProjectBriefBackend::new(db, data_dir),
+            allowed,
+        }
+    }
+}
+
+fn resolve_role_readable(
+    db: &DeskDb,
+    allowed: &BTreeSet<String>,
+    raw: &str,
+) -> Result<Option<ProjectRecord>, DbError> {
+    if let Some(project) = db.check_role_project_readable(allowed, raw)? {
+        return Ok(Some(project));
+    }
+    let mut named: Vec<ProjectRecord> = db
+        .find_active_projects_by_name(raw)?
+        .into_iter()
+        .filter(|p| allowed.contains(&p.id))
+        .collect();
+    Ok(if named.len() == 1 { named.pop() } else { None })
+}
+
+impl ProjectBriefBackend for RoleProjectBriefBackend {
+    fn check_project_readable<'a>(
+        &'a self,
+        _bot_id: &'a str,
+        project_id: &'a str,
+    ) -> BoxBackendFuture<'a, Result<Option<ProjectReadTarget>, SourceError>> {
+        let db = Arc::clone(&self.inner.db);
+        let allowed = self.allowed.clone();
+        let project_id = project_id.to_string();
+        Box::pin(async move {
+            run_db(&db, move |db| {
+                resolve_role_readable(db, &allowed, &project_id)
+            })
+            .await
+            .map(|opt| opt.map(read_target))
+            .map_err(db_err_to_source)
+        })
+    }
+
+    fn read_latest_qa<'a>(
+        &'a self,
+        _bot_id: &'a str,
+        project_id: &'a str,
+    ) -> BoxBackendFuture<'a, Result<ProjectQaReadResult, SourceError>> {
+        let db = Arc::clone(&self.inner.db);
+        let readable = self.allowed.contains(project_id);
+        let project_id = project_id.to_string();
+        Box::pin(async move {
+            if !readable {
+                return Ok(ProjectQaReadResult {
+                    access: ProjectQaAccess::Forbidden,
+                    brief: None,
+                    stats: ScopedQaQueryStats::default(),
+                });
+            }
+            run_db(&db, move |db| db.get_latest_project_qa_brief(&project_id))
+                .await
+                .map(qa_read_result)
+                .map_err(db_err_to_source)
+        })
+    }
+
+    fn list_open_inbox_items<'a>(
+        &'a self,
+        _bot_id: &'a str,
+        project_id: &'a str,
+        limit: usize,
+    ) -> BoxBackendFuture<'a, Result<Option<Vec<OpenInboxItem>>, SourceError>> {
+        let db = Arc::clone(&self.inner.db);
+        let readable = self.allowed.contains(project_id);
+        let project_id = project_id.to_string();
+        let clamped = limit.clamp(1, MAX_INCOMPLETE_ITEMS_LIMIT);
+        Box::pin(async move {
+            if !readable {
+                return Ok(None);
+            }
+            run_db(&db, move |db| {
+                db.list_project_open_inbox_items(&project_id, clamped)
+            })
+            .await
+            .map(|items| Some(items.into_iter().map(open_inbox_item).collect()))
+            .map_err(db_err_to_source)
+        })
+    }
+
+    fn list_sealed_af_run_receipts<'a>(
+        &'a self,
+        project_id: &'a str,
+        af_run_ids: &'a [String],
+    ) -> BoxBackendFuture<'a, Result<BTreeMap<String, SealedAfRunReceipt>, SourceError>> {
+        if !self.allowed.contains(project_id) {
+            return Box::pin(async { Ok(BTreeMap::new()) });
+        }
+        self.inner
+            .list_sealed_af_run_receipts(project_id, af_run_ids)
+    }
+
+    fn read_af_board<'a>(
+        &'a self,
+        project: &'a ProjectReadTarget,
+    ) -> BoxBackendFuture<'a, AfBoardReadOutcome> {
+        if !self.allowed.contains(&project.id) {
+            return Box::pin(async {
+                AfBoardReadOutcome::Failed(SourceError::new(
+                    "project_not_readable",
+                    "Project is outside this role session's read scope",
+                ))
+            });
+        }
+        self.inner.read_af_board(project)
+    }
+}
+
 /// RAII handle for a Desk-generated `0600` Claude `--mcp-config` file that deletes itself on drop.
 #[derive(Debug)]
 pub struct TempMcpConfigFile {
@@ -541,12 +674,7 @@ pub struct TempMcpConfigFile {
 
 impl TempMcpConfigFile {
     /// Creates a `0600` temporary MCP config JSON file pointing to `server_name`, `url`, and `token`.
-    pub fn create(
-        dir: &Path,
-        server_name: &str,
-        url: &str,
-        token: &str,
-    ) -> std::io::Result<Self> {
+    pub fn create(dir: &Path, server_name: &str, url: &str, token: &str) -> std::io::Result<Self> {
         Self::create_with_prefix(dir, "afdesk-ro-mcp", server_name, url, token)
     }
 
@@ -943,17 +1071,23 @@ pub async fn maybe_start_readonly_brief_mcp_for_bot_with_budget_and_tmp_dir(
         return None;
     }
     let backend = Arc::new(DeskProjectBriefBackend::new(db, data_dir.clone()));
+    start_active_readonly_session(bid, backend, provider, budget, mcp_tmp_override).await
+}
+
+async fn start_active_readonly_session(
+    scope_id: String,
+    backend: Arc<dyn ProjectBriefBackend>,
+    provider: SupportedProvider,
+    budget: Option<TurnReadOnlyCallBudget>,
+    mcp_tmp_override: Option<&Path>,
+) -> Option<ActiveReadOnlyMcpSession> {
     let config = ReadOnlyBriefMcpConfig::default();
     let shared_budget =
         budget.unwrap_or_else(|| TurnReadOnlyCallBudget::new(config.max_calls_per_turn));
-    let server = ReadOnlyBriefMcpServer::start_with_budget(
-        bid,
-        backend,
-        config,
-        shared_budget.clone(),
-    )
-    .await
-    .ok()?;
+    let server =
+        ReadOnlyBriefMcpServer::start_with_budget(scope_id, backend, config, shared_budget.clone())
+            .await
+            .ok()?;
     let claude_config_guard = match provider {
         SupportedProvider::Claude => {
             let mcp_tmp = match mcp_tmp_override {
@@ -975,6 +1109,57 @@ pub async fn maybe_start_readonly_brief_mcp_for_bot_with_budget_and_tmp_dir(
         attachment,
         _claude_config_guard: claude_config_guard,
     })
+}
+
+pub fn role_session_readable_project_ids(
+    db: &DeskDb,
+    role: &str,
+    project_id: Option<&str>,
+) -> Result<BTreeSet<String>, DbError> {
+    let (estop, _, _) = db.get_estop_state()?;
+    if estop {
+        return Ok(BTreeSet::new());
+    }
+    let active = db.list_projects(false)?.into_iter().map(|p| p.id);
+    Ok(match role.trim().to_ascii_lowercase().as_str() {
+        "orchestrator" => active.collect(),
+        "pm" => active
+            .filter(|id| Some(id.as_str()) == project_id)
+            .collect(),
+        _ => BTreeSet::new(),
+    })
+}
+
+pub async fn maybe_start_readonly_brief_mcp_for_role_session(
+    db: Arc<DeskDb>,
+    data_dir: PathBuf,
+    session_id: &str,
+    role: &str,
+    project_id: Option<&str>,
+    provider: SupportedProvider,
+) -> Option<ActiveReadOnlyMcpSession> {
+    if provider == SupportedProvider::Agy {
+        return None;
+    }
+    let role_owned = role.to_string();
+    let project_owned = project_id.map(str::to_string);
+    let allowed = run_db(&db, move |db| {
+        role_session_readable_project_ids(db, &role_owned, project_owned.as_deref())
+    })
+    .await
+    .ok()?;
+    if allowed.is_empty() {
+        return None;
+    }
+    let backend = Arc::new(RoleProjectBriefBackend::new(db, data_dir, allowed));
+    start_active_readonly_session(
+        format!("session:{session_id}"),
+        backend,
+        provider,
+        None,
+        None,
+    )
+    .await
 }
 
 fn random_bearer_token() -> std::io::Result<String> {
@@ -1445,7 +1630,9 @@ fn is_stale_timestamp(timestamp: Option<&str>, now: DateTime<Utc>, stale_after_s
     let Ok(parsed) = DateTime::parse_from_rfc3339(raw) else {
         return false;
     };
-    let age_secs = now.signed_duration_since(parsed.with_timezone(&Utc)).num_seconds();
+    let age_secs = now
+        .signed_duration_since(parsed.with_timezone(&Utc))
+        .num_seconds();
     age_secs > stale_after_secs
 }
 
@@ -1551,7 +1738,8 @@ async fn read_qa_envelope(
                     SourceStatus::Ok
                 };
                 let qa_all_required_pass = status == SourceStatus::Ok && brief.qa_all_required_pass;
-                let summary_val = serde_json::to_value(&brief.summary).unwrap_or_else(|_| json!({}));
+                let summary_val =
+                    serde_json::to_value(&brief.summary).unwrap_or_else(|_| json!({}));
                 let data = json!({
                     "latest": summary_val,
                     "updatedAt": brief.updated_at,
@@ -1580,7 +1768,10 @@ async fn read_work_envelope(
     observed_at: &str,
     stale_after_secs: i64,
 ) -> (SourceEnvelope, usize) {
-    match backend.list_open_inbox_items(bot_id, project_id, limit).await {
+    match backend
+        .list_open_inbox_items(bot_id, project_id, limit)
+        .await
+    {
         Err(err) => (
             SourceEnvelope {
                 status: SourceStatus::Error,
@@ -1620,10 +1811,7 @@ async fn read_work_envelope(
                 .iter()
                 .map(|item| format!("inbox:{}", item.id))
                 .collect();
-            let latest_ts = items
-                .iter()
-                .map(|item| item.updated_at.as_str())
-                .max();
+            let latest_ts = items.iter().map(|item| item.updated_at.as_str()).max();
             let status = if is_stale_timestamp(latest_ts, now, stale_after_secs) {
                 SourceStatus::Stale
             } else {
@@ -1727,7 +1915,11 @@ async fn read_af_core_envelope(
 
     let run_ids: Vec<String> = raw_runs
         .iter()
-        .filter_map(|r| r.get("run").and_then(Value::as_str).map(ToString::to_string))
+        .filter_map(|r| {
+            r.get("run")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
         .collect();
     let receipts = match backend
         .list_sealed_af_run_receipts(&project.id, &run_ids)
@@ -1959,10 +2151,16 @@ impl ReadOnlyShared {
     async fn read_resource(&self, params: &Value) -> Result<Value, (i64, String)> {
         let started = Instant::now();
         let Some(uri) = params.get("uri").and_then(Value::as_str).map(str::trim) else {
-            return Err((JSONRPC_INVALID_PARAMS, "`uri` must be a non-empty string".to_string()));
+            return Err((
+                JSONRPC_INVALID_PARAMS,
+                "`uri` must be a non-empty string".to_string(),
+            ));
         };
         if uri.is_empty() {
-            return Err((JSONRPC_INVALID_PARAMS, "`uri` must be a non-empty string".to_string()));
+            return Err((
+                JSONRPC_INVALID_PARAMS,
+                "`uri` must be a non-empty string".to_string(),
+            ));
         }
         if let Err((code, message)) = self.reserve_call_slot() {
             self.record_audit(ReadOnlyMcpCallRecord {
@@ -2000,7 +2198,10 @@ impl ReadOnlyShared {
                 duration_ms: started.elapsed().as_millis() as u64,
                 source_statuses: BTreeMap::new(),
             });
-            return Err((JSONRPC_INVALID_PARAMS, format!("Unknown resource URI: {uri}")));
+            return Err((
+                JSONRPC_INVALID_PARAMS,
+                format!("Unknown resource URI: {uri}"),
+            ));
         };
         let project = match self
             .backend

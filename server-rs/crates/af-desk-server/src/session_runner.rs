@@ -498,27 +498,6 @@ pub struct CliTurnInvocationInput<'a> {
     pub permission_policy: TurnPermissionPolicy,
 }
 
-fn format_registered_projects(projects: &[(String, String)]) -> String {
-    let listed: Vec<String> = projects
-        .iter()
-        .filter_map(|(name, path)| {
-            let clean_name = sanitize_inline_field(name);
-            let clean_path = sanitize_inline_field(path);
-            match (clean_name.is_empty(), clean_path.is_empty()) {
-                (true, true) => None,
-                (false, true) => Some(clean_name),
-                (true, false) => Some(clean_path),
-                (false, false) => Some(format!("{clean_name} ({clean_path})")),
-            }
-        })
-        .collect();
-    if listed.is_empty() {
-        " No projects are currently registered.".to_string()
-    } else {
-        format!(" Active registered projects: {}.", listed.join("; "))
-    }
-}
-
 const AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION: &str = "Never invoke external browsers (such as ego-browser) or external orchestrators (such as Orca, OpenBot, CodeDen, or Ego) behind AgentFlow's back. \
      When web/UI preview or screenshot verification is needed, use AgentFlow's built-in QA browser panel or emit markdown image references so AgentFlow displays them inline and in its right-side image preview panel on desktop.";
 
@@ -768,7 +747,7 @@ pub fn build_role_system_prompt(ctx: &RolePromptContext<'_>) -> Option<String> {
 /// Formats per-turn dynamic session context (`Current UTC date` for `pm`/`orchestrator` and active registered projects for `orchestrator`) for user-prompt injection.
 pub fn format_session_turn_context_for_date(
     role: &str,
-    projects: &[(String, String)],
+    project_names: &[String],
     utc_date: chrono::NaiveDate,
 ) -> Option<String> {
     match role.trim().to_ascii_lowercase().as_str() {
@@ -776,11 +755,9 @@ pub fn format_session_turn_context_for_date(
             "[Turn Context]\n{}",
             format_utc_date_instruction(utc_date)
         )),
-        "orchestrator" => Some(format!(
-            "[Turn Context]\n{}\n{}",
-            format_utc_date_instruction(utc_date),
-            format_registered_projects(projects).trim()
-        )),
+        "orchestrator" => Some(
+            crate::orchestration::home_binding::format_home_turn_context(utc_date, project_names),
+        ),
         _ => None,
     }
 }
@@ -4415,12 +4392,12 @@ async fn prepare_session_turn_context_with_options(
         (None, None)
     };
 
-    let orchestrator_projects: Vec<(String, String)> = if role_lower == "orchestrator" {
+    let orchestrator_projects: Vec<String> = if role_lower == "orchestrator" {
         run_db(db, |d| d.list_projects(false))
             .await
             .unwrap_or_default()
             .into_iter()
-            .map(|p| (p.name, p.path))
+            .map(|p| p.name)
             .collect()
     } else {
         Vec::new()
@@ -6560,6 +6537,19 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         } else {
             None
         };
+        let session_readonly_mcp = if is_pm_or_orchestrator_role(&session.role) {
+            crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_role_session(
+                Arc::clone(&db),
+                data_dir.clone(),
+                &session.id,
+                &session.role,
+                session.project_id.as_deref(),
+                provider,
+            )
+            .await
+        } else {
+            None
+        };
         let session_external_mcp =
             crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
                 &db,
@@ -6614,7 +6604,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             isolation: IsolationScope::Session,
             account_env: &runtime_account_env,
             routing: None,
-            readonly_mcp: None,
+            readonly_mcp: session_readonly_mcp
+                .as_ref()
+                .map(|active| active.attachment.clone()),
             session_work_items_mcp: session_work_items_mcp
                 .as_ref()
                 .map(|active| active.attachment.clone()),
@@ -9428,27 +9420,24 @@ mod tests {
             ));
         }
 
-        let projects = vec![
-            ("Alpha".to_string(), "/work/alpha".to_string()),
-            ("Beta".to_string(), "/work/beta".to_string()),
-        ];
+        let projects = vec!["Alpha".to_string(), "Beta".to_string()];
         let today = chrono::Utc::now().date_naive();
         let expected_date = current_utc_date_instruction();
         let pm_turn_ctx =
             format_session_turn_context_for_date("pm", &projects, today).expect("pm turn ctx");
         assert!(pm_turn_ctx.contains(&expected_date));
-        assert!(!pm_turn_ctx.contains("Alpha (/work/alpha)"));
+        assert!(!pm_turn_ctx.contains("Alpha"));
 
         let orch_turn_ctx = format_session_turn_context_for_date("orchestrator", &projects, today)
             .expect("orch turn ctx");
         assert!(orch_turn_ctx.contains(&expected_date));
-        assert!(orch_turn_ctx.contains("Alpha (/work/alpha)"));
-        assert!(orch_turn_ctx.contains("Beta (/work/beta)"));
+        assert!(orch_turn_ctx.contains("Registered projects: 2 (Alpha, Beta)."));
+        assert!(!orch_turn_ctx.contains("/work/alpha"));
 
         let orch_empty_ctx = format_session_turn_context_for_date("orchestrator", &[], today)
             .expect("orch empty turn ctx");
         assert!(orch_empty_ctx.contains(&expected_date));
-        assert!(orch_empty_ctx.contains("No projects are currently registered."));
+        assert!(orch_empty_ctx.contains("Registered projects: 0."));
 
         assert!(format_session_turn_context_for_date("agent", &projects, today).is_none());
         assert!(format_session_turn_context_for_date("worker", &projects, today).is_none());
@@ -11070,11 +11059,8 @@ done
             turn3.effective_prompt
         );
 
-        let projects_v1 = vec![("Alpha".to_string(), "/work/alpha".to_string())];
-        let projects_v2 = vec![
-            ("Alpha".to_string(), "/work/alpha".to_string()),
-            ("Beta".to_string(), "/work/beta".to_string()),
-        ];
+        let projects_v1 = vec!["Alpha".to_string()];
+        let projects_v2 = vec!["Alpha".to_string(), "Beta".to_string()];
         let orch_ctx_day1 =
             format_session_turn_context_for_date("orchestrator", &projects_v1, day1)
                 .expect("day1 ctx");
@@ -11082,11 +11068,10 @@ done
             format_session_turn_context_for_date("orchestrator", &projects_v2, day2)
                 .expect("day2 ctx");
         assert!(orch_ctx_day1.contains("Current UTC date: 2026-11-29."));
-        assert!(orch_ctx_day1.contains("Alpha (/work/alpha)"));
-        assert!(!orch_ctx_day1.contains("Beta (/work/beta)"));
+        assert!(orch_ctx_day1.contains("(Alpha)"));
+        assert!(!orch_ctx_day1.contains("Beta"));
         assert!(orch_ctx_day2.contains("Current UTC date: 2026-11-30."));
-        assert!(orch_ctx_day2.contains("Alpha (/work/alpha)"));
-        assert!(orch_ctx_day2.contains("Beta (/work/beta)"));
+        assert!(orch_ctx_day2.contains("(Alpha, Beta)"));
 
         let pm_sys = build_role_system_prompt(&RolePromptContext {
             role: "pm",
@@ -13142,29 +13127,20 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let mut dedup = super::turn_context_dedup::TurnContextDeduplicator::default();
         let day1 = chrono::NaiveDate::from_ymd_opt(2026, 12, 3).expect("day1");
         let day2 = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).expect("day2");
-        let ctx_a = format_session_turn_context_for_date(
-            "orchestrator",
-            &[("Alpha".to_string(), "/work/alpha".to_string())],
-            day1,
-        )
-        .expect("ctx_a");
+        let ctx_a =
+            format_session_turn_context_for_date("orchestrator", &["Alpha".to_string()], day1)
+                .expect("ctx_a");
         let sha_a = af_desk_db::write::sha256_lower_hex(ctx_a.as_bytes());
         let ctx_ab = format_session_turn_context_for_date(
             "orchestrator",
-            &[
-                ("Alpha".to_string(), "/work/alpha".to_string()),
-                ("Beta".to_string(), "/work/beta".to_string()),
-            ],
+            &["Alpha".to_string(), "Beta".to_string()],
             day1,
         )
         .expect("ctx_ab");
         let sha_ab = af_desk_db::write::sha256_lower_hex(ctx_ab.as_bytes());
         let ctx_day2 = format_session_turn_context_for_date(
             "orchestrator",
-            &[
-                ("Alpha".to_string(), "/work/alpha".to_string()),
-                ("Beta".to_string(), "/work/beta".to_string()),
-            ],
+            &["Alpha".to_string(), "Beta".to_string()],
             day2,
         )
         .expect("ctx_day2");

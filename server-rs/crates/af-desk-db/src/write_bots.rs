@@ -225,7 +225,7 @@ fn append_schedule_updated_on_conn(
     )
 }
 
-fn estop_epoch_on_conn(conn: &Connection) -> Result<i64, DbError> {
+pub(crate) fn estop_epoch_on_conn(conn: &Connection) -> Result<i64, DbError> {
     let raw: Option<String> = conn
         .query_row(
             "SELECT value FROM desk_flags WHERE key = 'estop_epoch' LIMIT 1",
@@ -239,7 +239,7 @@ fn estop_epoch_on_conn(conn: &Connection) -> Result<i64, DbError> {
         .unwrap_or(0))
 }
 
-fn is_estop_on_conn(conn: &Connection) -> Result<bool, DbError> {
+pub(crate) fn is_estop_on_conn(conn: &Connection) -> Result<bool, DbError> {
     let val: Option<String> = conn
         .query_row(
             "SELECT value FROM desk_flags WHERE key = 'estop' LIMIT 1",

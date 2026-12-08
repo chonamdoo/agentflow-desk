@@ -1207,6 +1207,16 @@ impl ClaudeAdapter {
                         &wi.allowed_tool_names,
                     );
                 }
+                if let Some(ro) = &request.readonly_mcp
+                    && let Some(config_path) = &ro.mcp_config_path
+                {
+                    append_claude_mcp_attachment(
+                        &mut args,
+                        config_path,
+                        &ro.server_name,
+                        &ro.allowed_tool_names,
+                    );
+                }
                 if request.permission.allows_skill_mcp(IsolationScope::Session)
                     && let Some(sm) = &request.skill_mcp
                     && let Some(config_path) = &sm.mcp_config_path

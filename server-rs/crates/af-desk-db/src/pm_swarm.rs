@@ -1,0 +1,880 @@
+use rusqlite::types::Type;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::migrate::{DbError, DeskDb};
+use crate::models::ProjectRecord;
+use crate::read::{PROJECT_SELECT, row_to_project};
+use crate::write::now_iso;
+use crate::write_bots::{estop_epoch_on_conn, is_estop_on_conn};
+
+macro_rules! str_enum {
+    ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        pub enum $name {
+            $($variant),+
+        }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text),+
+                }
+            }
+
+            pub fn parse(raw: &str) -> Option<Self> {
+                match raw {
+                    $($text => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+str_enum!(SliceMode {
+    Single => "single",
+    Plan => "plan",
+});
+
+str_enum!(SliceState {
+    Draft => "draft",
+    Scoped => "scoped",
+    Approved => "approved",
+    Submitting => "submitting",
+    Submitted => "submitted",
+    Withdrawn => "withdrawn",
+    Unknown => "unknown",
+});
+
+str_enum!(SliceProvenance {
+    User => "user",
+    TransitionNotice => "transition_notice",
+    Relay => "relay",
+});
+
+str_enum!(BindingStatus {
+    PendingConfirmation => "pending_confirmation",
+    Bound => "bound",
+    Consumed => "consumed",
+    Rejected => "rejected",
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmSwarmSlice {
+    pub slice_id: String,
+    pub project_id: String,
+    pub mode: SliceMode,
+    pub state: SliceState,
+    pub provenance: SliceProvenance,
+    pub declared_owned_paths_json: String,
+    pub plan_id: Option<String>,
+    pub plan_sha: Option<String>,
+    pub authorized_estop_epoch: i64,
+    pub start_attempted: bool,
+    pub request_id: String,
+    pub af_run_id: Option<String>,
+    pub pinned_provider: String,
+    pub pinned_model: String,
+    pub pinned_effort: Option<String>,
+    pub model_observation_status: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewPmSwarmSlice {
+    pub slice_id: String,
+    pub project_id: String,
+    pub mode: SliceMode,
+    pub provenance: SliceProvenance,
+    pub declared_owned_paths_json: String,
+    pub plan_id: Option<String>,
+    pub plan_sha: Option<String>,
+    pub authorized_estop_epoch: i64,
+    pub request_id: String,
+    pub pinned_provider: String,
+    pub pinned_model: String,
+    pub pinned_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmSwarmPlan {
+    pub note_id: String,
+    pub project_id: String,
+    pub plan_id: String,
+    pub plan_sha: String,
+    pub body_json: String,
+    pub approved_at: Option<String>,
+    pub approved_estop_epoch: Option<i64>,
+    pub consumed_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeTargetBinding {
+    pub binding_id: String,
+    pub home_message_id: String,
+    pub target_project_id: Option<String>,
+    pub target_epoch: Option<String>,
+    pub request_id: String,
+    pub raw_sha256: String,
+    pub status: BindingStatus,
+    pub candidates: Vec<String>,
+    pub turn_count: i64,
+    pub wake_estop_epoch: Option<i64>,
+    pub consumed_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewHomeTargetBinding {
+    pub home_message_id: String,
+    pub request_id: String,
+    pub raw_sha256: String,
+    pub target: Option<(String, String)>,
+    pub candidates: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsumedHomeBinding {
+    pub binding: HomeTargetBinding,
+    pub estop_epoch: i64,
+}
+
+enum Committed<T> {
+    Done(T),
+    Refused(DbError),
+}
+
+fn finish<T>(outcome: Result<Committed<T>, DbError>) -> Result<T, DbError> {
+    match outcome? {
+        Committed::Done(value) => Ok(value),
+        Committed::Refused(err) => Err(err),
+    }
+}
+
+fn conflict(code: &'static str, message: &str) -> DbError {
+    DbError::Conflict {
+        code,
+        message: message.to_string(),
+    }
+}
+
+fn bad_column(idx: usize, raw: &str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        idx,
+        Type::Text,
+        format!("unrecognized value '{raw}'").into(),
+    )
+}
+
+fn parse_column<T>(row: &Row<'_>, idx: usize, parse: fn(&str) -> Option<T>) -> rusqlite::Result<T> {
+    let raw: String = row.get(idx)?;
+    parse(&raw).ok_or_else(|| bad_column(idx, &raw))
+}
+
+const SLICE_COLUMNS: &str = "slice_id, project_id, mode, state, provenance, declared_owned_paths_json, plan_id, plan_sha, authorized_estop_epoch, start_attempted, request_id, af_run_id, pinned_provider, pinned_model, pinned_effort, model_observation_status, created_at, updated_at";
+
+fn row_to_slice(row: &Row<'_>) -> rusqlite::Result<PmSwarmSlice> {
+    Ok(PmSwarmSlice {
+        slice_id: row.get(0)?,
+        project_id: row.get(1)?,
+        mode: parse_column(row, 2, SliceMode::parse)?,
+        state: parse_column(row, 3, SliceState::parse)?,
+        provenance: parse_column(row, 4, SliceProvenance::parse)?,
+        declared_owned_paths_json: row.get(5)?,
+        plan_id: row.get(6)?,
+        plan_sha: row.get(7)?,
+        authorized_estop_epoch: row.get(8)?,
+        start_attempted: row.get::<_, i64>(9)? != 0,
+        request_id: row.get(10)?,
+        af_run_id: row.get(11)?,
+        pinned_provider: row.get(12)?,
+        pinned_model: row.get(13)?,
+        pinned_effort: row.get(14)?,
+        model_observation_status: row.get(15)?,
+        created_at: row.get(16)?,
+        updated_at: row.get(17)?,
+    })
+}
+
+const PLAN_COLUMNS: &str = "note_id, project_id, plan_id, plan_sha, body_json, approved_at, approved_estop_epoch, consumed_at, created_at, updated_at";
+
+fn row_to_plan(row: &Row<'_>) -> rusqlite::Result<PmSwarmPlan> {
+    Ok(PmSwarmPlan {
+        note_id: row.get(0)?,
+        project_id: row.get(1)?,
+        plan_id: row.get(2)?,
+        plan_sha: row.get(3)?,
+        body_json: row.get(4)?,
+        approved_at: row.get(5)?,
+        approved_estop_epoch: row.get(6)?,
+        consumed_at: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
+
+const BINDING_COLUMNS: &str = "binding_id, home_message_id, target_project_id, target_epoch, request_id, raw_sha256, status, candidates_json, turn_count, wake_estop_epoch, consumed_at, created_at, updated_at";
+
+fn row_to_binding(row: &Row<'_>) -> rusqlite::Result<HomeTargetBinding> {
+    let candidates_raw: String = row.get(7)?;
+    let candidates: Vec<String> =
+        serde_json::from_str(&candidates_raw).map_err(|_| bad_column(7, &candidates_raw))?;
+    Ok(HomeTargetBinding {
+        binding_id: row.get(0)?,
+        home_message_id: row.get(1)?,
+        target_project_id: row.get(2)?,
+        target_epoch: row.get(3)?,
+        request_id: row.get(4)?,
+        raw_sha256: row.get(5)?,
+        status: parse_column(row, 6, BindingStatus::parse)?,
+        candidates,
+        turn_count: row.get(8)?,
+        wake_estop_epoch: row.get(9)?,
+        consumed_at: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
+}
+
+fn project_target_epoch_on_conn(
+    conn: &Connection,
+    project_id: &str,
+) -> Result<Option<String>, DbError> {
+    conn.query_row(
+        "SELECT created_at FROM projects WHERE id = ?1 AND archived_at IS NULL LIMIT 1",
+        [project_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+fn epoch_is_current(
+    conn: &Connection,
+    project_id: &str,
+    target_epoch: &str,
+) -> Result<bool, DbError> {
+    Ok(project_target_epoch_on_conn(conn, project_id)?.as_deref() == Some(target_epoch))
+}
+
+fn load_binding(conn: &Connection, binding_id: &str) -> Result<Option<HomeTargetBinding>, DbError> {
+    conn.query_row(
+        &format!("SELECT {BINDING_COLUMNS} FROM home_target_bindings WHERE binding_id = ?1"),
+        [binding_id],
+        row_to_binding,
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+fn require_binding(conn: &Connection, binding_id: &str) -> Result<HomeTargetBinding, DbError> {
+    load_binding(conn, binding_id)?
+        .ok_or_else(|| conflict("binding_not_found", "Home target binding not found"))
+}
+
+fn load_plan(conn: &Connection, plan_id: &str) -> Result<Option<PmSwarmPlan>, DbError> {
+    conn.query_row(
+        &format!("SELECT {PLAN_COLUMNS} FROM pm_swarm_notes WHERE kind = 'plan' AND plan_id = ?1"),
+        [plan_id],
+        row_to_plan,
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+fn require_plan(conn: &Connection, plan_id: &str) -> Result<PmSwarmPlan, DbError> {
+    load_plan(conn, plan_id)?.ok_or_else(|| conflict("plan_not_found", "PM plan not found"))
+}
+
+fn load_slice(conn: &Connection, slice_id: &str) -> Result<Option<PmSwarmSlice>, DbError> {
+    conn.query_row(
+        &format!("SELECT {SLICE_COLUMNS} FROM pm_swarm_slices WHERE slice_id = ?1"),
+        [slice_id],
+        row_to_slice,
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+fn require_slice(conn: &Connection, slice_id: &str) -> Result<PmSwarmSlice, DbError> {
+    load_slice(conn, slice_id)?.ok_or_else(|| conflict("slice_not_found", "PM slice not found"))
+}
+
+fn slice_edge_allowed(from: SliceState, to: SliceState) -> bool {
+    use SliceState::{Approved, Draft, Scoped, Submitted, Submitting, Unknown, Withdrawn};
+    matches!(
+        (from, to),
+        (Draft, Scoped | Withdrawn)
+            | (Scoped, Approved | Withdrawn)
+            | (Approved, Withdrawn)
+            | (Submitting, Submitted | Unknown)
+            | (Unknown, Withdrawn)
+    )
+}
+
+impl DeskDb {
+    pub fn project_target_epoch(&self, project_id: &str) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| project_target_epoch_on_conn(conn, project_id))
+    }
+
+    pub fn find_active_projects_by_name(&self, name: &str) -> Result<Vec<ProjectRecord>, DbError> {
+        let needle = name.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let sql = format!(
+                "{PROJECT_SELECT} WHERE archived_at IS NULL \
+                 AND (lower(trim(name)) = ?1 OR lower(trim(slug)) = ?1) ORDER BY id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([&needle], row_to_project)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn create_home_target_binding(
+        &self,
+        input: NewHomeTargetBinding,
+    ) -> Result<HomeTargetBinding, DbError> {
+        let candidates_json = serde_json::to_string(&input.candidates)?;
+        self.with_write_tx(|conn| {
+            let by_request: Option<HomeTargetBinding> = conn
+                .query_row(
+                    &format!(
+                        "SELECT {BINDING_COLUMNS} FROM home_target_bindings WHERE request_id = ?1"
+                    ),
+                    [&input.request_id],
+                    row_to_binding,
+                )
+                .optional()?;
+            if let Some(existing) = by_request {
+                if existing.home_message_id == input.home_message_id
+                    && existing.raw_sha256 == input.raw_sha256
+                {
+                    return Ok(existing);
+                }
+                return Err(conflict(
+                    "request_id_reused",
+                    "request_id already used for a different home message",
+                ));
+            }
+            let message_taken: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM home_target_bindings WHERE home_message_id = ?1",
+                    [&input.home_message_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if message_taken.is_some() {
+                return Err(conflict(
+                    "home_message_already_bound",
+                    "home message already has a target binding",
+                ));
+            }
+            let (status, target_project_id, target_epoch) = match &input.target {
+                Some((project_id, epoch)) => {
+                    if !epoch_is_current(conn, project_id, epoch)? {
+                        return Err(conflict(
+                            "target_epoch_mismatch",
+                            "target project epoch is no longer valid",
+                        ));
+                    }
+                    (
+                        BindingStatus::Bound,
+                        Some(project_id.clone()),
+                        Some(epoch.clone()),
+                    )
+                }
+                None => (BindingStatus::PendingConfirmation, None, None),
+            };
+            let binding_id = Uuid::new_v4().to_string();
+            let now = now_iso();
+            conn.execute(
+                "INSERT INTO home_target_bindings (binding_id, home_message_id, target_project_id, \
+                 target_epoch, request_id, raw_sha256, status, candidates_json, turn_count, \
+                 created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9)",
+                params![
+                    binding_id,
+                    input.home_message_id,
+                    target_project_id,
+                    target_epoch,
+                    input.request_id,
+                    input.raw_sha256,
+                    status.as_str(),
+                    candidates_json,
+                    now
+                ],
+            )?;
+            require_binding(conn, &binding_id)
+        })
+    }
+
+    pub fn get_home_target_binding(
+        &self,
+        binding_id: &str,
+    ) -> Result<Option<HomeTargetBinding>, DbError> {
+        self.with_conn(|conn| load_binding(conn, binding_id))
+    }
+
+    pub fn confirm_home_target_binding(
+        &self,
+        binding_id: &str,
+        project_id: &str,
+        target_epoch: &str,
+    ) -> Result<HomeTargetBinding, DbError> {
+        self.with_write_tx(|conn| {
+            let binding = require_binding(conn, binding_id)?;
+            if binding.status != BindingStatus::PendingConfirmation {
+                return Err(conflict(
+                    "binding_not_pending",
+                    "binding is not awaiting confirmation",
+                ));
+            }
+            if !binding.candidates.is_empty() && !binding.candidates.iter().any(|c| c == project_id)
+            {
+                return Err(conflict(
+                    "target_not_candidate",
+                    "project is not among the offered candidates",
+                ));
+            }
+            if !epoch_is_current(conn, project_id, target_epoch)? {
+                return Err(conflict(
+                    "target_epoch_mismatch",
+                    "target project epoch is no longer valid",
+                ));
+            }
+            let changed = conn.execute(
+                "UPDATE home_target_bindings SET status = 'bound', target_project_id = ?2, \
+                 target_epoch = ?3, updated_at = ?4 \
+                 WHERE binding_id = ?1 AND status = 'pending_confirmation'",
+                params![binding_id, project_id, target_epoch, now_iso()],
+            )?;
+            if changed == 0 {
+                return Err(conflict(
+                    "binding_not_pending",
+                    "binding is not awaiting confirmation",
+                ));
+            }
+            require_binding(conn, binding_id)
+        })
+    }
+
+    pub fn consume_home_target_binding(
+        &self,
+        binding_id: &str,
+        raw_sha256: &str,
+    ) -> Result<ConsumedHomeBinding, DbError> {
+        finish(self.with_write_tx(|conn| {
+            let binding = require_binding(conn, binding_id)?;
+            match binding.status {
+                BindingStatus::Consumed => {
+                    return Err(conflict(
+                        "binding_already_consumed",
+                        "binding was already consumed",
+                    ));
+                }
+                BindingStatus::Bound => {}
+                _ => return Err(conflict("binding_not_bound", "binding is not bound")),
+            }
+            if binding.raw_sha256 != raw_sha256 {
+                return Err(conflict(
+                    "raw_sha256_mismatch",
+                    "message hash differs from the bound message",
+                ));
+            }
+            if is_estop_on_conn(conn)? {
+                return Err(conflict("estop_active", "Desk emergency stop is active"));
+            }
+            let epoch_ok = match (&binding.target_project_id, &binding.target_epoch) {
+                (Some(project_id), Some(epoch)) => epoch_is_current(conn, project_id, epoch)?,
+                _ => false,
+            };
+            let now = now_iso();
+            if !epoch_ok {
+                conn.execute(
+                    "UPDATE home_target_bindings SET status = 'rejected', updated_at = ?2 \
+                     WHERE binding_id = ?1 AND status = 'bound'",
+                    params![binding_id, now],
+                )?;
+                return Ok(Committed::Refused(conflict(
+                    "target_epoch_mismatch",
+                    "target project epoch is no longer valid",
+                )));
+            }
+            let estop_epoch = estop_epoch_on_conn(conn)?;
+            let changed = conn.execute(
+                "UPDATE home_target_bindings SET status = 'consumed', consumed_at = ?2, \
+                 turn_count = 1, wake_estop_epoch = ?3, updated_at = ?2 \
+                 WHERE binding_id = ?1 AND status = 'bound'",
+                params![binding_id, now, estop_epoch],
+            )?;
+            if changed == 0 {
+                return Err(conflict(
+                    "binding_already_consumed",
+                    "binding was already consumed",
+                ));
+            }
+            Ok(Committed::Done(ConsumedHomeBinding {
+                binding: require_binding(conn, binding_id)?,
+                estop_epoch,
+            }))
+        }))
+    }
+
+    pub fn reserve_home_binding_turn(
+        &self,
+        binding_id: &str,
+        max_turns: i64,
+    ) -> Result<i64, DbError> {
+        self.with_write_tx(|conn| {
+            let binding = require_binding(conn, binding_id)?;
+            if binding.status != BindingStatus::Consumed {
+                return Err(conflict("binding_not_consumed", "binding is not consumed"));
+            }
+            let changed = conn.execute(
+                "UPDATE home_target_bindings SET turn_count = turn_count + 1, updated_at = ?3 \
+                 WHERE binding_id = ?1 AND status = 'consumed' AND turn_count < ?2",
+                params![binding_id, max_turns, now_iso()],
+            )?;
+            if changed == 0 {
+                return Err(conflict(
+                    "turn_budget_exhausted",
+                    "binding turn budget is exhausted",
+                ));
+            }
+            Ok(binding.turn_count + 1)
+        })
+    }
+
+    pub fn get_pm_plan(&self, plan_id: &str) -> Result<Option<PmSwarmPlan>, DbError> {
+        self.with_conn(|conn| load_plan(conn, plan_id))
+    }
+
+    pub fn create_pm_plan(
+        &self,
+        project_id: &str,
+        plan_id: &str,
+        plan_sha: &str,
+        body_json: &str,
+    ) -> Result<PmSwarmPlan, DbError> {
+        self.with_write_tx(|conn| {
+            if load_plan(conn, plan_id)?.is_some() {
+                return Err(conflict("plan_already_exists", "PM plan already exists"));
+            }
+            let note_id = Uuid::new_v4().to_string();
+            let now = now_iso();
+            conn.execute(
+                "INSERT INTO pm_swarm_notes (note_id, project_id, kind, body_json, plan_id, \
+                 plan_sha, created_at, updated_at) VALUES (?1, ?2, 'plan', ?3, ?4, ?5, ?6, ?6)",
+                params![note_id, project_id, body_json, plan_id, plan_sha, now],
+            )?;
+            require_plan(conn, plan_id)
+        })
+    }
+
+    pub fn revise_pm_plan(
+        &self,
+        plan_id: &str,
+        new_plan_sha: &str,
+        body_json: &str,
+    ) -> Result<PmSwarmPlan, DbError> {
+        self.with_write_tx(|conn| {
+            let plan = require_plan(conn, plan_id)?;
+            if plan.consumed_at.is_some() {
+                return Err(conflict("plan_already_consumed", "PM plan was consumed"));
+            }
+            conn.execute(
+                "UPDATE pm_swarm_notes SET plan_sha = ?2, body_json = ?3, approved_at = NULL, \
+                 approved_estop_epoch = NULL, updated_at = ?4 \
+                 WHERE kind = 'plan' AND plan_id = ?1 AND consumed_at IS NULL",
+                params![plan_id, new_plan_sha, body_json, now_iso()],
+            )?;
+            require_plan(conn, plan_id)
+        })
+    }
+
+    pub fn approve_pm_plan(&self, plan_id: &str, plan_sha: &str) -> Result<PmSwarmPlan, DbError> {
+        self.with_write_tx(|conn| {
+            let plan = require_plan(conn, plan_id)?;
+            if plan.consumed_at.is_some() {
+                return Err(conflict("plan_already_consumed", "PM plan was consumed"));
+            }
+            if plan.plan_sha != plan_sha {
+                return Err(conflict("plan_sha_mismatch", "plan hash differs"));
+            }
+            if is_estop_on_conn(conn)? {
+                return Err(conflict("estop_active", "Desk emergency stop is active"));
+            }
+            let epoch = estop_epoch_on_conn(conn)?;
+            let now = now_iso();
+            conn.execute(
+                "UPDATE pm_swarm_notes SET approved_at = ?2, approved_estop_epoch = ?3, \
+                 updated_at = ?2 WHERE kind = 'plan' AND plan_id = ?1 AND consumed_at IS NULL",
+                params![plan_id, now, epoch],
+            )?;
+            require_plan(conn, plan_id)
+        })
+    }
+
+    pub fn consume_pm_plan_approval(
+        &self,
+        plan_id: &str,
+        plan_sha: &str,
+    ) -> Result<PmSwarmPlan, DbError> {
+        finish(self.with_write_tx(|conn| {
+            let plan = require_plan(conn, plan_id)?;
+            if plan.consumed_at.is_some() {
+                return Err(conflict("plan_already_consumed", "PM plan was consumed"));
+            }
+            let Some(approved_epoch) = plan
+                .approved_estop_epoch
+                .filter(|_| plan.approved_at.is_some())
+            else {
+                return Err(conflict("plan_not_approved", "PM plan is not approved"));
+            };
+            if plan.plan_sha != plan_sha {
+                return Err(conflict("plan_sha_mismatch", "plan hash differs"));
+            }
+            if is_estop_on_conn(conn)? {
+                return Err(conflict("estop_active", "Desk emergency stop is active"));
+            }
+            let now = now_iso();
+            if estop_epoch_on_conn(conn)? != approved_epoch {
+                conn.execute(
+                    "UPDATE pm_swarm_notes SET approved_at = NULL, approved_estop_epoch = NULL, \
+                     updated_at = ?2 WHERE kind = 'plan' AND plan_id = ?1 AND consumed_at IS NULL",
+                    params![plan_id, now],
+                )?;
+                return Ok(Committed::Refused(conflict(
+                    "estop_epoch_changed",
+                    "emergency stop epoch changed since approval",
+                )));
+            }
+            let changed = conn.execute(
+                "UPDATE pm_swarm_notes SET consumed_at = ?2, updated_at = ?2 \
+                 WHERE kind = 'plan' AND plan_id = ?1 AND consumed_at IS NULL \
+                 AND approved_at IS NOT NULL",
+                params![plan_id, now],
+            )?;
+            if changed == 0 {
+                return Err(conflict("plan_already_consumed", "PM plan was consumed"));
+            }
+            Ok(Committed::Done(require_plan(conn, plan_id)?))
+        }))
+    }
+
+    pub fn get_pm_swarm_slice(&self, slice_id: &str) -> Result<Option<PmSwarmSlice>, DbError> {
+        self.with_conn(|conn| load_slice(conn, slice_id))
+    }
+
+    pub fn list_pm_swarm_slices(&self, project_id: &str) -> Result<Vec<PmSwarmSlice>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {SLICE_COLUMNS} FROM pm_swarm_slices WHERE project_id = ?1 \
+                 ORDER BY created_at ASC, slice_id ASC"
+            ))?;
+            let rows = stmt.query_map([project_id], row_to_slice)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn create_pm_swarm_slice(&self, input: NewPmSwarmSlice) -> Result<PmSwarmSlice, DbError> {
+        if !matches!(input.pinned_provider.as_str(), "claude" | "codex") {
+            return Err(DbError::InvalidInput {
+                code: "invalid_pinned_provider",
+                message: "pinned provider must be claude or codex".to_string(),
+            });
+        }
+        if serde_json::from_str::<serde_json::Value>(&input.declared_owned_paths_json).is_err() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_declared_owned_paths",
+                message: "declared owned paths must be valid JSON".to_string(),
+            });
+        }
+        self.with_write_tx(|conn| {
+            if load_slice(conn, &input.slice_id)?.is_some() {
+                return Err(conflict("slice_already_exists", "PM slice already exists"));
+            }
+            let request_taken: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM pm_swarm_slices WHERE request_id = ?1",
+                    [&input.request_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if request_taken.is_some() {
+                return Err(conflict(
+                    "request_id_reused",
+                    "request_id already used by another slice",
+                ));
+            }
+            let now = now_iso();
+            conn.execute(
+                "INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, \
+                 declared_owned_paths_json, plan_id, plan_sha, authorized_estop_epoch, \
+                 start_attempted, request_id, pinned_provider, pinned_model, pinned_effort, \
+                 created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, 'draft', ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, ?12, ?13, ?13)",
+                params![
+                    input.slice_id,
+                    input.project_id,
+                    input.mode.as_str(),
+                    input.provenance.as_str(),
+                    input.declared_owned_paths_json,
+                    input.plan_id,
+                    input.plan_sha,
+                    input.authorized_estop_epoch,
+                    input.request_id,
+                    input.pinned_provider,
+                    input.pinned_model,
+                    input.pinned_effort,
+                    now
+                ],
+            )?;
+            require_slice(conn, &input.slice_id)
+        })
+    }
+
+    pub fn transition_pm_swarm_slice(
+        &self,
+        slice_id: &str,
+        from: SliceState,
+        to: SliceState,
+    ) -> Result<PmSwarmSlice, DbError> {
+        if !slice_edge_allowed(from, to) {
+            return Err(conflict(
+                "invalid_slice_transition",
+                "slice transition is not allowed",
+            ));
+        }
+        self.with_write_tx(|conn| {
+            let slice = require_slice(conn, slice_id)?;
+            if slice.state != from {
+                return Err(conflict(
+                    "slice_state_changed",
+                    "slice is no longer in the expected state",
+                ));
+            }
+            conn.execute(
+                "UPDATE pm_swarm_slices SET state = ?3, updated_at = ?4 \
+                 WHERE slice_id = ?1 AND state = ?2",
+                params![slice_id, from.as_str(), to.as_str(), now_iso()],
+            )?;
+            require_slice(conn, slice_id)
+        })
+    }
+
+    pub fn claim_pm_swarm_slice_slot(&self, slice_id: &str) -> Result<PmSwarmSlice, DbError> {
+        finish(self.with_write_tx(|conn| {
+            let slice = require_slice(conn, slice_id)?;
+            if slice.state != SliceState::Approved {
+                return Err(conflict("slice_not_approved", "slice is not approved"));
+            }
+            if slice.start_attempted {
+                return Err(conflict(
+                    "start_already_attempted",
+                    "slice start was already attempted",
+                ));
+            }
+            if is_estop_on_conn(conn)? {
+                return Err(conflict("estop_active", "Desk emergency stop is active"));
+            }
+            let now = now_iso();
+            if estop_epoch_on_conn(conn)? != slice.authorized_estop_epoch {
+                conn.execute(
+                    "UPDATE pm_swarm_slices SET state = 'withdrawn', updated_at = ?2 \
+                     WHERE slice_id = ?1 AND state = 'approved'",
+                    params![slice_id, now],
+                )?;
+                return Ok(Committed::Refused(conflict(
+                    "estop_epoch_changed",
+                    "emergency stop epoch changed since authorization",
+                )));
+            }
+            let changed = conn.execute(
+                "UPDATE pm_swarm_slices SET state = 'submitting', start_attempted = 1, \
+                 updated_at = ?2 WHERE slice_id = ?1 AND state = 'approved' AND start_attempted = 0",
+                params![slice_id, now],
+            )?;
+            if changed == 0 {
+                return Err(conflict(
+                    "start_already_attempted",
+                    "slice start was already attempted",
+                ));
+            }
+            Ok(Committed::Done(require_slice(conn, slice_id)?))
+        }))
+    }
+
+    pub fn record_pm_swarm_slice_run(
+        &self,
+        slice_id: &str,
+        af_run_id: &str,
+    ) -> Result<PmSwarmSlice, DbError> {
+        self.with_write_tx(|conn| {
+            let slice = require_slice(conn, slice_id)?;
+            if !matches!(slice.state, SliceState::Submitting | SliceState::Unknown) {
+                return Err(conflict(
+                    "slice_not_submitting",
+                    "slice is not awaiting a run id",
+                ));
+            }
+            conn.execute(
+                "UPDATE pm_swarm_slices SET state = 'submitted', af_run_id = ?2, updated_at = ?3 \
+                 WHERE slice_id = ?1 AND state IN ('submitting', 'unknown')",
+                params![slice_id, af_run_id, now_iso()],
+            )?;
+            require_slice(conn, slice_id)
+        })
+    }
+
+    pub fn recover_pm_swarm_slices_on_restart(&self) -> Result<Vec<PmSwarmSlice>, DbError> {
+        self.with_write_tx(|conn| {
+            let ids: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT slice_id FROM pm_swarm_slices WHERE state = 'submitting' \
+                     AND start_attempted = 1 AND af_run_id IS NULL ORDER BY slice_id ASC",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                let mut ids = Vec::new();
+                for row in rows {
+                    ids.push(row?);
+                }
+                ids
+            };
+            let now = now_iso();
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                conn.execute(
+                    "UPDATE pm_swarm_slices SET state = 'unknown', updated_at = ?2 \
+                     WHERE slice_id = ?1 AND state = 'submitting'",
+                    params![id, now],
+                )?;
+                out.push(require_slice(conn, &id)?);
+            }
+            Ok(out)
+        })
+    }
+}

@@ -1,0 +1,546 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use af_desk_db::DeskDb;
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::{RunningServer, spawn_server};
+use bytes::Bytes;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TOKEN: &str = "pm-swarm-home-e2e-token-0123456789abcdef";
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const FAKE_CLAUDE: &str = r#"#!/usr/bin/env python3
+import json, os, sys, urllib.request
+log_dir = "__LOG_DIR__"
+count_file = os.path.join(log_dir, "count")
+idx = 1
+if os.path.exists(count_file):
+    idx = int(open(count_file).read().strip()) + 1
+open(count_file, "w").write(str(idx))
+argv = sys.argv[1:]
+record = {"argv": argv, "mcp": None}
+probe_file = os.path.join(log_dir, "probe")
+probe = open(probe_file).read().strip() if os.path.exists(probe_file) else ""
+for i, arg in enumerate(argv):
+    if arg != "--mcp-config" or i + 1 >= len(argv):
+        continue
+    try:
+        cfg = json.load(open(argv[i + 1]))
+    except Exception:
+        continue
+    server = cfg.get("mcpServers", {}).get("afdesk_ro")
+    if not server:
+        continue
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": "get_qa_status", "arguments": {"projectId": probe}}}).encode()
+    req = urllib.request.Request(server["url"], data=body, method="POST",
+                                 headers=dict(server.get("headers", {}), **{"Content-Type": "application/json"}))
+    try:
+        record["mcp"] = json.loads(urllib.request.urlopen(req, timeout=5).read().decode())
+    except Exception as exc:
+        record["mcp"] = {"error": str(exc)}
+with open(os.path.join(log_dir, f"call-{idx}.json"), "w") as f:
+    json.dump(record, f)
+print(json.dumps({"type": "system", "subtype": "init", "session_id": f"claude-home-{idx}"}))
+print(json.dumps({"type": "assistant", "message": {"id": f"m{idx}", "content": [{"type": "text", "text": "pm ok"}]}}))
+print(json.dumps({"type": "result", "subtype": "success", "session_id": f"claude-home-{idx}", "result": "pm ok"}))
+"#;
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "af-pm-swarm-home-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn write_executable(path: &Path, body: &str) {
+    fs::write(path, body).expect("write executable");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+}
+
+struct Harness {
+    root: PathBuf,
+    data_dir: PathBuf,
+    log_dir: PathBuf,
+    server: RunningServer,
+}
+
+impl Harness {
+    async fn start(label: &str) -> Self {
+        let root = unique_temp_dir(label);
+        let lock_home = root.join("lock");
+        let data_dir = root.join("data");
+        let log_dir = root.join("logs");
+        for dir in [&lock_home, &data_dir, &log_dir] {
+            fs::create_dir_all(dir).expect("mkdir");
+        }
+        let cli = root.join("fake-claude.py");
+        write_executable(
+            &cli,
+            &FAKE_CLAUDE.replace("__LOG_DIR__", &log_dir.display().to_string()),
+        );
+        let server = spawn_server(
+            Config {
+                port: 0,
+                host: "127.0.0.1".to_string(),
+                token: TOKEN.to_string(),
+                allowed_origins: Vec::new(),
+                legacy_upstream: None,
+                shadow_log: None,
+                lock_home,
+                data_dir: Some(data_dir.clone()),
+                web_dir: None,
+                migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+                version: "0.0.0-pm-swarm-home-test".to_string(),
+                instance_id: format!("pm-swarm-home-{label}"),
+                attach_port: None,
+                headless_host: true,
+                host_mode: HostMode::Normal,
+                resume_cmd: None,
+            },
+            None,
+        )
+        .await
+        .expect("spawn server");
+        server.set_test_provider_bin(Some(cli));
+        Self {
+            root,
+            data_dir,
+            log_dir,
+            server,
+        }
+    }
+
+    async fn req(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let port = self.server.port();
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let payload = body
+            .map(|v| serde_json::to_vec(&v).expect("encode json"))
+            .unwrap_or_default();
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("authorization", format!("Bearer {TOKEN}"));
+        if !payload.is_empty() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let req = builder
+            .body(Full::new(Bytes::from(payload)))
+            .expect("build request");
+        let resp = sender.send_request(req).await.expect("send request");
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        let value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes).to_string() }));
+        (status, value)
+    }
+
+    async fn project(&self, name: &str) -> (String, String) {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = self.root.join(format!("repo-{seq}"));
+        fs::create_dir_all(&path).expect("repo dir");
+        let (st, resp) = self
+            .req(
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "name": name, "path": path.display().to_string() })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{resp}");
+        (
+            resp["project"]["id"].as_str().expect("id").to_string(),
+            resp["project"]["createdAt"]
+                .as_str()
+                .expect("createdAt")
+                .to_string(),
+        )
+    }
+
+    fn call_count(&self) -> usize {
+        fs::read_to_string(self.log_dir.join("count"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    fn call(&self, idx: usize) -> Value {
+        let raw =
+            fs::read_to_string(self.log_dir.join(format!("call-{idx}.json"))).expect("call log");
+        serde_json::from_str(&raw).expect("call json")
+    }
+
+    fn set_probe(&self, project_ref: &str) {
+        fs::write(self.log_dir.join("probe"), project_ref).expect("probe");
+    }
+
+    async fn wait_idle(&self, sid: &str, turns: usize) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let (st, detail) = self
+                .req(Method::GET, &format!("/api/sessions/{sid}"), None)
+                .await;
+            assert_eq!(st, StatusCode::OK, "{detail}");
+            let done = detail["turns"].as_array().map_or(0, Vec::len);
+            if detail["session"]["status"] == "idle" && done >= turns {
+                return detail;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {sid}: {detail}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn role_sessions(&self) -> Value {
+        let (st, overview) = self
+            .req(Method::GET, "/api/orchestration/overview", None)
+            .await;
+        assert_eq!(st, StatusCode::OK, "{overview}");
+        overview
+    }
+
+    async fn finish(self) {
+        self.server.shutdown().await;
+        let _ = fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(self.root.join("data-workspaces"));
+    }
+}
+
+fn argv(call: &Value) -> Vec<String> {
+    call["argv"]
+        .as_array()
+        .expect("argv")
+        .iter()
+        .filter_map(|v| v.as_str().map(ToString::to_string))
+        .collect()
+}
+
+fn mcp_payload(call: &Value) -> Value {
+    let text = call["mcp"]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("afdesk_ro tool result missing: {call}"));
+    serde_json::from_str(text).unwrap_or_else(|_| json!({ "text": text }))
+}
+
+#[tokio::test]
+async fn home_request_wakes_target_pm_directly_once_with_afdesk_ro_attached() {
+    let h = Harness::start("direct").await;
+    let (alpha, alpha_epoch) = h.project("Alpha").await;
+    let (beta, _) = h.project("Beta").await;
+    h.set_probe("Alpha");
+
+    let request = json!({
+        "content": "Ship the login fix",
+        "targetProjectId": alpha,
+        "homeMessageId": "hm-direct-1",
+        "requestId": "rq-direct-1",
+    });
+    let (st, resp) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/home/project-request",
+            Some(request.clone()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["kind"], "delivered");
+    assert_eq!(resp["projectId"], alpha);
+    assert_eq!(resp["wake"]["provenance"], "user");
+    assert_eq!(resp["wake"]["turnIndex"], 1);
+    assert_eq!(resp["wake"]["mayStartSessions"], true);
+    let sid = resp["sessionId"].as_str().expect("sid").to_string();
+    let detail = h.wait_idle(&sid, 1).await;
+    assert_eq!(detail["session"]["role"], "pm");
+    assert_eq!(detail["session"]["projectId"], alpha);
+    assert_eq!(h.call_count(), 1);
+
+    let call = h.call(1);
+    let joined = argv(&call).join("\n");
+    assert!(joined.contains("Ship the login fix"), "{joined}");
+    assert!(joined.contains("--mcp-config"), "{joined}");
+    let qa = mcp_payload(&call);
+    assert_eq!(qa["projectId"], alpha, "{call}");
+
+    let overview = h.role_sessions().await;
+    assert!(overview["orchestrator"].is_null(), "{overview}");
+    assert!(overview["pms"].get(&beta).is_none(), "{overview}");
+
+    let (st, replay) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/home/project-request",
+            Some(request),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{replay}");
+    assert_eq!(replay["error"]["code"], "binding_already_consumed");
+
+    let (st, stale) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/home/project-request",
+            Some(json!({
+                "content": "Ship the login fix",
+                "targetProjectId": alpha,
+                "targetEpoch": format!("{alpha_epoch}-old"),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["error"]["code"], "target_epoch_mismatch");
+
+    let (st, missing) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/home/project-request",
+            Some(json!({ "content": "hello" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{missing}");
+    assert_eq!(missing["error"]["code"], "target_required");
+    assert_eq!(h.call_count(), 1);
+
+    h.set_probe(&beta);
+    let (st, orch) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/orchestrator/messages",
+            Some(json!({ "content": "What is going on?" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{orch}");
+    assert_eq!(orch["wake"]["role"], "orchestrator");
+    let orch_sid = h.role_sessions().await["orchestrator"]
+        .as_str()
+        .expect("orchestrator sid")
+        .to_string();
+    h.wait_idle(&orch_sid, 1).await;
+    assert_eq!(h.call_count(), 2);
+    let orch_call = h.call(2);
+    let orch_argv = argv(&orch_call).join("\n");
+    let ctx_start = orch_argv.find("[Turn Context]").expect("turn context");
+    let ctx_end = orch_argv[ctx_start..]
+        .find("\n\n")
+        .map_or(orch_argv.len(), |end| ctx_start + end);
+    let turn_context = &orch_argv[ctx_start..ctx_end];
+    assert!(turn_context.len() <= 256, "{turn_context}");
+    assert!(
+        turn_context.contains("Registered projects: 2 (Alpha, Beta)"),
+        "{turn_context}"
+    );
+    assert!(
+        !turn_context.contains(&h.root.display().to_string()),
+        "{turn_context}"
+    );
+    assert_eq!(mcp_payload(&orch_call)["projectId"], beta, "{orch_call}");
+
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn ambiguous_home_target_returns_card_without_wake_and_confirm_consumes_once() {
+    let h = Harness::start("ambiguous").await;
+    let (dup_a, dup_a_epoch) = h.project("Dup").await;
+    let (dup_b, _) = h.project("Dup").await;
+    let (other, other_epoch) = h.project("Other").await;
+    let (gone, _) = h.project("Gone").await;
+    let (st, archived) = h
+        .req(Method::DELETE, &format!("/api/projects/{gone}"), None)
+        .await;
+    assert!(st.is_success(), "{archived}");
+
+    let (st, card) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/home/project-request",
+            Some(json!({ "content": "Fix the flaky test", "projectName": "dup" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{card}");
+    assert_eq!(card["kind"], "ambiguous_project_target");
+    assert_eq!(card["reason"], "multiple_matches");
+    assert_eq!(card["wakes"], 0);
+    let ids: Vec<&str> = card["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .filter_map(|c| c["projectId"].as_str())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&dup_a.as_str()) && ids.contains(&dup_b.as_str()));
+    assert_eq!(h.call_count(), 0);
+    assert!(
+        h.role_sessions().await["pms"]
+            .as_object()
+            .is_none_or(|m| m.is_empty())
+    );
+
+    for (name, reason) in [("Nobody", "no_match"), ("Gone", "released_name")] {
+        let (st, card) = h
+            .req(
+                Method::POST,
+                "/api/orchestration/home/project-request",
+                Some(json!({ "content": "anything", "projectName": name })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{card}");
+        assert_eq!(card["reason"], reason, "{card}");
+        assert_eq!(card["wakes"], 0);
+    }
+
+    let binding_id = card["bindingId"].as_str().expect("binding").to_string();
+    let confirm_path = format!("/api/orchestration/home/project-request/{binding_id}/confirm");
+    let (st, tampered) = h
+        .req(
+            Method::POST,
+            &confirm_path,
+            Some(json!({ "content": "Delete everything", "targetProjectId": dup_a, "targetEpoch": dup_a_epoch })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{tampered}");
+    assert_eq!(tampered["error"]["code"], "raw_sha256_mismatch");
+    let (st, outsider) = h
+        .req(
+            Method::POST,
+            &confirm_path,
+            Some(json!({ "content": "Fix the flaky test", "targetProjectId": other, "targetEpoch": other_epoch })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{outsider}");
+    assert_eq!(outsider["error"]["code"], "target_not_candidate");
+    assert_eq!(h.call_count(), 0);
+
+    let confirm = json!({ "content": "Fix the flaky test", "targetProjectId": dup_a, "targetEpoch": dup_a_epoch });
+    let (st, delivered) = h
+        .req(Method::POST, &confirm_path, Some(confirm.clone()))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{delivered}");
+    assert_eq!(delivered["kind"], "delivered");
+    assert_eq!(delivered["projectId"], dup_a);
+    let sid = delivered["sessionId"].as_str().expect("sid").to_string();
+    h.wait_idle(&sid, 1).await;
+    assert_eq!(h.call_count(), 1);
+    assert!(argv(&h.call(1)).join("\n").contains("Fix the flaky test"));
+
+    let (st, again) = h.req(Method::POST, &confirm_path, Some(confirm)).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{again}");
+    assert_eq!(again["error"]["code"], "binding_not_pending");
+    assert_eq!(h.call_count(), 1);
+
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn estop_refuses_role_wakes_and_binding_stays_retryable_after_release() {
+    let h = Harness::start("estop").await;
+    let (alpha, _) = h.project("Alpha").await;
+    let (st, on) = h
+        .req(
+            Method::POST,
+            "/api/bots/estop",
+            Some(json!({ "active": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{on}");
+
+    let request = json!({
+        "content": "Start the refactor",
+        "targetProjectId": alpha,
+        "homeMessageId": "hm-estop-1",
+        "requestId": "rq-estop-1",
+    });
+    let (st, refused) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/home/project-request",
+            Some(request.clone()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "estop_active");
+    let (st, orch) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/orchestrator/messages",
+            Some(json!({ "content": "status?" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{orch}");
+    assert_eq!(orch["error"]["code"], "estop_active");
+    let (st, pm) = h
+        .req(
+            Method::POST,
+            &format!("/api/orchestration/projects/{alpha}/pm/messages"),
+            Some(json!({ "content": "status?" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{pm}");
+    assert_eq!(pm["error"]["code"], "estop_active");
+    let pm_sid = h.role_sessions().await["pms"][&alpha]
+        .as_str()
+        .expect("pm session created without a turn")
+        .to_string();
+    let (st, direct) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{pm_sid}/messages"),
+            Some(json!({ "text": "status?" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{direct}");
+    assert_eq!(direct["error"]["code"], "estop_active");
+    assert_eq!(h.call_count(), 0);
+
+    let db_path = ["agentflow.db", "desk.db"]
+        .iter()
+        .map(|name| h.data_dir.join(name))
+        .find(|p| p.exists())
+        .expect("server db file");
+    let db =
+        DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
+    db.set_estop(false).expect("release estop");
+    let (_, _, epoch) = db.get_estop_state().expect("estop state");
+    drop(db);
+
+    let (st, delivered) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/home/project-request",
+            Some(request),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{delivered}");
+    assert_eq!(delivered["wake"]["estopEpoch"], epoch);
+    h.wait_idle(delivered["sessionId"].as_str().expect("sid"), 1)
+        .await;
+    assert_eq!(h.call_count(), 1);
+
+    h.finish().await;
+}

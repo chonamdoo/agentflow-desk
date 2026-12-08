@@ -2,6 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use af_desk_db::pm_swarm::{HomeTargetBinding, NewHomeTargetBinding};
+use af_desk_db::write::new_uuid;
 use af_desk_db::write_sessions::normalize_session_provider_id;
 use af_desk_db::{
     DbError, DeskDb, SessionRecord, is_provider_disabled, read_disabled_providers,
@@ -23,6 +25,14 @@ use crate::chat_attachments::{
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::attach_inbox::{
     AF_INBOX_READ_ONLY_CODE, af_inbox_read_only_message, is_af_inbox_id, split_af_inbox_ids,
+};
+use crate::orchestration::home_binding::{
+    TargetCandidate, TargetResolution, ambiguous_target_card, message_text, raw_message_sha256,
+    resolve_named_target,
+};
+use crate::orchestration::role_wake::{
+    RoleTarget, RoleWakePort, WakeGrant, WakeOrigin, WakeProvenance, WakeRequest,
+    authorize_role_wake, wake_role,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
@@ -146,6 +156,30 @@ async fn dispatch_session_turn_action(
     action: String,
     raw_body: Value,
 ) -> Result<Value, SessionTurnDispatchError> {
+    dispatch_session_turn_action_inner(ctx, sid, action, raw_body, false).await
+}
+
+async fn dispatch_granted_role_turn(
+    ctx: &Batch3Context<'_>,
+    sid: String,
+    grant: &WakeGrant,
+    body: Value,
+) -> Result<Value, SessionTurnDispatchError> {
+    let mut val =
+        dispatch_session_turn_action_inner(ctx, sid, "messages".to_string(), body, true).await?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("wake".to_string(), grant.to_json());
+    }
+    Ok(val)
+}
+
+async fn dispatch_session_turn_action_inner(
+    ctx: &Batch3Context<'_>,
+    sid: String,
+    action: String,
+    raw_body: Value,
+    role_wake_granted: bool,
+) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let selection = if action == "messages" {
         ctx.chat_model_selection(&raw_body).await?
@@ -156,8 +190,15 @@ async fn dispatch_session_turn_action(
         let sid_check = sid.clone();
         let sel_provider = selection.as_ref().map(|s| s.provider.clone());
         let data_dir_check = ctx.data_dir.to_path_buf();
+        let gate_role_wake = !role_wake_granted && matches!(action.as_str(), "messages" | "steer");
         let blocked = run_db(ctx.db, move |db| {
             let session = db.get_session(&sid_check)?;
+            if gate_role_wake
+                && let Some(target) =
+                    RoleTarget::from_session(&session.role, session.project_id.as_deref())
+            {
+                authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct)?;
+            }
             Ok(session_violates_agy_read_only(
                 db,
                 &data_dir_check,
@@ -398,6 +439,286 @@ fn ensure_role_session_with_enabled_provider(
         return Err(agy_ro_conflict_err());
     }
     db.ensure_role_session_with_archived(role, project_id, force_new, &resolved)
+}
+
+struct RouteRoleWakePort<'a, 'b> {
+    ctx: &'a Batch3Context<'b>,
+}
+
+impl RoleWakePort for RouteRoleWakePort<'_, '_> {
+    type Error = SessionTurnDispatchError;
+
+    fn ensure_role_session(
+        &self,
+        target: &RoleTarget,
+    ) -> impl Future<Output = Result<String, Self::Error>> + Send {
+        let db = self.ctx.db;
+        let data_dir = self.ctx.data_dir.to_path_buf();
+        let role = target.role();
+        let project_id = target.project_id().map(str::to_string);
+        async move {
+            let (session, _, _) = run_db(db, move |db| {
+                ensure_role_session_with_enabled_provider(
+                    db,
+                    &data_dir,
+                    role,
+                    project_id.as_deref(),
+                    false,
+                    &json!({}),
+                    true,
+                )
+            })
+            .await?;
+            Ok(session.id)
+        }
+    }
+
+    fn deliver_wake(
+        &self,
+        session_id: String,
+        grant: &WakeGrant,
+        body: Value,
+    ) -> impl Future<Output = Result<Value, Self::Error>> + Send {
+        let ctx = self.ctx;
+        let grant = grant.clone();
+        async move { dispatch_granted_role_turn(ctx, session_id, &grant, body).await }
+    }
+}
+
+fn user_wake(target: RoleTarget, body: Value) -> WakeRequest {
+    WakeRequest {
+        target,
+        provenance: WakeProvenance::User,
+        binding_id: None,
+        raw_sha256: None,
+        shared_turn: false,
+        body,
+    }
+}
+
+async fn wake_response(
+    ctx: &Batch3Context<'_>,
+    b1: &crate::routes_batch1::Batch1Context<'_>,
+    request: WakeRequest,
+) -> Response<Full<Bytes>> {
+    match wake_role(&RouteRoleWakePort { ctx }, ctx.db, request).await {
+        Ok(outcome) => json_response_opts(
+            StatusCode::OK,
+            &outcome.delivery,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(err) => session_turn_error_response(ctx, err, b1),
+    }
+}
+
+const HOME_ROUTING_KEYS: [&str; 4] = [
+    "targetProjectId",
+    "targetEpoch",
+    "projectName",
+    "homeMessageId",
+];
+
+fn body_str<'v>(body: &'v Value, key: &str) -> Option<&'v str> {
+    body.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn forwarded_home_body(body: &Value) -> Value {
+    let mut out = body.clone();
+    if let Some(obj) = out.as_object_mut() {
+        for key in HOME_ROUTING_KEYS {
+            obj.remove(key);
+        }
+    }
+    out
+}
+
+fn resolve_target_epoch(
+    db: &DeskDb,
+    project_id: &str,
+    supplied: Option<String>,
+) -> Result<String, DbError> {
+    if let Some(epoch) = supplied {
+        return Ok(epoch);
+    }
+    db.project_target_epoch(project_id)?
+        .ok_or_else(|| DbError::NotFound {
+            code: "project_not_found",
+            message: "Target project is not registered or has been released.".to_string(),
+        })
+}
+
+enum HomeRequestPlan {
+    Deliver(Box<HomeTargetBinding>, String),
+    Card(Value),
+}
+
+async fn handle_home_project_request(
+    ctx: &Batch3Context<'_>,
+    b1: &crate::routes_batch1::Batch1Context<'_>,
+) -> Response<Full<Bytes>> {
+    let body = match ctx.parse_json_or_empty() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let Some(text) = message_text(&body) else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Message content is required",
+        );
+    };
+    let raw_sha256 = raw_message_sha256(text);
+    let target_project_id = body_str(&body, "targetProjectId").map(str::to_string);
+    let project_name = body_str(&body, "projectName").map(str::to_string);
+    if target_project_id.is_none() && project_name.is_none() {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "target_required",
+            "targetProjectId or projectName is required",
+        );
+    }
+    let target_epoch = body_str(&body, "targetEpoch").map(str::to_string);
+    let home_message_id = body_str(&body, "homeMessageId").map_or_else(new_uuid, str::to_string);
+    let request_id = body_str(&body, "requestId").map_or_else(new_uuid, str::to_string);
+    let sha = raw_sha256.clone();
+    let planned = run_db(ctx.db, move |db| {
+        let resolution = match target_project_id {
+            Some(project_id) => {
+                let epoch = resolve_target_epoch(db, &project_id, target_epoch)?;
+                TargetResolution::Exact(TargetCandidate {
+                    project_id,
+                    name: String::new(),
+                    target_epoch: epoch,
+                })
+            }
+            None => resolve_named_target(db, project_name.as_deref().unwrap_or_default())?,
+        };
+        match resolution {
+            TargetResolution::Exact(target) => {
+                let project_id = target.project_id.clone();
+                db.create_home_target_binding(NewHomeTargetBinding {
+                    home_message_id,
+                    request_id,
+                    raw_sha256: sha,
+                    target: Some((target.project_id, target.target_epoch)),
+                    candidates: Vec::new(),
+                })
+                .map(|binding| HomeRequestPlan::Deliver(Box::new(binding), project_id))
+            }
+            TargetResolution::Ambiguous { reason, candidates } => {
+                let binding = db.create_home_target_binding(NewHomeTargetBinding {
+                    home_message_id,
+                    request_id,
+                    raw_sha256: sha,
+                    target: None,
+                    candidates: candidates.iter().map(|c| c.project_id.clone()).collect(),
+                })?;
+                Ok(HomeRequestPlan::Card(ambiguous_target_card(
+                    &binding,
+                    reason,
+                    &candidates,
+                )))
+            }
+        }
+    })
+    .await;
+    match planned {
+        Ok(HomeRequestPlan::Deliver(binding, project_id)) => {
+            let body = forwarded_home_body(&body);
+            deliver_home_binding(ctx, b1, *binding, project_id, raw_sha256, body).await
+        }
+        Ok(HomeRequestPlan::Card(card)) => {
+            json_response_opts(StatusCode::OK, &card, ctx.csp_host, ctx.skip_csp)
+        }
+        Err(err) => db_error_response(err, b1),
+    }
+}
+
+async fn handle_home_project_confirm(
+    ctx: &Batch3Context<'_>,
+    b1: &crate::routes_batch1::Batch1Context<'_>,
+    binding_id: String,
+) -> Response<Full<Bytes>> {
+    let body = match ctx.parse_json_or_empty() {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let Some(text) = message_text(&body) else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Message content is required",
+        );
+    };
+    let raw_sha256 = raw_message_sha256(text);
+    let Some(project_id) = body_str(&body, "targetProjectId").map(str::to_string) else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "target_required",
+            "targetProjectId is required",
+        );
+    };
+    let target_epoch = body_str(&body, "targetEpoch").map(str::to_string);
+    let target_id = project_id.clone();
+    let sha = raw_sha256.clone();
+    let confirmed = run_db(ctx.db, move |db| {
+        let pending = db.get_home_target_binding(&binding_id)?;
+        if pending.is_some_and(|binding| binding.raw_sha256 != sha) {
+            return Err(DbError::Conflict {
+                code: "raw_sha256_mismatch",
+                message: "Confirmation text differs from the original home message.".to_string(),
+            });
+        }
+        let epoch = resolve_target_epoch(db, &project_id, target_epoch)?;
+        db.confirm_home_target_binding(&binding_id, &project_id, &epoch)
+    })
+    .await;
+    match confirmed {
+        Ok(binding) => {
+            let body = forwarded_home_body(&body);
+            deliver_home_binding(ctx, b1, binding, target_id, raw_sha256, body).await
+        }
+        Err(err) => db_error_response(err, b1),
+    }
+}
+
+async fn deliver_home_binding(
+    ctx: &Batch3Context<'_>,
+    b1: &crate::routes_batch1::Batch1Context<'_>,
+    binding: HomeTargetBinding,
+    project_id: String,
+    raw_sha256: String,
+    body: Value,
+) -> Response<Full<Bytes>> {
+    let request = WakeRequest {
+        target: RoleTarget::Pm(project_id),
+        provenance: WakeProvenance::User,
+        binding_id: Some(binding.binding_id.clone()),
+        raw_sha256: Some(raw_sha256),
+        shared_turn: false,
+        body,
+    };
+    match wake_role(&RouteRoleWakePort { ctx }, ctx.db, request).await {
+        Ok(outcome) => json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "kind": "delivered",
+                "bindingId": binding.binding_id,
+                "homeMessageId": binding.home_message_id,
+                "projectId": outcome.grant.target.project_id(),
+                "sessionId": outcome.session_id,
+                "wake": outcome.grant.to_json(),
+                "turn": outcome.delivery,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(err) => session_turn_error_response(ctx, err, b1),
+    }
 }
 
 pub async fn handle(
@@ -1794,44 +2115,23 @@ async fn handle_orchestration(
             Err(err) => db_error_response(err, &b1),
         });
     }
-    if *method == Method::POST && matches!(sub, "/orchestrator/messages" | "/home/project-request")
-    {
+    if *method == Method::POST && sub == "/orchestrator/messages" {
         let body = match ctx.parse_json_or_empty() {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let data_dir = ctx.data_dir.to_path_buf();
-        let ensured = run_db(ctx.db, move |db| {
-            ensure_role_session_with_enabled_provider(
-                db,
-                &data_dir,
-                "orchestrator",
-                None,
-                false,
-                &json!({}),
-                true,
-            )
-        })
-        .await;
-        let session = match ensured {
-            Ok((session, _, _)) => session,
-            Err(DbError::Conflict { code, .. })
-                if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
-            {
-                return Some(crate::providers::agy_read_only_unavailable_response(
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
-            Err(err) => return Some(db_error_response(err, &b1)),
-        };
-        return Some(
-            match dispatch_session_turn_action(ctx, session.id, "messages".to_string(), body).await
-            {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                Err(err) => session_turn_error_response(ctx, err, &b1),
-            },
-        );
+        return Some(wake_response(ctx, &b1, user_wake(RoleTarget::Orchestrator, body)).await);
+    }
+    if *method == Method::POST && sub == "/home/project-request" {
+        return Some(handle_home_project_request(ctx, &b1).await);
+    }
+    if *method == Method::POST
+        && let Some(binding_id) = sub
+            .strip_prefix("/home/project-request/")
+            .and_then(|rest| rest.strip_suffix("/confirm"))
+            .filter(|id| !id.is_empty() && !id.contains('/'))
+    {
+        return Some(handle_home_project_confirm(ctx, &b1, binding_id.to_string()).await);
     }
     if let Some(rest) = sub.strip_prefix("/projects/")
         && let Some((pid, tail)) = rest.split_once('/')
@@ -1911,38 +2211,8 @@ async fn handle_orchestration(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let data_dir = ctx.data_dir.to_path_buf();
-            let ensured = run_db(ctx.db, move |db| {
-                ensure_role_session_with_enabled_provider(
-                    db,
-                    &data_dir,
-                    "pm",
-                    Some(&project_id),
-                    false,
-                    &json!({}),
-                    true,
-                )
-            })
-            .await;
-            let session = match ensured {
-                Ok((session, _, _)) => session,
-                Err(DbError::Conflict { code, .. })
-                    if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
-                {
-                    return Some(crate::providers::agy_read_only_unavailable_response(
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
-                Err(err) => return Some(db_error_response(err, &b1)),
-            };
             return Some(
-                match dispatch_session_turn_action(ctx, session.id, "messages".to_string(), body)
-                    .await
-                {
-                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                    Err(err) => session_turn_error_response(ctx, err, &b1),
-                },
+                wake_response(ctx, &b1, user_wake(RoleTarget::Pm(project_id), body)).await,
             );
         }
     }

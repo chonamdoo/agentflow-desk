@@ -186,6 +186,138 @@ fn extract_matched_af_run_id(
     None
 }
 
+fn latest_project_qa_outcome(
+    conn: &Connection,
+    project_id: &str,
+    mut stats: ScopedQaQueryStats,
+) -> Result<ScopedProjectQaOutcome, DbError> {
+    let req_row: Option<LatestQaRequestRow> = conn
+        .query_row(
+            "SELECT request_id, commit_sha, suite_id, suite_version, required_platforms_json, \
+             state, approved_at, updated_at \
+             FROM qa_requests \
+             WHERE project_id = ?1 \
+             ORDER BY created_at DESC, rowid DESC \
+             LIMIT 1",
+            [project_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((
+        request_id,
+        commit_sha,
+        suite_id,
+        suite_version,
+        required_platforms_json,
+        state_raw,
+        approved_at,
+        updated_at_raw,
+    )) = req_row
+    else {
+        return Ok(ScopedProjectQaOutcome {
+            access: ProjectQaReadAccess::Allowed,
+            brief: None,
+            stats,
+        });
+    };
+
+    let Some(request_state) = QaRequestState::parse(&state_raw) else {
+        return Err(DbError::Conflict {
+            code: "invalid_qa_request_state",
+            message: format!("Unknown QA request state '{state_raw}'"),
+        });
+    };
+
+    stats.attempts_queries = 1;
+    let attempts = load_qa_attempts_for_request(conn, &request_id)?;
+    let summary = build_qa_request_summary(&QaRequestInput {
+        request_id,
+        commit_sha,
+        suite_id,
+        suite_version,
+        required_platforms: parse_required_platforms(&required_platforms_json),
+        request_state,
+        execution_approved: approved_at.as_deref().is_some_and(|s| !s.trim().is_empty()),
+        attempts,
+    });
+    let qa_all_required_pass = matches!(summary.overall.verdict, QaOverallVerdict::Pass)
+        && !summary.platforms.is_empty()
+        && summary.platforms.iter().all(|p| {
+            p.state == QaAttemptState::Reported
+                && p.verdict == Some(QaVerdict::Pass)
+                && p.integrity == QaIntegrity::Ok
+        });
+
+    Ok(ScopedProjectQaOutcome {
+        access: ProjectQaReadAccess::Allowed,
+        brief: Some(ScopedProjectQaBrief {
+            summary,
+            updated_at: parse_optional_non_empty(updated_at_raw),
+            qa_all_required_pass,
+        }),
+        stats,
+    })
+}
+
+fn open_inbox_items(
+    conn: &Connection,
+    project_id: &str,
+    limit: usize,
+) -> Result<Vec<ScopedOpenInboxItem>, DbError> {
+    let cap = limit.clamp(MIN_OPEN_INBOX_LIMIT, MAX_OPEN_INBOX_LIMIT) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, status, priority, notify, title, request_id, session_id, updated_at \
+         FROM inbox_items \
+         WHERE status = 'open' AND project_id = ?1 \
+         ORDER BY updated_at DESC, id DESC \
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![project_id, cap], |r| {
+        Ok(ScopedOpenInboxItem {
+            id: r.get(0)?,
+            kind: r.get(1)?,
+            status: r.get(2)?,
+            priority: r.get(3)?,
+            notify: r.get(4)?,
+            title: r.get(5)?,
+            request_id: r.get(6)?,
+            session_id: r.get(7)?,
+            updated_at: r.get(8)?,
+        })
+    })?;
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(row?);
+    }
+    Ok(items)
+}
+
+fn active_project_if_allowed(
+    conn: &Connection,
+    allowed: &BTreeSet<String>,
+    project_id: &str,
+) -> Result<Option<ProjectRecord>, DbError> {
+    if !allowed.contains(project_id) {
+        return Ok(None);
+    }
+    let sql = format!("{PROJECT_SELECT} WHERE id = ?1 AND archived_at IS NULL LIMIT 1");
+    conn.query_row(&sql, [project_id], row_to_project)
+        .optional()
+        .map_err(DbError::from)
+}
+
 impl DeskDb {
     /// Returns the active registered project only when `bot_id` holds `project.read` scope for `project_id`.
     pub fn check_bot_project_readable(
@@ -195,14 +327,17 @@ impl DeskDb {
     ) -> Result<Option<ProjectRecord>, DbError> {
         self.with_conn(|conn| {
             let readable = resolve_bot_project_readable_ids(conn, bot_id)?;
-            if !readable.contains(project_id) {
-                return Ok(None);
-            }
-            let sql = format!("{PROJECT_SELECT} WHERE id = ?1 AND archived_at IS NULL LIMIT 1");
-            conn.query_row(&sql, [project_id], row_to_project)
-                .optional()
-                .map_err(DbError::from)
+            active_project_if_allowed(conn, &readable, project_id)
         })
+    }
+
+    /// Returns the active registered project only when `project_id` is in the role-granted `allowed` set.
+    pub fn check_role_project_readable(
+        &self,
+        allowed: &BTreeSet<String>,
+        project_id: &str,
+    ) -> Result<Option<ProjectRecord>, DbError> {
+        self.with_conn(|conn| active_project_if_allowed(conn, allowed, project_id))
     }
 
     /// Reads the latest scoped QA request summary for `project_id` without lease sweeps or `qa_artifacts` queries.
@@ -213,7 +348,7 @@ impl DeskDb {
     ) -> Result<ScopedProjectQaOutcome, DbError> {
         self.with_conn(|conn| {
             let readable = resolve_bot_qa_readable_project_ids(conn, bot_id)?;
-            let mut stats = ScopedQaQueryStats::default();
+            let stats = ScopedQaQueryStats::default();
             if !readable.contains(project_id) {
                 return Ok(ScopedProjectQaOutcome {
                     access: ProjectQaReadAccess::Forbidden,
@@ -221,85 +356,17 @@ impl DeskDb {
                     stats,
                 });
             }
+            latest_project_qa_outcome(conn, project_id, stats)
+        })
+    }
 
-            let req_row: Option<LatestQaRequestRow> = conn
-                .query_row(
-                    "SELECT request_id, commit_sha, suite_id, suite_version, required_platforms_json, \
-                     state, approved_at, updated_at \
-                     FROM qa_requests \
-                     WHERE project_id = ?1 \
-                     ORDER BY created_at DESC, rowid DESC \
-                     LIMIT 1",
-                    [project_id],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                            r.get(7)?,
-                        ))
-                    },
-                )
-                .optional()?;
-
-            let Some((
-                request_id,
-                commit_sha,
-                suite_id,
-                suite_version,
-                required_platforms_json,
-                state_raw,
-                approved_at,
-                updated_at_raw,
-            )) = req_row
-            else {
-                return Ok(ScopedProjectQaOutcome {
-                    access: ProjectQaReadAccess::Allowed,
-                    brief: None,
-                    stats,
-                });
-            };
-
-            let Some(request_state) = QaRequestState::parse(&state_raw) else {
-                return Err(DbError::Conflict {
-                    code: "invalid_qa_request_state",
-                    message: format!("Unknown QA request state '{state_raw}'"),
-                });
-            };
-
-            stats.attempts_queries = 1;
-            let attempts = load_qa_attempts_for_request(conn, &request_id)?;
-            let summary = build_qa_request_summary(&QaRequestInput {
-                request_id,
-                commit_sha,
-                suite_id,
-                suite_version,
-                required_platforms: parse_required_platforms(&required_platforms_json),
-                request_state,
-                execution_approved: approved_at.as_deref().is_some_and(|s| !s.trim().is_empty()),
-                attempts,
-            });
-            let qa_all_required_pass = matches!(summary.overall.verdict, QaOverallVerdict::Pass)
-                && !summary.platforms.is_empty()
-                && summary.platforms.iter().all(|p| {
-                    p.state == QaAttemptState::Reported
-                        && p.verdict == Some(QaVerdict::Pass)
-                        && p.integrity == QaIntegrity::Ok
-                });
-
-            Ok(ScopedProjectQaOutcome {
-                access: ProjectQaReadAccess::Allowed,
-                brief: Some(ScopedProjectQaBrief {
-                    summary,
-                    updated_at: parse_optional_non_empty(updated_at_raw),
-                    qa_all_required_pass,
-                }),
-                stats,
-            })
+    /// Reads the latest QA request summary for `project_id` for an already-authorized role caller.
+    pub fn get_latest_project_qa_brief(
+        &self,
+        project_id: &str,
+    ) -> Result<ScopedProjectQaOutcome, DbError> {
+        self.with_conn(|conn| {
+            latest_project_qa_outcome(conn, project_id, ScopedQaQueryStats::default())
         })
     }
 
@@ -310,38 +377,22 @@ impl DeskDb {
         project_id: &str,
         limit: usize,
     ) -> Result<Option<Vec<ScopedOpenInboxItem>>, DbError> {
-        let cap = limit.clamp(MIN_OPEN_INBOX_LIMIT, MAX_OPEN_INBOX_LIMIT) as i64;
         self.with_conn(|conn| {
             let readable = resolve_bot_project_readable_ids(conn, bot_id)?;
             if !readable.contains(project_id) {
                 return Ok(None);
             }
-            let mut stmt = conn.prepare(
-                "SELECT id, kind, status, priority, notify, title, request_id, session_id, updated_at \
-                 FROM inbox_items \
-                 WHERE status = 'open' AND project_id = ?1 \
-                 ORDER BY updated_at DESC, id DESC \
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![project_id, cap], |r| {
-                Ok(ScopedOpenInboxItem {
-                    id: r.get(0)?,
-                    kind: r.get(1)?,
-                    status: r.get(2)?,
-                    priority: r.get(3)?,
-                    notify: r.get(4)?,
-                    title: r.get(5)?,
-                    request_id: r.get(6)?,
-                    session_id: r.get(7)?,
-                    updated_at: r.get(8)?,
-                })
-            })?;
-            let mut items = Vec::new();
-            for row in rows {
-                items.push(row?);
-            }
-            Ok(Some(items))
+            open_inbox_items(conn, project_id, limit).map(Some)
         })
+    }
+
+    /// Lists open inbox items for `project_id` for an already-authorized role caller.
+    pub fn list_project_open_inbox_items(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ScopedOpenInboxItem>, DbError> {
+        self.with_conn(|conn| open_inbox_items(conn, project_id, limit))
     }
 
     /// Reads sealed `af_run` deliverable receipts scoped to `project_id` matching `af_run_ids` from `bot_deliverables` in pure read-only mode.
