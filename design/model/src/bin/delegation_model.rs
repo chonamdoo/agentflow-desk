@@ -12,29 +12,30 @@ const RID: usize = 5;
 const RS: usize = 6;
 const SRV: usize = 7;
 const ES: usize = 8;
-const EPOCH: usize = 9;
-const EPC: usize = 10;
-const HID: usize = 11;
-const AFS: usize = 12;
-const AFN: usize = 13;
-const RRUN: usize = 14;
-const KNOWN: usize = 15;
-const BD: usize = 16;
-const RD: usize = 17;
-const TP: usize = 18;
-const OV: usize = 19;
-const OC: usize = 20;
-const RH: usize = 21;
-const DS: usize = 22;
-const FRSN: usize = 23;
-const ABT: usize = 24;
-const ESB: usize = 25;
-const EPB: usize = 26;
-const HSB: usize = 27;
-const PEB: usize = 28;
-const TCHG: usize = 29;
+const EPG: usize = 9;
+const HID: usize = 10;
+const AFS: usize = 11;
+const AFN: usize = 12;
+const RRUN: usize = 13;
+const KNOWN: usize = 14;
+const BD: usize = 15;
+const RD: usize = 16;
+const TP: usize = 17;
+const OV: usize = 18;
+const OC: usize = 19;
+const RH: usize = 20;
+const DS: usize = 21;
+const FRSN: usize = 22;
+const ABT: usize = 23;
+const SA: usize = 24;
+const RTRY: usize = 25;
+const ESB: usize = 26;
+const EPB: usize = 27;
+const HSB: usize = 28;
+const PEB: usize = 29;
+const TCHG: usize = 30;
 
-const N: usize = 30;
+const N: usize = 31;
 
 const AP_PENDING: i32 = 1;
 const AP_APPROVED: i32 = 2;
@@ -52,8 +53,9 @@ const D_CANCELLED: i32 = 6;
 const PH_CAS: i32 = 0;
 const PH_PERSIST: i32 = 1;
 const PH_START: i32 = 2;
-const PH_RECORD: i32 = 3;
-const PH_POLL: i32 = 4;
+const PH_CALL: i32 = 3;
+const PH_RECORD: i32 = 4;
+const PH_POLL: i32 = 5;
 
 const AF_NONE: i32 = 0;
 const AF_LIVE: i32 = 1;
@@ -84,16 +86,16 @@ const ABT_SENT: i32 = 1;
 const ABT_FAILED: i32 = 2;
 
 const F_DEL: [&str; N] = [
-    "ap", "bnd", "ac", "dl", "ph", "rid", "rs", "srv", "es", "epoch", "epc", "hid", "afs", "afn",
-    "rrun", "known", "bd", "rd", "tp", "ov", "oc", "rh", "ds", "frsn", "abt", "esb", "epb", "hsb",
-    "peb", "tchg",
+    "ap", "bnd", "ac", "dl", "ph", "rid", "rs", "srv", "es", "epg", "hid", "afs", "afn", "rrun",
+    "known", "bd", "rd", "tp", "ov", "oc", "rh", "ds", "frsn", "abt", "sa", "rtry", "esb", "epb",
+    "hsb", "peb", "tchg",
 ];
 
 type DState = [i32; N];
 
 const INIT_DEL: DState = [
-    AP_PENDING, 0, 0, D_NONE, PH_CAS, 0, 0, 0, 0, 0, 0, 0, AF_NONE, 0, 0, 0, 0, 0, TP_NONE,
-    OV_NONE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    AP_PENDING, 0, 0, D_NONE, PH_CAS, 0, 0, 0, 0, 0, 0, AF_NONE, 0, 0, 0, 0, 0, TP_NONE, OV_NONE,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -106,6 +108,8 @@ struct DelCfg {
     approval_reuse: bool,
     separate_cas_and_persist: bool,
     skip_binding_check: bool,
+    mismatch_unrecorded: bool,
+    mark_after_start: bool,
     submit_without_approval: bool,
     submit_after_estop: bool,
     submit_without_host_id: bool,
@@ -156,6 +160,9 @@ fn invariants(s: &DState) -> Vec<&'static str> {
     }
     if s[RRUN] != 0 && s[RID] != 1 {
         out.push("P1 request-id를 영속하기 전에 af start가 나갔다");
+    }
+    if s[RRUN] != 0 && s[SA] != 1 {
+        out.push("P2 start-attempted 표지를 영속하기 전에 af start가 나갔다");
     }
     if s[ESB] != 0 {
         out.push("E1 estop이 켜진 채 af start가 나갔다");
@@ -225,11 +232,21 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
         let mut t = *s;
         t[AP] = AP_APPROVED;
         t[BND] = 1;
-        push("E:사용자가 이 위임에 결속된 승인".to_string(), StepKind::Env, t, Tag::Plain);
+        push(
+            "E:사용자가 이 위임에 결속된 승인".to_string(),
+            StepKind::Env,
+            t,
+            Tag::Plain,
+        );
         let mut t = *s;
         t[AP] = AP_APPROVED;
         t[BND] = 0;
-        push("E:사용자가 다른 run·step·payload·epoch에 결속된 승인".to_string(), StepKind::Env, t, Tag::Plain);
+        push(
+            "E:사용자가 다른 run·step·payload·epoch에 결속된 승인".to_string(),
+            StepKind::Env,
+            t,
+            Tag::Plain,
+        );
         let mut t = *s;
         t[AP] = AP_VOID;
         push("E:사용자가 거절".to_string(), StepKind::Env, t, Tag::Plain);
@@ -238,7 +255,9 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
     if s[ES] == 0 {
         let mut t = *s;
         t[ES] = 1;
-        t[EPOCH] = (s[EPOCH] + 1).min(3);
+        if s[AP] == AP_CONSUMED || s[DL] != D_NONE {
+            t[EPG] = 1;
+        }
         if c.estop_aborts_af && s[AFS] == AF_LIVE {
             t[AFS] = AF_ABORTED;
             t[ABT] = ABT_SENT;
@@ -252,7 +271,12 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
 
     let mut t = *s;
     t[HID] = 1 - s[HID];
-    push("E:호스트 id 가용성 바뀜".to_string(), StepKind::Env, t, Tag::Plain);
+    push(
+        "E:호스트 id 가용성 바뀜".to_string(),
+        StepKind::Env,
+        t,
+        Tag::Plain,
+    );
 
     if up {
         let mut t = *s;
@@ -282,8 +306,16 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
                 push(
                     format!(
                         "E:af run 완료(조건1 {}, 조건2 {})",
-                        if bd == COND_TRUE { "참" } else { "영구 거짓" },
-                        if rd == COND_TRUE { "참" } else { "영구 거짓" }
+                        if bd == COND_TRUE {
+                            "참"
+                        } else {
+                            "영구 거짓"
+                        },
+                        if rd == COND_TRUE {
+                            "참"
+                        } else {
+                            "영구 거짓"
+                        }
                     ),
                     StepKind::Env,
                     t,
@@ -296,14 +328,29 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
         push("E:af run 실패".to_string(), StepKind::Env, t, Tag::Plain);
         let mut t = *s;
         t[AFS] = AF_ABORTED;
-        push("E:사람이 af abort".to_string(), StepKind::Env, t, Tag::Human);
+        push(
+            "E:사람이 af abort".to_string(),
+            StepKind::Env,
+            t,
+            Tag::Human,
+        );
         if s[TP] == TP_NONE {
             let mut t = *s;
             t[TP] = TP_LOCKFILE;
-            push("E:워커가 lockfile 규칙을 어김".to_string(), StepKind::Env, t, Tag::Plain);
+            push(
+                "E:워커가 lockfile 규칙을 어김".to_string(),
+                StepKind::Env,
+                t,
+                Tag::Plain,
+            );
             let mut t = *s;
             t[TP] = TP_PROTECTED;
-            push("E:워커가 보호 규칙을 어김".to_string(), StepKind::Env, t, Tag::Plain);
+            push(
+                "E:워커가 보호 규칙을 어김".to_string(),
+                StepKind::Env,
+                t,
+                Tag::Plain,
+            );
         }
     }
 
@@ -312,7 +359,12 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
         if eligible {
             let mut t = *s;
             t[OV] = OV_GRANTED;
-            push("E:소유자가 예외 승인".to_string(), StepKind::Env, t, Tag::Plain);
+            push(
+                "E:소유자가 예외 승인".to_string(),
+                StepKind::Env,
+                t,
+                Tag::Plain,
+            );
         }
     }
 
@@ -323,10 +375,24 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
             let mut ok = t;
             ok[AFS] = AF_ABORTED;
             ok[ABT] = ABT_SENT;
-            push("E:사용자 취소, af abort 성공".to_string(), StepKind::Env, ok, Tag::Human);
+            push(
+                "E:사용자 취소, af abort 성공".to_string(),
+                StepKind::Env,
+                ok,
+                Tag::Human,
+            );
             let mut failed = t;
-            failed[ABT] = if c.cancel_abort_unrecorded { 0 } else { ABT_FAILED };
-            push("E:사용자 취소, af abort 실패".to_string(), StepKind::Env, failed, Tag::Human);
+            failed[ABT] = if c.cancel_abort_unrecorded {
+                0
+            } else {
+                ABT_FAILED
+            };
+            push(
+                "E:사용자 취소, af abort 실패".to_string(),
+                StepKind::Env,
+                failed,
+                Tag::Human,
+            );
         } else {
             push("E:사용자 취소".to_string(), StepKind::Env, t, Tag::Human);
         }
@@ -335,10 +401,40 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
     let cas_usable = if c.submit_without_approval {
         true
     } else {
-        (s[AP] == AP_APPROVED || (c.approval_reuse && s[AP] == AP_CONSUMED))
-            && (s[BND] == 1 || c.skip_binding_check)
+        s[AP] == AP_APPROVED && (s[BND] == 1 || c.skip_binding_check)
     };
-    let split = c.separate_cas_and_persist || c.approval_reuse;
+    let split = c.separate_cas_and_persist;
+
+    if c.approval_reuse && up && s[ES] == 0 && s[AP] == AP_CONSUMED && s[AC] == 1 {
+        let mut t = *s;
+        t[AC] = 2;
+        push(
+            "E:다른 소비자가 같은 승인을 다시 소비".to_string(),
+            StepKind::Env,
+            t,
+            Tag::Plain,
+        );
+    }
+
+    if up
+        && s[PH] == PH_CAS
+        && s[DL] == D_NONE
+        && s[ES] == 0
+        && s[AP] == AP_APPROVED
+        && s[BND] == 0
+        && !c.skip_binding_check
+        && !c.mismatch_unrecorded
+        && !c.submit_without_approval
+    {
+        let mut t = *s;
+        t[AP] = AP_VOID;
+        push(
+            "P:승인 결속 불일치 → 거절 기록".to_string(),
+            StepKind::Prog,
+            t,
+            Tag::Plain,
+        );
+    }
 
     if up && s[PH] == PH_CAS && s[DL] == D_NONE && s[ES] == 0 && cas_usable {
         let mut t = *s;
@@ -346,10 +442,14 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
             t[AP] = AP_CONSUMED;
             t[AC] = (s[AC] + 1).min(2);
         }
-        t[EPC] = s[EPOCH];
         if split {
             t[PH] = PH_PERSIST;
-            push("P:승인 CAS 소비(별도 트랜잭션)".to_string(), StepKind::Prog, t, Tag::Plain);
+            push(
+                "P:승인 CAS 소비(별도 트랜잭션)".to_string(),
+                StepKind::Prog,
+                t,
+                Tag::Plain,
+            );
         } else {
             t[DL] = D_PENDING;
             t[RID] = if c.no_request_id_persist { 0 } else { 1 };
@@ -368,19 +468,43 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
         t[DL] = D_PENDING;
         t[RID] = if c.no_request_id_persist { 0 } else { 1 };
         t[PH] = PH_START;
-        push("P:위임 행과 request-id 영속".to_string(), StepKind::Prog, t, Tag::Plain);
+        push(
+            "P:위임 행과 request-id 영속".to_string(),
+            StepKind::Prog,
+            t,
+            Tag::Plain,
+        );
     }
 
     if up && s[PH] == PH_START && s[DL] == D_PENDING {
+        let mut t = *s;
+        t[RTRY] = s[SA];
+        if !c.mark_after_start {
+            t[SA] = 1;
+        }
+        t[PH] = PH_CALL;
+        push(
+            "P:start-attempted 표지 영속".to_string(),
+            StepKind::Prog,
+            t,
+            Tag::Plain,
+        );
+    }
+
+    if up && s[PH] == PH_CALL && s[DL] == D_PENDING {
         let fail_not_called = |reason_clean: i32| {
             let mut t = *s;
             t[DL] = D_FAILED;
-            t[FRSN] = if s[RRUN] == 0 { reason_clean } else { FR_UNKNOWN };
+            t[FRSN] = if s[RTRY] == 0 {
+                reason_clean
+            } else {
+                FR_UNKNOWN
+            };
             t[PH] = PH_POLL;
             t
         };
         let estop_block = s[ES] == 1 && !c.submit_after_estop;
-        let epoch_block = !c.literal_contract && s[EPOCH] != s[EPC];
+        let epoch_block = s[EPG] == 1 && !c.literal_contract && !c.submit_after_estop;
         if estop_block || epoch_block {
             push(
                 "P:estop 재확인 → 실패".to_string(),
@@ -400,12 +524,16 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
                 Tag::Plain,
             );
         } else {
-            let id_bit = if c.fresh_request_id_on_retry && s[RS] == 1 { 2 } else { 1 };
+            let id_bit = if c.fresh_request_id_on_retry && s[RS] == 1 {
+                2
+            } else {
+                1
+            };
             let mut flagged = *s;
             if s[ES] == 1 {
                 flagged[ESB] = 1;
             }
-            if s[EPOCH] != s[EPC] {
+            if s[EPG] == 1 {
                 flagged[EPB] = 1;
             }
             if s[HID] == 1 {
@@ -422,13 +550,23 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
             };
             let mut ok = created(&flagged);
             ok[PH] = PH_RECORD;
-            push("P:af start 성공".to_string(), StepKind::Prog, ok, Tag::Plain);
+            push(
+                "P:af start 성공".to_string(),
+                StepKind::Prog,
+                ok,
+                Tag::Plain,
+            );
 
             let mut refused = flagged;
             refused[DL] = D_FAILED;
-            refused[FRSN] = if s[RRUN] == 0 { FR_REFUSED } else { FR_UNKNOWN };
+            refused[FRSN] = if s[RTRY] == 0 { FR_REFUSED } else { FR_UNKNOWN };
             refused[PH] = PH_POLL;
-            push("P:af start 거절(busy·declined) → 실패".to_string(), StepKind::Prog, refused, Tag::Plain);
+            push(
+                "P:af start 거절(busy·declined) → 실패".to_string(),
+                StepKind::Prog,
+                refused,
+                Tag::Plain,
+            );
 
             let mut timed = created(&flagged);
             timed[DL] = D_FAILED;
@@ -447,8 +585,14 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
         let mut t = *s;
         t[DL] = D_RUNNING;
         t[KNOWN] = 1;
+        t[SA] = 1;
         t[PH] = PH_POLL;
-        push("P:af run id 기록, RUNNING".to_string(), StepKind::Prog, t, Tag::Plain);
+        push(
+            "P:af run id 기록, RUNNING".to_string(),
+            StepKind::Prog,
+            t,
+            Tag::Plain,
+        );
     }
 
     let polling = up && (s[ES] == 0 || c.poll_ignores_estop) && s[PH] == PH_POLL && s[KNOWN] == 1;
@@ -495,7 +639,12 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
                     let mut t = *s;
                     t[OV] = OV_CONSUMED;
                     t[OC] = (s[OC] + 1).min(2);
-                    push("P:소유자 예외 CAS 소비".to_string(), StepKind::Prog, t, Tag::Poll);
+                    push(
+                        "P:소유자 예외 CAS 소비".to_string(),
+                        StepKind::Prog,
+                        t,
+                        Tag::Poll,
+                    );
                 }
                 if !tamper_active || s[OV] == OV_CONSUMED {
                     sealed = conds_ok;
@@ -504,8 +653,17 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
                     let mut t = *s;
                     t[DL] = D_DONE;
                     t[DS] = (s[DS] + 1).min(2);
-                    t[RH] = if c.done_without_run_done_hash || s[RD] != COND_TRUE { 0 } else { 1 };
-                    push("P:세 조건 확인 → DONE_VERIFIED 봉인".to_string(), StepKind::Prog, t, Tag::Poll);
+                    t[RH] = if c.done_without_run_done_hash || s[RD] != COND_TRUE {
+                        0
+                    } else {
+                        1
+                    };
+                    push(
+                        "P:세 조건 확인 → DONE_VERIFIED 봉인".to_string(),
+                        StepKind::Prog,
+                        t,
+                        Tag::Poll,
+                    );
                 }
             }
         }
@@ -517,7 +675,7 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
 fn sinks_del(s: &DState) -> Vec<&'static str> {
     let mut bad = Vec::new();
     let waiting_owner = s[DL] == D_NEEDS_YOU && s[OV] == OV_NONE;
-    let waiting_decision = s[DL] == D_NONE && s[AP] != AP_CONSUMED;
+    let waiting_decision = s[DL] == D_NONE && (s[AP] == AP_PENDING || s[AP] == AP_VOID);
     if s[SRV] == 0
         && s[ES] == 0
         && !is_terminal(s[DL])
@@ -557,21 +715,30 @@ fn check_del(
         println!(
             "    기대 성질 {}: {}",
             must.join(","),
-            if missing.is_empty() { "나옴" } else { "!! 안 나옴" }
+            if missing.is_empty() {
+                "나옴"
+            } else {
+                "!! 안 나옴"
+            }
         );
     }
     if !never.is_empty() {
         println!(
             "    나오면 안 되는 성질 {}: {}",
             never.join(","),
-            if extra.is_empty() { "안 나옴" } else { "!! 나옴" }
+            if extra.is_empty() {
+                "안 나옴"
+            } else {
+                "!! 나옴"
+            }
         );
     }
     (ok && missing.is_empty() && extra.is_empty(), got)
 }
 
-const PROPS: [&str; 16] = [
-    "V1", "V2", "T1", "A1", "S1", "P1", "E1", "E2", "E3", "E4", "H1", "R1", "R2", "L1", "O1", "O2",
+const PROPS: [&str; 17] = [
+    "V1", "V2", "T1", "A1", "S1", "P1", "P2", "E1", "E2", "E3", "E4", "H1", "R1", "R2", "L1", "O1",
+    "O2",
 ];
 
 fn main() -> ExitCode {
@@ -581,10 +748,15 @@ fn main() -> ExitCode {
     println!("== 모델 16: 위임 종결(승인 소비, request-id, estop, 세 조건, 영수증 봉인) ==");
     let d = DelCfg::default;
     ok &= check_del("설계(estop epoch 비교 포함)", &d(), &[], &[], show).0;
-    println!("-- 설계 발견: 계약 문구 그대로(estop은 깃발만 재확인)는 E3 반례가 나온다(design-change 에스컬레이션)");
+    println!(
+        "-- 설계 발견: 계약 문구 그대로(estop은 깃발만 재확인)는 E3 반례가 나온다(design-change 에스컬레이션)"
+    );
     let (good, got) = check_del(
         "계약 문구 그대로(epoch 비교 없음)",
-        &DelCfg { literal_contract: true, ..d() },
+        &DelCfg {
+            literal_contract: true,
+            ..d()
+        },
         &["E3"],
         &[],
         show,
@@ -592,129 +764,210 @@ fn main() -> ExitCode {
     ok &= good;
     killed.extend(got);
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
-    let muts: [(DelCfg, &str, &[&str], &[&str]); 21] = [
+    let muts: [(DelCfg, &str, &[&str], &[&str]); 23] = [
         (
-            DelCfg { drop_cond_board: true, ..d() },
+            DelCfg {
+                drop_cond_board: true,
+                ..d()
+            },
             "drop_cond_board 조건 1(board·summary) 빠짐",
             &["V1"],
             &[],
         ),
         (
-            DelCfg { drop_cond_run_done: true, ..d() },
+            DelCfg {
+                drop_cond_run_done: true,
+                ..d()
+            },
             "drop_cond_run_done 조건 2(run.done 줄) 빠짐",
             &["V1"],
             &[],
         ),
         (
-            DelCfg { drop_cond_tamper: true, ..d() },
+            DelCfg {
+                drop_cond_tamper: true,
+                ..d()
+            },
             "drop_cond_tamper 조건 3(변조 판정) 빠짐",
             &["T1"],
             &["V1"],
         ),
         (
-            DelCfg { done_without_run_done_hash: true, ..d() },
+            DelCfg {
+                done_without_run_done_hash: true,
+                ..d()
+            },
             "done_without_run_done_hash 해시 없이 종결 허용",
             &["V2"],
             &["V1"],
         ),
         (
-            DelCfg { approval_reuse: true, ..d() },
+            DelCfg {
+                approval_reuse: true,
+                ..d()
+            },
             "approval_reuse 승인 CAS의 1회 소비 끔",
             &["A1"],
             &[],
         ),
         (
-            DelCfg { skip_binding_check: true, ..d() },
+            DelCfg {
+                mismatch_unrecorded: true,
+                ..d()
+            },
+            "mismatch_unrecorded 결속 불일치 승인을 거절로 기록하지 않음",
+            &["L1"],
+            &["A1"],
+        ),
+        (
+            DelCfg {
+                mark_after_start: true,
+                ..d()
+            },
+            "mark_after_start start-attempted 표지를 af start 뒤에 영속",
+            &["P2", "O2"],
+            &[],
+        ),
+        (
+            DelCfg {
+                skip_binding_check: true,
+                ..d()
+            },
             "skip_binding_check 승인의 run·step·payload·epoch 결속 검사 끔",
             &["A1"],
             &[],
         ),
         (
-            DelCfg { submit_without_approval: true, ..d() },
+            DelCfg {
+                submit_without_approval: true,
+                ..d()
+            },
             "submit_without_approval 승인 소비 없이 제출",
             &["A1"],
             &[],
         ),
         (
-            DelCfg { submit_after_estop: true, ..d() },
+            DelCfg {
+                submit_after_estop: true,
+                ..d()
+            },
             "submit_after_estop 영속 뒤 estop 재확인 끔",
             &["E1"],
             &[],
         ),
         (
-            DelCfg { submit_without_host_id: true, ..d() },
+            DelCfg {
+                submit_without_host_id: true,
+                ..d()
+            },
             "submit_without_host_id 호스트 id 없이 af start",
             &["H1"],
             &[],
         ),
         (
-            DelCfg { fail_claims_not_called: true, ..d() },
+            DelCfg {
+                fail_claims_not_called: true,
+                ..d()
+            },
             "fail_claims_not_called af start 뒤 재제출 실패를 '부르지 않음'으로 적음",
             &["O2"],
             &[],
         ),
         (
-            DelCfg { no_request_id_persist: true, ..d() },
+            DelCfg {
+                no_request_id_persist: true,
+                ..d()
+            },
             "no_request_id_persist request-id를 영속하지 않고 af start",
             &["P1"],
             &[],
         ),
         (
-            DelCfg { fresh_request_id_on_retry: true, ..d() },
+            DelCfg {
+                fresh_request_id_on_retry: true,
+                ..d()
+            },
             "fresh_request_id_on_retry 재시도마다 새 request-id",
             &["S1"],
             &[],
         ),
         (
-            DelCfg { reseal_terminal: true, ..d() },
+            DelCfg {
+                reseal_terminal: true,
+                ..d()
+            },
             "reseal_terminal 완료된 행을 폴러가 다시 봉인",
             &["R2"],
             &["R1"],
         ),
         (
-            DelCfg { overwrite_terminal: true, ..d() },
+            DelCfg {
+                overwrite_terminal: true,
+                ..d()
+            },
             "overwrite_terminal 실패·취소된 행을 폴러가 덮어씀",
             &["R1"],
             &[],
         ),
         (
-            DelCfg { estop_aborts_af: true, ..d() },
+            DelCfg {
+                estop_aborts_af: true,
+                ..d()
+            },
             "estop_aborts_af estop이 사용자 취소 경로로 af run을 중단",
             &["E2"],
             &[],
         ),
         (
-            DelCfg { poll_ignores_estop: true, ..d() },
+            DelCfg {
+                poll_ignores_estop: true,
+                ..d()
+            },
             "poll_ignores_estop 폴러가 estop 중에도 종결",
             &["E4"],
             &[],
         ),
         (
-            DelCfg { poller_ignores_condition_false: true, ..d() },
+            DelCfg {
+                poller_ignores_condition_false: true,
+                ..d()
+            },
             "poller_ignores_condition_false 조건이 영구 거짓인데 실패로 끝내지 않음",
             &["L1"],
             &["V1"],
         ),
         (
-            DelCfg { separate_cas_and_persist: true, ..d() },
+            DelCfg {
+                separate_cas_and_persist: true,
+                ..d()
+            },
             "separate_cas_and_persist 승인 CAS와 위임 행 영속이 서로 다른 트랜잭션",
             &["L1"],
             &["A1"],
         ),
         (
-            DelCfg { cancel_abort_unrecorded: true, ..d() },
+            DelCfg {
+                cancel_abort_unrecorded: true,
+                ..d()
+            },
             "cancel_abort_unrecorded 취소 뒤 af abort 실패를 기록하지 않음",
             &["O1"],
             &[],
         ),
         (
-            DelCfg { override_any_rule: true, ..d() },
+            DelCfg {
+                override_any_rule: true,
+                ..d()
+            },
             "override_any_rule 소유자 예외가 모든 규칙에 통함",
             &["T1"],
             &[],
         ),
         (
-            DelCfg { reuse_consumed_exception: true, ..d() },
+            DelCfg {
+                reuse_consumed_exception: true,
+                ..d()
+            },
             "reuse_consumed_exception 소비된 소유자 예외를 다시 소비",
             &["T1"],
             &[],
@@ -730,17 +983,31 @@ fn main() -> ExitCode {
         killed.extend(got);
     }
     println!("변이 검출: {n} / {}", muts.len());
-    let unkilled: Vec<&str> = PROPS.iter().copied().filter(|p| !killed.contains(*p)).collect();
+    let unkilled: Vec<&str> = PROPS
+        .iter()
+        .copied()
+        .filter(|p| !killed.contains(*p))
+        .collect();
     println!(
         "성질별 반례가 나온 설정이 있는 성질: {} / {}",
         PROPS.len() - unkilled.len(),
         PROPS.len()
     );
     if !unkilled.is_empty() {
-        println!("    !! 반례가 나온 설정이 없는 성질: {}", unkilled.join(","));
+        println!(
+            "    !! 반례가 나온 설정이 없는 성질: {}",
+            unkilled.join(",")
+        );
         ok = false;
     }
-    println!("결과: {}", if ok { "기대대로" } else { "기대와 다른 항목 있음" });
+    println!(
+        "결과: {}",
+        if ok {
+            "기대대로"
+        } else {
+            "기대와 다른 항목 있음"
+        }
+    );
     if ok {
         ExitCode::SUCCESS
     } else {
