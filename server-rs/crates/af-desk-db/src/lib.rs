@@ -53,8 +53,9 @@ pub mod write_usage;
 pub use af_delegations::{
     AF_DELEGATION_STATUS_CANCELLED, AF_DELEGATION_STATUS_DONE_VERIFIED,
     AF_DELEGATION_STATUS_FAILED, AF_DELEGATION_STATUS_NEEDS_YOU, AF_DELEGATION_STATUS_PENDING,
-    AF_DELEGATION_STATUS_RUNNING, AF_DELEGATION_STATUS_SUBMITTED, AfDelegationRecord,
-    CreateAfDelegationInput, UpdateAfDelegationStatusInput, is_terminal_af_delegation_status,
+    AF_DELEGATION_STATUS_RUNNING, AF_DELEGATION_STATUS_SUBMITTED, AfDelegationApprovalConsume,
+    AfDelegationRecord, AfDelegationSubmitState, CreateAfDelegationInput,
+    UpdateAfDelegationStatusInput, af_delegate_payload_sha256, is_terminal_af_delegation_status,
     is_valid_af_delegation_status,
 };
 pub use bot_approvals::{
