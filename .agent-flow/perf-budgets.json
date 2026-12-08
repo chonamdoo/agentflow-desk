@@ -2,11 +2,11 @@
   "schema_version": 1,
   "binaries": {
     "af_desk_server": {
-      "limit_bytes": 33554432,
+      "limit_bytes": 32910807,
       "strict_lt": false
     },
     "af_leader_mcp": {
-      "limit_bytes": 942080,
+      "limit_bytes": 888725,
       "strict_lt": false
     },
     "desk_gpui": {

@@ -54,3 +54,24 @@ opt-level = "z"
 
 [profile.release.package.af-shadow-verifier]
 opt-level = "z"
+
+[profile.release.package.af-adr-lint]
+opt-level = "z"
+
+[profile.release.package.af-arch-lint]
+opt-level = "z"
+
+[profile.release.package.af-review-gate]
+opt-level = "z"
+
+[profile.release.package.zbus]
+opt-level = "z"
+
+[profile.release.package.zvariant]
+opt-level = "z"
+
+[profile.release.package.secret-service]
+opt-level = "z"
+
+[profile.release.package.af-redact]
+opt-level = "s"
