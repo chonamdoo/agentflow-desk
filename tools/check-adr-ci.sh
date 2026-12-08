@@ -96,12 +96,28 @@ GENERATED_CONTRACTS_DIR="$REPO_ROOT/$GENERATED_CONTRACTS_REL"
 ADR_LINT_PKG="af-adr-lint"
 DESK_PROTOCOL_PKG="desk-protocol"
 DESK_SERVER_PKG="af-desk-server"
-CONFORMANCE_TEST_TARGET="provider_conformance"
 G1_WIRING_TEST_TARGET="g1_wiring_gate"
 ARCH_LINT_PKG="af-arch-lint"
 DESK_TOOLS_PKG="af-desk-tools"
 JOURNEY_RUNNER_PKG="af-journey-runner"
 LEADER_MCP_PKG="af-leader-mcp"
+PROTOCOL_PKG="af-protocol"
+DESK_PROTOCOL_E2E_TEST_TARGET="bots_write_scope_real_server_e2e"
+MODEL_MANIFEST_REL="design/model/Cargo.toml"
+MODEL_MANIFEST="$REPO_ROOT/$MODEL_MANIFEST_REL"
+
+SERVER_TEST_TARGETS=(
+  "provider_conformance"
+  "agy_ro_failclosed_e2e"
+  "bot_resume_reseed_e2e"
+  "bot_write_scope_e2e"
+  "af_delegation_and_room_reply_target_e2e"
+)
+
+SERVER_LIB_TEST_FILTERS=(
+  "resolve_bot_turn_permission"
+  "resolved_permission_for_bot_turn"
+)
 
 G1_SERVER_PKGS=(
   "$DESK_SERVER_PKG"
@@ -113,9 +129,12 @@ G1_SERVER_PKGS=(
 STAGE10_CARGO_TEST_SPECS=(
   "$DESK_TOOLS_PKG|"
   "$JOURNEY_RUNNER_PKG|--lib --bins"
+  "$PROTOCOL_PKG|"
 )
 
 G1_SERVER_PKGS_SUMMARY="$(join_by '+' ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"})"
+SERVER_TEST_TARGETS_SUMMARY="$(join_by '+' ${SERVER_TEST_TARGETS[@]+"${SERVER_TEST_TARGETS[@]}"})"
+SERVER_LIB_TEST_FILTERS_SUMMARY="$(join_by '+' ${SERVER_LIB_TEST_FILTERS[@]+"${SERVER_LIB_TEST_FILTERS[@]}"})"
 STAGE10_PKGS_SUMMARY="$(join_stage10_pkgs ${STAGE10_CARGO_TEST_SPECS[@]+"${STAGE10_CARGO_TEST_SPECS[@]}"})"
 
 CI_STAGE_INVENTORY=(
@@ -123,12 +142,12 @@ CI_STAGE_INVENTORY=(
   "2|adr_diff_lint|run_stage_2|ADR diff + manifest lint|${LINT_DIFF_REL}"
   "3|rustfmt_changed|run_stage_3|rustfmt --edition 2024 --check on changed .rs files|rustfmt"
   "4|clippy_server_rs|run_stage_4|cargo clippy (server-rs workspace)|${SERVER_MANIFEST_REL}:--workspace"
-  "5|clippy_desk_protocol|run_stage_5|cargo clippy (desk-protocol)|${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}"
+  "5|clippy_desk_protocol|run_stage_5|cargo clippy (desk-protocol) + bots write-scope real-server e2e|${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::${DESK_PROTOCOL_E2E_TEST_TARGET}"
   "6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, and server/MCP budgets|${SERVER_MANIFEST_REL}:${G1_SERVER_PKGS_SUMMARY}"
   "7|repo_guards|run_stage_7|Rust repo guards|${LINT_DIFF_REL}"
-  "8|provider_conformance|run_stage_8|provider_conformance test suite|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${CONFORMANCE_TEST_TARGET}"
+  "8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${SERVER_TEST_TARGETS_SUMMARY}::${SERVER_LIB_TEST_FILTERS_SUMMARY}"
   "9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|${SERVER_MANIFEST_REL}:${ARCH_LINT_PKG},${ARCH_RULES_REL}"
-  "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${GENERATED_CONTRACTS_REL}"
+  "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${GENERATED_CONTRACTS_REL},${MODEL_MANIFEST_REL}:check_model_drift"
   "11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release)|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${G1_WIRING_TEST_TARGET}+${DESK_TOOLS_PKG}"
 )
 
@@ -227,6 +246,7 @@ run_stage_4() {
 
 run_stage_5() {
   cargo clippy --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" --tests -- -D warnings
+  cargo test --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" --test "$DESK_PROTOCOL_E2E_TEST_TARGET"
 }
 
 run_stage_6() {
@@ -274,7 +294,11 @@ run_stage_7() {
 }
 
 run_stage_8() {
-  cargo test --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --test "$CONFORMANCE_TEST_TARGET"
+  local target
+  for target in "${SERVER_TEST_TARGETS[@]}"; do
+    cargo test --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --test "$target"
+  done
+  cargo test --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --lib -- "${SERVER_LIB_TEST_FILTERS[@]}"
 }
 
 run_stage_9() {
@@ -328,6 +352,10 @@ run_stage_10() {
     echo "check-adr-ci.sh: Stage 10 failed (generated TS contracts drifted; run af-desk-tools gen-ts-contracts --out $GENERATED_CONTRACTS_REL)" >&2
     exit 1
   fi
+
+  cargo run --locked --manifest-path "$SERVER_MANIFEST" \
+    -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- contract-parity-gate --repo-root "$REPO_ROOT"
+  cargo run --locked --manifest-path "$MODEL_MANIFEST" --bin check_model_drift -- --repo-root "$REPO_ROOT" --strict
 
   local untracked_contracts
   untracked_contracts="$(git -C "$REPO_ROOT" ls-files --others --exclude-standard -- "$GENERATED_CONTRACTS_REL")"

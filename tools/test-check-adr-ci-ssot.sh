@@ -26,12 +26,12 @@ STAGE|1|af_adr_lint|run_stage_1|af-adr-lint Rust self-test suite|server-rs/Cargo
 STAGE|2|adr_diff_lint|run_stage_2|ADR diff + manifest lint|tools/lint-diff.sh
 STAGE|3|rustfmt_changed|run_stage_3|rustfmt --edition 2024 --check on changed .rs files|rustfmt
 STAGE|4|clippy_server_rs|run_stage_4|cargo clippy (server-rs workspace)|server-rs/Cargo.toml:--workspace
-STAGE|5|clippy_desk_protocol|run_stage_5|cargo clippy (desk-protocol)|experiments/desk-gpui/Cargo.toml:desk-protocol
+STAGE|5|clippy_desk_protocol|run_stage_5|cargo clippy (desk-protocol) + bots write-scope real-server e2e|experiments/desk-gpui/Cargo.toml:desk-protocol::bots_write_scope_real_server_e2e
 STAGE|6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, and server/MCP budgets|server-rs/Cargo.toml:af-desk-server+af-leader-mcp+af-desk-tools+af-journey-runner
 STAGE|7|repo_guards|run_stage_7|Rust repo guards|tools/lint-diff.sh
-STAGE|8|provider_conformance|run_stage_8|provider_conformance test suite|server-rs/Cargo.toml:af-desk-server::provider_conformance
+STAGE|8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|server-rs/Cargo.toml:af-desk-server::provider_conformance+agy_ro_failclosed_e2e+bot_resume_reseed_e2e+bot_write_scope_e2e+af_delegation_and_room_reply_target_e2e::resolve_bot_turn_permission+resolved_permission_for_bot_turn
 STAGE|9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|server-rs/Cargo.toml:af-arch-lint,.agent-flow/arch-rules.toml
-STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner,app/apps/web/src/generated/contracts
+STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner+af-protocol,app/apps/web/src/generated/contracts,design/model/Cargo.toml:check_model_drift
 STAGE|11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release)|server-rs/Cargo.toml:af-desk-server::g1_wiring_gate+af-desk-tools
 EOF
 )
@@ -98,6 +98,11 @@ node -e '
     [hasPkg(serverMeta, "af-desk-server"), "server-rs package af-desk-server"],
     [hasTarget(serverMeta, "af-desk-server", "provider_conformance", "test"), "af-desk-server::provider_conformance test"],
     [hasTarget(serverMeta, "af-desk-server", "g1_wiring_gate", "test"), "af-desk-server::g1_wiring_gate test"],
+    [hasTarget(serverMeta, "af-desk-server", "agy_ro_failclosed_e2e", "test"), "af-desk-server::agy_ro_failclosed_e2e test"],
+    [hasTarget(serverMeta, "af-desk-server", "bot_resume_reseed_e2e", "test"), "af-desk-server::bot_resume_reseed_e2e test"],
+    [hasTarget(serverMeta, "af-desk-server", "bot_write_scope_e2e", "test"), "af-desk-server::bot_write_scope_e2e test"],
+    [hasTarget(serverMeta, "af-desk-server", "af_delegation_and_room_reply_target_e2e", "test"), "af-desk-server::af_delegation_and_room_reply_target_e2e test"],
+    [hasPkg(serverMeta, "af-protocol"), "server-rs package af-protocol"],
     [hasPkg(serverMeta, "af-leader-mcp"), "server-rs package af-leader-mcp"],
     [hasPkg(serverMeta, "af-desk-tools"), "server-rs package af-desk-tools"],
     [hasTarget(serverMeta, "af-desk-tools", "af-desk-tools", "bin"), "af-desk-tools bin"],
@@ -105,6 +110,7 @@ node -e '
     [hasPkg(serverMeta, "af-arch-lint"), "server-rs package af-arch-lint"],
     [hasTarget(serverMeta, "af-arch-lint", "af-arch-lint", "bin"), "af-arch-lint bin"],
     [hasPkg(gpuiMeta, "desk-protocol"), "experiments/desk-gpui package desk-protocol"],
+    [hasTarget(gpuiMeta, "desk-protocol", "bots_write_scope_real_server_e2e", "test"), "desk-protocol::bots_write_scope_real_server_e2e test"],
   ];
 
   for (const [ok, label] of checks) {
@@ -177,8 +183,17 @@ case "$cmd" in
       *" -p af-adr-lint "*)
         [ "${MOCK_FAIL_STAGE:-}" = "1" ] && exit 42
         ;;
-      *" --test provider_conformance "*)
+      *" --test provider_conformance "*|*" --test agy_ro_failclosed_e2e "*|*" --test bot_resume_reseed_e2e "*|*" --test bot_write_scope_e2e "*|*" --test af_delegation_and_room_reply_target_e2e "*)
         [ "${MOCK_FAIL_STAGE:-}" = "8" ] && exit 42
+        ;;
+      *" -p af-desk-server --lib "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "8_lib" ] && exit 42
+        ;;
+      *" -p desk-protocol --test bots_write_scope_real_server_e2e "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "5_e2e" ] && exit 42
+        ;;
+      *" -p af-protocol "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_protocol" ] && exit 42
         ;;
       *" --test g1_wiring_gate "*)
         [ "${MOCK_FAIL_STAGE:-}" = "11_g1" ] && exit 42
@@ -210,6 +225,12 @@ case "$cmd" in
         ;;
       *" gen-ts-contracts "*)
         [ "${MOCK_FAIL_STAGE:-}" = "10" ] && exit 42
+        ;;
+      *" contract-parity-gate "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_parity" ] && exit 42
+        ;;
+      *" --bin check_model_drift "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_drift" ] && exit 42
         ;;
       *" settings-effect-gate "*)
         [ "${MOCK_FAIL_STAGE:-}" = "11_g3" ] && exit 42
@@ -348,10 +369,19 @@ for shell_bin in bash /bin/bash; do
     "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server -p af-leader-mcp -p af-desk-tools -p af-journey-runner --release" \
     "gate:size-speed-gate --repo-root $POS_BOX --server-target-dir $POS_BOX/server-rs/target --strict" \
     "lint-diff-stage7:--repo-root $POS_BOX --check-repo-guards --repo-guards-base main" \
+    "cargo:test --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --test bots_write_scope_real_server_e2e" \
     "cargo:test --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test provider_conformance" \
+    "cargo:test --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test agy_ro_failclosed_e2e" \
+    "cargo:test --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test bot_resume_reseed_e2e" \
+    "cargo:test --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test bot_write_scope_e2e" \
+    "cargo:test --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test af_delegation_and_room_reply_target_e2e" \
+    "cargo:test --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --lib -- resolve_bot_turn_permission resolved_permission_for_bot_turn" \
     "cargo:run --quiet --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-arch-lint --bin af-arch-lint -- check --repo-root $POS_BOX --config $POS_BOX/.agent-flow/arch-rules.toml --base main" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-journey-runner --lib --bins" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-protocol" \
+    "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- contract-parity-gate --repo-root $POS_BOX" \
+    "cargo:run --locked --manifest-path $POS_BOX/design/model/Cargo.toml --bin check_model_drift -- --repo-root $POS_BOX --strict" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- gen-ts-contracts --out $POS_BOX/app/apps/web/src/generated/contracts --check" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test g1_wiring_gate" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- settings-effect-gate --repo-root $POS_BOX" \
@@ -522,18 +552,23 @@ assert_fails "neg_stage_2" "$MUT_BOX" "2" "2" "3" "[stage 2/11]" --base main
 assert_fails "neg_stage_3" "$MUT_BOX" "3" "3" "4" "Diff in sample.rs at line 1:" --base main
 assert_fails "neg_stage_4" "$MUT_BOX" "4" "4" "5" "[stage 4/11]" --base main
 assert_fails "neg_stage_5" "$MUT_BOX" "5" "5" "6" "[stage 5/11]" --base main
+assert_fails "neg_stage_5_e2e" "$MUT_BOX" "5_e2e" "5" "6" "[stage 5/11]" --base main
 assert_fails "neg_stage_6_gate" "$MUT_BOX" "6" "6" "7" "[stage 6/11]" --base main
 assert_fails "neg_stage_7_guards" "$MUT_BOX" "7_guards" "7" "8" "[stage 7/11]" --base main
 assert_fails "neg_stage_8" "$MUT_BOX" "8" "8" "9" "[stage 8/11]" --base main
+assert_fails "neg_stage_8_lib" "$MUT_BOX" "8_lib" "8" "9" "[stage 8/11]" --base main
 assert_fails "neg_stage_9" "$MUT_BOX" "9" "9" "10" "[stage 9/11]" --base main
 assert_fails "neg_stage_9_badref" "$MUT_BOX" "9_badref" "9" "10" "Stage 9 failed (invalid --base ref" --base main
 assert_fails "neg_stage_10_contracts" "$MUT_BOX" "10" "10" "11" "generated TS contracts drifted" --base main
 assert_fails "neg_stage_10_desk_tools" "$MUT_BOX" "10_desk_tools" "10" "11" "[stage 10/11]" --base main
 assert_fails "neg_stage_10_journey" "$MUT_BOX" "10_journey" "10" "11" "[stage 10/11]" --base main
+assert_fails "neg_stage_10_protocol" "$MUT_BOX" "10_protocol" "10" "11" "[stage 10/11]" --base main
+assert_fails "neg_stage_10_parity" "$MUT_BOX" "10_parity" "10" "11" "[stage 10/11]" --base main
+assert_fails "neg_stage_10_drift" "$MUT_BOX" "10_drift" "10" "11" "[stage 10/11]" --base main
 assert_fails "neg_stage_10_python" "$MUT_BOX" "10_py" "10" "11" "tracked Python files found" --base main
 assert_fails "neg_stage_10_untracked" "$MUT_BOX" "10_untracked" "10" "11" "untracked generated contract files detected" --base main
 assert_fails "neg_stage_11_g1" "$MUT_BOX" "11_g1" "11" "" "[stage 11/11]" --base main
 assert_fails "neg_stage_11_g3" "$MUT_BOX" "11_g3" "11" "" "[stage 11/11]" --base main
 assert_fails "neg_stage_11_g5" "$MUT_BOX" "11_g5" "11" "" "[stage 11/11]" --base main
 
-echo "check-adr-ci-ssot-test PASS: parity=11/11 positive=ok negative_controls=${NEG_COUNT}/30"
+echo "check-adr-ci-ssot-test PASS: parity=11/11 positive=ok negative_controls=${NEG_COUNT}/35"
