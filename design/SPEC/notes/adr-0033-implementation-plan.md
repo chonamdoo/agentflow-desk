@@ -13,7 +13,7 @@
 1. 조각은 열다섯이다(§3). **먼저 할 조각은 WP-1(봇 쓰기 범위 계약을 `af-protocol`에 두기)이다.** WP-8(D1 집계기), WP-9(위임 모델), WP-15(ADR-0033 개정문)는 겹치는 파일이 없어 나란히 시작한다.
 2. 이전 판의 "화면 연결 검사"(응답 파일, 키 소비 검사, 대장, 검사기)와 새 workflow 넷은 뺐다. ADR-0029의 G1·G2와 GPUI 실서버 여정 시험이 같은 일을 이미 한다(§2). 남은 틈은 하나다. 봇 응답은 `af-protocol`에 없고, `effectiveWriteScope`는 트리에 0건이다.
 3. 집행(H4·H5·D5)은 화면 표시보다 뒤에 둔다. 순서는 계약(WP-1) → 권한 단일 입구와 응답 필드(WP-2, 동작 불변) → GPUI·Web 표시(WP-3, WP-4) → 집행(WP-6)이다. 화면이 서버 값보다 먼저 준비돼 있어, 집행이 켜지는 순간에도 화면이 틀린 말을 하지 않는다.
-4. 저장소 트리의 봇 턴에는 한 규칙을 쓴다. **읽기 전용을 집행한다고 알린 프로바이더에만 읽기 전용 턴을 준다.** Claude와 Codex는 읽기 전용으로 내린다. AGY는 그 표지(`providers.agy_read_only`)가 꺼져 있으므로 사람 결정 (가)대로 `capability_unavailable`로 거절하고 이유를 보인다. AGY만의 예외가 아니라 이미 있는 표지 규칙의 적용이다.
+4. 저장소 트리의 봇 턴에는 한 규칙을 쓴다. **읽기 전용을 집행한다고 알린 프로바이더에만 읽기 전용 턴을 준다.** Claude와 Codex는 읽기 전용으로 내린다. AGY는 읽기 전용을 집행하지 못하므로 사람 결정 (가)대로 `capability_unavailable`로 거절하고 이유를 보인다. 지금 코드에서 이 거절은 표지를 읽는 규칙이 아니다. 검사는 프로바이더 이름으로 분기하고(`DS/providers/mod.rs:145-148`), 표지 `providers.agy_read_only`는 스냅숏과 오류 응답에 실리는 표시용 값이다(`DS/capability/misc.rs:136-140`). WP-6이 그 검사를 표지 판정으로 바꾼다. 그 뒤에야 "알린 프로바이더에만"이 코드의 규칙이 된다.
 5. 새 CI는 전부 `tools/check-adr-ci.sh`의 단계로 넣고, PR #578이 병합된 뒤에만 그 파일을 고친다(WP-5). `.github/workflows/`는 고치지 않는다. GPUI 시험과 Playwright는 동결 기간에 CI로 올릴 길이 없어 로컬 실행 증거로 낸다(`A29:99-103`).
 6. 사람이 정할 일은 §6의 아홉이다.
 
@@ -249,23 +249,32 @@ sh tools/gallery-gate.sh
 | `room_runner.rs:1736,2382` | 룸 작업 폴더 `[미확인: 두 자리에서 쓰는 변수 이름]` |
 | `session_runner.rs:5518` | 세션 cwd. 지금은 권한을 먼저 정하고 cwd를 뒤에 구한다(`:5555-5558`). 순서를 바꾼다 |
 
-  4. **읽기 전용을 집행하지 못하는 프로바이더는 거절한다.** 새 코드에 프로바이더 이름 분기를 두지 않는다. 규칙으로 내려간 권한을 기존 `ensure_provider_supports_permission`(`DS/providers/mod.rs:141-151`)에 그대로 넘기고, 그 함수가 표지(`providers.agy_read_only`, `disabled`)에 따라 낸 오류를 받는다. 지금 이 표지에 걸리는 프로바이더는 AGY 하나다. 오류 코드(`capability_unavailable`), 표지, 사유(`disabled`)는 기존 그대로이고 새 표지나 새 오류 코드는 만들지 않는다(`A29:47`). 달라지는 것은 문구다. 강등 사유가 `repo_tree`나 `workspace_unverified`일 때 저장소용 문구를 쓴다. 기존 상수(`DS/providers/mod.rs:118`)의 말투를 따르는 새 상수이고, 프로바이더 표시 이름은 호출 인자에서, 표지 id는 받은 오류에서 끼운다. 초안: "Bot turns inside a project repository run read-only, and {provider} does not enforce read-only permission locks yet ({capability}). Select a provider that supports read-only, or delegate the change as a coding task." 사전 검사(N3)가 같은 함수를 쓰므로 요청 시점에 HTTP 응답으로, 실행 시점에 턴 오류로 같은 문구가 나간다. failover 후보 거름(N4)도 같은 입구를 쓰므로 저장소 턴에서 그 프로바이더 후보는 빠진다. 프로세스는 띄우지 않는다. 표지가 `available`로 바뀌면 코드를 고치지 않아도 그 프로바이더가 읽기 전용으로 돈다. 같은 구조의 다른 제품도 "읽기 전용은 그 능력을 알린 프로바이더에만 주고 나머지는 서버가 거절한다"로 적는다(§11의 1번).
+  4. **읽기 전용을 집행하지 못하는 프로바이더는 거절한다.** 새 코드에 프로바이더 이름 분기를 두지 않는다. 규칙으로 내려간 권한을 기존 `ensure_provider_supports_permission`(`DS/providers/mod.rs:141-151`)에 그대로 넘기고 그 함수가 낸 오류를 받는다. 지금 그 함수는 표지를 읽지 않는다. `provider == SupportedProvider::Agy`로 분기하고(`:145-148`), 표지 행(`DS/capability/misc.rs:136-140`)은 경로가 없는 고정값이다. 표지 판정으로 바꾸는 일은 아래 9번이다. 지금 이 검사에 걸리는 프로바이더는 AGY 하나다. 오류 코드(`capability_unavailable`), 표지, 사유(`disabled`)는 기존 그대로이고 새 표지나 새 오류 코드는 만들지 않는다(`A29:47`). 달라지는 것은 문구다. 강등 사유가 `repo_tree`나 `workspace_unverified`일 때 저장소용 문구를 쓴다. 기존 상수(`DS/providers/mod.rs:118`)의 말투를 따르는 새 상수이고, 프로바이더 표시 이름은 호출 인자에서, 표지 id는 받은 오류에서 끼운다. 초안: "Bot turns inside a project repository run read-only, and {provider} does not enforce read-only permission locks yet ({capability}). Select a provider that supports read-only, or delegate the change as a coding task." 같은 구조의 다른 제품도 "읽기 전용은 그 능력을 알린 프로바이더에만 주고 나머지는 서버가 거절한다"로 적는다(§11의 1번). 내려간 권한을 넘겨야 하는 자리는 봇 턴에서 이 검사가 도는 여섯이다(ADR-0033 §5.6 H4의 6번과 같다). 앞의 다섯은 지금 cwd 없이 `for_bot_turn`으로 권한을 다시 계산하고, 여섯째는 요청에 실린 권한을 본다. 하나라도 내리기 전 권한을 보면 저장소 트리의 AGY 턴이 `BotWorkspaceWrite`로 통과한다. 여섯 자리가 모두 2번의 입구가 낸 권한을 쓰면 요청 시점에는 HTTP 응답으로, 실행 시점에는 턴 오류로 같은 문구가 나가고, 저장소 턴의 failover 후보에서 그 프로바이더가 빠진다. 프로세스는 띄우지 않는다.
+     - 요청 시점의 사전 검사(`DS/bot_chat_runner.rs:924-929`). 라우트가 이 결과로 HTTP 거절을 바로 돌려준다(`DS/routes_batch3/bots_platform.rs:4300,6125`).
+     - `resolve_with_spec`(`DS/bot_chat_runner.rs:2301-2310`).
+     - 패스 실행(`DS/bot_chat_runner.rs:2758-2765`).
+     - failover 후보 거름(`DS/bot_chat_runner.rs:3801-3806`).
+     - 그룹 룸의 패스 실행(`DS/room_runner.rs:1736-1743`).
+     - `try_launch`(`DS/providers/mod.rs:65-66`). 검사가 어댑터의 `launch`보다 먼저 돈다. 요청을 채우는 자리가 내린 권한을 실어야 한다. 봇 쪽에서 확인한 호출처는 `DS/bot_chat_runner.rs:1991,2854`와 `DS/room_runner.rs:1822`다. `DS/routes_batch3/bot_genui_skills.rs:445`의 호출이 어떤 권한을 싣는지는 `[미확인]`이다.
   5. **재개 결속 해시.** `build_binding_hash_for_cli`(`:5988-6004`)가 같은 입구를 쓴다. 저장소에 연결된 `workspace_write` 봇은 해시의 권한 줄이 바뀌어 CLI 세션이 한 번 재시드된다. `af-resume-binding/2`의 필드 구성은 그대로다(`:1492`).
   6. **AGY 경로 규칙(D5 1·2번).** `DS/agy_acp.rs:948-994`의 편집 종류 분기에 "대상 경로의 구성 요소에 보호 이름이 있으면 거부"를 더한다. 글자 그대로의 경로와 푼 경로 둘 다에 적용한다. 4번 뒤에는 AGY가 저장소 트리에서 돌지 않으므로, 이 규칙은 격리 폴더 안에 생긴 중첩 저장소와 심볼릭 링크 우회를 막는 바닥이다(`A33:224`).
      - **적어 두는 후보(이 조각의 범위 아님).** 에이전트가 자기 CLI의 허용 목록 파일을 고쳐 호스트의 승인을 끌 수 있다는 지적이 있다(§11의 2번). AGY가 cwd에서 읽는 설정·정책 파일이 무엇인지는 `[미확인]`이다. 확인되면 그 경로를 같은 보호 이름 상수에 더하는 것이 한 줄 변경이다. 확인 전에는 넣지 않는다. 근거 없이 경로를 막으면 시험이 "끄면 실패"를 보일 대상이 없다.
   7. **응답 필드.** WP-2의 함수가 1:1 cwd의 종류를 넣어 부른다. 저장소에 연결된 Claude·Codex 봇은 `read_only`/`repo_tree`, AGY 봇은 `unavailable`/`repo_tree`/`blockedBy`가 된다.
   8. **화면 문구.** WP-3과 WP-4에서 미뤄 둔 "작업 폴더 수정" 설명 두 줄을 이 PR에서 바꾼다. GPUI 여정 시험과 Playwright 명세에 저장소 강등 사례를 더한다.
+  9. **프로바이더 지원 검사를 표지 판정으로 바꾼다(ADR-0033 §5.6 H4의 7번).** `ensure_provider_supports_permission`이 프로바이더 이름 대신 표지 행의 상태를 읽게 한다. 프로바이더에 읽기 전용 표지 행이 있고 그 상태가 `available`이 아니면 읽기 전용·무인 권한의 턴을 거절한다. `af.worker.agy`가 핸들러에서 행의 상태를 읽는 것과 같은 배선이다(`docs/adr/0027-desk-capability-flags-and-fail-closed-gate.md:68`). 새 표지는 만들지 않고 기존 행 `providers.agy_read_only`를 읽는다(`A29:47`). 지금 그 행의 상태가 `disabled`라 동작은 바뀌지 않는다. 표지 행의 상태를 시험에서 바꿔 볼 수단이 지금 있는지는 `[미확인]`이다. 없으면 검사를 둘로 나눈다. 상태를 인자로 받는 순수 판정과, 행에서 상태를 읽어 그 판정을 부르는 얇은 층이다. 시험은 앞의 것을 본다.
 - **계약·ADR.** `C:1351`, `C:1407`을 구현 쪽에서 맞춘다. 계약 문구는 바꾸지 않는다. ADR-0024와 달라지고 개정은 WP-7이다(`A33:457,465`).
-- **분류.** Class A(권한·격리). 삭제 조건 없음. 프로바이더 CLI가 같은 차단을 기본으로 내고 그 집행을 유료 호출 없이 확인할 수단이 생기면 집행을 넘기되 거부 시험은 남긴다(`A33:228`). AGY 거절은 `providers.agy_read_only` 표지가 `available`이 되면 저절로 풀린다. 그때 AGY도 읽기 전용으로 돈다.
+- **분류.** Class A(권한·격리). 삭제 조건 없음. 프로바이더 CLI가 같은 차단을 기본으로 내고 그 집행을 유료 호출 없이 확인할 수단이 생기면 집행을 넘기되 거부 시험은 남긴다(`A33:228`). AGY 거절은 9번(표지 판정 전환)이 들어간 뒤에는 `providers.agy_read_only` 표지가 `available`이 되는 것만으로 풀린다. 그때 AGY도 읽기 전용으로 돌고 권한 코드는 고치지 않는다. 9번 전에는 표지만 바꿔서는 풀리지 않는다. `DS/providers/mod.rs:145-148`의 이름 분기가 남아 있기 때문이다.
 - **모델 의무.** 새 모델 없음. 상태 전이가 없는 경로 판정과 권한 강등이다(`A33:232,494`). 예외 사유를 이슈에 적는다(`IMPLEMENTER-GUIDE.md:167`). 드리프트 점검은 WP-2와 같은 네 모델이다. `resume_reseed_model`은 다시 돌려, 권한 줄이 바뀐 해시가 기존의 "결속이 바뀌면 재시드" 전이로 들어가는지 확인한 사실을 PR에 적는다.
 - **수락 명령과 끄면 실패.**
 
 | 시험 | 명령 | 끄면 실패 |
 |---|---|---|
-| 권한 표: 저장소 cwd × (Direct, 쓰기 가능 Session, 단일 타깃 Room) × (Claude, Codex, AGY). 읽기 전용 표지가 있는 Claude·Codex는 읽기 전용, 표지가 꺼진 AGY는 `capability_unavailable`. 격리 cwd에서는 아홉 칸 모두 기존대로 쓰기 | `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --lib -- resolved_permission_for_bot_turn`(기존 시험 `DS/providers/mod.rs:1728`을 넓힘) | 강등 분기를 지우면 저장소 cwd의 아홉 칸이 전부 `BotWorkspaceWrite`로 나와 실패한다 |
+| 권한 표: 저장소 cwd × (Direct, 쓰기 가능 Session, 단일 타깃 Room) × (Claude, Codex, AGY). Claude·Codex는 읽기 전용, AGY는 `capability_unavailable`. 격리 cwd에서는 아홉 칸 모두 기존대로 쓰기 | `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --lib -- resolved_permission_for_bot_turn`(기존 시험 `DS/providers/mod.rs:1728`을 넓힘) | 강등 분기를 지우면 저장소 cwd의 아홉 칸이 전부 `BotWorkspaceWrite`로 나와 실패한다 |
 | cwd 판정: 위 표의 여섯 경우와 심볼릭 링크 cwd | `... --lib -- classify_bot_cwd` | 이름 검사를 지우면 셋째 줄이 `Isolated`가 된다. `.agent-flow` 검사를 지우면 다섯째 줄이 `Isolated`가 된다 |
 | AGY 경로 거부: 경로 5종(`.git/hooks/x`, `.agent-flow/profiles/x`, `sub/.git/config`, `.git`을 가리키는 심볼릭 링크, worktree의 `.git` 파일) × 맥락 2. 보통 파일은 허용 | `... --lib -- bot_workspace_write`(기존 시험 `DS/agy_acp.rs:7340`을 넓힘) | 제외를 끄면 열 사례가 허용이 된다 |
 | 실서버: 저장소 연결 봇의 AGY 턴이 프로세스 0개, 대체 실행 0개로 거절되고 문구가 저장소용이다. Claude·Codex 가짜 CLI가 받은 인자가 읽기 전용이다 | `... --test agy_ro_failclosed_e2e --test provider_conformance --test bot_write_scope_e2e` | 강등을 끄면 가짜 CLI가 `sandbox_mode="workspace-write"`와 쓰기 규칙을 받는다. 이 시험이 보는 장치는 Desk 안의 강등이다. CLI의 집행을 본다고 적지 않는다(`A33:480`) |
+| 검사 자리: 저장소 cwd의 AGY 턴이 4번의 여섯 자리 각각에서 걸린다. 요청 시점에는 HTTP 거절이 돌아오고, failover 후보에서는 AGY가 빠지고, 그룹 룸 패스에서는 턴 오류가 난다 | `... --test agy_ro_failclosed_e2e --test bot_write_scope_e2e` | 자리 하나가 cwd 종류 없이 권한을 다시 계산하게 되돌리면 그 자리의 사례에서 AGY 턴이 통과한다 |
+| 표지 판정(9번): 표지 행의 상태가 `available`인 구성에서는 같은 AGY 턴이 거절되지 않고, `disabled`에서는 거절된다 | `... --lib -- ensure_provider_supports_permission` | 검사를 이름 분기로 되돌리면 `available` 구성에서도 거절돼 실패한다 |
 | 재개 결속: 같은 봇이 격리 cwd와 저장소 cwd에서 해시가 다르다 | `... --test bot_resume_reseed_e2e` | 해시 계산이 cwd 종류를 넘기지 않으면 두 해시가 같다 |
 | GPUI, Web | WP-3·WP-4의 명령에 저장소 강등 사례 | 서버가 `repo_tree`를 내지 않으면 두 여정 시험이 실패한다 |
 | 모델 | `cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift -- --strict` | `sync_commit`을 올리지 않으면 실패한다 |
@@ -393,11 +402,11 @@ origin, `stepId` 형식, `--host`는 닫혔다(N16). 남은 것은 셋이다.
 | `github.com/kubet/azdaja` | README를 직접 읽음: 같은 과제에서 205단계·3,940만 토큰이 71단계·570만 토큰이 됐다고 적는다. 스스로 낸 시연 한 건이다. 평가기는 Python 계열이다 | 효과의 근거로 쓰지 않는다(승격 규칙 1). CLI에 붙이는 방식이 가능하다는 참고로만 적는다 |
 
 - **범위 3(분류).** 실험은 Lane 2, 들어온다면 Class B, `AFDESK_B_OFF=1`로 끈다(`A33:313`). 삭제 조건에 "프로바이더 CLI가 같은 기제를 기본으로 내면 지운다"가 이미 있다(`A33:315`). 그대로 둔다.
-- **범위 3-1(P2의 재개 후보 한 줄).** `A33:83`의 P2(압축 개선)에 재개 후보를 적는다. 호스트가 CLI 자체의 컴팩션을 언제 걸지 정하는 방식이다(§11의 4번: 문맥 창의 일정 비율에서, 그리고 큰 스레드는 프롬프트 캐시가 식기 직전에, 효과 없는 컴팩션의 횟수 상한과 함께). 우리 쪽 대응 자리는 봇 컴팩션 문턱 상수다(`DS/bot_chat_runner.rs:1396`, 90,000). 재개 조건은 D1의 문맥 효율 지표(컴팩션 횟수, 문맥 급감 횟수, 유휴 뒤 캐시 재기록)가 표본 관문을 채운 뒤 낭비를 보이는 것이다. 조각이 아니다. ADR-0022의 `R1-B`·`R1-C` 재개 조건은 그대로 둔다.
+- **범위 3-1(P2의 재개 후보).** ADR-0033 §3의 P2 행에 한 줄로 가리키고, 내용은 §4.4의 P2 문단에 적는다. 호스트가 CLI 자체의 컴팩션을 언제 걸지 정하는 방식이다(§11의 4번: 문맥 창의 일정 비율에서, 그리고 큰 스레드는 프롬프트 캐시가 식기 직전에, 효과 없는 컴팩션의 횟수 상한과 함께). 새 항목이 아니라 ADR-0022 `R1-B`의 구체안이다. Desk가 부르는 one-shot CLI에는 필요할 때 거는 압축이 없다(`docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md:174`의 `G6`). 우리 쪽에 지금 있는 것은 CLI 컴팩션이 아니라 호스트 재시드다. 1:1 봇은 마지막 입력 토큰이 min(90,000, 모델 창의 50%) 이상이면 체크포인트로 다시 시드한다(`DS/bot_chat_runner.rs:1396,1536-1545,1549`). 이 문단의 첫 판이 그 상수를 "대응 자리"라고 적은 것은 틀렸고, 재시드는 후보가 들어올 때 견줄 기준선이다. 재개 조건은 둘을 모두 채우는 것이다: `R1-B`의 재개 조건 셋(`:135`), 그리고 D1의 문맥 효율 지표(문맥 급감 횟수, 유휴 뒤 캐시 재기록)가 ADR-0033 §6의 스레드 단위 표본 관문을 채운 뒤 낭비를 보이는 것. 컴팩션 횟수는 운영 경로가 `turnKind`에 `compaction`을 적지 않아 0으로 나올 것이므로 `[추정]` 조건에서 뺀다. 조각이 아니다. ADR-0022의 `R1-B`·`R1-C` 재개 조건은 그대로 둔다.
 - **범위 4(낡은 사실 정정).**
   1. D4의 빌드 비용 문장(`A33:170`): `af-adr-lint`는 의존이 0개가 아니다(N20). "두 크레이트와 그 의존을 더 짓는다. 콜드 실행 시간을 잰 값으로 `timeout_s`를 정한다"로 고친다.
   2. §1.1의 "워커를 `af scope exec`로 붙이는 호출이 없다": 지금은 있다(노트 §1.1의 4c). `sessions.af_*`를 채우는 경로가 없다는 결론은 그대로다.
-  3. §5 H1 표: origin 줄과 `stepId` 형식은 "일치"로, request-id 줄은 "UUIDv5만 남음"으로 고친다(N16).
+  3. §5 H1 표: origin 줄은 "일치"로 고친다. request-id 줄은 "`stepId`의 글자 형식만 일치"로 고친다. 남은 일은 UUIDv5 하나가 아니다. `stepId`와 봇 run 키가 request-id에서 만들어지므로(`DS/features/af_cli/delegation.rs:690-691,705-707`) 두 값을 request-id보다 먼저 정하도록 만드는 순서도 바꿔야 한다(N16).
   4. 머리말의 기준 커밋과 본문의 `path:line`을 새 트리의 값으로 바꾼다. `CONTRACTS.md` 인용은 노트 §1.6의 대조표를 쓴다.
 - **누가.** 설계 담당이 쓰고 사람이 승인한다. §4.5는 "리뷰를 거치지 않았다"고 적혀 있다(`A33:271`). 이 개정으로 그 절이 리뷰를 한 번 거친다.
 - **수락.** `sh tools/lint-diff.sh --staged` 위반 0.
