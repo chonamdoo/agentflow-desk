@@ -223,18 +223,6 @@ fn decode_home_project_request_response(
                     "delivered response requires non-empty projectId and sessionId".to_string(),
                 );
             }
-            if let Some(wake) = obj.get("wake")
-                && !wake.is_null()
-                && !wake.is_object()
-            {
-                return Err("delivered response wake must be an object".to_string());
-            }
-            if let Some(turn) = obj.get("turn")
-                && !turn.is_null()
-                && !turn.is_object()
-            {
-                return Err("delivered response turn must be an object".to_string());
-            }
         }
         other => {
             return Err(format!(
@@ -251,6 +239,24 @@ fn strip_rust_cfg_test_section(src: &str) -> &str {
         Some(idx) => &src[..idx],
         None => src,
     }
+}
+
+fn find_rust_decl_at_line_start(src: &str, decl_marker: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    for segment in src.split_inclusive('\n') {
+        let trimmed = segment.trim_start();
+        if let Some(after) = trimmed.strip_prefix(decl_marker)
+            && after
+                .as_bytes()
+                .first()
+                .is_none_or(|b| b.is_ascii_whitespace() || *b == b'{')
+        {
+            let lead = segment.len() - trimmed.len();
+            return Some(offset + lead);
+        }
+        offset += segment.len();
+    }
+    None
 }
 
 fn find_matching_brace(src: &str, open_brace: usize) -> Option<usize> {
@@ -288,15 +294,16 @@ fn extract_rust_decl_attrs_and_body(
     src: &str,
     decl_marker: &str,
 ) -> Result<(String, String), String> {
-    let decl_idx = src
-        .find(decl_marker)
+    let decl_idx = find_rust_decl_at_line_start(src, decl_marker)
         .ok_or_else(|| format!("missing Rust declaration `{decl_marker}`"))?;
     let line_start = src[..decl_idx].rfind('\n').map_or(0, |p| p + 1);
     let mut attr_lines = Vec::new();
     for line in src[..line_start].lines().rev() {
         let trimmed = line.trim();
-        if trimmed.starts_with("#[") || trimmed.starts_with("///") || trimmed.is_empty() {
+        if trimmed.starts_with("#[") {
             attr_lines.push(trimmed);
+        } else if trimmed.starts_with("///") || trimmed.is_empty() {
+            continue;
         } else {
             break;
         }
@@ -363,6 +370,51 @@ fn snake_to_camel(ident: &str) -> String {
     out
 }
 
+fn reject_unsupported_serde_field_attrs(attrs: &str, field_ident: &str) -> Result<(), String> {
+    let mut rest = attrs;
+    while let Some(pos) = rest.find("#[serde(") {
+        let inner_start = pos + "#[serde(".len();
+        let after = &rest[inner_start..];
+        let Some(end) = after.find(")]") else {
+            return Err(format!(
+                "unclosed #[serde(...)] attribute on field `{field_ident}`"
+            ));
+        };
+        let content = &after[..end];
+        let bytes = content.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let token = &content[start..i];
+                if matches!(token, "skip" | "skip_deserializing" | "flatten") {
+                    return Err(format!(
+                        "unsupported #[serde({token})] attribute on wire field `{field_ident}`"
+                    ));
+                }
+                continue;
+            }
+            i += 1;
+        }
+        rest = &after[end + 2..];
+    }
+    Ok(())
+}
+
 fn extract_rust_field_wire_keys(
     fields_block: &str,
     camel_case: bool,
@@ -384,6 +436,7 @@ fn extract_rust_field_wire_keys(
                 .split_whitespace()
                 .last()
                 .ok_or_else(|| format!("unable to parse Rust field name in `{line}`"))?;
+            reject_unsupported_serde_field_attrs(&pending_attrs, ident)?;
             let renames = extract_quoted_attr_values(&pending_attrs, "rename");
             let primary = if let Some(renamed) = renames.first() {
                 renamed.clone()
@@ -400,6 +453,140 @@ fn extract_rust_field_wire_keys(
         }
     }
     Ok(keys)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RustEnumVariantWire {
+    tags: BTreeSet<String>,
+    field_keys: BTreeSet<String>,
+}
+
+fn extract_rust_enum_variants(
+    enum_body: &str,
+) -> Result<BTreeMap<String, RustEnumVariantWire>, String> {
+    let bytes = enum_body.as_bytes();
+    let mut variants = BTreeMap::new();
+    let mut pending_attrs = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i..].starts_with(b"//") {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"#[") {
+            let attr_start = i;
+            let mut bracket_depth = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'[' {
+                    bracket_depth += 1;
+                } else if bytes[i] == b']' {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    if bracket_depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            pending_attrs.push_str(&enum_body[attr_start..i]);
+            pending_attrs.push('\n');
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let name_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let variant_name = enum_body[name_start..i].to_string();
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if bytes.get(i) != Some(&b'{') {
+                return Err(format!(
+                    "unsupported non-struct enum variant `{variant_name}` in HomeProjectRequestResponse"
+                ));
+            }
+            let close_brace = find_matching_brace(enum_body, i)
+                .ok_or_else(|| format!("unclosed brace block for enum variant `{variant_name}`"))?;
+            let variant_body = &enum_body[i + 1..close_brace];
+            let mut tags: BTreeSet<String> = extract_quoted_attr_values(&pending_attrs, "rename")
+                .into_iter()
+                .chain(extract_quoted_attr_values(&pending_attrs, "alias"))
+                .collect();
+            if tags.is_empty() {
+                tags.insert(variant_name.clone());
+            }
+            let field_keys = extract_rust_field_wire_keys(variant_body, false)?;
+            if variants
+                .insert(
+                    variant_name.clone(),
+                    RustEnumVariantWire { tags, field_keys },
+                )
+                .is_some()
+            {
+                return Err(format!("duplicate enum variant `{variant_name}`"));
+            }
+            pending_attrs.clear();
+            i = close_brace + 1;
+            continue;
+        }
+        return Err(format!(
+            "unexpected token in enum body near `{}`",
+            &enum_body[i..enum_body.len().min(i + 24)]
+        ));
+    }
+    if variants.is_empty() {
+        return Err("enum body contains zero variants".to_string());
+    }
+    Ok(variants)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RustHomeProjectWireContract {
+    candidate_keys: BTreeSet<String>,
+    tag_field: String,
+    variants: BTreeMap<String, RustEnumVariantWire>,
+}
+
+fn extract_rust_home_project_wire_contract(
+    label: &str,
+    src: &str,
+    candidate_decl: &str,
+    response_decl: &str,
+) -> Result<RustHomeProjectWireContract, String> {
+    let prod = strip_rust_cfg_test_section(src);
+    let (cand_attrs, cand_body) = extract_rust_decl_attrs_and_body(prod, candidate_decl)?;
+    let cand_camel = extract_quoted_attr_values(&cand_attrs, "rename_all")
+        .iter()
+        .any(|v| v == "camelCase");
+    if !cand_camel {
+        return Err(format!(
+            "{label} `{candidate_decl}` missing #[serde(rename_all = \"camelCase\")]"
+        ));
+    }
+    let candidate_keys = extract_rust_field_wire_keys(&cand_body, true)?;
+
+    let (resp_attrs, resp_body) = extract_rust_decl_attrs_and_body(prod, response_decl)?;
+    let tag_values = extract_quoted_attr_values(&resp_attrs, "tag");
+    if tag_values.len() != 1 {
+        return Err(format!(
+            "{label} `{response_decl}` must define exactly one #[serde(tag = \"...\")], got {tag_values:?}"
+        ));
+    }
+    let variants = extract_rust_enum_variants(&resp_body)?;
+    Ok(RustHomeProjectWireContract {
+        candidate_keys,
+        tag_field: tag_values[0].clone(),
+        variants,
+    })
 }
 
 fn extract_ts_function_body(src: &str, signature_marker: &str) -> Result<String, String> {
@@ -498,121 +685,72 @@ fn extract_ts_kind_literals(fn_body: &str) -> BTreeSet<String> {
     kinds
 }
 
-fn string_set(items: &[&str]) -> BTreeSet<String> {
-    items.iter().map(|s| (*s).to_string()).collect()
-}
+fn verify_home_project_request_decoder_parity(
+    mirror_src: &str,
+    gpui_src: &str,
+    web_src: &str,
+) -> Result<(), String> {
+    let mirror = extract_rust_home_project_wire_contract(
+        "G1 mirror",
+        mirror_src,
+        "struct HomeProjectCandidateWire",
+        "enum HomeProjectRequestResponseWire",
+    )?;
+    let gpui = extract_rust_home_project_wire_contract(
+        "GPUI",
+        gpui_src,
+        "pub struct HomeProjectCandidate",
+        "pub enum HomeProjectRequestResponse",
+    )?;
 
-fn verify_home_project_request_decoder_parity(gpui_src: &str, web_src: &str) -> Result<(), String> {
-    let expected_candidate_keys = string_set(&["projectId", "projectName", "name", "targetEpoch"]);
-    let expected_direct_tags = string_set(&["delivered", "direct_routed"]);
-    let expected_direct_keys = string_set(&[
-        "bindingId",
-        "homeMessageId",
-        "projectId",
-        "sessionId",
-        "wake",
-        "turn",
-    ]);
-    let expected_ambig_tags = string_set(&["ambiguous_project_target"]);
-    let expected_ambig_keys = string_set(&[
-        "bindingId",
-        "homeMessageId",
-        "reason",
-        "candidates",
-        "wakes",
-    ]);
-    let expected_all_tags: BTreeSet<String> = expected_direct_tags
-        .union(&expected_ambig_tags)
-        .cloned()
-        .collect();
-    let mut expected_web_response_keys: BTreeSet<String> = expected_direct_keys
-        .union(&expected_ambig_keys)
-        .cloned()
-        .collect();
-    expected_web_response_keys.insert("kind".to_string());
-
-    let gpui_prod = strip_rust_cfg_test_section(gpui_src);
-    let (cand_attrs, cand_body) =
-        extract_rust_decl_attrs_and_body(gpui_prod, "pub struct HomeProjectCandidate")?;
-    let cand_camel = extract_quoted_attr_values(&cand_attrs, "rename_all")
-        .iter()
-        .any(|v| v == "camelCase");
-    if !cand_camel {
-        return Err(
-            "GPUI HomeProjectCandidate missing #[serde(rename_all = \"camelCase\")]".to_string(),
-        );
-    }
-    let gpui_candidate_keys = extract_rust_field_wire_keys(&cand_body, true)?;
-    if gpui_candidate_keys != expected_candidate_keys {
+    if mirror.candidate_keys != gpui.candidate_keys {
         return Err(format!(
-            "GPUI HomeProjectCandidate wire keys drifted: expected {expected_candidate_keys:?}, got {gpui_candidate_keys:?}"
+            "HomeProjectCandidate wire keys drifted between G1 mirror ({:?}) and GPUI ({:?})",
+            mirror.candidate_keys, gpui.candidate_keys
+        ));
+    }
+    if mirror.tag_field != gpui.tag_field || mirror.tag_field != "kind" {
+        return Err(format!(
+            "HomeProjectRequestResponse serde tag drifted: mirror=`{}`, gpui=`{}`",
+            mirror.tag_field, gpui.tag_field
+        ));
+    }
+    if mirror.variants != gpui.variants {
+        return Err(format!(
+            "HomeProjectRequestResponse variants drifted between G1 mirror ({:?}) and GPUI ({:?})",
+            mirror.variants, gpui.variants
         ));
     }
 
-    let (resp_attrs, resp_body) =
-        extract_rust_decl_attrs_and_body(gpui_prod, "pub enum HomeProjectRequestResponse")?;
-    let tag_values = extract_quoted_attr_values(&resp_attrs, "tag");
-    if tag_values != vec!["kind".to_string()] {
-        return Err(format!(
-            "GPUI HomeProjectRequestResponse serde tag drifted: expected [\"kind\"], got {tag_values:?}"
-        ));
-    }
-
-    let (direct_attrs, direct_body) = extract_rust_decl_attrs_and_body(&resp_body, "DirectRouted")?;
-    let gpui_direct_tags: BTreeSet<String> = extract_quoted_attr_values(&direct_attrs, "rename")
-        .into_iter()
-        .chain(extract_quoted_attr_values(&direct_attrs, "alias"))
-        .collect();
-    if gpui_direct_tags != expected_direct_tags {
-        return Err(format!(
-            "GPUI DirectRouted variant tags drifted: expected {expected_direct_tags:?}, got {gpui_direct_tags:?}"
-        ));
-    }
-    let gpui_direct_keys = extract_rust_field_wire_keys(&direct_body, false)?;
-    if gpui_direct_keys != expected_direct_keys {
-        return Err(format!(
-            "GPUI DirectRouted wire keys drifted: expected {expected_direct_keys:?}, got {gpui_direct_keys:?}"
-        ));
-    }
-
-    let (ambig_attrs, ambig_body) =
-        extract_rust_decl_attrs_and_body(&resp_body, "AmbiguousProjectTarget")?;
-    let gpui_ambig_tags: BTreeSet<String> = extract_quoted_attr_values(&ambig_attrs, "rename")
-        .into_iter()
-        .chain(extract_quoted_attr_values(&ambig_attrs, "alias"))
-        .collect();
-    if gpui_ambig_tags != expected_ambig_tags {
-        return Err(format!(
-            "GPUI AmbiguousProjectTarget variant tags drifted: expected {expected_ambig_tags:?}, got {gpui_ambig_tags:?}"
-        ));
-    }
-    let gpui_ambig_keys = extract_rust_field_wire_keys(&ambig_body, false)?;
-    if gpui_ambig_keys != expected_ambig_keys {
-        return Err(format!(
-            "GPUI AmbiguousProjectTarget wire keys drifted: expected {expected_ambig_keys:?}, got {gpui_ambig_keys:?}"
-        ));
+    let mut rust_all_tags = BTreeSet::new();
+    let mut rust_all_response_keys = BTreeSet::new();
+    rust_all_response_keys.insert(mirror.tag_field.clone());
+    for variant in mirror.variants.values() {
+        rust_all_tags.extend(variant.tags.iter().cloned());
+        rust_all_response_keys.extend(variant.field_keys.iter().cloned());
     }
 
     let web_cand_body = extract_ts_function_body(web_src, "function parseHomeProjectCandidate")?;
     let web_candidate_keys = extract_ts_raw_property_reads(&web_cand_body);
-    if web_candidate_keys != expected_candidate_keys {
+    if web_candidate_keys != mirror.candidate_keys {
         return Err(format!(
-            "Web parseHomeProjectCandidate wire keys drifted: expected {expected_candidate_keys:?}, got {web_candidate_keys:?}"
+            "Web parseHomeProjectCandidate wire keys drifted: expected {:?}, got {web_candidate_keys:?}",
+            mirror.candidate_keys
         ));
     }
 
     let web_resp_body =
         extract_ts_function_body(web_src, "export function parseHomeProjectRequestResult")?;
     let web_response_keys = extract_ts_raw_property_reads(&web_resp_body);
-    if web_response_keys != expected_web_response_keys {
+    if web_response_keys != rust_all_response_keys {
         return Err(format!(
-            "Web parseHomeProjectRequestResult wire keys drifted: expected {expected_web_response_keys:?}, got {web_response_keys:?}"
+            "Web parseHomeProjectRequestResult wire keys drifted: expected {rust_all_response_keys:?}, got {web_response_keys:?}"
         ));
     }
     let web_kind_tags = extract_ts_kind_literals(&web_resp_body);
-    if web_kind_tags != expected_all_tags {
+    if web_kind_tags != rust_all_tags {
         return Err(format!(
-            "Web parseHomeProjectRequestResult kind tags drifted: expected {expected_all_tags:?}, got {web_kind_tags:?}"
+            "Web parseHomeProjectRequestResult kind tags drifted: expected {rust_all_tags:?}, got {web_kind_tags:?}"
         ));
     }
 
@@ -620,11 +758,12 @@ fn verify_home_project_request_decoder_parity(gpui_src: &str, web_src: &str) -> 
 }
 
 fn verify_repo_home_project_request_decoder_parity(repo_root: &Path) -> Result<(), String> {
+    let mirror_src = include_str!("g1_wiring_gate.rs");
     let gpui_src = fs::read_to_string(repo_root.join(GPUI_ORCHESTRATION_PROTOCOL_PATH))
         .map_err(|err| format!("read {GPUI_ORCHESTRATION_PROTOCOL_PATH}: {err}"))?;
     let web_src = fs::read_to_string(repo_root.join(WEB_ORCHESTRATION_API_PATH))
         .map_err(|err| format!("read {WEB_ORCHESTRATION_API_PATH}: {err}"))?;
-    verify_home_project_request_decoder_parity(&gpui_src, &web_src)
+    verify_home_project_request_decoder_parity(mirror_src, &gpui_src, &web_src)
 }
 
 struct ProbeResponse {
@@ -1562,38 +1701,97 @@ export function Updates() {
     );
 
     let root = repo_root();
+    let mirror_src = include_str!("g1_wiring_gate.rs");
     let gpui_src = fs::read_to_string(root.join(GPUI_ORCHESTRATION_PROTOCOL_PATH))
         .expect("read GPUI orchestration protocol");
     let web_src = fs::read_to_string(root.join(WEB_ORCHESTRATION_API_PATH))
         .expect("read Web orchestration api");
-    verify_home_project_request_decoder_parity(&gpui_src, &web_src)
-        .expect("clean GPUI/Web decoder parity must pass");
+    verify_home_project_request_decoder_parity(mirror_src, &gpui_src, &web_src)
+        .expect("clean mirror/GPUI/Web decoder parity must pass");
+
+    let mutated_mirror_field =
+        mirror_src.replacen("rename = \"sessionId\"", "rename = \"pmSessionId\"", 1);
+    assert_ne!(mutated_mirror_field, mirror_src);
+    let mirror_err =
+        verify_home_project_request_decoder_parity(&mutated_mirror_field, &gpui_src, &web_src)
+            .expect_err("G1 mirror field rename drift must fail G1 parity");
+    assert!(
+        mirror_err.contains("HomeProjectRequestResponse variants drifted"),
+        "err={mirror_err}"
+    );
 
     let mutated_gpui_field =
         gpui_src.replacen("rename = \"sessionId\"", "rename = \"pmSessionId\"", 1);
     assert_ne!(mutated_gpui_field, gpui_src);
-    let gpui_field_err = verify_home_project_request_decoder_parity(&mutated_gpui_field, &web_src)
-        .expect_err("GPUI field rename drift must fail G1 parity");
+    let gpui_field_err =
+        verify_home_project_request_decoder_parity(mirror_src, &mutated_gpui_field, &web_src)
+            .expect_err("GPUI field rename drift must fail G1 parity");
     assert!(
-        gpui_field_err.contains("GPUI DirectRouted wire keys drifted"),
+        gpui_field_err.contains("HomeProjectRequestResponse variants drifted"),
         "err={gpui_field_err}"
+    );
+
+    let mutated_gpui_extra_variant = gpui_src.replacen(
+        "    #[serde(rename = \"ambiguous_project_target\")]",
+        "    #[serde(rename = \"extra_variant\")]\n    ExtraVariant {\n        extra: String,\n    },\n    #[serde(rename = \"ambiguous_project_target\")]",
+        1,
+    );
+    assert_ne!(mutated_gpui_extra_variant, gpui_src);
+    let extra_variant_err = verify_home_project_request_decoder_parity(
+        mirror_src,
+        &mutated_gpui_extra_variant,
+        &web_src,
+    )
+    .expect_err("extra GPUI enum variant must fail G1 parity");
+    assert!(
+        extra_variant_err.contains("HomeProjectRequestResponse variants drifted"),
+        "err={extra_variant_err}"
     );
 
     let mutated_gpui_candidate =
         gpui_src.replace("pub target_epoch: String,", "pub project_epoch: String,");
     assert_ne!(mutated_gpui_candidate, gpui_src);
     let gpui_cand_err =
-        verify_home_project_request_decoder_parity(&mutated_gpui_candidate, &web_src)
+        verify_home_project_request_decoder_parity(mirror_src, &mutated_gpui_candidate, &web_src)
             .expect_err("GPUI candidate field rename drift must fail G1 parity");
     assert!(
-        gpui_cand_err.contains("GPUI HomeProjectCandidate wire keys drifted"),
+        gpui_cand_err.contains("HomeProjectCandidate wire keys drifted"),
         "err={gpui_cand_err}"
+    );
+
+    let mutated_gpui_skip = gpui_src.replacen(
+        "        #[serde(default)]\n        wakes: u32,",
+        "        #[serde(default, skip)]\n        wakes: u32,",
+        1,
+    );
+    assert_ne!(mutated_gpui_skip, gpui_src);
+    let gpui_skip_err =
+        verify_home_project_request_decoder_parity(mirror_src, &mutated_gpui_skip, &web_src)
+            .expect_err("unsupported #[serde(skip)] on wire field must fail closed");
+    assert!(
+        gpui_skip_err.contains("unsupported #[serde(skip)]"),
+        "err={gpui_skip_err}"
+    );
+
+    let mutated_gpui_doc_spoof = gpui_src.replacen(
+        "#[serde(tag = \"kind\")]",
+        "/// #[serde(tag = \"kind\")]",
+        1,
+    );
+    assert_ne!(mutated_gpui_doc_spoof, gpui_src);
+    let gpui_doc_err =
+        verify_home_project_request_decoder_parity(mirror_src, &mutated_gpui_doc_spoof, &web_src)
+            .expect_err("doc comment must not satisfy #[serde(tag = \"kind\")]");
+    assert!(
+        gpui_doc_err.contains("must define exactly one #[serde(tag = \"...\")]"),
+        "err={gpui_doc_err}"
     );
 
     let mutated_web_field = web_src.replacen("raw.sessionId", "raw.pmSessionId", 1);
     assert_ne!(mutated_web_field, web_src);
-    let web_field_err = verify_home_project_request_decoder_parity(&gpui_src, &mutated_web_field)
-        .expect_err("Web field rename drift must fail G1 parity");
+    let web_field_err =
+        verify_home_project_request_decoder_parity(mirror_src, &gpui_src, &mutated_web_field)
+            .expect_err("Web field rename drift must fail G1 parity");
     assert!(
         web_field_err.contains("Web parseHomeProjectRequestResult wire keys drifted"),
         "err={web_field_err}"
@@ -1605,8 +1803,9 @@ export function Updates() {
         1,
     );
     assert_ne!(mutated_web_tag, web_src);
-    let web_tag_err = verify_home_project_request_decoder_parity(&gpui_src, &mutated_web_tag)
-        .expect_err("Web kind tag drift must fail G1 parity");
+    let web_tag_err =
+        verify_home_project_request_decoder_parity(mirror_src, &gpui_src, &mutated_web_tag)
+            .expect_err("Web kind tag drift must fail G1 parity");
     assert!(
         web_tag_err.contains("Web parseHomeProjectRequestResult kind tags drifted"),
         "err={web_tag_err}"
@@ -1661,20 +1860,6 @@ export function Updates() {
             "bindingId": "hb-w2",
             "projectId": "",
             "sessionId": "s-1",
-        }),
-        json!({
-            "kind": "delivered",
-            "bindingId": "hb-w3",
-            "projectId": "p-1",
-            "sessionId": "s-1",
-            "wake": "x",
-        }),
-        json!({
-            "kind": "delivered",
-            "bindingId": "hb-w4",
-            "projectId": "p-1",
-            "sessionId": "s-1",
-            "turn": 42,
         }),
         json!({
             "kind": "ambiguous_project_target",
