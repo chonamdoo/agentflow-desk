@@ -470,6 +470,22 @@ fn format_server_metrics(m: &ServerMeasurements, b: &ServerBudgets) -> String {
     )
 }
 
+fn parse_cpuinfo_model(raw: &str) -> Option<String> {
+    let field = |key: &str| {
+        raw.lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.trim() == key)
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    if let Some(name) = field("model name") {
+        return Some(name);
+    }
+    let implementer = field("CPU implementer")?;
+    let part = field("CPU part")?;
+    Some(format!("arm64 implementer={implementer} part={part}"))
+}
+
 fn host_cpu_model() -> String {
     let model = if cfg!(target_os = "macos") {
         Command::new("sysctl")
@@ -478,27 +494,18 @@ fn host_cpu_model() -> String {
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|m| !m.is_empty())
     } else {
-        fs::read_to_string("/proc/cpuinfo").ok().and_then(|raw| {
-            raw.lines()
-                .find(|l| l.starts_with("model name"))
-                .and_then(|l| l.split_once(':'))
-                .map(|(_, v)| v.trim().to_string())
-        })
+        fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|raw| parse_cpuinfo_model(&raw))
     };
-    model
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| "unknown".to_string())
+    model.unwrap_or_else(|| "unknown".to_string())
 }
 
-fn format_host_line() -> String {
-    let cpus = std::thread::available_parallelism()
-        .map(|n| n.get().to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
-    format!(
-        "server-gate HOST: cpu_model={} logical_cpus={cpus}",
-        host_cpu_model()
-    )
+fn format_host_line(cpu_model: &str, logical_cpus: Option<usize>) -> String {
+    let cpus = logical_cpus.map_or_else(|| "unknown".to_string(), |n| n.to_string());
+    format!("server-gate HOST: cpu_model={cpu_model} logical_cpus={cpus}")
 }
 
 fn spawn_line_reader(
@@ -1109,7 +1116,12 @@ fn run_cli_inner(args: &[String], stdout: &mut dyn Write) -> Result<(), (i32, St
         let srv_m =
             measure_server_via_runner(&repo_root, &server_target, &server_bin, &migrations_dir, sb)
                 .map_err(|e| (1, format!("ERROR: {e}")))?;
-        let _ = writeln!(stdout, "{}", format_host_line());
+        let logical_cpus = std::thread::available_parallelism().ok().map(|n| n.get());
+        let _ = writeln!(
+            stdout,
+            "{}",
+            format_host_line(&host_cpu_model(), logical_cpus)
+        );
         let _ = writeln!(stdout, "{}", format_server_metrics(&srv_m, sb));
         validate_server_measurements(&srv_m, sb).map_err(|e| (1, e))?;
 
@@ -1444,6 +1456,58 @@ mod tests {
         assert_eq!(loaded.server.cold_runs, 5);
         assert_eq!(loaded.server.cold_start_p50_ms, 200.0);
         assert_eq!(loaded.server.cold_start_p95_ms, 300.0);
+    }
+
+    #[test]
+    fn host_line_carries_cpu_model_and_logical_cpus() {
+        assert_eq!(
+            format_host_line("Apple M5 Pro", Some(18)),
+            "server-gate HOST: cpu_model=Apple M5 Pro logical_cpus=18"
+        );
+        assert_eq!(
+            format_host_line("unknown", None),
+            "server-gate HOST: cpu_model=unknown logical_cpus=unknown"
+        );
+    }
+
+    #[test]
+    fn cpuinfo_model_handles_x86_arm64_and_unknown() {
+        let x86 = "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Xeon(R) CPU @ 2.20GHz\n";
+        assert_eq!(
+            parse_cpuinfo_model(x86).as_deref(),
+            Some("Intel(R) Xeon(R) CPU @ 2.20GHz")
+        );
+        let arm = "processor\t: 0\nBogoMIPS\t: 50.00\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x3\nCPU part\t: 0xd0c\n";
+        assert_eq!(
+            parse_cpuinfo_model(arm).as_deref(),
+            Some("arm64 implementer=0x41 part=0xd0c")
+        );
+        assert_eq!(parse_cpuinfo_model("processor\t: 0\n"), None);
+    }
+
+    #[test]
+    fn runner_report_json_parses_as_gate_measurements() {
+        let cold = af_journey_runner::bench_server::summarize_cold_samples(&[
+            140.0, 110.0, 150.0, 120.0, 125.5,
+        ])
+        .expect("summary");
+        let report = af_journey_runner::bench_server::ServerBenchReport {
+            amfi_warmup_ms: 1.0,
+            cold_p50_ms: cold.p50_ms,
+            cold_p95_ms: cold.p95_ms,
+            cold_min_ms: cold.min_ms,
+            cold_samples_ms: cold.sorted_ms.clone(),
+            idle_rss_kib: 4,
+            health_p50_ms: 0.1,
+            health_p95_ms: 0.2,
+            snapshot_p50_ms: 0.3,
+            snapshot_p95_ms: 0.4,
+        };
+        let json = serde_json::to_string(&report).expect("serialize");
+        let parsed: ServerMeasurements = serde_json::from_str(&json).expect("gate parses runner");
+        assert_eq!(parsed.cold_samples_ms, cold.sorted_ms);
+        assert_eq!(parsed.cold_min_ms, 110.0);
+        assert_eq!(parsed.cold_p95_ms, 150.0);
     }
 
     #[test]
