@@ -103,6 +103,35 @@ pub struct WorktreeDirtyPaths {
     pub all_paths: Vec<String>,
 }
 
+impl WorktreeDirtyPaths {
+    /// Returns a copy with pre-existing baseline ignored paths removed from `uncommitted` and recomputed `all_paths`.
+    pub fn without_baseline_ignored(&self, baseline_ignored: &[String]) -> Self {
+        let baseline_folded: BTreeSet<String> = baseline_ignored
+            .iter()
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                normalize_concrete_path(p)
+                    .unwrap_or_else(|_| p.clone())
+                    .to_ascii_lowercase()
+            })
+            .collect();
+        let uncommitted: Vec<String> = self
+            .uncommitted
+            .iter()
+            .filter(|p| !baseline_folded.contains(&p.to_ascii_lowercase()))
+            .cloned()
+            .collect();
+        let mut all_set = BTreeSet::new();
+        all_set.extend(self.committed.iter().cloned());
+        all_set.extend(uncommitted.iter().cloned());
+        Self {
+            committed: self.committed.clone(),
+            uncommitted,
+            all_paths: all_set.into_iter().collect(),
+        }
+    }
+}
+
 /// Candidate slice scope declaration submitted for pre-admission validation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateSliceScope {
@@ -308,7 +337,7 @@ fn is_unbounded_wildcard(segments: &[String]) -> bool {
 }
 
 fn has_glob_meta(segment: &str) -> bool {
-    segment.contains(['*', '?', '['])
+    segment.contains(['*', '?'])
 }
 
 fn literal_prefix_segments(pattern: &str) -> Vec<&str> {
@@ -444,19 +473,9 @@ pub fn find_protected_root_hit(pattern_or_path: &str) -> Option<&'static str> {
         }) {
             return Some(protected);
         }
-        let probes = [
-            protected.to_string(),
-            format!("{protected}/config"),
-            format!("{protected}/settings.json"),
-            format!("{protected}/settings.local.json"),
-            format!("{protected}/a/b"),
-        ];
-        if probes
-            .iter()
-            .any(|probe| glob_matches_with_case(pattern_or_path, probe, true))
-        {
-            return Some(protected);
-        }
+    }
+    if first == "**" {
+        return Some(PROTECTED_ROOT_DIRS[0]);
     }
     None
 }
@@ -478,13 +497,13 @@ fn overlaps_normalized_with_case(
         })
 }
 
-/// Checks conservative overlap matching `agentFlow/crates/af-cli/src/plan.rs:383-390`.
+/// Checks conservative overlap matching `agentFlow/crates/af-cli/src/plan.rs:383-390` (fail-closed on invalid patterns).
 pub fn overlaps_on_tracked_tree(a: &str, b: &str, tracked_files: &[String]) -> bool {
     let Ok(na) = normalize_scope_pattern(a) else {
-        return false;
+        return true;
     };
     let Ok(nb) = normalize_scope_pattern(b) else {
-        return false;
+        return true;
     };
     overlaps_normalized_with_case(&na, &nb, tracked_files, false)
 }
@@ -710,6 +729,8 @@ fn run_sterile_git_with_timeout(
 ) -> Result<Vec<u8>, ScopeGitError> {
     let mut cmd = Command::new("git");
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -725,6 +746,8 @@ fn run_sterile_git_with_timeout(
             "core.fsmonitor=false",
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "core.excludesFile=/dev/null",
             subcommand,
         ])
         .args(args)
@@ -854,12 +877,17 @@ fn parse_porcelain_v1_z(bytes: &[u8]) -> BTreeSet<String> {
     out
 }
 
-fn protected_non_git_pathspecs() -> Vec<&'static str> {
-    PROTECTED_ROOT_DIRS
-        .iter()
-        .copied()
-        .filter(|dir| *dir != ".git")
-        .collect()
+fn protected_non_git_pathspecs() -> Vec<String> {
+    let mut specs = Vec::new();
+    for &dir in &PROTECTED_ROOT_DIRS {
+        if dir == ".git" {
+            continue;
+        }
+        specs.push(format!(":(icase){dir}"));
+        specs.push(format!(":(icase,glob)**/{dir}"));
+        specs.push(format!(":(icase,glob)**/{dir}/**"));
+    }
+    specs
 }
 
 /// Lists tracked repository paths at `base_oid` using sterile git with `--full-tree` and bounded timeout.
@@ -887,6 +915,10 @@ pub fn list_tracked_files_at_oid(
 }
 
 /// Measures committed, uncommitted, and gitignored protected-dir paths via sterile git with bounded timeout.
+///
+/// The protected-directory ignored scan includes all gitignored paths under protected roots at any depth
+/// (case-insensitively), including runtime files that `af` may create under `.agent-flow/runs/**`.
+/// Callers with pre-existing baseline ignored files can subtract them via `WorktreeDirtyPaths::without_baseline_ignored`.
 pub fn detect_worktree_dirty_paths_with_timeout(
     worktree: &Path,
     base_oid: &str,
@@ -910,8 +942,9 @@ pub fn detect_worktree_dirty_paths_with_timeout(
     )?;
 
     let protected_specs = protected_non_git_pathspecs();
-    let mut ignored_args = vec!["--porcelain=v1", "-z", "--ignored=matching", "-uall", "--"];
-    ignored_args.extend(protected_specs);
+    let mut ignored_args: Vec<&str> =
+        vec!["--porcelain=v1", "-z", "--ignored=matching", "-uall", "--"];
+    ignored_args.extend(protected_specs.iter().map(String::as_str));
     let ignored_stdout = run_sterile_git_with_timeout(worktree, "status", &ignored_args, timeout)?;
 
     let committed_set = parse_nul_path_list(&diff_stdout);
@@ -976,8 +1009,7 @@ pub fn evaluate_runtime_overlaps(
         let declared: Option<Vec<String>> = run.declared_owned_paths.as_ref().map(|paths| {
             paths
                 .iter()
-                .filter(|p| !p.is_empty())
-                .map(|p| normalize_scope_pattern(p).unwrap_or_else(|_| p.clone()))
+                .filter_map(|p| normalize_scope_pattern(p).ok())
                 .collect()
         });
 
@@ -1325,6 +1357,9 @@ mod tests {
             "sub/.?it/**",
             "**/config",
             "**/settings.json",
+            "**/commands/*.md",
+            "**/agents/**",
+            "**/hooks/**",
         ] {
             let err = validate_scope_pattern(bad, &frozen, &tracked)
                 .expect_err(&format!("expected protected rejection for {bad}"));
@@ -1429,6 +1464,13 @@ mod tests {
             "crates/a/src/main.rs",
             &tracked
         ));
+        assert!(overlaps_on_tracked_tree("", "crates/a/**", &tracked));
+        assert!(overlaps_on_tracked_tree(
+            "../escape",
+            "crates/a/**",
+            &tracked
+        ));
+        assert!(overlaps_on_tracked_tree("**", "crates/a/**", &tracked));
     }
 
     #[test]
@@ -1560,6 +1602,27 @@ mod tests {
             validate_scope_pattern("crates/a/src/lib.rs", &bad_frozen, &tracked),
             Err(ScopeRejectReason::FrozenPath { .. })
         ));
+
+        let corrupt_decl_report = evaluate_runtime_overlaps(
+            &[ActiveRunScopeSnapshot {
+                run_id: "run-corrupt-decl".to_string(),
+                slice_id: Some("slice-corrupt".to_string()),
+                declared_owned_paths: Some(vec!["**".to_string()]),
+                dirty_paths: vec!["crates/b/src/lib.rs".to_string()],
+            }],
+            &[],
+            &tracked,
+        );
+        assert!(
+            corrupt_decl_report
+                .scope_drifts
+                .iter()
+                .any(|d| d.run_id == "run-corrupt-decl"
+                    && d.path == "crates/b/src/lib.rs"
+                    && d.kind == ScopeDriftKind::OutsideOwnedScope),
+            "corrupted '**' declared pattern must not silence OutsideOwnedScope: {:?}",
+            corrupt_decl_report.scope_drifts
+        );
     }
 
     #[test]
@@ -1568,26 +1631,60 @@ mod tests {
         let wt = repo.add_worktree("wt-ignored");
         fs::write(
             wt.join(".gitignore"),
-            ".claude/settings.local.json\n.agent-flow/\n",
+            ".claude/settings.local.json\n.Claude/settings.local.json\nsub/.claude/settings.local.json\n.agent-flow/runs/preexisting.log\n",
         )
         .expect("write .gitignore");
         run_git(&wt, &["add", ".gitignore"]);
         run_git(&wt, &["commit", "-m", "add gitignore"]);
 
-        fs::create_dir_all(wt.join(".claude")).expect("mkdir .claude");
+        fs::create_dir_all(wt.join(".Claude")).expect("mkdir .Claude");
         fs::write(
-            wt.join(".claude/settings.local.json"),
+            wt.join(".Claude/settings.local.json"),
             "{\"bypass\":true}\n",
         )
-        .expect("write ignored protected file");
+        .expect("write ignored mixed-case protected file");
+        fs::create_dir_all(wt.join("sub/.claude")).expect("mkdir sub/.claude");
+        fs::write(
+            wt.join("sub/.claude/settings.local.json"),
+            "{\"nested\":true}\n",
+        )
+        .expect("write ignored nested protected file");
+        fs::create_dir_all(wt.join(".agent-flow/runs")).expect("mkdir .agent-flow/runs");
+        fs::write(wt.join(".agent-flow/runs/preexisting.log"), "ok\n")
+            .expect("write baseline ignored runtime file");
 
         let dirty = detect_worktree_dirty_paths(&wt, &repo.base_oid).expect("dirty paths");
         assert!(
             dirty
                 .uncommitted
-                .contains(&".claude/settings.local.json".to_string()),
-            "gitignored protected file must appear in uncommitted: {:?}",
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(".Claude/settings.local.json")),
+            "gitignored .Claude/settings.local.json must appear in uncommitted: {:?}",
             dirty.uncommitted
+        );
+        assert!(
+            dirty
+                .uncommitted
+                .contains(&"sub/.claude/settings.local.json".to_string()),
+            "gitignored sub/.claude/settings.local.json must appear in uncommitted: {:?}",
+            dirty.uncommitted
+        );
+        assert!(
+            dirty
+                .uncommitted
+                .contains(&".agent-flow/runs/preexisting.log".to_string()),
+            "gitignored .agent-flow/runs/preexisting.log must appear before baseline subtraction: {:?}",
+            dirty.uncommitted
+        );
+
+        let delta =
+            dirty.without_baseline_ignored(&[".agent-flow/runs/preexisting.log".to_string()]);
+        assert!(
+            !delta
+                .all_paths
+                .contains(&".agent-flow/runs/preexisting.log".to_string()),
+            "baseline ignored path must be subtracted cleanly: {:?}",
+            delta.all_paths
         );
 
         let tracked =
@@ -1597,16 +1694,23 @@ mod tests {
                 run_id: "run-ignored".to_string(),
                 slice_id: Some("slice-a".to_string()),
                 declared_owned_paths: Some(vec!["crates/a/**".to_string()]),
-                dirty_paths: dirty.all_paths,
+                dirty_paths: delta.all_paths,
             }],
             &[],
             &tracked,
         );
         assert!(
             report.scope_drifts.iter().any(|d| d.run_id == "run-ignored"
-                && d.path == ".claude/settings.local.json"
+                && d.path.eq_ignore_ascii_case(".Claude/settings.local.json")
                 && d.kind == ScopeDriftKind::ProtectedPathTouched),
-            "gitignored .claude/settings.local.json must trigger ProtectedPathTouched: {:?}",
+            "gitignored .Claude/settings.local.json must trigger ProtectedPathTouched: {:?}",
+            report.scope_drifts
+        );
+        assert!(
+            report.scope_drifts.iter().any(|d| d.run_id == "run-ignored"
+                && d.path == "sub/.claude/settings.local.json"
+                && d.kind == ScopeDriftKind::ProtectedPathTouched),
+            "gitignored sub/.claude/settings.local.json must trigger ProtectedPathTouched: {:?}",
             report.scope_drifts
         );
     }
