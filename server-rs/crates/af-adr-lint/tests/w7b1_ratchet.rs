@@ -372,6 +372,58 @@ fn vertical_slice_dod_blocks_unpaired_ui_and_route_prs_and_allows_exempt_or_jour
         String::from_utf8_lossy(&route_pass.stderr)
     );
 
+    let gpui_repo = setup_base_repo("vertical-gpui-journey");
+    let gpui_root = gpui_repo.path().to_str().expect("utf8");
+    gpui_repo.git(&["checkout", "-b", "feat/gpui-ui-journey"]);
+    gpui_repo.write(
+        "experiments/desk-gpui/crates/desk-gpui/src/composer_panel.rs",
+        "pub fn render_composer() -> &'static str { \"composer\" }\n",
+    );
+    gpui_repo.git(&["add", "."]);
+    gpui_repo.git(&["commit", "-m", "gpui ui without journey"]);
+
+    let gpui_missing = run_cli(&["--repo-root", gpui_root, "--base", "main"]);
+    assert_eq!(gpui_missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&gpui_missing.stderr).contains(VERTICAL_SLICE_DOD_RULE));
+
+    let gpui_journey =
+        "experiments/desk-gpui/crates/desk-gpui/tests/composer_real_server_journey.rs";
+    gpui_repo.write(
+        gpui_journey,
+        "#[test]\nfn composer_flow() { assert_eq!(1, 1); }\n",
+    );
+    gpui_repo.git(&["add", "."]);
+    gpui_repo.git(&["commit", "-m", "journey without real server reference"]);
+
+    let gpui_unreferenced = run_cli(&["--repo-root", gpui_root, "--base", "main"]);
+    assert_eq!(gpui_unreferenced.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&gpui_unreferenced.stderr).contains(VERTICAL_SLICE_DOD_RULE));
+
+    gpui_repo.write(
+        gpui_journey,
+        "#[test]\nfn composer_flow() {\n    let state = MockServerState::default();\n    let bin = std::env::var(\"AF_DESK_SERVER_BIN\");\n    assert!(bin.is_ok() || state.ready());\n}\n",
+    );
+    gpui_repo.git(&["add", "."]);
+    gpui_repo.git(&["commit", "-m", "mocked journey"]);
+
+    let gpui_mocked = run_cli(&["--repo-root", gpui_root, "--base", "main"]);
+    assert_eq!(gpui_mocked.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&gpui_mocked.stderr).contains(VERTICAL_SLICE_DOD_RULE));
+
+    gpui_repo.write(
+        gpui_journey,
+        "#[test]\nfn composer_flow() {\n    let bin = std::env::var(\"AF_DESK_SERVER_BIN\").expect(\"server bin\");\n    let mut child = std::process::Command::new(bin).spawn().expect(\"spawn af-desk-server\");\n    child.kill().expect(\"kill\");\n}\n",
+    );
+    gpui_repo.git(&["add", "."]);
+    gpui_repo.git(&["commit", "-m", "real server journey"]);
+
+    let gpui_pass = run_cli(&["--repo-root", gpui_root, "--base", "main"]);
+    assert!(
+        gpui_pass.status.success(),
+        "gpui real-server journey should pass: {}",
+        String::from_utf8_lossy(&gpui_pass.stderr)
+    );
+
     let exempt_repo = setup_base_repo("vertical-exempt");
     let exempt_root = exempt_repo.path().to_str().expect("utf8");
     exempt_repo.git(&["checkout", "-b", "feat/exempt-tokens"]);
@@ -396,6 +448,134 @@ fn vertical_slice_dod_blocks_unpaired_ui_and_route_prs_and_allows_exempt_or_jour
         "exempt edits should pass: {}",
         String::from_utf8_lossy(&exempt_pass.stderr)
     );
+}
+
+const GPUI_UI_FILE: &str = "experiments/desk-gpui/crates/desk-gpui/src/composer_panel.rs";
+const GPUI_TESTS: &str = "experiments/desk-gpui/crates/desk-gpui/tests/";
+const GPUI_SPAWN_BODY: &str = "#[test]\nfn flow() {\n    let bin = std::env::var(\"AF_DESK_SERVER_BIN\").expect(\"bin\");\n    let mut child = std::process::Command::new(bin).spawn().expect(\"spawn\");\n    child.kill().expect(\"kill\");\n}\n";
+
+fn gpui_journey_passes(prefix: &str, base_files: &[(&str, &str)], files: &[(&str, &str)]) -> bool {
+    let repo = setup_base_repo(prefix);
+    let root = repo.path().to_str().expect("utf8");
+    if !base_files.is_empty() {
+        for (rel, body) in base_files {
+            repo.write(rel, body);
+        }
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "base journey files"]);
+    }
+    repo.git(&["checkout", "-b", "feat/gpui-case"]);
+    repo.write(
+        GPUI_UI_FILE,
+        "pub fn render_composer() -> &'static str { \"composer\" }\n",
+    );
+    for (rel, body) in files {
+        repo.write(rel, body);
+    }
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "case"]);
+    let out = run_cli(&["--repo-root", root, "--base", "main"]);
+    if out.status.success() {
+        return true;
+    }
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains(VERTICAL_SLICE_DOD_RULE));
+    false
+}
+
+#[test]
+fn gpui_ui_journey_requires_direct_child_named_file_with_server_token_and_spawn() {
+    let tests = |name: &str| format!("{GPUI_TESTS}{name}");
+
+    for (prefix, name, body) in [
+        (
+            "gpui-ok-rs",
+            "composer_real_server_journey.rs",
+            GPUI_SPAWN_BODY,
+        ),
+        (
+            "gpui-ok-token",
+            "composer_real_server_journey.rs",
+            "#[test]\nfn flow() {\n    let mut child = std::process::Command::new(\"af-desk-server\").spawn().expect(\"spawn\");\n    child.kill().expect(\"kill\");\n}\n",
+        ),
+        ("gpui-ok-journey", "composer_journey.rs", GPUI_SPAWN_BODY),
+        ("gpui-ok-e2e", "composer_e2e.rs", GPUI_SPAWN_BODY),
+    ] {
+        let path = tests(name);
+        assert!(
+            gpui_journey_passes(prefix, &[], &[(path.as_str(), body)]),
+            "{name} should qualify"
+        );
+    }
+
+    let layout = tests("settings_pane_layout.rs");
+    assert!(!gpui_journey_passes(
+        "gpui-bad-name",
+        &[],
+        &[(layout.as_str(), GPUI_SPAWN_BODY)]
+    ));
+
+    let nested = tests("support/real_server_helpers.rs");
+    assert!(!gpui_journey_passes(
+        "gpui-bad-nested",
+        &[],
+        &[(nested.as_str(), GPUI_SPAWN_BODY)]
+    ));
+
+    let no_spawn = tests("composer_real_server_journey.rs");
+    assert!(!gpui_journey_passes(
+        "gpui-bad-nospawn",
+        &[],
+        &[(
+            no_spawn.as_str(),
+            "#[test]\nfn flow() {\n    let bin = std::env::var(\"AF_DESK_SERVER_BIN\").expect(\"bin\");\n    let out = std::process::Command::new(bin).output().expect(\"run\");\n    assert!(out.status.success());\n}\n"
+        )]
+    ));
+
+    assert!(!gpui_journey_passes(
+        "gpui-bad-comment-token",
+        &[],
+        &[(
+            no_spawn.as_str(),
+            "// AF_DESK_SERVER_BIN af-desk-server\n#[test]\nfn flow() {\n    let mut child = std::process::Command::new(\"other\").spawn().expect(\"spawn\");\n    child.kill().expect(\"kill\");\n}\n"
+        )]
+    ));
+
+    let premocked = "#[test]\nfn flow() {\n    let _state = MockServerState::default();\n    let bin = std::env::var(\"AF_DESK_SERVER_BIN\").expect(\"bin\");\n    let mut child = std::process::Command::new(bin).spawn().expect(\"spawn\");\n    child.kill().expect(\"kill\");\n}\n";
+    assert!(!gpui_journey_passes(
+        "gpui-bad-premocked",
+        &[(no_spawn.as_str(), premocked)],
+        &[(
+            no_spawn.as_str(),
+            &format!("{premocked}fn extra() {{ assert_eq!(1, 1); }}\n")
+        )]
+    ));
+
+    let ignored = format!("#[ignore]\n{GPUI_SPAWN_BODY}");
+    assert!(!gpui_journey_passes(
+        "gpui-bad-preignored",
+        &[(no_spawn.as_str(), ignored.as_str())],
+        &[(
+            no_spawn.as_str(),
+            &format!("{ignored}fn extra() {{ assert_eq!(1, 1); }}\n")
+        )]
+    ));
+
+    assert!(!gpui_journey_passes(
+        "gpui-bad-thread-spawn",
+        &[],
+        &[(
+            no_spawn.as_str(),
+            "#[test]\nfn flow() {\n    let _bin = std::env::var(\"AF_DESK_SERVER_BIN\");\n    let h = std::thread::Builder::new().spawn(|| 1).expect(\"spawn\");\n    h.join().expect(\"join\");\n}\n"
+        )]
+    ));
+
+    let bare = tests("x_real_server.rs");
+    assert!(gpui_journey_passes(
+        "gpui-ok-bare-real-server",
+        &[],
+        &[(bare.as_str(), GPUI_SPAWN_BODY)]
+    ));
 }
 
 #[test]
