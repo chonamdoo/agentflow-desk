@@ -92,9 +92,15 @@ pub struct Batch3State {
     pub tool_approvals: Arc<crate::tool_approvals::ToolApprovalBroker>,
     pub voice_state: Arc<crate::routes_batch3::voice::VoiceEngineState>,
     pub mobile_parity: Arc<crate::routes_batch3::mobile_parity::MobileParityState>,
+    pub orchestration: crate::orchestration::fleet_runtime::OrchestrationRuntime,
 }
 
 impl Batch3State {
+    /// Returns the process-wide orchestration runtime (fair scheduler, wake coalescer, fleet projector).
+    pub fn orchestration(&self) -> &crate::orchestration::fleet_runtime::OrchestrationRuntime {
+        &self.orchestration
+    }
+
     /// Returns the per-session async mutex used to serialize turn state transitions and CLI spawn/cancel.
     pub fn session_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut guard = self

@@ -1328,6 +1328,7 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
             .collect(),
         mcp_config_path: Some(cfg_path.clone()),
         codex_code_mode: None,
+        pm_swarm: None,
     };
 
     let instructions = TurnInstructions::empty();

@@ -9,7 +9,6 @@ pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
 /// Unship Trigger: remove this module once `af` natively supports macOS `--managed` (`afdesk/7`) model and effort pinning.
 pub const UNSHIP_TRIGGER: &str = "Remove when af macOS --managed (afdesk/7) natively enforces worker model and effort without K27 --exec-arg.";
 
-const FORBIDDEN_FALLBACK_FLAG: &str = "--fallback-model";
 const MAX_MODEL_LEN: usize = 128;
 const MAX_EFFORT_LEN: usize = 32;
 
@@ -44,11 +43,6 @@ pub enum GradeDPresetError {
     UnsupportedAfCodingProvider { provider: String },
     #[error("model must not be empty")]
     EmptyModel,
-    #[error("forbidden flag '{flag}' is disallowed in {field}")]
-    ForbiddenFlag {
-        field: &'static str,
-        flag: &'static str,
-    },
     #[error("secret-shaped token rejected in {field}")]
     SecretShapedInput { field: &'static str },
     #[error("invalid {field}: {reason}")]
@@ -97,12 +91,6 @@ fn parse_af_coding_provider(raw: &str) -> Result<AfCodingProvider, GradeDPresetE
 }
 
 fn check_common_security_guards(field: &'static str, value: &str) -> Result<(), GradeDPresetError> {
-    if value.to_ascii_lowercase().contains(FORBIDDEN_FALLBACK_FLAG) {
-        return Err(GradeDPresetError::ForbiddenFlag {
-            field,
-            flag: FORBIDDEN_FALLBACK_FLAG,
-        });
-    }
     if af_redact::contains_known_plaintext_secret_prefix(value)
         || !af_redact::scan_secret_spans(value).spans.is_empty()
         || af_redact::redact_sensitive_text_untruncated(value) != value
@@ -408,30 +396,30 @@ mod tests {
     }
 
     #[test]
-    fn security_guards_reject_fallback_flag_secrets_and_injections() {
-        let fallback_model = GradeDModelSpec {
+    fn security_guards_reject_flag_shaped_values_secrets_and_injections() {
+        let flag_model = GradeDModelSpec {
             provider: "claude".to_string(),
-            model: "--fallback-model".to_string(),
+            model: "--model-override".to_string(),
             effort: None,
         };
         assert_eq!(
-            build_grade_d_exec_args_with_class_b_off(&fallback_model, false),
-            Err(GradeDPresetError::ForbiddenFlag {
+            build_grade_d_exec_args_with_class_b_off(&flag_model, false),
+            Err(GradeDPresetError::InvalidInput {
                 field: "model",
-                flag: "--fallback-model",
+                reason: "leading '-' flag injection is disallowed",
             })
         );
 
-        let fallback_effort = GradeDModelSpec {
+        let split_effort = GradeDModelSpec {
             provider: "claude".to_string(),
             model: "claude-opus-4-6".to_string(),
-            effort: Some("high --fallback-model=haiku".to_string()),
+            effort: Some("high --model=haiku".to_string()),
         };
         assert_eq!(
-            build_grade_d_exec_args_with_class_b_off(&fallback_effort, false),
-            Err(GradeDPresetError::ForbiddenFlag {
+            build_grade_d_exec_args_with_class_b_off(&split_effort, false),
+            Err(GradeDPresetError::InvalidInput {
                 field: "effort",
-                flag: "--fallback-model",
+                reason: "whitespace is disallowed",
             })
         );
 

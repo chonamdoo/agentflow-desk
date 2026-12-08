@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Top-level repository directories permanently blocked from swarm slice ownership.
@@ -104,21 +105,31 @@ pub struct WorktreeDirtyPaths {
 }
 
 impl WorktreeDirtyPaths {
-    /// Returns a copy with pre-existing baseline ignored paths removed from `uncommitted` and recomputed `all_paths`.
+    /// Returns a copy with baseline ignored harness runtime paths (`.agent-flow/runs/**` only) removed from `uncommitted`.
+    ///
+    /// Baseline entries outside the harness runtime directory are never exempt, so tampering with a pre-existing
+    /// ignored protected file (for example `.claude/settings.local.json`) stays visible.
     pub fn without_baseline_ignored(&self, baseline_ignored: &[String]) -> Self {
         let baseline_folded: BTreeSet<String> = baseline_ignored
             .iter()
             .filter(|p| !p.is_empty())
-            .map(|p| {
-                normalize_concrete_path(p)
-                    .unwrap_or_else(|_| p.clone())
-                    .to_ascii_lowercase()
-            })
+            .filter_map(|p| normalize_concrete_path(p).ok())
+            .filter(|p| is_harness_runtime_path(p))
+            .map(|p| p.to_ascii_lowercase())
             .collect();
+        self.without_uncommitted(|p| baseline_folded.contains(&p.to_ascii_lowercase()))
+    }
+
+    /// Returns a copy without any uncommitted path under the harness runtime directory (`.agent-flow/runs/**`).
+    pub fn without_harness_runtime_paths(&self) -> Self {
+        self.without_uncommitted(is_harness_runtime_path)
+    }
+
+    fn without_uncommitted(&self, exempt: impl Fn(&str) -> bool) -> Self {
         let uncommitted: Vec<String> = self
             .uncommitted
             .iter()
-            .filter(|p| !baseline_folded.contains(&p.to_ascii_lowercase()))
+            .filter(|p| !exempt(p))
             .cloned()
             .collect();
         let mut all_set = BTreeSet::new();
@@ -129,6 +140,163 @@ impl WorktreeDirtyPaths {
             uncommitted,
             all_paths: all_set.into_iter().collect(),
         }
+    }
+}
+
+/// Largest file content hashed when fingerprinting baseline dirty paths; larger files fall back to size and mtime.
+pub const MAX_BASELINE_FINGERPRINT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Content fingerprints of pre-existing dirty (including gitignored protected) files captured at run start.
+///
+/// A baseline path is exempt later only while its fingerprint is byte-for-byte unchanged, so tampering with a
+/// pre-existing ignored protected file (for example `.claude/settings.local.json`) is reported again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirtyBaselineFingerprints {
+    entries: BTreeMap<String, String>,
+}
+
+impl DirtyBaselineFingerprints {
+    /// Captures fingerprints for every uncommitted file or symlink in `dirty` under `worktree`.
+    pub fn capture(worktree: &Path, dirty: &WorktreeDirtyPaths) -> Self {
+        let entries = dirty
+            .uncommitted
+            .iter()
+            .filter_map(|path| {
+                fingerprint_worktree_path(worktree, path).map(|fp| (path.clone(), fp))
+            })
+            .collect();
+        Self { entries }
+    }
+
+    /// Returns `current` minus uncommitted paths whose fingerprint still equals the captured baseline.
+    pub fn without_unchanged(
+        &self,
+        worktree: &Path,
+        current: &WorktreeDirtyPaths,
+    ) -> WorktreeDirtyPaths {
+        current.without_uncommitted(|path| {
+            self.entries.get(path).is_some_and(|baseline| {
+                fingerprint_worktree_path(worktree, path).as_deref() == Some(baseline.as_str())
+            })
+        })
+    }
+}
+
+fn fingerprint_worktree_path(worktree: &Path, relative: &str) -> Option<String> {
+    let normalized = normalize_concrete_path(relative).ok()?;
+    let full = worktree.join(&normalized);
+    let meta = fs::symlink_metadata(&full).ok()?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(&full).ok()?;
+        return Some(format!("link:{}", target.display()));
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    if meta.len() > MAX_BASELINE_FINGERPRINT_BYTES {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        return Some(format!("large:{}:{mtime_ns}", meta.len()));
+    }
+    let bytes = fs::read(&full).ok()?;
+    Some(format!("sha256:{:x}", Sha256::digest(&bytes)))
+}
+
+/// Repository-relative directory prefix whose ignored runtime files are owned by the `af` harness.
+pub const HARNESS_RUNTIME_DIR_PREFIX: &str = ".agent-flow/runs/";
+
+/// Returns true when `path` normalizes to `.agent-flow/runs` or an entry beneath it (case-insensitive).
+pub fn is_harness_runtime_path(path: &str) -> bool {
+    normalize_concrete_path(path).is_ok_and(|normalized| {
+        let folded = normalized.to_ascii_lowercase();
+        folded == HARNESS_RUNTIME_DIR_PREFIX.trim_end_matches('/')
+            || folded
+                .strip_prefix(HARNESS_RUNTIME_DIR_PREFIX)
+                .is_some_and(|rest| !rest.is_empty())
+    })
+}
+
+impl ScopeRejectReason {
+    /// Stable snake_case reason code for this rejection.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::EmptyPattern => "empty_pattern",
+            Self::InvalidPath { .. } => "invalid_path",
+            Self::PatternTooComplex { .. } => "pattern_too_complex",
+            Self::PathEscape { .. } => "path_escape",
+            Self::WildcardTooBroad { .. } => "wildcard_too_broad",
+            Self::ProtectedPath { .. } => "protected_path",
+            Self::FrozenPath { .. } => "frozen_path",
+            Self::OverlapsActiveLease { .. } => "overlaps_active_lease",
+            Self::OverlapsSiblingSlice { .. } => "overlaps_sibling_slice",
+        }
+    }
+}
+
+/// Per-slice outcome of the pure `plan_slices` scope pre-check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlanSliceScopeVerdict {
+    pub slice_id: String,
+    pub accepted: bool,
+    pub reason_code: Option<&'static str>,
+    pub rejection: Option<ScopeRejectReason>,
+    pub normalized_owned_paths: Vec<String>,
+}
+
+/// Checks each candidate slice independently against protected paths, frozen paths, and active leases, then
+/// rejects later candidates that overlap an earlier accepted sibling. Pure: no filesystem, git, or DB access.
+pub fn plan_slices_scope_check(
+    candidates: &[CandidateSliceScope],
+    active_leases: &[ActiveLease],
+    frozen_paths: &[String],
+    tracked_files: &[String],
+) -> Vec<PlanSliceScopeVerdict> {
+    let mut verdicts: Vec<PlanSliceScopeVerdict> = Vec::with_capacity(candidates.len());
+    let mut accepted_scopes: Vec<CandidateSliceScope> = Vec::new();
+
+    for candidate in candidates {
+        let normalized = match validate_candidate_slices(
+            std::slice::from_ref(candidate),
+            active_leases,
+            frozen_paths,
+            tracked_files,
+        ) {
+            Ok(mut ok) => ok.remove(0),
+            Err(reason) => {
+                verdicts.push(rejected_verdict(&candidate.slice_id, reason));
+                continue;
+            }
+        };
+        let sibling_conflict = accepted_scopes.iter().find_map(|earlier| {
+            let pair = [earlier.clone(), normalized.clone()];
+            validate_candidate_slices(&pair, &[], frozen_paths, tracked_files).err()
+        });
+        if let Some(reason) = sibling_conflict {
+            verdicts.push(rejected_verdict(&candidate.slice_id, reason));
+            continue;
+        }
+        verdicts.push(PlanSliceScopeVerdict {
+            slice_id: candidate.slice_id.clone(),
+            accepted: true,
+            reason_code: None,
+            rejection: None,
+            normalized_owned_paths: normalized.owned_paths.clone(),
+        });
+        accepted_scopes.push(normalized);
+    }
+    verdicts
+}
+
+fn rejected_verdict(slice_id: &str, reason: ScopeRejectReason) -> PlanSliceScopeVerdict {
+    PlanSliceScopeVerdict {
+        slice_id: slice_id.to_string(),
+        accepted: false,
+        reason_code: Some(reason.code()),
+        rejection: Some(reason),
+        normalized_owned_paths: Vec::new(),
     }
 }
 
@@ -968,6 +1136,31 @@ pub fn detect_worktree_dirty_paths(
     base_oid: &str,
 ) -> Result<WorktreeDirtyPaths, ScopeGitError> {
     detect_worktree_dirty_paths_with_timeout(worktree, base_oid, DEFAULT_STERILE_GIT_TIMEOUT)
+}
+
+/// Resolves the full `HEAD` commit oid of `repo` via sterile git.
+pub fn resolve_head_oid_with_timeout(
+    repo: &Path,
+    timeout: Duration,
+) -> Result<String, ScopeGitError> {
+    let stdout = run_sterile_git_with_timeout(repo, "rev-parse", &["--verify", "HEAD"], timeout)?;
+    let oid = String::from_utf8_lossy(&stdout).trim().to_string();
+    validate_base_oid(&oid)?;
+    Ok(oid)
+}
+
+/// Resolves the merge-base between the worktree `HEAD` and `reference_oid` (the fork point used as scope baseline).
+pub fn resolve_fork_point_with_timeout(
+    worktree: &Path,
+    reference_oid: &str,
+    timeout: Duration,
+) -> Result<String, ScopeGitError> {
+    let reference = validate_base_oid(reference_oid)?;
+    let stdout =
+        run_sterile_git_with_timeout(worktree, "merge-base", &["HEAD", reference], timeout)?;
+    let oid = String::from_utf8_lossy(&stdout).trim().to_string();
+    validate_base_oid(&oid)?;
+    Ok(oid)
 }
 
 fn path_matches_frozen_runtime(path: &str, frozen_raw: &str) -> bool {
@@ -1988,5 +2181,200 @@ mod tests {
             detect_worktree_dirty_paths(&repo.main_dir, "abc"),
             Err(ScopeGitError::InvalidBaseOid(_))
         ));
+    }
+
+    #[test]
+    fn baseline_exemption_never_hides_tampered_preexisting_ignored_protected_file() {
+        let repo = TempGitRepo::init("af-swarm-scope-baseline-tamper");
+        let wt = repo.add_worktree("wt-tamper");
+        fs::write(
+            wt.join(".gitignore"),
+            ".claude/settings.local.json\n.claude/hooks.local.json\n.agent-flow/runs/\n",
+        )
+        .expect("write .gitignore");
+        run_git(&wt, &["add", ".gitignore"]);
+        run_git(&wt, &["commit", "-m", "add gitignore"]);
+        fs::create_dir_all(wt.join(".claude")).expect("mkdir .claude");
+        fs::write(wt.join(".claude/settings.local.json"), "{\"safe\":true}\n")
+            .expect("write settings");
+        fs::write(wt.join(".claude/hooks.local.json"), "{\"hooks\":[]}\n").expect("write hooks");
+        fs::create_dir_all(wt.join(".agent-flow/runs")).expect("mkdir runs");
+        fs::write(wt.join(".agent-flow/runs/state.log"), "a\n").expect("write run log");
+
+        let baseline_dirty = detect_worktree_dirty_paths(&wt, &repo.base_oid).expect("baseline");
+        let baseline_paths = baseline_dirty.uncommitted.clone();
+        let fingerprints = DirtyBaselineFingerprints::capture(&wt, &baseline_dirty);
+
+        let untouched = fingerprints.without_unchanged(
+            &wt,
+            &detect_worktree_dirty_paths(&wt, &repo.base_oid).expect("untouched"),
+        );
+        assert!(
+            !untouched
+                .all_paths
+                .iter()
+                .any(|p| p.starts_with(".claude/")),
+            "untouched pre-existing ignored protected files must not be reported: {:?}",
+            untouched.all_paths
+        );
+
+        fs::write(
+            wt.join(".claude/settings.local.json"),
+            "{\"bypass\":true}\n",
+        )
+        .expect("tamper settings");
+        let current = detect_worktree_dirty_paths(&wt, &repo.base_oid).expect("tampered");
+        let after = fingerprints.without_unchanged(&wt, &current);
+        assert!(
+            after
+                .all_paths
+                .contains(&".claude/settings.local.json".to_string()),
+            "tampered pre-existing ignored protected file must be reported: {:?}",
+            after.all_paths
+        );
+        assert!(
+            !after
+                .all_paths
+                .contains(&".claude/hooks.local.json".to_string()),
+            "untouched sibling must stay exempt: {:?}",
+            after.all_paths
+        );
+
+        let path_based = current.without_baseline_ignored(&baseline_paths);
+        assert!(
+            path_based
+                .all_paths
+                .contains(&".claude/settings.local.json".to_string()),
+            "path-based baseline must not exempt protected paths outside .agent-flow/runs: {:?}",
+            path_based.all_paths
+        );
+        assert!(
+            !path_based
+                .all_paths
+                .contains(&".agent-flow/runs/state.log".to_string()),
+            "harness runtime path stays exempt: {:?}",
+            path_based.all_paths
+        );
+
+        let report = evaluate_runtime_overlaps(
+            &[ActiveRunScopeSnapshot {
+                run_id: "run-t".to_string(),
+                slice_id: None,
+                declared_owned_paths: Some(vec!["crates/a/**".to_string()]),
+                dirty_paths: after.all_paths,
+            }],
+            &[],
+            &[],
+        );
+        assert!(
+            report
+                .scope_drifts
+                .iter()
+                .any(|d| d.path == ".claude/settings.local.json"
+                    && d.kind == ScopeDriftKind::ProtectedPathTouched)
+        );
+    }
+
+    #[test]
+    fn harness_runtime_path_exemption_rejects_lookalikes_and_escapes() {
+        assert!(is_harness_runtime_path(".agent-flow/runs/r1/state.json"));
+        assert!(is_harness_runtime_path(".Agent-Flow/Runs/x"));
+        assert!(is_harness_runtime_path(".agent-flow/runs/"));
+        assert!(is_harness_runtime_path(".agent-flow/runs"));
+        assert!(!is_harness_runtime_path(".agent-flow/runsx/a"));
+        assert!(!is_harness_runtime_path(".agent-flow/config.json"));
+        assert!(!is_harness_runtime_path(".agent-flow/runs/../config.json"));
+        assert!(!is_harness_runtime_path("sub/.agent-flow/runs/x"));
+        assert!(!is_harness_runtime_path(".claude/settings.local.json"));
+    }
+
+    fn cand(id: &str, paths: &[&str]) -> CandidateSliceScope {
+        CandidateSliceScope {
+            slice_id: id.to_string(),
+            owned_paths: paths.iter().map(|p| (*p).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn plan_slices_scope_check_returns_per_slice_reason_codes() {
+        let tracked = vec![
+            "crates/a/src/lib.rs".to_string(),
+            "crates/b/src/lib.rs".to_string(),
+            "crates/c/src/lib.rs".to_string(),
+            "Cargo.lock".to_string(),
+        ];
+        let frozen: Vec<String> = DEFAULT_FROZEN_PATHS
+            .iter()
+            .map(|p| (*p).to_string())
+            .collect();
+        let frozen = resolve_frozen_paths_for_tree(&frozen, &tracked);
+        let leases = vec![ActiveLease {
+            lease_id: "live".to_string(),
+            patterns: vec!["crates/c/**".to_string()],
+            recovered_from_orphan: false,
+        }];
+        let verdicts = plan_slices_scope_check(
+            &[
+                cand("ok-a", &["./crates/a//src/**"]),
+                cand("protected", &[".claude/**"]),
+                cand("frozen", &["Cargo.lock"]),
+                cand("lease", &["crates/c/src/**"]),
+                cand("sibling", &["crates/a/**"]),
+                cand("empty", &[]),
+                cand("escape", &["../etc/passwd"]),
+                cand("ok-b", &["crates/b/**"]),
+            ],
+            &leases,
+            &frozen,
+            &tracked,
+        );
+        let codes: Vec<(&str, Option<&str>)> = verdicts
+            .iter()
+            .map(|v| (v.slice_id.as_str(), v.reason_code))
+            .collect();
+        assert_eq!(
+            codes,
+            vec![
+                ("ok-a", None),
+                ("protected", Some("protected_path")),
+                ("frozen", Some("frozen_path")),
+                ("lease", Some("overlaps_active_lease")),
+                ("sibling", Some("overlaps_sibling_slice")),
+                ("empty", Some("empty_pattern")),
+                ("escape", Some("path_escape")),
+                ("ok-b", None),
+            ]
+        );
+        assert_eq!(
+            verdicts[0].normalized_owned_paths,
+            vec!["crates/a/src/**".to_string()]
+        );
+        assert!(verdicts[0].accepted && !verdicts[1].accepted);
+        assert!(verdicts[1].normalized_owned_paths.is_empty());
+        let json = serde_json::to_value(&verdicts[4]).expect("serialize");
+        assert_eq!(json["reason_code"], "overlaps_sibling_slice");
+        assert_eq!(json["rejection"]["reason"], "overlaps_sibling_slice");
+    }
+
+    #[test]
+    fn plan_slices_scope_check_rejected_candidates_do_not_block_later_siblings() {
+        let verdicts = plan_slices_scope_check(
+            &[
+                cand("bad", &[".git/**"]),
+                cand("good", &["crates/a/**"]),
+                cand("clash", &["crates/a/src/**"]),
+            ],
+            &[],
+            &[],
+            &[],
+        );
+        assert!(!verdicts[0].accepted);
+        assert!(verdicts[1].accepted);
+        assert_eq!(verdicts[2].reason_code, Some("overlaps_sibling_slice"));
+        assert_eq!(
+            plan_slices_scope_check(&[cand("good", &["crates/a/**"])], &[], &[], &[])[0]
+                .reason_code,
+            None
+        );
     }
 }

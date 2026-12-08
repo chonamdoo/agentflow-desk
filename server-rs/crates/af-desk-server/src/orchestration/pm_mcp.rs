@@ -1,0 +1,2429 @@
+use std::convert::Infallible;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use af_desk_db::{
+    DbError, DeskDb, NewPmSwarmSlice, PmSwarmSlice, SliceMode, SliceProvenance, SliceState,
+};
+use bytes::Bytes;
+use http::Request;
+use hyper::body::Incoming;
+use serde_json::{Map, Value, json};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use super::escalation::{
+    EscalationDecision, EscalationSignals, EscalationStage, decide, record_escalation_decided,
+};
+use super::role_wake::{RoleTarget, WakeGrant};
+use crate::mcp_contract::{
+    ToolAnnotations, envelope_output_schema, err_tool_call_result, ok_tool_call_result,
+};
+use crate::readonly_brief_mcp::{
+    BoxBackendFuture, JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND, LATEST_PROTOCOL_VERSION,
+    MCP_PATH, McpResponse, PROTOCOL_VERSIONS, TempMcpConfigFile, accept_connections,
+    handle_mcp_request, random_bearer_token, respond_jsonrpc,
+};
+use crate::routes_batch1::run_db;
+use crate::routes_batch4::mcp_endpoint::redact_mcp_output;
+
+/// Canonical MCP server name for the per-turn PM board server.
+pub const PM_MCP_SERVER_NAME: &str = "afdesk_pm";
+
+pub const PM_TOOL_GET_PROJECT_STATUS: &str = "get_project_status";
+pub const PM_TOOL_START_SESSION: &str = "start_session";
+pub const PM_TOOL_MESSAGE_SESSION: &str = "message_session";
+pub const PM_TOOL_PLAN_SLICES: &str = "plan_slices";
+pub const PM_TOOL_READ_WORKER_DIGEST: &str = "read_worker_digest";
+
+/// Closed list of tools exposed by `afdesk_pm`.
+pub const PM_MCP_TOOLS: [&str; 5] = [
+    PM_TOOL_GET_PROJECT_STATUS,
+    PM_TOOL_START_SESSION,
+    PM_TOOL_MESSAGE_SESSION,
+    PM_TOOL_PLAN_SLICES,
+    PM_TOOL_READ_WORKER_DIGEST,
+];
+
+pub const PM_STATUS_SCHEMA_ID: &str = "afdesk.pm-status/1";
+pub const PM_START_SESSION_SCHEMA_ID: &str = "afdesk.pm-start-session/1";
+pub const PM_MESSAGE_SESSION_SCHEMA_ID: &str = "afdesk.pm-message-session/1";
+pub const PM_PLAN_SLICES_SCHEMA_ID: &str = "afdesk.pm-plan-slices/1";
+pub const PM_WORKER_DIGEST_SCHEMA_ID: &str = "afdesk.pm-worker-digest/1";
+
+/// Hard byte ceiling for the `data` object of every bounded `afdesk_pm` read result.
+pub const PM_MCP_OUTPUT_LIMIT_BYTES: usize = 4096;
+
+/// Default per-turn call cap shared by `afdesk_ro` and the `afdesk_pm` read tools.
+pub const MAX_SHARED_READS_PER_TURN: usize = 12;
+
+/// Fixed label prefixed to every worker digest so the PM treats it as unverified.
+pub const WORKER_DIGEST_LABEL: &str = "[에이전트 보고(미검증)]";
+
+const MAX_DIGEST_LINES: usize = 200;
+const DEFAULT_DIGEST_LINES: usize = 20;
+const MAX_PLAN_SLICES: usize = 16;
+const MAX_OWNED_PATHS: usize = 64;
+const MAX_ID_LEN: usize = 128;
+const MAX_PROMPT_LEN: usize = 8000;
+const MAX_MESSAGE_LEN: usize = 4000;
+const MAX_ERROR_MESSAGE_LEN: usize = 512;
+const INVALID_PARAMS_CODE: &str = "invalid_params";
+
+/// Per-turn read-call counter shared between `afdesk_ro` and `afdesk_pm` read tools.
+#[derive(Clone, Debug)]
+pub struct SharedReadBudget {
+    max: usize,
+    used: Arc<AtomicUsize>,
+}
+
+impl SharedReadBudget {
+    pub fn new(max: usize) -> Self {
+        Self {
+            max,
+            used: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn default_turn() -> Self {
+        Self::new(MAX_SHARED_READS_PER_TURN)
+    }
+
+    pub fn try_reserve(&self) -> Result<(), (&'static str, &'static str)> {
+        loop {
+            let current = self.used.load(Ordering::Acquire);
+            if current >= self.max {
+                return Err((
+                    "call_cap_reached",
+                    "Read tool call limit reached for this turn.",
+                ));
+            }
+            if self
+                .used
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+}
+
+/// Domain error surfaced to the model as an `isError: true` envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmToolError {
+    pub code: String,
+    pub message: String,
+}
+
+impl PmToolError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    fn invalid(message: impl Into<String>) -> Self {
+        Self::new(INVALID_PARAMS_CODE, message)
+    }
+}
+
+fn db_failure(err: DbError) -> PmToolError {
+    match &err {
+        DbError::Conflict { code, message }
+        | DbError::NotFound { code, message }
+        | DbError::InvalidInput { code, message }
+        | DbError::Forbidden { code, message }
+        | DbError::Gone { code, message }
+        | DbError::InsufficientStorage { code, message } => {
+            PmToolError::new(*code, message.clone())
+        }
+        _ => PmToolError::new("db_error", err.to_string()),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmStatusQuery {
+    pub project_id: String,
+    pub filter: Option<String>,
+    pub card: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmStatusRow {
+    pub id: String,
+    pub kind: String,
+    pub state: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmDigestQuery {
+    pub project_id: String,
+    pub card_id: String,
+    pub max_lines: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmStartRun {
+    pub slice_id: String,
+    pub request_id: String,
+    pub project_id: String,
+    pub session_id: String,
+    pub user_turn_id: String,
+    pub provider: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub prompt: String,
+    pub owned_paths: Vec<String>,
+    pub provenance: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmStartedRun {
+    pub run_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmAdmission {
+    pub project_id: String,
+    pub request_id: String,
+    pub provider: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PmAdmissionVerdict {
+    Admitted,
+    Deferred { reason: String },
+    Rejected { code: String, message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PmMessageTarget {
+    Session(String),
+    Card(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmMessage {
+    pub project_id: String,
+    pub target: PmMessageTarget,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmMessageReceipt {
+    pub delivered: bool,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmPlanSlice {
+    pub slice_ref: String,
+    pub owned_paths: Vec<String>,
+    pub acceptance_command: String,
+    pub provider: String,
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmPlanCheck {
+    pub project_id: String,
+    pub base_oid: String,
+    pub slices: Vec<PmPlanSlice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmSliceVerdict {
+    pub slice_ref: String,
+    pub accepted: bool,
+    pub reasons: Vec<String>,
+}
+
+/// Host-side effects behind the `afdesk_pm` tools; implemented by the PM runtime.
+pub trait PmMcpBackend: Send + Sync {
+    fn project_status(
+        &self,
+        query: PmStatusQuery,
+    ) -> BoxBackendFuture<'_, Result<Vec<PmStatusRow>, PmToolError>>;
+
+    fn worker_digest(
+        &self,
+        query: PmDigestQuery,
+    ) -> BoxBackendFuture<'_, Result<Vec<String>, PmToolError>>;
+
+    /// Performs the real `af start`; the caller has already claimed the DB slot and rechecked E-STOP.
+    fn start_af_run(
+        &self,
+        run: PmStartRun,
+    ) -> BoxBackendFuture<'_, Result<PmStartedRun, PmToolError>>;
+
+    fn admit(&self, request: PmAdmission) -> BoxBackendFuture<'_, PmAdmissionVerdict>;
+
+    /// Delivers a message; card targets must be refused here when they belong to another project.
+    fn message_session(
+        &self,
+        message: PmMessage,
+    ) -> BoxBackendFuture<'_, Result<PmMessageReceipt, PmToolError>>;
+
+    fn plan_scope_check(
+        &self,
+        plan: PmPlanCheck,
+    ) -> BoxBackendFuture<'_, Result<Vec<PmSliceVerdict>, PmToolError>>;
+}
+
+/// Everything one PM role turn needs to serve `afdesk_pm`; provenance comes from `grant` only.
+#[derive(Clone)]
+pub struct PmMcpTurn {
+    pub grant: WakeGrant,
+    pub session_id: String,
+    pub project_id: String,
+    pub user_turn_id: String,
+    pub db: Arc<DeskDb>,
+    pub backend: Arc<dyn PmMcpBackend>,
+    pub read_budget: SharedReadBudget,
+}
+
+/// Provider-facing description of a running `afdesk_pm` server.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PmMcpAttachment {
+    pub url: String,
+    pub token: String,
+    pub server_name: String,
+    pub allowed_tool_names: Vec<String>,
+    pub mcp_config_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for PmMcpAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PmMcpAttachment")
+            .field("url", &self.url)
+            .field("token", &"[REDACTED]")
+            .field("server_name", &self.server_name)
+            .field("allowed_tool_names", &self.allowed_tool_names)
+            .field("mcp_config_path", &self.mcp_config_path)
+            .finish()
+    }
+}
+
+struct PmShared {
+    token: String,
+    port: u16,
+    turn: PmMcpTurn,
+    closed: AtomicBool,
+    #[cfg(test)]
+    after_claim_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Running per-turn `afdesk_pm` loopback server; dropping it stops the server.
+pub struct PmMcpHandle {
+    shared: Arc<PmShared>,
+    accept_task: JoinHandle<()>,
+    config_file: Mutex<Option<TempMcpConfigFile>>,
+}
+
+impl Drop for PmMcpHandle {
+    fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::Release);
+        self.accept_task.abort();
+    }
+}
+
+impl PmMcpHandle {
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}{MCP_PATH}", self.shared.port)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.shared.port
+    }
+
+    pub fn token(&self) -> &str {
+        &self.shared.token
+    }
+
+    pub fn close(&self) {
+        self.shared.closed.store(true, Ordering::Release);
+    }
+
+    /// Writes a `0600` Claude `--mcp-config` file that lives as long as this handle.
+    pub fn write_claude_mcp_config(&self, dir: &Path) -> std::io::Result<PathBuf> {
+        let file = TempMcpConfigFile::create_with_prefix(
+            dir,
+            "afdesk-pm-mcp",
+            PM_MCP_SERVER_NAME,
+            &self.url(),
+            self.token(),
+        )?;
+        let path = file.path().to_path_buf();
+        *self
+            .config_file
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(file);
+        Ok(path)
+    }
+
+    pub fn attachment(&self) -> PmMcpAttachment {
+        let mcp_config_path = self
+            .config_file
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .map(|file| file.path().to_path_buf());
+        PmMcpAttachment {
+            url: self.url(),
+            token: self.shared.token.clone(),
+            server_name: PM_MCP_SERVER_NAME.to_string(),
+            allowed_tool_names: PM_MCP_TOOLS
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
+            mcp_config_path,
+        }
+    }
+}
+
+/// Starts the per-turn `afdesk_pm` loopback MCP server.
+pub async fn start_pm_mcp_server(turn: PmMcpTurn) -> std::io::Result<PmMcpHandle> {
+    start_server(
+        turn,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+async fn start_server(
+    turn: PmMcpTurn,
+    #[cfg(test)] after_claim_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> std::io::Result<PmMcpHandle> {
+    let grant_project = match turn.grant.target() {
+        RoleTarget::Pm(project_id) => Some(project_id.as_str()),
+        RoleTarget::Orchestrator => None,
+    };
+    if grant_project != Some(turn.project_id.as_str()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "wake grant is not bound to this PM project",
+        ));
+    }
+    let token = random_bearer_token()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = listener.local_addr()?.port();
+    let shared = Arc::new(PmShared {
+        token,
+        port,
+        turn,
+        closed: AtomicBool::new(false),
+        #[cfg(test)]
+        after_claim_hook,
+    });
+    let accept_task = tokio::spawn(accept_connections(
+        listener,
+        Arc::clone(&shared),
+        handle_pm_request,
+    ));
+    Ok(PmMcpHandle {
+        shared,
+        accept_task,
+        config_file: Mutex::new(None),
+    })
+}
+
+async fn handle_pm_request(
+    request: Request<Incoming>,
+    shared: Arc<PmShared>,
+) -> Result<McpResponse, Infallible> {
+    let state = &*shared;
+    handle_mcp_request(
+        request,
+        state.port,
+        &state.token,
+        |body: Bytes| async move { state.respond(&body).await },
+    )
+    .await
+}
+
+fn object_schema(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+fn string_schema(description: &str, max_length: usize) -> Value {
+    json!({
+        "type": "string",
+        "description": description,
+        "minLength": 1,
+        "maxLength": max_length,
+    })
+}
+
+fn string_array_schema(description: &str, max_items: usize, max_length: usize) -> Value {
+    json!({
+        "type": "array",
+        "description": description,
+        "items": { "type": "string", "minLength": 1, "maxLength": max_length },
+        "maxItems": max_items,
+    })
+}
+
+fn out_string() -> Value {
+    json!({ "type": "string" })
+}
+
+fn out_nullable_string() -> Value {
+    json!({ "type": ["string", "null"] })
+}
+
+fn tool_descriptor(
+    name: &str,
+    description: &str,
+    annotations: ToolAnnotations,
+    input: Value,
+    schema_id: &str,
+    data: Value,
+) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "annotations": annotations.to_json(),
+        "inputSchema": input,
+        "outputSchema": envelope_output_schema(schema_id, data),
+    })
+}
+
+/// Returns the canonical `tools/list` definitions for the `afdesk_pm` server.
+pub fn pm_tool_definitions() -> Vec<Value> {
+    let status = tool_descriptor(
+        PM_TOOL_GET_PROJECT_STATUS,
+        "Read the bounded, paged status rows of this PM's project (cards, runs, slices).",
+        ToolAnnotations::read_only(),
+        object_schema(
+            json!({
+                "filter": string_schema("Optional state or kind filter.", 64),
+                "cursor": string_schema("Opaque cursor returned by a previous page.", 16),
+                "card": string_schema("Optional card id to narrow the rows.", MAX_ID_LEN),
+            }),
+            &[],
+        ),
+        PM_STATUS_SCHEMA_ID,
+        object_schema(
+            json!({
+                "rows": {
+                    "type": "array",
+                    "items": object_schema(
+                        json!({
+                            "id": out_string(),
+                            "kind": out_string(),
+                            "state": out_string(),
+                            "summary": out_string(),
+                        }),
+                        &["id", "kind", "state", "summary"],
+                    ),
+                },
+                "next_cursor": out_nullable_string(),
+                "truncated": { "type": "boolean" },
+                "total_rows": { "type": "integer" },
+            }),
+            &["rows", "next_cursor", "truncated", "total_rows"],
+        ),
+    );
+    let start = tool_descriptor(
+        PM_TOOL_START_SESSION,
+        "Start one coding worker (af run) for this project; only claude or codex, at most one start per user turn.",
+        ToolAnnotations::local_write(false),
+        object_schema(
+            json!({
+                "requestId": string_schema("Caller-chosen unique request id.", MAX_ID_LEN),
+                "provider": string_schema("Worker provider: claude or codex.", 32),
+                "model": string_schema("Pinned worker model.", MAX_ID_LEN),
+                "effort": string_schema("Optional pinned reasoning effort.", 32),
+                "ownedPaths": string_array_schema("Paths the worker owns.", MAX_OWNED_PATHS, 512),
+                "prompt": string_schema("Task prompt for the worker.", MAX_PROMPT_LEN),
+            }),
+            &["requestId", "provider", "model", "ownedPaths", "prompt"],
+        ),
+        PM_START_SESSION_SCHEMA_ID,
+        object_schema(
+            json!({
+                "slice_id": out_string(),
+                "run_id": out_string(),
+                "state": out_string(),
+                "provider": out_string(),
+                "model": out_string(),
+                "effort": out_nullable_string(),
+                "stage": out_string(),
+            }),
+            &[
+                "slice_id", "run_id", "state", "provider", "model", "effort", "stage",
+            ],
+        ),
+    );
+    let message = tool_descriptor(
+        PM_TOOL_MESSAGE_SESSION,
+        "Send a message to a session or card of this project; refused during E-STOP.",
+        ToolAnnotations::local_write(false),
+        object_schema(
+            json!({
+                "sessionId": string_schema("Target session id.", MAX_ID_LEN),
+                "cardId": string_schema("Target card id.", MAX_ID_LEN),
+                "message": string_schema("Message body.", MAX_MESSAGE_LEN),
+            }),
+            &["message"],
+        ),
+        PM_MESSAGE_SESSION_SCHEMA_ID,
+        object_schema(
+            json!({
+                "delivered": { "type": "boolean" },
+                "target_kind": out_string(),
+                "target_id": out_string(),
+                "detail": out_nullable_string(),
+            }),
+            &["delivered", "target_kind", "target_id", "detail"],
+        ),
+    );
+    let plan = tool_descriptor(
+        PM_TOOL_PLAN_SLICES,
+        "Scope-check candidate slices and store the accepted ones as an unstarted plan awaiting human approval.",
+        ToolAnnotations::local_write(false),
+        object_schema(
+            json!({
+                "baseOid": string_schema("Base commit the slices are planned against.", 64),
+                "slices": {
+                    "type": "array",
+                    "items": object_schema(
+                        json!({
+                            "ref": string_schema("Caller-chosen slice reference.", 64),
+                            "ownedPaths": string_array_schema("Paths the slice owns.", MAX_OWNED_PATHS, 512),
+                            "acceptanceCommand": string_schema("Acceptance command for the slice.", 512),
+                            "provider": string_schema("Worker provider: claude or codex.", 32),
+                            "model": string_schema("Pinned worker model.", MAX_ID_LEN),
+                            "effort": string_schema("Optional pinned reasoning effort.", 32),
+                        }),
+                        &["ref", "ownedPaths", "acceptanceCommand", "provider", "model"],
+                    ),
+                    "minItems": 1,
+                    "maxItems": MAX_PLAN_SLICES,
+                },
+            }),
+            &["baseOid", "slices"],
+        ),
+        PM_PLAN_SLICES_SCHEMA_ID,
+        object_schema(
+            json!({
+                "plan_id": out_nullable_string(),
+                "plan_sha": out_nullable_string(),
+                "accepted": {
+                    "type": "array",
+                    "items": object_schema(
+                        json!({ "ref": out_string(), "slice_id": out_string() }),
+                        &["ref", "slice_id"],
+                    ),
+                },
+                "rejected": {
+                    "type": "array",
+                    "items": object_schema(
+                        json!({
+                            "ref": out_string(),
+                            "reasons": { "type": "array", "items": { "type": "string" } },
+                        }),
+                        &["ref", "reasons"],
+                    ),
+                },
+                "started": { "type": "boolean" },
+                "stage": out_string(),
+            }),
+            &[
+                "plan_id", "plan_sha", "accepted", "rejected", "started", "stage",
+            ],
+        ),
+    );
+    let digest = tool_descriptor(
+        PM_TOOL_READ_WORKER_DIGEST,
+        "Read a redacted, unverified digest of a worker card's recent output.",
+        ToolAnnotations::read_only(),
+        object_schema(
+            json!({
+                "cardId": string_schema("Worker card id.", MAX_ID_LEN),
+                "maxLines": {
+                    "type": "integer",
+                    "description": "Maximum digest lines.",
+                    "minimum": 1,
+                    "maximum": MAX_DIGEST_LINES,
+                },
+            }),
+            &["cardId"],
+        ),
+        PM_WORKER_DIGEST_SCHEMA_ID,
+        object_schema(
+            json!({
+                "label": out_string(),
+                "lines": { "type": "array", "items": { "type": "string" } },
+                "truncated": { "type": "boolean" },
+                "total_lines": { "type": "integer" },
+            }),
+            &["label", "lines", "truncated", "total_lines"],
+        ),
+    );
+    vec![status, start, message, plan, digest]
+}
+
+fn schema_id_for(tool: &str) -> &'static str {
+    match tool {
+        PM_TOOL_GET_PROJECT_STATUS => PM_STATUS_SCHEMA_ID,
+        PM_TOOL_START_SESSION => PM_START_SESSION_SCHEMA_ID,
+        PM_TOOL_MESSAGE_SESSION => PM_MESSAGE_SESSION_SCHEMA_ID,
+        PM_TOOL_PLAN_SLICES => PM_PLAN_SLICES_SCHEMA_ID,
+        _ => PM_WORKER_DIGEST_SCHEMA_ID,
+    }
+}
+
+fn redact_text(text: &str) -> String {
+    af_redact::redact_sensitive_text_untruncated(text)
+}
+
+fn redact_strings(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(redact_text(&text)),
+        Value::Array(items) => Value::Array(items.into_iter().map(redact_strings).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, redact_strings(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn redact_data(value: Value) -> Value {
+    redact_mcp_output(redact_strings(value))
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn json_len(value: &Value) -> usize {
+    serde_json::to_string(value).map_or(usize::MAX, |text| text.len())
+}
+
+fn fit_prefix<T>(
+    items: Vec<T>,
+    room: usize,
+    cost: impl Fn(&T) -> usize,
+    shrink: impl Fn(T, usize) -> T,
+) -> Vec<T> {
+    let mut used = 0usize;
+    let mut kept = Vec::new();
+    for item in items {
+        let item_cost = cost(&item) + 1;
+        if kept.is_empty() && item_cost > room {
+            let shrunk = shrink(item, room.saturating_sub(1));
+            used += cost(&shrunk) + 1;
+            kept.push(shrunk);
+            continue;
+        }
+        if used + item_cost > room {
+            break;
+        }
+        used += item_cost;
+        kept.push(item);
+    }
+    kept
+}
+
+fn shrink_text_to_json_len(text: &str, max_json_len: usize) -> String {
+    let mut limit = text.len();
+    let mut current = text;
+    while !current.is_empty() && json_len(&Value::String(current.to_string())) > max_json_len {
+        limit /= 2;
+        current = truncate_utf8(text, limit);
+    }
+    current.to_string()
+}
+
+fn status_row_value(row: &PmStatusRow, summary: &str) -> Value {
+    json!({
+        "id": truncate_utf8(&row.id, MAX_ID_LEN),
+        "kind": truncate_utf8(&row.kind, 32),
+        "state": truncate_utf8(&row.state, 32),
+        "summary": summary,
+    })
+}
+
+fn status_page(rows: Vec<PmStatusRow>, offset: usize) -> Value {
+    let total = rows.len();
+    let skeleton = json!({
+        "rows": [],
+        "next_cursor": "999999999",
+        "truncated": true,
+        "total_rows": 999_999_999u64,
+    });
+    let room = PM_MCP_OUTPUT_LIMIT_BYTES.saturating_sub(json_len(&skeleton));
+    let redacted: Vec<PmStatusRow> = rows
+        .into_iter()
+        .skip(offset)
+        .map(|row| PmStatusRow {
+            id: redact_text(&row.id),
+            kind: redact_text(&row.kind),
+            state: redact_text(&row.state),
+            summary: redact_text(&row.summary),
+        })
+        .collect();
+    let kept = fit_prefix(
+        redacted,
+        room,
+        |row| json_len(&status_row_value(row, &row.summary)),
+        |mut row, row_room| {
+            let overhead = json_len(&status_row_value(&row, ""));
+            let summary_room = row_room.saturating_sub(overhead) + 2;
+            row.summary = shrink_text_to_json_len(&row.summary, summary_room);
+            row
+        },
+    );
+    let consumed = offset + kept.len();
+    let has_more = consumed < total;
+    let rows_json: Vec<Value> = kept
+        .iter()
+        .map(|row| status_row_value(row, &row.summary))
+        .collect();
+    json!({
+        "rows": rows_json,
+        "next_cursor": if has_more { Value::String(consumed.to_string()) } else { Value::Null },
+        "truncated": has_more,
+        "total_rows": total,
+    })
+}
+
+fn digest_page(lines: Vec<String>) -> Value {
+    let total = lines.len();
+    let skeleton = json!({
+        "label": WORKER_DIGEST_LABEL,
+        "lines": [],
+        "truncated": true,
+        "total_lines": 999_999_999u64,
+    });
+    let room = PM_MCP_OUTPUT_LIMIT_BYTES.saturating_sub(json_len(&skeleton));
+    let redacted: Vec<String> = lines.iter().map(|line| redact_text(line)).collect();
+    let kept = fit_prefix(
+        redacted,
+        room,
+        |line| json_len(&Value::String(line.clone())),
+        |line, line_room| shrink_text_to_json_len(&line, line_room),
+    );
+    json!({
+        "label": WORKER_DIGEST_LABEL,
+        "lines": kept,
+        "truncated": kept.len() < total,
+        "total_lines": total,
+    })
+}
+
+fn reject_unknown_keys(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), PmToolError> {
+    match args.keys().find(|key| !allowed.contains(&key.as_str())) {
+        Some(key) => Err(PmToolError::invalid(format!(
+            "unknown argument `{}`",
+            truncate_utf8(key, 64)
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn opt_str(
+    args: &Map<String, Value>,
+    key: &str,
+    max_len: usize,
+) -> Result<Option<String>, PmToolError> {
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    let Some(text) = value.as_str().map(str::trim) else {
+        return Err(PmToolError::invalid(format!("`{key}` must be a string")));
+    };
+    if text.is_empty() || text.len() > max_len {
+        return Err(PmToolError::invalid(format!(
+            "`{key}` must be 1..={max_len} bytes"
+        )));
+    }
+    Ok(Some(text.to_string()))
+}
+
+fn req_str(args: &Map<String, Value>, key: &str, max_len: usize) -> Result<String, PmToolError> {
+    opt_str(args, key, max_len)?.ok_or_else(|| PmToolError::invalid(format!("`{key}` is required")))
+}
+
+fn str_array(
+    args: &Map<String, Value>,
+    key: &str,
+    max_items: usize,
+    max_len: usize,
+) -> Result<Vec<String>, PmToolError> {
+    let Some(items) = args.get(key).and_then(Value::as_array) else {
+        return Err(PmToolError::invalid(format!("`{key}` must be an array")));
+    };
+    if items.len() > max_items {
+        return Err(PmToolError::invalid(format!(
+            "`{key}` holds at most {max_items} entries"
+        )));
+    }
+    items
+        .iter()
+        .map(|item| match item.as_str().map(str::trim) {
+            Some(text) if !text.is_empty() && text.len() <= max_len => Ok(text.to_string()),
+            _ => Err(PmToolError::invalid(format!(
+                "`{key}` entries must be 1..={max_len} byte strings"
+            ))),
+        })
+        .collect()
+}
+
+fn require_args<'a>(
+    params: &'a Value,
+    empty: &'a Map<String, Value>,
+) -> Result<&'a Map<String, Value>, PmToolError> {
+    match params.get("arguments") {
+        None | Some(Value::Null) => Ok(empty),
+        Some(Value::Object(map)) => Ok(map),
+        Some(_) => Err(PmToolError::invalid("arguments must be a JSON object")),
+    }
+}
+
+fn require_supported_provider(provider: &str) -> Result<String, PmToolError> {
+    match crate::providers::SupportedProvider::from_id(provider.trim()) {
+        Ok(official) if official.descriptor().capabilities.af_coding_delegation => {
+            Ok(official.id().to_string())
+        }
+        _ => Err(PmToolError::new(
+            "unsupported_af_coding_provider",
+            "af coding workers support only claude or codex; the pinned provider is never substituted",
+        )),
+    }
+}
+
+impl PmShared {
+    async fn respond(&self, body: &[u8]) -> McpResponse {
+        respond_jsonrpc(body, |method, params| async move {
+            self.dispatch(&method, &params).await
+        })
+        .await
+    }
+
+    async fn dispatch(&self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+        match method {
+            "initialize" => Ok(initialize_result(params)),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": pm_tool_definitions() })),
+            "tools/call" => self.call_tool(params).await,
+            other => Err((
+                JSONRPC_METHOD_NOT_FOUND,
+                format!("Method not found: {other}"),
+            )),
+        }
+    }
+
+    async fn call_tool(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !PM_MCP_TOOLS.contains(&name) {
+            return Err((JSONRPC_INVALID_PARAMS, format!("Unknown tool: {name}")));
+        }
+        let schema_id = schema_id_for(name);
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(err_tool_call_result(
+                schema_id,
+                "turn_ended",
+                "This turn has already ended. Tool call rejected.",
+            ));
+        }
+        let empty = Map::new();
+        let outcome = match require_args(params, &empty) {
+            Ok(args) => self.run_tool(name, args).await,
+            Err(err) => Err(err),
+        };
+        Ok(match outcome {
+            Ok(data) => ok_tool_call_result(schema_id, data),
+            Err(err) => err_tool_call_result(
+                schema_id,
+                &err.code,
+                truncate_utf8(&redact_text(&err.message), MAX_ERROR_MESSAGE_LEN),
+            ),
+        })
+    }
+
+    async fn run_tool(&self, name: &str, args: &Map<String, Value>) -> Result<Value, PmToolError> {
+        match name {
+            PM_TOOL_GET_PROJECT_STATUS => self.get_project_status(args).await,
+            PM_TOOL_START_SESSION => self.start_session(args).await,
+            PM_TOOL_MESSAGE_SESSION => self.message_session(args).await,
+            PM_TOOL_PLAN_SLICES => self.plan_slices(args).await,
+            _ => self.read_worker_digest(args).await,
+        }
+    }
+
+    fn reserve_read(&self) -> Result<(), PmToolError> {
+        self.turn
+            .read_budget
+            .try_reserve()
+            .map_err(|(code, message)| PmToolError::new(code, message))
+    }
+
+    async fn db<T, F>(&self, f: F) -> Result<T, PmToolError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&DeskDb) -> Result<T, DbError> + Send + 'static,
+    {
+        run_db(&self.turn.db, f).await.map_err(db_failure)
+    }
+
+    async fn get_project_status(&self, args: &Map<String, Value>) -> Result<Value, PmToolError> {
+        reject_unknown_keys(args, &["filter", "cursor", "card"])?;
+        let filter = opt_str(args, "filter", 64)?;
+        let card = opt_str(args, "card", MAX_ID_LEN)?;
+        let offset = match opt_str(args, "cursor", 16)? {
+            None => 0,
+            Some(cursor) => cursor
+                .parse::<usize>()
+                .map_err(|_| PmToolError::invalid("`cursor` is not a valid page cursor"))?,
+        };
+        self.reserve_read()?;
+        let rows = self
+            .turn
+            .backend
+            .project_status(PmStatusQuery {
+                project_id: self.turn.project_id.clone(),
+                filter,
+                card,
+            })
+            .await?;
+        if offset > rows.len() {
+            return Err(PmToolError::invalid("`cursor` is past the last row"));
+        }
+        Ok(status_page(rows, offset))
+    }
+
+    async fn read_worker_digest(&self, args: &Map<String, Value>) -> Result<Value, PmToolError> {
+        reject_unknown_keys(args, &["cardId", "maxLines"])?;
+        let card_id = req_str(args, "cardId", MAX_ID_LEN)?;
+        let max_lines = match args.get("maxLines") {
+            None => DEFAULT_DIGEST_LINES,
+            Some(value) => value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| (1..=MAX_DIGEST_LINES).contains(n))
+                .ok_or_else(|| {
+                    PmToolError::invalid(format!("`maxLines` must be 1..={MAX_DIGEST_LINES}"))
+                })?,
+        };
+        self.reserve_read()?;
+        let lines = self
+            .turn
+            .backend
+            .worker_digest(PmDigestQuery {
+                project_id: self.turn.project_id.clone(),
+                card_id,
+                max_lines,
+            })
+            .await?;
+        Ok(digest_page(lines.into_iter().take(max_lines).collect()))
+    }
+
+    async fn record_decision(&self, decision: &EscalationDecision) -> Result<(), PmToolError> {
+        let project_id = self.turn.project_id.clone();
+        let user_turn_id = self.turn.user_turn_id.clone();
+        let decision = decision.clone();
+        self.db(move |db| {
+            record_escalation_decided(db, &project_id, &user_turn_id, &decision).map(|_| ())
+        })
+        .await
+    }
+
+    async fn duplicate_request_error(&self, request_id: &str) -> PmToolError {
+        let request = request_id.to_string();
+        let existing = self
+            .db(move |db| db.get_pm_swarm_slice_by_request_id(&request))
+            .await;
+        match existing {
+            Ok(Some(slice)) if slice.state == SliceState::Submitting => PmToolError::new(
+                "request_in_flight",
+                "a start with this request id is still being submitted",
+            ),
+            _ => PmToolError::new(
+                "request_id_reused",
+                "request id was already used by another slice",
+            ),
+        }
+    }
+
+    async fn settle_unstarted(&self, slice_id: &str, from: SliceState) {
+        let slice_id = slice_id.to_string();
+        let _ = self
+            .db(move |db| {
+                if from == SliceState::Submitting {
+                    db.transition_pm_swarm_slice(
+                        &slice_id,
+                        SliceState::Submitting,
+                        SliceState::Unknown,
+                    )?;
+                    db.transition_pm_swarm_slice(
+                        &slice_id,
+                        SliceState::Unknown,
+                        SliceState::Withdrawn,
+                    )?;
+                } else {
+                    db.transition_pm_swarm_slice(&slice_id, from, SliceState::Withdrawn)?;
+                }
+                Ok(())
+            })
+            .await;
+    }
+
+    async fn start_session(&self, args: &Map<String, Value>) -> Result<Value, PmToolError> {
+        reject_unknown_keys(
+            args,
+            &[
+                "requestId",
+                "provider",
+                "model",
+                "effort",
+                "ownedPaths",
+                "prompt",
+            ],
+        )?;
+        let request_id = req_str(args, "requestId", MAX_ID_LEN)?;
+        let provider = req_str(args, "provider", 32)?;
+        let model = req_str(args, "model", MAX_ID_LEN)?;
+        let effort = opt_str(args, "effort", 32)?;
+        let owned_paths = str_array(args, "ownedPaths", MAX_OWNED_PATHS, 512)?;
+        let prompt = req_str(args, "prompt", MAX_PROMPT_LEN)?;
+        let provider = require_supported_provider(&provider)?;
+        let grant = &self.turn.grant;
+        let provenance = SliceProvenance::parse(grant.provenance().as_str())
+            .ok_or_else(|| PmToolError::new("provenance_unmapped", "wake provenance is unknown"))?;
+        let project_id = self.turn.project_id.clone();
+        let user_turn_id = self.turn.user_turn_id.clone();
+        let estop_epoch = grant.estop_epoch();
+
+        let lookup = request_id.clone();
+        if self
+            .db(move |db| db.get_pm_swarm_slice_by_request_id(&lookup))
+            .await?
+            .is_some()
+        {
+            return Err(self.duplicate_request_error(&request_id).await);
+        }
+
+        let slots_user_turn = user_turn_id.clone();
+        let starts_this_turn = self
+            .db(move |db| db.count_pm_user_turn_slots(&slots_user_turn))
+            .await?;
+        let decision = decide(&EscalationSignals {
+            code_change: true,
+            provenance_user: grant.may_start_sessions(),
+            independent_slices: 1,
+            worker_starts_this_turn: u32::try_from(starts_this_turn).unwrap_or(u32::MAX),
+            ..EscalationSignals::default()
+        });
+        self.record_decision(&decision).await?;
+        match decision.stage {
+            EscalationStage::SingleWorker => {}
+            EscalationStage::ParallelBoard => return Err(stage4_required()),
+            EscalationStage::DirectAnswer | EscalationStage::ReadOnlySubagent => {
+                return Err(PmToolError::new(
+                    "provenance_not_user",
+                    "only a user-authored turn may start a coding worker",
+                ));
+            }
+        }
+
+        self.db(move |db| db.recheck_estop_epoch(estop_epoch))
+            .await?;
+
+        match self
+            .turn
+            .backend
+            .admit(PmAdmission {
+                project_id: project_id.clone(),
+                request_id: request_id.clone(),
+                provider: provider.clone(),
+                model: model.clone(),
+            })
+            .await
+        {
+            PmAdmissionVerdict::Admitted => {}
+            PmAdmissionVerdict::Deferred { reason } => {
+                return Err(PmToolError::new("admission_deferred", reason));
+            }
+            PmAdmissionVerdict::Rejected { code, message } => {
+                return Err(PmToolError::new(code, message));
+            }
+        }
+
+        let slice_id = Uuid::new_v4().to_string();
+        let new_slice = NewPmSwarmSlice {
+            slice_id: slice_id.clone(),
+            project_id: project_id.clone(),
+            mode: SliceMode::Single,
+            provenance,
+            declared_owned_paths_json: json!(owned_paths).to_string(),
+            plan_id: None,
+            plan_sha: None,
+            authorized_estop_epoch: estop_epoch,
+            request_id: request_id.clone(),
+            pinned_provider: provider.clone(),
+            pinned_model: model.clone(),
+            pinned_effort: effort.clone(),
+        };
+        let created = self
+            .db(move |db| {
+                let slice = db.create_pm_swarm_slice(new_slice)?;
+                db.transition_pm_swarm_slice(
+                    &slice.slice_id,
+                    SliceState::Draft,
+                    SliceState::Scoped,
+                )?;
+                db.transition_pm_swarm_slice(
+                    &slice.slice_id,
+                    SliceState::Scoped,
+                    SliceState::Approved,
+                )
+            })
+            .await;
+        if let Err(err) = created {
+            return Err(if err.code == "request_id_reused" {
+                self.duplicate_request_error(&request_id).await
+            } else {
+                err
+            });
+        }
+
+        let claim_slice = slice_id.clone();
+        let claim_turn = user_turn_id.clone();
+        let claimed: Result<PmSwarmSlice, PmToolError> = self
+            .db(move |db| db.claim_pm_swarm_single_slice_slot(&claim_slice, &claim_turn))
+            .await;
+        let claimed = match claimed {
+            Ok(slice) => slice,
+            Err(err) => {
+                self.settle_unstarted(&slice_id, SliceState::Approved).await;
+                return Err(if err.code == "stage4_approval_required" {
+                    stage4_required()
+                } else {
+                    err
+                });
+            }
+        };
+
+        #[cfg(test)]
+        if let Some(hook) = &self.after_claim_hook {
+            hook();
+        }
+
+        if let Err(err) = self.db(move |db| db.recheck_estop_epoch(estop_epoch)).await {
+            self.settle_unstarted(&slice_id, SliceState::Submitting)
+                .await;
+            return Err(err);
+        }
+
+        let started = self
+            .turn
+            .backend
+            .start_af_run(PmStartRun {
+                slice_id: slice_id.clone(),
+                request_id,
+                project_id,
+                session_id: self.turn.session_id.clone(),
+                user_turn_id,
+                provider: provider.clone(),
+                model: model.clone(),
+                effort: effort.clone(),
+                prompt,
+                owned_paths,
+                provenance: grant.provenance().as_str().to_string(),
+            })
+            .await;
+        let run = match started {
+            Ok(run) => run,
+            Err(err) => {
+                let failed = slice_id.clone();
+                let _ = self
+                    .db(move |db| {
+                        db.transition_pm_swarm_slice(
+                            &failed,
+                            SliceState::Submitting,
+                            SliceState::Unknown,
+                        )
+                    })
+                    .await;
+                return Err(err);
+            }
+        };
+        let run_id = run.run_id.clone();
+        let recorded = slice_id.clone();
+        self.db(move |db| db.record_pm_swarm_slice_run(&recorded, &run_id))
+            .await
+            .map_err(|err| {
+                PmToolError::new(
+                    "run_record_failed",
+                    format!(
+                        "worker run {} started but was not recorded: {}",
+                        run.run_id, err.message
+                    ),
+                )
+            })?;
+        Ok(redact_data(json!({
+            "slice_id": claimed.slice_id,
+            "run_id": run.run_id,
+            "state": SliceState::Submitted.as_str(),
+            "provider": provider,
+            "model": model,
+            "effort": effort,
+            "stage": decision.stage.as_str(),
+        })))
+    }
+
+    async fn message_session(&self, args: &Map<String, Value>) -> Result<Value, PmToolError> {
+        reject_unknown_keys(args, &["sessionId", "cardId", "message"])?;
+        let session_id = opt_str(args, "sessionId", MAX_ID_LEN)?;
+        let card_id = opt_str(args, "cardId", MAX_ID_LEN)?;
+        let message = req_str(args, "message", MAX_MESSAGE_LEN)?;
+        let (target, kind, target_id) = match (session_id, card_id) {
+            (Some(id), None) => (PmMessageTarget::Session(id.clone()), "session", id),
+            (None, Some(id)) => (PmMessageTarget::Card(id.clone()), "card", id),
+            _ => {
+                return Err(PmToolError::invalid(
+                    "exactly one of `sessionId` or `cardId` is required",
+                ));
+            }
+        };
+        let (estopped, _, _) = self.db(|db| db.get_estop_state()).await?;
+        if estopped {
+            return Err(PmToolError::new(
+                "estop_active",
+                "E-STOP is active; messages are not delivered.",
+            ));
+        }
+        if let PmMessageTarget::Session(session_id) = &target {
+            let lookup = session_id.clone();
+            let session = self
+                .db(move |db| db.get_session(&lookup))
+                .await
+                .map_err(|err| {
+                    if matches!(err.code.as_str(), "session_not_found" | "not_found") {
+                        PmToolError::new("target_not_found", "session was not found")
+                    } else {
+                        err
+                    }
+                })?;
+            if session.project_id.as_deref() != Some(self.turn.project_id.as_str()) {
+                return Err(PmToolError::new(
+                    "cross_project_target",
+                    "the target session belongs to another project",
+                ));
+            }
+        }
+        let message = redact_text(&message);
+        let note = json!({
+            "event": "message_session",
+            "targetKind": kind,
+            "targetId": target_id,
+            "messageSha256": af_redact::sha256_hex(message.as_bytes()),
+            "sessionId": self.turn.session_id,
+            "userTurnId": self.turn.user_turn_id,
+        })
+        .to_string();
+        let project_id = self.turn.project_id.clone();
+        self.db(move |db| db.create_pm_swarm_note(&project_id, &note))
+            .await?;
+        let receipt = self
+            .turn
+            .backend
+            .message_session(PmMessage {
+                project_id: self.turn.project_id.clone(),
+                target,
+                message,
+            })
+            .await?;
+        Ok(redact_data(json!({
+            "delivered": receipt.delivered,
+            "target_kind": kind,
+            "target_id": target_id,
+            "detail": receipt.detail,
+        })))
+    }
+
+    async fn plan_slices(&self, args: &Map<String, Value>) -> Result<Value, PmToolError> {
+        reject_unknown_keys(args, &["baseOid", "slices"])?;
+        let base_oid = req_str(args, "baseOid", 64)?;
+        let Some(raw_slices) = args.get("slices").and_then(Value::as_array) else {
+            return Err(PmToolError::invalid("`slices` must be an array"));
+        };
+        if raw_slices.is_empty() || raw_slices.len() > MAX_PLAN_SLICES {
+            return Err(PmToolError::invalid(format!(
+                "`slices` must hold 1..={MAX_PLAN_SLICES} entries"
+            )));
+        }
+        let mut slices: Vec<PmPlanSlice> = Vec::with_capacity(raw_slices.len());
+        for raw in raw_slices {
+            let Some(slice) = raw.as_object() else {
+                return Err(PmToolError::invalid("each slice must be an object"));
+            };
+            reject_unknown_keys(
+                slice,
+                &[
+                    "ref",
+                    "ownedPaths",
+                    "acceptanceCommand",
+                    "provider",
+                    "model",
+                    "effort",
+                ],
+            )?;
+            let slice_ref = req_str(slice, "ref", 64)?;
+            if slices.iter().any(|seen| seen.slice_ref == slice_ref) {
+                return Err(PmToolError::invalid("slice `ref` values must be unique"));
+            }
+            slices.push(PmPlanSlice {
+                slice_ref,
+                owned_paths: str_array(slice, "ownedPaths", MAX_OWNED_PATHS, 512)?,
+                acceptance_command: req_str(slice, "acceptanceCommand", 512)?,
+                provider: require_supported_provider(&req_str(slice, "provider", 32)?)?,
+                model: req_str(slice, "model", MAX_ID_LEN)?,
+                effort: opt_str(slice, "effort", 32)?,
+            });
+        }
+        let grant = &self.turn.grant;
+        let provenance = SliceProvenance::parse(grant.provenance().as_str())
+            .ok_or_else(|| PmToolError::new("provenance_unmapped", "wake provenance is unknown"))?;
+        let estop_epoch = grant.estop_epoch();
+        self.db(move |db| db.recheck_estop_epoch(estop_epoch))
+            .await?;
+
+        let verdicts = self
+            .turn
+            .backend
+            .plan_scope_check(PmPlanCheck {
+                project_id: self.turn.project_id.clone(),
+                base_oid: base_oid.clone(),
+                slices: slices.clone(),
+            })
+            .await?;
+        if verdicts.len() != slices.len()
+            || !slices
+                .iter()
+                .all(|slice| verdicts.iter().any(|v| v.slice_ref == slice.slice_ref))
+        {
+            return Err(PmToolError::new(
+                "scope_check_incomplete",
+                "the scope check did not return one verdict per slice",
+            ));
+        }
+        let (accepted, rejected): (Vec<_>, Vec<_>) = slices.into_iter().partition(|slice| {
+            verdicts
+                .iter()
+                .any(|v| v.accepted && v.slice_ref == slice.slice_ref)
+        });
+        let rejected_json: Vec<Value> = rejected
+            .iter()
+            .map(|slice| {
+                let reasons = verdicts
+                    .iter()
+                    .find(|v| v.slice_ref == slice.slice_ref)
+                    .map(|v| v.reasons.clone())
+                    .unwrap_or_default();
+                json!({ "ref": slice.slice_ref, "reasons": reasons })
+            })
+            .collect();
+
+        let decision = decide(&EscalationSignals {
+            code_change: true,
+            provenance_user: grant.may_start_sessions(),
+            independent_slices: u32::try_from(accepted.len()).unwrap_or(u32::MAX),
+            disjoint_owned_paths: true,
+            frozen_untouched: true,
+            acceptance_per_slice: true,
+            capacity_available: true,
+            ..EscalationSignals::default()
+        });
+        self.record_decision(&decision).await?;
+
+        if accepted.is_empty() {
+            return Ok(redact_data(json!({
+                "plan_id": Value::Null,
+                "plan_sha": Value::Null,
+                "accepted": [],
+                "rejected": rejected_json,
+                "started": false,
+                "stage": decision.stage.as_str(),
+            })));
+        }
+
+        let body = json!({
+            "baseOid": base_oid,
+            "slices": accepted.iter().map(|slice| json!({
+                "ref": slice.slice_ref,
+                "ownedPaths": slice.owned_paths,
+                "acceptanceCommand": slice.acceptance_command,
+                "provider": slice.provider,
+                "model": slice.model,
+                "effort": slice.effort,
+            })).collect::<Vec<_>>(),
+        })
+        .to_string();
+        let plan_sha = af_redact::sha256_hex(body.as_bytes());
+        let plan_id = format!("plan-{}", Uuid::new_v4());
+        let project_id = self.turn.project_id.clone();
+        let stored_plan_id = plan_id.clone();
+        let stored_sha = plan_sha.clone();
+        let stored = self
+            .db(move |db| {
+                db.create_pm_plan(&project_id, &stored_plan_id, &stored_sha, &body)?;
+                let mut out = Vec::with_capacity(accepted.len());
+                for slice in accepted {
+                    let created = db.create_pm_swarm_slice(NewPmSwarmSlice {
+                        slice_id: Uuid::new_v4().to_string(),
+                        project_id: project_id.clone(),
+                        mode: SliceMode::Plan,
+                        provenance,
+                        declared_owned_paths_json: json!(slice.owned_paths).to_string(),
+                        plan_id: Some(stored_plan_id.clone()),
+                        plan_sha: Some(stored_sha.clone()),
+                        authorized_estop_epoch: estop_epoch,
+                        request_id: format!("{stored_plan_id}:{}", slice.slice_ref),
+                        pinned_provider: slice.provider,
+                        pinned_model: slice.model,
+                        pinned_effort: slice.effort,
+                    })?;
+                    db.transition_pm_swarm_slice(
+                        &created.slice_id,
+                        SliceState::Draft,
+                        SliceState::Scoped,
+                    )?;
+                    out.push((slice.slice_ref, created.slice_id));
+                }
+                Ok(out)
+            })
+            .await?;
+        let accepted_json: Vec<Value> = stored
+            .into_iter()
+            .map(|(slice_ref, slice_id)| json!({ "ref": slice_ref, "slice_id": slice_id }))
+            .collect();
+        Ok(redact_data(json!({
+            "plan_id": plan_id,
+            "plan_sha": plan_sha,
+            "accepted": accepted_json,
+            "rejected": rejected_json,
+            "started": false,
+            "stage": decision.stage.as_str(),
+        })))
+    }
+}
+
+fn stage4_required() -> PmToolError {
+    PmToolError::new(
+        "stage4_approval_required",
+        "this user turn already started a worker; further parallel starts need a human-approved plan_slices board",
+    )
+}
+
+fn initialize_result(params: &Value) -> Value {
+    let requested = params.get("protocolVersion").and_then(Value::as_str);
+    let version = requested
+        .filter(|version| PROTOCOL_VERSIONS.contains(version))
+        .unwrap_or(LATEST_PROTOCOL_VERSION);
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": { "listChanged": false } },
+        "serverInfo": {
+            "name": PM_MCP_SERVER_NAME,
+            "title": "AgentFlow Desk PM board",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpStream;
+    use tokio::sync::{Barrier, Notify};
+
+    use super::*;
+    use crate::mcp_contract::{
+        validate_codemode_tool_descriptor, validate_dual_payload_tool_call_result,
+    };
+    use crate::orchestration::role_wake::{WakeOrigin, WakeProvenance, authorize_role_wake};
+    use crate::readonly_brief_mcp::TurnReadOnlyCallBudget;
+
+    const PROJECT: &str = "proj-a";
+
+    #[derive(Default)]
+    struct FakeBackend {
+        starts: AtomicUsize,
+        messages: Mutex<Vec<PmMessage>>,
+        status_rows: Mutex<Vec<PmStatusRow>>,
+        digest_lines: Mutex<Vec<String>>,
+        admit_barrier: Mutex<Option<Arc<Barrier>>>,
+        start_gate: Mutex<Option<Arc<Notify>>>,
+        start_entered: Notify,
+    }
+
+    impl FakeBackend {
+        fn start_count(&self) -> usize {
+            self.starts.load(Ordering::SeqCst)
+        }
+    }
+
+    impl PmMcpBackend for FakeBackend {
+        fn project_status(
+            &self,
+            _query: PmStatusQuery,
+        ) -> BoxBackendFuture<'_, Result<Vec<PmStatusRow>, PmToolError>> {
+            Box::pin(async move { Ok(self.status_rows.lock().unwrap().clone()) })
+        }
+
+        fn worker_digest(
+            &self,
+            _query: PmDigestQuery,
+        ) -> BoxBackendFuture<'_, Result<Vec<String>, PmToolError>> {
+            Box::pin(async move { Ok(self.digest_lines.lock().unwrap().clone()) })
+        }
+
+        fn start_af_run(
+            &self,
+            run: PmStartRun,
+        ) -> BoxBackendFuture<'_, Result<PmStartedRun, PmToolError>> {
+            Box::pin(async move {
+                let ordinal = self.starts.fetch_add(1, Ordering::SeqCst) + 1;
+                self.start_entered.notify_one();
+                let gate = self.start_gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
+                Ok(PmStartedRun {
+                    run_id: format!("run-{ordinal}-{}", run.request_id),
+                })
+            })
+        }
+
+        fn admit(&self, _request: PmAdmission) -> BoxBackendFuture<'_, PmAdmissionVerdict> {
+            Box::pin(async move {
+                let barrier = self.admit_barrier.lock().unwrap().clone();
+                if let Some(barrier) = barrier {
+                    barrier.wait().await;
+                }
+                PmAdmissionVerdict::Admitted
+            })
+        }
+
+        fn message_session(
+            &self,
+            message: PmMessage,
+        ) -> BoxBackendFuture<'_, Result<PmMessageReceipt, PmToolError>> {
+            Box::pin(async move {
+                self.messages.lock().unwrap().push(message);
+                Ok(PmMessageReceipt {
+                    delivered: true,
+                    detail: None,
+                })
+            })
+        }
+
+        fn plan_scope_check(
+            &self,
+            plan: PmPlanCheck,
+        ) -> BoxBackendFuture<'_, Result<Vec<PmSliceVerdict>, PmToolError>> {
+            Box::pin(async move {
+                Ok(plan
+                    .slices
+                    .iter()
+                    .map(|slice| {
+                        let bad = slice.slice_ref.starts_with("bad");
+                        PmSliceVerdict {
+                            slice_ref: slice.slice_ref.clone(),
+                            accepted: !bad,
+                            reasons: if bad {
+                                vec!["protected_path".to_string()]
+                            } else {
+                                Vec::new()
+                            },
+                        }
+                    })
+                    .collect())
+            })
+        }
+    }
+
+    struct Fixture {
+        db: Arc<DeskDb>,
+        backend: Arc<FakeBackend>,
+        server: PmMcpHandle,
+        budget: SharedReadBudget,
+    }
+
+    fn open_db() -> Arc<DeskDb> {
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        for id in [PROJECT, "proj-b"] {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO projects (id, slug, name, path, kind, created_at, updated_at) \
+                     VALUES (?1, ?1, ?1, ?2, 'app', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                    af_desk_db::rusqlite::params![id, format!("/tmp/{id}")],
+                )?;
+                Ok(())
+            })
+            .expect("seed project");
+        }
+        Arc::new(db)
+    }
+
+    async fn fixture_with(
+        provenance: WakeProvenance,
+        budget: SharedReadBudget,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Fixture {
+        let db = open_db();
+        let backend = Arc::new(FakeBackend::default());
+        let grant = authorize_role_wake(
+            &db,
+            RoleTarget::Pm(PROJECT.to_string()),
+            provenance,
+            WakeOrigin::Direct,
+        )
+        .expect("grant");
+        let turn = PmMcpTurn {
+            grant,
+            session_id: "sess-pm".to_string(),
+            project_id: PROJECT.to_string(),
+            user_turn_id: "turn-1".to_string(),
+            db: Arc::clone(&db),
+            backend: Arc::clone(&backend) as Arc<dyn PmMcpBackend>,
+            read_budget: budget.clone(),
+        };
+        let server = start_server(turn, hook).await.expect("start server");
+        Fixture {
+            db,
+            backend,
+            server,
+            budget,
+        }
+    }
+
+    async fn fixture() -> Fixture {
+        fixture_with(WakeProvenance::User, SharedReadBudget::default_turn(), None).await
+    }
+
+    async fn post(port: u16, token: &str, host: Option<String>, body: Value) -> (u16, Value) {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri(MCP_PATH)
+            .header(HOST, host.unwrap_or_else(|| format!("127.0.0.1:{port}")))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body.to_string())))
+            .expect("request");
+        let response = sender.send_request(request).await.expect("send");
+        let status = response.status().as_u16();
+        let raw = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
+    }
+
+    async fn rpc(server: &PmMcpHandle, method: &str, params: Value) -> Value {
+        let (status, value) = post(
+            server.port(),
+            server.token(),
+            None,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }),
+        )
+        .await;
+        assert_eq!(status, 200, "unexpected status for {method}");
+        value
+    }
+
+    async fn call(server: &PmMcpHandle, tool: &str, arguments: Value) -> Value {
+        let reply = rpc(
+            server,
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        )
+        .await;
+        reply["result"].clone()
+    }
+
+    fn output_schema_of(tool: &str) -> Value {
+        pm_tool_definitions()
+            .into_iter()
+            .find(|d| d["name"] == tool)
+            .expect("tool")["outputSchema"]
+            .clone()
+    }
+
+    fn assert_valid(result: &Value, tool: &str) {
+        validate_dual_payload_tool_call_result(result, &output_schema_of(tool), tool)
+            .expect("result matches outputSchema");
+    }
+
+    fn error_code(result: &Value) -> String {
+        assert_eq!(result["isError"], true, "expected domain error: {result}");
+        result["structuredContent"]["error"]["code"]
+            .as_str()
+            .expect("code")
+            .to_string()
+    }
+
+    fn start_args(request_id: &str) -> Value {
+        json!({
+            "requestId": request_id,
+            "provider": "claude",
+            "model": "model-x",
+            "effort": "high",
+            "ownedPaths": ["src/a.rs"],
+            "prompt": "implement the thing",
+        })
+    }
+
+    fn row(id: &str, summary: &str) -> PmStatusRow {
+        PmStatusRow {
+            id: id.to_string(),
+            kind: "card".to_string(),
+            state: "running".to_string(),
+            summary: summary.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn tools_list_exposes_five_strict_descriptors() {
+        let f = fixture().await;
+        let reply = rpc(&f.server, "tools/list", json!({})).await;
+        let tools = reply["result"]["tools"].as_array().expect("tools");
+        let names: BTreeSet<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names, PM_MCP_TOOLS.iter().copied().collect());
+        for tool in tools {
+            validate_codemode_tool_descriptor(tool, tool["name"].as_str().unwrap())
+                .expect("descriptor passes the code-mode contract");
+        }
+        let read_only = |name: &str| {
+            tools.iter().find(|t| t["name"] == name).unwrap()["annotations"]["readOnlyHint"]
+                .as_bool()
+                .unwrap()
+        };
+        assert!(read_only(PM_TOOL_GET_PROJECT_STATUS));
+        assert!(read_only(PM_TOOL_READ_WORKER_DIGEST));
+        assert!(!read_only(PM_TOOL_START_SESSION));
+        assert!(!read_only(PM_TOOL_MESSAGE_SESSION));
+        assert!(!read_only(PM_TOOL_PLAN_SLICES));
+    }
+
+    #[tokio::test]
+    async fn status_and_digest_happy_paths_match_output_schemas() {
+        let f = fixture().await;
+        *f.backend.status_rows.lock().unwrap() = vec![row("card-1", "ok"), row("card-2", "ok")];
+        *f.backend.digest_lines.lock().unwrap() = vec!["did a thing".to_string()];
+        let status = call(&f.server, PM_TOOL_GET_PROJECT_STATUS, json!({})).await;
+        assert_valid(&status, PM_TOOL_GET_PROJECT_STATUS);
+        assert_eq!(
+            status["structuredContent"]["data"]["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            status["structuredContent"]["data"]["next_cursor"],
+            Value::Null
+        );
+        let digest = call(
+            &f.server,
+            PM_TOOL_READ_WORKER_DIGEST,
+            json!({ "cardId": "card-1", "maxLines": 5 }),
+        )
+        .await;
+        assert_valid(&digest, PM_TOOL_READ_WORKER_DIGEST);
+        assert_eq!(
+            digest["structuredContent"]["data"]["label"],
+            WORKER_DIGEST_LABEL
+        );
+        assert_eq!(f.budget.used(), 2);
+    }
+
+    #[tokio::test]
+    async fn start_session_happy_path_records_slice_run_and_escalation() {
+        let f = fixture().await;
+        let result = call(&f.server, PM_TOOL_START_SESSION, start_args("req-1")).await;
+        assert_valid(&result, PM_TOOL_START_SESSION);
+        assert_eq!(result["isError"], false, "{result}");
+        let data = &result["structuredContent"]["data"];
+        assert_eq!(data["state"], "submitted");
+        assert_eq!(data["stage"], "single_worker");
+        assert_eq!(f.backend.start_count(), 1);
+        let slices = f.db.list_pm_swarm_slices(PROJECT).unwrap();
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].state, SliceState::Submitted);
+        assert_eq!(slices[0].af_run_id.as_deref(), data["run_id"].as_str());
+        assert_eq!(slices[0].provenance, SliceProvenance::User);
+        assert_eq!(slices[0].pinned_provider, "claude");
+        assert_eq!(slices[0].pinned_model, "model-x");
+        assert_eq!(slices[0].pinned_effort.as_deref(), Some("high"));
+        let notes = f.db.list_pm_swarm_notes(PROJECT).unwrap();
+        let events: Vec<Value> = notes
+            .iter()
+            .map(|n| serde_json::from_str(&n.body_json).unwrap())
+            .collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event"] == "escalation.decided" && e["stage"] == "single_worker")
+        );
+    }
+
+    #[tokio::test]
+    async fn start_session_rejects_unsupported_provider_without_any_side_effect() {
+        let f = fixture().await;
+        let mut args = start_args("req-agy");
+        args["provider"] = json!("agy");
+        let result = call(&f.server, PM_TOOL_START_SESSION, args).await;
+        assert_eq!(error_code(&result), "unsupported_af_coding_provider");
+        assert_valid(&result, PM_TOOL_START_SESSION);
+        assert_eq!(f.backend.start_count(), 0);
+        assert!(f.db.list_pm_swarm_slices(PROJECT).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_session_requires_user_provenance_from_the_grant() {
+        let f = fixture_with(
+            WakeProvenance::TransitionNotice,
+            SharedReadBudget::default_turn(),
+            None,
+        )
+        .await;
+        let result = call(&f.server, PM_TOOL_START_SESSION, start_args("req-n")).await;
+        assert_eq!(error_code(&result), "provenance_not_user");
+        assert_eq!(f.backend.start_count(), 0);
+        assert!(f.db.list_pm_swarm_slices(PROJECT).unwrap().is_empty());
+        let mut forged = start_args("req-forged");
+        forged["provenance"] = json!("user");
+        let result = call(&f.server, PM_TOOL_START_SESSION, forged).await;
+        assert_eq!(error_code(&result), "invalid_params");
+    }
+
+    #[tokio::test]
+    async fn unknown_argument_keys_are_rejected_at_runtime_for_every_tool() {
+        let f = fixture().await;
+        for (tool, mut args) in [
+            (PM_TOOL_GET_PROJECT_STATUS, json!({})),
+            (PM_TOOL_READ_WORKER_DIGEST, json!({ "cardId": "c" })),
+            (PM_TOOL_START_SESSION, start_args("req-u")),
+            (
+                PM_TOOL_MESSAGE_SESSION,
+                json!({ "cardId": "c", "message": "m" }),
+            ),
+            (
+                PM_TOOL_PLAN_SLICES,
+                json!({ "baseOid": "abc1234", "slices": [] }),
+            ),
+        ] {
+            args["bogus"] = json!(1);
+            let result = call(&f.server, tool, args).await;
+            assert_eq!(error_code(&result), "invalid_params", "{tool}");
+            assert_valid(&result, tool);
+        }
+        let nested = call(
+            &f.server,
+            PM_TOOL_PLAN_SLICES,
+            json!({
+                "baseOid": "abc1234",
+                "slices": [{
+                    "ref": "a", "ownedPaths": ["x"], "acceptanceCommand": "t",
+                    "provider": "claude", "model": "m", "bogus": true
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(error_code(&nested), "invalid_params");
+        assert_eq!(f.backend.start_count(), 0);
+        assert!(f.db.list_pm_swarm_slices(PROJECT).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_starts_in_one_user_turn_yield_one_run_and_one_stage4_error() {
+        let f = fixture().await;
+        *f.backend.admit_barrier.lock().unwrap() = Some(Arc::new(Barrier::new(2)));
+        let (a, b) = tokio::join!(
+            call(&f.server, PM_TOOL_START_SESSION, start_args("req-a")),
+            call(&f.server, PM_TOOL_START_SESSION, start_args("req-b")),
+        );
+        let results = [a, b];
+        let oks = results.iter().filter(|r| r["isError"] == false).count();
+        assert_eq!(oks, 1, "{results:?}");
+        let failure = results
+            .iter()
+            .find(|r| r["isError"] == true)
+            .expect("loser");
+        assert_eq!(error_code(failure), "stage4_approval_required");
+        assert_eq!(f.backend.start_count(), 1);
+        assert_eq!(f.db.count_pm_user_turn_slots("turn-1").unwrap(), 1);
+        let states: Vec<SliceState> =
+            f.db.list_pm_swarm_slices(PROJECT)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.state)
+                .collect();
+        assert!(states.contains(&SliceState::Submitted));
+        assert!(states.contains(&SliceState::Withdrawn));
+    }
+
+    #[tokio::test]
+    async fn sequential_second_start_in_the_same_turn_is_stage4_without_a_slice() {
+        let f = fixture().await;
+        let first = call(&f.server, PM_TOOL_START_SESSION, start_args("req-1")).await;
+        assert_eq!(first["isError"], false);
+        let second = call(&f.server, PM_TOOL_START_SESSION, start_args("req-2")).await;
+        assert_eq!(error_code(&second), "stage4_approval_required");
+        assert_eq!(f.backend.start_count(), 1);
+        assert_eq!(f.db.list_pm_swarm_slices(PROJECT).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_request_id_is_refused_after_and_during_submission() {
+        let f = fixture().await;
+        let gate = Arc::new(Notify::new());
+        *f.backend.start_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        let server = &f.server;
+        let first = call(server, PM_TOOL_START_SESSION, start_args("req-dup"));
+        let second = async {
+            f.backend.start_entered.notified().await;
+            let result = call(server, PM_TOOL_START_SESSION, start_args("req-dup")).await;
+            gate.notify_one();
+            result
+        };
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(first["isError"], false, "{first}");
+        assert_eq!(error_code(&second), "request_in_flight");
+        assert_eq!(f.backend.start_count(), 1);
+        *f.backend.start_gate.lock().unwrap() = None;
+        let replay = call(&f.server, PM_TOOL_START_SESSION, start_args("req-dup")).await;
+        assert_eq!(error_code(&replay), "request_id_reused");
+        assert_eq!(f.backend.start_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn estop_flipped_between_claim_and_start_is_refused_with_zero_af_start() {
+        let flip_db: Arc<Mutex<Option<Arc<DeskDb>>>> = Arc::new(Mutex::new(None));
+        let hook_db = Arc::clone(&flip_db);
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let db = hook_db.lock().unwrap().clone().expect("db");
+            db.set_estop(true).expect("estop on");
+        });
+        let f = fixture_with(
+            WakeProvenance::User,
+            SharedReadBudget::default_turn(),
+            Some(hook),
+        )
+        .await;
+        *flip_db.lock().unwrap() = Some(Arc::clone(&f.db));
+        let result = call(&f.server, PM_TOOL_START_SESSION, start_args("req-estop")).await;
+        assert_eq!(error_code(&result), "estop_active");
+        assert_eq!(f.backend.start_count(), 0);
+        let slices = f.db.list_pm_swarm_slices(PROJECT).unwrap();
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].state, SliceState::Withdrawn);
+        assert!(slices[0].af_run_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn estop_epoch_bump_before_claim_is_refused_without_start() {
+        let f = fixture().await;
+        f.db.set_estop(true).unwrap();
+        f.db.set_estop(false).unwrap();
+        let result = call(&f.server, PM_TOOL_START_SESSION, start_args("req-epoch")).await;
+        assert_eq!(error_code(&result), "estop_epoch_changed");
+        assert_eq!(f.backend.start_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn plan_slices_stores_accepted_slices_as_scoped_plan_without_starting() {
+        let f = fixture().await;
+        let result = call(
+            &f.server,
+            PM_TOOL_PLAN_SLICES,
+            json!({
+                "baseOid": "abc1234",
+                "slices": [
+                    { "ref": "one", "ownedPaths": ["a/"], "acceptanceCommand": "t1", "provider": "claude", "model": "m" },
+                    { "ref": "two", "ownedPaths": ["b/"], "acceptanceCommand": "t2", "provider": "codex", "model": "m", "effort": "low" },
+                    { "ref": "bad-three", "ownedPaths": [".git/"], "acceptanceCommand": "t3", "provider": "claude", "model": "m" }
+                ]
+            }),
+        )
+        .await;
+        assert_valid(&result, PM_TOOL_PLAN_SLICES);
+        assert_eq!(result["isError"], false, "{result}");
+        let data = &result["structuredContent"]["data"];
+        assert_eq!(data["started"], false);
+        assert_eq!(data["stage"], "parallel_board");
+        assert_eq!(data["accepted"].as_array().unwrap().len(), 2);
+        assert_eq!(data["rejected"][0]["ref"], "bad-three");
+        let plan_id = data["plan_id"].as_str().unwrap();
+        let plan = f.db.get_pm_plan(plan_id).unwrap().expect("plan");
+        assert_eq!(Some(plan.plan_sha.as_str()), data["plan_sha"].as_str());
+        let slices = f.db.list_pm_swarm_slices(PROJECT).unwrap();
+        assert_eq!(slices.len(), 2);
+        for slice in &slices {
+            assert_eq!(slice.mode, SliceMode::Plan);
+            assert_eq!(slice.state, SliceState::Scoped);
+            assert_eq!(slice.plan_id.as_deref(), Some(plan_id));
+            assert_eq!(slice.plan_sha.as_deref(), Some(plan.plan_sha.as_str()));
+            assert!(!slice.start_attempted);
+        }
+        assert_eq!(f.backend.start_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn plan_slices_with_no_accepted_slice_creates_no_plan() {
+        let f = fixture().await;
+        let result = call(
+            &f.server,
+            PM_TOOL_PLAN_SLICES,
+            json!({
+                "baseOid": "abc1234",
+                "slices": [{ "ref": "bad", "ownedPaths": ["x"], "acceptanceCommand": "t", "provider": "claude", "model": "m" }]
+            }),
+        )
+        .await;
+        assert_valid(&result, PM_TOOL_PLAN_SLICES);
+        assert_eq!(result["structuredContent"]["data"]["plan_id"], Value::Null);
+        assert!(f.db.list_pm_swarm_slices(PROJECT).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn message_session_is_project_scoped_recorded_and_estop_gated() {
+        let f = fixture().await;
+        let own = f
+            .db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp", "projectId": PROJECT }))
+            .unwrap()
+            .0;
+        let foreign = f
+            .db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp", "projectId": "proj-b" }))
+            .unwrap()
+            .0;
+        let ok = call(
+            &f.server,
+            PM_TOOL_MESSAGE_SESSION,
+            json!({ "sessionId": own.id, "message": "please continue" }),
+        )
+        .await;
+        assert_valid(&ok, PM_TOOL_MESSAGE_SESSION);
+        assert_eq!(ok["isError"], false, "{ok}");
+        assert_eq!(f.backend.messages.lock().unwrap().len(), 1);
+        let notes = f.db.list_pm_swarm_notes(PROJECT).unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.body_json.contains("message_session"))
+        );
+
+        let cross = call(
+            &f.server,
+            PM_TOOL_MESSAGE_SESSION,
+            json!({ "sessionId": foreign.id, "message": "hi" }),
+        )
+        .await;
+        assert_eq!(error_code(&cross), "cross_project_target");
+        let missing = call(
+            &f.server,
+            PM_TOOL_MESSAGE_SESSION,
+            json!({ "sessionId": "nope", "message": "hi" }),
+        )
+        .await;
+        assert_eq!(error_code(&missing), "target_not_found");
+        let both = call(
+            &f.server,
+            PM_TOOL_MESSAGE_SESSION,
+            json!({ "sessionId": own.id, "cardId": "c", "message": "hi" }),
+        )
+        .await;
+        assert_eq!(error_code(&both), "invalid_params");
+        assert_eq!(f.backend.messages.lock().unwrap().len(), 1);
+
+        f.db.set_estop(true).unwrap();
+        let halted = call(
+            &f.server,
+            PM_TOOL_MESSAGE_SESSION,
+            json!({ "sessionId": own.id, "message": "hi" }),
+        )
+        .await;
+        assert_eq!(error_code(&halted), "estop_active");
+        assert_eq!(f.backend.messages.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn message_body_is_redacted_before_it_reaches_the_backend() {
+        let f = fixture().await;
+        let secret = "Authorization: Bearer abcdef0123456789abcdef0123456789";
+        let result = call(
+            &f.server,
+            PM_TOOL_MESSAGE_SESSION,
+            json!({ "cardId": "card-1", "message": secret }),
+        )
+        .await;
+        assert_eq!(result["isError"], false, "{result}");
+        let delivered = f.backend.messages.lock().unwrap()[0].message.clone();
+        assert!(
+            !delivered.contains("abcdef0123456789abcdef0123456789"),
+            "{delivered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_output_is_redacted_before_truncation_and_always_advances_one_row() {
+        let f = fixture().await;
+        let huge = "word ".repeat(PM_MCP_OUTPUT_LIMIT_BYTES);
+        let leaking = format!(
+            "{} Authorization: Bearer abcdef0123456789abcdef0123456789",
+            "word ".repeat(700)
+        );
+        *f.backend.status_rows.lock().unwrap() = vec![
+            row("card-1", &huge),
+            row("card-2", &leaking),
+            row("card-3", "tail"),
+        ];
+        let first = call(&f.server, PM_TOOL_GET_PROJECT_STATUS, json!({})).await;
+        assert_valid(&first, PM_TOOL_GET_PROJECT_STATUS);
+        let data = &first["structuredContent"]["data"];
+        assert_eq!(
+            data["rows"].as_array().unwrap().len(),
+            1,
+            "an oversized first row still advances by one row"
+        );
+        assert!(serde_json::to_string(data).unwrap().len() <= PM_MCP_OUTPUT_LIMIT_BYTES);
+        assert_eq!(data["truncated"], true);
+        assert_eq!(data["next_cursor"], "1");
+        let second = call(
+            &f.server,
+            PM_TOOL_GET_PROJECT_STATUS,
+            json!({ "cursor": "1" }),
+        )
+        .await;
+        assert_valid(&second, PM_TOOL_GET_PROJECT_STATUS);
+        let page = serde_json::to_string(&second["structuredContent"]["data"]).unwrap();
+        assert!(page.len() <= PM_MCP_OUTPUT_LIMIT_BYTES);
+        assert!(!page.contains("abcdef0123"), "{page}");
+        assert!(!page.contains("Bearer"), "{page}");
+        assert_eq!(
+            second["structuredContent"]["data"]["rows"][0]["id"],
+            "card-2"
+        );
+        let bad = call(
+            &f.server,
+            PM_TOOL_GET_PROJECT_STATUS,
+            json!({ "cursor": "99" }),
+        )
+        .await;
+        assert_eq!(error_code(&bad), "invalid_params");
+    }
+
+    #[tokio::test]
+    async fn digest_lines_are_redacted_bounded_and_make_progress() {
+        let f = fixture().await;
+        let leaking = format!(
+            "{} Authorization: Bearer abcdef0123456789abcdef0123456789",
+            "word ".repeat(600)
+        );
+        let mut lines = vec![leaking, "word ".repeat(PM_MCP_OUTPUT_LIMIT_BYTES)];
+        lines.extend((0..50).map(|n| format!("line {n}")));
+        *f.backend.digest_lines.lock().unwrap() = lines;
+        let result = call(
+            &f.server,
+            PM_TOOL_READ_WORKER_DIGEST,
+            json!({ "cardId": "c", "maxLines": 200 }),
+        )
+        .await;
+        assert_valid(&result, PM_TOOL_READ_WORKER_DIGEST);
+        let data = &result["structuredContent"]["data"];
+        let text = serde_json::to_string(data).unwrap();
+        assert!(!data["lines"].as_array().unwrap().is_empty());
+        assert!(text.len() <= PM_MCP_OUTPUT_LIMIT_BYTES);
+        assert!(!text.contains("abcdef0123"), "{text}");
+        assert!(!text.contains("Bearer"), "{text}");
+        assert_eq!(data["truncated"], true);
+        assert_eq!(data["total_lines"], 52);
+
+        *f.backend.digest_lines.lock().unwrap() = vec!["word ".repeat(PM_MCP_OUTPUT_LIMIT_BYTES)];
+        let single = call(
+            &f.server,
+            PM_TOOL_READ_WORKER_DIGEST,
+            json!({ "cardId": "c" }),
+        )
+        .await;
+        assert_valid(&single, PM_TOOL_READ_WORKER_DIGEST);
+        let lines = single["structuredContent"]["data"]["lines"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            lines.len(),
+            1,
+            "an oversized first line still advances by one line"
+        );
+        assert!(
+            serde_json::to_string(&single["structuredContent"]["data"])
+                .unwrap()
+                .len()
+                <= PM_MCP_OUTPUT_LIMIT_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn read_tools_share_one_budget_with_the_read_only_server() {
+        let budget = SharedReadBudget::new(3);
+        let f = fixture_with(WakeProvenance::User, budget.clone(), None).await;
+        let ro = TurnReadOnlyCallBudget::with_shared_reads(6, budget.clone());
+        ro.try_reserve().expect("ro one");
+        ro.try_reserve().expect("ro two");
+        let first = call(&f.server, PM_TOOL_GET_PROJECT_STATUS, json!({})).await;
+        assert_eq!(first["isError"], false);
+        let capped = call(&f.server, PM_TOOL_GET_PROJECT_STATUS, json!({})).await;
+        assert_eq!(error_code(&capped), "call_cap_reached");
+        assert!(ro.try_reserve().is_err());
+        assert_eq!(
+            ro.used_calls(),
+            2,
+            "a refused shared reservation must roll back the local count"
+        );
+        assert_eq!(budget.used(), 3);
+    }
+
+    #[tokio::test]
+    async fn twelve_concurrent_connections_are_all_served() {
+        let f = fixture().await;
+        let port = f.server.port();
+        let token = f.server.token().to_string();
+        let mut tasks = Vec::new();
+        for n in 0..12u64 {
+            let token = token.clone();
+            tasks.push(tokio::spawn(async move {
+                post(
+                    port,
+                    &token,
+                    None,
+                    json!({ "jsonrpc": "2.0", "id": n, "method": "tools/list" }),
+                )
+                .await
+            }));
+        }
+        for task in tasks {
+            let (status, reply) = task.await.expect("join");
+            assert_eq!(status, 200);
+            assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 5);
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_host_and_lifetime_checks_hold() {
+        let f = fixture().await;
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+        let (status, _) = post(f.server.port(), "wrong-token", None, body.clone()).await;
+        assert_eq!(status, 401);
+        let (status, _) = post(
+            f.server.port(),
+            f.server.token(),
+            Some("evil.example:80".to_string()),
+            body.clone(),
+        )
+        .await;
+        assert_eq!(status, 403);
+        let (status, _) = post(f.server.port(), f.server.token(), None, body).await;
+        assert_eq!(status, 200);
+        f.server.close();
+        let closed = call(&f.server, PM_TOOL_GET_PROJECT_STATUS, json!({})).await;
+        assert_eq!(error_code(&closed), "turn_ended");
+        let attachment = f.server.attachment();
+        assert_eq!(attachment.server_name, PM_MCP_SERVER_NAME);
+        assert_eq!(attachment.allowed_tool_names.len(), 5);
+        assert!(!format!("{attachment:?}").contains(f.server.token()));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_handle_stops_the_server() {
+        let f = fixture().await;
+        let port = f.server.port();
+        drop(f);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let attempt = tokio::time::timeout(
+            Duration::from_secs(2),
+            TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
+        )
+        .await;
+        assert!(
+            matches!(attempt, Ok(Err(_))),
+            "listener must be gone after drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn server_refuses_a_grant_bound_to_another_project() {
+        let db = open_db();
+        let grant = authorize_role_wake(
+            &db,
+            RoleTarget::Pm("proj-b".to_string()),
+            WakeProvenance::User,
+            WakeOrigin::Direct,
+        )
+        .unwrap();
+        let backend: Arc<dyn PmMcpBackend> = Arc::new(FakeBackend::default());
+        let result = start_pm_mcp_server(PmMcpTurn {
+            grant,
+            session_id: "s".to_string(),
+            project_id: PROJECT.to_string(),
+            user_turn_id: "t".to_string(),
+            db,
+            backend,
+            read_budget: SharedReadBudget::default_turn(),
+        })
+        .await;
+        assert!(result.is_err());
+    }
+}

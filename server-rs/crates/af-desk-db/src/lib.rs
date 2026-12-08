@@ -97,7 +97,7 @@ pub use migrate::{DbError, DeskDb};
 pub use models::*;
 pub use pm_swarm::{
     BindingStatus, ConsumedHomeBinding, HomeTargetBinding, NewHomeTargetBinding, NewPmSwarmSlice,
-    PmSwarmPlan, PmSwarmSlice, RoleTurnGuard, SliceMode, SliceProvenance, SliceState,
+    PmSwarmNote, PmSwarmPlan, PmSwarmSlice, RoleTurnGuard, SliceMode, SliceProvenance, SliceState,
 };
 pub use project_brief_read::{
     ProjectQaReadAccess, ScopedOpenInboxItem, ScopedProjectQaBrief, ScopedProjectQaOutcome,

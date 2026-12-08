@@ -719,3 +719,152 @@ fn guarded_role_turn_append_checks_estop_epoch_and_consumes_binding_in_one_tx() 
         vec![pm.id.clone()]
     );
 }
+
+#[test]
+fn user_turn_slot_admits_exactly_one_single_slice_across_handles() {
+    let path = temp_db_path("turn-slot-race");
+    let first = open_at(&path);
+    let second = open_at(&path);
+    for (slice, request) in [("slice-a", "req-a"), ("slice-b", "req-b")] {
+        first
+            .create_pm_swarm_slice(new_slice(slice, request, 0))
+            .expect("create");
+        approve_slice(&first, slice);
+    }
+    let barrier = Arc::new(Barrier::new(2));
+    let spawn = |db: DeskDb, slice: &'static str| {
+        let barrier = Arc::clone(&barrier);
+        thread::spawn(move || {
+            barrier.wait();
+            db.claim_pm_swarm_single_slice_slot(slice, "turn-1")
+        })
+    };
+    let results = [spawn(first, "slice-a"), spawn(second, "slice-b")]
+        .into_iter()
+        .map(|h| h.join().expect("join"))
+        .collect::<Vec<_>>();
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    let loser = results
+        .iter()
+        .find_map(|r| r.as_ref().err())
+        .expect("loser");
+    assert_eq!(code_of(loser), "stage4_approval_required");
+
+    let db = open_at(&path);
+    assert_eq!(db.count_pm_user_turn_slots("turn-1").unwrap(), 1);
+    let states = db
+        .list_pm_swarm_slices("proj-a")
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.state, s.start_attempted))
+        .collect::<Vec<_>>();
+    assert!(states.contains(&(SliceState::Submitting, true)));
+    assert!(states.contains(&(SliceState::Approved, false)));
+}
+
+#[test]
+fn user_turn_slot_is_not_consumed_by_refused_claims_and_is_per_turn() {
+    let db = open_memory();
+    db.create_pm_swarm_slice(new_slice("slice-1", "req-1", 0))
+        .expect("create");
+    approve_slice(&db, "slice-1");
+    db.set_estop(true).expect("estop on");
+    let err = db
+        .claim_pm_swarm_single_slice_slot("slice-1", "turn-1")
+        .expect_err("estop");
+    assert_eq!(code_of(&err), "estop_active");
+    assert_eq!(db.count_pm_user_turn_slots("turn-1").unwrap(), 0);
+    db.set_estop(false).expect("estop off");
+    let err = db
+        .claim_pm_swarm_single_slice_slot("slice-1", "turn-1")
+        .expect_err("epoch");
+    assert_eq!(code_of(&err), "estop_epoch_changed");
+    assert_eq!(db.count_pm_user_turn_slots("turn-1").unwrap(), 0);
+
+    let (_, _, epoch) = db.get_estop_state().expect("estop state");
+    for (slice, request, turn) in [
+        ("slice-2", "req-2", "turn-1"),
+        ("slice-3", "req-3", "turn-2"),
+    ] {
+        db.create_pm_swarm_slice(new_slice(slice, request, epoch))
+            .expect("create");
+        approve_slice(&db, slice);
+        db.claim_pm_swarm_single_slice_slot(slice, turn)
+            .expect("claim per turn");
+    }
+    db.create_pm_swarm_slice(new_slice("slice-4", "req-4", epoch))
+        .expect("create");
+    approve_slice(&db, "slice-4");
+    let err = db
+        .claim_pm_swarm_single_slice_slot("slice-4", "turn-2")
+        .expect_err("same turn");
+    assert_eq!(code_of(&err), "stage4_approval_required");
+    assert_eq!(
+        db.get_pm_swarm_slice("slice-4").unwrap().unwrap().state,
+        SliceState::Approved
+    );
+}
+
+#[test]
+fn user_turn_slot_rejects_plan_mode_slices() {
+    let db = open_memory();
+    let mut plan_slice = new_slice("slice-1", "req-1", 0);
+    plan_slice.mode = SliceMode::Plan;
+    db.create_pm_swarm_slice(plan_slice).expect("create");
+    approve_slice(&db, "slice-1");
+    let err = db
+        .claim_pm_swarm_single_slice_slot("slice-1", "turn-1")
+        .expect_err("plan mode");
+    assert_eq!(code_of(&err), "slice_not_single");
+    assert_eq!(db.count_pm_user_turn_slots("turn-1").unwrap(), 0);
+}
+
+#[test]
+fn recheck_estop_epoch_refuses_flip_between_claim_and_start() {
+    let db = open_memory();
+    let (_, _, epoch) = db.get_estop_state().expect("estop state");
+    db.recheck_estop_epoch(epoch).expect("unchanged");
+    db.set_estop(true).expect("estop on");
+    let err = db.recheck_estop_epoch(epoch).expect_err("active");
+    assert_eq!(code_of(&err), "estop_active");
+    db.set_estop(false).expect("estop off");
+    let err = db.recheck_estop_epoch(epoch).expect_err("epoch moved");
+    assert_eq!(code_of(&err), "estop_epoch_changed");
+    let (_, _, moved) = db.get_estop_state().expect("estop state");
+    db.recheck_estop_epoch(moved).expect("fresh epoch");
+}
+
+#[test]
+fn slice_lookup_by_request_id_and_notes_roundtrip() {
+    let db = open_memory();
+    assert!(
+        db.get_pm_swarm_slice_by_request_id("req-1")
+            .unwrap()
+            .is_none()
+    );
+    db.create_pm_swarm_slice(new_slice("slice-1", "req-1", 0))
+        .expect("create");
+    let found = db
+        .get_pm_swarm_slice_by_request_id("req-1")
+        .unwrap()
+        .expect("found");
+    assert_eq!(found.slice_id, "slice-1");
+
+    let err = db
+        .create_pm_swarm_note("proj-a", "not json")
+        .expect_err("invalid body");
+    assert_eq!(code_of(&err), "invalid_note_body");
+    db.create_pm_swarm_note("proj-a", "{\"event\":\"one\"}")
+        .expect("note one");
+    db.create_pm_swarm_note("proj-a", "{\"event\":\"two\"}")
+        .expect("note two");
+    db.create_pm_plan("proj-a", "plan-1", "sha-1", "{}")
+        .expect("plan");
+    let notes = db.list_pm_swarm_notes("proj-a").expect("list");
+    let bodies = notes
+        .iter()
+        .map(|n| n.body_json.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(bodies, ["{\"event\":\"one\"}", "{\"event\":\"two\"}"]);
+    assert!(db.list_pm_swarm_notes("proj-b").unwrap().is_empty());
+}

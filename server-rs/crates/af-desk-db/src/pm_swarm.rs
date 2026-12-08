@@ -119,6 +119,15 @@ pub struct PmSwarmPlan {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PmSwarmNote {
+    pub note_id: String,
+    pub project_id: String,
+    pub body_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HomeTargetBinding {
     pub binding_id: String,
     pub home_message_id: String,
@@ -317,6 +326,69 @@ fn load_slice(conn: &Connection, slice_id: &str) -> Result<Option<PmSwarmSlice>,
 
 fn require_slice(conn: &Connection, slice_id: &str) -> Result<PmSwarmSlice, DbError> {
     load_slice(conn, slice_id)?.ok_or_else(|| conflict("slice_not_found", "PM slice not found"))
+}
+
+fn claim_slot_on_conn(
+    conn: &Connection,
+    slice_id: &str,
+    user_turn_id: Option<&str>,
+) -> Result<Committed<PmSwarmSlice>, DbError> {
+    let slice = require_slice(conn, slice_id)?;
+    if slice.state != SliceState::Approved {
+        return Err(conflict("slice_not_approved", "slice is not approved"));
+    }
+    if slice.start_attempted {
+        return Err(conflict(
+            "start_already_attempted",
+            "slice start was already attempted",
+        ));
+    }
+    if user_turn_id.is_some() && slice.mode != SliceMode::Single {
+        return Err(DbError::InvalidInput {
+            code: "slice_not_single",
+            message: "only single-mode slices claim a user-turn slot".to_string(),
+        });
+    }
+    if is_estop_on_conn(conn)? {
+        return Err(conflict("estop_active", "Desk emergency stop is active"));
+    }
+    let now = now_iso();
+    if estop_epoch_on_conn(conn)? != slice.authorized_estop_epoch {
+        conn.execute(
+            "UPDATE pm_swarm_slices SET state = 'withdrawn', updated_at = ?2 \
+             WHERE slice_id = ?1 AND state = 'approved'",
+            params![slice_id, now],
+        )?;
+        return Ok(Committed::Refused(conflict(
+            "estop_epoch_changed",
+            "emergency stop epoch changed since authorization",
+        )));
+    }
+    if let Some(user_turn_id) = user_turn_id {
+        let inserted = conn.execute(
+            "INSERT INTO pm_swarm_user_turn_slots (user_turn_id, slice_id, project_id, created_at) \
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(user_turn_id) DO NOTHING",
+            params![user_turn_id, slice_id, slice.project_id, now],
+        )?;
+        if inserted == 0 {
+            return Err(conflict(
+                "stage4_approval_required",
+                "this user turn already started a worker; further parallel starts need human approval",
+            ));
+        }
+    }
+    let changed = conn.execute(
+        "UPDATE pm_swarm_slices SET state = 'submitting', start_attempted = 1, \
+         updated_at = ?2 WHERE slice_id = ?1 AND state = 'approved' AND start_attempted = 0",
+        params![slice_id, now],
+    )?;
+    if changed == 0 {
+        return Err(conflict(
+            "start_already_attempted",
+            "slice start was already attempted",
+        ));
+    }
+    Ok(Committed::Done(require_slice(conn, slice_id)?))
 }
 
 fn slice_edge_allowed(from: SliceState, to: SliceState) -> bool {
@@ -914,45 +986,106 @@ impl DeskDb {
     }
 
     pub fn claim_pm_swarm_slice_slot(&self, slice_id: &str) -> Result<PmSwarmSlice, DbError> {
-        finish(self.with_write_tx(|conn| {
-            let slice = require_slice(conn, slice_id)?;
-            if slice.state != SliceState::Approved {
-                return Err(conflict("slice_not_approved", "slice is not approved"));
-            }
-            if slice.start_attempted {
-                return Err(conflict(
-                    "start_already_attempted",
-                    "slice start was already attempted",
-                ));
-            }
+        finish(self.with_write_tx(|conn| claim_slot_on_conn(conn, slice_id, None)))
+    }
+
+    pub fn claim_pm_swarm_single_slice_slot(
+        &self,
+        slice_id: &str,
+        user_turn_id: &str,
+    ) -> Result<PmSwarmSlice, DbError> {
+        finish(self.with_write_tx(|conn| claim_slot_on_conn(conn, slice_id, Some(user_turn_id))))
+    }
+
+    pub fn count_pm_user_turn_slots(&self, user_turn_id: &str) -> Result<i64, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pm_swarm_user_turn_slots WHERE user_turn_id = ?1",
+                [user_turn_id],
+                |r| r.get(0),
+            )
+            .map_err(DbError::from)
+        })
+    }
+
+    pub fn recheck_estop_epoch(&self, expected: i64) -> Result<(), DbError> {
+        self.with_conn(|conn| {
             if is_estop_on_conn(conn)? {
                 return Err(conflict("estop_active", "Desk emergency stop is active"));
             }
-            let now = now_iso();
-            if estop_epoch_on_conn(conn)? != slice.authorized_estop_epoch {
-                conn.execute(
-                    "UPDATE pm_swarm_slices SET state = 'withdrawn', updated_at = ?2 \
-                     WHERE slice_id = ?1 AND state = 'approved'",
-                    params![slice_id, now],
-                )?;
-                return Ok(Committed::Refused(conflict(
+            if estop_epoch_on_conn(conn)? != expected {
+                return Err(conflict(
                     "estop_epoch_changed",
                     "emergency stop epoch changed since authorization",
-                )));
-            }
-            let changed = conn.execute(
-                "UPDATE pm_swarm_slices SET state = 'submitting', start_attempted = 1, \
-                 updated_at = ?2 WHERE slice_id = ?1 AND state = 'approved' AND start_attempted = 0",
-                params![slice_id, now],
-            )?;
-            if changed == 0 {
-                return Err(conflict(
-                    "start_already_attempted",
-                    "slice start was already attempted",
                 ));
             }
-            Ok(Committed::Done(require_slice(conn, slice_id)?))
-        }))
+            Ok(())
+        })
+    }
+
+    pub fn get_pm_swarm_slice_by_request_id(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<PmSwarmSlice>, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                &format!("SELECT {SLICE_COLUMNS} FROM pm_swarm_slices WHERE request_id = ?1"),
+                [request_id],
+                row_to_slice,
+            )
+            .optional()
+            .map_err(DbError::from)
+        })
+    }
+
+    pub fn create_pm_swarm_note(
+        &self,
+        project_id: &str,
+        body_json: &str,
+    ) -> Result<PmSwarmNote, DbError> {
+        if serde_json::from_str::<serde_json::Value>(body_json).is_err() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_note_body",
+                message: "note body must be valid JSON".to_string(),
+            });
+        }
+        self.with_write_tx(|conn| {
+            let note_id = Uuid::new_v4().to_string();
+            let now = now_iso();
+            conn.execute(
+                "INSERT INTO pm_swarm_notes (note_id, project_id, kind, body_json, created_at, \
+                 updated_at) VALUES (?1, ?2, 'note', ?3, ?4, ?4)",
+                params![note_id, project_id, body_json, now],
+            )?;
+            Ok(PmSwarmNote {
+                note_id,
+                project_id: project_id.to_string(),
+                body_json: body_json.to_string(),
+                created_at: now,
+            })
+        })
+    }
+
+    pub fn list_pm_swarm_notes(&self, project_id: &str) -> Result<Vec<PmSwarmNote>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT note_id, project_id, body_json, created_at FROM pm_swarm_notes \
+                 WHERE project_id = ?1 AND kind = 'note' ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map([project_id], |r| {
+                Ok(PmSwarmNote {
+                    note_id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    body_json: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
     }
 
     pub fn record_pm_swarm_slice_run(

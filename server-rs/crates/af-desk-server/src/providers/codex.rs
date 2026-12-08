@@ -299,7 +299,7 @@ impl PermissionMapping for CodexAdapter {
     }
 }
 
-fn append_codex_mcp_server_args(
+pub(crate) fn append_codex_mcp_server_args(
     args: &mut Vec<String>,
     env: &mut std::collections::BTreeMap<String, String>,
     server_name: &str,
@@ -598,6 +598,11 @@ impl TurnLauncher for CodexAdapter {
                         READONLY_BRIEF_TOKEN_ENV_VAR,
                         &ro.token,
                         &ro.allowed_tool_names,
+                    );
+                    crate::orchestration::transport::codex::append_pm_swarm_mcp_args(
+                        &mut args,
+                        &mut env,
+                        ro.pm_swarm.as_ref(),
                     );
                     has_internal_mcp = true;
                     explicit_code_mode = explicit_code_mode.or(ro.codex_code_mode);

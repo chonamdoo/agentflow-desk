@@ -1331,6 +1331,29 @@ pub struct ReadOnlyMcpAttachment {
     pub allowed_tool_names: Vec<String>,
     pub mcp_config_path: Option<PathBuf>,
     pub codex_code_mode: Option<CodexCodeModeExperiment>,
+    pub pm_swarm: Option<PmSwarmMcpAttachment>,
+}
+
+/// Per-turn loopback MCP attachment (`afdesk_pm`) carried next to `afdesk_ro` for PM role turns.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PmSwarmMcpAttachment {
+    pub url: String,
+    pub token: String,
+    pub server_name: String,
+    pub allowed_tool_names: Vec<String>,
+    pub mcp_config_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for PmSwarmMcpAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PmSwarmMcpAttachment")
+            .field("url", &self.url)
+            .field("token", &"[REDACTED]")
+            .field("server_name", &self.server_name)
+            .field("allowed_tool_names", &self.allowed_tool_names)
+            .field("mcp_config_path", &self.mcp_config_path)
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for ReadOnlyMcpAttachment {
@@ -1342,6 +1365,7 @@ impl std::fmt::Debug for ReadOnlyMcpAttachment {
             .field("allowed_tool_names", &self.allowed_tool_names)
             .field("mcp_config_path", &self.mcp_config_path)
             .field("codex_code_mode", &self.codex_code_mode)
+            .field("pm_swarm", &self.pm_swarm)
             .finish()
     }
 }
@@ -1861,6 +1885,7 @@ mod tests {
             allowed_tool_names: vec!["desk.projects.brief".to_string()],
             mcp_config_path: None,
             codex_code_mode: None,
+            pm_swarm: None,
         };
         let ro_dbg = format!("{ro:?}");
         assert!(ro_dbg.contains("[REDACTED]"));

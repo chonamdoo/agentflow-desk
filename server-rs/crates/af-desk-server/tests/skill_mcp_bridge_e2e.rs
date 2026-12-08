@@ -608,6 +608,7 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
         allowed_tool_names: vec!["get_project_brief".to_string()],
         mcp_config_path: Some(ro_cfg),
         codex_code_mode: None,
+        pm_swarm: None,
     };
 
     let TurnTransport::OneShotCli {

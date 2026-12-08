@@ -934,7 +934,8 @@ printf '%s\n' '{{"result":"profile ok","session_id":"prof-sess","thread_id":"pro
     })
     .expect("pm prompt");
     assert!(!pm_prompt.contains("Current UTC date:"));
-    let pm_turn_ctx = format_session_turn_context_for_date("pm", &[], day).expect("pm turn ctx");
+    let pm_turn_ctx =
+        format_session_turn_context_for_date("pm", &[], day, None).expect("pm turn ctx");
     assert!(pm_turn_ctx.contains("Current UTC date: 2026-11-30."));
     let write_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
         provider: "claude",

@@ -1,0 +1,831 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use af_desk_db::DeskDb;
+use af_desk_server::mcp_contract::validate_codemode_tool_descriptor;
+use bytes::Bytes;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "pm-swarm-mcp-e2e-token-0123456789abcdef";
+const TIMEOUT: Duration = Duration::from_secs(25);
+const PM_TOOLS: [&str; 5] = [
+    "get_project_status",
+    "start_session",
+    "message_session",
+    "plan_slices",
+    "read_worker_digest",
+];
+
+const FAKE_CLAUDE: &str = r#"#!__PY__
+import json, os, sys, threading, time, urllib.request
+log = "__LOG__"
+argv = sys.argv[1:]
+servers = {}
+for i, arg in enumerate(argv):
+    if arg == "--mcp-config" and i + 1 < len(argv):
+        try:
+            cfg = json.load(open(argv[i + 1]))
+        except Exception:
+            continue
+        servers.update(cfg.get("mcpServers", {}))
+scenario_file = os.path.join(log, "scenario")
+scenario = open(scenario_file).read().strip() if os.path.exists(scenario_file) else ""
+ctx_file = os.path.join(log, "ctx.json")
+ctx = json.load(open(ctx_file)) if os.path.exists(ctx_file) else {}
+record = {"argv": argv, "servers": sorted(servers), "pm": None, "ro": None, "scenario": scenario}
+
+def rpc(name, method, params=None, rid=1):
+    srv = servers[name]
+    body = json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}).encode()
+    headers = dict(srv.get("headers", {}))
+    headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(srv["url"], data=body, method="POST", headers=headers)
+    try:
+        return json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
+    except Exception as exc:
+        return {"transport_error": str(exc)}
+
+def pm_tool(tool, args):
+    return rpc("afdesk_pm", "tools/call", {"name": tool, "arguments": args})
+
+def start_args(request_id, provider="claude"):
+    return {
+        "requestId": request_id,
+        "provider": provider,
+        "model": "claude-sonnet-4-5",
+        "ownedPaths": ["src/a.rs"],
+        "prompt": "implement the change",
+    }
+
+pm = []
+if "afdesk_ro" in servers and scenario in ("full", "boff", "budget"):
+    for _ in range(6 if scenario == "budget" else 1):
+        record["ro"] = rpc("afdesk_ro", "tools/call", {"name": "get_qa_status", "arguments": {"projectId": ctx.get("projectId", "")}})
+if "afdesk_pm" in servers:
+    if scenario == "full":
+        pm.append(["tools_list", rpc("afdesk_pm", "tools/list")])
+        pm.append(["status", pm_tool("get_project_status", {})])
+        pm.append(["status_unknown_key", pm_tool("get_project_status", {"bogus": 1})])
+        pm.append(["digest", pm_tool("read_worker_digest", {"cardId": "card-1"})])
+        pm.append(["digest_cross_project", pm_tool("read_worker_digest", {"cardId": "card-x"})])
+        pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": [{"ref": "s1", "ownedPaths": ["src/**"], "acceptanceCommand": "cargo test", "provider": "claude", "model": "claude-sonnet-4-5"}]})])
+        pm.append(["start", pm_tool("start_session", start_args("req-full-1"))])
+        pm.append(["start_unknown_key", pm_tool("start_session", dict(start_args("req-full-2"), bogus=True))])
+        pm.append(["message_session", pm_tool("message_session", {"sessionId": ctx["sameSession"], "message": "hello from the PM"})])
+        pm.append(["message_cross_project", pm_tool("message_session", {"sessionId": ctx["otherSession"], "message": "hello"})])
+        pm.append(["message_card", pm_tool("message_session", {"cardId": "card-1", "message": "hello"})])
+    elif scenario == "concurrent":
+        barrier = threading.Barrier(2)
+        out = [None, None]
+        def worker(i):
+            barrier.wait()
+            out[i] = pm_tool("start_session", start_args("req-conc-%d" % i))
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        pm.append(["start_a", out[0]])
+        pm.append(["start_b", out[1]])
+    elif scenario == "agy":
+        pm.append(["start_agy", pm_tool("start_session", start_args("req-agy-1", "agy"))])
+    elif scenario == "estop":
+        open(os.path.join(log, "ready"), "w").write("1")
+        deadline = time.time() + 20
+        while not os.path.exists(os.path.join(log, "go")) and time.time() < deadline:
+            time.sleep(0.05)
+        pm.append(["start_after_estop", pm_tool("start_session", start_args("req-estop-1"))])
+    elif scenario == "budget":
+        for i in range(7):
+            pm.append(["status_%d" % i, pm_tool("get_project_status", {})])
+    record["pm"] = pm
+with open(os.path.join(log, "call-%d.json" % os.getpid()), "w") as f:
+    json.dump(record, f)
+sid = "claude-pm-%d" % os.getpid()
+print(json.dumps({"type": "system", "subtype": "init", "session_id": sid}))
+print(json.dumps({"type": "assistant", "message": {"id": "m" + sid, "content": [{"type": "text", "text": "ok"}]}}))
+print(json.dumps({"type": "result", "subtype": "success", "session_id": sid, "result": "ok"}))
+"#;
+
+fn fake_af_script(root: &Path) -> String {
+    let root = root.display();
+    format!(
+        r#"#!/bin/sh
+set -eu
+cmd="${{1:-}}"
+case "$cmd" in
+  host)
+    printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d'
+    exit 0
+    ;;
+  state-root)
+    exit 1
+    ;;
+  start)
+    printf '%s\n' "$*" >> "{root}/af-start.log"
+    sleep 0.3
+    printf '%s\n' '{{"run":"af-run-pm-1","branch":"af/pm-1","worktree":"{root}/wt"}}'
+    exit 0
+    ;;
+  status)
+    if [ "${{2:-}}" = "--all" ] && [ -f "{root}/board-all.json" ]; then
+      cat "{root}/board-all.json"
+      exit 0
+    fi
+    printf '%s\n' '{{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}}'
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#
+    )
+}
+
+fn write_exec(path: &Path, body: &str) {
+    fs::write(path, body).expect("write executable");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+}
+
+fn python3_path() -> String {
+    let out = Command::new("python3")
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .expect("python3");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "user.name=pm-e2e",
+            "-c",
+            "user.email=pm-e2e@example.com",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+struct Fx {
+    child: Child,
+    port: u16,
+    root: PathBuf,
+}
+
+impl Drop for Fx {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct Seeded {
+    project_id: String,
+    pm_session: String,
+}
+
+impl Fx {
+    fn sub(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn db(&self) -> DeskDb {
+        DeskDb::open(&self.sub("data").join("agentflow.db"), None).expect("db")
+    }
+
+    async fn start(tag: &str, extra_env: &[(&str, &str)]) -> Self {
+        let root = std::env::temp_dir().join(format!("af-pm-mcp-{tag}-{}", uuid::Uuid::new_v4()));
+        for d in ["bin", "home", "lock", "data", "logs"] {
+            fs::create_dir_all(root.join(d)).expect("mkdir");
+        }
+        let token_path = root.join("token.txt");
+        fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("token");
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let stderr = fs::File::create(root.join("server.stderr")).expect("stderr");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+        cmd.env(
+            "AFDESK_MIGRATIONS_DIR",
+            af_desk_db::test_support::migrations_dir(),
+        )
+        .env("HOME", root.join("home"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", root.join("bin").display()),
+        )
+        .env_remove("AFDESK_TEST_PROVIDER_BIN")
+        .env_remove("AFDESK_B_OFF");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
+            .args(["--host", "127.0.0.1", "--port", "0"])
+            .args(["--token-file", token_path.to_str().unwrap()])
+            .args(["--lock-home", root.join("lock").to_str().unwrap()])
+            .args(["--data-dir", root.join("data").to_str().unwrap()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .expect("spawn");
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).expect("ready") > 0);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        let port = v["port"].as_u64().unwrap() as u16;
+        std::thread::spawn(move || {
+            let _ = std::io::Read::read_to_end(&mut reader, &mut Vec::new());
+        });
+        let fx = Self { child, port, root };
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while tokio::time::Instant::now() < deadline {
+            if fx
+                .try_api(Method::GET, "/api/health", None)
+                .await
+                .is_some_and(|(s, _)| s == StatusCode::OK)
+            {
+                return fx;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        panic!("server did not become healthy");
+    }
+
+    async fn try_api(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Option<(StatusCode, Value)> {
+        let stream = TcpStream::connect(("127.0.0.1", self.port)).await.ok()?;
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .ok()?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let bytes = body
+            .map(|v| serde_json::to_vec(&v).unwrap())
+            .unwrap_or_default();
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{}", self.port))
+            .header("authorization", format!("Bearer {TEST_TOKEN}"));
+        if !bytes.is_empty() {
+            req = req.header("content-type", "application/json");
+        }
+        let resp = tx
+            .send_request(req.body(Full::new(Bytes::from(bytes))).unwrap())
+            .await
+            .ok()?;
+        let st = resp.status();
+        let raw = resp.into_body().collect().await.ok()?.to_bytes();
+        Some((st, serde_json::from_slice(&raw).unwrap_or(Value::Null)))
+    }
+
+    async fn api(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.try_api(method, path, body).await.expect("http")
+    }
+
+    fn install_fakes(&self) {
+        let logs = self.sub("logs");
+        write_exec(
+            &self.sub("bin").join("claude"),
+            &FAKE_CLAUDE
+                .replace("__PY__", &python3_path())
+                .replace("__LOG__", &logs.display().to_string()),
+        );
+        let af_bin = self.sub("fake-af.sh");
+        write_exec(&af_bin, &fake_af_script(&self.root));
+        fs::write(
+            self.sub("data").join("tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": af_bin.display().to_string() } }).to_string(),
+        )
+        .expect("tools lock");
+    }
+
+    fn make_repo(&self, name: &str) -> PathBuf {
+        let dir = self.sub(name);
+        fs::create_dir_all(dir.join("src")).expect("repo dir");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        fs::write(dir.join("src").join("a.rs"), "fn a() {}\n").expect("seed");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "seed"]);
+        dir
+    }
+
+    async fn create_project(&self, name: &str, path: &Path) -> String {
+        let (st, out) = self
+            .api(
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "name": name, "path": path.display().to_string() })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{out}");
+        out["project"]["id"].as_str().unwrap().to_string()
+    }
+
+    async fn create_agent_session(&self, project_id: &str) -> String {
+        let (st, out) = self
+            .api(
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "projectId": project_id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "purpose": "pm swarm mcp e2e"
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{out}");
+        out["sessionId"].as_str().unwrap().to_string()
+    }
+
+    async fn seed(&self) -> Seeded {
+        self.install_fakes();
+        let alpha_dir = self.make_repo("alpha");
+        let beta_dir = self.make_repo("beta");
+        let project_id = self.create_project("Alpha", &alpha_dir).await;
+        let other_id = self.create_project("Beta", &beta_dir).await;
+        let same_session = self.create_agent_session(&project_id).await;
+        let other_session = self.create_agent_session(&other_id).await;
+        let head = git(&alpha_dir, &["rev-parse", "HEAD"]);
+        fs::write(
+            self.sub("logs").join("ctx.json"),
+            json!({
+                "projectId": project_id,
+                "head": head,
+                "sameSession": same_session,
+                "otherSession": other_session,
+            })
+            .to_string(),
+        )
+        .expect("ctx");
+        fs::write(
+            self.sub("board-all.json"),
+            json!({
+                "schema": "af-board/1",
+                "projects": [
+                    {
+                        "id": project_id,
+                        "path": alpha_dir.display().to_string(),
+                        "cards": [{"key": "card:card-1", "origin": "card:card-1", "card_state": "WORKING", "run": "run-1"}],
+                        "runs": [{"run": "run-1", "desired": "live", "card_state": "WORKING", "provider": "claude", "worktree": alpha_dir.display().to_string()}]
+                    },
+                    {
+                        "id": other_id,
+                        "path": beta_dir.display().to_string(),
+                        "cards": [{"key": "card:card-x", "origin": "card:card-x", "card_state": "WORKING", "run": "run-x"}],
+                        "runs": [{"run": "run-x", "desired": "live", "card_state": "WORKING", "provider": "claude", "worktree": beta_dir.display().to_string()}]
+                    }
+                ],
+                "global": {}
+            })
+            .to_string(),
+        )
+        .expect("board");
+        let (st, resp) = self
+            .api(
+                Method::POST,
+                "/api/orchestration/home/project-request",
+                Some(json!({
+                    "content": "bootstrap the PM session",
+                    "targetProjectId": project_id,
+                    "homeMessageId": "hm-boot",
+                    "requestId": "rq-boot",
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        let pm_session = resp["sessionId"].as_str().expect("pm session").to_string();
+        self.wait_idle(&pm_session, 1).await;
+        self.clear_records();
+        Seeded {
+            project_id,
+            pm_session,
+        }
+    }
+
+    fn clear_records(&self) {
+        for entry in fs::read_dir(self.sub("logs")).expect("logs").flatten() {
+            if entry.file_name().to_string_lossy().starts_with("call-") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    fn set_scenario(&self, name: &str) {
+        fs::write(self.sub("logs").join("scenario"), name).expect("scenario");
+    }
+
+    async fn wait_idle(&self, sid: &str, min_turns: usize) -> Value {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let (st, detail) = self
+                    .api(Method::GET, &format!("/api/sessions/{sid}"), None)
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{detail}");
+                let turns = detail["turns"].as_array().map_or(0, Vec::len);
+                if turns >= min_turns && detail["session"]["status"] != "running" {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("session idle")
+    }
+
+    fn records(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(self.sub("logs")).expect("logs").flatten() {
+            if entry.file_name().to_string_lossy().starts_with("call-")
+                && let Ok(raw) = fs::read_to_string(entry.path())
+                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            {
+                out.push(value);
+            }
+        }
+        out
+    }
+
+    async fn wait_record<F: Fn(&Value) -> bool>(&self, desc: &str, pred: F) -> Value {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                if let Some(found) = self.records().into_iter().find(|r| pred(r)) {
+                    return found;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for record: {desc}"))
+    }
+
+    async fn pm_turn(&self, seeded: &Seeded, scenario: &str, text: &str) -> Value {
+        self.set_scenario(scenario);
+        self.clear_records();
+        let prev = self
+            .api(
+                Method::GET,
+                &format!("/api/sessions/{}", seeded.pm_session),
+                None,
+            )
+            .await
+            .1["turns"]
+            .as_array()
+            .map_or(0, Vec::len);
+        let (st, out) = self
+            .api(
+                Method::POST,
+                &format!("/api/sessions/{}/messages", seeded.pm_session),
+                Some(json!({ "text": text })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+        let record = self.wait_record("pm record", |r| !r["pm"].is_null()).await;
+        self.wait_idle(&seeded.pm_session, prev + 1).await;
+        record
+    }
+
+    fn af_start_lines(&self) -> Vec<String> {
+        fs::read_to_string(self.sub("af-start.log"))
+            .map(|s| s.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+}
+
+fn pm_entry<'a>(record: &'a Value, label: &str) -> &'a Value {
+    record["pm"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row[0] == label))
+        .map(|row| &row[1])
+        .unwrap_or_else(|| panic!("missing pm entry {label}: {record}"))
+}
+
+fn envelope(response: &Value) -> Value {
+    response["result"]["structuredContent"].clone()
+}
+
+fn error_code(response: &Value) -> Option<String> {
+    let result = &response["result"];
+    (result["isError"] == true).then(|| {
+        result["structuredContent"]["error"]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    })
+}
+
+fn assert_ok_envelope(response: &Value, schema: &str) -> Value {
+    let env = envelope(response);
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    assert_eq!(env["ok"], true, "{response}");
+    assert_eq!(env["schema"], schema, "{response}");
+    let text: Value = serde_json::from_str(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("dual payload text"),
+    )
+    .expect("text json");
+    assert_eq!(text, env, "dual payload mismatch");
+    env["data"].clone()
+}
+
+#[tokio::test]
+async fn pm_turn_serves_five_tools_with_real_effects_and_strict_arguments() {
+    let fx = Fx::start("full", &[]).await;
+    let seeded = fx.seed().await;
+    let record = fx.pm_turn(&seeded, "full", "run the full tool tour").await;
+
+    let argv = record["argv"].as_array().expect("argv");
+    let joined: Vec<&str> = argv.iter().filter_map(Value::as_str).collect();
+    for tool in PM_TOOLS {
+        assert!(
+            joined
+                .iter()
+                .any(|a| a.contains(&format!("mcp__afdesk_pm__{tool}"))),
+            "{tool} missing from allowed tools: {joined:?}"
+        );
+    }
+    let servers = record["servers"].as_array().expect("servers");
+    assert!(servers.iter().any(|n| n == "afdesk_pm"), "{record}");
+    assert!(servers.iter().any(|n| n == "afdesk_ro"), "{record}");
+
+    let listed = &pm_entry(&record, "tools_list")["result"]["tools"];
+    let tools = listed.as_array().expect("tools");
+    assert_eq!(tools.len(), 5);
+    for tool in tools {
+        let name = tool["name"].as_str().expect("name");
+        assert!(PM_TOOLS.contains(&name), "{name}");
+        validate_codemode_tool_descriptor(tool, name).unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    let status = assert_ok_envelope(pm_entry(&record, "status"), "afdesk.pm-status/1");
+    let rows = status["rows"].as_array().expect("rows");
+    assert!(!rows.is_empty());
+    assert!(rows.iter().any(|row| row["kind"] == "fleet"), "{status}");
+
+    assert_eq!(
+        error_code(pm_entry(&record, "status_unknown_key")).as_deref(),
+        Some("invalid_params")
+    );
+    assert_eq!(
+        error_code(pm_entry(&record, "start_unknown_key")).as_deref(),
+        Some("invalid_params")
+    );
+
+    let digest = assert_ok_envelope(pm_entry(&record, "digest"), "afdesk.pm-worker-digest/1");
+    let lines = digest["lines"].as_array().expect("lines");
+    assert!(!lines.is_empty(), "{digest}");
+    assert!(
+        lines.iter().all(|l| l
+            .as_str()
+            .is_some_and(|t| t.contains("[에이전트 보고(미검증)]"))),
+        "{digest}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.as_str().is_some_and(|t| t.contains("changed paths"))),
+        "{digest}"
+    );
+    assert_eq!(
+        error_code(pm_entry(&record, "digest_cross_project")).as_deref(),
+        Some("cross_project_target")
+    );
+
+    let plan = assert_ok_envelope(pm_entry(&record, "plan"), "afdesk.pm-plan-slices/1");
+    assert_eq!(plan["accepted"].as_array().map(Vec::len), Some(1), "{plan}");
+    assert_eq!(plan["started"], false);
+
+    let start = assert_ok_envelope(pm_entry(&record, "start"), "afdesk.pm-start-session/1");
+    assert_eq!(start["run_id"], "af-run-pm-1", "{start}");
+    assert_eq!(start["state"], "submitted");
+    let starts = fx.af_start_lines();
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    let slice_id = start["slice_id"].as_str().expect("slice id");
+    assert!(
+        starts[0].contains("--request-id req-full-1"),
+        "{}",
+        starts[0]
+    );
+    assert!(
+        starts[0].contains(&format!("--origin card:{slice_id}")),
+        "{}",
+        starts[0]
+    );
+    assert!(starts[0].contains("--host 0190a1b2-c3d4-7e5f-8a9b-00000000f00d"));
+    assert!(starts[0].contains("--provider claude"), "{}", starts[0]);
+    let slices = fx
+        .db()
+        .list_pm_swarm_slices(&seeded.project_id)
+        .expect("slices");
+    let started = slices
+        .iter()
+        .find(|s| s.slice_id == slice_id)
+        .expect("started slice");
+    assert_eq!(started.af_run_id.as_deref(), Some("af-run-pm-1"));
+    assert_eq!(started.state.as_str(), "submitted");
+
+    let message = assert_ok_envelope(
+        pm_entry(&record, "message_session"),
+        "afdesk.pm-message-session/1",
+    );
+    assert_eq!(message["delivered"], true, "{message}");
+    assert_eq!(
+        error_code(pm_entry(&record, "message_cross_project")).as_deref(),
+        Some("cross_project_target")
+    );
+    assert_eq!(
+        error_code(pm_entry(&record, "message_card")).as_deref(),
+        Some("unsupported_target")
+    );
+    let delivered_turn = fx
+        .wait_record("delivered session turn", |r| {
+            r["pm"].is_null()
+                && r["argv"].as_array().is_some_and(|a| {
+                    a.iter()
+                        .any(|x| x.as_str().is_some_and(|t| t.contains("hello from the PM")))
+                })
+        })
+        .await;
+    assert!(
+        !delivered_turn["servers"]
+            .as_array()
+            .is_some_and(|s| s.iter().any(|n| n == "afdesk_pm")),
+        "{delivered_turn}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_start_session_in_one_user_turn_starts_exactly_one_worker() {
+    let fx = Fx::start("conc", &[]).await;
+    let seeded = fx.seed().await;
+    let record = fx.pm_turn(&seeded, "concurrent", "start two workers").await;
+    let a = pm_entry(&record, "start_a");
+    let b = pm_entry(&record, "start_b");
+    let (ok, refused): (Vec<&Value>, Vec<&Value>) = [a, b]
+        .into_iter()
+        .partition(|r| r["result"]["isError"] == false);
+    assert_eq!(ok.len(), 1, "{record}");
+    assert_eq!(refused.len(), 1, "{record}");
+    assert_eq!(
+        error_code(refused[0]).as_deref(),
+        Some("stage4_approval_required")
+    );
+    assert_eq!(fx.af_start_lines().len(), 1, "{:?}", fx.af_start_lines());
+}
+
+#[tokio::test]
+async fn agy_coding_worker_is_refused_without_calling_af() {
+    let fx = Fx::start("agy", &[]).await;
+    let seeded = fx.seed().await;
+    let record = fx.pm_turn(&seeded, "agy", "start an agy worker").await;
+    assert_eq!(
+        error_code(pm_entry(&record, "start_agy")).as_deref(),
+        Some("unsupported_af_coding_provider")
+    );
+    assert!(fx.af_start_lines().is_empty());
+}
+
+#[tokio::test]
+async fn estop_set_mid_turn_refuses_start_session_with_zero_af_starts() {
+    let fx = Fx::start("estop", &[]).await;
+    let seeded = fx.seed().await;
+    fx.set_scenario("estop");
+    fx.clear_records();
+    let (st, out) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{}/messages", seeded.pm_session),
+            Some(json!({ "text": "start a worker" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    tokio::time::timeout(TIMEOUT, async {
+        while !fx.sub("logs").join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("fake claude ready");
+    fx.db().set_estop(true).expect("set estop directly");
+    fs::write(fx.sub("logs").join("go"), "1").expect("go");
+    let record = fx.wait_record("pm record", |r| !r["pm"].is_null()).await;
+    let code = error_code(pm_entry(&record, "start_after_estop")).expect("start must be refused");
+    assert!(
+        code == "estop_active" || code == "estop_epoch_changed",
+        "{code}"
+    );
+    assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
+    let slices = fx
+        .db()
+        .list_pm_swarm_slices(&seeded.project_id)
+        .expect("slices");
+    assert!(slices.iter().all(|s| s.af_run_id.is_none()), "{slices:?}");
+}
+
+#[tokio::test]
+async fn read_budget_is_shared_between_afdesk_ro_and_afdesk_pm() {
+    let fx = Fx::start("budget", &[]).await;
+    let seeded = fx.seed().await;
+    let record = fx.pm_turn(&seeded, "budget", "read a lot").await;
+    assert!(!record["ro"].is_null(), "{record}");
+    for i in 0..6 {
+        let response = pm_entry(&record, &format!("status_{i}"));
+        assert_eq!(
+            response["result"]["isError"], false,
+            "status_{i}: {response}"
+        );
+    }
+    assert_eq!(
+        error_code(pm_entry(&record, "status_6")).as_deref(),
+        Some("call_cap_reached"),
+        "{record}"
+    );
+}
+
+#[tokio::test]
+async fn class_b_off_keeps_afdesk_ro_drops_afdesk_pm_and_class_a_refusals_still_hold() {
+    let fx = Fx::start("boff", &[("AFDESK_B_OFF", "1")]).await;
+    let seeded = fx.seed().await;
+    fx.set_scenario("boff");
+    fx.clear_records();
+    let (st, out) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{}/messages", seeded.pm_session),
+            Some(json!({ "text": "plain turn" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let record = fx
+        .wait_record("pm turn record", |r| {
+            r["scenario"] == "boff"
+                && r["servers"]
+                    .as_array()
+                    .is_some_and(|s| s.iter().any(|n| n == "afdesk_ro"))
+        })
+        .await;
+    fx.wait_idle(&seeded.pm_session, 2).await;
+    let servers = record["servers"].as_array().expect("servers");
+    assert!(servers.iter().any(|n| n == "afdesk_ro"), "{record}");
+    assert!(!servers.iter().any(|n| n == "afdesk_pm"), "{record}");
+    assert!(!record["ro"].is_null(), "{record}");
+    assert!(record["pm"].is_null());
+    let joined = record["argv"].to_string();
+    assert!(joined.contains("mcp__afdesk_ro__"), "{joined}");
+    assert!(!joined.contains("afdesk_pm"), "{joined}");
+
+    fx.db().set_estop(true).expect("set estop directly");
+    fx.clear_records();
+    let (st, refused) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{}/messages", seeded.pm_session),
+            Some(json!({ "text": "turn under estop" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "estop_active", "{refused}");
+    let (st, home) = fx
+        .api(
+            Method::POST,
+            "/api/orchestration/home/project-request",
+            Some(json!({
+                "content": "wake under estop",
+                "targetProjectId": seeded.project_id,
+                "homeMessageId": "hm-estop",
+                "requestId": "rq-estop",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{home}");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(fx.records().is_empty(), "no provider spawn under estop");
+    assert!(fx.af_start_lines().is_empty());
+}

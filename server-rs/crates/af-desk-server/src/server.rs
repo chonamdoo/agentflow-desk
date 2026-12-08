@@ -709,6 +709,16 @@ impl ServerState {
                     );
                 }
             }
+            if config.host_mode == HostMode::Normal
+                && let Some(fleet_db) = &db
+            {
+                crate::orchestration::fleet_runtime::spawn_fleet_poll_loop(
+                    Arc::clone(fleet_db),
+                    dir.clone(),
+                    batch3_state.orchestration(),
+                    shutdown_tx.subscribe(),
+                );
+            }
             if startup_plan.allows(StartupStep::SpawnStorageMaintenance)
                 && std::env::var("AFDESK_DISABLE_STORAGE_MAINTENANCE").as_deref() != Ok("1")
                 && let Some(maint_db) = &db

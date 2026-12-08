@@ -961,7 +961,7 @@ fn append_claude_allowed_tools(args: &mut Vec<String>, extra_tools: &[String]) {
     }
 }
 
-fn append_claude_mcp_attachment(
+pub(crate) fn append_claude_mcp_attachment(
     args: &mut Vec<String>,
     config_path: &Path,
     server_name: &str,
@@ -1215,6 +1215,10 @@ impl ClaudeAdapter {
                         config_path,
                         &ro.server_name,
                         &ro.allowed_tool_names,
+                    );
+                    crate::orchestration::transport::claude::append_pm_swarm_mcp_args(
+                        &mut args,
+                        ro.pm_swarm.as_ref(),
                     );
                 }
                 if request.permission.allows_skill_mcp(IsolationScope::Session)

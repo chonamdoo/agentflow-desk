@@ -24,10 +24,12 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 use uuid::Uuid;
 
 use crate::auth::tokens_equal;
+use crate::orchestration::pm_mcp::SharedReadBudget;
 use crate::providers::{
     CodexCodeModeExperiment, ReadOnlyMcpAttachment, SupportedProvider, TurnExecutionEvidenceSink,
 };
@@ -86,21 +88,21 @@ pub const DEFAULT_BRIEF_STALE_AFTER_SECS: i64 = 24 * 60 * 60;
 /// Default B-class per-turn call cap for `afdesk_ro`.
 pub const MAX_READONLY_CALLS_PER_TURN: usize = 6;
 
-const MCP_PATH: &str = "/mcp";
+pub(crate) const MCP_PATH: &str = "/mcp";
 const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
-const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
-const MAX_CONNECTIONS: usize = 8;
+pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const MAX_INCOMPLETE_ITEMS_LIMIT: usize = 20;
 const MAX_PROJECT_ID_LEN: usize = 128;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(10);
-const PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", "2025-11-25"];
-const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
+pub(crate) const PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", "2025-11-25"];
+pub(crate) const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 const JSONRPC_PARSE_ERROR: i64 = -32700;
 const JSONRPC_INVALID_REQUEST: i64 = -32600;
-const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
-const JSONRPC_INVALID_PARAMS: i64 = -32602;
+pub(crate) const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
+pub(crate) const JSONRPC_INVALID_PARAMS: i64 = -32602;
 
 /// Health and freshness status of a single project brief source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -748,6 +750,7 @@ pub struct TurnReadOnlyCallBudget {
     used_calls: Arc<AtomicUsize>,
     attached: Arc<AtomicBool>,
     audit_log: Arc<Mutex<Vec<ReadOnlyMcpCallRecord>>>,
+    shared_reads: Option<SharedReadBudget>,
 }
 
 impl TurnReadOnlyCallBudget {
@@ -758,6 +761,15 @@ impl TurnReadOnlyCallBudget {
             used_calls: Arc::new(AtomicUsize::new(0)),
             attached: Arc::new(AtomicBool::new(false)),
             audit_log: Arc::new(Mutex::new(Vec::new())),
+            shared_reads: None,
+        }
+    }
+
+    /// Creates a budget that also consumes the per-turn read budget shared with `afdesk_pm`.
+    pub fn with_shared_reads(max_calls: usize, shared_reads: SharedReadBudget) -> Self {
+        Self {
+            shared_reads: Some(shared_reads),
+            ..Self::new(max_calls)
         }
     }
 
@@ -791,6 +803,15 @@ impl TurnReadOnlyCallBudget {
                 .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                if let Some(shared) = &self.shared_reads
+                    && shared.try_reserve().is_err()
+                {
+                    self.used_calls.fetch_sub(1, Ordering::AcqRel);
+                    return Err((
+                        "call_cap_reached",
+                        "Read-only brief tool call limit reached for this turn.",
+                    ));
+                }
                 return Ok(());
             }
         }
@@ -906,7 +927,11 @@ impl ReadOnlyBriefMcpServer {
             budget,
             pass_audit_log: Mutex::new(Vec::new()),
         });
-        let accept_task = tokio::spawn(accept_connections(listener, Arc::clone(&shared)));
+        let accept_task = tokio::spawn(accept_connections(
+            listener,
+            Arc::clone(&shared),
+            handle_request,
+        ));
         Ok(Self {
             shared,
             accept_task,
@@ -983,6 +1008,7 @@ impl ReadOnlyBriefMcpServer {
                 .collect(),
             mcp_config_path,
             codex_code_mode,
+            pm_swarm: None,
         }
     }
 
@@ -1140,6 +1166,7 @@ pub async fn maybe_start_readonly_brief_mcp_for_role_session(
     role: &str,
     project_id: Option<&str>,
     provider: SupportedProvider,
+    budget: Option<TurnReadOnlyCallBudget>,
 ) -> Option<ActiveReadOnlyMcpSession> {
     if provider == SupportedProvider::Agy {
         return None;
@@ -1159,13 +1186,13 @@ pub async fn maybe_start_readonly_brief_mcp_for_role_session(
         format!("session:{session_id}"),
         backend,
         provider,
-        None,
+        budget,
         None,
     )
     .await
 }
 
-fn random_bearer_token() -> std::io::Result<String> {
+pub(crate) fn random_bearer_token() -> std::io::Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)?;
     let mut token = String::with_capacity(bytes.len() * 2);
@@ -1175,42 +1202,68 @@ fn random_bearer_token() -> std::io::Result<String> {
     Ok(token)
 }
 
-async fn accept_connections(listener: TcpListener, shared: Arc<ReadOnlyShared>) {
+pub(crate) async fn accept_connections<S, H, Fut>(listener: TcpListener, shared: Arc<S>, handler: H)
+where
+    S: Send + Sync + 'static,
+    H: Fn(Request<Incoming>, Arc<S>) -> Fut + Copy + Send + Sync + 'static,
+    Fut: Future<Output = Result<McpResponse, Infallible>> + Send + 'static,
+{
+    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let mut connections = JoinSet::new();
     loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else {
-                    tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
-                    continue;
-                };
-                if connections.len() >= MAX_CONNECTIONS {
-                    continue;
-                }
-                let shared = Arc::clone(&shared);
-                connections.spawn(async move {
-                    let service = hyper::service::service_fn(move |request| {
-                        handle_request(request, Arc::clone(&shared))
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .timer(TokioTimer::new())
-                        .header_read_timeout(HEADER_READ_TIMEOUT)
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
-                });
+        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+            return;
+        };
+        let stream = loop {
+            tokio::select! {
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => break stream,
+                    Err(_) => tokio::time::sleep(ACCEPT_RETRY_DELAY).await,
+                },
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
             }
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
-        }
+        };
+        let shared = Arc::clone(&shared);
+        connections.spawn(async move {
+            let service =
+                hyper::service::service_fn(move |request| handler(request, Arc::clone(&shared)));
+            let _ = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ_TIMEOUT)
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+            drop(permit);
+        });
     }
 }
 
-type McpResponse = Response<Full<Bytes>>;
+pub(crate) type McpResponse = Response<Full<Bytes>>;
 
 async fn handle_request(
     request: Request<Incoming>,
     shared: Arc<ReadOnlyShared>,
 ) -> Result<McpResponse, Infallible> {
-    if let Err(status) = admit_request(&request, &shared) {
+    let state = &*shared;
+    handle_mcp_request(
+        request,
+        state.port,
+        &state.token,
+        |body: Bytes| async move { state.respond(&body).await },
+    )
+    .await
+}
+
+pub(crate) async fn handle_mcp_request<R, Fut>(
+    request: Request<Incoming>,
+    port: u16,
+    token: &str,
+    respond: R,
+) -> Result<McpResponse, Infallible>
+where
+    R: FnOnce(Bytes) -> Fut,
+    Fut: Future<Output = McpResponse>,
+{
+    if let Err(status) = admit_request(&request, port, token) {
         if status != StatusCode::PAYLOAD_TOO_LARGE {
             discard_body(request.into_body()).await;
         }
@@ -1231,7 +1284,7 @@ async fn handle_request(
         }
         Ok(Err(_)) => return Ok(status_response(StatusCode::BAD_REQUEST)),
     };
-    Ok(shared.respond(&body).await)
+    Ok(respond(body).await)
 }
 
 async fn discard_body(body: Incoming) {
@@ -1240,7 +1293,7 @@ async fn discard_body(body: Incoming) {
     let _ = tokio::time::timeout(BODY_READ_TIMEOUT, drain).await;
 }
 
-fn is_loopback_host(host: &str, port: u16) -> bool {
+pub(crate) fn is_loopback_host(host: &str, port: u16) -> bool {
     let Some((name, host_port)) = host.rsplit_once(':') else {
         return false;
     };
@@ -1248,7 +1301,7 @@ fn is_loopback_host(host: &str, port: u16) -> bool {
         && (name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost"))
 }
 
-fn admit_request(request: &Request<Incoming>, shared: &ReadOnlyShared) -> Result<(), StatusCode> {
+fn admit_request(request: &Request<Incoming>, port: u16, token: &str) -> Result<(), StatusCode> {
     if request.uri().path() != MCP_PATH {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -1256,7 +1309,7 @@ fn admit_request(request: &Request<Incoming>, shared: &ReadOnlyShared) -> Result
     let mut hosts = headers.get_all(HOST).iter();
     let host = hosts.next().and_then(|value| value.to_str().ok());
     let single_loopback_host =
-        hosts.next().is_none() && host.is_some_and(|host| is_loopback_host(host, shared.port));
+        hosts.next().is_none() && host.is_some_and(|host| is_loopback_host(host, port));
     if !single_loopback_host || headers.contains_key(ORIGIN) {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -1264,7 +1317,7 @@ fn admit_request(request: &Request<Incoming>, shared: &ReadOnlyShared) -> Result
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    if !bearer.is_some_and(|candidate| tokens_equal(candidate, &shared.token)) {
+    if !bearer.is_some_and(|candidate| tokens_equal(candidate, token)) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     if request.method() != Method::POST {
@@ -1286,13 +1339,13 @@ fn admit_request(request: &Request<Incoming>, shared: &ReadOnlyShared) -> Result
     Ok(())
 }
 
-fn status_response(status: StatusCode) -> McpResponse {
+pub(crate) fn status_response(status: StatusCode) -> McpResponse {
     let mut response = Response::new(Full::new(Bytes::new()));
     *response.status_mut() = status;
     response
 }
 
-fn json_response(status: StatusCode, body: &Value) -> McpResponse {
+pub(crate) fn json_response(status: StatusCode, body: &Value) -> McpResponse {
     let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
     *response.status_mut() = status;
     response.headers_mut().insert(
@@ -1302,8 +1355,53 @@ fn json_response(status: StatusCode, body: &Value) -> McpResponse {
     response
 }
 
-fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+pub(crate) fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+pub(crate) async fn respond_jsonrpc<D, Fut>(body: &[u8], dispatch: D) -> McpResponse
+where
+    D: FnOnce(String, Value) -> Fut,
+    Fut: Future<Output = Result<Value, (i64, String)>>,
+{
+    let Ok(message) = serde_json::from_slice::<Value>(body) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &rpc_error(Value::Null, JSONRPC_PARSE_ERROR, "Parse error"),
+        );
+    };
+    let Some(message) = message
+        .as_object()
+        .filter(|object| object.get("jsonrpc").and_then(Value::as_str) == Some("2.0"))
+    else {
+        return invalid_request();
+    };
+    let Some(method) = message.get("method") else {
+        return if is_valid_response(message) {
+            status_response(StatusCode::ACCEPTED)
+        } else {
+            invalid_request()
+        };
+    };
+    let Some(method) = method.as_str() else {
+        return invalid_request();
+    };
+    let params = message.get("params");
+    if params.is_some_and(|params| !params.is_object()) {
+        return invalid_request();
+    }
+    let Some(id) = message.get("id") else {
+        return status_response(StatusCode::ACCEPTED);
+    };
+    if !is_request_id(id) {
+        return invalid_request();
+    }
+    let params = params.cloned().unwrap_or(Value::Null);
+    let reply = match dispatch(method.to_string(), params).await {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err((code, text)) => rpc_error(id.clone(), code, &text),
+    };
+    json_response(StatusCode::OK, &reply)
 }
 
 fn invalid_request() -> McpResponse {
@@ -2074,44 +2172,10 @@ impl ReadOnlyShared {
     }
 
     async fn respond(&self, body: &[u8]) -> McpResponse {
-        let Ok(message) = serde_json::from_slice::<Value>(body) else {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                &rpc_error(Value::Null, JSONRPC_PARSE_ERROR, "Parse error"),
-            );
-        };
-        let Some(message) = message
-            .as_object()
-            .filter(|object| object.get("jsonrpc").and_then(Value::as_str) == Some("2.0"))
-        else {
-            return invalid_request();
-        };
-        let Some(method) = message.get("method") else {
-            return if is_valid_response(message) {
-                status_response(StatusCode::ACCEPTED)
-            } else {
-                invalid_request()
-            };
-        };
-        let Some(method) = method.as_str() else {
-            return invalid_request();
-        };
-        let params = message.get("params");
-        if params.is_some_and(|params| !params.is_object()) {
-            return invalid_request();
-        }
-        let Some(id) = message.get("id") else {
-            return status_response(StatusCode::ACCEPTED);
-        };
-        if !is_request_id(id) {
-            return invalid_request();
-        }
-        let params = params.unwrap_or(&Value::Null);
-        let reply = match self.dispatch(method, params).await {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err((code, text)) => rpc_error(id.clone(), code, &text),
-        };
-        json_response(StatusCode::OK, &reply)
+        respond_jsonrpc(body, |method, params| async move {
+            self.dispatch(&method, &params).await
+        })
+        .await
     }
 
     async fn dispatch(&self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
@@ -2536,5 +2600,73 @@ impl ReadOnlyShared {
             source_statuses,
         });
         Ok(structured_tool_result(payload))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use super::*;
+
+    async fn ping(server: &ReadOnlyBriefMcpServer) -> String {
+        let port = server.port();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("connect");
+        let request = format!(
+            "POST {MCP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            server.token(),
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.expect("write");
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.expect("read");
+        reply
+    }
+
+    #[tokio::test]
+    async fn connections_beyond_the_old_cap_of_eight_are_still_served() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let backend: Arc<dyn ProjectBriefBackend> =
+            Arc::new(DeskProjectBriefBackend::new(db, std::env::temp_dir()));
+        let server = ReadOnlyBriefMcpServer::start("bot-1".to_string(), backend)
+            .await
+            .expect("start");
+        let mut idle = Vec::new();
+        for _ in 0..12 {
+            idle.push(
+                TcpStream::connect((Ipv4Addr::LOCALHOST, server.port()))
+                    .await
+                    .expect("idle connect"),
+            );
+        }
+        let replies = tokio::time::timeout(Duration::from_secs(3), async {
+            let (a, b, c) = tokio::join!(ping(&server), ping(&server), ping(&server));
+            [a, b, c]
+        })
+        .await
+        .expect("pings must not be dropped behind idle connections");
+        for reply in replies {
+            assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+            assert!(reply.contains("\"result\""), "{reply}");
+        }
+        drop(idle);
+    }
+
+    #[test]
+    fn shared_read_budget_rolls_back_local_count_when_exhausted() {
+        let shared = SharedReadBudget::new(1);
+        let first = TurnReadOnlyCallBudget::with_shared_reads(6, shared.clone());
+        let second = TurnReadOnlyCallBudget::with_shared_reads(6, shared.clone());
+        first.try_reserve().expect("first");
+        assert!(second.try_reserve().is_err());
+        assert_eq!(second.used_calls(), 0);
+        assert_eq!(shared.used(), 1);
     }
 }

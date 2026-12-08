@@ -22,6 +22,7 @@ use crate::chat_attachments::{
     register_saved_attachments_as_artifacts_on_db, rehydrate_saved_attachments,
     rehydrate_saved_attachments_from_body, validate_chat_attachments,
 };
+use crate::event_hub::Batch4State;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::attach_inbox::{
     AF_INBOX_READ_ONLY_CODE, af_inbox_read_only_message, is_af_inbox_id, split_af_inbox_ids,
@@ -35,7 +36,7 @@ use crate::orchestration::role_wake::{
     wake_role,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
-use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn, spawn_session_turn};
 
@@ -246,8 +247,9 @@ async fn dispatch_session_turn_action_inner(
     };
     let lock = ctx.state.session_lock(&sid);
     let _guard = lock.lock().await;
+    let env = TurnDispatchEnv::from_ctx(ctx);
     dispatch_session_turn_action_locked(
-        ctx,
+        &env,
         sid,
         action,
         body,
@@ -258,8 +260,91 @@ async fn dispatch_session_turn_action_inner(
     .await
 }
 
+struct TurnDispatchEnv<'a> {
+    db: &'a Arc<DeskDb>,
+    state: &'a Arc<Batch3State>,
+    realtime: &'a Arc<Batch4State>,
+    data_dir: &'a Path,
+}
+
+impl<'a> TurnDispatchEnv<'a> {
+    fn from_ctx(ctx: &Batch3Context<'a>) -> Self {
+        Self {
+            db: ctx.db,
+            state: ctx.state,
+            realtime: ctx.realtime,
+            data_dir: ctx.data_dir,
+        }
+    }
+}
+
+pub(crate) async fn deliver_user_message_to_session(
+    db: &Arc<DeskDb>,
+    state: &Arc<Batch3State>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    session_id: &str,
+    message: &str,
+) -> Result<Value, (String, String)> {
+    let env = TurnDispatchEnv {
+        db,
+        state,
+        realtime,
+        data_dir,
+    };
+    let sid = session_id.to_string();
+    let lookup = sid.clone();
+    let data_dir_check = data_dir.to_path_buf();
+    let blocked = run_db(db, move |db| {
+        let session = db.get_session(&lookup)?;
+        Ok(session_violates_agy_read_only(
+            db,
+            &data_dir_check,
+            &session,
+            None,
+        ))
+    })
+    .await
+    .map_err(|err| dispatch_error_pair(err.into()))?;
+    if blocked {
+        return Err(dispatch_error_pair(
+            SessionTurnDispatchError::CapabilityUnavailable,
+        ));
+    }
+    let lock = state.session_lock(&sid);
+    let _guard = lock.lock().await;
+    dispatch_session_turn_action_locked(
+        &env,
+        sid,
+        "messages".to_string(),
+        json!({ "input": { "text": message } }),
+        (None, af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
+        Vec::new(),
+        None,
+    )
+    .await
+    .map_err(dispatch_error_pair)
+}
+
+fn dispatch_error_pair(err: SessionTurnDispatchError) -> (String, String) {
+    match err {
+        SessionTurnDispatchError::Db(DbError::Conflict { code, message })
+        | SessionTurnDispatchError::Db(DbError::NotFound { code, message })
+        | SessionTurnDispatchError::Db(DbError::InvalidInput { code, message })
+        | SessionTurnDispatchError::Db(DbError::Forbidden { code, message }) => {
+            (code.to_string(), message)
+        }
+        SessionTurnDispatchError::Db(other) => ("db_error".to_string(), other.to_string()),
+        SessionTurnDispatchError::Attachment(att) => (att.code.to_string(), att.message),
+        SessionTurnDispatchError::CapabilityUnavailable => (
+            crate::providers::CAPABILITY_UNAVAILABLE_CODE.to_string(),
+            crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+        ),
+    }
+}
+
 async fn dispatch_session_turn_action_locked(
-    ctx: &Batch3Context<'_>,
+    env: &TurnDispatchEnv<'_>,
     sid: String,
     action: String,
     body: Value,
@@ -271,16 +356,16 @@ async fn dispatch_session_turn_action_locked(
     grant: Option<&WakeGrant>,
 ) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
-    ctx.state.bump_session_limit_retry_epoch(&sid);
+    env.state.bump_session_limit_retry_epoch(&sid);
 
     if is_control {
-        cancel_active_turn(ctx.state, &sid);
+        cancel_active_turn(env.state, &sid);
     }
     let act = action.clone();
     let sid_c = sid.clone();
-    let data_dir_for_db = ctx.data_dir.to_path_buf();
+    let data_dir_for_db = env.data_dir.to_path_buf();
     let granted_guard = grant.map(WakeGrant::turn_guard);
-    let (val, spawn_info) = run_db(ctx.db, move |db| {
+    let (val, spawn_info) = run_db(env.db, move |db| {
         let role_guard = if is_control {
             None
         } else {
@@ -350,7 +435,7 @@ async fn dispatch_session_turn_action_locked(
     if val.get("duplicate").and_then(Value::as_bool) != Some(true) {
         if action == "compact" {
             crate::session_runner::invalidate_session_turn_context(&sid);
-            let receipt_dir = ctx.data_dir.to_path_buf();
+            let receipt_dir = env.data_dir.to_path_buf();
             let receipt_sid = sid.clone();
             let reset_res = tokio::task::spawn_blocking(move || {
                 crate::agent_instructions::reset_session_skill_receipts(
@@ -373,21 +458,21 @@ async fn dispatch_session_turn_action_locked(
             }
             if !crate::work_items::is_class_b_work_items_disabled() {
                 let sid_compact = sid.clone();
-                let _ = run_db(ctx.db, move |db| {
+                let _ = run_db(env.db, move |db| {
                     crate::work_items::mark_session_compacted(db, &sid_compact, "manual_compact");
                     Ok(())
                 })
                 .await;
             }
         }
-        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+        sync_db_events_and_notify(env.db, env.realtime).await;
     }
     if let Some((session, thread_id, turn_id, prompt, attachments)) = spawn_info {
         spawn_session_turn(SpawnTurnParams {
-            db: Arc::clone(ctx.db),
-            state: Arc::clone(ctx.state),
-            realtime: Arc::clone(ctx.realtime),
-            data_dir: ctx.data_dir.to_path_buf(),
+            db: Arc::clone(env.db),
+            state: Arc::clone(env.state),
+            realtime: Arc::clone(env.realtime),
+            data_dir: env.data_dir.to_path_buf(),
             session,
             thread_id,
             turn_id,
@@ -1968,7 +2053,7 @@ async fn handle_queue(
             }
         };
         let dispatched = match dispatch_session_turn_action_locked(
-            ctx,
+            &TurnDispatchEnv::from_ctx(ctx),
             sid.clone(),
             "steer".to_string(),
             ingested_body,
