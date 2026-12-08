@@ -6664,8 +6664,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let file_sink = FileEvidenceSink::default();
         let activity_sink: crate::providers::drivers::ActivityLabelSink =
             Arc::new(std::sync::Mutex::new(None));
-        let mut evidence_sink: TurnExecutionEvidenceSink =
-            Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::default()));
+        let mut evidence_sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
+            TurnExecutionEvidence::for_turn(session.resume_token.is_some()),
+        ));
         let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
         let mut acp_cancel_tx = Some(acp_cancel_tx);
         let cancel_timeout = cancel_timeout_duration();
@@ -7023,6 +7024,146 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     }
                 }
                 None => {}
+            }
+        }
+        let mut stale_resume_cleared = false;
+        if let Some(Err(ref err)) = maybe_outcome
+            && err.code == "session_not_found"
+            && session.resume_token.is_some()
+        {
+            let cancelled = matches!(
+                cancel_rx.try_recv(),
+                Ok(()) | Err(oneshot::error::TryRecvError::Closed)
+            );
+            let estop_active = run_db(&db, |d| Ok(d.get_estop_state()?.0))
+                .await
+                .unwrap_or(true);
+            let ev_snapshot = evidence_sink
+                .lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if should_retry_session_not_found(
+                &ev_snapshot,
+                err.code,
+                session.resume_token.is_some(),
+                cancelled,
+                estop_active,
+                0,
+            ) {
+                let sid_clear = session.id.clone();
+                let cleared = run_db(&db, move |d| d.clear_session_resume_token(&sid_clear))
+                    .await
+                    .unwrap_or(false);
+                if cleared {
+                    sync_db_events_and_notify(&db, &realtime).await;
+                }
+                stale_resume_cleared = true;
+                let mut reseed_session = session.clone();
+                reseed_session.resume_token = None;
+                let (reseed_work_items, reseed_wi_delivery) =
+                    crate::work_items::build_open_work_items_block(
+                        &db,
+                        &reseed_session,
+                        is_compacted_turn(&reseed_session, &prompt),
+                        true,
+                    )
+                    .await;
+                work_items_delivery = reseed_wi_delivery;
+                effective_prompt = crate::work_items::prepend_open_work_items_block(
+                    &prepared_turn.effective_prompt,
+                    reseed_work_items.as_deref(),
+                );
+                let (reseed_handoff, reseed_floor) =
+                    resolve_handoff_context_for_session(&db, &reseed_session, &turn_id, true)
+                        .await
+                        .unwrap_or((None, 0));
+                anchor_seen_turn_ids = vec![turn_id.clone()];
+                anchor_floor_position = reseed_floor;
+                if let Ok(reseed_base) = provider.try_launch(&TurnRequest {
+                    prompt: &effective_prompt,
+                    resume_token: None,
+                    model: effective_session_model.as_deref(),
+                    effort: session.effort.as_deref(),
+                    instructions: &instructions,
+                    handoff_context: reseed_handoff.as_deref(),
+                    permission,
+                    isolation: IsolationScope::Session,
+                    account_env: &runtime_account_env,
+                    routing: None,
+                    readonly_mcp: None,
+                    session_work_items_mcp: session_work_items_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    skill_mcp: session_skill_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    attachments: &attachments,
+                    extra_readable_dirs: &extra_readable_dirs,
+                    cwd: Some(cli.cwd.as_path()),
+                }) {
+                    let reseed_launched = reseed_base.with_trace(&trace);
+                    let (reseed_transport, _) =
+                        crate::providers::claude::ClaudeAutoFallbackSession::prepare(
+                            crate::providers::claude::ClaudeAutoFallbackRequest {
+                                provider,
+                                permission,
+                                resolved_account_id: resolved_account_id.as_deref(),
+                                account_env: &runtime_account_env,
+                                cli_binary: &cli.binary,
+                                model: effective_session_model.as_deref(),
+                            },
+                            reseed_launched,
+                        );
+                    active_transport = reseed_transport;
+                    evidence_sink = Arc::new(std::sync::Mutex::new(
+                        TurnExecutionEvidence::for_turn(false),
+                    ));
+                    let (reseed_acp_cancel_tx, reseed_acp_cancel_rx) = oneshot::channel::<()>();
+                    let mut reseed_acp_cancel_tx = Some(reseed_acp_cancel_tx);
+                    let reseed_handles = TurnHandles {
+                        provider_label: provider.id(),
+                        heartbeat_interval,
+                        usage_sink: Some(Arc::clone(&usage_sink)),
+                        file_sink: Some(Arc::clone(&file_sink)),
+                        activity_sink: Some(Arc::clone(&activity_sink)),
+                        cancel_rx: Some(reseed_acp_cancel_rx),
+                    };
+                    let activity_for_reseed = Arc::clone(&activity_sink);
+                    let mut reseed_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
+                        &cli,
+                        &active_transport,
+                        reseed_handles,
+                        Some(Arc::clone(&evidence_sink)),
+                        tool_approval_ctx.clone(),
+                        |signal| {
+                            let active_label =
+                                activity_for_reseed.lock().ok().and_then(|g| g.clone());
+                            emit_turn_progress(
+                                &realtime,
+                                &session.id,
+                                &turn_id,
+                                active_label
+                                    .as_deref()
+                                    .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
+                                Some("running"),
+                                signal,
+                                Some(&trace),
+                            );
+                        }
+                    ));
+                    maybe_outcome = tokio::select! {
+                        biased;
+                        _ = &mut cancel_rx => {
+                            if let Some(tx) = reseed_acp_cancel_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            let _ = tokio::time::timeout(cancel_timeout, &mut reseed_fut).await;
+                            None
+                        }
+                        result = &mut reseed_fut => Some(result),
+                    };
+                }
             }
         }
         let auto_retry_delays = resolve_session_auto_retry_delays(&state);
@@ -7567,7 +7708,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     .await;
                 } else {
                     let anchor_token = output.parsed.resume_token.clone().or_else(|| {
-                        (!model_downgrade_clear_stale_resume)
+                        (!model_downgrade_clear_stale_resume && !stale_resume_cleared)
                             .then(|| session.resume_token.clone())
                             .flatten()
                     });
@@ -7706,6 +7847,17 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 }
             }
             Err(error) => {
+                if error.code == "session_not_found"
+                    && session.resume_token.is_some()
+                    && !stale_resume_cleared
+                {
+                    let sid_clear = session.id.clone();
+                    if let Ok(true) =
+                        run_db(&db, move |d| d.clear_session_resume_token(&sid_clear)).await
+                    {
+                        sync_db_events_and_notify(&db, &realtime).await;
+                    }
+                }
                 let fallback = error
                     .usage
                     .as_deref()
@@ -7981,6 +8133,23 @@ async fn maybe_schedule_usage_limit_auto_retry(
             is_queued_recovery: false,
         });
     });
+}
+
+pub(crate) fn should_retry_session_not_found(
+    evidence: &TurnExecutionEvidence,
+    error_code: &str,
+    has_resume_token: bool,
+    cancelled: bool,
+    estop_active: bool,
+    attempt: u8,
+) -> bool {
+    has_resume_token
+        && error_code == "session_not_found"
+        && evidence.resume_requested
+        && evidence.is_side_effect_free()
+        && !cancelled
+        && !estop_active
+        && attempt == 0
 }
 
 fn is_transient_retryable_turn_error(err: &CliTurnError) -> bool {
@@ -8308,43 +8477,44 @@ async fn execute_session_failover_attempt(
     } else {
         None
     };
-    let maybe_out = {
-        let handles = TurnHandles {
-            provider_label: ctx.provider.id(),
-            heartbeat_interval: ctx.heartbeat_interval,
-            usage_sink: Some(Arc::clone(&usage_sink)),
-            file_sink: Some(Arc::clone(&file_sink)),
-            activity_sink: None,
-            cancel_rx: Some(acp_rx),
-        };
-        let fo_tool_approval = (ctx.permission.policy() == TurnPermissionPolicy::Supervised)
-            .then(|| crate::tool_approvals::TurnToolApprovalContext {
-                broker: Arc::clone(&ctx.state.tool_approvals),
-                db: Arc::clone(ctx.db),
-                realtime: Arc::clone(ctx.realtime),
-                session_id: attempt_session.id.clone(),
-                turn_id: ctx.turn_id.to_string(),
-                provider: ctx.provider.id().to_string(),
-                cwd: Some(ctx.cli.cwd.clone()),
-            });
-        let mut fut = std::pin::pin!(run_turn_with_evidence_and_approval(
-            ctx.cli,
-            &transport,
-            handles,
-            Some(Arc::clone(&backup_evidence_sink)),
-            fo_tool_approval,
-            |_| {}
-        ));
-        tokio::select! {
-            biased;
-            _ = &mut *cancel_rx => {
-                if let Some(tx) = acp_tx.take() { let _ = tx.send(()); }
-                let _ = tokio::time::timeout(ctx.cancel_timeout, &mut fut).await;
-                None
+    let maybe_out =
+        {
+            let handles = TurnHandles {
+                provider_label: ctx.provider.id(),
+                heartbeat_interval: ctx.heartbeat_interval,
+                usage_sink: Some(Arc::clone(&usage_sink)),
+                file_sink: Some(Arc::clone(&file_sink)),
+                activity_sink: None,
+                cancel_rx: Some(acp_rx),
+            };
+            let fo_tool_approval = (ctx.permission.policy() == TurnPermissionPolicy::Supervised)
+                .then(|| crate::tool_approvals::TurnToolApprovalContext {
+                    broker: Arc::clone(&ctx.state.tool_approvals),
+                    db: Arc::clone(ctx.db),
+                    realtime: Arc::clone(ctx.realtime),
+                    session_id: attempt_session.id.clone(),
+                    turn_id: ctx.turn_id.to_string(),
+                    provider: ctx.provider.id().to_string(),
+                    cwd: Some(ctx.cli.cwd.clone()),
+                });
+            let mut fut = std::pin::pin!(run_turn_with_evidence_and_approval(
+                ctx.cli,
+                &transport,
+                handles,
+                Some(Arc::clone(&backup_evidence_sink)),
+                fo_tool_approval,
+                |_| {}
+            ));
+            tokio::select! {
+                biased;
+                _ = &mut *cancel_rx => {
+                    if let Some(tx) = acp_tx.take() { let _ = tx.send(()); }
+                    let _ = tokio::time::timeout(ctx.cancel_timeout, &mut fut).await;
+                    None
+                }
+                res = &mut fut => Some(res),
             }
-            res = &mut fut => Some(res),
-        }
-    };
+        };
     drop(_lease);
     if let Some(m) = mcp {
         m.close().await;
@@ -14942,6 +15112,234 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             })
             .unwrap();
         assert_eq!(token_count, 0);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn codex_session_not_found_clears_stale_resume_token_and_reseeds_once() {
+        use crate::providers::codex::session_not_found_class_b;
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(session_not_found_class_b::is_class_b_off_value(Some("1")));
+        assert!(!session_not_found_class_b::is_class_b_off_value(Some("0")));
+        assert!(session_not_found_class_b::matches_with_class_b_flag(
+            "",
+            "Error: thread/resume: thread/resume failed: no rollout found for thread id dead-thread-1 (code -32600)",
+            session_not_found_class_b::CODEX_SESSION_NOT_FOUND_SIGNATURES,
+            false,
+        ));
+        assert!(!session_not_found_class_b::matches_with_class_b_flag(
+            "",
+            "Error: thread/resume: thread/resume failed: no rollout found for thread id dead-thread-1 (code -32600)",
+            session_not_found_class_b::CODEX_SESSION_NOT_FOUND_SIGNATURES,
+            true,
+        ));
+
+        let ev_clean = crate::providers::TurnExecutionEvidence::for_turn(true);
+        assert!(super::should_retry_session_not_found(
+            &ev_clean,
+            "session_not_found",
+            true,
+            false,
+            false,
+            0
+        ));
+        assert!(!super::should_retry_session_not_found(
+            &ev_clean,
+            "session_not_found",
+            true,
+            false,
+            true,
+            0
+        ));
+        assert!(!super::should_retry_session_not_found(
+            &ev_clean,
+            "session_not_found",
+            true,
+            false,
+            false,
+            1
+        ));
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-session-codex-snf-reseed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let argv_log = dir.join("codex-argv.log");
+        let cli = dir.join("codex");
+        let script = format!(
+            "#!/bin/sh\nprintf 'CALL:%s\\n' \"$1:$2:$3\" >> \"{}\"\ncase \"$*\" in\n  *\"resume dead-thread-1\"*)\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id dead-thread-1 (code -32600)' >&2\n    exit 1\n    ;;\n  *\"resume partial-dead-thread\"*)\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-p\",\"type\":\"agent_message\",\"text\":\"partial\"}}}}'\n    echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id partial-dead-thread (code -32600)' >&2\n    exit 1\n    ;;\n  *)\n    printf 'PROMPT:%s\\n' \"$*\" | tr '\\n' ' ' >> \"{}\"\n    printf '\\n' >> \"{}\"\n    echo '{{\"type\":\"thread.started\",\"thread_id\":\"fresh-thread-2\"}}'\n    echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-1\",\"type\":\"agent_message\",\"text\":\"reseeded ok\"}}}}'\n    echo '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":4}}}}'\n    exit 0\n    ;;\nesac\n",
+            argv_log.display(),
+            argv_log.display(),
+            argv_log.display()
+        );
+        std::fs::write(&cli, script).unwrap();
+        let mut perms = std::fs::metadata(&cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&cli, perms).unwrap();
+
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/af-desk-db/migrations");
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).unwrap(),
+        );
+        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        *state.test_provider_bin.lock().unwrap() = Some(cli);
+        let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
+
+        let (sess, _) = db
+            .create_session(&json!({
+                "provider": "codex",
+                "role": "agent"
+            }))
+            .unwrap();
+        let t1 = db
+            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "Turn 1 goal" }))
+            .unwrap();
+        let t1_thread_id = t1["threadId"].as_str().unwrap().to_string();
+        let t1_id = t1["turnId"].as_str().unwrap().to_string();
+        db.complete_session_turn(
+            &sess.id,
+            &t1_thread_id,
+            &t1_id,
+            "Turn 1 answer",
+            Some("dead-thread-1"),
+            None,
+        )
+        .unwrap();
+
+        let loaded = db.get_session(&sess.id).unwrap();
+        assert_eq!(loaded.resume_token.as_deref(), Some("dead-thread-1"));
+
+        let t2 = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "Turn 2 follow-up" }),
+            )
+            .unwrap();
+        let thread_id = t2["threadId"].as_str().unwrap().to_string();
+        let turn_id = t2["turnId"].as_str().unwrap().to_string();
+
+        super::spawn_session_turn(super::SpawnTurnParams {
+            db: std::sync::Arc::clone(&db),
+            state: std::sync::Arc::clone(&state),
+            realtime: std::sync::Arc::clone(&realtime),
+            data_dir: dir.clone(),
+            session: loaded,
+            thread_id,
+            turn_id: turn_id.clone(),
+            prompt: "Turn 2 follow-up".to_string(),
+            attachments: Vec::new(),
+            is_queued_recovery: false,
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let cur = db.get_session(&sess.id).unwrap();
+            if cur.status == "idle" {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let after = db.get_session(&sess.id).unwrap();
+        assert_eq!(after.resume_token.as_deref(), Some("fresh-thread-2"));
+        let snap = db.session_snapshot(&sess.id, None).unwrap();
+        let turn_rec = snap
+            .turns
+            .iter()
+            .find(|t| t.id == turn_id)
+            .expect("turn 2 record");
+        assert_eq!(turn_rec.status, "completed");
+
+        let logged = std::fs::read_to_string(&argv_log).unwrap();
+        let calls: Vec<&str> = logged.lines().filter(|l| l.starts_with("CALL:")).collect();
+        assert_eq!(
+            calls.len(),
+            2,
+            "expected 1 failed resume + 1 reseed retry: {logged}"
+        );
+        assert!(calls[0].contains("resume:dead-thread-1"), "{logged}");
+        assert!(!calls[1].contains("resume:"), "{logged}");
+        assert!(
+            logged.contains("[Previous Conversation Handoff]"),
+            "{logged}"
+        );
+
+        std::fs::remove_file(&argv_log).unwrap();
+        let (sess2, _) = db
+            .create_session(&json!({
+                "provider": "codex",
+                "role": "agent"
+            }))
+            .unwrap();
+        let s2_t1 = db
+            .append_session_turn_message(&sess2.id, "messages", &json!({ "text": "S2 goal" }))
+            .unwrap();
+        let s2_t1_tid = s2_t1["threadId"].as_str().unwrap().to_string();
+        let s2_t1_id = s2_t1["turnId"].as_str().unwrap().to_string();
+        db.complete_session_turn(
+            &sess2.id,
+            &s2_t1_tid,
+            &s2_t1_id,
+            "S2 answer",
+            Some("partial-dead-thread"),
+            None,
+        )
+        .unwrap();
+        let s2_loaded = db.get_session(&sess2.id).unwrap();
+        let s2_t2 = db
+            .append_session_turn_message(&sess2.id, "messages", &json!({ "text": "S2 follow-up" }))
+            .unwrap();
+        let s2_t2_tid = s2_t2["threadId"].as_str().unwrap().to_string();
+        let s2_t2_id = s2_t2["turnId"].as_str().unwrap().to_string();
+        super::spawn_session_turn(super::SpawnTurnParams {
+            db: std::sync::Arc::clone(&db),
+            state: std::sync::Arc::clone(&state),
+            realtime: std::sync::Arc::clone(&realtime),
+            data_dir: dir.clone(),
+            session: s2_loaded,
+            thread_id: s2_t2_tid,
+            turn_id: s2_t2_id.clone(),
+            prompt: "S2 follow-up".to_string(),
+            attachments: Vec::new(),
+            is_queued_recovery: false,
+        });
+        let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let cur = db.get_session(&sess2.id).unwrap();
+            if cur.status == "idle" {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline2);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let s2_after = db.get_session(&sess2.id).unwrap();
+        assert_eq!(s2_after.resume_token, None);
+        let s2_snap = db.session_snapshot(&sess2.id, None).unwrap();
+        let s2_turn_rec = s2_snap
+            .turns
+            .iter()
+            .find(|t| t.id == s2_t2_id)
+            .expect("s2 turn 2 record");
+        assert_eq!(s2_turn_rec.status, "failed");
+        let s2_logged = std::fs::read_to_string(&argv_log).unwrap();
+        let s2_calls: Vec<&str> = s2_logged
+            .lines()
+            .filter(|l| l.starts_with("CALL:"))
+            .collect();
+        assert_eq!(
+            s2_calls.len(),
+            1,
+            "partial output must block retry while still clearing stale resume token: {s2_logged}"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

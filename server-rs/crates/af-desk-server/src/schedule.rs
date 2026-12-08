@@ -29,7 +29,8 @@ const MAX_CALENDAR_WINDOW_MS: i64 = 62 * 86_400_000;
 const DEFAULT_CALENDAR_WINDOW_MS: i64 = 7 * 86_400_000;
 const MAX_OCCURRENCES_PER_ROUTINE: usize = 500;
 const UPCOMING_LOOKAHEAD_MS: i64 = 30 * 86_400_000;
-const NEXT_RUN_LOOKAHEAD_MS: i64 = 366 * 86_400_000;
+const NEXT_RUN_LOOKAHEAD_MS: i64 = (8 * 365 + 3) * 86_400_000;
+const MAX_CRON_EXPAND_STEPS: usize = 200_000;
 const SCHEDULER_TICK_SECS: u64 = 30;
 const DEFAULT_MISSED_GRACE_MS: i64 = 90_000;
 const MAX_CATCH_UP_SLOTS: usize = 5;
@@ -78,6 +79,16 @@ impl ParsedCron {
             || !days_of_week.iter().any(|&v| v)
         {
             return Err("Cron expression matches zero timestamps".to_string());
+        }
+
+        if dom_restricted
+            && !dow_restricted
+            && !(1u32..=12).any(|m| {
+                months[m as usize]
+                    && (1u32..=max_days_in_month(m)).any(|d| days_of_month[d as usize])
+            })
+        {
+            return Err("Cron expression has no valid calendar month/day combination".to_string());
         }
 
         Ok(Self {
@@ -136,11 +147,11 @@ impl ParsedCron {
             };
         }
         let end_naive = end_local.naive_local();
-        let max_year = end_naive.year().saturating_add(1);
+        let max_year = end_naive.year().saturating_add(8);
 
         let mut out = Vec::new();
         let mut steps = 0usize;
-        while cur_naive <= end_naive && out.len() < limit && steps < 20_000 {
+        while cur_naive <= end_naive && out.len() < limit && steps < MAX_CRON_EXPAND_STEPS {
             steps += 1;
             if cur_naive.year() > max_year {
                 break;
@@ -206,6 +217,14 @@ impl ParsedCron {
     }
 }
 
+fn max_days_in_month(month: u32) -> u32 {
+    match month {
+        2 => 29,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
 fn advance_to_next_day(dt: chrono::NaiveDateTime) -> Option<chrono::NaiveDateTime> {
     dt.date().succ_opt()?.and_hms_opt(0, 0, 0)
 }
@@ -216,7 +235,7 @@ fn advance_to_next_month(
 ) -> Option<chrono::NaiveDateTime> {
     let mut year = dt.year();
     let mut month = dt.month() + 1;
-    for _ in 0..24 {
+    for _ in 0..96 {
         if month > 12 {
             month = 1;
             year = year.checked_add(1)?;
@@ -3231,6 +3250,63 @@ mod tests {
     }
 
     #[test]
+    fn cron_parser_rejects_impossible_calendar_dates_preserves_or_semantics_and_handles_8y_leap_day()
+     {
+        for bad in [
+            "0 9 30 2 *",
+            "0 9 31 2 *",
+            "0 9 31 4 *",
+            "0 9 31 4,6,9,11 *",
+        ] {
+            assert!(
+                ParsedCron::parse(bad).is_err(),
+                "impossible calendar cron {bad} must fail parse upfront"
+            );
+        }
+
+        let offset = resolve_timezone_offset(Some("UTC"), 0);
+
+        let mar_fallback = ParsedCron::parse("0 9 31 2,3 *").expect("Mar 31 valid");
+        let occ_mar = mar_fallback.expand_in_range(
+            ts_ms("2026-02-01T00:00:00Z"),
+            ts_ms("2026-04-01T00:00:00Z"),
+            offset,
+            5,
+        );
+        assert_eq!(occ_mar, vec![ts_ms("2026-03-31T09:00:00Z")]);
+
+        let or_semantics = ParsedCron::parse("0 9 31 2 1").expect("DOM/DOW OR keeps Mondays");
+        let occ_or = or_semantics.expand_in_range(
+            ts_ms("2026-02-01T00:00:00Z"),
+            ts_ms("2026-02-10T00:00:00Z"),
+            offset,
+            5,
+        );
+        assert_eq!(
+            occ_or,
+            vec![ts_ms("2026-02-02T09:00:00Z"), ts_ms("2026-02-09T09:00:00Z"),]
+        );
+
+        let leap_cron = ParsedCron::parse("0 9 29 2 *").expect("Feb 29 valid");
+        let occ_4y = leap_cron.expand_in_range(
+            ts_ms("2024-03-01T00:00:00Z"),
+            ts_ms("2024-03-01T00:00:00Z") + super::NEXT_RUN_LOOKAHEAD_MS,
+            offset,
+            1,
+        );
+        assert_eq!(occ_4y, vec![ts_ms("2028-02-29T09:00:00Z")]);
+
+        let century_start = ts_ms("2096-02-29T09:00:01Z");
+        let occ_8y = leap_cron.expand_in_range(
+            century_start,
+            century_start.saturating_add(super::NEXT_RUN_LOOKAHEAD_MS),
+            offset,
+            1,
+        );
+        assert_eq!(occ_8y, vec![ts_ms("2104-02-29T09:00:00Z")]);
+    }
+
+    #[test]
     fn expand_routine_occurrences_covers_all_presets_and_custom_cron() {
         let week_start = ts_ms("2026-11-23T00:00:00+09:00");
         let week_end = ts_ms("2026-11-29T23:59:59+09:00");
@@ -4177,7 +4253,7 @@ mod tests {
         assert_eq!(empty_slots["dryRun"]["valid"], false);
         assert_eq!(empty_slots["dryRun"]["wouldExecute"], false);
         assert!(empty_slots["dryRun"]["nextScheduledSlotMs"].is_null());
-        assert!(has_code(&empty_slots, "errors", "no_upcoming_occurrence"));
+        assert!(has_code(&empty_slots, "errors", "invalid_cron"));
 
         assert!(db.list_bot_runs(&bot_id).expect("runs").is_empty());
         assert_eq!(
