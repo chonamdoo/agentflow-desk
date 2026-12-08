@@ -274,10 +274,6 @@ fn write_runs(out: &mut String, board: &Board, options: &Options) -> Result<(), 
     }
 
     let count_class = |c: Class| outcomes.iter().filter(|(_, o)| o.class == c).count();
-    let human_aborts = outcomes
-        .iter()
-        .filter(|(_, o)| o.class == Class::Aborted && o.sub == "actor.kind=human")
-        .count();
     let with_cost: Vec<&Outcome> = outcomes
         .iter()
         .map(|(_, o)| o)
@@ -293,11 +289,7 @@ fn write_runs(out: &mut String, board: &Board, options: &Options) -> Result<(), 
         "완료 비율: {}",
         ratio(count_class(Class::Completed), terminal)
     );
-    let _ = writeln!(
-        out,
-        "사람 중단 비율(run.aborted의 actor.kind가 human인 비율, cause 대리값): {}",
-        ratio(human_aborts, terminal)
-    );
+    let _ = writeln!(out, "사람 중단 비율: - (af-events/1에 중단 원인 없음)");
     let _ = writeln!(
         out,
         "Desk 밖 워커 비율(cost.call kind가 전부 host, 비용 파일이 있는 끝 상태 run 기준): {} (비용 파일 없음 {}건)",

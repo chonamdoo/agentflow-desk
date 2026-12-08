@@ -132,12 +132,11 @@ fn str_field(value: &Value, key: &str) -> Option<String> {
 
 pub const EVENTS_SCHEMA: &str = "af-events/1";
 pub const COST_FORMAT: &str = "af-cost/1";
-const HUMAN_ACTOR: &str = "human";
 
 #[derive(Default)]
 pub struct Events {
     pub problem: Option<String>,
-    pub abort_actor: Option<String>,
+    pub has_abort: bool,
     pub has_review: bool,
     pub has_done: bool,
 }
@@ -196,15 +195,7 @@ pub fn parse_events(pages: &[(String, String)], after_seq: u64, run: &str) -> Ev
             };
             expected = next;
             match value.get("name").and_then(Value::as_str) {
-                Some("run.aborted") => {
-                    events.abort_actor = Some(
-                        attributes
-                            .and_then(|a| a.get("agent_flow.actor.kind"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("-")
-                            .to_string(),
-                    );
-                }
+                Some("run.aborted") => events.has_abort = true,
                 Some("evidence.review") => events.has_review = true,
                 Some("run.done") => events.has_done = true,
                 _ => {}
@@ -351,16 +342,10 @@ pub fn classify(run: &BoardRun, inputs: &Inputs) -> Outcome {
         return outcome(Class::Incomplete, "-", "run.done 이벤트 없음");
     }
     let mut result = if run.desired == "aborted" {
-        match &events.abort_actor {
-            Some(kind) if kind == HUMAN_ACTOR => {
-                outcome(Class::Aborted, "actor.kind=human", "actor.kind=human")
-            }
-            Some(kind) => outcome(
-                Class::Aborted,
-                "actor.kind!=human",
-                &format!("actor.kind={kind}"),
-            ),
-            None => outcome(Class::Aborted, "레코드 없음", "run.aborted 레코드 없음"),
+        if events.has_abort {
+            outcome(Class::Aborted, "-", "-")
+        } else {
+            outcome(Class::Aborted, "레코드 없음", "run.aborted 레코드 없음")
         }
     } else if inputs.observed_fail {
         outcome(Class::RuleViolation, "-", "observed 게이트 fail")

@@ -21,11 +21,9 @@ fn flag(name: &str, value: String) -> [String; 2] {
     [name.to_string(), value]
 }
 
-const RUNS: [&str; 27] = [
+const RUNS: [&str; 25] = [
     "p1/done-ok",
     "p1/user-abort",
-    "p1/hold-abort",
-    "p1/agent-abort",
     "p1/abort-pending",
     "p1/blocked-takeover",
     "p1/host-run",
@@ -67,8 +65,6 @@ fn runs_args() -> Vec<String> {
     let single = [
         "p1/done-ok",
         "p1/user-abort",
-        "p1/hold-abort",
-        "p1/agent-abort",
         "p1/blocked-takeover",
         "p1/host-run",
         "p1/seq-gap",
