@@ -5515,14 +5515,16 @@ async fn run_session_bot_handoff(
     let session_permission =
         ResolvedPermission::for_session_with_effective(turn.session, &effective_autonomy);
     let plan_mode = turn.session.plan_mode;
-    let bot_effective_permission = ResolvedPermission::for_bot_turn(
-        crate::bot_chat_runner::tool_profile_for_bot(bot),
-        crate::providers::BotWriteMode::from_bot(bot),
-        crate::providers::BotTurnContext::Session {
-            session_permission,
-            plan_mode,
-        },
-    );
+    let bot_effective_permission =
+        crate::providers::resolve_bot_turn_permission(crate::providers::BotTurnPermissionInput {
+            profile: crate::bot_chat_runner::tool_profile_for_bot(bot),
+            write_mode: crate::providers::BotWriteMode::from_bot(bot),
+            context: crate::providers::BotTurnContext::Session {
+                session_permission,
+                plan_mode,
+            },
+        })
+        .permission;
     let include_attachment_paths =
         bot_effective_permission.policy() != TurnPermissionPolicy::BotWorkspaceWrite;
     let context = load_session_handoff_context(

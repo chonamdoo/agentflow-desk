@@ -921,11 +921,13 @@ fn bot_agy_read_only_violation_for_bot(
     let Ok(provider) = SupportedProvider::from_id(&provider_id) else {
         return Ok(false);
     };
-    let permission = ResolvedPermission::for_bot_turn(
-        tool_profile_for_bot(bot),
-        BotWriteMode::from_bot(bot),
-        context,
-    );
+    let permission =
+        crate::providers::resolve_bot_turn_permission(crate::providers::BotTurnPermissionInput {
+            profile: tool_profile_for_bot(bot),
+            write_mode: BotWriteMode::from_bot(bot),
+            context,
+        })
+        .permission;
     Ok(crate::providers::ensure_provider_supports_permission(provider, permission).is_err())
 }
 
@@ -2298,11 +2300,14 @@ impl BotCliTurn {
     ) -> Result<Self, CliTurnError> {
         let cli = match SupportedProvider::from_id(&spec.provider) {
             Ok(provider) => {
-                let effective_permission = ResolvedPermission::for_bot_turn(
-                    tool_profile_for_bot(spec.bot),
-                    BotWriteMode::from_bot(spec.bot),
-                    spec.bot_turn_context,
-                );
+                let effective_permission = crate::providers::resolve_bot_turn_permission(
+                    crate::providers::BotTurnPermissionInput {
+                        profile: tool_profile_for_bot(spec.bot),
+                        write_mode: BotWriteMode::from_bot(spec.bot),
+                        context: spec.bot_turn_context,
+                    },
+                )
+                .permission;
                 crate::providers::ensure_provider_supports_permission(
                     provider,
                     effective_permission,
@@ -2755,8 +2760,14 @@ impl BotCliTurn {
                 }
             }
         }
-        let effective_permission =
-            ResolvedPermission::for_bot_turn(tool_profile, self.write_mode, pass.pass_context);
+        let effective_permission = crate::providers::resolve_bot_turn_permission(
+            crate::providers::BotTurnPermissionInput {
+                profile: tool_profile,
+                write_mode: self.write_mode,
+                context: pass.pass_context,
+            },
+        )
+        .permission;
         if let Ok(provider) = SupportedProvider::from_id(&self.provider)
             && let Err(err) = crate::providers::ensure_provider_supports_permission(
                 provider,
@@ -3798,11 +3809,14 @@ impl SubagentPoolResolution {
         let Ok(provider) = SupportedProvider::from_id(&candidate.harness) else {
             return true;
         };
-        let permission = ResolvedPermission::for_bot_turn(
-            tool_profile_for_bot(bot),
-            BotWriteMode::from_bot(bot),
-            pass_context,
-        );
+        let permission = crate::providers::resolve_bot_turn_permission(
+            crate::providers::BotTurnPermissionInput {
+                profile: tool_profile_for_bot(bot),
+                write_mode: BotWriteMode::from_bot(bot),
+                context: pass_context,
+            },
+        )
+        .permission;
         crate::providers::ensure_provider_supports_permission(provider, permission).is_ok()
     }
 
@@ -5995,7 +6009,12 @@ fn build_binding_hash_for_cli(
     let provider = SupportedProvider::from_id(&cli.provider).ok()?;
     let isolation_args = provider.isolation_binding_args(IsolationScope::Bot);
     let effective_permission =
-        ResolvedPermission::for_bot_turn(cli.tool_profile, cli.write_mode, cli.bot_turn_context);
+        crate::providers::resolve_bot_turn_permission(crate::providers::BotTurnPermissionInput {
+            profile: cli.tool_profile,
+            write_mode: cli.write_mode,
+            context: cli.bot_turn_context,
+        })
+        .permission;
     Some(compute_bot_resume_binding_hash(&BotResumeBindingInput {
         provider: provider.id(),
         account: cli.account_id.as_deref(),
@@ -8505,11 +8524,14 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 effort: Some("medium"),
                 instructions: &empty_instructions,
                 handoff_context: None,
-                permission: ResolvedPermission::for_bot_turn(
-                    ToolProfile::NoTools,
-                    BotWriteMode::WorkspaceWrite,
-                    BotTurnContext::Direct,
-                ),
+                permission: crate::providers::resolve_bot_turn_permission(
+                    crate::providers::BotTurnPermissionInput {
+                        profile: ToolProfile::NoTools,
+                        write_mode: BotWriteMode::WorkspaceWrite,
+                        context: BotTurnContext::Direct,
+                    },
+                )
+                .permission,
                 isolation: IsolationScope::Bot,
                 account_env: &empty_env,
                 routing: None,
@@ -10004,11 +10026,14 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         assert_eq!(ro_launch_dirs, std::slice::from_ref(&wt_dir));
         let mut owned_ws_dirs = Vec::new();
         let (_, ws_launch_dirs) = pm_cli.resolve_launch_inputs(
-            ResolvedPermission::for_bot_turn(
-                ToolProfile::WriteWorker,
-                BotWriteMode::WorkspaceWrite,
-                BotTurnContext::Direct,
-            ),
+            crate::providers::resolve_bot_turn_permission(
+                crate::providers::BotTurnPermissionInput {
+                    profile: ToolProfile::WriteWorker,
+                    write_mode: BotWriteMode::WorkspaceWrite,
+                    context: BotTurnContext::Direct,
+                },
+            )
+            .permission,
             None,
             &mut owned_ws_dirs,
         );

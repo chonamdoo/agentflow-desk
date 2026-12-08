@@ -1856,11 +1856,14 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         TurnTransport::OneShotCli { .. } => panic!("AGY must produce AcpSession"),
     }
 
-    let bww = ResolvedPermission::for_bot_turn(
-        ToolProfile::ReadOnlyExplorer,
-        af_desk_server::providers::BotWriteMode::WorkspaceWrite,
-        af_desk_server::providers::BotTurnContext::Direct,
-    );
+    let bww = af_desk_server::providers::resolve_bot_turn_permission(
+        af_desk_server::providers::BotTurnPermissionInput {
+            profile: ToolProfile::ReadOnlyExplorer,
+            write_mode: af_desk_server::providers::BotWriteMode::WorkspaceWrite,
+            context: af_desk_server::providers::BotTurnContext::Direct,
+        },
+    )
+    .permission;
     let bww_root =
         std::env::temp_dir().join(format!("af-bww-conf-{}", af_desk_db::write::new_uuid()));
     let bww_ws_dir = bww_root.join("bot-ws");

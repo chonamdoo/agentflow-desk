@@ -37,8 +37,7 @@ use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn};
 use crate::providers::{
     AccountRuntimeEnv, BotRouting, BotTurnContext, BotWriteMode, EffectiveInstructions,
-    IsolationScope, ProfileDirEnv, ResolvedPermission, SupportedProvider, TurnInstructions,
-    TurnRequest,
+    IsolationScope, ProfileDirEnv, SupportedProvider, TurnInstructions, TurnRequest,
 };
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::{ActiveRoomRunHandle, Batch3State};
@@ -1733,11 +1732,13 @@ async fn run_room_cli_pass(
     params: &RoomCliRunParams<'_>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> TurnExecutionResult {
-    let effective_permission = ResolvedPermission::for_bot_turn(
-        params.tool_profile,
-        params.write_mode,
-        params.turn_context,
-    );
+    let effective_permission =
+        crate::providers::resolve_bot_turn_permission(crate::providers::BotTurnPermissionInput {
+            profile: params.tool_profile,
+            write_mode: params.write_mode,
+            context: params.turn_context,
+        })
+        .permission;
     if let Err(err) =
         crate::providers::ensure_provider_supports_permission(params.provider, effective_permission)
     {
@@ -2379,14 +2380,10 @@ async fn execute_single_room_bot_cli(
                 mode_contract,
                 tools_guidance: tools_guidance.as_deref(),
             });
-            let single_perm = ResolvedPermission::for_bot_turn(
-                tool_profile,
-                write_mode,
-                BotTurnContext::Room {
+            let single_perm = crate::providers::resolve_bot_turn_permission(crate::providers::BotTurnPermissionInput { profile: tool_profile, write_mode, context: BotTurnContext::Room {
                     targeted_single: effective_targeted_single,
                     is_deep_drill: false,
-                },
-            );
+                } }).permission;
             if single_perm.policy()
                 == crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
             {

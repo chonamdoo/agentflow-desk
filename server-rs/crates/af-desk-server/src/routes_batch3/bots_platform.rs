@@ -1788,6 +1788,52 @@ pub(crate) fn room_runner_runtime(ctx: &Batch3Context<'_>) -> RoomRunnerRuntime 
     }
 }
 
+fn effective_write_scope_for_bot(
+    db: &af_desk_db::DeskDb,
+    bot: &Value,
+) -> af_protocol::bots::BotEffectiveWriteScope {
+    use crate::providers::{
+        BotTurnContext, BotTurnPermissionInput, BotWriteMode, ProviderError, SupportedProvider,
+        ensure_provider_supports_bot_turn, resolve_bot_turn_permission,
+    };
+    let turn = resolve_bot_turn_permission(BotTurnPermissionInput {
+        profile: crate::bot_chat_runner::tool_profile_for_bot(bot),
+        write_mode: BotWriteMode::from_bot(bot),
+        context: BotTurnContext::Direct,
+    });
+    let bot_id = bot.get("botId").and_then(Value::as_str).unwrap_or_default();
+    let provider = crate::bot_chat_runner::resolve_bot_provider(db, bot_id)
+        .ok()
+        .and_then(|(id, _, _)| SupportedProvider::from_id(&id).ok());
+    let direct = match provider.map(|p| ensure_provider_supports_bot_turn(p, &turn)) {
+        Some(Err(ProviderError::CapabilityUnavailable { capability, .. })) => {
+            af_protocol::bots::BotDirectWriteScope::unavailable(
+                af_protocol::bots::BotWriteScopeReason::AsConfigured,
+                capability,
+            )
+        }
+        _ => turn.write_scope,
+    };
+    af_protocol::bots::BotEffectiveWriteScope { direct }
+}
+
+fn with_effective_write_scope(db: &af_desk_db::DeskDb, mut bot: Value) -> Value {
+    let scope = effective_write_scope_for_bot(db, &bot);
+    if let Some(obj) = bot.as_object_mut() {
+        obj.insert(
+            "effectiveWriteScope".to_string(),
+            serde_json::to_value(scope).unwrap_or(Value::Null),
+        );
+    }
+    bot
+}
+
+fn with_effective_write_scopes(db: &af_desk_db::DeskDb, bots: Vec<Value>) -> Vec<Value> {
+    bots.into_iter()
+        .map(|bot| with_effective_write_scope(db, bot))
+        .collect()
+}
+
 async fn check_bot_agy_read_only(
     ctx: &Batch3Context<'_>,
     bot_id: &str,
@@ -3661,7 +3707,10 @@ pub async fn handle(
 
     if sub.is_empty() || sub == "/" {
         if *method == Method::GET {
-            let res = run_db(ctx.db, |db| db.list_bots()).await;
+            let res = run_db(ctx.db, |db| {
+                Ok(with_effective_write_scopes(db, db.list_bots()?))
+            })
+            .await;
             return Some(match res {
                 Ok(bots) => json_response_opts(
                     StatusCode::OK,
@@ -3695,7 +3744,7 @@ pub async fn handle(
                         eprintln!("Default skill auto-equip warning for bot {bot_id}: {err}");
                     }
                 }
-                Ok(bot)
+                Ok(with_effective_write_scope(db, bot))
             })
             .await;
             return Some(match res {
@@ -3829,7 +3878,7 @@ pub async fn handle(
         }
         (&Method::GET, "/board") => {
             let res = run_db(ctx.db, |db| {
-                let bots = db.list_bots()?;
+                let bots = with_effective_write_scopes(db, db.list_bots()?);
                 let approvals = db.list_bot_approvals(None)?;
                 Ok(json!({ "items": bots, "bots": bots, "approvals": approvals }))
             })
@@ -4166,7 +4215,21 @@ pub async fn handle(
         }
 
         if *method == Method::GET {
-            let res = run_db(ctx.db, move |db| db.get_bot_detail_payload(&bot_id)).await;
+            let res = run_db(ctx.db, move |db| {
+                let mut payload = db.get_bot_detail_payload(&bot_id)?;
+                if let Some(obj) = payload.as_object_mut()
+                    && let Some(bot) = obj.remove("bot")
+                {
+                    let bot = with_effective_write_scope(db, bot);
+                    obj.insert(
+                        "effectiveWriteScope".to_string(),
+                        bot["effectiveWriteScope"].clone(),
+                    );
+                    obj.insert("bot".to_string(), bot);
+                }
+                Ok(payload)
+            })
+            .await;
             return Some(match res {
                 Ok(mut payload) => {
                     if let Some(obj) = payload.as_object_mut() {
@@ -4207,7 +4270,13 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let res = run_db(ctx.db, move |db| db.update_bot(&bot_id, &body)).await;
+            let res = run_db(ctx.db, move |db| {
+                Ok(with_effective_write_scope(
+                    db,
+                    db.update_bot(&bot_id, &body)?,
+                ))
+            })
+            .await;
             return Some(match res {
                 Ok(bot) => json_response_opts(
                     StatusCode::OK,
@@ -4219,7 +4288,10 @@ pub async fn handle(
             });
         }
         if *method == Method::DELETE {
-            let res = run_db(ctx.db, move |db| db.archive_bot(&bot_id)).await;
+            let res = run_db(ctx.db, move |db| {
+                Ok(with_effective_write_scope(db, db.archive_bot(&bot_id)?))
+            })
+            .await;
             return Some(match res {
                 Ok(bot) => json_response_opts(
                     StatusCode::OK,
@@ -5191,7 +5263,8 @@ async fn handle_bot_subroute(
             ));
         }
         let res = run_db(ctx.db, move |db| {
-            db.switch_bot_binding(&bot_id, &binding_id, expected_gen)
+            let bot = db.switch_bot_binding(&bot_id, &binding_id, expected_gen)?;
+            Ok(with_effective_write_scope(db, bot))
         })
         .await;
         return Some(match res {
