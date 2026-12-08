@@ -2379,11 +2379,14 @@ mod tests {
             effort: None,
             instructions: &instructions,
             handoff_context: None,
-            permission: ResolvedPermission::for_bot_turn(
-                ToolProfile::NoTools,
-                BotWriteMode::ReadOnly,
-                BotTurnContext::DeepDrillPass1,
-            ),
+            permission: crate::providers::resolve_bot_turn_permission(
+                crate::providers::BotTurnPermissionInput {
+                    profile: ToolProfile::NoTools,
+                    write_mode: BotWriteMode::ReadOnly,
+                    context: BotTurnContext::DeepDrillPass1,
+                },
+            )
+            .permission,
             isolation: IsolationScope::Bot,
             account_env: &account_env,
             routing: None,
