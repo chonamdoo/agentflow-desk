@@ -2878,7 +2878,7 @@ impl DeskDb {
     ) -> Result<Value, DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                Self::consume_bot_approval_on_tx(tx, &input, intent_spec.as_ref())
+                Self::consume_bot_approval_on_tx(tx, &input, intent_spec.as_ref(), false)
             })?
         })
     }
@@ -2887,6 +2887,7 @@ impl DeskDb {
         tx: &Connection,
         input: &ConsumeBotApprovalInput<'_>,
         intent_spec: Option<&RecordToolIntentInput<'_>>,
+        require_approved: bool,
     ) -> Result<Result<Value, DbError>, DbError> {
         if input
             .channel
@@ -3120,7 +3121,8 @@ impl DeskDb {
              SET status = 'consumed', approved_at = COALESCE(approved_at, ?1), consumed_at = ?1, approved_by = ?2 \
              WHERE approval_id = ?3 AND bot_id = ?4 AND run_id = ?5 AND action_id = ?6 \
              AND action_class = ?7 AND payload_sha256 = ?8 AND policy_epoch = ?9 \
-             AND status IN ('pending', 'approved') AND consumed_at IS NULL AND expires_at > ?1",
+             AND (status = 'approved' OR (?10 = 0 AND status = 'pending')) \
+                 AND consumed_at IS NULL AND expires_at > ?1",
             params![
                 now,
                 act_by,
@@ -3130,7 +3132,8 @@ impl DeskDb {
                 bound_action_id,
                 row_action_class,
                 bound_sha,
-                bound_epoch
+                bound_epoch,
+                i64::from(require_approved)
             ],
         )?;
         if changed != 1 {

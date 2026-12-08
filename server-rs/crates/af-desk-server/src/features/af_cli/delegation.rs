@@ -12,11 +12,10 @@ use af_desk_db::{
     CreateAfDelegationInput, DbError, DeskDb, UpdateAfDelegationStatusInput,
     is_terminal_af_delegation_status,
 };
-use af_protocol::AF_DELEGATION_REQUEST_ID_NAMESPACE;
+use af_protocol::af_delegation_request_id;
 use af_redact::redact_sensitive_text_untruncated;
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use uuid::Uuid;
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::af_cli::cli::{
@@ -68,6 +67,8 @@ pub struct AfDelegationApprovalBinding {
     pub actor: String,
     pub run_id: String,
     pub step_id: String,
+    pub payload_sha256: String,
+    pub policy_epoch: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -177,12 +178,6 @@ fn build_prefill_payload(params: &AfDelegationParams) -> Value {
 
 const DELEGATION_STEP_PREFIX: &str = "af_delegate_";
 
-const DELEGATION_REQUEST_ID_NAMESPACE: Uuid =
-    match Uuid::try_parse(AF_DELEGATION_REQUEST_ID_NAMESPACE) {
-        Ok(ns) => ns,
-        Err(_) => panic!("AF_DELEGATION_REQUEST_ID_NAMESPACE must be a UUID"),
-    };
-
 fn new_delegation_step_id() -> String {
     format!("{DELEGATION_STEP_PREFIX}{}", new_uuid())
 }
@@ -201,14 +196,6 @@ fn delegation_run_id(origin: &DelegationOrigin, step_id: &str) -> String {
         } => format!("room:{room_id}:{step_id}"),
         DelegationOrigin::Bot { bot_id, .. } => format!("bot:{bot_id}:{step_id}"),
     }
-}
-
-fn delegation_request_id(run_id: &str, step_id: &str) -> String {
-    Uuid::new_v5(
-        &DELEGATION_REQUEST_ID_NAMESPACE,
-        format!("{run_id}:{step_id}").as_bytes(),
-    )
-    .to_string()
 }
 
 fn delegation_core_origin(step_id: &str) -> String {
@@ -741,7 +728,7 @@ pub async fn start_af_delegation(
             (delegation_run_id(&params.origin, &step_id), step_id)
         }
     };
-    let request_id = delegation_request_id(&run_id, &step_id);
+    let request_id = af_delegation_request_id(&run_id, &step_id);
     let origin_str = delegation_core_origin(&step_id);
 
     let mut start_body = json!({
@@ -861,6 +848,8 @@ pub async fn start_af_delegation(
         .map(|binding| AfDelegationApprovalConsume {
             approval_id: binding.approval_id.clone(),
             actor: binding.actor.clone(),
+            payload_sha256: binding.payload_sha256.clone(),
+            policy_epoch: binding.policy_epoch,
         });
     let pending_record = match run_db(db, move |d| {
         d.submit_af_delegation(&create_input, &submit_json, approval.as_ref())
@@ -870,6 +859,7 @@ pub async fn start_af_delegation(
         Ok(rec) => rec,
         Err(err) => {
             let (fallback_reason_code, reason) = persist_failure_reason(&err);
+            sync_db_events_and_notify(db, realtime).await;
             return AfDelegationOutcome::FallbackPrefill {
                 fallback_reason_code,
                 reason,
@@ -913,6 +903,38 @@ fn persist_failure_reason(err: &DbError) -> (&'static str, String) {
             "delegation_persist_failed",
             format!("코딩 위임 기록 저장에 실패했습니다: {err}"),
         ),
+    }
+}
+
+async fn estop_block_code(db: &Arc<DeskDb>, recorded_epoch: Option<i64>) -> Option<&'static str> {
+    match run_db(db, |d| d.get_estop_state()).await {
+        Ok((estop_on, _, epoch_now)) => {
+            if estop_on || recorded_epoch.is_some_and(|epoch| epoch != epoch_now) {
+                Some("estop")
+            } else {
+                None
+            }
+        }
+        Err(_) => Some("estop_state_unavailable"),
+    }
+}
+
+async fn fail_delegation(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    upd: UpdateAfDelegationStatusInput,
+    outcome_code: &'static str,
+    reason: String,
+    taint: bool,
+    prefill: Value,
+) -> AfDelegationOutcome {
+    let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
+    sync_db_events_and_notify(db, realtime).await;
+    AfDelegationOutcome::FallbackPrefill {
+        fallback_reason_code: outcome_code,
+        reason,
+        tainted: taint,
+        prefill,
     }
 }
 
@@ -969,18 +991,32 @@ async fn submit_persisted_delegation(
     .await
     {
         Ok(state) => state,
+        Err(DbError::Conflict {
+            code: "af_delegation_not_pending",
+            ..
+        }) => {
+            return AfDelegationOutcome::FallbackPrefill {
+                fallback_reason_code: "af_delegation_not_pending",
+                reason: "이미 제출이 진행되었거나 끝난 위임이라 af start를 부르지 않았습니다."
+                    .to_string(),
+                tainted: taint,
+                prefill,
+            };
+        }
         Err(err) => {
             let reason =
                 format!("af start 시도 표지를 영속하지 못해 af start를 부르지 않았습니다: {err}");
             let upd = fail_pending("delegation_persist_failed", reason.clone());
-            let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
-            sync_db_events_and_notify(db, realtime).await;
-            return AfDelegationOutcome::FallbackPrefill {
-                fallback_reason_code: "delegation_persist_failed",
+            return fail_delegation(
+                db,
+                realtime,
+                upd,
+                "delegation_persist_failed",
                 reason,
-                tainted: taint,
+                taint,
                 prefill,
-            };
+            )
+            .await;
         }
     };
     let not_called = |code: &'static str| {
@@ -990,45 +1026,38 @@ async fn submit_persisted_delegation(
             code
         }
     };
+    let not_called_reason = |code: &'static str, what: &str| {
+        if code == "unknown" {
+            format!(
+                "앞선 시도가 af start를 이미 보냈을 수 있어 결과를 확정하지 못했습니다 ({what})."
+            )
+        } else {
+            format!("{what} af start를 부르지 않았습니다.")
+        }
+    };
+
+    if let Some(blocked) = estop_block_code(db, attempt.estop_epoch).await {
+        let code = not_called(blocked);
+        let reason = not_called_reason(code, "긴급 중지(E-STOP) 상태 또는 이력 때문에");
+        let upd = fail_pending(code, reason.clone());
+        return fail_delegation(db, realtime, upd, code, reason, taint, prefill).await;
+    }
 
     let Some(host_id) = desk_host_id(data_dir, &project_path, None).await else {
         let code = not_called("host_id_unavailable");
-        let reason =
-            "이 데스크톱의 호스트 id를 `af host id`로 얻지 못해 af start를 부르지 않았습니다."
-                .to_string();
+        let reason = not_called_reason(code, "이 데스크톱의 호스트 id를 `af host id`로 얻지 못해");
         let upd = fail_pending(code, reason.clone());
-        let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
-        sync_db_events_and_notify(db, realtime).await;
-        return AfDelegationOutcome::FallbackPrefill {
-            fallback_reason_code: code,
-            reason,
-            tainted: taint,
-            prefill,
-        };
+        return fail_delegation(db, realtime, upd, code, reason, taint, prefill).await;
     };
     let provider = start_provider_from_argv(&argv);
     let preset = resolve_delegation_autonomy_preset(db, &origin, taint).await;
     let argv = with_exec_args(with_host_arg(argv, &host_id), preset.exec_args(provider));
 
-    let estop_blocked = match run_db(db, |d| d.get_estop_state()).await {
-        Ok((estop_on, _, epoch_now)) => {
-            estop_on || attempt.estop_epoch.is_some_and(|epoch| epoch != epoch_now)
-        }
-        Err(_) => true,
-    };
-    if estop_blocked {
-        let code = not_called("estop");
-        let reason = "긴급 중지(E-STOP)가 걸렸다 풀렸거나 활성화되어 af start를 부르지 않았습니다."
-            .to_string();
+    if let Some(blocked) = estop_block_code(db, attempt.estop_epoch).await {
+        let code = not_called(blocked);
+        let reason = not_called_reason(code, "긴급 중지(E-STOP) 상태 또는 이력 때문에");
         let upd = fail_pending(code, reason.clone());
-        let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
-        sync_db_events_and_notify(db, realtime).await;
-        return AfDelegationOutcome::FallbackPrefill {
-            fallback_reason_code: code,
-            reason,
-            tainted: taint,
-            prefill,
-        };
+        return fail_delegation(db, realtime, upd, code, reason, taint, prefill).await;
     }
 
     let invoke_res = invoke_af_with_options(AfInvokeOptions {
@@ -1047,58 +1076,48 @@ async fn submit_persisted_delegation(
     let start_out = match invoke_res {
         Ok(out) if out.timed_out => {
             let reason = "af start 호출 시간이 초과되어 코딩 세션 프리필로 전환합니다.".to_string();
-            let upd = fail_pending("af_start_timeout", reason.clone());
-            let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
-            sync_db_events_and_notify(db, realtime).await;
-            return AfDelegationOutcome::FallbackPrefill {
-                fallback_reason_code: "af_start_timeout",
+            let upd = fail_pending("unknown", reason.clone());
+            return fail_delegation(
+                db,
+                realtime,
+                upd,
+                "af_start_timeout",
                 reason,
-                tainted: taint,
+                taint,
                 prefill,
-            };
+            )
+            .await;
         }
         Ok(out) if out.code != Some(0) => {
             let detail = extract_af_refusal_detail(&out.stdout, &out.stderr);
             let reason = format!("af 코딩 위임이 거절되어 코딩 세션 프리필로 전환합니다: {detail}");
             let declined_code = not_called("af_start_declined");
             let upd = fail_pending(declined_code, detail);
-            let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
-            sync_db_events_and_notify(db, realtime).await;
-            return AfDelegationOutcome::FallbackPrefill {
-                fallback_reason_code: declined_code,
-                reason,
-                tainted: taint,
-                prefill,
-            };
+            return fail_delegation(db, realtime, upd, declined_code, reason, taint, prefill).await;
         }
         Ok(out) => out,
         Err(err) => {
             let detail = redact_sensitive_text_untruncated(&err.message);
             let reason = format!("af 실행에 실패해 코딩 세션 프리필로 전환합니다: {detail}");
-            let upd = fail_pending(err.code, detail);
-            let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
-            sync_db_events_and_notify(db, realtime).await;
-            return AfDelegationOutcome::FallbackPrefill {
-                fallback_reason_code: err.code,
-                reason,
-                tainted: taint,
-                prefill,
-            };
+            let upd = fail_pending("unknown", detail);
+            return fail_delegation(db, realtime, upd, err.code, reason, taint, prefill).await;
         }
     };
 
     let Some(start_meta) = parse_af_start_output(&start_out.stdout) else {
         let reason =
             "af start 응답에서 실행 ID를 확인할 수 없어 코딩 세션 프리필로 전환합니다.".to_string();
-        let upd = fail_pending("af_run_id_missing", reason.clone());
-        let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
-        sync_db_events_and_notify(db, realtime).await;
-        return AfDelegationOutcome::FallbackPrefill {
-            fallback_reason_code: "af_run_id_missing",
+        let upd = fail_pending("unknown", reason.clone());
+        return fail_delegation(
+            db,
+            realtime,
+            upd,
+            "af_run_id_missing",
             reason,
-            tainted: taint,
+            taint,
             prefill,
-        };
+        )
+        .await;
     };
 
     let running_receipt = merge_origin_into_receipt(
@@ -1499,27 +1518,50 @@ async fn resubmit_pending_delegation(
     mut start_body: Value,
     shutdown_rx: Option<watch::Receiver<bool>>,
 ) {
-    let project = match db.get_project(&rec.repo_id) {
+    let mut shutdown_rx = shutdown_rx;
+    if wait_until_estop_clear(db, &mut shutdown_rx).await {
+        return;
+    }
+    let attempted_before = {
+        let id = rec.delegation_id.clone();
+        run_db(db, move |d| d.get_af_delegation_submit_state(&id))
+            .await
+            .map(|state| state.start_attempted)
+            .unwrap_or(true)
+    };
+    let early_failure = |code: &'static str| if attempted_before { "unknown" } else { code };
+    let repo_id = rec.repo_id.clone();
+    let project = match run_db(db, move |d| d.get_project(&repo_id)).await {
         Ok(p) if Path::new(&p.path).is_dir() => p,
         _ => {
-            let mut shutdown_rx = shutdown_rx;
-            if wait_until_estop_clear(db, &mut shutdown_rx).await {
-                return;
-            }
-            fail_unconfirmed_delegation(db, &rec, &origin, None, "project_path_unavailable").await;
+            fail_unconfirmed_delegation(
+                db,
+                &rec,
+                &origin,
+                None,
+                early_failure("project_path_unavailable"),
+            )
+            .await;
             return;
         }
     };
     if let Some(map) = start_body.as_object_mut() {
         map.insert(
             "requestId".to_string(),
-            Value::String(delegation_request_id(&rec.run_id, &rec.step_id)),
+            Value::String(rec.request_id.clone()),
         );
     }
     let argv = match build_af_op_argv("start", &start_body) {
         Ok(Some((argv, _))) => argv,
         _ => {
-            fail_unconfirmed_delegation(db, &rec, &origin, None, "af_start_unsupported").await;
+            fail_unconfirmed_delegation(
+                db,
+                &rec,
+                &origin,
+                None,
+                early_failure("af_start_unsupported"),
+            )
+            .await;
             return;
         }
     };
@@ -1609,6 +1651,8 @@ pub async fn poll_af_delegation_until_terminal(
                 return;
             }
             last_clock_tick = Instant::now();
+            unobservable_since = None;
+            consecutive_unobservable = 0;
             continue;
         }
 

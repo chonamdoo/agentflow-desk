@@ -2,6 +2,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::bot_approvals::{DeniedApproval, deny_bot_approval_on_tx};
 use crate::migrate::{DbError, DeskDb};
 use crate::types::BotMessagePhase;
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
@@ -54,6 +55,8 @@ pub struct CreateAfDelegationInput {
 pub struct AfDelegationApprovalConsume {
     pub approval_id: String,
     pub actor: String,
+    pub payload_sha256: String,
+    pub policy_epoch: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +74,11 @@ pub struct UpdateAfDelegationStatusInput {
     pub run_done_event_sha256: Option<String>,
     pub tamper_verdict_sha256: Option<String>,
     pub receipt_json: Option<Value>,
+}
+
+pub fn af_delegate_payload_sha256(repo_id: &str, raw_task: &str) -> String {
+    let tuple = json!([repo_id, raw_task, ""]);
+    sha256_lower_hex(tuple.to_string().as_bytes())
 }
 
 pub fn is_valid_af_delegation_status(status: &str) -> bool {
@@ -195,6 +203,14 @@ impl DeskDb {
         submit_json: &Value,
         approval: Option<&AfDelegationApprovalConsume>,
     ) -> Result<AfDelegationRecord, DbError> {
+        if input.request_id.trim()
+            != af_protocol::af_delegation_request_id(input.run_id.trim(), input.step_id.trim())
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_af_delegation_request_id",
+                message: "requestId must be the UUIDv5 of runId and stepId".to_string(),
+            });
+        }
         self.create_af_delegation_inner(input, Some(submit_json), approval)
     }
 
@@ -262,7 +278,27 @@ impl DeskDb {
                 }
                 let estop_epoch = estop_epoch_on_conn(tx)?;
                 if let Some(consume) = approval {
-                    let consumed = match DeskDb::consume_bot_approval_on_tx(
+                    let owner: Option<(String, String)> = tx
+                        .query_row(
+                            "SELECT bot_id, action_class FROM bot_approvals WHERE approval_id = ?1",
+                            [&consume.approval_id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    let Some((approval_bot, approval_class)) = owner else {
+                        return Err(DbError::NotFound {
+                            code: "approval_not_found",
+                            message: format!("Approval {} not found", consume.approval_id),
+                        });
+                    };
+                    if approval_bot != bot_id || approval_class != "af_delegate" {
+                        return Err(DbError::Conflict {
+                            code: "approval_not_bound_to_delegation",
+                            message: "Approval is not an af_delegate approval of this bot"
+                                .to_string(),
+                        });
+                    }
+                    match DeskDb::consume_bot_approval_on_tx(
                         tx,
                         &ConsumeBotApprovalInput {
                             bot_id,
@@ -270,55 +306,53 @@ impl DeskDb {
                             decision: "approve",
                             run_id: Some(run_id),
                             step_id: Some(step_id),
-                            expected_payload_sha256: None,
-                            expected_policy_epoch: None,
+                            expected_payload_sha256: Some(&consume.payload_sha256),
+                            expected_policy_epoch: Some(consume.policy_epoch),
                             channel: None,
                             actor: &consume.actor,
                         },
                         None,
+                        true,
                     ) {
-                        Ok(Ok(v)) => v,
+                        Ok(Ok(_)) => {}
                         Ok(Err(err)) => return Ok(Err(err)),
                         Err(DbError::Conflict {
-                            code: "approval_already_consumed_or_mismatched",
+                            code:
+                                code @ ("approval_already_consumed_or_mismatched"
+                                | "approval_epoch_mismatch"),
                             message,
                         }) => {
-                            let voided = tx.execute(
-                                "UPDATE bot_approvals SET status = 'denied', approved_by = ?2 \
-                                 WHERE approval_id = ?1 AND status IN ('pending', 'approved') \
-                                 AND (run_id != ?3 OR action_id != ?4)",
-                                params![consume.approval_id, consume.actor, run_id, step_id],
+                            let live: Option<(String, String)> = tx
+                                .query_row(
+                                    "SELECT run_id, action_id FROM bot_approvals \
+                                     WHERE approval_id = ?1 AND status = 'approved' \
+                                     AND consumed_at IS NULL AND expires_at > ?2",
+                                    params![consume.approval_id, now],
+                                    |r| Ok((r.get(0)?, r.get(1)?)),
+                                )
+                                .optional()?;
+                            let Some((approval_run, approval_step)) = live else {
+                                return Err(DbError::Conflict { code, message });
+                            };
+                            deny_bot_approval_on_tx(
+                                tx,
+                                &DeniedApproval {
+                                    approval_id: &consume.approval_id,
+                                    bot_id,
+                                    run_id: &approval_run,
+                                    action_id: &approval_step,
+                                    actor: &consume.actor,
+                                    reason: Some("delegation_binding_mismatch"),
+                                },
+                                now,
                             )?;
-                            if voided == 1 {
-                                append_event_on_conn(
-                                    tx,
-                                    None,
-                                    "bot.approval.denied",
-                                    &json!({
-                                        "approvalId": consume.approval_id,
-                                        "botId": bot_id,
-                                        "runId": run_id,
-                                        "reason": "delegation_binding_mismatch",
-                                    }),
-                                )?;
-                                return Ok(Err(DbError::Conflict {
-                                    code: "approval_binding_mismatch",
-                                    message: "Approval is bound to another run or step"
-                                        .to_string(),
-                                }));
-                            }
-                            return Err(DbError::Conflict {
-                                code: "approval_already_consumed_or_mismatched",
-                                message,
-                            });
+                            return Ok(Err(DbError::Conflict {
+                                code: "approval_binding_mismatch",
+                                message: "Approval is bound to another run, step, payload or policy epoch"
+                                    .to_string(),
+                            }));
                         }
                         Err(err) => return Err(err),
-                    };
-                    if consumed["actionClass"].as_str() != Some("af_delegate") {
-                        return Err(DbError::Conflict {
-                            code: "approval_action_class_mismatch",
-                            message: "Approval is not an af_delegate approval".to_string(),
-                        });
                     }
                 }
                 tx.execute(
@@ -459,7 +493,8 @@ impl DeskDb {
                          observed_at = ?3,
                          run_done_event_sha256 = ?4,
                          tamper_verdict_sha256 = ?5,
-                         receipt_json = ?6
+                         receipt_json = ?6,
+                         submit_json = CASE WHEN ?2 = 'PENDING' THEN submit_json ELSE NULL END
                      WHERE delegation_id = ?7
                        AND (status NOT IN ('DONE_VERIFIED', 'FAILED', 'CANCELLED')
                             OR (?8 != 0 AND status = 'FAILED'))",

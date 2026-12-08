@@ -9,7 +9,7 @@ pub use capabilities::{
     CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId, CapabilityState,
     CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
 };
-pub use delegation::AF_DELEGATION_REQUEST_ID_NAMESPACE;
+pub use delegation::{AF_DELEGATION_REQUEST_ID_NAMESPACE, af_delegation_request_id};
 pub use host_mode::{
     HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse, ParseHostModeError,
 };

@@ -34,8 +34,9 @@ const EPB: usize = 27;
 const HSB: usize = 28;
 const PEB: usize = 29;
 const TCHG: usize = 30;
+const AL: usize = 31;
 
-const N: usize = 31;
+const N: usize = 32;
 
 const AP_PENDING: i32 = 1;
 const AP_APPROVED: i32 = 2;
@@ -88,14 +89,14 @@ const ABT_FAILED: i32 = 2;
 const F_DEL: [&str; N] = [
     "ap", "bnd", "ac", "dl", "ph", "rid", "rs", "srv", "es", "epg", "hid", "afs", "afn", "rrun",
     "known", "bd", "rd", "tp", "ov", "oc", "rh", "ds", "frsn", "abt", "sa", "rtry", "esb", "epb",
-    "hsb", "peb", "tchg",
+    "hsb", "peb", "tchg", "al",
 ];
 
 type DState = [i32; N];
 
 const INIT_DEL: DState = [
     AP_PENDING, 0, 0, D_NONE, PH_CAS, 0, 0, 0, 0, 0, 0, AF_NONE, 0, 0, 0, 0, 0, TP_NONE, OV_NONE,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -152,8 +153,12 @@ fn invariants(s: &DState) -> Vec<&'static str> {
     {
         out.push("T1 변조가 있는데 완료됐거나 소유자 예외가 lockfile 규칙 밖이거나 두 번 소비됐다");
     }
-    if s[AC] > 1 || ((s[DL] != D_NONE || s[AFN] != 0) && !(s[AP] == AP_CONSUMED && s[BND] == 1)) {
-        out.push("A1 승인이 두 번 소비됐거나 소비·결속 없이 위임이 제출됐다");
+    if s[AC] > 1
+        || ((s[DL] != D_NONE || s[AFN] != 0)
+            && s[AL] == 0
+            && !(s[AP] == AP_CONSUMED && s[BND] == 1))
+    {
+        out.push("A1 승인이 두 번 소비됐거나, 정책이 Ask인데 소비·결속 없이 위임이 제출됐다");
     }
     if s[AFN] > 1 {
         out.push("S1 같은 (botRunId, stepId)에 af run이 둘 이상이다");
@@ -250,6 +255,17 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
         let mut t = *s;
         t[AP] = AP_VOID;
         push("E:사용자가 거절".to_string(), StepKind::Env, t, Tag::Plain);
+    }
+
+    if s[AL] == 0 && s[AP] == AP_PENDING && s[DL] == D_NONE && s[PH] == PH_CAS {
+        let mut t = *s;
+        t[AL] = 1;
+        push(
+            "E:정책 평가 결과가 Allow(승인 불필요)".to_string(),
+            StepKind::Env,
+            t,
+            Tag::Plain,
+        );
     }
 
     if s[ES] == 0 {
@@ -423,6 +439,7 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
         && s[ES] == 0
         && s[AP] == AP_APPROVED
         && s[BND] == 0
+        && s[AL] == 0
         && !c.skip_binding_check
         && !c.mismatch_unrecorded
         && !c.submit_without_approval
@@ -462,6 +479,19 @@ fn trans_del(s: &DState, c: &DelCfg) -> Vec<Step<DState>> {
                 Tag::Plain,
             );
         }
+    }
+
+    if up && s[PH] == PH_CAS && s[DL] == D_NONE && s[ES] == 0 && s[AL] == 1 {
+        let mut t = *s;
+        t[DL] = D_PENDING;
+        t[RID] = if c.no_request_id_persist { 0 } else { 1 };
+        t[PH] = PH_START;
+        push(
+            "P:정책 Allow → 승인 없이 위임 행 + request-id 영속".to_string(),
+            StepKind::Prog,
+            t,
+            Tag::Plain,
+        );
     }
 
     if up && s[PH] == PH_PERSIST && s[DL] == D_NONE && s[ES] == 0 {

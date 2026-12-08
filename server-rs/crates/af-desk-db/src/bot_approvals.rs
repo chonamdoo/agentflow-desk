@@ -249,6 +249,64 @@ fn row_to_card_json(row: ApprovalJoinRow) -> (Value, bool, bool) {
     (card, is_actionable, is_resume_run)
 }
 
+pub(crate) struct DeniedApproval<'a> {
+    pub approval_id: &'a str,
+    pub bot_id: &'a str,
+    pub run_id: &'a str,
+    pub action_id: &'a str,
+    pub actor: &'a str,
+    pub reason: Option<&'a str>,
+}
+
+pub(crate) fn deny_bot_approval_on_tx(
+    tx: &Connection,
+    denied: &DeniedApproval<'_>,
+    now: i64,
+) -> Result<(), DbError> {
+    let aid = denied.approval_id;
+    let eff_actor = denied.actor;
+    let updated = tx.execute(
+        "UPDATE bot_approvals SET status = 'denied', approved_by = ?2 \
+         WHERE approval_id = ?1 AND status IN ('pending', 'approved') AND consumed_at IS NULL",
+        params![aid, eff_actor],
+    )?;
+    if updated != 1 {
+        return Err(DbError::Conflict {
+            code: "approval_already_consumed",
+            message: format!("Approval {aid} is no longer deniable"),
+        });
+    }
+    let _ = tx.execute(
+        "UPDATE outbound_send_approvals SET status = 'rejected' \
+         WHERE approval_id = ?1 AND status = 'pending'",
+        [aid],
+    );
+    let _ = tx.execute(
+        "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?2 \
+         WHERE approval_id = ?1 AND status = 'waiting'",
+        params![aid, now],
+    );
+    let _ = tx.execute(
+        "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ?2, finished_at = ?2 \
+         WHERE run_id = ?1 AND state IN ('WAITING_APPROVAL', 'NEEDS_YOU')",
+        params![denied.run_id, now],
+    );
+    append_event_on_conn(
+        tx,
+        None,
+        "bot.approval.denied",
+        &json!({
+            "approvalId": aid,
+            "botId": denied.bot_id,
+            "runId": denied.run_id,
+            "actionId": denied.action_id,
+            "actor": eff_actor,
+            "reason": denied.reason.map(str::trim).filter(|s| !s.is_empty()),
+        }),
+    )?;
+    Ok(())
+}
+
 impl DeskDb {
     pub fn list_bot_approval_cards(
         &self,
@@ -620,51 +678,21 @@ impl DeskDb {
                 if (rec.status != "pending" && !deniable_approved) || rec.consumed_at.is_some() {
                     return Err(DbError::Conflict {
                         code: "approval_already_consumed",
-                        message: format!(
-                            "Approval {aid} cannot be denied (status={})",
-                            rec.status
-                        ),
+                        message: format!("Approval {aid} cannot be denied (status={})", rec.status),
                     });
                 }
 
-                let updated = tx.execute(
-                    "UPDATE bot_approvals SET status = 'denied', approved_by = ?2 \
-                     WHERE approval_id = ?1 AND status IN ('pending', 'approved') AND consumed_at IS NULL",
-                    params![aid, eff_actor],
-                )?;
-                if updated != 1 {
-                    return Err(DbError::Conflict {
-                        code: "approval_already_consumed",
-                        message: format!("Approval {aid} is no longer deniable"),
-                    });
-                }
-                let _ = tx.execute(
-                    "UPDATE outbound_send_approvals SET status = 'rejected' \
-                     WHERE approval_id = ?1 AND status = 'pending'",
-                    [aid],
-                );
-                let _ = tx.execute(
-                    "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?2 \
-                     WHERE approval_id = ?1 AND status = 'waiting'",
-                    params![aid, now],
-                );
-                let _ = tx.execute(
-                    "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ?2, finished_at = ?2 \
-                     WHERE run_id = ?1 AND state IN ('WAITING_APPROVAL', 'NEEDS_YOU')",
-                    params![rec.run_id, now],
-                );
-                append_event_on_conn(
+                deny_bot_approval_on_tx(
                     tx,
-                    None,
-                    "bot.approval.denied",
-                    &json!({
-                        "approvalId": aid,
-                        "botId": rec.bot_id,
-                        "runId": rec.run_id,
-                        "actionId": rec.action_id,
-                        "actor": eff_actor,
-                        "reason": input.reason.map(str::trim).filter(|s| !s.is_empty()),
-                    }),
+                    &DeniedApproval {
+                        approval_id: aid,
+                        bot_id: &rec.bot_id,
+                        run_id: &rec.run_id,
+                        action_id: &rec.action_id,
+                        actor: eff_actor,
+                        reason: input.reason,
+                    },
+                    now,
                 )?;
                 Ok(json!({
                     "ok": true,

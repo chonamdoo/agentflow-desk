@@ -18,6 +18,44 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+macro_rules! approved_delegation_body {
+    ($fx:expr, $bot:expr, $body:expr) => {{
+        let mut body: Value = $body;
+        let step_id = format!("step-{}", uuid::Uuid::new_v4());
+        let run_id = format!("run-{}", uuid::Uuid::new_v4());
+        let repo_id = body["projectId"].as_str().expect("projectId").to_string();
+        let task = body["task"].as_str().expect("task").to_string();
+        let (st, created) = $fx
+            .request(
+                Method::POST,
+                &format!("/api/bots/{}/approvals", $bot),
+                json!({
+                    "runId": run_id,
+                    "stepId": step_id,
+                    "actionClass": "af_delegate",
+                    "repoId": repo_id,
+                    "task": task,
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        let approval_id = created["approvalId"].as_str().expect("approvalId").to_string();
+        let (st, approved) = $fx
+            .request(
+                Method::POST,
+                &format!("/api/bots/{}/approvals/{approval_id}/approve", $bot),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{approved}");
+        body["approvalId"] = json!(approval_id);
+        body["runId"] = json!(run_id);
+        body["stepId"] = json!(step_id);
+        body["policyEpoch"] = created["policyEpoch"].clone();
+        body
+    }};
+}
+
 const TOKEN: &str = "room-runner-e2e-token-0123456789abcdef";
 const TIMEOUT: Duration = Duration::from_secs(8);
 type TestSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -2771,12 +2809,16 @@ esac
         .request(
             Method::POST,
             "/api/bots/rooms/room-1ae/delegate-af",
-            json!({
-                "projectId": "proj-1ae",
-                "botId": "bot-1ae-active",
-                "task": "Confirmed tainted delegation",
-                "ownerConfirmed": true
-            }),
+            approved_delegation_body!(
+                fixture,
+                "bot-1ae-active",
+                json!({
+                    "projectId": "proj-1ae",
+                    "botId": "bot-1ae-active",
+                    "task": "Confirmed tainted delegation",
+                    "ownerConfirmed": true
+                })
+            ),
         )
         .await;
     assert_eq!(st_confirmed, StatusCode::OK, "{confirmed_ok}");

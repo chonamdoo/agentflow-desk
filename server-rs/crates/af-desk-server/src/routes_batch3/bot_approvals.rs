@@ -99,6 +99,26 @@ async fn handle_bot_scoped_list(bot_id: String, ctx: &Batch3Context<'_>) -> Resp
     }
 }
 
+pub(super) fn af_delegate_payload_override(
+    action_class: &str,
+    body: &Value,
+) -> Result<Option<String>, &'static str> {
+    if action_class != "af_delegate" {
+        return Ok(None);
+    }
+    let text = |key: &str| {
+        body.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    };
+    match (text("repoId"), text("task")) {
+        (Some(repo_id), Some(task)) => {
+            Ok(Some(af_desk_db::af_delegate_payload_sha256(repo_id, task)))
+        }
+        _ => Err("af_delegate approvals require repoId and task"),
+    }
+}
+
 async fn handle_bot_scoped_create(
     bot_id: String,
     ctx: &Batch3Context<'_>,
@@ -135,10 +155,14 @@ async fn handle_bot_scoped_create(
         .get("channel")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    let explicit_sha = body
-        .get("payloadSha256")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
+    let explicit_sha = match af_delegate_payload_override(&action_class, &body) {
+        Ok(Some(sha)) => Some(sha),
+        Ok(None) => body
+            .get("payloadSha256")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        Err(msg) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_request", msg),
+    };
     let reversible = body
         .get("reversible")
         .and_then(Value::as_bool)

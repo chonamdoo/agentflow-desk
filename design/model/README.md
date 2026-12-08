@@ -265,12 +265,12 @@ diff /tmp/dm.txt design/model/delegation_output.txt && echo SAME
 
 | 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
 |---|---|---|---|---|---|
-| 16 | 승인 CAS 소비·위임 행·request-id 영속(한 트랜잭션) → start-attempted 표지 영속 → estop 켬 이력(CAS 뒤 estop이 켜졌는지)·호스트 id 확인 → `af start`(성공·거절·시간 초과) → RUNNING 기록 → 폴링 → 조건 → 영수증 봉인, 서버 죽음·재기동, 소유자 예외 CAS, 사용자 취소와 abort 실패, `af` run 실패 | 5,480 | 21,686 | V1 V2 T1 A1 S1 P1 P2 E1 E2 E3 E4 H1 R1 R2 L1 O1 O2 (설계 반례 0, 순환 0) | 23 / 23 |
+| 16 | 정책 평가(Ask는 승인 CAS 소비, Allow는 승인 없이) → 위임 행·request-id 영속(한 트랜잭션) → start-attempted 표지 영속 → estop 켬 이력(CAS 뒤 estop이 켜졌는지)·호스트 id 확인 → `af start`(성공·거절·시간 초과) → RUNNING 기록 → 폴링 → 조건 → 영수증 봉인, 서버 죽음·재기동, 소유자 예외 CAS, 사용자 취소와 abort 실패, `af` run 실패 | 32,624 | 145,400 | V1 V2 T1 A1 S1 P1 P2 E1 E2 E3 E4 H1 R1 R2 L1 O1 O2 (설계 반례 0, 순환 0) | 23 / 23 |
 
 성질(변이 없이도 설계가 지켜야 하는 것):
 - V1 완료면 `af` run이 `done`이고 조건 1(board·summary)·조건 2(`run.done` 줄)가 참이다(`C:1363-1365`). V2 완료면 `run.done` 줄 해시가 영수증에 있다(`C:1365`은 `run.done` 줄 원문 추출, `C:1368`은 `runDoneEventSha256`). 조건 3(변조 판정)은 V1에 넣지 않고 T1이 따로 본다.
 - T1 변조가 있으면 완료가 아니다. 예외는 lockfile 규칙에 한해, `GRANTED`인 예외를 CAS로 정확히 한 번 소비해야 통한다(`C:1366`).
-- A1 승인은 한 번만 소비되고, 소비는 이 위임의 `run_id`·`step_id`·`payloadSha256`·`policyEpoch`에 결속되며, 위임 행이나 `af` run이 있으면 결속된 소비가 먼저 있었다(`C:1362`).
+- A1 승인은 한 번만 소비되고, 소비는 이 위임의 `run_id`·`step_id`·`payloadSha256`(`SHA-256(JSON.stringify([repoId, rawTask, ""]))`)·`policyEpoch`에 결속되며, 정책이 Ask일 때 위임 행이나 `af` run이 있으면 결속된 소비가 먼저 있었다(`C:1362`). 정책이 Allow(상태 `al`)이면 승인 없이 제출하고 승인은 건드리지 않는다. 사람이 누르는 카드 확정은 Allow로 본다(2026-12-08 사람 결정 D2).
 - S1 같은 `(botRunId, stepId)`의 `af` run은 하나다. P1 `af start` 전에 request-id가 영속돼 있다(`C:1362`). P2 `af start` 전에 Desk가 start-attempted 표지를 영속해 둔다. 실패 사유를 "`af start`를 부르지 않았다"로 쓸지는 `af` 쪽 상태가 아니라 이 표지(재기동 때 이미 있었는지)만으로 정한다.
 - E1 estop이 켜진 채 `af start`가 나가지 않는다. E3 승인 소비 뒤 estop이 한 번이라도 켜졌던(포화 없는 1비트 이력) 위임이 `af start`를 내지 않는다. E4 estop 중에는 위임 폴링·종결이 일어나지 않는다(`C:1377`). E2 `LIVE → ABORTED` 전이는 사람의 걸음(사람의 `af abort`, 사용자 취소)만 만든다. estop이 어떤 경로로든 `af`를 중단시키면 위반이다.
 - H1 호스트 id 없이 `af start`가 나가지 않는다(`C:1362`).
@@ -286,17 +286,14 @@ L1의 공정성 가정(명시): (1) 서버는 결국 살아 있고 estop은 결�
 
 **WP-11 의무(모델이 요구하는 구현 조건).**
 1. 승인 CAS 소비, 위임 행 생성, request-id 영속은 **한 SQLite 트랜잭션**이다. 계약은 둘을 떼라고 하지 않는다(`C:1361`은 CAS를 단일 트랜잭션에서, `C:1362`는 request-id 영속을 먼저). 둘을 따로 커밋하면 크래시 뒤 "승인은 소진됐고 위임은 없는" 상태가 생긴다(변이 `separate_cas_and_persist`의 L1). 끄면 실패하는 시험: 승인 CAS 직후에 서버를 죽여 재기동했을 때 위임 행이 있거나 승인이 아직 `approved`여야 한다.
-2. CAS는 `run_id`·`step_id`(저장된 `action_id`)·`payloadSha256`·`policyEpoch`에 결속하고 호출자가 `None`을 넘겨도 행의 값으로 대체해 건너뛰지 않는다(`write_bots.rs:3060-3063`). 위임 제출이 CAS를 실제로 부른다.
+2. CAS는 `run_id`·`step_id`(저장된 `action_id`)·`payloadSha256`·`policyEpoch`에 결속하고 호출자가 `None`을 넘겨도 행의 값으로 대체해 건너뛰지 않는다. 위임 제출은 네 값을 모두 명시해 CAS를 부른다(D1). 승인 생성(`af_delegate`)도 같은 세 쌍 해시를 저장한다. 세 위임 경로(봇 `delegate-af`·룸 `delegate-af`·카드 확정)는 정책을 평가하고, Ask는 `approvalId`·`runId`·`stepId`·`policyEpoch` 없이는 `af` 호출 0번으로 `approval_required`로 거절하며 Allow는 승인 없이 제출한다(D2). 결속이 맞지 않은 `af_delegate` 승인은 정규 거절(`deny_bot_approval_on_tx`)로 기록하고 다른 분류의 승인은 건드리지 않는다. `pending` 승인은 소비하지 않는다.
 3. `af start` 직전에 estop 깃발을 재확인한다(E1). `af start` 직전에 `estop_epoch`도 승인 소비 때의 값과 비교한다(E3). 사람 승인(2026-12-08), 계약 반영은 WP-10.
 4. `af start` 직전에 start-attempted 표지를 별도 영속 단계로 먼저 쓴다(P2). 호스트 id 부재·estop·거절로 끝낼 때 "부르지 않았다"는 사유는 재기동 때 표지가 이미 있지 않았을 때만 쓰고, 있었으면 `unknown`을 쓴다(O2). 호스트 id를 얻지 못하면 `af start`를 부르지 않는다(H1). 끄면 실패하는 시험: 표지를 `af start` 뒤에 쓰게 하면 "`af start` 뒤 죽고 재기동한 사례"에서 가짜 `af`에 run이 있는데 사유가 "부르지 않음"으로 남는다.
 5. 폴러와 부팅 재개는 estop 중에 멈춘다(E4).
 
 **WP-13 의무.** `af_delegations`의 `DONE_VERIFIED`와 `bot_deliverables`(`type = 'af_run'`) 봉인은 한 트랜잭션이다(R2). 모델은 둘을 한 걸음으로 본다.
 
-**현재 코드와 다른 점(설계 선행, 코드 미반영).**
-- request-id는 `new_uuid()`이고(결정적 UUIDv5가 계약), 재기동 뒤 `PENDING` 행은 `interrupted_before_af_start_confirmed`로 실패 처리한다(같은 request-id 재제출이 설계).
-- 위임 제출은 승인 CAS(`consume_bot_approval_cas`)를 부르지 않는다.
-- estop은 `start_af_delegation` 진입에서 한 번만 읽는다. 영속 뒤 재확인이 없고 폴러·부팅 재개는 estop을 읽지 않는다.
+**현재 코드와 다른 점.** request-id 결정적 UUIDv5, 승인 CAS·위임 행·request-id 한 트랜잭션, estop 깃발·epoch 재확인(호스트 id 조회 전과 `af start` 직전), start-attempted 표지, 폴러·부팅 재개의 estop 대기는 WP-11에서 구현됐다.
 - `NEEDS_YOU`는 코드에서 `af` 쪽 `waiting_on`이고, 모델에서는 소유자 예외 대기다.
 - 폴링 기한 실패와 `af_delegations.rs:86-100`의 조정 경로는 모델에 없다. 이 경로를 쓰는 서버 코드는 없다.
 - 조건 1·2·3, 영수증 8필드, `tamper_verdict_sha256`, `af_run` 봉인은 구현되지 않았다. `af start`의 시간 초과·거절·`af_run_id_missing`·`PolledAfRunStatus::Failed`는 코드가 실패로 끝내지만 사유 문구와 orphan 기록은 모델(O1, O2)과 다를 수 있다.
