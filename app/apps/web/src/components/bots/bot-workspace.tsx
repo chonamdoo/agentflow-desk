@@ -115,8 +115,12 @@ import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
 import type { RoutineScheduleMode, WorkflowDefinitionRecordWeb } from "./bot-templates-api";
 import { fetchWorkBoardSnapshot } from "./bot-templates-api";
 import {
-  type BotChatMessageRow,
   type BotEffectiveWriteScopeView,
+  describeWriteScope,
+  WRITE_SCOPE_ROW_LABEL,
+} from "./bot-write-scope";
+import {
+  type BotChatMessageRow,
   type BotGenUiBlockRow,
   type BotRoomMessageRow,
   type BotRunSummaryRow,
@@ -588,26 +592,6 @@ const BOT_WRITE_MODES: ReadonlyArray<{
     description: "연결된 프로젝트나 전용 작업 폴더 안에서 파일을 만들고 수정합니다.",
   },
 ];
-
-const WRITE_SCOPE_NOTICE_REPO_TREE =
-  "프로젝트 저장소에 연결된 봇은 1:1 대화에서 읽기 전용으로 동작합니다. 저장소를 바꾸려면 코딩 작업으로 맡기세요.";
-const WRITE_SCOPE_NOTICE_UNAVAILABLE =
-  "이 프로바이더는 읽기 전용 실행을 지원하지 않아 이 봇의 1:1 대화를 시작할 수 없습니다. Claude나 Codex를 고르세요.";
-const WRITE_SCOPE_NOTICE_WORKSPACE_UNVERIFIED =
-  "작업 폴더를 확인하지 못해 이 봇의 1:1 대화는 읽기 전용으로 동작합니다.";
-const WRITE_SCOPE_NOTICE_UNRECOGNIZED =
-  "이 앱이 알아보지 못하는 권한 값이라 읽기 전용으로 표시합니다. 앱을 최신 버전으로 업데이트하세요.";
-
-function writeScopeNotice(view: BotEffectiveWriteScopeView | undefined): string | null {
-  if (!view) return null;
-  if (view.kind === "unrecognized") return WRITE_SCOPE_NOTICE_UNRECOGNIZED;
-  const direct = view.scope.direct;
-  if (direct.mode === "unavailable") return WRITE_SCOPE_NOTICE_UNAVAILABLE;
-  if (direct.mode === "workspace_write") return null;
-  if (direct.reason === "repo_tree") return WRITE_SCOPE_NOTICE_REPO_TREE;
-  if (direct.reason === "workspace_unverified") return WRITE_SCOPE_NOTICE_WORKSPACE_UNVERIFIED;
-  return null;
-}
 
 const COMPUTER_STATE_META: Record<
   BotRosterItem["computerState"],
@@ -1380,7 +1364,7 @@ export function BotWorkspace({
         : (optimisticWriteModeByBotId[activeBot.botId] ?? activeBot.writeMode)) ?? "read_only")
     : "read_only";
 
-  const writeScopeNoticeText = writeScopeNotice(activeBot?.effectiveWriteScope);
+  const writeScopeLine = describeWriteScope(activeBot?.effectiveWriteScope);
 
   const handleSelectWriteMode = useCallback(
     (botId: string, writeMode: BotWriteMode) => {
@@ -4726,6 +4710,7 @@ export function BotWorkspace({
                           data-testid={`bot-write-mode-${option.mode}`}
                           disabled={estopActive || bootHold}
                           aria-pressed={active}
+                          aria-describedby="bot-write-scope-status"
                           onClick={() => handleSelectWriteMode(activeBot.botId, option.mode)}
                           className={`rounded-[7px] px-2 py-1.5 text-center text-[11px] font-semibold transition-colors ${
                             active
@@ -4741,15 +4726,32 @@ export function BotWorkspace({
                   <p className="text-[10.5px] leading-[1.4] text-muted-foreground">
                     {BOT_WRITE_MODES.find((item) => item.mode === activeBotWriteMode)?.description}
                   </p>
-                  {writeScopeNoticeText ? (
-                    <p
-                      data-testid="bot-write-scope-notice"
-                      role="status"
-                      className="text-[10.5px] leading-[1.4] text-foreground"
-                    >
-                      {writeScopeNoticeText}
-                    </p>
-                  ) : null}
+                  <div
+                    id="bot-write-scope-status"
+                    data-testid="bot-write-scope-status"
+                    role="status"
+                    className="flex flex-col"
+                  >
+                    {writeScopeLine ? (
+                      <div
+                        data-testid="bot-write-scope-effective"
+                        className="flex items-baseline justify-between gap-2 text-[11px]"
+                      >
+                        <span className="text-muted-foreground">{WRITE_SCOPE_ROW_LABEL}</span>
+                        <span className="font-semibold text-foreground">
+                          {writeScopeLine.label}
+                        </span>
+                      </div>
+                    ) : null}
+                    {writeScopeLine?.notice ? (
+                      <p
+                        data-testid="bot-write-scope-notice"
+                        className="mt-1 text-[10.5px] leading-[1.4] text-foreground"
+                      >
+                        {writeScopeLine.notice}
+                      </p>
+                    ) : null}
+                  </div>
                 </div>
 
                 <div className={`${AF_SURFACE_WELL} flex flex-col gap-2.5 p-3`}>

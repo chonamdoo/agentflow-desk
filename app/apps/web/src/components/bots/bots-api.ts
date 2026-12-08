@@ -30,6 +30,7 @@ import type {
   RoomOwnerCard,
   WorkspaceLinkItem,
 } from "./bot-workspace";
+import { readEffectiveWriteScope } from "./bot-write-scope";
 
 export type { RoomActionKind, RoomReplyTarget };
 
@@ -149,10 +150,6 @@ export interface BotsStatusPayload {
 }
 
 export type BotWriteMode = "read_only" | "workspace_write";
-
-export type BotEffectiveWriteScopeView =
-  | { readonly kind: "known"; readonly scope: BotEffectiveWriteScope }
-  | { readonly kind: "unrecognized" };
 
 export interface BotApiSummaryRow {
   readonly botId: string;
@@ -386,31 +383,6 @@ export function normalizeBotWriteMode(value: unknown): BotWriteMode {
   return value === "workspace_write" ? "workspace_write" : "read_only";
 }
 
-const WRITE_SCOPE_REASONS: ReadonlySet<unknown> = new Set([
-  "as_configured",
-  "repo_tree",
-  "workspace_unverified",
-]);
-
-export function readEffectiveWriteScope(value: unknown): BotEffectiveWriteScopeView | undefined {
-  if (value === undefined) return undefined;
-  const direct = (value as { direct?: unknown } | null)?.direct as
-    | { mode?: unknown; reason?: unknown; blockedBy?: unknown }
-    | null
-    | undefined;
-  const known =
-    typeof direct === "object" &&
-    direct !== null &&
-    (direct.mode === "workspace_write" ||
-      (direct.mode === "read_only" && WRITE_SCOPE_REASONS.has(direct.reason)) ||
-      (direct.mode === "unavailable" &&
-        WRITE_SCOPE_REASONS.has(direct.reason) &&
-        typeof direct.blockedBy === "string"));
-  return known
-    ? { kind: "known", scope: value as BotEffectiveWriteScope }
-    : { kind: "unrecognized" };
-}
-
 function mapBotStateToStatus(state: string): BotRosterItem["status"] {
   if (state === "paused" || state === "archived" || state === "estopped") {
     return "paused";
@@ -445,7 +417,10 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
     status: mapBotStateToStatus(row.state),
     autonomyLevel: clampAutonomyLevel(row.autonomyLevel),
     writeMode: normalizeBotWriteMode(row.writeMode),
-    effectiveWriteScope: readEffectiveWriteScope(row.effectiveWriteScope),
+    effectiveWriteScope: readEffectiveWriteScope(
+      row.effectiveWriteScope,
+      normalizeBotWriteMode(row.writeMode),
+    ),
     soulSha256: row.soulSha256 ?? "",
     modelLabel: "default",
     harnessLabel: `tier-${row.execTier}`,
@@ -480,7 +455,8 @@ export function mergeBotDetailIntoRosterItem(
         ? normalizeBotWriteMode(bot.writeMode)
         : (base.writeMode ?? "read_only"),
     effectiveWriteScope:
-      readEffectiveWriteScope(bot.effectiveWriteScope) ?? base.effectiveWriteScope,
+      readEffectiveWriteScope(bot.effectiveWriteScope, normalizeBotWriteMode(bot.writeMode)) ??
+      base.effectiveWriteScope,
     soulSha256: bot.soulSha256 ?? base.soulSha256,
     modelLabel:
       detail.providerBinding?.model ?? detail.providerPreference?.model ?? base.modelLabel,
