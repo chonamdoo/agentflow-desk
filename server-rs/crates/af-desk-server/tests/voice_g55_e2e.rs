@@ -787,3 +787,31 @@ async fn g55_macos_native_say_and_afconvert_smoke() {
     );
     f.shutdown().await;
 }
+
+#[tokio::test]
+async fn g55_default_voice_env_without_test_override_serves_local_status() {
+    let f = VoiceFixture::start("default-env").await;
+    let (st, status) = f.json_req(Method::GET, "/api/voice/local", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let expected_os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        x => x,
+    };
+    let expected_arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        x => x,
+    };
+    assert_eq!(
+        status["platform"],
+        json!(format!("{expected_os}-{expected_arch}"))
+    );
+    assert!(
+        status["models"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "default voice env must still expose pinned Whisper model catalog: {status}"
+    );
+    f.shutdown().await;
+}
