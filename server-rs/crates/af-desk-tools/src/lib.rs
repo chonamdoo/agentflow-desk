@@ -5,6 +5,7 @@ pub mod eval_golden;
 pub mod feature_map;
 pub mod journey;
 pub mod release_audit_gate;
+pub mod run_outcomes;
 pub mod security_audit_validate;
 pub mod settings_effect_gate;
 pub mod size_speed_gate;

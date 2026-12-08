@@ -104,7 +104,7 @@ G1·G2가 덮지 못해 이 계획이 맡는 틈:
 
 ### WP-1 봇 쓰기 범위 계약(`af-protocol`)
 
-- **범위.** `server-rs/crates/af-protocol/src/bots.rs`(새 파일)에 타입 넷을 둔다. `BotWriteMode`(`read_only`, `workspace_write`), `BotWriteScopeMode`(`read_only`, `workspace_write`, `unavailable`), `BotWriteScopeReason`(`as_configured`, `repo_tree`, `workspace_unverified`), `BotEffectiveWriteScope { direct: BotDirectWriteScope { mode, reason, blocked_by: Option<CapabilityId> } }`. 전송 이름은 camelCase다(`effectiveWriteScope`, `blockedBy`). `ts_contracts.rs:210-225`의 등록에 네 타입을 `bots.ts`로 올리고 생성 파일을 커밋한다. `af-protocol`의 기존 직렬화 시험 옆에 왕복 시험을 둔다.
+- **범위.** `server-rs/crates/af-protocol/src/bots.rs`(새 파일)에 타입 셋을 둔다. `BotWriteScopeReason`(`as_configured`, `repo_tree`, `workspace_unverified`), `mode`로 구분하는 열거형 `BotDirectWriteScope`(`read_only { reason }`, `workspace_write`, `unavailable { reason, blockedBy: string }`), `BotEffectiveWriteScope { direct }`. 유효한 상태만 표현되고 TS에서는 판별 유니온이 된다(선례 `CapabilityState`). 필드 이름은 컨테이너 수준 camelCase(`rename_all_fields`)로 정한다. `blockedBy`는 전송 형식만 기능 id 문자열이고(`capabilities.rs:119`와 같은 열린 id 규칙, `CONTRACTS.md` §28) 서버는 `CapabilityId`를 받는 생성 함수 `BotDirectWriteScope::unavailable`로만 만든다. 설정값 열거형은 이 조각에서 공유 타입으로 옮기지 않는다(서버 `providers/mod.rs:780`, GPUI `bots_pane.rs:266`, Web `bots-api.ts:150`이 각자 선언한 그대로 둔다, 안 (가)의 범위). `ts_contracts.rs`의 등록에 세 타입을 `bots.ts`로 올리고 생성 파일을 커밋한다. 왕복 시험과 불변식(`unavailable`은 `blockedBy` 필수, `read_only`는 `reason` 필수) 시험을 둔다.
 - **넣지 않는 것.** `BotSummary` 전체를 옮기지 않는다. 새 필드의 타입만 공유한다.
 - **대안 비교.**
 
@@ -117,7 +117,7 @@ G1·G2가 덮지 못해 이 계획이 맡는 틈:
 - **계약·ADR.** `CONTRACTS.md` 변경 없음. ADR-0029 G2를 따른다.
 - **분류.** Class A. G2 관문의 일부다(`A29:94`). 삭제 조건 없음.
 - **모델 의무.** 없다. 타입 선언이다.
-- **수락 명령.** 표의 `gen-ts-contracts --check`, `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-protocol`, `cargo run --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- contract-parity-gate --repo-root .`.
+- **수락 명령.** 표의 `gen-ts-contracts --check`, `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-protocol`, `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools`(생성 파일 목록을 고정한 시험 포함), `cargo run --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- contract-parity-gate --repo-root .`.
 - **끄면 실패.** Rust 타입의 값 하나의 이름을 바꾸고 생성 파일을 그대로 두면 `--check`가 실패한다(G2의 변이 증명, `A29:114`). 생성 파일을 손으로 고쳐도 같다.
 - **화면.** GPUI, Web, iOS, Android 모두 변화 없음. 이 조각은 서버 응답을 바꾸지 않는다.
 
@@ -129,9 +129,9 @@ G1·G2가 덮지 못해 이 계획이 맡는 틈:
   1. `DS/providers/mod.rs`에 `resolve_bot_turn_permission(BotTurnPermissionInput) -> BotTurnPermission`을 둔다. 입력은 `{ profile, write_mode, context }`, 출력은 `{ permission, write_scope }`다. 안에서 기존 `for_bot_turn`의 표(`:852-908`)를 그대로 부른다. `for_bot_turn`은 모듈 밖에서 부를 수 없게 내린다.
   2. 운영 호출처 여덟(N1)과 시험 호출(`DS/bot_chat_runner.rs:8508,10007`, `DS/providers/claude.rs:2382`, 통합 시험 셋, 노트 §1.9의 F4)을 새 입구로 옮긴다.
   3. 프로바이더 지원 검사를 묶는다. `ensure_provider_supports_bot_turn(provider, &BotTurnPermission)`이 기존 `ensure_provider_supports_permission`(`:141-151`)을 부른다. 지금은 결과가 같다.
-  4. `DS/routes_batch3/bots_platform.rs`에 봇 JSON에 `effectiveWriteScope`를 더하는 함수 하나를 두고, 봇을 돌려주는 응답(목록 `:3664`, 상세, 생성, 수정)이 모두 거친다. 값은 `context = Direct`로 1번을 부른 결과에 3번의 판정을 얹은 것이다. 직렬화는 WP-1의 타입으로 한다. `af-desk-db`는 고치지 않는다.
-  5. `DP/src/bots.rs`의 `BotSummary`와 `BotDetail`에 `effective_write_scope: Option<af_protocol::bots::BotEffectiveWriteScope>`를 더한다.
-- **이 시점에 필드가 내는 값.** Claude·Codex 봇은 `read_only` 또는 `workspace_write`, 사유 `as_configured`. AGY 봇은 `workspace_write`이거나, 읽기 전용 설정이면 `unavailable`과 `blockedBy: "providers.agy_read_only"`다. 뒤쪽은 오늘도 실제로 거절되는 조합이다(N2).
+  4. `DS/routes_batch3/bots_platform.rs`에 봇 JSON에 `effectiveWriteScope`를 더하는 함수 하나를 두고, 봇을 돌려주는 응답(목록 `:3664`, 상세, 생성, 수정)이 모두 거친다. 값은 1:1 메시지 관문이 쓰는 것과 같은 맥락(봇의 기본 본문, `bot_turn_context_for_direct_body(bot, null)`)으로 1번을 부른 결과에 3번의 판정을 얹은 것이다. 직렬화는 WP-1의 타입으로 한다. `af-desk-db`는 고치지 않는다.
+  5. `DP/src/bots.rs`의 `BotSummary`와 `BotDetail`에 `effective_write_scope`를 더한다. 타입은 클라이언트 쪽 감싸기 열거형 `Known(af_protocol::bots::BotEffectiveWriteScope)`/`Unrecognized(serde_json::Value)`의 `Option`이다. `#[serde(default, deserialize_with = …)]`로 관대하게 읽는다: 필드가 없으면(옛 서버) `None`, 아는 모양이면 `Known`, 모르는 `mode`·`reason`이나 모양이 틀린 값이면 원문을 담은 `Unrecognized`다. 그냥 `Option`으로 두면 봇 하나의 모르는 값이 목록 전체 디코딩을 실패시킨다(`DP/src/bots.rs:1686-1690`). 시험: 모르는 `mode`인 봇과 모르는 `reason`만 가진 봇이 섞인 목록이 디코딩되고 두 봇만 `Unrecognized`다. 관대한 읽기를 끄면 실패한다. 서버 응답은 `BotDirectWriteScope::unavailable`로 만든다(4번).
+- **이 시점에 필드가 내는 값.** Claude·Codex 봇은 `read_only`(사유 `as_configured`) 또는 `workspace_write`. AGY 봇은 `workspace_write`이거나, 읽기 전용 설정이면 `unavailable`(사유 `as_configured`, `blockedBy: "providers.agy_read_only"`)다. 뒤쪽은 오늘도 실제로 거절되는 조합이다(N2).
 - **`direct`만 두는 이유.** 세션 `@봇`과 그룹 룸의 유효 권한은 그 턴의 맥락과 cwd에 달려 있어 봇 단위 값으로 낼 수 없다. 파일 경로는 싣지 않는다.
 - **계약·ADR.** 계약 변경 없음. 응답에 키 하나가 는다.
 - **분류.** Class A. 삭제 조건 없음.
@@ -159,9 +159,9 @@ cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift -- --s
 - **범위.**
   1. `bot_summary_to_view`를 `GP/src/main.rs:11727`에서 `bots_pane.rs`의 `BotListItemView::from_summary`로 옮긴다. 시험 파일 둘의 복사본(`GP/tests/composer_real_server_journey.rs:494`, `bot_genui_skills_g66_g67_real_server.rs:269`)을 지우고 옮긴 함수를 부르게 한다.
   2. `BotListItemView`(`bots_pane.rs:1091-1104`)에 `effective_write_scope`를 싣는다.
-  3. `render_write_mode_card`(`:14795`)는 선택 칸을 설정값으로 그리고, 그 아래에 "지금 적용되는 권한"을 새 필드로 그린다. `mode`가 설정과 다르거나 `unavailable`일 때 안내 줄 `bots-write-scope-notice`를 낸다. 문구는 상수다. 초안 둘: `repo_tree`+`read_only`는 "프로젝트 저장소에 연결된 봇은 1:1 대화에서 읽기 전용으로 동작합니다. 저장소를 바꾸려면 코딩 작업으로 맡기세요." `unavailable`은 "이 프로바이더는 읽기 전용 실행을 지원하지 않아 이 봇의 1:1 대화를 시작할 수 없습니다. Claude나 Codex를 고르세요."
+  3. `render_write_mode_card`(`:14795`)는 선택 칸을 설정값으로 그리고, 그 아래에 "지금 적용되는 권한"을 새 필드로 그린다. `mode`가 설정과 다르거나 `unavailable`일 때 안내 줄 `bots-write-scope-notice`를 낸다. `Unrecognized`는 기존 설정값 정규화(`bots_pane.rs:271-276`, Web `bots-api.ts:379-381`)와 WP-4처럼 읽기 전용으로 보고 안내 줄을 낸다. 필드가 없으면(`None`, 옛 서버) 안내 줄을 내지 않는다. 문구는 상수다. 초안 둘: `repo_tree`+`read_only`는 "프로젝트 저장소에 연결된 봇은 1:1 대화에서 읽기 전용으로 동작합니다. 저장소를 바꾸려면 코딩 작업으로 맡기세요." `unavailable`은 "이 프로바이더는 읽기 전용 실행을 지원하지 않아 이 봇의 1:1 대화를 시작할 수 없습니다. Claude나 Codex를 고르세요."
   4. "작업 폴더 수정"의 설명(`:296` 일대)을 "전용 작업 폴더 안에서 파일을 만들고 수정합니다. 프로젝트 저장소 안에서는 읽기 전용입니다."로 바꾼다. 이 문장은 WP-6 전에는 앞 절반만 참이므로, **이 문구 변경만은 WP-6의 PR에 넣는다.**
-  5. 진단 줄(`:15341`)에 `effectiveWriteScope`의 원문 값을 더한다.
+  5. 진단 줄(`:15341`)에 `effectiveWriteScope`의 원문 값을 더한다. `Unrecognized`면 담아 둔 원문을 그대로 보인다.
   6. 갤러리에 상태 둘을 더한다. 저장소 강등과 `unavailable`이다. 봇 화면의 갤러리 픽스처(`GP/src/gallery/fixtures/bots_chat.rs`)가 권한 카드까지 그리는지는 `[미확인]`이고, 그리지 않으면 권한 카드가 보이는 상태를 등록부에 더한다.
 - **분류.** Class A 변경의 표시 쪽. 삭제 조건 없음. 갤러리 자체는 Class B다(ADR-0026 §3).
 - **모델 의무.** 없다.
@@ -287,27 +287,28 @@ sh tools/gallery-gate.sh
 
 | 입력 파일 | 어디서 얻는가 | 내는 것 |
 |---|---|---|
-| `af status --all --board`, run별 `--summary`, run별 `--watch --events`의 출력 | 사람이 `af` 읽기 동사로 저장 | ADR-0033 §4.1의 분류 여섯과 지표 다섯(`A33:115-126,151-158`). 바꾸지 않는다 |
+| `af status --all --board`(`--board`), run별 `af status --project <id> --run <run> --summary`(`--summary <project>/<run>=<파일>`), run별 `--watch --events`(`--events <project>/<run>=<파일>`, 1,000건을 넘으면 같은 키로 이어 받은 쪽을 순서대로 반복, 첫 쪽이 1이 아닌 `--after-seq <n>`에서 시작하면 `--after-seq <project>/<run>=<n>`), run별 `af cost --run <run>`(`--cost <project>/<run>=<파일>`) | 사람이 `af` 읽기 동사로 저장 | ADR-0033 §4.1의 분류 여섯과 지표. 입력 모양은 af 원본(`af-board/1`, `af-events/1`, `af status --summary`의 `{"summary":{…}}`, `af-cost/1`)을 그대로 읽는다 |
 | 사용량 CSV | 사람이 `GET /api/usage/export.csv`의 응답을 저장(N19) | 아래 문맥 효율 지표 |
 
   문맥 효율 지표. 단위는 CSV의 `threadId` 하나다.
 
 | 지표 | 정의(CSV 열) |
 |---|---|
-| 턴당 입력 토큰 | `inputTokens + cacheReadTokens + cacheWriteTokens`의 중앙값과 90분위 |
+| 턴당 입력 토큰 | `inputTokens + cacheReadTokens + cacheWriteTokens`의 중앙값과 90분위 (백분위는 정렬한 값의 nearest-rank, 순위는 올림(`n×p/100`)이라 짝수 개의 중앙값은 아래쪽 값이다) |
 | 캐시 적중 비율 | `cacheReadTokens`의 합 ÷ 위 세 열의 합 |
 | 컴팩션 횟수 | `turnKind`가 `compaction`인 줄의 수(기본값은 `normal`, `DB/write_usage.rs:484-485`) |
-| 문맥 급감 횟수 | 같은 `threadId`의 이웃한 두 줄에서 `lastContextTokens`가 35% 넘게 줄어든 횟수. 기준은 ADR-0022가 CLI 자동 컴팩션을 알아채는 데 쓰는 값이다(`docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md:122`) |
-| 프리픽스 교체 횟수 | 이웃한 두 줄에서 `prefixSha256`이 바뀐 횟수 |
+| 문맥 급감 횟수 | 같은 `threadId`의 이웃한 두 줄에서 직전 값이 10,000 이상이고 현재 값이 0보다 크며 현재 값이 직전의 65% 이하인 횟수. ADR-0022가 CLI 자동 컴팩션을 알아채는 감지기(`af-desk-server/src/work_items.rs`의 `detect_context_token_drop`, `AUTO_COMPACT_MIN_PREV_TOKENS`, `AUTO_COMPACT_DROP_PERCENT_CEILING`)와 같은 규칙이다. `lastContextTokens`가 0인 줄은 미측정(`DB/write_usage.rs:487`)이라 건너뛰고 직전 값을 덮어쓰지 않는다 |
+| 프리픽스 교체 횟수 | 이웃한 두 줄에서 `prefixSha256`이 바뀐 횟수 둘 다 비어 있지 않은 이웃 값만 비교하고 빈 값은 건너뛴다 |
 | 문맥 정점 | `peakContextTokens`의 최댓값 |
-| 유휴 뒤 캐시 재기록 | `idleGapMs`가 있는 줄에서, 유휴 간격 구간별 `cacheWriteTokens`의 합. 캐시가 식은 뒤 다시 쓰는 비용을 본다(§11의 4번이 이 값을 쓴다) |
+| 유휴 뒤 캐시 재기록 | `idleGapMs`가 있는 줄에서, 유휴 간격 구간별 `cacheWriteTokens`의 합. 캐시가 식은 뒤 다시 쓰는 비용을 본다(§11의 4번이 이 값을 쓴다) 구간은 `<5m`, `5m-<1h`, `>=1h`이고 경계는 아래 구간에 넣지 않는다(5분은 둘째 구간, 1시간은 셋째 구간) |
 
   재시드를 직접 세는 열은 CSV에 없다(`turnKind`의 값은 코드에서 `normal`과 `compaction` 둘만 찾았다). 그래서 "재시드 횟수"를 따로 내지 않고 문맥 급감 횟수와 프리픽스 교체 횟수로 대신 본다. 사용량 CSV에는 run id가 없다. H2 (가)라 결합 키를 더하지 않으므로(`A33:441-444`) 문맥 지표는 run별이 아니라 스레드별 표로 따로 낸다.
+- **입력 모양과 사람 중단 비율(사람 결정, 2026-12-08).** 이벤트는 `af-events/1`(`schema`, `name`, `attributes["agent_flow.seq"]`, `attributes["agent_flow.run_id"]`)만 읽고 원장은 읽지 않는다. 세 입력(이벤트, `summary.run`, `af cost`의 `run`·`runs[]`·`calls[].run`)의 run id가 키의 run과 다르면 입력 불완전이다. 이 출력에는 `run.aborted`의 `cause`·`via`, `run.blocked.reason`, `attempt.reserved.cause`가 없다. `run.aborted`의 `actor.kind`는 실제로 `controller`만 나오므로(af `lifecycle.rs:4186`, `scope.rs:3455`) 사람 중단과 보류 중단을 가를 수 없다. 그래서 사람 중단 비율은 내지 않고 보고서에 `사람 중단 비율: - (af-events/1에 중단 원인 없음)`로 적는다(측정 불가). 중단은 모두 분류 3이고 나누지 않는다. 다시 여는 조건: `af-events/1`에 중단 원인 `cause` enum이 생기면 다시 연다. `run.blocked.reason`과 `attempt.reserved.cause` 분포도 내지 않는다. Desk 밖 워커 비율은 `af cost --run`의 `calls[].kind`가 전부 `host`인 run의 비율이고, 비용 파일이 없거나 `calls[]`가 비어 있는 끝 상태 run은 0이 아니라 `-`로 두고 분모에서 뺀다. 규칙 위반 잔존은 `summary.observed[]`에 `fail`인 게이트가 하나라도 있는 경우다(스택별 최신 verify를 펼친 배열이라 마지막 원소만 보지 않는다). `prs[].merged`가 참인데 `desired`가 `done`이 아닌 run(`aborted` 포함)은 끝 상태 분류보다 먼저 분류 1에 두고 따로 센다. 이벤트의 첫 `seq`는 1(또는 `--after-seq`의 다음 값)이어야 하고 쪽 사이에 빈틈이 없어야 하며, 이벤트가 0줄이거나 `desired`가 `done`인데 `run.done`이 없으면 입력 불완전이다.
 - **계약·ADR.** 계약 변경 없음. H3 (가): 서버 DB에 표나 열을 더하지 않는다(`A33:446-449`). 사용량 CSV의 열 이름에 기대므로, 머리줄이 기대와 다르면 그 표를 "입력 불완전"으로 내고 종료 코드를 0이 아니게 한다.
 - **분류.** Class B. 런타임에 연결되지 않아 `AFDESK_B_OFF=1` 분기는 필요 없다(`A33:145`). **삭제 조건**: `af`가 끝 상태 분포를 읽기 동사로 직접 내면 run 쪽을 지운다. 사용량 화면이나 라우트가 같은 문맥 지표를 직접 내면 문맥 쪽을 지운다.
 - **모델 의무.** 없다(`A33:149`).
 - **수락 명령.** `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --test run_outcomes_cli`. 합성 입력의 보고서를 기대 파일과 바이트로 비교한다. Stage 10이 `af-desk-tools` 전체 시험을 이미 돌리므로 이 시험은 CI에서 돈다(노트 §3.1).
-- **끄면 실패.** `A33:477`의 여섯(분류 순서, `cause` 기본값, `intent_pending` 검사, seq 연속 검사, `requests[]` 분리, `prs[]` 읽기)에 넷을 더한다: 캐시 비율의 분모에서 `cacheWriteTokens`를 빼면 기대값이 달라지는 사례, 급감 기준을 끄면 급감 0이 되는 사례, 스레드를 섞어 이웃을 잡으면 급감이 늘어나는 사례, 머리줄이 다른 CSV를 통과시키면 실패하는 사례. 그리고 "관찰 게이트가 전부 `pass`인데 `desired`가 `done`이 아닌 run은 완료로 세지 않는다"(이전 판 §9의 1a).
+- **끄면 실패.** `A33:477`의 여섯(분류 순서, `intent_pending` 검사, seq 연속 검사, `requests[]` 분리, `prs[]` 읽기)과 다음을 더한다: 규칙 위반(4)과 미검증 병합(5)의 순서, 규칙 위반의 "하나라도 fail", `merged`이면서 `aborted`인 run, 첫 `seq`가 1이 아닌 입력, 쪽 경계의 `seq` 빈틈, 빈 이벤트 파일, `run.done` 없는 끝 상태 run, 입력 파일의 run id가 키의 run과 다른 경우(이벤트 `agent_flow.run_id`, `summary.run`, `af-cost/1`의 `run`과 `runs[]`), `--since`로 낸 다중 run 비용 파일에서 키의 run만 고르는 경우, `calls[]`가 비었거나 `kind`가 없는 비용 파일(빈 것은 `-`, 깨진 것은 입력 불완전), `seq`와 `--after-seq`의 `u64` 한계, 급감 기준 65%의 경계(정확히 35% 감소는 세고 그보다 조금 덜 줄면 세지 않음)와 직전이 정확히 10,000인 경계와 9,999, 0 토큰 줄(직전 값을 덮어쓰지 않음), 캐시 비율의 분모에서 `cacheWriteTokens`를 빼는 경우, 스레드를 섞어 이웃을 잡는 경우, 머리줄이 다른 CSV를 통과시키는 경우. 그리고 "관찰 게이트가 전부 `pass`인데 `desired`가 `done`이 아닌 run은 완료로 세지 않는다"(이전 판 §9의 1a).
 - **표본 관문.** 끝난 run 30건 또는 14일 가운데 늦은 쪽을 채우기 전에는 어떤 차단·승격의 근거로도 쓰지 않는다(`A33:483-487`). 문맥 지표의 기준값은 WP-15가 정한 절차로 사람이 정한다.
 - **화면.** 없음.
 

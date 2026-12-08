@@ -26,6 +26,29 @@ where
     Ok(Some(Option::<T>::deserialize(deserializer)?))
 }
 
+/// Direct-chat write scope of a bot, decoded leniently so one unknown value never fails a bot list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum EffectiveWriteScopeView {
+    Known(af_protocol::bots::BotEffectiveWriteScope),
+    Unrecognized(Value),
+}
+
+fn deserialize_effective_write_scope<'de, D>(
+    deserializer: D,
+) -> Result<Option<EffectiveWriteScopeView>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(Some(
+        match af_protocol::bots::BotEffectiveWriteScope::deserialize(&value) {
+            Ok(known) => EffectiveWriteScopeView::Known(known),
+            Err(_) => EffectiveWriteScopeView::Unrecognized(value),
+        },
+    ))
+}
+
 /// Global Bot Workspace runtime status from `GET /api/bots/status` and `POST /api/bots/estop`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,6 +134,12 @@ pub struct BotSummary {
     pub subagent_config: Option<BotSubagentConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions_md: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_effective_write_scope",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub effective_write_scope: Option<EffectiveWriteScopeView>,
 }
 
 fn default_subagent_mode() -> String {
@@ -990,6 +1019,12 @@ pub struct BotDetail {
     pub usage_summary: Option<BotUsageSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_config: Option<BotSubagentConfig>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_effective_write_scope",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub effective_write_scope: Option<EffectiveWriteScopeView>,
 }
 
 /// Authentication mechanism for a bot integration returned by `GET /api/bots/:id/integrations`.
@@ -3665,5 +3700,77 @@ mod tests {
         assert!(tone_res.ok);
         assert_eq!(tone_res.tone.file_name, "voice.md");
         assert_eq!(tone_res.tone.bytes, 32);
+    }
+
+    #[test]
+    fn bots_list_decodes_known_unknown_and_missing_write_scope() {
+        use af_protocol::bots::{BotDirectWriteScope, BotEffectiveWriteScope, BotWriteScopeReason};
+        let envelope: BotsListEnvelope = serde_json::from_value(serde_json::json!({
+            "bots": [
+                {
+                    "botId": "known",
+                    "effectiveWriteScope": {
+                        "direct": { "mode": "read_only", "reason": "as_configured" }
+                    }
+                },
+                {
+                    "botId": "unknown-mode",
+                    "effectiveWriteScope": { "direct": { "mode": "sandboxed" } }
+                },
+                {
+                    "botId": "unknown-reason",
+                    "effectiveWriteScope": {
+                        "direct": { "mode": "read_only", "reason": "policy_hold" }
+                    }
+                },
+                { "botId": "missing" },
+                { "botId": "null-scope", "effectiveWriteScope": null }
+            ]
+        }))
+        .expect("list with unknown scopes still decodes");
+        let by_id = |id: &str| {
+            envelope
+                .bots
+                .iter()
+                .find(|b| b.bot_id == id)
+                .unwrap_or_else(|| panic!("{id} missing"))
+        };
+        assert_eq!(
+            by_id("known").effective_write_scope,
+            Some(EffectiveWriteScopeView::Known(BotEffectiveWriteScope {
+                direct: BotDirectWriteScope::ReadOnly {
+                    reason: BotWriteScopeReason::AsConfigured
+                }
+            }))
+        );
+        assert_eq!(
+            by_id("unknown-mode").effective_write_scope,
+            Some(EffectiveWriteScopeView::Unrecognized(
+                serde_json::json!({ "direct": { "mode": "sandboxed" } })
+            ))
+        );
+        assert_eq!(
+            by_id("unknown-reason").effective_write_scope,
+            Some(EffectiveWriteScopeView::Unrecognized(serde_json::json!({
+                "direct": { "mode": "read_only", "reason": "policy_hold" }
+            })))
+        );
+        assert_eq!(by_id("missing").effective_write_scope, None);
+        assert_eq!(
+            by_id("null-scope").effective_write_scope,
+            Some(EffectiveWriteScopeView::Unrecognized(Value::Null))
+        );
+
+        let detail: BotDetail = serde_json::from_value(serde_json::json!({
+            "bot": { "botId": "d" },
+            "effectiveWriteScope": { "direct": { "mode": "workspace_write" } }
+        }))
+        .expect("detail decodes");
+        assert_eq!(
+            detail.effective_write_scope,
+            Some(EffectiveWriteScopeView::Known(BotEffectiveWriteScope {
+                direct: BotDirectWriteScope::WorkspaceWrite
+            }))
+        );
     }
 }

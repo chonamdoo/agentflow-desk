@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::{AF_DELEGATION_STATUS_DONE_VERIFIED, DeskDb};
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::providers::{BotTurnContext, BotWriteMode, ResolvedPermission};
+use af_desk_server::providers::{BotTurnContext, BotWriteMode};
 use af_desk_server::routes_batch3::bots_platform::{
     backfill_default_bot_skills_on_boot, ensure_default_skills_for_bot, is_codebase_gardener_bot,
 };
@@ -375,8 +375,14 @@ fn codebase_gardener_routine_turn_always_resolves_read_only_permission() {
         ToolProfile::WriteWorker,
     ] {
         for write_mode in [BotWriteMode::ReadOnly, BotWriteMode::WorkspaceWrite] {
-            let perm =
-                ResolvedPermission::for_bot_turn(profile, write_mode, BotTurnContext::Routine);
+            let perm = af_desk_server::providers::resolve_bot_turn_permission(
+                af_desk_server::providers::BotTurnPermissionInput {
+                    profile,
+                    write_mode,
+                    context: BotTurnContext::Routine,
+                },
+            )
+            .permission;
             assert_eq!(perm.policy(), TurnPermissionPolicy::ReadOnly);
             assert!(!perm.is_workspace_writable());
             let expected_profile = match profile {
@@ -387,11 +393,14 @@ fn codebase_gardener_routine_turn_always_resolves_read_only_permission() {
         }
     }
 
-    let direct_ro = ResolvedPermission::for_bot_turn(
-        ToolProfile::ReadOnlyExplorer,
-        BotWriteMode::ReadOnly,
-        BotTurnContext::Direct,
-    );
+    let direct_ro = af_desk_server::providers::resolve_bot_turn_permission(
+        af_desk_server::providers::BotTurnPermissionInput {
+            profile: ToolProfile::ReadOnlyExplorer,
+            write_mode: BotWriteMode::ReadOnly,
+            context: BotTurnContext::Direct,
+        },
+    )
+    .permission;
     assert_eq!(direct_ro.policy(), TurnPermissionPolicy::ReadOnly);
     assert!(!direct_ro.is_workspace_writable());
 }

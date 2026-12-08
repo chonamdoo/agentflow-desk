@@ -103,6 +103,7 @@ fun SchedulesScreen(
     var showCreateSheet by remember { mutableStateOf(false) }
     var editingRoutine by remember { mutableStateOf<BotRoutineSummary?>(null) }
     var pendingDelete by remember { mutableStateOf<BotRoutineSummary?>(null) }
+    var pendingRun by remember { mutableStateOf<BotRoutineSummary?>(null) }
 
     ScreenList(modifier = modifier.testTag("schedules-screen")) {
         item(key = "back", contentType = "header") {
@@ -329,7 +330,7 @@ fun SchedulesScreen(
                     isBusy = isBusy,
                     onOpenBot = { onOpenBot(routine.botId) },
                     onToggle = { onToggleRoutinePaused(routine.botId, routine.routineId, !routine.paused) },
-                    onRunNow = { onRunRoutineNow(routine.botId, routine.routineId) },
+                    onRunNow = { pendingRun = routine },
                     onEdit = { editingRoutine = routine },
                     onDelete = { pendingDelete = routine },
                 )
@@ -389,6 +390,95 @@ fun SchedulesScreen(
             },
         )
     }
+
+    pendingRun?.let { target ->
+        RoutinePreRunNoticeDialog(
+            routine = target,
+            onConfirm = {
+                onRunRoutineNow(target.botId, target.routineId)
+                pendingRun = null
+            },
+            onDismiss = { pendingRun = null },
+        )
+    }
+}
+
+@Composable
+fun RoutinePreRunNoticeDialog(
+    routine: BotRoutineSummary,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val scheduleText = routine.scheduleSummary?.takeIf { it.isNotBlank() }
+        ?: routine.cron?.takeIf { it.isNotBlank() }?.let { "일정 · $it" }
+        ?: "수동 실행"
+    val promptPreview = routine.promptMd?.trim()?.takeIf { it.isNotBlank() }?.let { raw ->
+        if (raw.length > 140) raw.take(140) + "…" else raw
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.testTag("routine-prerun-notice-dialog"),
+        containerColor = tokens.s2,
+        titleContentColor = tokens.fg,
+        textContentColor = tokens.fg2,
+        title = { Text("예약 스케줄 지금 실행") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val targetHeader = if (routine.botName.isNotBlank()) {
+                    "${routine.botName} · ${routine.title}"
+                } else {
+                    routine.title
+                }
+                Text(
+                    text = targetHeader,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = tokens.fg,
+                )
+                Text(
+                    text = scheduleText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.fg3,
+                )
+                NoticeBox(
+                    title = "실행 전 안내",
+                    body = buildString {
+                        append("데스크톱 호스트에서 즉시 1회 실행되며 기존 정기 예약 일정은 그대로 유지됩니다.")
+                        if (routine.deepDrill) {
+                            append(" 딥 드릴이 켜져 있어 1단계 전문가 재작성 뒤 2단계 심층 분석을 실행합니다.")
+                        }
+                        if (routine.paused) {
+                            append(" 현재 일시 멈춤 상태지만 1회 즉시 실행은 진행됩니다.")
+                        }
+                    },
+                    tone = if (routine.deepDrill || routine.paused) NoticeTone.WARN else NoticeTone.INFO,
+                )
+                if (promptPreview != null) {
+                    Text(
+                        text = promptPreview,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg3,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onConfirm,
+                modifier = Modifier.testTag("routine-prerun-confirm"),
+            ) {
+                Text("지금 실행", color = tokens.fg)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("routine-prerun-cancel"),
+            ) {
+                Text("취소", color = tokens.fg2)
+            }
+        },
+    )
 }
 
 @Composable

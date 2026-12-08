@@ -300,9 +300,10 @@ pub fn resolve_selected_model<'a>(
     model_id: Option<&str>,
 ) -> Option<&'a PickerModelOption> {
     if let Some(target) = model_id.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(matched) = provider.models.iter().find(|opt| {
-            opt.id == target || opt.resolved_id.as_deref() == Some(target)
-        })
+        && let Some(matched) = provider
+            .models
+            .iter()
+            .find(|opt| opt.id == target || opt.resolved_id.as_deref() == Some(target))
     {
         return Some(matched);
     }
@@ -356,7 +357,9 @@ pub fn normalize_selection(
             .or_else(|| providers.first())?
     };
     let model_opt = resolve_selected_model(provider, selection.model.as_deref());
-    let model = model_opt.map(|m| m.id.clone()).or_else(|| selection.model.clone());
+    let model = model_opt
+        .map(|m| m.id.clone())
+        .or_else(|| selection.model.clone());
     let effort = if show_effort {
         clamp_effort_for_model(provider, model.as_deref(), selection.effort.as_deref())
     } else {
@@ -378,7 +381,8 @@ pub fn format_picker_trigger_label(
         if let Some(first_provider) = providers.first() {
             if let Some(default_model) = resolve_selected_model(first_provider, None) {
                 return if show_effort
-                    && let Some(effort) = clamp_effort_for_model(first_provider, Some(&default_model.id), None)
+                    && let Some(effort) =
+                        clamp_effort_for_model(first_provider, Some(&default_model.id), None)
                 {
                     format!("{} · {}", default_model.label, effort_label_ko(&effort))
                 } else {
@@ -408,7 +412,8 @@ pub fn format_picker_trigger_label(
         .or_else(|| sel.model.as_deref().filter(|s| !s.trim().is_empty()))
         .unwrap_or(&provider.display_name);
     if show_effort
-        && let Some(effort) = clamp_effort_for_model(provider, sel.model.as_deref(), sel.effort.as_deref())
+        && let Some(effort) =
+            clamp_effort_for_model(provider, sel.model.as_deref(), sel.effort.as_deref())
     {
         return format!("{model_label} · {}", effort_label_ko(&effort));
     }
@@ -458,7 +463,8 @@ pub fn render_model_picker_trigger(
                 rgb(palette.fg2)
             })
             .when(!disabled, |d| {
-                d.cursor_pointer().on_click(move |ev, win, app| on_click(ev, win, app))
+                d.cursor_pointer()
+                    .on_click(move |ev, win, app| on_click(ev, win, app))
             })
             .child(
                 canvas(
@@ -474,7 +480,12 @@ pub fn render_model_picker_trigger(
             )
             .child(
                 div()
-                    .max_w(px(210.0))
+                    .max_w(px(space::S8U
+                        + space::S8U
+                        + space::S8U
+                        + space::S8U
+                        + space::S4U
+                        + space::S0_5U))
                     .truncate()
                     .child(label),
             )
@@ -486,8 +497,10 @@ pub fn render_model_picker_trigger(
     )
 }
 
-pub type ModelTabSwitchHandler = Arc<dyn Fn(String, &mut gpui::Window, &mut gpui::App) + Send + Sync>;
-pub type ModelSelectHandler = Arc<dyn Fn(ModelSelection, &mut gpui::Window, &mut gpui::App) + Send + Sync>;
+pub type ModelTabSwitchHandler =
+    Arc<dyn Fn(String, &mut gpui::Window, &mut gpui::App) + Send + Sync>;
+pub type ModelSelectHandler =
+    Arc<dyn Fn(ModelSelection, &mut gpui::Window, &mut gpui::App) + Send + Sync>;
 pub type ModelPickerCloseHandler = Arc<dyn Fn(&mut gpui::Window, &mut gpui::App) + Send + Sync>;
 
 fn resolve_active_popover_provider<'a>(
@@ -524,6 +537,49 @@ fn should_render_popover_header(
     provider_count > 1 || (has_refresh && has_active_provider)
 }
 
+fn provider_needs_auth(provider_id: &str, auth_needed_providers: Option<&HashSet<String>>) -> bool {
+    auth_needed_providers
+        .is_some_and(|set| set.iter().any(|id| id.eq_ignore_ascii_case(provider_id)))
+}
+
+fn render_provider_connect_shortcut(
+    id_prefix: &'static str,
+    elem_ix: usize,
+    provider_id: String,
+    label: &'static str,
+    palette: &'static ThemePalette,
+    on_close: ModelPickerCloseHandler,
+    on_connect: ModelTabSwitchHandler,
+) -> AnyElement {
+    div()
+        .id((id_prefix, elem_ix))
+        .px(px(space::S2_5U))
+        .py(px(space::S1U))
+        .rounded(px(radius::SM))
+        .flex()
+        .items_center()
+        .gap(px(space::S1U))
+        .bg(rgb(palette.s2))
+        .hover(|s| s.bg(rgb(palette.s3)))
+        .border_1()
+        .border_color(palette.tint_border(palette.needs))
+        .text_size(px(type_scale::XS2))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(palette.fg))
+        .cursor_pointer()
+        .on_click(move |_, win, app| {
+            on_close(win, app);
+            on_connect(provider_id.clone(), win, app);
+        })
+        .child(icon_svg(
+            IconName::Link,
+            type_scale::XS2,
+            Hsla::from(rgb(palette.needs)),
+        ))
+        .child(label)
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_model_picker_popover(
     id_prefix: &'static str,
@@ -539,6 +595,40 @@ pub fn render_model_picker_popover(
     on_close: ModelPickerCloseHandler,
     on_refresh: Option<ModelTabSwitchHandler>,
 ) -> AnyElement {
+    render_model_picker_popover_with_connect(
+        id_prefix,
+        providers,
+        selection,
+        active_tab_provider,
+        lock_provider_for_session,
+        show_effort,
+        palette,
+        trigger_bounds,
+        on_switch_tab,
+        on_select,
+        on_close,
+        on_refresh,
+        None,
+        None,
+    )
+}
+
+pub fn render_model_picker_popover_with_connect(
+    id_prefix: &'static str,
+    providers: &[PickerProvider],
+    selection: Option<&ModelSelection>,
+    active_tab_provider: Option<&str>,
+    lock_provider_for_session: bool,
+    show_effort: bool,
+    palette: &'static ThemePalette,
+    trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    on_switch_tab: ModelTabSwitchHandler,
+    on_select: ModelSelectHandler,
+    on_close: ModelPickerCloseHandler,
+    on_refresh: Option<ModelTabSwitchHandler>,
+    on_connect: Option<ModelTabSwitchHandler>,
+    auth_needed_providers: Option<&HashSet<String>>,
+) -> AnyElement {
     let active_provider = resolve_active_popover_provider(
         providers,
         selection,
@@ -550,6 +640,7 @@ pub fn render_model_picker_popover(
     let selected_model_id = selection.and_then(|s| s.model.as_deref());
     let selected_effort = selection.and_then(|s| s.effort.as_deref());
 
+    let tab_close_cb = Arc::clone(&on_close);
     let tb_out = trigger_bounds;
     let mut card = div()
         .id((id_prefix, 0usize))
@@ -563,7 +654,7 @@ pub fn render_model_picker_popover(
             {
                 return;
             }
-            on_close(win, app);
+            tab_close_cb(win, app);
         })
         .w(px(330.0))
         .max_w(px(370.0))
@@ -603,6 +694,10 @@ pub fn render_model_picker_popover(
             for (ix, provider) in providers.iter().enumerate() {
                 let is_active = active_provider.is_some_and(|p| p.id == provider.id);
                 let is_locked_other = lock_provider_for_session && !is_active;
+                let tab_needs_connect = !is_locked_other
+                    && (provider_needs_auth(&provider.id, auth_needed_providers)
+                        || (provider.models.is_empty()
+                            && provider.discovery_status.as_deref() != Some("pending")));
                 let pid = provider.id.clone();
                 let switch_cb = Arc::clone(&on_switch_tab);
                 tabs = tabs.child(
@@ -611,6 +706,9 @@ pub fn render_model_picker_popover(
                         .px(px(space::S2U))
                         .py(px(space::S1U))
                         .rounded(px(radius::SM))
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1U))
                         .bg(if is_active {
                             rgb(palette.s2)
                         } else {
@@ -643,7 +741,15 @@ pub fn render_model_picker_popover(
                                 switch_cb(pid.clone(), win, app);
                             })
                         })
-                        .child(provider.display_name.clone()),
+                        .child(provider.display_name.clone())
+                        .when(tab_needs_connect, |d| {
+                            d.child(
+                                div()
+                                    .size(px(space::S1_5U))
+                                    .rounded(px(radius::PILL))
+                                    .bg(rgb(palette.needs)),
+                            )
+                        }),
                 );
             }
             header_row = header_row.child(tabs);
@@ -702,28 +808,109 @@ pub fn render_model_picker_popover(
     }
 
     if let Some(provider) = active_provider {
+        let needs_auth = provider_needs_auth(&provider.id, auth_needed_providers);
+        let is_pending = provider.discovery_status.as_deref() == Some("pending");
         if provider.models.is_empty() {
-            let empty_notice = if provider.discovery_status.as_deref() == Some("pending") {
+            let empty_notice = if is_pending {
                 "모델 목록을 불러오는 중...".to_string()
             } else if provider.discovery_status.as_deref() == Some("failed") {
                 provider.discovery_error.clone().unwrap_or_else(|| {
-                    "모델 목록을 불러오지 못했습니다. 설정에서 모델 새로고침을 눌러 주세요."
+                    "모델 목록을 불러오지 못했습니다. 연결 상태나 모델 새로고침을 확인해 주세요."
                         .to_string()
                 })
+            } else if needs_auth {
+                format!(
+                    "{}: 인증 또는 계정 연결이 필요합니다.",
+                    provider.display_name
+                )
             } else {
                 provider.discovery_error.clone().unwrap_or_else(|| {
-                    "사용 가능한 모델 정보가 없습니다. 설정에서 모델 새로고침을 눌러 주세요."
-                        .to_string()
+                    "사용 가능한 모델이 없습니다. 프로바이더 연결 후 새로고침해 주세요.".to_string()
                 })
             };
-            card = card.child(
-                div()
-                    .py(px(space::S2_5U))
-                    .text_size(px(type_scale::legacy::T11_5))
-                    .text_color(rgb(palette.fg3))
-                    .child(empty_notice),
-            );
+            let mut notice_box = div()
+                .w_full()
+                .p(px(space::S2_5U))
+                .rounded(px(radius::SM))
+                .bg(if is_pending {
+                    rgb(palette.s2)
+                } else {
+                    palette.tint_bg(palette.needs)
+                })
+                .border_1()
+                .border_color(if is_pending {
+                    rgba(palette.line)
+                } else {
+                    palette.tint_border(palette.needs)
+                })
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(type_scale::legacy::T11_5))
+                        .text_color(if is_pending {
+                            rgb(palette.fg3)
+                        } else {
+                            rgb(palette.fg2)
+                        })
+                        .child(empty_notice),
+                );
+            if !is_pending && let Some(connect_cb) = on_connect.as_ref() {
+                let shortcut_label = if needs_auth {
+                    "계정 연결 / 다시 로그인"
+                } else {
+                    "프로바이더 연결"
+                };
+                notice_box = notice_box.child(render_provider_connect_shortcut(
+                    id_prefix,
+                    300usize,
+                    provider.id.clone(),
+                    shortcut_label,
+                    palette,
+                    Arc::clone(&on_close),
+                    Arc::clone(connect_cb),
+                ));
+            }
+            card = card.child(notice_box);
         } else {
+            if needs_auth {
+                let mut auth_banner = div()
+                    .w_full()
+                    .p(px(space::S2U))
+                    .rounded(px(radius::SM))
+                    .bg(palette.tint_bg(palette.needs))
+                    .border_1()
+                    .border_color(palette.tint_border(palette.needs))
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg))
+                            .child(format!(
+                                "{}: 연결 또는 재인증이 필요합니다.",
+                                provider.display_name
+                            )),
+                    );
+                if let Some(connect_cb) = on_connect.as_ref() {
+                    auth_banner = auth_banner.child(render_provider_connect_shortcut(
+                        id_prefix,
+                        301usize,
+                        provider.id.clone(),
+                        "계정 연결 / 다시 로그인",
+                        palette,
+                        Arc::clone(&on_close),
+                        Arc::clone(connect_cb),
+                    ));
+                }
+                card = card.child(auth_banner);
+            }
             let active_model_in_tab = if selected_provider_id == Some(provider.id.as_str()) {
                 resolve_selected_model(provider, selected_model_id).map(|m| m.id.as_str())
             } else {
@@ -749,10 +936,7 @@ pub fn render_model_picker_popover(
                     model: Some(opt.id.clone()),
                     effort: next_effort,
                 };
-                let subline = opt
-                    .description
-                    .clone()
-                    .or_else(|| opt.resolved_id.clone());
+                let subline = opt.description.clone().or_else(|| opt.resolved_id.clone());
                 let select_cb = Arc::clone(&on_select);
                 list_inner = list_inner.child(
                     div()
@@ -951,6 +1135,37 @@ pub fn render_model_picker_popover(
                 .text_color(rgb(palette.fg3))
                 .child(UNAVAILABLE_PROVIDER_NOTICE_KO),
         );
+    } else if providers.is_empty() {
+        let mut empty_card = div()
+            .w_full()
+            .p(px(space::S2_5U))
+            .rounded(px(radius::SM))
+            .bg(palette.tint_bg(palette.needs))
+            .border_1()
+            .border_color(palette.tint_border(palette.needs))
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(type_scale::legacy::T11_5))
+                    .text_color(rgb(palette.fg2))
+                    .child("연결된 프로바이더가 없습니다."),
+            );
+        if let Some(connect_cb) = on_connect.as_ref() {
+            empty_card = empty_card.child(render_provider_connect_shortcut(
+                id_prefix,
+                302usize,
+                String::new(),
+                "프로바이더 연결",
+                palette,
+                Arc::clone(&on_close),
+                Arc::clone(connect_cb),
+            ));
+        }
+        card = card.child(empty_card);
     }
 
     card.into_any_element()
@@ -1148,7 +1363,10 @@ mod tests {
             "Gemini 4 Neon (High) · 울트라"
         );
         assert_eq!(parsed[1].discovery_status.as_deref(), Some("failed"));
-        assert_eq!(parsed[1].discovery_error.as_deref(), Some("binary not found"));
+        assert_eq!(
+            parsed[1].discovery_error.as_deref(),
+            Some("binary not found")
+        );
         assert!(parsed[1].models.is_empty());
     }
 
@@ -1204,13 +1422,9 @@ mod tests {
             model: Some("opus".to_string()),
             effort: Some("high".to_string()),
         };
-        let locked = resolve_active_popover_provider(
-            &providers,
-            Some(&locked_sel),
-            Some("codex"),
-            true,
-        )
-        .expect("locked to claude");
+        let locked =
+            resolve_active_popover_provider(&providers, Some(&locked_sel), Some("codex"), true)
+                .expect("locked to claude");
         assert_eq!(locked.id, "claude");
 
         assert!(should_render_popover_header(2, false, true));
@@ -1218,7 +1432,10 @@ mod tests {
         assert!(!should_render_popover_header(1, false, true));
         assert!(!should_render_popover_header(1, true, false));
 
-        for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+        for mode in [
+            crate::theme::ThemeMode::Dark,
+            crate::theme::ThemeMode::Light,
+        ] {
             let palette = ThemePalette::for_mode(mode);
             let _with_refresh = render_model_picker_popover(
                 "test-picker",
@@ -1303,5 +1520,75 @@ mod tests {
         );
         assert_eq!(claude.models[1].default_effort.as_deref(), Some("medium"));
         assert_eq!(claude.models[2].label, "claude-no-label");
+    }
+
+    #[test]
+    fn popover_connect_shortcut_renders_for_empty_or_unauthenticated_providers() {
+        let empty_provider = vec![PickerProvider {
+            id: "codex".to_string(),
+            display_name: "Codex".to_string(),
+            supports_effort: true,
+            discovery_status: Some("failed".to_string()),
+            discovery_error: Some("not logged in".to_string()),
+            models: Vec::new(),
+        }];
+        let sample = parse_picker_providers(&sample_providers());
+        let mut auth_needed = HashSet::new();
+        auth_needed.insert("claude".to_string());
+
+        for mode in [
+            crate::theme::ThemeMode::Dark,
+            crate::theme::ThemeMode::Light,
+        ] {
+            let palette = ThemePalette::for_mode(mode);
+            let _empty_prov = render_model_picker_popover_with_connect(
+                "test-connect-empty",
+                &empty_provider,
+                None,
+                Some("codex"),
+                false,
+                true,
+                palette,
+                Arc::new(Mutex::new(None)),
+                Arc::new(|_, _, _| {}),
+                Arc::new(|_, _, _| {}),
+                Arc::new(|_, _| {}),
+                None,
+                Some(Arc::new(|_, _, _| {})),
+                Some(&auth_needed),
+            );
+            let _no_providers = render_model_picker_popover_with_connect(
+                "test-connect-none",
+                &[],
+                None,
+                None,
+                false,
+                true,
+                palette,
+                Arc::new(Mutex::new(None)),
+                Arc::new(|_, _, _| {}),
+                Arc::new(|_, _, _| {}),
+                Arc::new(|_, _| {}),
+                None,
+                Some(Arc::new(|_, _, _| {})),
+                None,
+            );
+            let _needs_reauth = render_model_picker_popover_with_connect(
+                "test-connect-reauth",
+                &sample,
+                None,
+                Some("claude"),
+                false,
+                true,
+                palette,
+                Arc::new(Mutex::new(None)),
+                Arc::new(|_, _, _| {}),
+                Arc::new(|_, _, _| {}),
+                Arc::new(|_, _| {}),
+                None,
+                Some(Arc::new(|_, _, _| {})),
+                Some(&auth_needed),
+            );
+        }
     }
 }

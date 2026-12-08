@@ -392,7 +392,7 @@ async fn unlisted_and_cold_cache_models_reject_non_canonical_effort_on_post_and_
     assert_eq!(st_agy_bad, StatusCode::BAD_REQUEST, "body={err_agy_bad}");
     assert_eq!(err_agy_bad["error"]["code"], "invalid_effort");
 
-    let (st_agy_ok, created_agy) = http_req(
+    let (st_agy_suffixed, err_agy_suffixed) = http_req(
         port,
         token,
         Method::POST,
@@ -400,6 +400,26 @@ async fn unlisted_and_cold_cache_models_reject_non_canonical_effort_on_post_and_
         Some(json!({
             "provider": "agy",
             "model": "gemini-4-neon-high",
+            "effort": "medium",
+            "cwd": cwd
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_agy_suffixed,
+        StatusCode::BAD_REQUEST,
+        "body={err_agy_suffixed}"
+    );
+    assert_eq!(err_agy_suffixed["error"]["code"], "invalid_effort");
+
+    let (st_agy_ok, created_agy) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "agy",
+            "model": "gemini-4-neon",
             "effort": "medium",
             "cwd": cwd
         })),

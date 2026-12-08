@@ -14,3 +14,8 @@ export function saveBlob(fileName: string, blob: Blob): void {
 export function saveMarkdown(fileName: string, markdown: string): void {
   saveBlob(fileName, new Blob([markdown], { type: "text/markdown" }));
 }
+
+export function saveJson(fileName: string, data: unknown): void {
+  const payload = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+  saveBlob(fileName, new Blob([payload], { type: "application/json" }));
+}

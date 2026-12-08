@@ -1197,7 +1197,27 @@ async fn regression_1_agy_embedded_effort_never_passes_effort_flag_and_parses_no
     assert_eq!(pst, StatusCode::CREATED);
     let project_id = proj_body["project"]["id"].as_str().expect("project id");
 
-    for effort in ["medium", "low"] {
+    let (cst_rejected, err_rejected) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": "agy",
+            "model": "gemini-4-neon-high",
+            "effort": "medium",
+            "purpose": "agy suffixed model rejects separate effort"
+        })),
+    )
+    .await;
+    assert_eq!(cst_rejected, StatusCode::BAD_REQUEST, "err={err_rejected}");
+    assert_eq!(err_rejected["error"]["code"], "invalid_effort");
+
+    for (model, effort, expected_thought) in [
+        ("gemini-4-neon-high", Value::Null, "high"),
+        ("gemini-4-neon", json!("low"), "low"),
+    ] {
         let (cst, created) = http_req(
             port,
             Method::POST,
@@ -1206,13 +1226,13 @@ async fn regression_1_agy_embedded_effort_never_passes_effort_flag_and_parses_no
                 "projectId": project_id,
                 "role": "agent",
                 "provider": "agy",
-                "model": "gemini-4-neon-high",
+                "model": model,
                 "effort": effort,
-                "purpose": format!("agy embedded effort {effort}")
+                "purpose": format!("agy model {model} effort {expected_thought}")
             })),
         )
         .await;
-        assert_eq!(cst, StatusCode::CREATED);
+        assert_eq!(cst, StatusCode::CREATED, "body={created}");
         let sid = created["sessionId"].as_str().expect("session id");
         assert_eq!(created["session"]["effort"], effort);
 
@@ -1220,7 +1240,7 @@ async fn regression_1_agy_embedded_effort_never_passes_effort_flag_and_parses_no
             port,
             Method::POST,
             &format!("/api/sessions/{sid}/messages"),
-            Some(json!({ "text": format!("run with {effort}") })),
+            Some(json!({ "text": format!("run with {expected_thought}") })),
         )
         .await;
         assert_eq!(mst, StatusCode::OK);
@@ -1236,7 +1256,7 @@ async fn regression_1_agy_embedded_effort_never_passes_effort_flag_and_parses_no
             .expect("canonical staged skills dir")
             .display()
             .to_string();
-    for ((_, args), turn_rpcs) in turns.iter().zip(&rpcs) {
+    for (((_, args), turn_rpcs), expected_thought) in turns.iter().zip(&rpcs).zip(["high", "low"]) {
         assert_eq!(
             args,
             &[
@@ -1264,9 +1284,9 @@ async fn regression_1_agy_embedded_effort_never_passes_effort_flag_and_parses_no
             turn_rpcs.iter().any(|rpc| {
                 rpc["method"] == "session/set_config_option"
                     && rpc["params"]["configId"] == "thought_level"
-                    && rpc["params"]["value"] == "high"
+                    && rpc["params"]["value"] == expected_thought
             }),
-            "expected embedded thought_level=high in rpcs: {turn_rpcs:?}"
+            "expected thought_level={expected_thought} in rpcs: {turn_rpcs:?}"
         );
     }
 

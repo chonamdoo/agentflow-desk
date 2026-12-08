@@ -397,7 +397,10 @@ async fn drain_computer_global_events(
 /// bounded pagination, and explicit `Lagged` DB re-sync.
 pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> Batch4HttpOutcome {
     let bid = bot_id.to_string();
-    let bot_res = run_db(ctx.db, move |db| db.get_bot(&bid)).await;
+    let bot_res = run_db(ctx.db, move |db| {
+        crate::bot_write_scope::with_effective_write_scope(db, db.get_bot(&bid)?)
+    })
+    .await;
     let bot = match bot_res {
         Ok(b) => b,
         Err(err) => {

@@ -49,6 +49,7 @@ fn build_pane(fx: &mut FixtureCx, evidence: Arc<FileEvidence>, expand: bool) -> 
                 role_kind: ThreadRoleKind::Assistant,
                 body: "파일 변경 결과를 정리했습니다.".into(),
                 meta: None,
+                error_summary: None,
                 file_evidence: Some(evidence),
             }],
         );

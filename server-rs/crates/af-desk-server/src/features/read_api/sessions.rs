@@ -112,38 +112,14 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         Some("export") => {
             let res = run_db(ctx.db, move |db| {
                 let session = db.get_session(&id)?;
+                let threads = db.list_threads(&id)?;
                 let turns = db.list_turns(&id)?;
                 let items = db.list_items(&id)?;
-                let mut md = format!(
-                    "# {}\n\n",
-                    session.title.as_deref().unwrap_or(&session.purpose)
-                );
-                md.push_str(&format!(
-                    "- Session: `{}`\n- Provider: `{}`\n- Turns: {}\n\n",
-                    session.id,
-                    session.provider,
-                    turns.len()
-                ));
-                for item in &items {
-                    if let Some(text) = item
-                        .item
-                        .get("text")
-                        .or_else(|| item.item.get("input").and_then(|v| v.get("text")))
-                        .and_then(Value::as_str)
-                    {
-                        let role = item
-                            .item
-                            .get("kind")
-                            .and_then(Value::as_str)
-                            .unwrap_or("item");
-                        md.push_str(&format!("## {role}\n\n{text}\n\n"));
-                    }
-                }
-                let redacted = af_redact::redact_sensitive_text_untruncated(&md);
-                Ok(json!({
-                    "fileName": format!("session-{}.md", session.id),
-                    "markdown": redacted,
-                }))
+                Ok(
+                    crate::features::read_api::session_export::build_session_export_payload(
+                        &session, &threads, &turns, &items,
+                    ),
+                )
             })
             .await;
             Some(match res {

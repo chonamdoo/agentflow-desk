@@ -20,7 +20,11 @@ pub use crate::providers::agy_usage_probe::{
     is_class_b_off, is_class_b_off_value, is_parent_session_env_key,
 };
 
-pub const AGY_ACP_MODEL_DISCOVERY_ENABLED: bool = false;
+/// Enables promptless `agy acp --stdio --process-per-session` Class B model/thought_level discovery by default.
+/// Backed by PR #575 (`docs/evidence/w7c-tier2-live/`: promptless `agy acp` 2784.4ms / 8 models / 0 prompts).
+pub const AGY_ACP_MODEL_DISCOVERY_ENABLED: bool = true;
+/// Explicit Unship Trigger under ADR-0002 §2.3 and ADR-0023 for removing this Class B ACP discovery adapter.
+pub const UNSHIP_TRIGGER: &str = "remove when `agy models` natively emits structured base models and per-model thought_level metadata";
 pub const AGY_MODEL_DISCOVERY_ACP_ARGS: [&str; 3] = AGY_ACP_ARGS;
 pub const AGY_MODELS_SUBCOMMAND_ARGS: [&str; 1] = ["models"];
 pub const AGY_REVIEWER_ALLOWED_MODEL_PREFIX: &str = "gemini-";

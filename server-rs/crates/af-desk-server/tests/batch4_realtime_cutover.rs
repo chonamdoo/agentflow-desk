@@ -357,6 +357,10 @@ async fn batch4_standalone_ws_sse_mcp_runner_and_exclusive_lock() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(agui_sse.contains("event: STATE_SNAPSHOT"));
+    assert!(
+        agui_sse.contains("\"effectiveWriteScope\":{\"direct\":{"),
+        "STATE_SNAPSHOT.bot must carry effectiveWriteScope: {agui_sse}"
+    );
     assert!(agui_sse.contains("event: bot.run.started"));
 
     let (st, _, comp_sse) = http_req(
@@ -413,6 +417,15 @@ async fn batch4_standalone_ws_sse_mcp_runner_and_exclusive_lock() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(call_resp["result"]["isError"], false);
+    let mcp_bots = call_resp["result"]["structuredContent"]["bots"]
+        .as_array()
+        .expect("mcp bots");
+    assert!(
+        mcp_bots
+            .iter()
+            .any(|b| b["effectiveWriteScope"]["direct"]["mode"].is_string()),
+        "desk.bots.list must carry effectiveWriteScope: {call_resp}"
+    );
 
     let mut runner_ws = connect_ws(&format!("ws://127.0.0.1:{port}/runner"), Some(token))
         .await
