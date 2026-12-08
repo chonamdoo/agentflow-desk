@@ -17,7 +17,9 @@
 - `src/bin/stream_fanout_model.rs`: 실시간 스트림 팬아웃(구독-선행 리플레이·페이지 배출·Lagged 복구), 단조 `estop_epoch`, `TerminalProgressGate`, 유한 봇 세마포어 4개 상태 기계(변이 16개)다.
 - `src/bin/delegation_model.rs`: 코딩 위임 종결 상태 기계(성질 17개, 변이 23개)다(`SPEC/CONTRACTS.md` §26.2·§26.3, ADR-0033 WP-9).
 - `delegation_output.txt`: `delegation_model`의 출력이다.
-- `coverage.tsv`: 전체 11개 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
+- `src/bin/swarm_board_model.rs`: PM 중심 멀티 프로바이더 스웜 보드 모델이다. 하위 모델 셋(17a 보드·소유권·입장 `B1`–`B9`, 17b 전역 스케줄러 `G1`–`G5`·`FL-L1`, 17c 홈 1:1 결속 `R1`–`R5`), 변이 38개다.
+- `swarm_board_output.txt`: `swarm_board_model`의 출력이다.
+- `coverage.tsv`: 전체 12개 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
 - `src/bin/check_model_drift.rs`: 외부 크레이트 0개의 순수 Rust 드리프트 점검기다(`coverage.tsv` 검증 및 `git diff --name-only <sync_commit>..HEAD` 기반 `"verification drift vs. code change"` 검출).
 
 ## 실행
@@ -36,6 +38,8 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin failover_model
 diff /tmp/fo.txt design/model/failover_output.txt && echo SAME
 cargo run --release --manifest-path design/model/Cargo.toml --bin resume_reseed_model
 cargo run --release --manifest-path design/model/Cargo.toml --bin stream_fanout_model
+cargo run --release --manifest-path design/model/Cargo.toml --bin swarm_board_model > /tmp/sb.txt; echo "rc=$?"
+diff /tmp/sb.txt design/model/swarm_board_output.txt && echo SAME
 cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
 ```
 
@@ -312,9 +316,42 @@ L1의 공정성 가정(명시): (1) 서버는 결국 살아 있고 estop은 결�
 - 조건 1·2가 "영구 거짓"인지 "아직 아님"인지 가르는 규칙: 모델은 완료 걸음에서 둘을 고른다. 실제 판별 규칙(재시도 횟수·기한·읽기 오류 구분)은 WP-12가 정하고 시험한다.
 - 같은 승인을 둘 이상의 소비자가 동시에 소비하는 경쟁: 모델은 두 번째 소비자를 설계에도 두고 CAS의 1회 소비 가드를 통과시켜 본다(설계는 거절, 변이 `approval_reuse`는 가드를 꺼서 A1). 실제 동시 실행의 직렬화는 SQLite 단일 쓰기 트랜잭션에 맡기고 WP-11의 동시 이중 소비 시험이 본다.
 
+## 스웜 보드 모델 (`src/bin/swarm_board_model.rs`, PM 스웜 WP-S1)
+
+프로젝트 PM이 코딩 슬라이스를 `af` run으로 내보내는 스웜 보드, 여러 프로젝트의 전역 슬롯 배분, 홈 메시지의 프로젝트 결속을 검증한다. Desk 쪽 조율 상태라 `abort_model`·`gates_model`과 분리하고 탐색기(`explore`, `found`, `report`)만 공유한다. 이 모델은 **설계**이고 대응 코드(`orchestration/{wake,admission,home_binding,scope_core,fair_limits}.rs`, `af-desk-db/src/pm_swarm.rs`)는 아직 없다.
+
+```sh
+cargo run --release --manifest-path design/model/Cargo.toml --bin swarm_board_model > /tmp/sb.txt; echo "rc=$?"
+diff /tmp/sb.txt design/model/swarm_board_output.txt && echo SAME
+cargo run --release --manifest-path design/model/Cargo.toml --bin swarm_board_model -- --trace
+```
+
+| 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
+|---|---|---|---|---|---|
+| 17a | 프로젝트 1·슬라이스 2·경로 원자 x·y·보호. 선언 검증·ACTIVE 임대, 단계 ③(`provenance == user` 무승인)과 단계 ④(`plan_sha` 승인 CAS 직후 호스트 제출), 슬롯 배정 때만 쓰는 `start_attempted`와 `estop_epoch` 재확인, 커밋+미커밋 diff `conflict`, `run.done` 완료, PM·서버 크래시와 표지 복구, AGY 읽기 잠금, 카드 고정 모델·관측 불일치 | 677,530 | 4,551,945 (AGY 4,663,400) | B1–B9 (반례 0, 순환 0) | 20 / 20 |
+| 17b | 프로젝트 3(P0 lock 정체 가능, P1 폭주, P2 늦은 요청), `G = 2`, 프로젝트 상한 2. 입장·붙이기 두 지점 전역 정원, `(counted ASC, last_seq ASC)` 배정, `waiting human` 비점유, stale 프로젝트의 `live_children` 셈, 전역 cancel 보류의 drain과 `--clear` | 3,400 (정체 10,162) | 17,754 (정체 47,119) | G1–G5, FL-L1 (반례 0, 순환 0) | 10 / 10 |
+| 17c | 홈 메시지 1개, 프로젝트 X·Y, X 재등록. `targetProjectId` 직접 결속, 이름 결속, 모호 이름 인라인 카드, 여러 프로젝트 지시의 비-LLM 경로, `target_epoch`·`raw_sha256` 1회 소비, 비-user `message_pm` | 346 | 656 | R1–R5 (반례 0, 순환 0) | 8 / 8 |
+
+성질:
+- B1 ACTIVE 임대(승인부터 병합·중단·철회까지)는 서로 겹치지 않고 보호 경로를 덮지 않는다. B2 다른 run의 실제 변경(커밋+미커밋)과 겹치는 대기 슬라이스는 입장하지 않고, `conflict`는 run을 얼리지 않는다(끝 상태에 살아 있는 run이 없다). B3 보드 완료 표시는 `run.done` 또는 병합 뒤에만 선다.
+- B4 단계 ③은 user 출처 슬라이스만, 단계 ④는 현재 `plan_sha`에 결속된 승인 CAS 1회 소비로만 APPROVED가 되고, 승인 뒤 다른 출처의 PM 턴 없이도 제출된다(끝 상태에 멈춘 승인 슬라이스가 없다). B5 `start_attempted`는 슬롯 배정 걸음에서만 쓰고, 그 걸음은 estop이 켜져 있거나 승인 뒤 estop이 한 번이라도 켜졌으면 제출하지 않는다. B6 PM 크래시는 카드·임대·`af` 상태를 바꾸지 않는다. B7 슬라이스 하나의 `af` run은 하나이고, 표지만 있는 제출은 재기동 복구에서 `SUBMITTED` 또는 `UNKNOWN`으로 끝난다. B8 AGY PM 턴은 읽기 잠금이 `Available`일 때만 돈다. B9 제출 인자는 카드 고정 모델이고 관측 불일치는 예외로 올라간다.
+- G1 살아 있는 워커 프로세스 수 ≤ `G`. G2 counted가 더 작은 대기 프로젝트를 두고 다른 프로젝트에 슬롯을 주지 않는다. FL-L1 늦게 온 프로젝트가 기다리는 동안 다른 프로젝트의 먼저 입장은 1회 이하다. G3 정체가 없을 때 실제 여유가 있으면 대기 요청은 입장한다. G4 한 저장소가 정체돼도 나머지 프로젝트는 실제 여유가 있으면 입장한다. G5 전역 보류 뒤 호스트 입장 0, `--clear`는 모든 프로젝트의 `hold.drained` 뒤에만.
+- R1 PM의 user 깨우기는 같은 대상·같은 원문 해시의 결속을 정확히 1회 소비한 결과다. R2 모호한 대상은 사람 확인 전 깨우지 않는다. R3 시작 권한은 결속된 user 깨우기를 받은 PM만 쓴다. R4 사용자 메시지 하나의 Orchestrator·PM 턴 합 ≤ 3. R5 `target_epoch`가 다르면 전달하지 않는다.
+
+변이 38개, 각각 지정한 성질만 반례를 낸다(그 밖의 성질·순환 0): 17a `no_lease_admission`·`allow_protected_decl`·`lease_release_on_done`(B1), `commit_only_diff`·`conflict_freezes_run`(B2), `done_from_report`(B3), `start_any_provenance`·`stage4_no_approval`·`approval_reusable`·`approval_not_bound`·`stage3_requires_approval`·`stage4_requires_user_wake`(B4), `mark_at_enqueue`·`estop_flag_only`·`no_estop_recheck`(B5), `pm_crash_drops_cards`(B6), `restart_resubmits`(B7), `skip_lock_check`(B8), `pm_model_override`·`mismatch_unflagged`(B9). 17b `no_global_cap`·`attach_unchecked`·`stale_counts_as_zero`(G1), `fifo_global`(G2, FL-L1), `no_last_seq_tiebreak`(FL-L1), `waiting_human_holds_slot`(G3), `stale_snapshot_counted`·`stuck_blocks_all`(G4), `admit_ignores_hold`·`clear_before_drain`(G5). 17c `unbound_wakes`·`binding_reusable`·`rewrite_grants_user`(R1), `ambiguous_first_match`(R2), `message_pm_spawns`·`message_pm_unbound_user`(R3), `multi_target_relay`(R4), `no_target_epoch`(R5).
+
+공정성 가정(명시): `af` run은 결국 끝나고(`run.done` 또는 실패), 워커 프로세스는 결국 끝나거나 `waiting human`이 된다. 서버는 한 번 죽고 한 번 다시 뜬다. estop은 한 번 켜지고 한 번 꺼진다. 사람의 승인·병합·중단·답변·보류·임대 해제는 기다림으로 보고 수렴 요구에서 뺀다.
+
+**모델이 말하지 않는 것과 담당.**
+- glob 교집합과 sterile git diff 계산의 정확성: WP-S3 `scope_core.rs` 시험.
+- 30초 코얼레싱, 읽기 기한·백오프, 실제 4 KiB 페이지 바이트: WP-S2·WP-S3 시험.
+- OS 샌드박스의 실효: WP-S0 스파이크와 WP-S5 `agy_sandbox_profile.rs` 시험.
+- 터미널 `af start`의 전역 상한 우회: 사람 결정 `HD-3`.
+- 17a는 전역 슬롯을 늘 여유 있다고 본다. 슬롯을 기다리는 대기 슬라이스와 배분 순서는 17b가 본다. 17a의 대기(`APPROVED`)는 다른 run의 실제 변경과 겹칠 때, 그리고 승인과 슬롯 배정 사이에 서버 죽음·estop이 끼어들 때 생긴다.
+
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 
-`design/model/coverage.tsv`가 저장소의 모든 11개 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
+`design/model/coverage.tsv`가 저장소의 모든 12개 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
 
 ```sh
 cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
@@ -335,6 +372,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `stream_fanout_model` | `b581bc72d` | `event_hub.rs`, `realtime/{sse_streams,ws_hub}.rs`, `af-desk-db/src/write_bots.rs`, `bot_chat_runner.rs`, `tests/stream_drain_resilience.rs` | `Batch4State::subscribe`, `handle_ag_ui_stream`, `TerminalProgressGate`, `set_estop`, `shared_bot_turn_semaphore` | 없음 | 동기화됨 (`61f8b2c20`: WP-6 리뷰 반영(cwd 한 번 판정·실행 cwd 판정) 포함, WP-6 권한 입구에 cwd 종류 전달만, 전이 변경 없음) |
 | `delegation_model` | `93aea9b0d` | `af_cli/delegation.rs`, `af_cli/cli.rs`, `af-desk-db/src/af_delegations.rs`, `af-desk-db/src/write_bots.rs`(승인 CAS), `tests/af_delegation_and_room_reply_target_e2e.rs` | `start_af_delegation`, `resume_active_af_delegations_on_boot`, `poll_af_delegation_until_terminal`, `finalize_delegation`, `abort_af_delegation_best_effort`, `create_af_delegation`, `update_af_delegation_status`, `is_reconcilable_poll_timeout_failure`, `consume_bot_approval_cas`, `desk_host_id` | 없음 | 설계 선행(코드 미반영) |
 | `session_failover_model` | `61f8b2c20` | `af-desk-db/src/settings.rs`, `af-desk-db/src/write_sessions.rs`, `account_failover.rs`, `session_runner.rs`, `routes_batch3/sessions_inbox_orch.rs` | `AccountFailoverSettingsData::is_auto_switch_enabled`, `is_class_b_account_failover_disabled`, `is_account_rate_limited`, `set_account_rate_limit`, `build_failover_event_payload`, `update_session`, `clear_session_resume_token`, `complete_session_turn_with_params`, `resolve_session_resume_decision`, `spawn_session_turn`, `dispatch_session_turn_action` | 없음 | 동기화됨 (`61f8b2c20`: WP-6 리뷰 반영(cwd 한 번 판정·실행 cwd 판정) 포함, WP-6 세션 cwd를 권한 계산 전에 구함, 전이 변경 없음) |
+| `swarm_board_model` | `61399c2ae` | `af_cli/{cli,attach,attach_plan}.rs`, `session_runner.rs` | `with_exec_args`, `start_provider_from_argv`, `WorkerAutonomyPreset::exec_args`, `desk_host_id`, `build_headless_worker_argv_with_policy`, `attach_suppressed`, `parse_all_board_snapshot`, `format_registered_projects` | `external_repo:agentFlow/crates/af-cli/src/{start,plan,board,review,global_hold}.rs` | 설계 선행(코드 미반영) |
 
 ## Rust 모델(pstack) 작성·유지 절차
 
