@@ -1,0 +1,66 @@
+{
+  "codex_version": "codex-cli 0.174.0",
+  "missing_uuid_check": {
+    "missing_uuid": "01900000-0000-7000-8000-deadbeef0000",
+    "result": {
+      "returncode": 1,
+      "timed_out": false,
+      "elapsed_ms": 648.6,
+      "thread_id": null,
+      "agent_messages": [],
+      "errors": [],
+      "usage": null,
+      "stdout": "",
+      "stderr": "Error: thread/resume: thread/resume failed: no rollout found for thread id 01900000-0000-7000-8000-deadbeef0000 (code -32600)\n"
+    },
+    "matched_signatures": [
+      "no rollout found for thread id"
+    ]
+  },
+  "turn2_attachment_reachability": {
+    "turn1_with_add_dir": {
+      "returncode": 1,
+      "timed_out": false,
+      "elapsed_ms": 4039.1,
+      "thread_id": "01a253ed-5fdb-7d12-a675-13d541dc4b3b",
+      "agent_messages": [],
+      "errors": [
+        {
+          "type": "error",
+          "message": "You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 10:00 PM."
+        },
+        {
+          "type": "turn.failed",
+          "error": {
+            "message": "You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 10:00 PM."
+          }
+        }
+      ],
+      "usage": null,
+      "stdout": "{\"type\":\"thread.started\",\"thread_id\":\"01a253ed-5fdb-7d12-a675-13d541dc4b3b\"}\n{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"error\",\"message\":\"clamping SessionEnd hook timeout to 3s in <HOME>/.codex/hooks.json\"}}\n{\"type\":\"turn.started\"}\n{\"type\":\"error\",\"message\":\"You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 10:00 PM.\"}\n{\"type\":\"turn.failed\",\"error\":{\"message\":\"You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 10:00 PM.\"}}\n",
+      "stderr": "WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.\n- To review requests yourself, run this turn from the TUI.\n- To change the thread's saved reviewer, pass `--config 'approvals_reviewer=\"auto_review\"'` to `codex exec resume`.\n- To disable approval prompts for this and future turns, pass `--config 'approval_policy=\"never\"'` to `codex exec resume`.\n"
+    },
+    "turn2_resume_without_add_dir": {
+      "returncode": 1,
+      "timed_out": false,
+      "elapsed_ms": 4207.6,
+      "thread_id": "01a253ed-5fdb-7d12-a675-13d541dc4b3b",
+      "agent_messages": [],
+      "errors": [
+        {
+          "type": "error",
+          "message": "You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 10:00 PM."
+        },
+        {
+          "type": "turn.failed",
+          "error": {
+            "message": "You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 10:00 PM."
+          }
+        }
+      ],
+      "usage": null,
+      "stdout": "{\"type\":\"thread.started\",\"thread_id\":\"01a253ed-5fdb-7d12-a675-13d541dc4b3b\"}\n{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"error\",\"message\":\"clamping SessionEnd hook timeout to 3s in <HOME>/.codex/hooks.json\"}}\n{\"type\":\"turn.started\"}\n{\"type\":\"error\",\"message\":\"You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 10:00 PM.\"}\n{\"type\":\"turn.failed\",\"error\":{\"message\":\"You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 10:00 PM.\"}}\n",
+      "stderr": "WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.\n- To review requests yourself, run this turn from the TUI.\n- To change the thread's saved reviewer, pass `--config 'approvals_reviewer=\"auto_review\"'` to `codex exec resume`.\n- To disable approval prompts for this and future turns, pass `--config 'approval_policy=\"never\"'` to `codex exec resume`.\n"
+    }
+  }
+}

@@ -1,0 +1,385 @@
+{
+  "claude_version": "2.1.339 (Claude Code)",
+  "cache_consistency": {
+    "turn1": {
+      "returncode": 1,
+      "timed_out": false,
+      "elapsed_ms": 823.7,
+      "parsed": {
+        "session_id": "7395f225-aecf-4a7d-a369-d4aa92e6dfdd",
+        "result_subtype": "success",
+        "is_error": true,
+        "result_text": "Failed to authenticate: OAuth session expired and could not be refreshed",
+        "result_usage": {
+          "output_tokens_details": {
+            "thinking_tokens": 0
+          },
+          "input_tokens": 0,
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "output_tokens": 0,
+          "server_tool_use": {
+            "web_search_requests": 0,
+            "web_fetch_requests": 0
+          },
+          "service_tier": "standard",
+          "cache_creation": {
+            "ephemeral_1h_input_tokens": 0,
+            "ephemeral_5m_input_tokens": 0
+          },
+          "inference_geo": "",
+          "iterations": [],
+          "speed": "standard",
+          "fallback_credit": null
+        },
+        "model_usage": {},
+        "assistant_usages": [
+          {
+            "msg_id": "c1f0e47f-2604-49a5-bdbb-889d7a013074",
+            "model": "<synthetic>",
+            "usage": {
+              "output_tokens_details": null,
+              "input_tokens": 0,
+              "output_tokens": 0,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0,
+              "server_tool_use": {
+                "web_search_requests": 0,
+                "web_fetch_requests": 0
+              },
+              "service_tier": null,
+              "cache_creation": {
+                "ephemeral_1h_input_tokens": 0,
+                "ephemeral_5m_input_tokens": 0
+              },
+              "inference_geo": null,
+              "iterations": null,
+              "speed": null,
+              "fallback_credit": null
+            }
+          }
+        ],
+        "rate_limit_events": []
+      },
+      "raw_stdout_head": "{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"24f8536e-5e7a-4ccd-87ec-844b87211470\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"a2136721-1c93-4e12-9cdd-fbd458cfc5d7\",\"session_id\":\"7395f225-aecf-4a7d-a369-d4aa92e6dfdd\",\"written_at\":\"2026-12-08T04:33:07.156Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"acb069fd-30ff-4612-9520-0895c1b71819\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"41a80ab6-cb87-499f-9277-9f812e743870\",\"session_id\":\"7395f225-aecf-4a7d-a369-d4aa92e6dfdd\",\"written_at\":\"2026-12-08T04:33:07.157Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"acb069fd-30ff-4612-9520-0895c1b71819\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"output\":\"{}\\n\",\"stdout\":\"{}\\n\",\"stderr\":\"\",\"exit_code\":0,\"outcome\":\"success\",\"uuid\":\"fb4aedfb-482f-4eae-986a-b2a07e8496d9\",\"session_id\":\"7395f225-aecf-4a7d-a369-d4aa92e6dfdd\",\"written_at\":\"2026-12-08T04:33:07.171Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"24f8536e-5e7a-4ccd-87ec-844b87211470\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"output\":\"\",\"stdout\":\"\",\"stderr\":\"\",\"exit_code\":0,\"outcome\":\"success\",\"uuid\":\"3970dea9-",
+      "stderr": ""
+    },
+    "turn2_resume": {
+      "returncode": 1,
+      "timed_out": false,
+      "elapsed_ms": 736.3,
+      "parsed": {
+        "session_id": "7395f225-aecf-4a7d-a369-d4aa92e6dfdd",
+        "result_subtype": "success",
+        "is_error": true,
+        "result_text": "Failed to authenticate: OAuth session expired and could not be refreshed",
+        "result_usage": {
+          "output_tokens_details": {
+            "thinking_tokens": 0
+          },
+          "input_tokens": 0,
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "output_tokens": 0,
+          "server_tool_use": {
+            "web_search_requests": 0,
+            "web_fetch_requests": 0
+          },
+          "service_tier": "standard",
+          "cache_creation": {
+            "ephemeral_1h_input_tokens": 0,
+            "ephemeral_5m_input_tokens": 0
+          },
+          "inference_geo": "",
+          "iterations": [],
+          "speed": "standard",
+          "fallback_credit": null
+        },
+        "model_usage": {},
+        "assistant_usages": [
+          {
+            "msg_id": "b9f6f86c-87b0-4f69-acaa-383668c95a72",
+            "model": "<synthetic>",
+            "usage": {
+              "output_tokens_details": null,
+              "input_tokens": 0,
+              "output_tokens": 0,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0,
+              "server_tool_use": {
+                "web_search_requests": 0,
+                "web_fetch_requests": 0
+              },
+              "service_tier": null,
+              "cache_creation": {
+                "ephemeral_1h_input_tokens": 0,
+                "ephemeral_5m_input_tokens": 0
+              },
+              "inference_geo": null,
+              "iterations": null,
+              "speed": null,
+              "fallback_credit": null
+            }
+          }
+        ],
+        "rate_limit_events": []
+      },
+      "raw_stdout_head": "{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"05780335-9699-4fd1-8a42-138de533d190\",\"hook_name\":\"SessionStart:resume\",\"hook_event\":\"SessionStart\",\"uuid\":\"06bf0b2f-c5af-4831-bf85-c93bab7c211f\",\"session_id\":\"7395f225-aecf-4a7d-a369-d4aa92e6dfdd\",\"written_at\":\"2026-12-08T04:33:07.947Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"32f94d25-73ff-446c-9768-66e7044552fd\",\"hook_name\":\"SessionStart:resume\",\"hook_event\":\"SessionStart\",\"uuid\":\"83b2aaa3-8b84-42ae-8221-a5a43af668e4\",\"session_id\":\"7395f225-aecf-4a7d-a369-d4aa92e6dfdd\",\"written_at\":\"2026-12-08T04:33:07.948Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"32f94d25-73ff-446c-9768-66e7044552fd\",\"hook_name\":\"SessionStart:resume\",\"hook_event\":\"SessionStart\",\"output\":\"{}\\n\",\"stdout\":\"{}\\n\",\"stderr\":\"\",\"exit_code\":0,\"outcome\":\"success\",\"uuid\":\"2f144929-d21a-415b-9bee-6ec054eda432\",\"session_id\":\"7395f225-aecf-4a7d-a369-d4aa92e6dfdd\",\"written_at\":\"2026-12-08T04:33:07.954Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"05780335-9699-4fd1-8a42-138de533d190\",\"hook_name\":\"SessionStart:resume\",\"hook_event\":\"SessionStart\",\"output\":\"\",\"stdout\":\"\",\"stderr\":\"\",\"exit_code\":0,\"outcome\":\"success\",\"uuid\":\"2d879445-25da",
+      "stderr": ""
+    },
+    "turn3_resume": {
+      "returncode": 1,
+      "timed_out": false,
+      "elapsed_ms": 730.3,
+      "parsed": {
+        "session_id": "7395f225-aecf-4a7d-a369-d4aa92e6dfdd",
+        "result_subtype": "success",
+        "is_error": true,
+        "result_text": "Failed to authenticate: OAuth session expired and could not be refreshed",
+        "result_usage": {
+          "output_tokens_details": {
+            "thinking_tokens": 0
+          },
+          "input_tokens": 0,
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "output_tokens": 0,
+          "server_tool_use": {
+            "web_search_requests": 0,
+            "web_fetch_requests": 0
+          },
+          "service_tier": "standard",
+          "cache_creation": {
+            "ephemeral_1h_input_tokens": 0,
+            "ephemeral_5m_input_tokens": 0
+          },
+          "inference_geo": "",
+          "iterations": [],
+          "speed": "standard",
+          "fallback_credit": null
+        },
+        "model_usage": {},
+        "assistant_usages": [
+          {
+            "msg_id": "4f5e2a63-23e4-41d2-82db-49a761c3e3f1",
+            "model": "<synthetic>",
+            "usage": {
+              "output_tokens_details": null,
+              "input_tokens": 0,
+              "output_tokens": 0,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0,
+              "server_tool_use": {
+                "web_search_requests": 0,
+                "web_fetch_requests": 0
+              },
+              "service_tier": null,
+              "cache_creation": {
+                "ephemeral_1h_input_tokens": 0,
+                "ephemeral_5m_input_tokens": 0
+              },
+              "inference_geo": null,
+              "iterations": null,
+              "speed": null,
+              "fallback_credit": null
+            }
+          }
+        ],
+        "rate_limit_events": []
+      },
+      "raw_stdout_head": "{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"d2c1527c-1798-48a5-ba8f-c0c4af157ef5\",\"hook_name\":\"SessionStart:resume\",\"hook_event\":\"SessionStart\",\"uuid\":\"6f67ee48-602d-4107-bd57-7b66276902ab\",\"session_id\":\"7395f225-aecf-4a7d-a369-d4aa92e6dfdd\",\"written_at\":\"2026-12-08T04:33:08.676Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"5ca86db7-19a3-48f3-9dab-eed1d58f961e\",\"hook_name\":\"SessionStart:resume\",\"hook_event\":\"SessionStart\",\"uuid\":\"c17a6d18-95e6-47af-8d54-f64235a8e9d8\",\"session_id\":\"7395f225-aecf-4a7d-a369-d4aa92e6dfdd\",\"written_at\":\"2026-12-08T04:33:08.677Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"5ca86db7-19a3-48f3-9dab-eed1d58f961e\",\"hook_name\":\"SessionStart:resume\",\"hook_event\":\"SessionStart\",\"output\":\"{}\\n\",\"stdout\":\"{}\\n\",\"stderr\":\"\",\"exit_code\":0,\"outcome\":\"success\",\"uuid\":\"2d216215-8ca1-4154-a414-0e70141f068d\",\"session_id\":\"7395f225-aecf-4a7d-a369-d4aa92e6dfdd\",\"written_at\":\"2026-12-08T04:33:08.683Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"d2c1527c-1798-48a5-ba8f-c0c4af157ef5\",\"hook_name\":\"SessionStart:resume\",\"hook_event\":\"SessionStart\",\"output\":\"\",\"stdout\":\"\",\"stderr\":\"\",\"exit_code\":0,\"outcome\":\"success\",\"uuid\":\"c0c6877d-dd47",
+      "stderr": ""
+    }
+  },
+  "effort_checks": {
+    "unsupported_effort_cli": {
+      "returncode": 1,
+      "timed_out": false,
+      "elapsed_ms": 2308.4,
+      "parsed": {
+        "session_id": "1b06471f-748c-4e3a-8405-c92152fae957",
+        "result_subtype": "success",
+        "is_error": true,
+        "result_text": "Failed to authenticate: OAuth session expired and could not be refreshed",
+        "result_usage": {
+          "output_tokens_details": {
+            "thinking_tokens": 0
+          },
+          "input_tokens": 0,
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "output_tokens": 0,
+          "server_tool_use": {
+            "web_search_requests": 0,
+            "web_fetch_requests": 0
+          },
+          "service_tier": "standard",
+          "cache_creation": {
+            "ephemeral_1h_input_tokens": 0,
+            "ephemeral_5m_input_tokens": 0
+          },
+          "inference_geo": "",
+          "iterations": [],
+          "speed": "standard",
+          "fallback_credit": null
+        },
+        "model_usage": {},
+        "assistant_usages": [
+          {
+            "msg_id": "a75323d2-70b7-4444-bd78-753aea5dd2c0",
+            "model": "<synthetic>",
+            "usage": {
+              "output_tokens_details": null,
+              "input_tokens": 0,
+              "output_tokens": 0,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0,
+              "server_tool_use": {
+                "web_search_requests": 0,
+                "web_fetch_requests": 0
+              },
+              "service_tier": null,
+              "cache_creation": {
+                "ephemeral_1h_input_tokens": 0,
+                "ephemeral_5m_input_tokens": 0
+              },
+              "inference_geo": null,
+              "iterations": null,
+              "speed": null,
+              "fallback_credit": null
+            }
+          }
+        ],
+        "rate_limit_events": []
+      },
+      "raw_stdout_head": "{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"90531ee1-75c3-400d-b7d4-35fabca94975\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"38a49669-f46e-40a2-99b3-38e44a8e6325\",\"session_id\":\"1b06471f-748c-4e3a-8405-c92152fae957\",\"written_at\":\"2026-12-08T04:33:09.417Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"15a28ac7-1f51-4b2f-b645-3d5d283aa831\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"45ed72f8-a57d-473a-a07b-4577c983888f\",\"session_id\":\"1b06471f-748c-4e3a-8405-c92152fae957\",\"written_at\":\"2026-12-08T04:33:09.417Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"15a28ac7-1f51-4b2f-b645-3d5d283aa831\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"output\":\"{}\\n\",\"stdout\":\"{}\\n\",\"stderr\":\"\",\"exit_code\":0,\"outcome\":\"success\",\"uuid\":\"ae6f593b-2387-47d6-ad0a-313053f03296\",\"session_id\":\"1b06471f-748c-4e3a-8405-c92152fae957\",\"written_at\":\"2026-12-08T04:33:09.429Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"90531ee1-75c3-400d-b7d4-35fabca94975\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"output\":\"\",\"stdout\":\"\",\"stderr\":\"\",\"exit_code\":0,\"outcome\":\"success\",\"uuid\":\"e0775dc1-",
+      "stderr": "Warning: Unknown --effort value 'ultra_invalid_tier2' \u2014 ignoring it and using the default effort. Valid values: low, medium, high, xhigh, max.\n"
+    },
+    "valid_high_effort_cli": {
+      "returncode": 1,
+      "timed_out": false,
+      "elapsed_ms": 1754.4,
+      "parsed": {
+        "session_id": "ff7ad146-0abb-4cfb-8c23-7fcec725031e",
+        "result_subtype": "success",
+        "is_error": true,
+        "result_text": "Failed to authenticate: OAuth session expired and could not be refreshed",
+        "result_usage": {
+          "output_tokens_details": {
+            "thinking_tokens": 0
+          },
+          "input_tokens": 0,
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "output_tokens": 0,
+          "server_tool_use": {
+            "web_search_requests": 0,
+            "web_fetch_requests": 0
+          },
+          "service_tier": "standard",
+          "cache_creation": {
+            "ephemeral_1h_input_tokens": 0,
+            "ephemeral_5m_input_tokens": 0
+          },
+          "inference_geo": "",
+          "iterations": [],
+          "speed": "standard",
+          "fallback_credit": null
+        },
+        "model_usage": {},
+        "assistant_usages": [
+          {
+            "msg_id": "35b2413b-a86f-49a0-aa8e-3267b6de125c",
+            "model": "<synthetic>",
+            "usage": {
+              "output_tokens_details": null,
+              "input_tokens": 0,
+              "output_tokens": 0,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0,
+              "server_tool_use": {
+                "web_search_requests": 0,
+                "web_fetch_requests": 0
+              },
+              "service_tier": null,
+              "cache_creation": {
+                "ephemeral_1h_input_tokens": 0,
+                "ephemeral_5m_input_tokens": 0
+              },
+              "inference_geo": null,
+              "iterations": null,
+              "speed": null,
+              "fallback_credit": null
+            }
+          }
+        ],
+        "rate_limit_events": []
+      },
+      "raw_stdout_head": "{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"69f12045-0e78-4deb-a023-d1a8a1b94f2d\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"afffc3de-55ff-4e45-b9b6-411c70a63729\",\"session_id\":\"ff7ad146-0abb-4cfb-8c23-7fcec725031e\",\"written_at\":\"2026-12-08T04:33:11.728Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"c8bb0798-7f33-4833-824d-59ffedc3ca5e\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"af8bdabf-ea36-454d-bdd4-5ac64346bf9f\",\"session_id\":\"ff7ad146-0abb-4cfb-8c23-7fcec725031e\",\"written_at\":\"2026-12-08T04:33:11.728Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"c8bb0798-7f33-4833-824d-59ffedc3ca5e\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"output\":\"{}\\n\",\"stdout\":\"{}\\n\",\"stderr\":\"\",\"exit_code\":0,\"outcome\":\"success\",\"uuid\":\"4768702f-c6b5-4ab7-9c28-20035d24509b\",\"session_id\":\"ff7ad146-0abb-4cfb-8c23-7fcec725031e\",\"written_at\":\"2026-12-08T04:33:11.737Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"69f12045-0e78-4deb-a023-d1a8a1b94f2d\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"output\":\"\",\"stdout\":\"\",\"stderr\":\"\",\"exit_code\":0,\"outcome\":\"success\",\"uuid\":\"5a4be1aa-",
+      "stderr": ""
+    }
+  },
+  "sandbox_smoke": {
+    "returncode": 1,
+    "timed_out": false,
+    "elapsed_ms": 823.6,
+    "parsed": {
+      "session_id": "593b3d49-abd9-4d08-9cf2-0691f31b5dcd",
+      "result_subtype": "success",
+      "is_error": true,
+      "result_text": "Failed to authenticate: OAuth session expired and could not be refreshed",
+      "result_usage": {
+        "output_tokens_details": {
+          "thinking_tokens": 0
+        },
+        "input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "output_tokens": 0,
+        "server_tool_use": {
+          "web_search_requests": 0,
+          "web_fetch_requests": 0
+        },
+        "service_tier": "standard",
+        "cache_creation": {
+          "ephemeral_1h_input_tokens": 0,
+          "ephemeral_5m_input_tokens": 0
+        },
+        "inference_geo": "",
+        "iterations": [],
+        "speed": "standard",
+        "fallback_credit": null
+      },
+      "model_usage": {},
+      "assistant_usages": [
+        {
+          "msg_id": "16b494c9-ea60-4f16-9144-5ec917a7fc1a",
+          "model": "<synthetic>",
+          "usage": {
+            "output_tokens_details": null,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "server_tool_use": {
+              "web_search_requests": 0,
+              "web_fetch_requests": 0
+            },
+            "service_tier": null,
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 0,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "inference_geo": null,
+            "iterations": null,
+            "speed": null,
+            "fallback_credit": null
+          }
+        }
+      ],
+      "rate_limit_events": []
+    },
+    "raw_stdout_head": "{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"0e384949-6e74-46e9-bd15-70de7904ecb8\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"5f06b8fd-664e-4035-938b-80ef4b8c574f\",\"session_id\":\"593b3d49-abd9-4d08-9cf2-0691f31b5dcd\",\"written_at\":\"2026-12-08T04:33:13.613Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_started\",\"hook_id\":\"22abf5ff-e99c-459e-82f5-279c641514b9\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"uuid\":\"3442317b-9013-4605-8054-997b7a9bf56e\",\"session_id\":\"593b3d49-abd9-4d08-9cf2-0691f31b5dcd\",\"written_at\":\"2026-12-08T04:33:13.613Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"22abf5ff-e99c-459e-82f5-279c641514b9\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"output\":\"{}\\n\",\"stdout\":\"{}\\n\",\"stderr\":\"\",\"exit_code\":0,\"outcome\":\"success\",\"uuid\":\"ea5689f9-2a63-485b-9fd7-0bf7ea60c996\",\"session_id\":\"593b3d49-abd9-4d08-9cf2-0691f31b5dcd\",\"written_at\":\"2026-12-08T04:33:13.613Z\"}\n{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_id\":\"0e384949-6e74-46e9-bd15-70de7904ecb8\",\"hook_name\":\"SessionStart:startup\",\"hook_event\":\"SessionStart\",\"output\":\"\",\"stdout\":\"\",\"stderr\":\"\",\"exit_code\":0,\"outcome\":\"success\",\"uuid\":\"4f63b9da-",
+    "stderr": ""
+  }
+}
