@@ -56,18 +56,18 @@ pub(super) const ROWS: &[Row] = &[
     },
     Row {
         capability: Capability::AutomationsStarter,
-        routes: &[route(Verb::Post, "/api/projects/**/automations/starter")],
-        state: not_built,
+        routes: &[route(Verb::Post, "/api/projects/*/automations/starter")],
+        state: available,
     },
     Row {
         capability: Capability::AutomationsTemplates,
         routes: &[route(Verb::Get, "/api/automations/templates")],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::AutomationsUpcoming,
         routes: &[route(Verb::Get, "/api/automations/upcoming")],
-        state: not_built,
+        state: available,
     },
     Row {
         capability: Capability::AutomationsPowerGate,

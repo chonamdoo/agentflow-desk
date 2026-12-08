@@ -1054,18 +1054,22 @@ async fn handle_automations(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                if let Some(trig) = body.get("trigger")
-                    && let Err(msg) = crate::automation_engine::validate_trigger_spec(trig)
-                {
-                    return Some(json_error_opts(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        &msg,
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
-                let res = run_db(ctx.db, move |db| db.create_automation(&body)).await;
+                let resolved = match crate::automations_catalog::resolve_create_automation_payload(
+                    &body,
+                    ctx.data_dir,
+                ) {
+                    Ok(v) => v,
+                    Err((status, code, msg)) => {
+                        return Some(json_error_opts(
+                            status,
+                            code,
+                            &msg,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                };
+                let res = run_db(ctx.db, move |db| db.create_automation(&resolved)).await;
                 Some(match res {
                     Ok(auto) => {
                         json_response_opts(StatusCode::CREATED, &auto, ctx.csp_host, ctx.skip_csp)
@@ -1387,6 +1391,40 @@ async fn handle_automations(
             Err(err) => db_error_response(err, &b1),
         });
     }
+    if path == "/automations/templates" && matches!(*method, Method::GET | Method::HEAD) {
+        let items = crate::automations_catalog::list_templates(ctx.data_dir);
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &items,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    if path == "/automations/upcoming" && matches!(*method, Method::GET | Method::HEAD) {
+        let q = parse_query_map(ctx.raw_query);
+        let project_id = q
+            .get("projectId")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let limit = q
+            .get("limit")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(20);
+        let data_dir = ctx.data_dir.to_path_buf();
+        let res = run_db(ctx.db, move |db| {
+            crate::automations_catalog::list_upcoming_runs(
+                db,
+                &data_dir,
+                project_id.as_deref(),
+                limit,
+            )
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
     if path == "/automations/power-gate" && matches!(*method, Method::GET | Method::HEAD) {
         let snapshot = if let Some(ref server_state) = ctx.server_state {
             server_state.power_gate.refresh().await;
@@ -1482,6 +1520,9 @@ async fn handle_automations(
     if let Some(rest) = path.strip_prefix("/projects/")
         && let Some((pid, sub)) = rest.split_once("/automations/")
     {
+        if pid.is_empty() || pid.contains('/') {
+            return None;
+        }
         let project_id = pid.to_string();
         match (method, sub) {
             (&Method::GET, "settings") => {
@@ -1502,6 +1543,27 @@ async fn handle_automations(
                 let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                 let res = run_db(ctx.db, move |db| {
                     db.set_project_automation_settings(&project_id, enabled)
+                })
+                .await;
+                return Some(match res {
+                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+            (&Method::POST, "starter") => {
+                let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+                    Ok(v) => v,
+                    Err(r) => return Some(*r),
+                };
+                let enable = body.get("enable").and_then(Value::as_bool).unwrap_or(false);
+                let data_dir = ctx.data_dir.to_path_buf();
+                let res = run_db(ctx.db, move |db| {
+                    crate::automations_catalog::create_starter_set(
+                        db,
+                        &data_dir,
+                        &project_id,
+                        enable,
+                    )
                 })
                 .await;
                 return Some(match res {

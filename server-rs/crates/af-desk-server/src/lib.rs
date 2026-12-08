@@ -8,6 +8,7 @@ pub mod agy_routing;
 pub mod artifact_security;
 pub mod auth;
 pub mod automation_engine;
+pub mod automations_catalog;
 pub mod body_limit;
 pub mod boot_hold;
 pub mod bot_chat_runner;

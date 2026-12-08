@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod af_delegations;
+pub mod automations_schedule;
 pub mod bot_approvals;
 pub mod bot_browser_db;
 pub mod bot_genui;

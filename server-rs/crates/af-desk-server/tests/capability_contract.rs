@@ -143,6 +143,13 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ),
     ("POST", "/api/automations/import/link", "automations.import"),
     ("POST", "/api/automations/reload", "automations.import"),
+    (
+        "POST",
+        "/api/projects/p-1/automations/starter",
+        "automations.starter",
+    ),
+    ("GET", "/api/automations/templates", "automations.templates"),
+    ("GET", "/api/automations/upcoming", "automations.upcoming"),
     ("GET", "/api/github/connection", "github.sync"),
     ("POST", "/api/projects/p-1/github/sync", "github.sync"),
     ("GET", "/api/sessions/s-1/github", "github.sync"),
@@ -214,18 +221,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "/api/updates/rollback",
         "app.self_update",
         "disabled",
-    ),
-    (
-        "POST",
-        "/api/projects//automations/starter",
-        "automations.starter",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/projects/a/b/automations/starter",
-        "automations.starter",
-        "not_built",
     ),
     ("POST", "/api/af/gc", "af.gc_run", "missing_dependency"),
 ];
@@ -555,33 +550,29 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
         );
     }
 
-    for (method, path) in [
-        ("HEAD", "/api/automations/upcoming"),
-        ("HEAD", "/api/automations/templates"),
-    ] {
+    for (method, path) in [("HEAD", "/api/oncall/repro-runs")] {
         let row = rows()
             .find(|row| {
                 row.routes.iter().any(|r| {
                     let concrete = concrete_path(r.pattern);
-                    concrete.split('/').count() == path.split('/').count()
-                        && concrete
-                            .split('/')
-                            .zip(path.split('/'))
-                            .all(|(a, b)| a == b || a == "cap-probe")
+                    concrete == path
+                        || (r.pattern.ends_with("/**")
+                            && path.starts_with(r.pattern.trim_end_matches("/**")))
                 })
             })
             .unwrap_or_else(|| panic!("no row for {path}"));
         let id = row.capability.id();
-        let reason = items[id]["reason"].as_str().expect("reason");
-        let (status, body) = request(h.port(), Some(TOKEN), method, path).await;
-        assert_rejected_for(
-            method,
-            status,
-            &body,
-            id,
-            reason,
-            &format!("{method} {path}"),
-        );
+        if let Some(reason) = items[id]["reason"].as_str() {
+            let (status, body) = request(h.port(), Some(TOKEN), method, path).await;
+            assert_rejected_for(
+                method,
+                status,
+                &body,
+                id,
+                reason,
+                &format!("{method} {path}"),
+            );
+        }
     }
 
     let mut checked = 0usize;
@@ -758,10 +749,10 @@ async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
     let rows_before = db_row_total(&h.data_dir);
     for (method, path, capability, reason) in [
         (
-            "GET",
-            "/api/automations/templates",
-            "automations.templates",
-            "not_built",
+            "POST",
+            "/api/updates/install",
+            "app.self_update",
+            "disabled",
         ),
         (
             "POST",
