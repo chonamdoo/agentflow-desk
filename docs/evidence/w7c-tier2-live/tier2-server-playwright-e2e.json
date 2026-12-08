@@ -1,0 +1,502 @@
+{
+  "af_live_cli_acceptance": "1",
+  "constants_unmodified_check": {},
+  "setup_status": {
+    "complete_status": 200,
+    "status": 200,
+    "checks": [
+      {
+        "id": "claude",
+        "installed": true,
+        "state": "missing",
+        "loggedIn": false,
+        "version": "2.1.339",
+        "message": "Claude Code \ub85c\uadf8\uc778\uc774 \ud544\uc694\ud569\ub2c8\ub2e4"
+      },
+      {
+        "id": "codex",
+        "installed": true,
+        "state": "ok",
+        "loggedIn": true,
+        "version": "0.174.0",
+        "message": "\ub85c\uadf8\uc778\ub428"
+      },
+      {
+        "id": "agy",
+        "installed": true,
+        "state": "unknown",
+        "loggedIn": null,
+        "version": null,
+        "message": "\uc138\uc158 \uc2dc\uc791 \uc2dc \ud655\uc778"
+      },
+      {
+        "id": "gh",
+        "installed": true,
+        "state": "ok",
+        "loggedIn": true,
+        "version": "2.97.0",
+        "message": "\ub85c\uadf8\uc778\ub428"
+      },
+      {
+        "id": "git",
+        "installed": true,
+        "state": "ok",
+        "loggedIn": null,
+        "version": "2.54.0",
+        "message": "\uc0ac\uc6a9\uc790 \uc815\ubcf4 \uc124\uc815\ub428"
+      },
+      {
+        "id": "node",
+        "installed": true,
+        "state": "ok",
+        "loggedIn": null,
+        "version": "24.14.1",
+        "message": "Node.js 24.14.1"
+      }
+    ]
+  },
+  "models_refresh": {
+    "agy_refresh": {
+      "http_status": 200,
+      "status": "live",
+      "error": null,
+      "count": 20,
+      "sample_ids": [
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-low",
+        "gemini-4-carbon-medium",
+        "gemini-4-carbon-high"
+      ]
+    },
+    "codex_refresh": {
+      "http_status": 200,
+      "status": "live",
+      "error": null,
+      "count": 8,
+      "sample_ids": [
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "gpt-6.1-terra",
+        "gpt-6.1-sol",
+        "gpt-6-astra",
+        "gpt-6-sol"
+      ]
+    },
+    "claude_refresh": {
+      "http_status": 200,
+      "status": "live",
+      "error": null,
+      "count": 5,
+      "sample_ids": [
+        "default",
+        "opus",
+        "claude-fable-5-2[1m]",
+        "sonnet",
+        "haiku"
+      ]
+    },
+    "chat_models_status": 404,
+    "chat_models_count": 0
+  },
+  "workflow": {
+    "project_status": 201,
+    "composition_check": {
+      "status": 200,
+      "body": {
+        "digest": "ed40229385e6e11a978503f9c726342dc6b834051f05c39903ede069e50e220d",
+        "digestExpanded": "7a14b2b9845c92c09f17ddd0e43341dc05f6e627f8c708cab456a49fdc108913",
+        "disposition": "pr",
+        "edges": [
+          {
+            "collector": null,
+            "edgeClass": "forward",
+            "from": "plan",
+            "generated": false,
+            "key": "validated",
+            "to": "work"
+          },
+          {
+            "collector": null,
+            "edgeClass": "forward",
+            "from": "review",
+            "generated": false,
+            "key": "approve",
+            "to": "spec_check"
+          },
+          {
+            "collector": "work",
+            "edgeClass": "rework",
+            "from": "review",
+            "generated": false,
+            "key": "request-changes",
+            "to": "work"
+          },
+          {
+            "collector": null,
+            "edgeClass": "forward",
+            "from": "spec",
+            "generated": false,
+            "key": "baselined",
+            "to": "plan"
+          },
+          {
+            "collector": null,
+            "edgeClass": "forward",
+            "from": "spec_check",
+            "generated": false,
+            "key": "met",
+            "to": "done"
+          },
+          {
+            "collector": "plan",
+            "edgeClass": "rework",
+            "from": "spec_check",
+            "generated": false,
+            "key": "unmet",
+            "to": "plan"
+          },
+          {
+            "collector": null,
+            "edgeClass": "forward",
+            "from": "verify",
+            "generated": false,
+            "key": "error",
+            "to": "@blocked"
+          },
+          {
+            "collector": "work",
+            "edgeClass": "rework",
+            "from": "verify",
+            "generated": false,
+            "key": "fail",
+            "to": "work"
+          },
+          {
+            "collector": null,
+            "edgeClass": "forward",
+            "from": "verify",
+            "generated": false,
+            "key": "green",
+            "to": "review"
+          },
+          {
+            "collector": null,
+            "edgeClass": "forward",
+            "from": "work",
+            "generated": false,
+            "key": "exited",
+            "to": "verify"
+          },
+          {
+            "collector": null,
+            "edgeClass": "revision",
+            "from": "done",
+            "generated": true,
+            "key": "stale(spec)",
+            "to": "spec"
+          },
+          {
+            "collector": null,
+            "edgeClass": "revision",
+            "from": "done",
+            "generated": true,
+            "key": "stale(plan)",
+            "to": "plan"
+          },
+          {
+            "collector": null,
+            "edgeClass": "revision",
+            "from": "plan",
+            "generated": true,
+            "key": "stale(spec)",
+            "to": "spec"
+          },
+          {
+            "collector": null,
+            "edgeClass": "revision",
+            "from": "review",
+            "generated": true,
+            "key": "stale(spec)",
+            "to": "spec"
+          },
+          {
+            "collector": null,
+            "edgeClass": "revision",
+            "from": "review",
+            "generated": true,
+            "key": "stale(plan)",
+            "to": "plan"
+          },
+          {
+            "collector": null,
+            "edgeClass": "revision",
+            "from": "spec_check",
+            "generated": true,
+            "key": "stale(spec)",
+            "to": "spec"
+          },
+          {
+            "collector": null,
+            "edgeClass": "revision",
+            "from": "spec_check",
+            "generated": true,
+            "key": "stale(plan)",
+            "to": "plan"
+          },
+          {
+            "collector": null,
+            "edgeClass": "revision",
+            "from": "verify",
+            "generated": true,
+            "key": "stale(spec)",
+            "to": "spec"
+          },
+          {
+            "collector": null,
+            "edgeClass": "revision",
+            "from": "verify",
+            "generated": true,
+            "key": "stale(plan)",
+            "to": "plan"
+          },
+          {
+            "collector": null,
+            "edgeClass": "revision",
+            "from": "work",
+            "generated": true,
+            "key": "stale(spec)",
+            "to": "spec"
+          },
+          {
+            "collector": null,
+            "edgeClass": "revision",
+            "from": "work",
+            "generated": true,
+            "key": "stale(plan)",
+            "to": "plan"
+          }
+        ],
+        "entry": "spec",
+        "errors": [],
+        "fuelBound": 110,
+        "graphId": "w7c-tier2-flow",
+        "nodes": [
+          {
+            "collector": false,
+            "kind": "done",
+            "name": "done",
+            "params": {
+              "disposition": "pr"
+            },
+            "phase": null,
+            "roundsMax": null,
+            "scope": "run"
+          },
+          {
+            "collector": true,
+            "kind": "plan",
+            "name": "plan",
+            "params": {
+              "max_tasks": 1
+            },
+            "phase": "planned",
+            "roundsMax": "policy.max_plan_revs",
+            "scope": "run"
+          },
+          {
+            "collector": false,
+            "kind": "review",
+            "name": "review",
+            "params": {
+              "min_approvals": 2
+            },
+            "phase": "verifying",
+            "roundsMax": null,
+            "scope": "run"
+          },
+          {
+            "collector": false,
+            "kind": "spec",
+            "name": "spec",
+            "params": {},
+            "phase": "spec_pending",
+            "roundsMax": null,
+            "scope": "run"
+          },
+          {
+            "collector": false,
+            "kind": "spec_check",
+            "name": "spec_check",
+            "params": {},
+            "phase": "verifying",
+            "roundsMax": null,
+            "scope": "run"
+          },
+          {
+            "collector": false,
+            "kind": "verify",
+            "name": "verify",
+            "params": {},
+            "phase": "verifying",
+            "roundsMax": null,
+            "scope": "run"
+          },
+          {
+            "collector": true,
+            "kind": "agent_step",
+            "name": "work",
+            "params": {
+              "prompt_ref": "prompts/work.md",
+              "workspace": "integration"
+            },
+            "phase": "executing",
+            "roundsMax": "policy.review_rounds_max",
+            "scope": "run"
+          }
+        ],
+        "ok": true,
+        "version": 1
+      }
+    },
+    "composition_put": {
+      "status": 200,
+      "id": "w7c-tier2-flow"
+    },
+    "settings_patch_status": 200,
+    "resolve_models": {
+      "status": 200,
+      "body": {
+        "default": {
+          "effort": "low",
+          "inherited": false,
+          "model": "claude-sonnet-5-5",
+          "provider": "claude"
+        },
+        "flowKey": ".agent-flow/compositions/w7c-tier2-flow.yaml",
+        "steps": {
+          "plan": {
+            "effort": "low",
+            "inherited": false,
+            "model": "claude-sonnet-5-5",
+            "provider": "claude"
+          },
+          "review": {
+            "effort": "high",
+            "inherited": false,
+            "model": "gpt-5.4",
+            "provider": "codex"
+          },
+          "spec_check": {
+            "effort": "low",
+            "inherited": true,
+            "model": "claude-sonnet-5-5",
+            "provider": "claude"
+          },
+          "work": {
+            "effort": "medium",
+            "inherited": false,
+            "model": "gemini-4-neon-medium",
+            "provider": "agy"
+          }
+        }
+      }
+    }
+  },
+  "live_agy_session": {
+    "create_status": 201,
+    "session_id": "fdc37f34-4448-4899-998d-92d4d4e26724",
+    "turn1_status": "completed",
+    "turn1_error": null,
+    "turn1_reply": "AGY_LIVE_T1_OK",
+    "turn1_resume_token_present": "<REDACTED>",
+    "turn1_usage": null,
+    "switch_status": 200,
+    "switched_model": "gemini-4-carbon-medium",
+    "msg2_status": 200,
+    "turn2_status": "completed",
+    "turn2_error": null,
+    "turn2_reply": "AGY_LIVE_T1_OK\nAGY_LIVE_T2_SWITCH_OK",
+    "turn2_usage": null
+  },
+  "work_items": {
+    "add_status": 201,
+    "in_progress_status": 200,
+    "verified_done_without_evidence_status": 400,
+    "verified_done_without_evidence_code": "evidence_required_for_completion",
+    "verified_done_with_evidence_status": 200,
+    "drop_status": 200,
+    "compact_status": 200,
+    "items": [
+      {
+        "createdAt": "2026-12-08T04:45:47.598885+00:00",
+        "evidenceRef": "tier2:agy:live-pass",
+        "id": "wi-1",
+        "originTurnSeq": 1,
+        "projectId": "33aaa2e7-f9bc-447a-942f-423acb47cb1d",
+        "sessionId": "fdc37f34-4448-4899-998d-92d4d4e26724",
+        "status": "verified_done",
+        "title": "Verify live AGY run",
+        "updatedAt": "2026-12-08T04:45:47.602531+00:00",
+        "verbatimConstraint": "AGY_LIVE_CONSTRAINT_1"
+      },
+      {
+        "createdAt": "2026-12-08T04:45:47.599010+00:00",
+        "evidenceRef": null,
+        "id": "wi-2",
+        "originTurnSeq": 1,
+        "projectId": "33aaa2e7-f9bc-447a-942f-423acb47cb1d",
+        "sessionId": "fdc37f34-4448-4899-998d-92d4d4e26724",
+        "status": "dropped_by_user",
+        "title": "Drop optional item",
+        "updatedAt": "2026-12-08T04:45:47.603581+00:00",
+        "verbatimConstraint": "DROPPED_ITEM_2"
+      }
+    ]
+  },
+  "live_claude_session_auth_check": {
+    "status": "failed",
+    "error": {
+      "code": "auth_required",
+      "message": "Claude \uc778\uc99d\uc774 \ud544\uc694\ud569\ub2c8\ub2e4: Failed to authenticate: OAuth session expired and could not be refreshed\n\ud130\ubbf8\ub110\uc5d0\uc11c `claude login` \uc2e4\ud589 \ub610\ub294 \uc124\uc815\uc5d0\uc11c \ub85c\uadf8\uc778\ud55c \ub4a4 \ub2e4\uc2dc \uc2dc\ub3c4\ud574\uc8fc\uc138\uc694.",
+      "recoverable": true
+    }
+  },
+  "live_codex_session_quota_check": {
+    "status": "failed",
+    "error": {
+      "code": "usage_limit_reached",
+      "message": "Codex \uc0ac\uc6a9 \ud55c\ub3c4\uc5d0 \ub3c4\ub2ec\ud588\uc2b5\ub2c8\ub2e4: You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 10:00 PM.\n\ud558\ub2e8 \ubaa8\ub378 \uc120\ud0dd\uc5d0\uc11c \ub2e4\ub978 \ud504\ub85c\ubc14\uc774\ub354(claude, agy)\ub098 \uacc4\uc815\uc73c\ub85c \uc804\ud658\ud574 \uc774\uc5b4\uc11c \uc9c4\ud589\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4.",
+      "recoverable": true
+    }
+  },
+  "playwright_a2ui_live": {
+    "bot_id": "487bdb74-aeee-41d0-8d83-d266f8bb8a27",
+    "toggle_before": "false",
+    "toggle_after": "true",
+    "validation_error_shown": true,
+    "bot_replied_in_ui": true,
+    "form_count_after_reload": 0,
+    "bot_messages": [
+      {
+        "role": "user",
+        "content": "[Owner form submission (blk-w7c-t2-form)]\n- targetEnv: staging-eu"
+      },
+      {
+        "role": "assistant",
+        "content": "\uc2e4\ud589 \uc2e4\ud328 \u00b7 Antigravity (agy) does not enforce read-only or unattended ACP permission locks yet (providers.agy_read_only). Select Claude or Codex instead."
+      }
+    ],
+    "page_errors": []
+  },
+  "class_b_off_check": {
+    "unauth_snapshot_status": 401,
+    "setup_status": 200,
+    "agy_refresh_status": 200,
+    "agy_refresh_result_status": "live",
+    "agy_models_count": 20,
+    "chat_models_status": 404,
+    "chat_models_count": 0
+  }
+}
