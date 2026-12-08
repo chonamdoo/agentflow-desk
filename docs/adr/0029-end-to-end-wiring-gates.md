@@ -85,6 +85,35 @@ G1(배선 실패)과 G3(미소비 설정 필드)의 초기 허용목록은 [`ADR
 3. **수정 시 동시 제거:** 어떤 `G-id` 결함을 수정하면 같은 PR에서 해당 `G-id`를 허용목록에서 제거해야 한다. 이미 통과하는 항목이 허용목록에 남아 있어도 실패한다.
 4. **종료 목표 (0건):** 병행 유령 기능 해소 작업이 마무리되는 시점의 최종 감사에서 G1·G3 허용목록 모두 **0건**이 되어야 한다.
 
+### 3.1 CI에서 돌지 않는 시험 목록 (`unrun-tests-shrink-only`)
+
+`tools/ci-unrun-tests-pending.txt`는 `server-rs` 워크스페이스와 `desk-protocol`의 시험 대상 가운데 `tools/check-adr-ci.sh`의 어느 CI 단계도 돌리지 않는 것을 한 줄에 하나씩 적는다. 시험 대상은 `cargo metadata --no-deps --offline`이 알려 주는 대로 센다. 줄 형식은 다음과 같다.
+
+- 통합 시험: 대상 파일의 저장소 기준 경로(예: `server-rs/crates/af-desk-server/tests/foo.rs`).
+- 단위 시험: `<크레이트 경로>#lib` 또는 `<크레이트 경로>#bin:<이름>`. 라이브러리나 바이너리의 소스 트리에 `#[test]`, `#[<경로>::test]`, `cfg(test)`가 코드로 있을 때만 대상이 된다(주석과 문자열은 보지 않는다). 소스 트리는 `src/` 아래 파일로 근사하며, `mod`를 따라가지는 않는다.
+
+CI가 도는 시험의 집합은 `bash tools/check-adr-ci.sh --print-ssot`의 `TEST|` 줄에서 읽는다. 이 줄은 단계 실행기가 쓰는 같은 인자 배열(`SERVER_TEST_TARGETS`, `STAGE10_CARGO_TEST_SPECS` 등)에서 만든다. 줄의 인자는 다음처럼 읽는다.
+
+- 인자가 없으면 라이브러리, 바이너리, 통합 시험 전부를 돌린 것이다. `--lib`, `--bins`, `--bin <이름>`, `--test <이름>`은 그 대상만, `--tests`와 `--all-targets`는 전부를 돌린 것으로 센다.
+- `--doc`, `--example(s)`, `--bench(es)`는 선택을 좁히기만 하고 시험 대상을 돌린 것으로 세지 않는다.
+- `--` 뒤에 시험 이름 필터가 붙은 실행은 그 대상을 온전히 돌린 것으로 세지 않는다.
+- `--features`, `--no-default-features`, `--all-features`는 필수 기능(`required-features`) 판정에 반영한다. 필수 기능이 켜지지 않는 시험은 돌지 않는 것으로 본다.
+- 알려진 값 없는 플래그(`--locked`, `--offline`, `--frozen`, `--release`, `--quiet`, `--no-fail-fast`) 말고 모르는 토큰, 위치 인자, `--플래그=값` 꼴, 값이 빠진 `--test`는 아무것도 돌리지 않은 것으로 센다(닫힌 쪽으로 실패).
+- `cargo metadata`가 `test = false`로 알리는 대상은 `cargo test`가 돌리지 않으므로 돌지 않는 것으로 본다.
+
+규칙은 다음과 같다.
+
+1. 존재하는 시험 대상이 CI 단계에도 목록에도 없으면 실패한다. 새 시험은 CI 단계에 붙이거나, 그 시험을 새로 들이는 같은 diff에서만 목록에 올린다.
+2. 목록에 줄을 더하는 diff는, 그 줄의 대상을 같은 diff가 처음 들일 때만 통과한다. 처음 들이는 경우는 다음 넷뿐이다.
+   - 통합 시험 파일이 diff에서 새로 추가된 경우.
+   - `Cargo.toml`이 새로 추가된 크레이트의 모든 시험 대상(통합과 단위).
+   - 기존 `Cargo.toml`에 새로 더한 `[[test]]` 항목이 가리키는 파일 하나. 단, 그 파일이 `tests/<이름>.rs`나 `tests/<이름>/main.rs`처럼 자동으로 찾아지는 위치가 아닐 때만 통과한다. 이미 있던 시험에 `[[test]]`와 `required-features`를 붙여 숨기는 것은 새 대상이 아니다.
+   - `src/bin/<x>.rs` 또는 `src/bin/<x>/main.rs`가 새로 추가된 경우의 `<크레이트 경로>#bin:<x>` 하나.
+   그 밖의 증가와 줄 바꿔치기는 실패한다. 기존 크레이트의 라이브러리에 첫 시험을 넣는 경우(`#lib`)나 `#[test]` 줄을 더하는 것만으로는 목록에 올릴 수 없다. 그 시험은 CI 단계에 붙여야 한다. 목록 파일을 지우거나 이름을 바꾸거나 바이너리 diff로 바꿔도 실패한다. 목록은 이 규칙의 소스 파일과 같은 diff에서만 새로 만들 수 있다.
+3. 목록의 대상을 CI 단계가 이미 돌리거나 대상이 없어졌는데 줄이 남아 있어도 실패한다.
+4. 대상을 열거하거나 CI 선언을 읽을 수 없으면(목록·`check-adr-ci.sh`·`server-rs/Cargo.toml`이 빠짐, `--print-ssot` 실패, 선언이 비었거나 형식이 틀림) 통과가 아니라 실패한다. 이 저장소 상태 검사는 `--staged`와 `--base`(작업 트리를 본다), `--check-repo-guards`, `--check-pending-zero`에서 돈다. `--diff`와 `--diff-file`은 작업 트리와 무관할 수 있어 diff 쪽 검사만 돈다. `--staged`는 인덱스가 아니라 작업 트리를 읽는다. 스크립트와 목록 둘 다 없는 저장소는 이 시스템을 쓰지 않는 것으로 보고 넘긴다.
+5. 분류: 규칙은 Class A 영구 검사다. 목록의 내용은 이행기 자료이고 목표는 0줄이다.
+
 ---
 
 ## 4. Class A / Class B 경계 및 실행·CI 전환 (`ADR-0002` §2.3, `ADR-0023`)
@@ -95,6 +124,7 @@ G1(배선 실패)과 G3(미소비 설정 필드)의 초기 허용목록은 [`ADR
 | `G1`의 UI 차단 기능 표지(`ADR-0027` `capability::gate()`, `snapshot.capabilities`, `capabilityState()`) | **Class A (영구 코어)** | [`ADR-0027`](0027-desk-capability-flags-and-fail-closed-gate.md) §3을 따른다(관문·집합은 영구, 개별 `not_built` 고정 답은 구현 시 제거) |
 | `G1` UI 숨김·비활성화 증명에 사용하는 GPUI 화면 갤러리(`ADR-0026`) | **Class B (삭제 가능 하네스)** | [`ADR-0026`](0026-gpui-screen-gallery-and-layout-gate.md) §3–§4를 따른다. 갤러리가 Unship되더라도 G1 관문 자체(Class A)는 유지하며, UI 숨김·비활성화 증명은 단위·컴포넌트 시험으로 계속 강제한다 |
 | `G1`·`G3` 축소 전용 허용목록 파일의 항목 목록 | **임시 (이행기)** | 유령 기능 해소 완료 시 0건으로 비운다. 단, "허용목록 추가 금지·미등록 항목 0건" 규칙 자체는 Class A 영구 검사로 유지한다 |
+| CI에서 돌지 않는 시험 축소 전용 목록 파일의 항목 (`tools/ci-unrun-tests-pending.txt`) | **임시 (이행기)** | 목록의 모든 시험이 CI 단계에 붙으면 0줄로 비운다. `unrun-tests-shrink-only` 규칙 자체는 Class A 영구 검사로 유지한다 |
 
 ### 로컬 실행 우선과 향후 CI 배선
 

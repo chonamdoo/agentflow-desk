@@ -785,6 +785,144 @@ fn path_has_protected_component(target: &Path, base_cwd: &Path) -> bool {
         .is_some_and(|resolved| touches_protected(&resolved, &canon_base))
 }
 
+const BOT_PROTECTED_WALK_MAX_DEPTH: usize = 32;
+const BOT_PROTECTED_WALK_MAX_ENTRIES: usize = 10_000;
+
+fn directory_holds_protected_entry_within(
+    dir: &Path,
+    max_depth: usize,
+    max_entries: usize,
+    seen: &mut usize,
+) -> bool {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    while let Some((current, depth)) = stack.pop() {
+        if !std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_dir()) {
+            return true;
+        }
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            *seen += 1;
+            if *seen > max_entries {
+                return true;
+            }
+            let name = entry.file_name();
+            if crate::workspace_isolation::BOT_PROTECTED_PATH_NAMES
+                .iter()
+                .any(|protected| name.eq_ignore_ascii_case(protected))
+            {
+                return true;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                return true;
+            };
+            if file_type.is_dir() {
+                if depth + 1 > max_depth {
+                    return true;
+                }
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    false
+}
+
+const REMOVAL_GLOB_METACHARACTERS: [char; 4] = ['*', '?', '[', '{'];
+
+fn removal_target_has_glob_component(target: &Path, base_cwd: &Path) -> bool {
+    let lexical_base = lexically_normalized(base_cwd);
+    let canon_base = std::fs::canonicalize(base_cwd).ok();
+    let relative = if target.is_absolute() {
+        target
+            .strip_prefix(base_cwd)
+            .or_else(|_| target.strip_prefix(&lexical_base))
+            .ok()
+            .or_else(|| {
+                canon_base
+                    .as_deref()
+                    .and_then(|base| target.strip_prefix(base).ok())
+            })
+            .unwrap_or(target)
+    } else {
+        target
+    };
+    relative.components().any(|component| match component {
+        std::path::Component::Normal(name) => name
+            .to_str()
+            .is_none_or(|name| name.contains(REMOVAL_GLOB_METACHARACTERS)),
+        std::path::Component::Prefix(_)
+        | std::path::Component::RootDir
+        | std::path::Component::CurDir
+        | std::path::Component::ParentDir => false,
+    })
+}
+
+fn literal_path_within_workspace(target: &Path, base_cwd: &Path) -> Option<PathBuf> {
+    let literal = lexically_normalized(&if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        base_cwd.join(target)
+    });
+    let within = literal.starts_with(lexically_normalized(base_cwd))
+        || std::fs::canonicalize(base_cwd)
+            .ok()
+            .is_some_and(|canon_base| literal.starts_with(canon_base));
+    within.then_some(literal)
+}
+
+fn removal_walk_roots(target: &Path, base_cwd: &Path) -> Option<[PathBuf; 2]> {
+    if removal_target_has_glob_component(target, base_cwd) {
+        return None;
+    }
+    let literal = literal_path_within_workspace(target, base_cwd)?;
+    let canonical = resolve_path_for_containment(target, base_cwd)?;
+    Some([canonical, literal])
+}
+
+fn removal_root_holds_protected_entry(root: &Path, seen: &mut usize) -> bool {
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_dir() => directory_holds_protected_entry_within(
+            root,
+            BOT_PROTECTED_WALK_MAX_DEPTH,
+            BOT_PROTECTED_WALK_MAX_ENTRIES,
+            seen,
+        ),
+        Ok(_) => false,
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn removal_targets_hold_protected_entry(targets: &[PathBuf], base_cwd: &Path) -> bool {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for target in targets {
+        let Some(target_roots) = removal_walk_roots(target, base_cwd) else {
+            return true;
+        };
+        for root in target_roots {
+            let resolved = std::fs::canonicalize(&root).unwrap_or(root);
+            if !roots.contains(&resolved) {
+                roots.push(resolved);
+            }
+        }
+    }
+    let walk = || {
+        let mut seen = 0usize;
+        roots
+            .iter()
+            .any(|root| removal_root_holds_protected_entry(root, &mut seen))
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(walk)
+        }
+        _ => walk(),
+    }
+}
+
 fn strip_file_uri_scheme_ci(raw: &str) -> Option<&str> {
     let prefix = raw.get(..7)?;
     if !prefix.eq_ignore_ascii_case("file://") {
@@ -1012,8 +1150,11 @@ pub fn permission_outcome_for_policy_with_context(
             let all_contained = !target_paths.is_empty()
                 && target_paths.iter().all(|target| {
                     path_is_within_root(target, base_cwd, base_cwd)
+                        && literal_path_within_workspace(target, base_cwd).is_some()
                         && !path_has_protected_component(target, base_cwd)
-                });
+                })
+                && !(matches!(kind, "delete" | "move")
+                    && removal_targets_hold_protected_entry(&target_paths, base_cwd));
             let kinds: &[&str] = if all_contained {
                 &ALLOW_ONCE_OR_REJECT_ONCE
             } else {
@@ -7445,6 +7586,279 @@ done
             outcome(&real, &root.join("other/../real_ws/.git/hooks/pre-commit")),
             "reject",
             "dot-dot detour must not hide a protected name behind a .git symlink"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bot_workspace_write_delete_and_move_of_directory_holding_protected_entry_rejected() {
+        let root = std::env::temp_dir().join(format!("agy-bww-dirwalk-{}", uuid::Uuid::new_v4()));
+        let workspace = root.join("workspace");
+        for dir in [
+            workspace.join("vendor/pkg/.GIT"),
+            workspace.join("plain/inner"),
+            workspace.join("agentdir/deep/.agent-flow"),
+        ] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        std::fs::write(workspace.join("plain/inner/a.txt"), "x").expect("file");
+        let options = json!([
+            { "optionId": "allow", "kind": "allow_once" },
+            { "optionId": "reject", "kind": "reject_once" }
+        ]);
+        let outcome = |kind: &str, target: &str| -> String {
+            let req = json!({
+                "toolCall": {
+                    "toolCallId": "tc-dirwalk",
+                    "kind": kind,
+                    "rawInput": { "path": target }
+                },
+                "options": options
+            });
+            permission_outcome_for_policy_with_context(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::BotWorkspaceWrite,
+                &req,
+                Some(&workspace),
+                &[],
+                false,
+                false,
+            )["optionId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        for kind in ["delete", "move"] {
+            assert_eq!(outcome(kind, "vendor"), "reject", "{kind} vendor");
+            assert_eq!(outcome(kind, "agentdir"), "reject", "{kind} agentdir");
+            assert_eq!(outcome(kind, "plain"), "allow", "{kind} plain");
+        }
+        assert_eq!(outcome("edit", "vendor/pkg/file.txt"), "allow");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bot_workspace_write_directory_walk_covers_literal_path_and_never_follows_links() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .expect("temp")
+            .join(format!("agy-bww-linkwalk-{}", uuid::Uuid::new_v4()));
+        let workspace = root.join("workspace");
+        for dir in [
+            workspace.join("vendor/pkg/.git"),
+            workspace.join("node_modules/.pnpm/foo@1/node_modules/foo"),
+            workspace.join("plain/inner"),
+            workspace.join("holder"),
+            workspace.join("vendor/other/pkg"),
+            root.join("sibling"),
+        ] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        std::os::unix::fs::symlink(
+            ".pnpm/foo@1/node_modules/foo",
+            workspace.join("node_modules/foo"),
+        )
+        .expect("pnpm link");
+        std::os::unix::fs::symlink("..", workspace.join("plain/loop")).expect("cycle link");
+        std::os::unix::fs::symlink("../vendor", workspace.join("plain/to_vendor"))
+            .expect("link to vendor");
+        std::os::unix::fs::symlink("../plain", workspace.join("holder/.git")).expect(".git link");
+        std::os::unix::fs::symlink("vendor", workspace.join("lnk")).expect("lnk");
+        let options = json!([
+            { "optionId": "allow", "kind": "allow_once" },
+            { "optionId": "reject", "kind": "reject_once" }
+        ]);
+        let outcome = |kind: &str, target: &str| -> String {
+            let req = json!({
+                "toolCall": {
+                    "toolCallId": "tc-linkwalk",
+                    "kind": kind,
+                    "rawInput": { "path": target }
+                },
+                "options": options
+            });
+            permission_outcome_for_policy_with_context(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::BotWorkspaceWrite,
+                &req,
+                Some(&workspace),
+                &[],
+                false,
+                false,
+            )["optionId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        for kind in ["delete", "move", "edit", "write"] {
+            assert_eq!(
+                outcome(kind, "node_modules/foo/../../../outside.txt"),
+                "reject",
+                "{kind} literal path escaping the workspace through a link"
+            );
+        }
+        for kind in ["delete", "move"] {
+            assert_eq!(
+                outcome(kind, "node_modules/foo/../../vendor"),
+                "reject",
+                "{kind} literal path through a link must walk the literal target"
+            );
+            assert_eq!(
+                outcome(kind, "node_modules/foo/../.."),
+                "reject",
+                "{kind} literal workspace root via link"
+            );
+            for linked in [
+                "lnk",
+                "lnk/",
+                "plain/to_vendor",
+                "plain/to_vendor/",
+                "node_modules/foo/../../lnk",
+                "node_modules/foo/../../lnk/",
+            ] {
+                assert_eq!(
+                    outcome(kind, linked),
+                    "reject",
+                    "{kind} link {linked} whose target holds a nested .git"
+                );
+            }
+            for glob in [
+                "vendor/*",
+                "*/pkg",
+                "v*/pkg",
+                "vendor/*/*",
+                "vendor/?ther",
+                "vendor/[o]ther",
+                "vendor/{other,pkg}",
+                "plain/*",
+            ] {
+                assert_eq!(outcome(kind, glob), "reject", "{kind} glob {glob}");
+            }
+            assert_eq!(
+                outcome(kind, "node_modules/foo/../../../sibling"),
+                "reject",
+                "{kind} literal path escaping the workspace through a link"
+            );
+            assert_eq!(outcome(kind, "holder"), "reject", "{kind} .git link entry");
+            assert_eq!(
+                outcome(kind, "plain"),
+                "allow",
+                "{kind} links inside a plain directory are not followed"
+            );
+        }
+        for pair in [
+            ["node_modules/foo/../../lnk", "vendor"],
+            ["node_modules/foo/../../lnk", "lnk"],
+            ["lnk", "vendor"],
+        ] {
+            let targets: Vec<PathBuf> = pair.iter().map(PathBuf::from).collect();
+            assert!(
+                removal_targets_hold_protected_entry(&targets, &workspace),
+                "multi-target {pair:?} must walk the linked directory"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_entry_walk_fails_closed_on_non_not_found_metadata_errors() {
+        let root = std::env::temp_dir().join(format!("agy-bww-metaerr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::write(root.join("file"), "x").expect("file");
+        std::os::unix::fs::symlink("loop", root.join("loop")).expect("self loop");
+        let mut seen = 0usize;
+        assert!(
+            removal_root_holds_protected_entry(&root.join("file/child"), &mut seen),
+            "NotADirectory must refuse"
+        );
+        assert!(
+            removal_root_holds_protected_entry(&root.join("loop/child"), &mut seen),
+            "FilesystemLoop must refuse"
+        );
+        assert!(
+            !removal_root_holds_protected_entry(&root.join("absent"), &mut seen),
+            "genuinely absent target is not a protected entry"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bot_workspace_write_removal_ignores_glob_characters_in_workspace_root_itself() {
+        let root = std::env::temp_dir().join(format!("agy-bww-brackets-{}", uuid::Uuid::new_v4()));
+        let workspace = root.join("ws[1]{a}");
+        std::fs::create_dir_all(workspace.join("plain")).expect("mkdir");
+        std::fs::create_dir_all(root.join("outer/.git")).expect("outer");
+        let options = json!([
+            { "optionId": "allow", "kind": "allow_once" },
+            { "optionId": "reject", "kind": "reject_once" }
+        ]);
+        let outcome = |target: &str| -> String {
+            let req = json!({
+                "toolCall": {
+                    "toolCallId": "tc-brackets",
+                    "kind": "delete",
+                    "rawInput": { "path": target }
+                },
+                "options": options
+            });
+            permission_outcome_for_policy_with_context(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::BotWorkspaceWrite,
+                &req,
+                Some(&workspace),
+                &[],
+                false,
+                false,
+            )["optionId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert_eq!(outcome("plain"), "allow");
+        assert_eq!(
+            outcome(&workspace.join("plain").display().to_string()),
+            "allow"
+        );
+        assert_eq!(outcome("plain/*"), "reject");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bot_workspace_write_directory_walk_runs_under_multi_thread_runtime() {
+        let root = std::env::temp_dir().join(format!("agy-bww-mt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("vendor/.git")).expect("mkdir");
+        let targets = vec![root.join("vendor")];
+        assert!(removal_targets_hold_protected_entry(&targets, &root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn protected_entry_walk_fails_closed_beyond_bounds() {
+        let root = std::env::temp_dir().join(format!("agy-bww-walkbound-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("a/b/c")).expect("mkdir");
+        for i in 0..5 {
+            std::fs::write(root.join(format!("f{i}.txt")), "x").expect("file");
+        }
+        assert!(!directory_holds_protected_entry_within(
+            &root, 8, 100, &mut 0
+        ));
+        assert!(directory_holds_protected_entry_within(&root, 8, 4, &mut 0));
+        assert!(directory_holds_protected_entry_within(
+            &root, 1, 100, &mut 0
+        ));
+        let mut shared = 0usize;
+        assert!(!directory_holds_protected_entry_within(
+            &root.join("a"),
+            8,
+            3,
+            &mut shared
+        ));
+        assert!(
+            directory_holds_protected_entry_within(&root.join("a"), 8, 3, &mut shared),
+            "budget is shared across walk roots"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -26,6 +26,8 @@ pub struct ServerBenchReport {
     pub amfi_warmup_ms: f64,
     pub cold_p50_ms: f64,
     pub cold_p95_ms: f64,
+    pub cold_min_ms: f64,
+    pub cold_samples_ms: Vec<f64>,
     pub idle_rss_kib: u64,
     pub health_p50_ms: f64,
     pub health_p95_ms: f64,
@@ -96,16 +98,37 @@ impl Drop for ChildProcessGuard {
     }
 }
 
+fn nearest_rank(sorted: &[f64], pct: f64) -> Option<f64> {
+    let last = sorted.len().checked_sub(1)?;
+    let idx = ((sorted.len() as f64 * pct.clamp(0.0, 1.0)).ceil() as usize)
+        .saturating_sub(1)
+        .min(last);
+    sorted.get(idx).copied()
+}
+
 pub fn percentile_ms(samples: &[f64], pct: f64) -> Option<f64> {
-    if samples.is_empty() {
-        return None;
-    }
     let mut s = samples.to_vec();
     s.sort_by(|a, b| a.total_cmp(b));
-    let idx = ((s.len() as f64 * pct.clamp(0.0, 1.0)).ceil() as usize)
-        .saturating_sub(1)
-        .min(s.len() - 1);
-    s.get(idx).copied()
+    nearest_rank(&s, pct)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColdSummary {
+    pub min_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub sorted_ms: Vec<f64>,
+}
+
+pub fn summarize_cold_samples(samples: &[f64]) -> Option<ColdSummary> {
+    let mut sorted_ms = samples.to_vec();
+    sorted_ms.sort_by(|a, b| a.total_cmp(b));
+    Some(ColdSummary {
+        min_ms: *sorted_ms.first()?,
+        p50_ms: nearest_rank(&sorted_ms, 0.50)?,
+        p95_ms: nearest_rank(&sorted_ms, 0.95)?,
+        sorted_ms,
+    })
 }
 
 pub fn median_u64(samples: &[u64]) -> Option<u64> {
@@ -355,10 +378,13 @@ pub async fn run_server_bench(cfg: &ServerBenchConfig) -> Result<ServerBenchRepo
             (health_samples, snapshot_samples) = (h, s);
         }
     }
+    let cold = summarize_cold_samples(&cold_samples).ok_or("no cold samples")?;
     Ok(ServerBenchReport {
         amfi_warmup_ms,
-        cold_p50_ms: percentile_ms(&cold_samples, 0.50).ok_or("no cold samples")?,
-        cold_p95_ms: percentile_ms(&cold_samples, 0.95).ok_or("no cold samples")?,
+        cold_min_ms: cold.min_ms,
+        cold_p50_ms: cold.p50_ms,
+        cold_p95_ms: cold.p95_ms,
+        cold_samples_ms: cold.sorted_ms,
         idle_rss_kib: median_u64(&rss_samples).ok_or("no rss samples")?,
         health_p50_ms: percentile_ms(&health_samples, 0.50).ok_or("no health samples")?,
         health_p95_ms: percentile_ms(&health_samples, 0.95).ok_or("no health samples")?,
@@ -390,6 +416,17 @@ mod tests {
         let fifty: Vec<f64> = (1..=50).rev().map(f64::from).collect();
         assert_eq!(percentile_ms(&fifty, 0.95), Some(48.0));
         assert_eq!(median_u64(&[300, 100, 200]), Some(200));
+    }
+
+    #[test]
+    fn summarize_cold_samples_sorts_and_derives_min_and_percentiles() {
+        let input = [190.0, 120.5, 300.25, 130.0, 125.0];
+        let got = summarize_cold_samples(&input).expect("summary");
+        assert_eq!(got.sorted_ms, vec![120.5, 125.0, 130.0, 190.0, 300.25]);
+        assert_eq!(got.min_ms, 120.5);
+        assert_eq!(got.p50_ms, 130.0);
+        assert_eq!(got.p95_ms, 300.25);
+        assert_eq!(summarize_cold_samples(&[]), None);
     }
 
     #[tokio::test]
