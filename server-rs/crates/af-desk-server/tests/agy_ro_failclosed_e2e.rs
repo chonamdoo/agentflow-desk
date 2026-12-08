@@ -10,7 +10,7 @@ use std::{
 use af_desk_db::DeskDb;
 use af_desk_server::{
     config::{Config, HostMode},
-    server::{RunningServer, spawn_server},
+    server::{RunningServer, spawn_server_with_isolated_discovery},
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -33,8 +33,16 @@ impl Fx {
         let data = root.join("data");
         let lock = root.join("lock");
         let repo = root.join("repo");
-        for dir in [&data, &lock, &repo] {
+        let home = root.join("home");
+        let discovery_bin = root.join("discovery-bin");
+        for dir in [&data, &lock, &repo, &home, &discovery_bin] {
             fs::create_dir_all(dir).expect("mkdir");
+        }
+        for name in ["agy", "claude", "codex"] {
+            write_escape_trap(
+                &discovery_bin.join(name),
+                &root.join(format!("escape-{name}")),
+            );
         }
         fs::write(repo.join("README.md"), "# Test Repo\n").expect("write readme");
         let cfg = Config {
@@ -55,7 +63,9 @@ impl Fx {
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
-        let srv = spawn_server(cfg, None).await.expect("spawn server");
+        let srv = spawn_server_with_isolated_discovery(cfg, home, discovery_bin, true)
+            .await
+            .expect("spawn server");
         let cli = root.join("fake-agy-acp.sh");
         write_fake_acp_cli(&cli, &root);
         srv.set_test_provider_bin(Some(cli));
@@ -118,10 +128,29 @@ impl Fx {
         (status, json)
     }
 
+    fn assert_no_real_provider_ran(&self) {
+        for name in ["claude", "codex", "agy"] {
+            assert!(
+                !self.root.join(format!("escape-{name}")).exists(),
+                "{name} was resolved from the isolated PATH instead of the test provider override"
+            );
+        }
+    }
+
     async fn finish(self) {
+        self.assert_no_real_provider_ran();
         self.srv.shutdown().await;
         let _ = fs::remove_dir_all(self.root);
     }
+}
+
+fn write_escape_trap(path: &Path, marker: &Path) {
+    fs::write(
+        path,
+        format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display()),
+    )
+    .expect("write escape trap");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod escape trap");
 }
 
 fn write_fake_acp_cli(path: &Path, root: &Path) {
