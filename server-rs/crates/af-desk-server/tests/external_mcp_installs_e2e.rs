@@ -525,7 +525,7 @@ done
             .any(|a| a == "--process-per-session")
     );
     assert!(
-        !SupportedProvider::Agy.descriptor().capabilities.read_only,
+        !af_desk_server::providers::read_only_supported(SupportedProvider::Agy),
         "ProvidersAgyReadOnly must remain disabled"
     );
 

@@ -862,7 +862,7 @@ impl ModelDiscoveryCache {
                     "fork": false,
                     "images": false,
                     "planMode": false,
-                    "readOnly": provider.descriptor().capabilities.read_only,
+                    "readOnly": crate::providers::read_only_supported(provider),
                     "reasoningEffort": desc.models.reasoning_effort,
                     "mcp": true,
                     "skills": true,
