@@ -1962,8 +1962,16 @@ case "$cmd" in
     if [ -f "{root}/status-done" ]; then
       case "$sub_mode" in
         summary)
+          printf '%s\n' started >> "{root}/summary-started.log"
+          if [ -f "{root}/summary-slow" ]; then
+            sleep 0.4
+          fi
           if [ -f "{root}/summary-unavailable" ]; then
             exit 1
+          fi
+          if [ -f "{root}/summary-malformed" ]; then
+            printf '%s\n' '{{"summary":{{"sha":"0123456789abcdef0123456789abcdef01234567"}}}}'
+            exit 0
           fi
           printf '%s\n' '{{"summary":{{"sha":"0123456789abcdef0123456789abcdef01234567","verify":[]}}}}'
           ;;
@@ -1989,6 +1997,32 @@ case "$cmd" in
                 printf '%s\n' 'boom' >&2
                 exit 2
                 ;;
+              slowendless)
+                wn=0
+                if [ -f "{root}/watch-count" ]; then wn=$(cat "{root}/watch-count"); fi
+                wn=$((wn + 1))
+                printf '%s' "$wn" > "{root}/watch-count"
+                sleep 0.15
+                printf '%s\n' '{run_created}'
+                printf 'status --watch: max events reached at seq %s -- resume with --after-seq %s\n' "$((wn * 10))" "$((wn * 10))" >&2
+                exit 1
+                ;;
+              slowpaged)
+                if [ -z "$sub_after" ]; then
+                  sleep 0.5
+                  printf '%s\n' '{run_created}'
+                  printf '%s\n' 'status --watch: max events reached at seq 1000 -- resume with --after-seq 1000' >&2
+                  exit 1
+                fi
+                printf '%s\n' '{run_done}'
+                exit 0
+                ;;
+              slowdone)
+                printf '%s\n' started >> "{root}/watch-started.log"
+                sleep 0.4
+                printf '%s\n' '{run_done}'
+                exit 0
+                ;;
             esac
           fi
           if [ -f "{root}/watch-paged" ] && [ -z "$sub_after" ]; then
@@ -1999,6 +2033,10 @@ case "$cmd" in
           printf '%s\n' '{run_done}'
           ;;
         *)
+          if [ -f "{root}/board-slow" ]; then
+            printf '%s\n' started >> "{root}/board-started.log"
+            sleep 0.4
+          fi
           printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"{run}","desired":"done","card_state":"DONE"}}]}}\n' "$sub_proj"
           ;;
       esac
@@ -2838,6 +2876,7 @@ async fn estop_pauses_the_poller_and_never_aborts_the_af_run() {
         },
         Duration::from_millis(40),
         Duration::from_secs(60),
+        Duration::from_secs(120),
     ));
     assert_holds("the poller must stay idle while estop is on", || {
         rig.db
@@ -2862,6 +2901,7 @@ async fn estop_pauses_the_poller_and_never_aborts_the_af_run() {
 async fn spawn_rig_poller(
     rig: &SubmitRig,
     max_wait: Duration,
+    run_done_budget: Duration,
 ) -> (String, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
     let AfDelegationOutcome::Delegated {
         delegation_id,
@@ -2898,12 +2938,14 @@ async fn spawn_rig_poller(
         },
         Duration::from_millis(40),
         max_wait,
+        run_done_budget,
     ));
     (delegation_id, stop, poller)
 }
 
 async fn settle_rig_delegation_with_poller(rig: &SubmitRig, max_wait: Duration) -> String {
-    let (delegation_id, stop, poller) = spawn_rig_poller(rig, max_wait).await;
+    let (delegation_id, stop, poller) =
+        spawn_rig_poller(rig, max_wait, Duration::from_secs(120)).await;
     let settled = tokio::time::timeout(Duration::from_secs(30), poller).await;
     let _ = stop.send(true);
     assert!(settled.is_ok(), "the poller must settle the delegation");
@@ -2953,7 +2995,8 @@ async fn assert_unreadable_watch_is_retried_not_failed(mode: &str, expected_watc
     let rig = SubmitRig::new();
     fs::write(rig.flag("status-done"), "").expect("write flag");
     fs::write(rig.flag("watch-mode"), mode).expect("write flag");
-    let (delegation_id, stop, poller) = spawn_rig_poller(&rig, Duration::from_secs(600)).await;
+    let (delegation_id, stop, poller) =
+        spawn_rig_poller(&rig, Duration::from_secs(600), Duration::from_secs(120)).await;
     let calls = wait_for_second_verification(&rig).await;
     let status = rig
         .db
@@ -2987,7 +3030,8 @@ async fn estop_raised_between_watch_pages_stops_the_page_loop() {
     let rig = SubmitRig::new();
     fs::write(rig.flag("status-done"), "").expect("write flag");
     fs::write(rig.flag("watch-mode"), "endless").expect("write flag");
-    let (delegation_id, stop, poller) = spawn_rig_poller(&rig, Duration::from_secs(600)).await;
+    let (delegation_id, stop, poller) =
+        spawn_rig_poller(&rig, Duration::from_secs(600), Duration::from_secs(120)).await;
     let watch_calls = |rig: &SubmitRig| {
         status_arg_lines(rig)
             .iter()
@@ -3014,6 +3058,172 @@ async fn estop_raised_between_watch_pages_stops_the_page_loop() {
     let _ = tokio::time::timeout(Duration::from_secs(30), poller).await;
     assert_ne!(status, "FAILED");
     assert_ne!(status, "DONE_VERIFIED");
+}
+
+fn marker_count(rig: &SubmitRig, name: &str) -> usize {
+    fs::read_to_string(rig.root.join(name))
+        .map(|c| c.lines().count())
+        .unwrap_or(0)
+}
+
+async fn wait_for_marker(rig: &SubmitRig, name: &str, at_least: usize) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while marker_count(rig, name) < at_least {
+        assert!(Instant::now() < deadline, "timed out waiting for {name}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn finish_poller(stop: watch::Sender<bool>, poller: tokio::task::JoinHandle<()>) {
+    let _ = stop.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(30), poller).await;
+}
+
+#[tokio::test]
+async fn read_budget_exhaustion_is_retried_and_the_cursor_carries_over() {
+    let rig = SubmitRig::new();
+    fs::write(rig.flag("status-done"), "").expect("write flag");
+    fs::write(rig.flag("watch-mode"), "slowendless").expect("write flag");
+    let (delegation_id, stop, poller) =
+        spawn_rig_poller(&rig, Duration::from_secs(600), Duration::from_millis(400)).await;
+    let calls = wait_for_second_verification(&rig).await;
+    assert!((2..=4).contains(&calls), "{calls}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let resumed = loop {
+        let watch_lines: Vec<String> = status_arg_lines(&rig)
+            .into_iter()
+            .filter(|l| l.contains("--watch"))
+            .collect();
+        if let Some(line) = watch_lines.get(calls) {
+            break line.clone();
+        }
+        assert!(Instant::now() < deadline, "no second attempt watch call");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let status = rig
+        .db
+        .get_af_delegation(&delegation_id)
+        .expect("read")
+        .status;
+    assert_ne!(status, "FAILED");
+    finish_poller(stop, poller).await;
+    assert!(
+        resumed.contains("--after-seq"),
+        "the next attempt must resume from the carried cursor: {resumed}"
+    );
+}
+
+#[tokio::test]
+async fn cursor_from_an_exhausted_budget_lets_a_long_ledger_reach_done_verified() {
+    let rig = SubmitRig::new();
+    fs::write(rig.flag("status-done"), "").expect("write flag");
+    fs::write(rig.flag("watch-mode"), "slowpaged").expect("write flag");
+    let (delegation_id, stop, poller) =
+        spawn_rig_poller(&rig, Duration::from_secs(600), Duration::from_millis(300)).await;
+    let settled = tokio::time::timeout(Duration::from_secs(30), poller).await;
+    let _ = stop.send(true);
+    assert!(settled.is_ok(), "attempt two must resume and finish");
+    let rec = rig.db.get_af_delegation(&delegation_id).expect("read");
+    assert_eq!(rec.status, "DONE_VERIFIED", "{rec:?}");
+}
+
+#[tokio::test]
+async fn estop_raised_during_the_board_read_prevents_the_summary_read() {
+    let rig = SubmitRig::new();
+    fs::write(rig.flag("status-done"), "").expect("write flag");
+    fs::write(rig.flag("board-slow"), "").expect("write flag");
+    let (delegation_id, stop, poller) =
+        spawn_rig_poller(&rig, Duration::from_secs(600), Duration::from_secs(120)).await;
+    wait_for_marker(&rig, "board-started.log", 1).await;
+    rig.db.set_estop(true).expect("estop on");
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let summaries = marker_count(&rig, "summary-started.log");
+    let status = rig
+        .db
+        .get_af_delegation(&delegation_id)
+        .expect("read")
+        .status;
+    finish_poller(stop, poller).await;
+    assert_eq!(summaries, 0);
+    assert_eq!(status, "RUNNING");
+}
+
+async fn assert_estop_during_read_blocks_finalize(
+    setup: &[(&str, &str)],
+    marker: &str,
+    expected_final: &str,
+    expected_reason: Option<&str>,
+) {
+    let rig = SubmitRig::new();
+    fs::write(rig.flag("status-done"), "").expect("write flag");
+    for (name, content) in setup {
+        fs::write(rig.flag(name), content).expect("write flag");
+    }
+    let (delegation_id, stop, poller) =
+        spawn_rig_poller(&rig, Duration::from_secs(600), Duration::from_secs(120)).await;
+    wait_for_marker(&rig, marker, 1).await;
+    rig.db.set_estop(true).expect("estop on");
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let held = rig.db.get_af_delegation(&delegation_id).expect("read");
+    assert_eq!(held.status, "RUNNING", "{held:?}");
+    rig.db.set_estop(false).expect("estop off");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let settled = loop {
+        let rec = rig.db.get_af_delegation(&delegation_id).expect("read");
+        if rec.status != "RUNNING" {
+            break rec;
+        }
+        assert!(Instant::now() < deadline, "never settled after estop off");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+    finish_poller(stop, poller).await;
+    assert_eq!(settled.status, expected_final, "{settled:?}");
+    if let Some(reason) = expected_reason {
+        assert_eq!(settled.receipt_json.expect("receipt")["reason"], reason);
+    }
+}
+
+#[tokio::test]
+async fn estop_raised_during_the_last_watch_read_blocks_done_verified_until_cleared() {
+    assert_estop_during_read_blocks_finalize(
+        &[("watch-mode", "slowdone")],
+        "watch-started.log",
+        "DONE_VERIFIED",
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn estop_raised_during_the_summary_read_blocks_the_conditions_unmet_failure() {
+    assert_estop_during_read_blocks_finalize(
+        &[("summary-slow", ""), ("summary-malformed", "")],
+        "summary-started.log",
+        "FAILED",
+        Some("summary_conditions_unmet"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn estop_raised_during_the_summary_read_blocks_the_max_wait_failure() {
+    let rig = SubmitRig::new();
+    fs::write(rig.flag("status-done"), "").expect("write flag");
+    fs::write(rig.flag("summary-slow"), "").expect("write flag");
+    fs::write(rig.flag("summary-unavailable"), "").expect("write flag");
+    let (delegation_id, stop, poller) =
+        spawn_rig_poller(&rig, Duration::from_millis(500), Duration::from_secs(120)).await;
+    wait_for_marker(&rig, "summary-started.log", 5).await;
+    rig.db.set_estop(true).expect("estop on");
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let held = rig.db.get_af_delegation(&delegation_id).expect("read");
+    assert_eq!(held.status, "RUNNING", "{held:?}");
+    rig.db.set_estop(false).expect("estop off");
+    let settled = tokio::time::timeout(Duration::from_secs(30), poller).await;
+    let _ = stop.send(true);
+    assert!(settled.is_ok());
+    let rec = rig.db.get_af_delegation(&delegation_id).expect("read");
+    assert_eq!(rec.status, "FAILED", "{rec:?}");
 }
 
 #[tokio::test]

@@ -395,6 +395,7 @@ fi
             },
             Duration::from_millis(20),
             Duration::from_millis(60),
+            Duration::from_secs(120),
         ),
     )
     .await
@@ -495,6 +496,7 @@ async fn p0_1_poller_terminates_cleanly_when_af_run_is_permanently_missing() {
             },
             Duration::from_millis(15),
             Duration::from_millis(40),
+            Duration::from_secs(120),
         ),
     )
     .await
@@ -635,6 +637,7 @@ fi
             },
             Duration::from_millis(10),
             Duration::from_millis(450),
+            Duration::from_secs(120),
         ),
     )
     .await

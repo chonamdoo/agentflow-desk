@@ -528,14 +528,17 @@ async fn poll_interrupted(ctx: &AfDelegationPollContext) -> bool {
             .unwrap_or(true)
 }
 
-async fn read_run_done_line(ctx: &AfDelegationPollContext) -> RunDoneRead {
+async fn read_run_done_line(
+    ctx: &AfDelegationPollContext,
+    budget: Duration,
+    cursor: &mut Option<u64>,
+) -> RunDoneRead {
     let started = Instant::now();
-    let mut after: Option<u64> = None;
     for _ in 0..RUN_DONE_PAGE_LIMIT {
         if poll_interrupted(ctx).await {
             return RunDoneRead::Interrupted;
         }
-        if started.elapsed() >= RUN_DONE_TOTAL_BUDGET {
+        if started.elapsed() >= budget {
             return RunDoneRead::Unavailable;
         }
         let mut tail = vec![
@@ -544,7 +547,7 @@ async fn read_run_done_line(ctx: &AfDelegationPollContext) -> RunDoneRead {
             "--watch".to_string(),
             "--events".to_string(),
         ];
-        if let Some(seq) = after {
+        if let Some(seq) = *cursor {
             tail.push("--after-seq".to_string());
             tail.push(seq.to_string());
         }
@@ -561,14 +564,18 @@ async fn read_run_done_line(ctx: &AfDelegationPollContext) -> RunDoneRead {
             return RunDoneRead::Absent;
         }
         match parse_resume_after_seq(&out.stderr) {
-            Some(seq) if seq > after.unwrap_or(0) => after = Some(seq),
+            Some(seq) if seq > cursor.unwrap_or(0) => *cursor = Some(seq),
             _ => return RunDoneRead::Unavailable,
         }
     }
     RunDoneRead::Unavailable
 }
 
-async fn verify_finished_run(ctx: &AfDelegationPollContext) -> DoneVerdict {
+async fn verify_finished_run(
+    ctx: &AfDelegationPollContext,
+    budget: Duration,
+    cursor: &mut Option<u64>,
+) -> DoneVerdict {
     if poll_interrupted(ctx).await {
         return DoneVerdict::Interrupted;
     }
@@ -591,7 +598,7 @@ async fn verify_finished_run(ctx: &AfDelegationPollContext) -> DoneVerdict {
     let Some(summary_sha) = parse_af_summary_conditions(&summary_out.stdout) else {
         return DoneVerdict::Unmet("summary_conditions_unmet");
     };
-    let verdict = match read_run_done_line(ctx).await {
+    match read_run_done_line(ctx, budget, cursor).await {
         RunDoneRead::Found(line) => DoneVerdict::Verified {
             summary_sha,
             run_done_event_sha256: run_done_line_sha256(&line),
@@ -599,15 +606,7 @@ async fn verify_finished_run(ctx: &AfDelegationPollContext) -> DoneVerdict {
         RunDoneRead::Absent => DoneVerdict::Unmet("run_done_event_missing"),
         RunDoneRead::Unavailable => DoneVerdict::Unobservable("af_status_unavailable"),
         RunDoneRead::Interrupted => DoneVerdict::Interrupted,
-    };
-    if matches!(
-        verdict,
-        DoneVerdict::Verified { .. } | DoneVerdict::Unmet(_)
-    ) && poll_interrupted(ctx).await
-    {
-        return DoneVerdict::Interrupted;
     }
-    verdict
 }
 
 pub fn format_korean_delegation_completion_summary(
@@ -1729,7 +1728,8 @@ fn spawn_af_delegation_poller_with_delay(
         }
         let poll_interval = delegation_poll_interval();
         let max_wait = delegation_max_wait();
-        poll_af_delegation_until_terminal(ctx, poll_interval, max_wait).await;
+        poll_af_delegation_until_terminal(ctx, poll_interval, max_wait, RUN_DONE_TOTAL_BUDGET)
+            .await;
     });
 }
 
@@ -1738,7 +1738,9 @@ pub async fn poll_af_delegation_until_terminal(
     mut ctx: AfDelegationPollContext,
     poll_interval: Duration,
     max_wait: Duration,
+    run_done_budget: Duration,
 ) {
+    let mut run_done_cursor: Option<u64> = None;
     let mut active_wait_elapsed = Duration::ZERO;
     let mut last_clock_tick = Instant::now();
     let mut last_non_terminal = ctx.initial_status.clone();
@@ -1856,7 +1858,8 @@ pub async fn poll_af_delegation_until_terminal(
                         if worktree.is_none() {
                             worktree = ctx.initial_worktree.clone();
                         }
-                        match verify_finished_run(&ctx).await {
+                        match verify_finished_run(&ctx, run_done_budget, &mut run_done_cursor).await
+                        {
                             DoneVerdict::Verified {
                                 summary_sha,
                                 run_done_event_sha256,
@@ -1879,14 +1882,17 @@ pub async fn poll_af_delegation_until_terminal(
                                     }),
                                     &ctx.origin,
                                 );
-                                finalize_delegation(
+                                if !finalize_delegation(
                                     &ctx,
                                     AF_DELEGATION_STATUS_DONE_VERIFIED,
                                     Some(run_done_event_sha256),
                                     receipt,
                                     &final_status,
                                 )
-                                .await;
+                                .await
+                                {
+                                    continue;
+                                }
                                 return;
                             }
                             DoneVerdict::Unmet(reason) => {
@@ -1908,14 +1914,17 @@ pub async fn poll_af_delegation_until_terminal(
                                     }),
                                     &ctx.origin,
                                 );
-                                finalize_delegation(
+                                if !finalize_delegation(
                                     &ctx,
                                     AF_DELEGATION_STATUS_FAILED,
                                     None,
                                     receipt,
                                     &final_status,
                                 )
-                                .await;
+                                .await
+                                {
+                                    continue;
+                                }
                                 return;
                             }
                             DoneVerdict::Unobservable(reason) => {
@@ -1924,7 +1933,7 @@ pub async fn poll_af_delegation_until_terminal(
                                 unobservable_since.get_or_insert_with(Instant::now);
                                 last_unobservable_reason = reason;
                             }
-                            DoneVerdict::Interrupted => {}
+                            DoneVerdict::Interrupted => continue,
                         }
                     }
                     PolledAfRunStatus::Aborted {
@@ -1951,14 +1960,17 @@ pub async fn poll_af_delegation_until_terminal(
                             }),
                             &ctx.origin,
                         );
-                        finalize_delegation(
+                        if !finalize_delegation(
                             &ctx,
                             AF_DELEGATION_STATUS_CANCELLED,
                             None,
                             receipt,
                             &final_status,
                         )
-                        .await;
+                        .await
+                        {
+                            continue;
+                        }
                         return;
                     }
                     PolledAfRunStatus::Failed {
@@ -1985,14 +1997,17 @@ pub async fn poll_af_delegation_until_terminal(
                             }),
                             &ctx.origin,
                         );
-                        finalize_delegation(
+                        if !finalize_delegation(
                             &ctx,
                             AF_DELEGATION_STATUS_FAILED,
                             None,
                             receipt,
                             &final_status,
                         )
-                        .await;
+                        .await
+                        {
+                            continue;
+                        }
                         return;
                     }
                 }
@@ -2028,14 +2043,17 @@ pub async fn poll_af_delegation_until_terminal(
                 }),
                 &ctx.origin,
             );
-            finalize_delegation(
+            if !finalize_delegation(
                 &ctx,
                 AF_DELEGATION_STATUS_FAILED,
                 None,
                 receipt,
                 &final_status,
             )
-            .await;
+            .await
+            {
+                continue;
+            }
             return;
         }
 
@@ -2082,7 +2100,10 @@ async fn finalize_delegation(
     run_done_event_sha256: Option<String>,
     receipt: Value,
     terminal_status: &PolledAfRunStatus,
-) {
+) -> bool {
+    if poll_interrupted(ctx).await {
+        return false;
+    }
     let upd = UpdateAfDelegationStatusInput {
         delegation_id: ctx.delegation_id.clone(),
         status: db_status.to_string(),
@@ -2096,7 +2117,7 @@ async fn finalize_delegation(
         Ok((_, true))
     );
     if !transitioned {
-        return;
+        return true;
     }
 
     let summary_text =
@@ -2136,6 +2157,7 @@ async fn finalize_delegation(
         }
     }
     sync_db_events_and_notify(&ctx.db, &ctx.realtime).await;
+    true
 }
 
 #[cfg(test)]
@@ -2428,20 +2450,33 @@ mod tests {
 
     const REAL_RUN_ID: &str = "0192f3a4-5b6c-7000-8000-000000000001";
     const REAL_REVIEW_LINE: &str = r#"{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"evidence.review","time":"2026-12-01T00:00:05Z","attributes":{"agent_flow.run_id":"0192f3a4-5b6c-7000-8000-000000000001","agent_flow.seq":5,"agent_flow.record.hash":"4cd9e3810f88b9cf3f0f314fba15efe94d906bf314fb19f71b68299a3d7bd5fb","agent_flow.actor.kind":"reviewer","agent_flow.span.kind":"run"}}"#;
-    const REAL_DONE_LINE: &str = r#"{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"run.done","time":"2026-12-01T00:00:06Z","attributes":{"agent_flow.run_id":"0192f3a4-5b6c-7000-8000-000000000001","agent_flow.seq":6,"agent_flow.record.hash":"ad2898a21d861217333ec21ef4e8c074a281534d0f83ee3d8ff7e45ece0ae65b","agent_flow.actor.kind":"controller","agent_flow.span.kind":"run"}}"#;
+    const UNSORTED_DONE_LINE: &str = r#"{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"run.done","time":"2026-12-01T00:00:06Z","attributes":{"agent_flow.run_id":"0192f3a4-5b6c-7000-8000-000000000001","agent_flow.seq":6,"agent_flow.record.hash":"ad2898a21d861217333ec21ef4e8c074a281534d0f83ee3d8ff7e45ece0ae65b","agent_flow.actor.kind":"controller","agent_flow.span.kind":"run"}}"#;
+
+    const SORTED_DONE_LINE: &str = r#"{"attributes":{"agent_flow.actor.kind":"controller","agent_flow.record.hash":"ad2898a21d861217333ec21ef4e8c074a281534d0f83ee3d8ff7e45ece0ae65b","agent_flow.run_id":"0192f3a4-5b6c-7000-8000-000000000001","agent_flow.seq":6,"agent_flow.span.kind":"run"},"name":"run.done","parent_span_id":null,"schema":"af-events/1","span_id":"bf31c492df405b0c","time":"2026-12-01T00:00:06Z","trace_id":"0192f3a45b6c70008000000000000001"}"#;
+
+    #[test]
+    fn run_done_line_with_keys_sorted_as_real_af_emits_them_is_found_and_hashed_raw() {
+        let stdout = format!("{SORTED_DONE_LINE}\n");
+        let line = extract_run_done_line(&stdout, REAL_RUN_ID).expect("sorted run.done line");
+        assert_eq!(line, SORTED_DONE_LINE);
+        assert_eq!(
+            run_done_line_sha256(line),
+            format!("{:x}", Sha256::digest(SORTED_DONE_LINE.as_bytes()))
+        );
+    }
 
     #[test]
     fn run_done_hash_covers_the_raw_line_not_a_reserialization() {
-        let stdout = format!("{REAL_REVIEW_LINE}\n{REAL_DONE_LINE}\n");
+        let stdout = format!("{REAL_REVIEW_LINE}\n{UNSORTED_DONE_LINE}\n");
         let line = extract_run_done_line(&stdout, REAL_RUN_ID).expect("run.done line");
-        assert_eq!(line, REAL_DONE_LINE);
+        assert_eq!(line, UNSORTED_DONE_LINE);
         let raw_hash = run_done_line_sha256(line);
         let reserialized =
             serde_json::to_string(&serde_json::from_str::<Value>(line).expect("parse run.done"))
                 .expect("serialize run.done");
-        assert_ne!(reserialized, REAL_DONE_LINE);
+        assert_ne!(reserialized, UNSORTED_DONE_LINE);
         assert_ne!(raw_hash, run_done_line_sha256(&reserialized));
-        let expected = format!("{:x}", Sha256::digest(REAL_DONE_LINE.as_bytes()));
+        let expected = format!("{:x}", Sha256::digest(UNSORTED_DONE_LINE.as_bytes()));
         assert_eq!(raw_hash, expected);
     }
 
@@ -2449,8 +2484,9 @@ mod tests {
     fn run_done_line_is_found_only_by_schema_name_and_run_id() {
         assert_eq!(extract_run_done_line("", REAL_RUN_ID), None);
         let ledger_shape = r#"{"type":"run.done","seq":9,"payload":{}}"#;
-        let other_schema = REAL_DONE_LINE.replace("af-events/1", "af-events/2");
-        let other_run = REAL_DONE_LINE.replace(REAL_RUN_ID, "0192f3a4-5b6c-7000-8000-000000000002");
+        let other_schema = UNSORTED_DONE_LINE.replace("af-events/1", "af-events/2");
+        let other_run =
+            UNSORTED_DONE_LINE.replace(REAL_RUN_ID, "0192f3a4-5b6c-7000-8000-000000000002");
         let stdout =
             format!("{REAL_REVIEW_LINE}\nnot json\n{ledger_shape}\n{other_schema}\n{other_run}\n");
         assert_eq!(extract_run_done_line(&stdout, REAL_RUN_ID), None);
@@ -2458,8 +2494,8 @@ mod tests {
 
     #[test]
     fn run_done_line_hash_ignores_the_line_terminator_style() {
-        let lf = format!("{REAL_REVIEW_LINE}\n{REAL_DONE_LINE}\n");
-        let crlf = format!("{REAL_REVIEW_LINE}\r\n{REAL_DONE_LINE}\r\n");
+        let lf = format!("{REAL_REVIEW_LINE}\n{UNSORTED_DONE_LINE}\n");
+        let crlf = format!("{REAL_REVIEW_LINE}\r\n{UNSORTED_DONE_LINE}\r\n");
         let from_lf = extract_run_done_line(&lf, REAL_RUN_ID).expect("lf line");
         let from_crlf = extract_run_done_line(&crlf, REAL_RUN_ID).expect("crlf line");
         assert_eq!(
