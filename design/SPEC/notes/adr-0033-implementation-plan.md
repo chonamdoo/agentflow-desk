@@ -255,7 +255,7 @@ sh tools/gallery-gate.sh
      - 패스 실행(`DS/bot_chat_runner.rs:2758-2765`).
      - failover 후보 거름(`DS/bot_chat_runner.rs:3801-3806`).
      - 그룹 룸의 패스 실행(`DS/room_runner.rs:1736-1743`).
-     - `try_launch`(`DS/providers/mod.rs:65-66`). 검사가 어댑터의 `launch`보다 먼저 돈다. 요청을 채우는 자리가 내린 권한을 실어야 한다. 봇 쪽에서 확인한 호출처는 `DS/bot_chat_runner.rs:1991,2854`와 `DS/room_runner.rs:1822`다. `DS/routes_batch3/bot_genui_skills.rs:445`의 호출이 어떤 권한을 싣는지는 `[미확인]`이다.
+     - `try_launch`(`DS/providers/mod.rs:65-66`). 검사가 어댑터의 `launch`보다 먼저 돈다. 요청을 채우는 자리가 내린 권한을 실어야 한다. 봇 쪽에서 확인한 호출처는 `DS/bot_chat_runner.rs:1991,2854`와 `DS/room_runner.rs:1822`다. `DS/routes_batch3/bot_genui_skills.rs:445`의 호출은 이 의무의 대상이 아니다. 봇 턴의 권한 계산(`for_bot_turn`, `DS/providers/mod.rs:852`)을 거치지 않고 `ResolvedPermission::from_parts(NoTools, UnattendedReject, true)`로 값을 고정해 싣는다(`DS/routes_batch3/bot_genui_skills.rs:439-443`).
   5. **재개 결속 해시.** `build_binding_hash_for_cli`(`:5988-6004`)가 같은 입구를 쓴다. 저장소에 연결된 `workspace_write` 봇은 해시의 권한 줄이 바뀌어 CLI 세션이 한 번 재시드된다. `af-resume-binding/2`의 필드 구성은 그대로다(`:1492`).
   6. **AGY 경로 규칙(D5 1·2번).** `DS/agy_acp.rs:948-994`의 편집 종류 분기에 "대상 경로의 구성 요소에 보호 이름이 있으면 거부"를 더한다. 글자 그대로의 경로와 푼 경로 둘 다에 적용한다. 4번 뒤에는 AGY가 저장소 트리에서 돌지 않으므로, 이 규칙은 격리 폴더 안에 생긴 중첩 저장소와 심볼릭 링크 우회를 막는 바닥이다(`A33:224`).
      - **적어 두는 후보(이 조각의 범위 아님).** 에이전트가 자기 CLI의 허용 목록 파일을 고쳐 호스트의 승인을 끌 수 있다는 지적이 있다(§11의 2번). AGY가 cwd에서 읽는 설정·정책 파일이 무엇인지는 `[미확인]`이다. 확인되면 그 경로를 같은 보호 이름 상수에 더하는 것이 한 줄 변경이다. 확인 전에는 넣지 않는다. 근거 없이 경로를 막으면 시험이 "끄면 실패"를 보일 대상이 없다.
@@ -263,7 +263,7 @@ sh tools/gallery-gate.sh
   8. **화면 문구.** WP-3과 WP-4에서 미뤄 둔 "작업 폴더 수정" 설명 두 줄을 이 PR에서 바꾼다. GPUI 여정 시험과 Playwright 명세에 저장소 강등 사례를 더한다.
   9. **프로바이더 지원 검사를 표지 판정으로 바꾼다(ADR-0033 §5.6 H4의 7번).** `ensure_provider_supports_permission`이 프로바이더 이름 대신 표지 행의 상태를 읽게 한다. 프로바이더에 읽기 전용 표지 행이 있고 그 상태가 `available`이 아니면 읽기 전용·무인 권한의 턴을 거절한다. `af.worker.agy`가 핸들러에서 행의 상태를 읽는 것과 같은 배선이다(`docs/adr/0027-desk-capability-flags-and-fail-closed-gate.md:68`). 새 표지는 만들지 않고 기존 행 `providers.agy_read_only`를 읽는다(`A29:47`). 지금 그 행의 상태가 `disabled`라 동작은 바뀌지 않는다. 표지 행의 상태를 시험에서 바꿔 볼 수단이 지금 있는지는 `[미확인]`이다. 없으면 검사를 둘로 나눈다. 상태를 인자로 받는 순수 판정과, 행에서 상태를 읽어 그 판정을 부르는 얇은 층이다. 시험은 앞의 것을 본다.
 - **계약·ADR.** `C:1351`, `C:1407`을 구현 쪽에서 맞춘다. 계약 문구는 바꾸지 않는다. ADR-0024와 달라지고 개정은 WP-7이다(`A33:457,465`).
-- **분류.** Class A(권한·격리). 삭제 조건 없음. 프로바이더 CLI가 같은 차단을 기본으로 내고 그 집행을 유료 호출 없이 확인할 수단이 생기면 집행을 넘기되 거부 시험은 남긴다(`A33:228`). AGY 거절은 9번(표지 판정 전환)이 들어간 뒤에는 `providers.agy_read_only` 표지가 `available`이 되는 것만으로 풀린다. 그때 AGY도 읽기 전용으로 돌고 권한 코드는 고치지 않는다. 9번 전에는 표지만 바꿔서는 풀리지 않는다. `DS/providers/mod.rs:145-148`의 이름 분기가 남아 있기 때문이다.
+- **분류.** Class A(권한·격리). 삭제 조건 없음. 프로바이더 CLI가 같은 차단을 기본으로 내고 그 집행을 유료 호출 없이 확인할 수단이 생기면 집행을 넘기되 거부 시험은 남긴다(`A33:228`). AGY 거절은 두 겹이다. 첫 겹은 `ensure_provider_supports_permission`이고 9번이 표지 판정으로 바꾼다. 둘째 겹은 AGY 전송 첫머리의 검사다(`DS/agy_acp.rs:3447-3455`, 들어가는 자리는 `DS/providers/drivers.rs:524-525`). 둘째 겹은 표지를 읽지 않고 권한 값만 본다. 그래서 9번을 끝내고 `providers.agy_read_only`를 `available`로 바꾸는 것만으로는 실제 턴이 풀리지 않는다. 다시 여는 데는 둘이 다 있어야 한다: (1) 9번이 들어가 있고 표지가 `available`이 된다. (2) AGY 어댑터가 읽기 전용·무인 권한을 집행하게 하는 변경이 들어오고, 그 같은 변경이 둘째 겹을 지우거나 같은 표지로 판정하게 바꾼다. 이 조각(WP-6)은 둘째 겹을 건드리지 않는다. 집행이 생기기 전에 표지가 잘못 켜져도 한 겹이 남게 하려는 것이다. 9번 전에는 `DS/providers/mod.rs:145-148`의 이름 분기도 남아 있어 표지만 바꿔서는 첫 겹도 풀리지 않는다.
 - **모델 의무.** 새 모델 없음. 상태 전이가 없는 경로 판정과 권한 강등이다(`A33:232,494`). 예외 사유를 이슈에 적는다(`IMPLEMENTER-GUIDE.md:167`). 드리프트 점검은 WP-2와 같은 네 모델이다. `resume_reseed_model`은 다시 돌려, 권한 줄이 바뀐 해시가 기존의 "결속이 바뀌면 재시드" 전이로 들어가는지 확인한 사실을 PR에 적는다.
 - **수락 명령과 끄면 실패.**
 
@@ -274,7 +274,8 @@ sh tools/gallery-gate.sh
 | AGY 경로 거부: 경로 5종(`.git/hooks/x`, `.agent-flow/profiles/x`, `sub/.git/config`, `.git`을 가리키는 심볼릭 링크, worktree의 `.git` 파일) × 맥락 2. 보통 파일은 허용 | `... --lib -- bot_workspace_write`(기존 시험 `DS/agy_acp.rs:7340`을 넓힘) | 제외를 끄면 열 사례가 허용이 된다 |
 | 실서버: 저장소 연결 봇의 AGY 턴이 프로세스 0개, 대체 실행 0개로 거절되고 문구가 저장소용이다. Claude·Codex 가짜 CLI가 받은 인자가 읽기 전용이다 | `... --test agy_ro_failclosed_e2e --test provider_conformance --test bot_write_scope_e2e` | 강등을 끄면 가짜 CLI가 `sandbox_mode="workspace-write"`와 쓰기 규칙을 받는다. 이 시험이 보는 장치는 Desk 안의 강등이다. CLI의 집행을 본다고 적지 않는다(`A33:480`) |
 | 검사 자리: 저장소 cwd의 AGY 턴이 4번의 여섯 자리 각각에서 걸린다. 요청 시점에는 HTTP 거절이 돌아오고, failover 후보에서는 AGY가 빠지고, 그룹 룸 패스에서는 턴 오류가 난다 | `... --test agy_ro_failclosed_e2e --test bot_write_scope_e2e` | 자리 하나가 cwd 종류 없이 권한을 다시 계산하게 되돌리면 그 자리의 사례에서 AGY 턴이 통과한다 |
-| 표지 판정(9번): 표지 행의 상태가 `available`인 구성에서는 같은 AGY 턴이 거절되지 않고, `disabled`에서는 거절된다 | `... --lib -- ensure_provider_supports_permission` | 검사를 이름 분기로 되돌리면 `available` 구성에서도 거절돼 실패한다 |
+| 표지 판정(9번, 단위 수준): 표지 행의 상태가 `available`인 구성에서는 검사 함수가 같은 AGY 권한을 거절하지 않고, `disabled`에서는 거절한다. 이 시험은 첫 겹만 본다. 실제 턴이 풀리는지는 아래 줄이 본다 | `... --lib -- ensure_provider_supports_permission` | 검사를 이름 분기로 되돌리면 `available` 구성에서도 거절돼 실패한다 |
+| 다시 열 때의 실서버 시험(이 조각이 아니라 AGY 집행을 구현하는 변경이 더한다): 표지가 `available`인 서버에서 저장소 cwd의 AGY 봇 턴이 `capability_unavailable` 없이 AGY 전송 시작까지 가고, 전송이 받은 권한이 읽기 전용이다 | `... --test agy_ro_failclosed_e2e` | 둘째 겹(`DS/agy_acp.rs:3447-3455`)을 남겨 두면 턴이 거절돼 실패한다. 9번을 이름 분기로 되돌려도 실패한다. 표지가 `disabled`인 같은 서버에서는 지금처럼 거절돼야 한다 |
 | 재개 결속: 같은 봇이 격리 cwd와 저장소 cwd에서 해시가 다르다 | `... --test bot_resume_reseed_e2e` | 해시 계산이 cwd 종류를 넘기지 않으면 두 해시가 같다 |
 | GPUI, Web | WP-3·WP-4의 명령에 저장소 강등 사례 | 서버가 `repo_tree`를 내지 않으면 두 여정 시험이 실패한다 |
 | 모델 | `cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift -- --strict` | `sync_commit`을 올리지 않으면 실패한다 |
@@ -296,29 +297,31 @@ sh tools/gallery-gate.sh
 
 | 입력 파일 | 어디서 얻는가 | 내는 것 |
 |---|---|---|
-| `af status --all --board`, run별 `--summary`, run별 `--watch --events`의 출력 | 사람이 `af` 읽기 동사로 저장 | ADR-0033 §4.1의 분류 여섯과 지표 다섯(`A33:115-126,151-158`). 바꾸지 않는다 |
+| `af status --all --board`(`--board`), run별 `af status --project <id> --run <run> --summary`(`--summary <project>/<run>=<파일>`), run별 `--watch --events`(`--events <project>/<run>=<파일>`, 1,000건을 넘으면 같은 키로 이어 받은 쪽을 순서대로 반복, 첫 쪽이 1이 아닌 `--after-seq <n>`에서 시작하면 `--after-seq <project>/<run>=<n>`), run별 `af cost --run <run>`(`--cost <project>/<run>=<파일>`) | 사람이 `af` 읽기 동사로 저장 | ADR-0033 §4.1의 분류 여섯과 지표. 입력 모양은 af 원본(`af-board/1`, `af-events/1`, `af status --summary`의 `{"summary":{…}}`, `af-cost/1`)을 그대로 읽는다 |
 | 사용량 CSV | 사람이 `GET /api/usage/export.csv`의 응답을 저장(N19) | 아래 문맥 효율 지표 |
 
   문맥 효율 지표. 단위는 CSV의 `threadId` 하나다.
 
 | 지표 | 정의(CSV 열) |
 |---|---|
-| 턴당 입력 토큰 | `inputTokens + cacheReadTokens + cacheWriteTokens`의 중앙값과 90분위 |
+| 턴당 입력 토큰 | `inputTokens + cacheReadTokens + cacheWriteTokens`의 중앙값과 90분위 (백분위는 정렬한 값의 nearest-rank, 순위는 올림(`n×p/100`)이라 짝수 개의 중앙값은 아래쪽 값이다) |
 | 캐시 적중 비율 | `cacheReadTokens`의 합 ÷ 위 세 열의 합 |
 | 컴팩션 횟수 | `turnKind`가 `compaction`인 줄의 수(기본값은 `normal`, `DB/write_usage.rs:484-485`) |
-| 문맥 급감 횟수 | 같은 `threadId`의 이웃한 두 줄에서 `lastContextTokens`가 35% 넘게 줄어든 횟수. 기준은 ADR-0022가 CLI 자동 컴팩션을 알아채는 데 쓰는 값이다(`docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md:122`) |
-| 프리픽스 교체 횟수 | 이웃한 두 줄에서 `prefixSha256`이 바뀐 횟수 |
+| 문맥 급감 횟수 | 같은 `threadId`의 이웃한 두 줄에서 직전 값이 10,000 이상이고 현재 값이 0보다 크며 현재 값이 직전의 65% 이하인 횟수. ADR-0022가 CLI 자동 컴팩션을 알아채는 감지기(`af-desk-server/src/work_items.rs`의 `detect_context_token_drop`, `AUTO_COMPACT_MIN_PREV_TOKENS`, `AUTO_COMPACT_DROP_PERCENT_CEILING`)와 같은 규칙이다. `lastContextTokens`가 0인 줄은 미측정(`DB/write_usage.rs:487`)이라 건너뛰고 직전 값을 덮어쓰지 않는다 |
+| 프리픽스 교체 횟수 | 이웃한 두 줄에서 `prefixSha256`이 바뀐 횟수 둘 다 비어 있지 않은 이웃 값만 비교하고 빈 값은 건너뛴다 |
 | 문맥 정점 | `peakContextTokens`의 최댓값 |
-| 유휴 뒤 캐시 재기록 | `idleGapMs`가 있는 줄에서, 유휴 간격 구간별 `cacheWriteTokens`의 합. 캐시가 식은 뒤 다시 쓰는 비용을 본다(§11의 4번이 이 값을 쓴다) |
+| 유휴 뒤 캐시 재기록 | `idleGapMs`가 있는 줄에서, 유휴 간격 구간별 `cacheWriteTokens`의 합. 캐시가 식은 뒤 다시 쓰는 비용을 본다(§11의 4번이 이 값을 쓴다) 구간은 `<5m`, `5m-<1h`, `>=1h`이고 경계는 아래 구간에 넣지 않는다(5분은 둘째 구간, 1시간은 셋째 구간) |
 
   재시드를 직접 세는 열은 CSV에 없다(`turnKind`의 값은 코드에서 `normal`과 `compaction` 둘만 찾았다). 그래서 "재시드 횟수"를 따로 내지 않고 문맥 급감 횟수와 프리픽스 교체 횟수로 대신 본다. 사용량 CSV에는 run id가 없다. H2 (가)라 결합 키를 더하지 않으므로(`A33:441-444`) 문맥 지표는 run별이 아니라 스레드별 표로 따로 낸다.
+- **입력 모양과 사람 중단 비율(사람 결정, 2026-12-08).** 이벤트는 `af-events/1`(`schema`, `name`, `attributes["agent_flow.seq"]`, `attributes["agent_flow.run_id"]`)만 읽고 원장은 읽지 않는다. 세 입력(이벤트, `summary.run`, `af cost`의 `run`·`runs[]`·`calls[].run`)의 run id가 키의 run과 다르면 입력 불완전이다. 이 출력에는 `run.aborted`의 `cause`·`via`, `run.blocked.reason`, `attempt.reserved.cause`가 없다. `run.aborted`의 `actor.kind`는 실제로 `controller`만 나오므로(af `lifecycle.rs:4186`, `scope.rs:3455`) 사람 중단과 보류 중단을 가를 수 없다. 그래서 사람 중단 비율은 내지 않고 보고서에 `사람 중단 비율: - (af-events/1에 중단 원인 없음)`로 적는다(측정 불가). 중단은 모두 분류 3이고 나누지 않는다. 다시 여는 조건: `af-events/1`에 중단 원인 `cause` enum이 생기면 다시 연다. `run.blocked.reason`과 `attempt.reserved.cause` 분포도 내지 않는다. Desk 밖 워커 비율은 `af cost --run`의 `calls[].kind`가 전부 `host`인 run의 비율이고, 비용 파일이 없거나 `calls[]`가 비어 있는 끝 상태 run은 0이 아니라 `-`로 두고 분모에서 뺀다. 규칙 위반 잔존은 `summary.observed[]`에 `fail`인 게이트가 하나라도 있는 경우다(스택별 최신 verify를 펼친 배열이라 마지막 원소만 보지 않는다). `prs[].merged`가 참인데 `desired`가 `done`이 아닌 run(`aborted` 포함)은 끝 상태 분류보다 먼저 분류 1에 두고 따로 센다. 이벤트의 첫 `seq`는 1(또는 `--after-seq`의 다음 값)이어야 하고 쪽 사이에 빈틈이 없어야 하며, 이벤트가 0줄이거나 `desired`가 `done`인데 `run.done`이 없으면 입력 불완전이다.
 - **계약·ADR.** 계약 변경 없음. H3 (가): 서버 DB에 표나 열을 더하지 않는다(`A33:446-449`). 사용량 CSV의 열 이름에 기대므로, 머리줄이 기대와 다르면 그 표를 "입력 불완전"으로 내고 종료 코드를 0이 아니게 한다.
 - **분류.** Class B. 런타임에 연결되지 않아 `AFDESK_B_OFF=1` 분기는 필요 없다(`A33:145`). **삭제 조건**: `af`가 끝 상태 분포를 읽기 동사로 직접 내면 run 쪽을 지운다. 사용량 화면이나 라우트가 같은 문맥 지표를 직접 내면 문맥 쪽을 지운다.
 - **모델 의무.** 없다(`A33:149`).
 - **수락 명령.** `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --test run_outcomes_cli`. 합성 입력의 보고서를 기대 파일과 바이트로 비교한다. Stage 10이 `af-desk-tools` 전체 시험을 이미 돌리므로 이 시험은 CI에서 돈다(노트 §3.1).
-- **끄면 실패.** `A33:477`의 여섯(분류 순서, `cause` 기본값, `intent_pending` 검사, seq 연속 검사, `requests[]` 분리, `prs[]` 읽기)에 넷을 더한다: 캐시 비율의 분모에서 `cacheWriteTokens`를 빼면 기대값이 달라지는 사례, 급감 기준을 끄면 급감 0이 되는 사례, 스레드를 섞어 이웃을 잡으면 급감이 늘어나는 사례, 머리줄이 다른 CSV를 통과시키면 실패하는 사례. 그리고 "관찰 게이트가 전부 `pass`인데 `desired`가 `done`이 아닌 run은 완료로 세지 않는다"(이전 판 §9의 1a).
+- **끄면 실패.** `A33:477`의 여섯(분류 순서, `intent_pending` 검사, seq 연속 검사, `requests[]` 분리, `prs[]` 읽기)과 다음을 더한다: 규칙 위반(4)과 미검증 병합(5)의 순서, 규칙 위반의 "하나라도 fail", `merged`이면서 `aborted`인 run, 첫 `seq`가 1이 아닌 입력, 쪽 경계의 `seq` 빈틈, 빈 이벤트 파일, `run.done` 없는 끝 상태 run, 입력 파일의 run id가 키의 run과 다른 경우(이벤트 `agent_flow.run_id`, `summary.run`, `af-cost/1`의 `run`과 `runs[]`), `--since`로 낸 다중 run 비용 파일에서 키의 run만 고르는 경우, `calls[]`가 비었거나 `kind`가 없는 비용 파일(빈 것은 `-`, 깨진 것은 입력 불완전), `seq`와 `--after-seq`의 `u64` 한계, 급감 기준 65%의 경계(정확히 35% 감소는 세고 그보다 조금 덜 줄면 세지 않음)와 직전이 정확히 10,000인 경계와 9,999, 0 토큰 줄(직전 값을 덮어쓰지 않음), 캐시 비율의 분모에서 `cacheWriteTokens`를 빼는 경우, 스레드를 섞어 이웃을 잡는 경우, 머리줄이 다른 CSV를 통과시키는 경우. 그리고 "관찰 게이트가 전부 `pass`인데 `desired`가 `done`이 아닌 run은 완료로 세지 않는다"(이전 판 §9의 1a).
 - **표본 관문.** 끝난 run 30건 또는 14일 가운데 늦은 쪽을 채우기 전에는 어떤 차단·승격의 근거로도 쓰지 않는다(`A33:483-487`). 문맥 지표의 기준값은 WP-15가 정한 절차로 사람이 정한다.
 - **화면.** 없음.
+- **정본.** 지표 정의와 표본 관문의 정본은 ADR-0033 §4.1·§6이다. 이 절에 없는 것은 둘이고 ADR을 따른다. 문맥 지표의 표본 관문은 run 단위와 따로 스레드 단위로 있다(§6: 내보낸 범위 안에서 턴이 20개 이상이고 문맥이 측정된 스레드가 30개 이상, `from`과 `to`를 명시, 문맥 미측정 스레드와 입력 불완전은 표본에서 뺀다). 문맥 급감 횟수는 호스트 감지기의 신호 셋 가운데 이웃한 턴 사이의 급감 하나만 센다. `compact_boundary`와 한 턴 안의 정점 대비 급감은 세지 않는다(§4.1).
 
 ### WP-9 위임 종결 모델
 
@@ -341,23 +344,23 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 
 ### WP-10 계약의 남은 표기와 변조 규칙 원전
 
-- **범위.** 파일 표기는 대부분 끝났다(N18). 남은 것: `C:1366,1369`의 `test-tamper-gate.ts`, `design/SPEC/P4-BOT-PLATFORM.md:105,108`, `design/SPEC/M1.md:37,191`(뒤의 둘은 노트). 변조 규칙의 세부와 `ruleVersion`은 지워진 TS 파일에만 있었다. `git show 80de8e98a:app/apps/server/src/security/test-tamper-gate.ts`를 원전으로 규칙 명세를 `design/SPEC/notes/`에 옮기고 계약이 그 노트를 가리키게 한다. 조건, 필드, 해시 정의는 바꾸지 않는다(`A33:436`).
+- **범위.** 파일 표기는 대부분 끝났다(N18). 남은 것: `C:1366,1369`의 `test-tamper-gate.ts`, `design/SPEC/P4-BOT-PLATFORM.md:105,108`, `design/SPEC/M1.md:37,191`(뒤의 둘은 노트). 변조 규칙의 세부와 `ruleVersion`은 지워진 TS 파일에만 있었다. `git show 80de8e98a:app/apps/server/src/security/test-tamper-gate.ts`를 원전으로 규칙 명세를 `design/SPEC/notes/`에 옮기고 계약이 그 노트를 가리키게 한다. 조건, 필드, 해시 정의는 바꾸지 않는다(`A33:436`). 예외는 사람이 승인한 하나다(2026-12-08, WP-9의 E3, ADR-0033 §5 H1의 후속 결정과 §5.6 H1의 7번). `C:1362`의 위임 제출 문장에 조건을 더한다: 승인 CAS 때의 `estop_epoch`와 `af start` 직전의 `estop_epoch`가 다르면 제출하지 않고 사유 `estop`으로 실패 처리한다. 같은 줄에 이미 있는 `desk_flags.estop` 재확인(WP-9의 E1)은 지우지 않고 그 옆에 더한다. `estop_epoch`가 긴급 정지 때 오른다는 것은 `C:1377`에 이미 있다.
 - **누가.** 설계 담당이 쓰고 사람이 승인한다(§6의 6번).
 - **수락.** `sh tools/lint-diff.sh --staged` 위반 0. WP-9가 반례 0을 낸 뒤다.
 
 ### WP-11 H1 제출 경로의 남은 것
 
-origin, `stepId` 형식, `--host`는 닫혔다(N16). 남은 것은 셋이다.
+origin, `stepId` 형식, `--host`는 닫혔다(N16). 남은 것은 넷이다.
 
 - **범위.**
   1. `--request-id`를 고정 네임스페이스와 `botRunId + ":" + stepId`의 UUIDv5로 만든다(`C:1362`). 지금은 `new_uuid()`다(`delegation.rs:690`, `DB/write.rs:95`). 네임스페이스 상수는 contracts 패키지에 있다(`app/packages/contracts/src/bots/schemas.ts:10`). Rust 쪽 상수를 `af-protocol`에 두고 생성 계약으로 내보내 두 쪽이 같은 값을 보게 한다. `uuid`의 `v5` 기능을 켠다(`Cargo.toml:44`).
-  2. 지금 `stepId`는 request-id에서 파생된다(`delegation.rs:166-170`). request-id가 `stepId`에서 나오도록 방향을 뒤집어야 하므로 `stepId`를 먼저 정한다.
-  3. request-id를 DB에 적은 직후 estop을 다시 읽고 그 뒤에 `af start`를 부른다. 지금은 맨 앞에서 한 번 본다(`delegation.rs:642-648`).
+  2. 지금 `stepId`는 request-id에서 파생된다(`delegation.rs:166-170`). request-id가 `stepId`에서 나오도록 방향을 뒤집어야 하므로 `stepId`를 먼저 정한다. run 키(`run_id`)도 두 갈래에서 request-id를 품는다: 카드가 없는 룸 위임(`delegation.rs:701`)과 봇 출처(`:705-707`). 계약의 `botRunId`가 이 값이므로 두 갈래 모두 request-id 없이 먼저 정하도록 순서를 바꾼다. 그 자리에 넣을 값은 이 조각이 정하되 request-id에서 나온 값은 쓰지 않는다. 후보는 먼저 정한 `stepId`다. 카드가 있는 룸 위임(`:700`)은 이미 request-id를 쓰지 않는다.
+  3. `af start`를 부르기 직전에 둘을 본다. 하나는 `desk_flags.estop` 깃발 재확인이다(WP-9의 E1, `C:1362`에 이미 있다). 다른 하나는 `estop_epoch` 비교다(WP-9의 E3, 사람 승인 2026-12-08, 계약 반영은 WP-10): 승인 CAS 때 읽은 `estop_epoch`를 `af start` 직전의 값과 견준다. 깃발이 켜져 있거나 두 값이 다르면 `af start`를 부르지 않고 사유 `estop`으로 실패 처리한다. 깃발만 보면 승인과 제출 사이에 긴급 정지가 걸렸다 풀린 경우를 놓친다. 지금은 맨 앞에서 깃발을 한 번 본다(`delegation.rs:642-648`). `estop_epoch`를 읽는 함수는 이미 있다(`DB/write_bots.rs:228`). 재기동 뒤 다시 제출하는 경로에서도 견주려면 승인 때의 값을 위임 행과 같은 트랜잭션에서 영속해야 한다 `[추정: 지금 위임 저장에는 이 값이 없다. 저장 자리는 이 조각이 정한다]`.
   4. `af_delegate` 승인 소비를 현재 위임의 run과 step에 묶어 검증한다. CAS는 있으나 위임 제출이 부르지 않는다(`DB/write_bots.rs:2867`, 노트 §1.2).
 - **분류.** Class A.
-- **모델 의무.** WP-9의 A1, S1, E1. `delegation.rs`를 고치므로 `delegation_model` 행의 `sync_commit`을 올린다. `features/af_cli/cli.rs`를 고치게 되면 `abort_model`과 `gates_model`에도 드리프트가 뜬다(N15). 인자 조립(`cli.rs`)을 건드리지 않고 값만 바꾸는 쪽으로 구현해 이를 피한다 `[추정: 가능]`.
+- **모델 의무.** WP-9의 A1(결속·선행 소비 포함), S1, P1, P2, E1, E2, E3(사람 승인(2026-12-08), 계약 반영은 WP-10), E4, H1, O1, O2, L1(승인만 소비된 상태 포함). 승인 CAS 소비·위임 행·request-id 영속은 한 SQLite 트랜잭션이고, `af start` 직전에 start-attempted 표지를 별도 영속 단계로 쓴다. `README` 위임 종결 모델 절의 "WP-11 의무"가 정본이다. `delegation.rs`를 고치므로 `delegation_model` 행의 `sync_commit`을 올린다. `features/af_cli/cli.rs`를 고치게 되면 `abort_model`과 `gates_model`에도 드리프트가 뜬다(N15). 인자 조립(`cli.rs`)을 건드리지 않고 값만 바꾸는 쪽으로 구현해 이를 피한다 `[추정: 가능]`.
 - **수락 명령.** `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --test af_delegation_and_room_reply_target_e2e`, `cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift -- --strict`.
-- **끄면 실패.** UUIDv4로 되돌리면 "영속 뒤 죽고 재기동해 다시 제출"한 사례에서 가짜 `af`가 request-id 둘을 받는다. estop 재확인을 지우면 "영속과 제출 사이에 estop"을 넣은 사례에서 `af start`가 나간다. 승인 결속 검증을 지우면 다른 위임의 승인으로 제출이 통과한다.
+- **끄면 실패.** UUIDv4로 되돌리면 "영속 뒤 죽고 재기동해 다시 제출"한 사례에서 가짜 `af`가 request-id 둘을 받는다. 이 사례는 봇 출처와 카드 없는 룸 위임 둘 다에 둔다. run 키를 다시 request-id에서 만들면 그 갈래에서 같은 실패가 난다. estop 깃발 재확인을 지우면 "영속과 제출 사이에 estop을 켜 둔" 사례에서 `af start`가 나간다(E1). `estop_epoch` 비교를 지우면 "영속과 제출 사이에 estop을 켰다가 끈" 사례에서 `af start`가 나간다(E3). 이 둘째 사례는 깃발만 다시 읽는 구현으로는 통과하지 못해야 한다. 승인 결속 검증을 지우면 다른 위임의 승인으로 제출이 통과한다. 승인 CAS 직후에 서버를 죽여 재기동했을 때 위임 행이 없고 승인만 소진돼 있으면 실패한다(CAS와 행 영속을 한 트랜잭션에서 나누면 걸린다). start-attempted 표지를 `af start` 뒤에 쓰게 하면 "`af start` 뒤 죽고 재기동한" 사례에서 가짜 `af`에 run이 있는데 사유가 "부르지 않음"으로 남아 실패한다. 호스트 id가 없는 가짜 `af` 사례에서 `af start`가 불리면 실패한다. 같은 승인을 동시에 두 소비자가 소비하게 하면(가짜 `af`로 두 위임 제출을 겹침) 두 번째가 거절돼야 하고, CAS의 1회 소비 가드를 지우면 `af` run이 둘 생겨 실패한다. 가짜 `af`가 `busy`·`on_hold`·`queued`로 거절하면 위임은 실패로 끝나고, 재기동 재제출 때는 "부르지 않음"이 아니라 `unknown` 사유가 남아야 한다. estop이 사용자 취소 경로로 `af abort`를 보내면 실패한다(E2). 폴러와 부팅 재개가 estop 중에 상태를 바꾸면 실패한다.
 - **화면.** 새 요소 없음.
 
 ### WP-12 H1 완료 조건 1·2
@@ -406,7 +409,7 @@ origin, `stepId` 형식, `--host`는 닫혔다(N16). 남은 것은 셋이다.
 - **범위 4(낡은 사실 정정).**
   1. D4의 빌드 비용 문장(`A33:170`): `af-adr-lint`는 의존이 0개가 아니다(N20). "두 크레이트와 그 의존을 더 짓는다. 콜드 실행 시간을 잰 값으로 `timeout_s`를 정한다"로 고친다.
   2. §1.1의 "워커를 `af scope exec`로 붙이는 호출이 없다": 지금은 있다(노트 §1.1의 4c). `sessions.af_*`를 채우는 경로가 없다는 결론은 그대로다.
-  3. §5 H1 표: origin 줄은 "일치"로 고친다. request-id 줄은 "`stepId`의 글자 형식만 일치"로 고친다. 남은 일은 UUIDv5 하나가 아니다. `stepId`와 봇 run 키가 request-id에서 만들어지므로(`DS/features/af_cli/delegation.rs:690-691,705-707`) 두 값을 request-id보다 먼저 정하도록 만드는 순서도 바꿔야 한다(N16).
+  3. §5 H1 표: origin 줄은 "일치"로 고친다. request-id 줄은 "`stepId`의 글자 형식만 일치"로 고친다. 남은 일은 UUIDv5 하나가 아니다. `stepId`와 run 키(봇 출처, 카드 없는 룸 위임)가 request-id에서 만들어지므로(`DS/features/af_cli/delegation.rs:690-691,701,705-707`) 그 값들을 request-id보다 먼저 정하도록 만드는 순서도 바꿔야 한다(N16).
   4. 머리말의 기준 커밋과 본문의 `path:line`을 새 트리의 값으로 바꾼다. `CONTRACTS.md` 인용은 노트 §1.6의 대조표를 쓴다.
 - **누가.** 설계 담당이 쓰고 사람이 승인한다. §4.5는 "리뷰를 거치지 않았다"고 적혀 있다(`A33:271`). 이 개정으로 그 절이 리뷰를 한 번 거친다.
 - **수락.** `sh tools/lint-diff.sh --staged` 위반 0.
