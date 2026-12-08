@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use af_desk_db::pm_swarm::{HomeTargetBinding, NewHomeTargetBinding};
+use af_desk_db::pm_swarm::{HomeTargetBinding, NewHomeTargetBinding, RoleTurnGuard};
 use af_desk_db::write::new_uuid;
 use af_desk_db::write_sessions::normalize_session_provider_id;
 use af_desk_db::{
@@ -32,8 +32,8 @@ use crate::orchestration::home_binding::{
     raw_message_sha256, resolve_named_target,
 };
 use crate::orchestration::role_wake::{
-    RoleTarget, RoleWakePort, WakeGrant, WakeProvenance, WakeRequest, authorize_session_turn,
-    wake_role,
+    RoleTarget, RoleWakePort, TurnWake, WakeGrant, WakeOrigin, WakeProvenance, WakeRequest,
+    authorize_role_wake, authorize_session_turn, wake_role,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
@@ -82,7 +82,8 @@ fn extract_prompt_text(body: &Value) -> Option<String> {
     }
 }
 
-enum SessionTurnDispatchError {
+#[derive(Debug)]
+pub(crate) enum SessionTurnDispatchError {
     Db(DbError),
     Attachment(AttachmentError),
     CapabilityUnavailable,
@@ -157,7 +158,7 @@ async fn dispatch_session_turn_action(
     action: String,
     raw_body: Value,
 ) -> Result<Value, SessionTurnDispatchError> {
-    dispatch_session_turn_action_inner(ctx, sid, action, raw_body, None).await
+    dispatch_session_turn_action_inner(ctx, sid, action, raw_body, None, true).await
 }
 
 async fn dispatch_granted_role_turn(
@@ -166,9 +167,15 @@ async fn dispatch_granted_role_turn(
     grant: &WakeGrant,
     body: Value,
 ) -> Result<Value, SessionTurnDispatchError> {
-    let mut val =
-        dispatch_session_turn_action_inner(ctx, sid, "messages".to_string(), body, Some(grant))
-            .await?;
+    let mut val = dispatch_session_turn_action_inner(
+        ctx,
+        sid,
+        "messages".to_string(),
+        body,
+        Some(grant),
+        false,
+    )
+    .await?;
     if let Some(obj) = val.as_object_mut() {
         obj.insert("wake".to_string(), grant.to_json());
     }
@@ -181,6 +188,7 @@ async fn dispatch_session_turn_action_inner(
     action: String,
     raw_body: Value,
     grant: Option<&WakeGrant>,
+    mint_user_grant: bool,
 ) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let selection = if action == "messages" {
@@ -255,7 +263,7 @@ async fn dispatch_session_turn_action_inner(
         body,
         (selection, effort_patch),
         saved_attachments,
-        grant,
+        (grant, mint_user_grant),
     )
     .await
 }
@@ -320,7 +328,7 @@ pub(crate) async fn deliver_user_message_to_session(
         json!({ "input": { "text": message } }),
         (None, af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
         Vec::new(),
-        None,
+        (None, false),
     )
     .await
     .map_err(dispatch_error_pair)
@@ -353,7 +361,7 @@ async fn dispatch_session_turn_action_locked(
         af_desk_db::write_sessions::TurnEffortPatch,
     ),
     saved_attachments: Vec<SavedChatAttachment>,
-    grant: Option<&WakeGrant>,
+    (grant, mint_user_grant): (Option<&WakeGrant>, bool),
 ) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     env.state.bump_session_limit_retry_epoch(&sid);
@@ -364,10 +372,10 @@ async fn dispatch_session_turn_action_locked(
     let act = action.clone();
     let sid_c = sid.clone();
     let data_dir_for_db = env.data_dir.to_path_buf();
-    let granted_guard = grant.map(WakeGrant::turn_guard);
+    let granted = grant.cloned();
     let (val, spawn_info) = run_db(env.db, move |db| {
-        let role_guard = if is_control {
-            None
+        let (role_guard, turn_grant) = if is_control {
+            (None, None)
         } else {
             let current = db.get_session(&sid_c)?;
             if session_violates_agy_read_only(
@@ -378,9 +386,14 @@ async fn dispatch_session_turn_action_locked(
             ) {
                 return Err(agy_ro_conflict_err());
             }
-            match granted_guard {
-                Some(guard) => Some(guard),
-                None => authorize_session_turn(db, &current.role, current.project_id.as_deref())?,
+            match granted {
+                Some(grant) => (Some(grant.turn_guard()), Some(grant)),
+                None => ungranted_role_turn(
+                    db,
+                    &current.role,
+                    current.project_id.as_deref(),
+                    mint_user_grant,
+                )?,
             }
         };
         let val = db.append_session_turn_guarded(
@@ -422,9 +435,13 @@ async fn dispatch_session_turn_action_locked(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            let turn_wake = turn_grant.map(|grant| TurnWake {
+                grant,
+                user_turn_id: turn_id.clone(),
+            });
             Ok((
                 val,
-                Some((session, thread_id, turn_id, prompt, attachments)),
+                Some((session, thread_id, turn_id, prompt, attachments, turn_wake)),
             ))
         } else {
             Ok((val, None))
@@ -467,7 +484,7 @@ async fn dispatch_session_turn_action_locked(
         }
         sync_db_events_and_notify(env.db, env.realtime).await;
     }
-    if let Some((session, thread_id, turn_id, prompt, attachments)) = spawn_info {
+    if let Some((session, thread_id, turn_id, prompt, attachments, turn_wake)) = spawn_info {
         spawn_session_turn(SpawnTurnParams {
             db: Arc::clone(env.db),
             state: Arc::clone(env.state),
@@ -479,9 +496,23 @@ async fn dispatch_session_turn_action_locked(
             prompt,
             attachments,
             is_queued_recovery: false,
+            turn_wake,
         });
     }
     Ok(val)
+}
+
+fn ungranted_role_turn(
+    db: &DeskDb,
+    role: &str,
+    project_id: Option<&str>,
+    mint_user_grant: bool,
+) -> Result<(Option<RoleTurnGuard>, Option<WakeGrant>), DbError> {
+    if mint_user_grant && let Some(target) = RoleTarget::from_session(role, project_id) {
+        let grant = authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct)?;
+        return Ok((Some(grant.turn_guard()), Some(grant)));
+    }
+    Ok((authorize_session_turn(db, role, project_id)?, None))
 }
 
 fn find_last_user_prompt(
@@ -572,6 +603,91 @@ impl RoleWakePort for RouteRoleWakePort<'_, '_> {
         let ctx = self.ctx;
         let grant = grant.clone();
         async move { dispatch_granted_role_turn(ctx, session_id, &grant, body).await }
+    }
+}
+
+pub(crate) struct EnvRoleWakePort {
+    pub db: Arc<DeskDb>,
+    pub state: Arc<Batch3State>,
+    pub realtime: Arc<Batch4State>,
+    pub data_dir: PathBuf,
+}
+
+impl RoleWakePort for EnvRoleWakePort {
+    type Error = SessionTurnDispatchError;
+
+    fn ensure_role_session(
+        &self,
+        target: &RoleTarget,
+    ) -> impl Future<Output = Result<String, Self::Error>> + Send {
+        let db = Arc::clone(&self.db);
+        let data_dir = self.data_dir.clone();
+        let role = target.role();
+        let project_id = target.project_id().map(str::to_string);
+        async move {
+            let (session, _, _) = run_db(&db, move |db| {
+                ensure_role_session_with_enabled_provider(
+                    db,
+                    &data_dir,
+                    role,
+                    project_id.as_deref(),
+                    false,
+                    &json!({}),
+                    true,
+                )
+            })
+            .await?;
+            Ok(session.id)
+        }
+    }
+
+    fn deliver_wake(
+        &self,
+        session_id: String,
+        grant: &WakeGrant,
+        body: Value,
+    ) -> impl Future<Output = Result<Value, Self::Error>> + Send {
+        let db = Arc::clone(&self.db);
+        let state = Arc::clone(&self.state);
+        let realtime = Arc::clone(&self.realtime);
+        let data_dir = self.data_dir.clone();
+        let grant = grant.clone();
+        async move {
+            let lookup = session_id.clone();
+            let check_dir = data_dir.clone();
+            let blocked = run_db(&db, move |db| {
+                let session = db.get_session(&lookup)?;
+                Ok(session_violates_agy_read_only(
+                    db, &check_dir, &session, None,
+                ))
+            })
+            .await?;
+            if blocked {
+                return Err(SessionTurnDispatchError::CapabilityUnavailable);
+            }
+            let lock = state.session_lock(&session_id);
+            let _guard = lock.lock().await;
+            let env = TurnDispatchEnv {
+                db: &db,
+                state: &state,
+                realtime: &realtime,
+                data_dir: &data_dir,
+            };
+            let mut val = dispatch_session_turn_action_locked(
+                &env,
+                session_id,
+                "messages".to_string(),
+                body,
+                (None, af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
+                Vec::new(),
+                (Some(&grant), false),
+            )
+            .await?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("wake".to_string(), grant.to_json());
+            }
+            Ok(val)
+        }
     }
 }
 
@@ -991,6 +1107,7 @@ pub async fn handle(
                             prompt,
                             attachments,
                             is_queued_recovery: false,
+                            turn_wake: None,
                         });
                     }
                 }
@@ -1265,6 +1382,7 @@ pub async fn handle(
                                 prompt,
                                 attachments,
                                 is_queued_recovery: true,
+                                turn_wake: None,
                             });
                         }
                         json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
@@ -1892,6 +2010,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
                         prompt: q,
                         attachments: Vec::new(),
                         is_queued_recovery: false,
+                        turn_wake: None,
                     });
                 }
             }
@@ -2059,7 +2178,7 @@ async fn handle_queue(
             ingested_body,
             (None, effort_patch),
             saved_attachments,
-            None,
+            (None, true),
         )
         .await
         {
@@ -3150,5 +3269,34 @@ mod tests {
         .await
         .expect("archived side-chat route matched");
         assert_eq!(archived_resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn only_direct_user_dispatch_mints_a_user_grant() {
+        let db = super::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("db");
+        let dir = std::env::temp_dir().join(format!("af-ungranted-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("dir");
+        let (project, _) = db
+            .create_project(
+                &serde_json::json!({ "name": "ungranted", "path": dir.to_string_lossy() }),
+            )
+            .expect("project");
+
+        let (guard, minted) =
+            super::ungranted_role_turn(&db, "pm", Some(&project.id), true).expect("direct user");
+        let minted = minted.expect("direct user input mints a grant");
+        assert_eq!(minted.provenance(), super::WakeProvenance::User);
+        assert!(minted.may_start_sessions());
+        assert!(guard.is_some());
+
+        let (guard, none) =
+            super::ungranted_role_turn(&db, "pm", Some(&project.id), false).expect("internal turn");
+        assert!(none.is_none(), "internal turns must not mint a grant");
+        assert!(guard.is_some());
+
+        let (_, worker) =
+            super::ungranted_role_turn(&db, "agent", Some(&project.id), true).expect("worker");
+        assert!(worker.is_none());
     }
 }

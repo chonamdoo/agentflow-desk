@@ -868,3 +868,47 @@ fn slice_lookup_by_request_id_and_notes_roundtrip() {
     assert_eq!(bodies, ["{\"event\":\"one\"}", "{\"event\":\"two\"}"]);
     assert!(db.list_pm_swarm_notes("proj-b").unwrap().is_empty());
 }
+
+fn plan_slice(slice_id: &str, request: &str) -> NewPmSwarmSlice {
+    NewPmSwarmSlice {
+        mode: SliceMode::Plan,
+        plan_id: Some("plan-1".to_string()),
+        plan_sha: Some("sha-1".to_string()),
+        ..new_slice(slice_id, request, 0)
+    }
+}
+
+#[test]
+fn plan_with_scoped_slices_is_all_or_nothing() {
+    let db = open_memory();
+    let err = db
+        .create_pm_plan_with_scoped_slices(
+            "proj-a",
+            "plan-1",
+            "sha-1",
+            "{}",
+            vec![plan_slice("s1", "plan-1:a"), plan_slice("s2", "plan-1:a")],
+        )
+        .expect_err("duplicate request id");
+    assert_eq!(code_of(&err), "request_id_reused");
+    assert!(db.get_pm_plan("plan-1").unwrap().is_none());
+    assert!(db.get_pm_swarm_slice("s1").unwrap().is_none());
+    assert!(db.list_pm_swarm_slices("proj-a").unwrap().is_empty());
+
+    let created = db
+        .create_pm_plan_with_scoped_slices(
+            "proj-a",
+            "plan-1",
+            "sha-1",
+            "{}",
+            vec![plan_slice("s1", "plan-1:a"), plan_slice("s2", "plan-1:b")],
+        )
+        .expect("create");
+    assert_eq!(created.len(), 2);
+    assert!(
+        created
+            .iter()
+            .all(|slice| slice.state == SliceState::Scoped)
+    );
+    assert!(db.get_pm_plan("plan-1").unwrap().is_some());
+}

@@ -9,6 +9,13 @@ use crate::routes_batch1::run_db;
 pub const MAX_TURNS_PER_USER_MESSAGE: i64 = 3;
 pub const ESTOP_ACTIVE_CODE: &str = "estop_active";
 
+/// Authorization carried with one role turn: the grant minted at wake time and the user turn it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnWake {
+    pub grant: WakeGrant,
+    pub user_turn_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoleTarget {
     Orchestrator,

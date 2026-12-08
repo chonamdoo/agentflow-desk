@@ -7,7 +7,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Top-level repository directories permanently blocked from swarm slice ownership.
@@ -141,68 +140,6 @@ impl WorktreeDirtyPaths {
             all_paths: all_set.into_iter().collect(),
         }
     }
-}
-
-/// Largest file content hashed when fingerprinting baseline dirty paths; larger files fall back to size and mtime.
-pub const MAX_BASELINE_FINGERPRINT_BYTES: u64 = 8 * 1024 * 1024;
-
-/// Content fingerprints of pre-existing dirty (including gitignored protected) files captured at run start.
-///
-/// A baseline path is exempt later only while its fingerprint is byte-for-byte unchanged, so tampering with a
-/// pre-existing ignored protected file (for example `.claude/settings.local.json`) is reported again.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DirtyBaselineFingerprints {
-    entries: BTreeMap<String, String>,
-}
-
-impl DirtyBaselineFingerprints {
-    /// Captures fingerprints for every uncommitted file or symlink in `dirty` under `worktree`.
-    pub fn capture(worktree: &Path, dirty: &WorktreeDirtyPaths) -> Self {
-        let entries = dirty
-            .uncommitted
-            .iter()
-            .filter_map(|path| {
-                fingerprint_worktree_path(worktree, path).map(|fp| (path.clone(), fp))
-            })
-            .collect();
-        Self { entries }
-    }
-
-    /// Returns `current` minus uncommitted paths whose fingerprint still equals the captured baseline.
-    pub fn without_unchanged(
-        &self,
-        worktree: &Path,
-        current: &WorktreeDirtyPaths,
-    ) -> WorktreeDirtyPaths {
-        current.without_uncommitted(|path| {
-            self.entries.get(path).is_some_and(|baseline| {
-                fingerprint_worktree_path(worktree, path).as_deref() == Some(baseline.as_str())
-            })
-        })
-    }
-}
-
-fn fingerprint_worktree_path(worktree: &Path, relative: &str) -> Option<String> {
-    let normalized = normalize_concrete_path(relative).ok()?;
-    let full = worktree.join(&normalized);
-    let meta = fs::symlink_metadata(&full).ok()?;
-    if meta.file_type().is_symlink() {
-        let target = fs::read_link(&full).ok()?;
-        return Some(format!("link:{}", target.display()));
-    }
-    if !meta.is_file() {
-        return None;
-    }
-    if meta.len() > MAX_BASELINE_FINGERPRINT_BYTES {
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-        return Some(format!("large:{}:{mtime_ns}", meta.len()));
-    }
-    let bytes = fs::read(&full).ok()?;
-    Some(format!("sha256:{:x}", Sha256::digest(&bytes)))
 }
 
 /// Repository-relative directory prefix whose ignored runtime files are owned by the `af` harness.
@@ -2203,20 +2140,6 @@ mod tests {
 
         let baseline_dirty = detect_worktree_dirty_paths(&wt, &repo.base_oid).expect("baseline");
         let baseline_paths = baseline_dirty.uncommitted.clone();
-        let fingerprints = DirtyBaselineFingerprints::capture(&wt, &baseline_dirty);
-
-        let untouched = fingerprints.without_unchanged(
-            &wt,
-            &detect_worktree_dirty_paths(&wt, &repo.base_oid).expect("untouched"),
-        );
-        assert!(
-            !untouched
-                .all_paths
-                .iter()
-                .any(|p| p.starts_with(".claude/")),
-            "untouched pre-existing ignored protected files must not be reported: {:?}",
-            untouched.all_paths
-        );
 
         fs::write(
             wt.join(".claude/settings.local.json"),
@@ -2224,21 +2147,6 @@ mod tests {
         )
         .expect("tamper settings");
         let current = detect_worktree_dirty_paths(&wt, &repo.base_oid).expect("tampered");
-        let after = fingerprints.without_unchanged(&wt, &current);
-        assert!(
-            after
-                .all_paths
-                .contains(&".claude/settings.local.json".to_string()),
-            "tampered pre-existing ignored protected file must be reported: {:?}",
-            after.all_paths
-        );
-        assert!(
-            !after
-                .all_paths
-                .contains(&".claude/hooks.local.json".to_string()),
-            "untouched sibling must stay exempt: {:?}",
-            after.all_paths
-        );
 
         let path_based = current.without_baseline_ignored(&baseline_paths);
         assert!(
@@ -2261,7 +2169,7 @@ mod tests {
                 run_id: "run-t".to_string(),
                 slice_id: None,
                 declared_owned_paths: Some(vec!["crates/a/**".to_string()]),
-                dirty_paths: after.all_paths,
+                dirty_paths: path_based.all_paths,
             }],
             &[],
             &[],

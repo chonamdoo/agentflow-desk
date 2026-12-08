@@ -708,3 +708,80 @@ async fn estop_halts_running_role_turn(label: &str, via_mcp: bool) {
 
     h.finish().await;
 }
+
+async fn mcp_estop(h: &Harness, enabled: bool) {
+    let (st, out) = h
+        .req(
+            Method::POST,
+            "/mcp",
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "desk.bots.estop", "arguments": { "enabled": enabled } }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    assert_ne!(out["result"]["isError"], json!(true), "{out}");
+}
+
+fn report_project_drained(h: &Harness, project_id: &str) {
+    let now = std::time::Instant::now();
+    h.server.orchestration().fleet.with_projector(|p| {
+        p.register_project(project_id, now);
+        p.apply_poll_result(
+            project_id,
+            af_desk_server::orchestration::fleet_projector::ProjectPollResult::Ok(
+                af_desk_server::orchestration::fleet_projector::ProjectBoardSnapshot {
+                    project_id: project_id.to_string(),
+                    live_runs: 0,
+                    queued_runs: 0,
+                    live_run_refs: Vec::new(),
+                    exceptions: Vec::new(),
+                },
+            ),
+            now,
+        );
+    });
+}
+
+#[tokio::test]
+async fn estop_set_and_release_over_http_and_mcp_drive_the_pm_admission_hold() {
+    let h = Harness::start("estop-hold").await;
+    let (project_id, _) = h.project("Hold").await;
+    let hold_active = || {
+        h.server
+            .orchestration()
+            .fleet
+            .with_projector(|p| p.hold_gate().is_active())
+    };
+    assert!(!hold_active());
+
+    set_estop_on(&h).await;
+    assert!(hold_active(), "HTTP engage must raise the hold gate");
+    report_project_drained(&h, &project_id);
+    let (st, off) = h
+        .req(
+            Method::POST,
+            "/api/bots/estop",
+            Some(json!({ "active": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{off}");
+    assert!(
+        !hold_active(),
+        "HTTP release must clear the drained hold gate"
+    );
+
+    mcp_estop(&h, true).await;
+    assert!(hold_active(), "MCP engage must raise the hold gate");
+    report_project_drained(&h, &project_id);
+    mcp_estop(&h, false).await;
+    assert!(
+        !hold_active(),
+        "MCP release must clear the drained hold gate"
+    );
+
+    h.finish().await;
+}

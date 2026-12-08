@@ -803,6 +803,7 @@ done
         prompt: "run".to_string(),
         attachments: Vec::new(),
         is_queued_recovery: false,
+        turn_wake: None,
     });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -937,6 +938,7 @@ printf '%s\n' '{{"type":"result","result":"claude ok"}}'
         prompt: "hello".to_string(),
         attachments: Vec::new(),
         is_queued_recovery: false,
+        turn_wake: None,
     });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -1009,6 +1011,7 @@ done
         prompt: "hello".to_string(),
         attachments: Vec::new(),
         is_queued_recovery: false,
+        turn_wake: None,
     });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -1064,6 +1067,7 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
         prompt: "hello".to_string(),
         attachments: Vec::new(),
         is_queued_recovery: false,
+        turn_wake: None,
     });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {

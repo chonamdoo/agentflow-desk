@@ -185,6 +185,7 @@ pub struct PmStartRun {
     pub prompt: String,
     pub owned_paths: Vec<String>,
     pub provenance: String,
+    pub estop_epoch: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +249,7 @@ pub struct PmSliceVerdict {
     pub slice_ref: String,
     pub accepted: bool,
     pub reasons: Vec<String>,
+    pub normalized_owned_paths: Vec<String>,
 }
 
 /// Host-side effects behind the `afdesk_pm` tools; implemented by the PM runtime.
@@ -280,6 +282,13 @@ pub trait PmMcpBackend: Send + Sync {
         &self,
         plan: PmPlanCheck,
     ) -> BoxBackendFuture<'_, Result<Vec<PmSliceVerdict>, PmToolError>>;
+
+    /// Scope-checks one candidate `start_session` slice against HEAD and ACTIVE leases.
+    fn start_scope_check(
+        &self,
+        project_id: String,
+        owned_paths: Vec<String>,
+    ) -> BoxBackendFuture<'_, Result<PmSliceVerdict, PmToolError>>;
 }
 
 /// Everything one PM role turn needs to serve `afdesk_pm`; provenance comes from `grant` only.
@@ -477,6 +486,7 @@ fn string_array_schema(description: &str, max_items: usize, max_length: usize) -
         "type": "array",
         "description": description,
         "items": { "type": "string", "minLength": 1, "maxLength": max_length },
+        "minItems": 1,
         "maxItems": max_items,
     })
 }
@@ -713,6 +723,13 @@ fn redact_data(value: Value) -> Value {
     redact_mcp_output(redact_strings(value))
 }
 
+fn redact_field(text: String) -> String {
+    match redact_data(Value::String(text)) {
+        Value::String(redacted) => redacted,
+        _ => String::new(),
+    }
+}
+
 fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
@@ -733,15 +750,17 @@ fn fit_prefix<T>(
     room: usize,
     cost: impl Fn(&T) -> usize,
     shrink: impl Fn(T, usize) -> T,
-) -> Vec<T> {
+) -> (Vec<T>, bool) {
     let mut used = 0usize;
+    let mut shrunk = false;
     let mut kept = Vec::new();
     for item in items {
         let item_cost = cost(&item) + 1;
         if kept.is_empty() && item_cost > room {
-            let shrunk = shrink(item, room.saturating_sub(1));
-            used += cost(&shrunk) + 1;
-            kept.push(shrunk);
+            let reduced = shrink(item, room.saturating_sub(1));
+            used += cost(&reduced) + 1;
+            shrunk = true;
+            kept.push(reduced);
             continue;
         }
         if used + item_cost > room {
@@ -750,17 +769,34 @@ fn fit_prefix<T>(
         used += item_cost;
         kept.push(item);
     }
-    kept
+    (kept, shrunk)
 }
 
 fn shrink_text_to_json_len(text: &str, max_json_len: usize) -> String {
-    let mut limit = text.len();
-    let mut current = text;
-    while !current.is_empty() && json_len(&Value::String(current.to_string())) > max_json_len {
-        limit /= 2;
-        current = truncate_utf8(text, limit);
+    if text.is_empty() {
+        return String::new();
     }
-    current.to_string()
+    let fits = |end: usize| json_len(&Value::String(text[..end].to_string())) <= max_json_len;
+    if fits(text.len()) {
+        return text.to_string();
+    }
+    let mut lo = 0usize;
+    let mut hi = text.len() - 1;
+    while lo < hi {
+        let mut end = lo + (hi - lo).div_ceil(2);
+        while !text.is_char_boundary(end) {
+            end += 1;
+        }
+        if end > hi {
+            break;
+        }
+        if fits(end) {
+            lo = end;
+        } else {
+            hi = end - 1;
+        }
+    }
+    text[..lo].to_string()
 }
 
 fn status_row_value(row: &PmStatusRow, summary: &str) -> Value {
@@ -785,13 +821,13 @@ fn status_page(rows: Vec<PmStatusRow>, offset: usize) -> Value {
         .into_iter()
         .skip(offset)
         .map(|row| PmStatusRow {
-            id: redact_text(&row.id),
-            kind: redact_text(&row.kind),
-            state: redact_text(&row.state),
-            summary: redact_text(&row.summary),
+            id: redact_field(row.id),
+            kind: redact_field(row.kind),
+            state: redact_field(row.state),
+            summary: redact_field(row.summary),
         })
         .collect();
-    let kept = fit_prefix(
+    let (kept, shrunk) = fit_prefix(
         redacted,
         room,
         |row| json_len(&status_row_value(row, &row.summary)),
@@ -811,7 +847,7 @@ fn status_page(rows: Vec<PmStatusRow>, offset: usize) -> Value {
     json!({
         "rows": rows_json,
         "next_cursor": if has_more { Value::String(consumed.to_string()) } else { Value::Null },
-        "truncated": has_more,
+        "truncated": shrunk || has_more,
         "total_rows": total,
     })
 }
@@ -825,8 +861,8 @@ fn digest_page(lines: Vec<String>) -> Value {
         "total_lines": 999_999_999u64,
     });
     let room = PM_MCP_OUTPUT_LIMIT_BYTES.saturating_sub(json_len(&skeleton));
-    let redacted: Vec<String> = lines.iter().map(|line| redact_text(line)).collect();
-    let kept = fit_prefix(
+    let redacted: Vec<String> = lines.into_iter().map(redact_field).collect();
+    let (kept, shrunk) = fit_prefix(
         redacted,
         room,
         |line| json_len(&Value::String(line.clone())),
@@ -835,7 +871,7 @@ fn digest_page(lines: Vec<String>) -> Value {
     json!({
         "label": WORKER_DIGEST_LABEL,
         "lines": kept,
-        "truncated": kept.len() < total,
+        "truncated": shrunk || kept.len() < total,
         "total_lines": total,
     })
 }
@@ -1117,6 +1153,11 @@ impl PmShared {
         let model = req_str(args, "model", MAX_ID_LEN)?;
         let effort = opt_str(args, "effort", 32)?;
         let owned_paths = str_array(args, "ownedPaths", MAX_OWNED_PATHS, 512)?;
+        if owned_paths.is_empty() {
+            return Err(PmToolError::invalid(
+                "`ownedPaths` must hold at least one path",
+            ));
+        }
         let prompt = req_str(args, "prompt", MAX_PROMPT_LEN)?;
         let provider = require_supported_provider(&provider)?;
         let grant = &self.turn.grant;
@@ -1135,31 +1176,59 @@ impl PmShared {
             return Err(self.duplicate_request_error(&request_id).await);
         }
 
+        if !grant.may_start_sessions() {
+            let denied = decide(&EscalationSignals {
+                code_change: true,
+                provenance_user: false,
+                independent_slices: 1,
+                ..EscalationSignals::default()
+            });
+            self.record_decision(&denied).await?;
+            return Err(PmToolError::new(
+                "provenance_not_user",
+                "only a user-authored turn may start a coding worker",
+            ));
+        }
+
         let slots_user_turn = user_turn_id.clone();
         let starts_this_turn = self
             .db(move |db| db.count_pm_user_turn_slots(&slots_user_turn))
             .await?;
-        let decision = decide(&EscalationSignals {
+        let worker_starts_this_turn = u32::try_from(starts_this_turn).unwrap_or(u32::MAX);
+        let mut signals = EscalationSignals {
             code_change: true,
-            provenance_user: grant.may_start_sessions(),
+            provenance_user: true,
             independent_slices: 1,
-            worker_starts_this_turn: u32::try_from(starts_this_turn).unwrap_or(u32::MAX),
+            worker_starts_this_turn,
             ..EscalationSignals::default()
-        });
-        self.record_decision(&decision).await?;
-        match decision.stage {
-            EscalationStage::SingleWorker => {}
-            EscalationStage::ParallelBoard => return Err(stage4_required()),
-            EscalationStage::DirectAnswer | EscalationStage::ReadOnlySubagent => {
-                return Err(PmToolError::new(
-                    "provenance_not_user",
-                    "only a user-authored turn may start a coding worker",
-                ));
-            }
+        };
+        let early = decide(&signals);
+        if early.stage != EscalationStage::SingleWorker {
+            self.record_decision(&early).await?;
+            return Err(stage4_required());
         }
 
         self.db(move |db| db.recheck_estop_epoch(estop_epoch))
             .await?;
+
+        let scope = self
+            .turn
+            .backend
+            .start_scope_check(project_id.clone(), owned_paths)
+            .await?;
+        if !scope.accepted {
+            return Err(PmToolError::new(
+                "scope_rejected",
+                format!("ownedPaths rejected: {}", scope.reasons.join(", ")),
+            ));
+        }
+        if scope.normalized_owned_paths.is_empty() {
+            return Err(PmToolError::new(
+                "scope_check_incomplete",
+                "the scope check returned no normalized owned paths",
+            ));
+        }
+        let owned_paths = scope.normalized_owned_paths;
 
         match self
             .turn
@@ -1180,6 +1249,9 @@ impl PmShared {
                 return Err(PmToolError::new(code, message));
             }
         }
+        signals.disjoint_owned_paths = true;
+        signals.frozen_untouched = true;
+        signals.capacity_available = true;
 
         let slice_id = Uuid::new_v4().to_string();
         let new_slice = NewPmSwarmSlice {
@@ -1228,13 +1300,23 @@ impl PmShared {
             Ok(slice) => slice,
             Err(err) => {
                 self.settle_unstarted(&slice_id, SliceState::Approved).await;
-                return Err(if err.code == "stage4_approval_required" {
-                    stage4_required()
-                } else {
-                    err
+                if err.code != "stage4_approval_required" {
+                    return Err(err);
+                }
+                let escalated = decide(&EscalationSignals {
+                    worker_starts_this_turn: worker_starts_this_turn.max(1),
+                    ..signals
                 });
+                self.record_decision(&escalated).await?;
+                return Err(stage4_required());
             }
         };
+        let decision = decide(&signals);
+        if let Err(err) = self.record_decision(&decision).await {
+            self.settle_unstarted(&slice_id, SliceState::Submitting)
+                .await;
+            return Err(err);
+        }
 
         #[cfg(test)]
         if let Some(hook) = &self.after_claim_hook {
@@ -1262,6 +1344,7 @@ impl PmShared {
                 prompt,
                 owned_paths,
                 provenance: grant.provenance().as_str().to_string(),
+                estop_epoch: grant.estop_epoch(),
             })
             .await;
         let run = match started {
@@ -1318,13 +1401,16 @@ impl PmShared {
                 ));
             }
         };
-        let (estopped, _, _) = self.db(|db| db.get_estop_state()).await?;
-        if estopped {
+        let grant = &self.turn.grant;
+        if !grant.may_start_sessions() {
             return Err(PmToolError::new(
-                "estop_active",
-                "E-STOP is active; messages are not delivered.",
+                "provenance_not_user",
+                "only a user-authored turn may message sessions",
             ));
         }
+        let estop_epoch = grant.estop_epoch();
+        self.db(move |db| db.recheck_estop_epoch(estop_epoch))
+            .await?;
         if let PmMessageTarget::Session(session_id) = &target {
             let lookup = session_id.clone();
             let session = self
@@ -1343,20 +1429,15 @@ impl PmShared {
                     "the target session belongs to another project",
                 ));
             }
+            if RoleTarget::from_session(&session.role, session.project_id.as_deref()).is_some() {
+                return Err(PmToolError::new(
+                    "role_target_forbidden",
+                    "role sessions cannot be messaged from the PM board",
+                ));
+            }
         }
         let message = redact_text(&message);
-        let note = json!({
-            "event": "message_session",
-            "targetKind": kind,
-            "targetId": target_id,
-            "messageSha256": af_redact::sha256_hex(message.as_bytes()),
-            "sessionId": self.turn.session_id,
-            "userTurnId": self.turn.user_turn_id,
-        })
-        .to_string();
-        let project_id = self.turn.project_id.clone();
-        self.db(move |db| db.create_pm_swarm_note(&project_id, &note))
-            .await?;
+        let message_sha = af_redact::sha256_hex(message.as_bytes());
         let receipt = self
             .turn
             .backend
@@ -1366,6 +1447,24 @@ impl PmShared {
                 message,
             })
             .await?;
+        let note = json!({
+            "event": "message_session",
+            "targetKind": kind,
+            "targetId": target_id,
+            "messageSha256": message_sha,
+            "sessionId": self.turn.session_id,
+            "userTurnId": self.turn.user_turn_id,
+        })
+        .to_string();
+        let project_id = self.turn.project_id.clone();
+        self.db(move |db| db.create_pm_swarm_note(&project_id, &note))
+            .await
+            .map_err(|err| {
+                PmToolError::new(
+                    "note_record_failed",
+                    format!("message delivered but not recorded: {}", err.message),
+                )
+            })?;
         Ok(redact_data(json!({
             "delivered": receipt.delivered,
             "target_kind": kind,
@@ -1457,14 +1556,54 @@ impl PmShared {
             })
             .collect();
 
+        let accepted_verdicts: Vec<&PmSliceVerdict> = accepted
+            .iter()
+            .filter_map(|slice| verdicts.iter().find(|v| v.slice_ref == slice.slice_ref))
+            .collect();
+        let has_reason = |verdict: &PmSliceVerdict, codes: &[&str]| {
+            verdict
+                .reasons
+                .iter()
+                .any(|reason| codes.contains(&reason.as_str()))
+        };
+        let mut capacity_available = !accepted.is_empty();
+        let mut checked: Vec<(&str, &str)> = Vec::new();
+        for slice in &accepted {
+            let key = (slice.provider.as_str(), slice.model.as_str());
+            if checked.contains(&key) {
+                continue;
+            }
+            checked.push(key);
+            let verdict = self
+                .turn
+                .backend
+                .admit(PmAdmission {
+                    project_id: self.turn.project_id.clone(),
+                    request_id: format!("plan:{}", slice.slice_ref),
+                    provider: slice.provider.clone(),
+                    model: slice.model.clone(),
+                })
+                .await;
+            capacity_available &= verdict == PmAdmissionVerdict::Admitted;
+        }
         let decision = decide(&EscalationSignals {
             code_change: true,
             provenance_user: grant.may_start_sessions(),
             independent_slices: u32::try_from(accepted.len()).unwrap_or(u32::MAX),
-            disjoint_owned_paths: true,
-            frozen_untouched: true,
-            acceptance_per_slice: true,
-            capacity_available: true,
+            disjoint_owned_paths: !accepted_verdicts.is_empty()
+                && !accepted_verdicts.iter().any(|verdict| {
+                    has_reason(
+                        verdict,
+                        &["overlaps_active_lease", "overlaps_sibling_slice"],
+                    )
+                }),
+            frozen_untouched: !accepted_verdicts
+                .iter()
+                .any(|verdict| has_reason(verdict, &["frozen_path"])),
+            acceptance_per_slice: accepted
+                .iter()
+                .all(|slice| !slice.acceptance_command.trim().is_empty()),
+            capacity_available,
             ..EscalationSignals::default()
         });
         self.record_decision(&decision).await?;
@@ -1484,7 +1623,7 @@ impl PmShared {
             "baseOid": base_oid,
             "slices": accepted.iter().map(|slice| json!({
                 "ref": slice.slice_ref,
-                "ownedPaths": slice.owned_paths,
+                "ownedPaths": normalized_paths(&verdicts, slice),
                 "acceptanceCommand": slice.acceptance_command,
                 "provider": slice.provider,
                 "model": slice.model,
@@ -1497,35 +1636,42 @@ impl PmShared {
         let project_id = self.turn.project_id.clone();
         let stored_plan_id = plan_id.clone();
         let stored_sha = plan_sha.clone();
-        let stored = self
+        let new_slices: Vec<NewPmSwarmSlice> = accepted
+            .iter()
+            .map(|slice| NewPmSwarmSlice {
+                slice_id: Uuid::new_v4().to_string(),
+                project_id: project_id.clone(),
+                mode: SliceMode::Plan,
+                provenance,
+                declared_owned_paths_json: json!(normalized_paths(&verdicts, slice)).to_string(),
+                plan_id: Some(stored_plan_id.clone()),
+                plan_sha: Some(stored_sha.clone()),
+                authorized_estop_epoch: estop_epoch,
+                request_id: format!("{stored_plan_id}:{}", slice.slice_ref),
+                pinned_provider: slice.provider.clone(),
+                pinned_model: slice.model.clone(),
+                pinned_effort: slice.effort.clone(),
+            })
+            .collect();
+        let refs: Vec<String> = accepted
+            .iter()
+            .map(|slice| slice.slice_ref.clone())
+            .collect();
+        let created = self
             .db(move |db| {
-                db.create_pm_plan(&project_id, &stored_plan_id, &stored_sha, &body)?;
-                let mut out = Vec::with_capacity(accepted.len());
-                for slice in accepted {
-                    let created = db.create_pm_swarm_slice(NewPmSwarmSlice {
-                        slice_id: Uuid::new_v4().to_string(),
-                        project_id: project_id.clone(),
-                        mode: SliceMode::Plan,
-                        provenance,
-                        declared_owned_paths_json: json!(slice.owned_paths).to_string(),
-                        plan_id: Some(stored_plan_id.clone()),
-                        plan_sha: Some(stored_sha.clone()),
-                        authorized_estop_epoch: estop_epoch,
-                        request_id: format!("{stored_plan_id}:{}", slice.slice_ref),
-                        pinned_provider: slice.provider,
-                        pinned_model: slice.model,
-                        pinned_effort: slice.effort,
-                    })?;
-                    db.transition_pm_swarm_slice(
-                        &created.slice_id,
-                        SliceState::Draft,
-                        SliceState::Scoped,
-                    )?;
-                    out.push((slice.slice_ref, created.slice_id));
-                }
-                Ok(out)
+                db.create_pm_plan_with_scoped_slices(
+                    &project_id,
+                    &stored_plan_id,
+                    &stored_sha,
+                    &body,
+                    new_slices,
+                )
             })
             .await?;
+        let stored: Vec<(String, String)> = refs
+            .into_iter()
+            .zip(created.into_iter().map(|slice| slice.slice_id))
+            .collect();
         let accepted_json: Vec<Value> = stored
             .into_iter()
             .map(|(slice_ref, slice_id)| json!({ "ref": slice_ref, "slice_id": slice_id }))
@@ -1539,6 +1685,14 @@ impl PmShared {
             "stage": decision.stage.as_str(),
         })))
     }
+}
+
+fn normalized_paths(verdicts: &[PmSliceVerdict], slice: &PmPlanSlice) -> Vec<String> {
+    verdicts
+        .iter()
+        .find(|verdict| verdict.slice_ref == slice.slice_ref)
+        .map(|verdict| verdict.normalized_owned_paths.clone())
+        .unwrap_or_default()
 }
 
 fn stage4_required() -> PmToolError {
@@ -1587,6 +1741,9 @@ mod tests {
     #[derive(Default)]
     struct FakeBackend {
         starts: AtomicUsize,
+        scope_checks: AtomicUsize,
+        fail_messages: AtomicBool,
+        lease_db: Mutex<Option<Arc<DeskDb>>>,
         messages: Mutex<Vec<PmMessage>>,
         status_rows: Mutex<Vec<PmStatusRow>>,
         digest_lines: Mutex<Vec<String>>,
@@ -1648,6 +1805,9 @@ mod tests {
             message: PmMessage,
         ) -> BoxBackendFuture<'_, Result<PmMessageReceipt, PmToolError>> {
             Box::pin(async move {
+                if self.fail_messages.load(Ordering::SeqCst) {
+                    return Err(PmToolError::new("delivery_failed", "no delivery"));
+                }
                 self.messages.lock().unwrap().push(message);
                 Ok(PmMessageReceipt {
                     delivered: true,
@@ -1674,9 +1834,50 @@ mod tests {
                             } else {
                                 Vec::new()
                             },
+                            normalized_owned_paths: if bad {
+                                Vec::new()
+                            } else {
+                                slice.owned_paths.clone()
+                            },
                         }
                     })
                     .collect())
+            })
+        }
+
+        fn start_scope_check(
+            &self,
+            project_id: String,
+            owned_paths: Vec<String>,
+        ) -> BoxBackendFuture<'_, Result<PmSliceVerdict, PmToolError>> {
+            Box::pin(async move {
+                self.scope_checks.fetch_add(1, Ordering::SeqCst);
+                let db = self.lease_db.lock().unwrap().clone().expect("lease db");
+                let leases = crate::orchestration::scope_runtime::active_leases_from_slices(
+                    &db.list_pm_swarm_slices(&project_id).expect("slices"),
+                );
+                let tracked = ["Cargo.lock", "src/a.rs", "src/b.rs"].map(str::to_string);
+                let frozen = ["Cargo.lock".to_string()];
+                let verdict = crate::swarm_scope_core::plan_slices_scope_check(
+                    &[crate::swarm_scope_core::CandidateSliceScope {
+                        slice_id: "start".to_string(),
+                        owned_paths,
+                    }],
+                    &leases,
+                    &frozen,
+                    &tracked,
+                )
+                .remove(0);
+                Ok(PmSliceVerdict {
+                    slice_ref: verdict.slice_id,
+                    accepted: verdict.accepted,
+                    reasons: verdict
+                        .reason_code
+                        .map(str::to_string)
+                        .into_iter()
+                        .collect(),
+                    normalized_owned_paths: verdict.normalized_owned_paths,
+                })
             })
         }
     }
@@ -1712,6 +1913,7 @@ mod tests {
     ) -> Fixture {
         let db = open_db();
         let backend = Arc::new(FakeBackend::default());
+        *backend.lease_db.lock().unwrap() = Some(Arc::clone(&db));
         let grant = authorize_role_wake(
             &db,
             RoleTarget::Pm(PROJECT.to_string()),
@@ -2425,5 +2627,271 @@ mod tests {
         })
         .await;
         assert!(result.is_err());
+    }
+
+    fn assert_nothing_started(f: &Fixture) {
+        assert_eq!(f.backend.start_count(), 0);
+        assert!(f.db.list_pm_swarm_slices(PROJECT).unwrap().is_empty());
+        assert_eq!(f.db.count_pm_user_turn_slots("turn-1").unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn start_session_scope_violations_start_nothing_and_keep_the_slot_free() {
+        let f = fixture().await;
+        for (n, paths) in [
+            json!([".git/**"]),
+            json!([".claude/settings.local.json"]),
+            json!(["../etc/passwd"]),
+            json!(["/etc/passwd"]),
+            json!(["Cargo.lock"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut args = start_args(&format!("req-bad-{n}"));
+            args["ownedPaths"] = paths.clone();
+            let result = call(&f.server, PM_TOOL_START_SESSION, args).await;
+            assert_eq!(error_code(&result), "scope_rejected", "{paths}: {result}");
+            assert_nothing_started(&f);
+        }
+        let mut empty = start_args("req-empty");
+        empty["ownedPaths"] = json!([]);
+        let result = call(&f.server, PM_TOOL_START_SESSION, empty).await;
+        assert_eq!(error_code(&result), "invalid_params");
+        assert_nothing_started(&f);
+
+        let ok = call(&f.server, PM_TOOL_START_SESSION, start_args("req-good")).await;
+        assert_eq!(ok["isError"], false, "{ok}");
+        assert_eq!(f.backend.start_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn start_session_refuses_an_active_lease_overlap_without_consuming_the_slot() {
+        let f = fixture().await;
+        let held = NewPmSwarmSlice {
+            slice_id: "held".to_string(),
+            project_id: PROJECT.to_string(),
+            mode: SliceMode::Single,
+            provenance: SliceProvenance::User,
+            declared_owned_paths_json: json!(["src/a.rs"]).to_string(),
+            plan_id: None,
+            plan_sha: None,
+            authorized_estop_epoch: 0,
+            request_id: "req-held".to_string(),
+            pinned_provider: "claude".to_string(),
+            pinned_model: "model-x".to_string(),
+            pinned_effort: None,
+        };
+        f.db.create_pm_swarm_slice(held).unwrap();
+        f.db.transition_pm_swarm_slice("held", SliceState::Draft, SliceState::Scoped)
+            .unwrap();
+        f.db.transition_pm_swarm_slice("held", SliceState::Scoped, SliceState::Approved)
+            .unwrap();
+        let overlap = call(&f.server, PM_TOOL_START_SESSION, start_args("req-overlap")).await;
+        assert_eq!(error_code(&overlap), "scope_rejected");
+        assert_eq!(f.backend.start_count(), 0);
+        assert_eq!(f.db.count_pm_user_turn_slots("turn-1").unwrap(), 0);
+        let mut free = start_args("req-free");
+        free["ownedPaths"] = json!(["src/b.rs"]);
+        let ok = call(&f.server, PM_TOOL_START_SESSION, free).await;
+        assert_eq!(ok["isError"], false, "{ok}");
+        let slices = f.db.list_pm_swarm_slices(PROJECT).unwrap();
+        let started = slices.iter().find(|s| s.slice_id != "held").unwrap();
+        assert_eq!(
+            started.declared_owned_paths_json,
+            json!(["src/b.rs"]).to_string()
+        );
+    }
+
+    #[test]
+    fn start_session_schema_requires_at_least_one_owned_path() {
+        let start = pm_tool_definitions()
+            .into_iter()
+            .find(|d| d["name"] == PM_TOOL_START_SESSION)
+            .unwrap();
+        assert_eq!(
+            start["inputSchema"]["properties"]["ownedPaths"]["minItems"],
+            1
+        );
+    }
+
+    fn decided(f: &Fixture) -> Vec<Value> {
+        f.db.list_pm_swarm_notes(PROJECT)
+            .unwrap()
+            .iter()
+            .map(|n| serde_json::from_str::<Value>(&n.body_json).unwrap())
+            .filter(|e| e["event"] == "escalation.decided")
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn start_session_records_escalation_from_the_claim_outcome_only() {
+        let f = fixture().await;
+        let mut bad = start_args("req-bad");
+        bad["ownedPaths"] = json!([".git/**"]);
+        call(&f.server, PM_TOOL_START_SESSION, bad).await;
+        assert!(decided(&f).is_empty(), "a scope refusal decides nothing");
+
+        let first = call(&f.server, PM_TOOL_START_SESSION, start_args("req-1")).await;
+        assert_eq!(first["isError"], false, "{first}");
+        let events = decided(&f);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["stage"], "single_worker");
+        assert_eq!(events[0]["signals"]["disjoint_owned_paths"], true);
+        assert_eq!(events[0]["signals"]["capacity_available"], true);
+        assert_eq!(events[0]["signals"]["acceptance_per_slice"], false);
+
+        let second = call(&f.server, PM_TOOL_START_SESSION, start_args("req-2")).await;
+        assert_eq!(error_code(&second), "stage4_approval_required");
+        let events = decided(&f);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["stage"], "parallel_board");
+    }
+
+    #[tokio::test]
+    async fn message_session_requires_user_provenance_and_the_authorized_epoch() {
+        let transition = fixture_with(
+            WakeProvenance::TransitionNotice,
+            SharedReadBudget::default_turn(),
+            None,
+        )
+        .await;
+        let denied = call(
+            &transition.server,
+            PM_TOOL_MESSAGE_SESSION,
+            json!({ "cardId": "card-1", "message": "hi" }),
+        )
+        .await;
+        assert_eq!(error_code(&denied), "provenance_not_user");
+        assert!(transition.backend.messages.lock().unwrap().is_empty());
+        assert!(
+            transition
+                .db
+                .list_pm_swarm_notes(PROJECT)
+                .unwrap()
+                .is_empty()
+        );
+
+        let f = fixture().await;
+        f.db.set_estop(true).unwrap();
+        f.db.set_estop(false).unwrap();
+        let stale = call(
+            &f.server,
+            PM_TOOL_MESSAGE_SESSION,
+            json!({ "cardId": "card-1", "message": "hi" }),
+        )
+        .await;
+        assert_eq!(error_code(&stale), "estop_epoch_changed");
+        assert!(f.backend.messages.lock().unwrap().is_empty());
+        assert!(f.db.list_pm_swarm_notes(PROJECT).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn message_session_refuses_role_sessions_and_records_only_after_delivery() {
+        let f = fixture().await;
+        for role in ["pm", "orchestrator"] {
+            let session = f
+                .db
+                .create_session(&json!({ "provider": "claude", "role": role, "cwd": "/tmp", "projectId": PROJECT }))
+                .unwrap()
+                .0;
+            let result = call(
+                &f.server,
+                PM_TOOL_MESSAGE_SESSION,
+                json!({ "sessionId": session.id, "message": "hi" }),
+            )
+            .await;
+            assert_eq!(error_code(&result), "role_target_forbidden", "{role}");
+        }
+        assert!(f.backend.messages.lock().unwrap().is_empty());
+        assert!(f.db.list_pm_swarm_notes(PROJECT).unwrap().is_empty());
+
+        f.backend.fail_messages.store(true, Ordering::SeqCst);
+        let failed = call(
+            &f.server,
+            PM_TOOL_MESSAGE_SESSION,
+            json!({ "cardId": "card-1", "message": "hi" }),
+        )
+        .await;
+        assert_eq!(error_code(&failed), "delivery_failed");
+        assert!(f.db.list_pm_swarm_notes(PROJECT).unwrap().is_empty());
+    }
+
+    const SECRET_SHAPES: [&str; 5] = [
+        "password=hunter2hunter2hunter2",
+        "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+        "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+        "AKIAIOSFODNN7EXAMPLE",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+    ];
+
+    #[tokio::test]
+    async fn status_and_digest_redact_secret_shapes_before_truncation() {
+        let f = fixture().await;
+        *f.backend.status_rows.lock().unwrap() = SECRET_SHAPES
+            .iter()
+            .enumerate()
+            .map(|(n, secret)| row(&format!("card-{n}"), &format!("note {secret} tail")))
+            .collect();
+        *f.backend.digest_lines.lock().unwrap() = SECRET_SHAPES
+            .iter()
+            .map(|secret| format!("line {secret} tail"))
+            .collect();
+        let status = call(&f.server, PM_TOOL_GET_PROJECT_STATUS, json!({})).await;
+        let digest = call(
+            &f.server,
+            PM_TOOL_READ_WORKER_DIGEST,
+            json!({ "cardId": "c" }),
+        )
+        .await;
+        for text in [status.to_string(), digest.to_string()] {
+            for secret in SECRET_SHAPES {
+                let needle = secret.split(['=', ' ']).next_back().unwrap();
+                assert!(!text.contains(needle), "{needle} leaked: {text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn single_oversized_row_is_marked_truncated_and_fills_the_budget() {
+        let f = fixture().await;
+        *f.backend.status_rows.lock().unwrap() = vec![row("card-1", &"word ".repeat(2000))];
+        let status = call(&f.server, PM_TOOL_GET_PROJECT_STATUS, json!({})).await;
+        assert_valid(&status, PM_TOOL_GET_PROJECT_STATUS);
+        let data = &status["structuredContent"]["data"];
+        assert_eq!(data["truncated"], true);
+        assert_eq!(data["next_cursor"], Value::Null);
+        let size = serde_json::to_string(data).unwrap().len();
+        assert!(size <= PM_MCP_OUTPUT_LIMIT_BYTES, "{size}");
+        assert!(size + 64 >= PM_MCP_OUTPUT_LIMIT_BYTES, "{size}");
+
+        *f.backend.digest_lines.lock().unwrap() = vec!["word ".repeat(2000)];
+        let digest = call(
+            &f.server,
+            PM_TOOL_READ_WORKER_DIGEST,
+            json!({ "cardId": "c" }),
+        )
+        .await;
+        let data = &digest["structuredContent"]["data"];
+        assert_eq!(data["truncated"], true);
+        let size = serde_json::to_string(data).unwrap().len();
+        assert!(size <= PM_MCP_OUTPUT_LIMIT_BYTES, "{size}");
+        assert!(size + 64 >= PM_MCP_OUTPUT_LIMIT_BYTES, "{size}");
+    }
+
+    #[test]
+    fn shrink_text_keeps_the_longest_char_boundary_prefix_that_fits() {
+        let text = "é".repeat(500);
+        for max in [0usize, 1, 2, 3, 4, 5, 100, 1001, 1002] {
+            let shrunk = shrink_text_to_json_len(&text, max);
+            assert!(text.starts_with(&shrunk));
+            if max >= 2 {
+                assert!(json_len(&Value::String(shrunk.clone())) <= max);
+                let next = format!("{shrunk}é");
+                if shrunk.len() < text.len() {
+                    assert!(json_len(&Value::String(next)) > max, "max {max}");
+                }
+            }
+        }
     }
 }

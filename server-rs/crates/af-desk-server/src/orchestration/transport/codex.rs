@@ -6,24 +6,12 @@ use crate::providers::codex::append_codex_mcp_server_args;
 /// Bearer token environment variable consumed by the Codex `afdesk_pm` MCP server entry.
 pub const PM_MCP_TOKEN_ENV_VAR: &str = "AFDESK_PM_MCP_TOKEN";
 
-/// Appends the `afdesk_pm` MCP server entry and bearer env var to Codex provider args; no effect under `AFDESK_B_OFF=1`.
+/// Appends the `afdesk_pm` MCP server entry and bearer env var to Codex provider args when an attachment is present.
 pub fn append_pm_swarm_mcp_args(
     args: &mut Vec<String>,
     env: &mut BTreeMap<String, String>,
     pm: Option<&PmSwarmMcpAttachment>,
 ) {
-    append_pm_swarm_mcp_args_with(args, env, pm, super::pm_transport_attached());
-}
-
-pub(crate) fn append_pm_swarm_mcp_args_with(
-    args: &mut Vec<String>,
-    env: &mut BTreeMap<String, String>,
-    pm: Option<&PmSwarmMcpAttachment>,
-    attached: bool,
-) {
-    if !attached {
-        return;
-    }
     if let Some(pm) = pm {
         append_codex_mcp_server_args(
             args,
@@ -55,7 +43,7 @@ mod tests {
     fn appends_server_entry_with_bearer_env_var() {
         let mut args = Vec::new();
         let mut env = BTreeMap::new();
-        append_pm_swarm_mcp_args_with(&mut args, &mut env, Some(&attachment()), true);
+        append_pm_swarm_mcp_args(&mut args, &mut env, Some(&attachment()));
         let joined = args.join(" ");
         assert!(joined.contains("mcp_servers.afdesk_pm.url=\"http://127.0.0.1:1/mcp\""));
         assert!(
@@ -70,11 +58,10 @@ mod tests {
     }
 
     #[test]
-    fn appends_nothing_when_detached_or_without_attachment() {
+    fn appends_nothing_without_attachment() {
         let mut args = Vec::new();
         let mut env = BTreeMap::new();
-        append_pm_swarm_mcp_args_with(&mut args, &mut env, Some(&attachment()), false);
-        append_pm_swarm_mcp_args_with(&mut args, &mut env, None, true);
+        append_pm_swarm_mcp_args(&mut args, &mut env, None);
         assert!(args.is_empty());
         assert!(env.is_empty());
     }

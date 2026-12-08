@@ -1041,6 +1041,13 @@ async fn handle_estop_post(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         .unwrap_or(true);
     if enabled {
         let res = run_db(ctx.db, move |db| db.set_estop(true)).await;
+        if res.is_ok() {
+            crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
+                ctx.db,
+                &ctx.state.orchestration().fleet,
+            )
+            .await;
+        }
         ctx.realtime.computer_use.terminate_all_helpers().await;
         if res.is_ok()
             && let Err(err) =
@@ -1059,6 +1066,13 @@ async fn handle_estop_post(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     let mobile_device_id = verified_mobile_session_id(ctx);
     if mobile_device_id.is_none() && is_owner_approval_actor(ctx.actor) {
         let res = run_db(ctx.db, move |db| db.set_estop(false)).await;
+        if res.is_ok() {
+            crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
+                ctx.db,
+                &ctx.state.orchestration().fleet,
+            )
+            .await;
+        }
         if res.is_ok() {
             ctx.realtime.computer_use.clear_estop_state();
         }
@@ -1156,6 +1170,13 @@ async fn handle_estop_post(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let res = run_db(ctx.db, move |db| db.set_estop(false)).await;
+    if res.is_ok() {
+        crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
+            ctx.db,
+            &ctx.state.orchestration().fleet,
+        )
+        .await;
+    }
     match res {
         Ok(mut val) => {
             ctx.realtime.computer_use.clear_estop_state();

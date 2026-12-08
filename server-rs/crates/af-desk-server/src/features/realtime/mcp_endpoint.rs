@@ -1608,6 +1608,13 @@ async fn handle_tool_call(
             Ok(Some(flag)) => {
                 mutated = true;
                 let res = run_db(ctx.db, move |db| db.set_estop(flag)).await;
+                if res.is_ok() {
+                    crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
+                        ctx.db,
+                        &ctx.batch3.orchestration().fleet,
+                    )
+                    .await;
+                }
                 if flag {
                     ctx.computer_use.terminate_all_helpers().await;
                 } else if res.is_ok() {

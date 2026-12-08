@@ -716,6 +716,12 @@ impl ServerState {
                     Arc::clone(fleet_db),
                     dir.clone(),
                     batch3_state.orchestration(),
+                    crate::routes_batch3::sessions_inbox_orch::EnvRoleWakePort {
+                        db: Arc::clone(fleet_db),
+                        state: Arc::clone(&batch3_state),
+                        realtime: Arc::clone(&batch4_state),
+                        data_dir: dir.clone(),
+                    },
                     shutdown_tx.subscribe(),
                 );
             }
@@ -1025,6 +1031,10 @@ impl RunningServer {
 
     pub fn computer_use(&self) -> &Arc<ComputerUseManager> {
         &self.state.computer_use
+    }
+
+    pub fn orchestration(&self) -> &crate::orchestration::fleet_runtime::OrchestrationRuntime {
+        self.state.batch3_state.orchestration()
     }
 
     pub fn power_gate(&self) -> &Arc<crate::power_gate::PowerGate> {

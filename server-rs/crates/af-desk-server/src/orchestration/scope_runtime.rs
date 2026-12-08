@@ -10,6 +10,7 @@ use serde::Serialize;
 use crate::config::{AFDESK_HOME_ENV_VAR, resolve_user_home_resolution};
 use crate::features::af_cli::attach_plan::parse_all_board_snapshot;
 use crate::features::af_cli::cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
+use crate::routes_batch1::run_db;
 use crate::swarm_scope_core::{
     ActiveLease, ActiveRunScopeSnapshot, CandidateSliceScope, DEFAULT_FROZEN_PATHS,
     DEFAULT_STERILE_GIT_TIMEOUT, PlanSliceScopeVerdict, RuntimeConflict, ScopeDrift,
@@ -275,8 +276,9 @@ pub async fn compute_project_scope_status_with(
     project_root: &Path,
     resolver: &dyn RunWorktreeResolver,
 ) -> Result<ProjectScopeStatus, DbError> {
-    let active: Vec<PmSwarmSlice> = db
-        .list_pm_swarm_slices(project_id)?
+    let listed_project = project_id.to_string();
+    let active: Vec<PmSwarmSlice> = run_db(db, move |db| db.list_pm_swarm_slices(&listed_project))
+        .await?
         .into_iter()
         .filter(slice_holds_lease)
         .collect();
@@ -358,7 +360,9 @@ pub async fn plan_slices_scope_check_for_project_at_oid(
     base_oid: &str,
     candidates: &[CandidateSliceScope],
 ) -> Result<ProjectPlanScopeCheck, DbError> {
-    let leases = active_leases_from_slices(&db.list_pm_swarm_slices(project_id)?);
+    let listed_project = project_id.to_string();
+    let slices = run_db(db, move |db| db.list_pm_swarm_slices(&listed_project)).await?;
+    let leases = active_leases_from_slices(&slices);
     let root = project_root.to_path_buf();
     let oid = base_oid.to_string();
     let listed = tokio::task::spawn_blocking(move || {

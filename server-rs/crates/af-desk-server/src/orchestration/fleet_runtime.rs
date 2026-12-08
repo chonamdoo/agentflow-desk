@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_factory_core::WaitingKind;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::watch;
 
 use super::fair_limits::{
@@ -12,11 +14,18 @@ use super::fair_limits::{
     ProjectCapacitySnapshot, SharedFairScheduler,
 };
 use super::fleet_projector::{
-    FleetProjectorConfig, FleetTriagePage, ProjectBoardSnapshot, ProjectExceptionItem,
-    ProjectFetchError, ProjectSnapshotFetcher, SharedFleetProjector, TriageCategory,
-    TriageCursorError, TriagePageRequest, truncate_utf8_with_ellipsis,
+    FleetProjectorConfig, FleetTriagePage, HOME_COUNTER_MAX_BYTES, LiveRunRef,
+    ProjectBoardSnapshot, ProjectExceptionItem, ProjectFetchError, ProjectSnapshotFetcher,
+    SharedFleetProjector, TriageCategory, TriageCursorError, TriagePageRequest,
+    truncate_utf8_with_ellipsis,
 };
-use super::wake_coalesce::{SharedWakeCoalescer, WakeCoalesceConfig};
+use super::role_wake::{
+    RoleTarget, RoleWakePort, WakeProvenance, WakeRequest as RoleWakeRequest, wake_role,
+};
+use super::wake_coalesce::{
+    CoalescedWake, SharedWakeCoalescer, TransitionEvent, WakeAction, WakeCoalesceConfig,
+    WakeProvenance as CoalesceProvenance, WakeRequest as CoalesceRequest,
+};
 use crate::factory::af_port::parse_board_snapshot;
 use crate::factory::ports::{BoardRunDesired, BoardSnapshot};
 use crate::features::af_cli::cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
@@ -136,10 +145,29 @@ pub fn home_triage_page(
     rt.fleet.with_projector(|p| p.triage_page(request))
 }
 
-/// Returns the constant-size fleet counter line for the Home `[Turn Context]`, or `None` when no project is tracked.
+/// Returns the constant-size fleet counter line for the Home `[Turn Context]` naming the most severe triage row, or `None` when no project is tracked.
 pub fn home_counter_line(rt: &OrchestrationRuntime) -> Option<String> {
-    rt.fleet
-        .with_projector(|p| (!p.projects().is_empty()).then(|| p.format_home_counter_line()))
+    let counter = rt
+        .fleet
+        .with_projector(|p| (!p.projects().is_empty()).then(|| p.format_home_counter_line()))?;
+    let request = TriagePageRequest {
+        max_rows: 1,
+        ..TriagePageRequest::default()
+    };
+    let top = home_triage_page(rt, &request)
+        .ok()
+        .and_then(|page| page.rows.into_iter().next());
+    Some(match top {
+        Some(row) => truncate_utf8_with_ellipsis(
+            &format!(
+                "{counter} top={}:{}",
+                triage_label(row.category),
+                row.project_id
+            ),
+            HOME_COUNTER_MAX_BYTES,
+        ),
+        None => counter,
+    })
 }
 
 fn board_argv(project_id: &str) -> Vec<String> {
@@ -164,11 +192,15 @@ pub fn project_snapshot_from_board(
     project_id: &str,
     board: &BoardSnapshot,
 ) -> ProjectBoardSnapshot {
-    let live_runs = board
+    let live_run_refs: Vec<LiveRunRef> = board
         .runs
         .iter()
         .filter(|run| run.desired == BoardRunDesired::Live)
-        .count();
+        .map(|run| LiveRunRef {
+            run_id: run.run.0.clone(),
+            waiting: run.waiting,
+        })
+        .collect();
     let queued_runs = board
         .requests
         .iter()
@@ -219,8 +251,9 @@ pub fn project_snapshot_from_board(
     }
     ProjectBoardSnapshot {
         project_id: project_id.to_string(),
-        live_runs,
+        live_runs: live_run_refs.len(),
         queued_runs,
+        live_run_refs,
         exceptions,
     }
 }
@@ -329,17 +362,174 @@ async fn sync_registered_projects(db: &Arc<DeskDb>, fleet: &SharedFleetProjector
     });
 }
 
-/// Starts the fleet poll loop: registers active projects, polls due ones through `af`, and stops on shutdown.
-pub fn spawn_fleet_poll_loop(
+fn triage_label(category: TriageCategory) -> &'static str {
+    match category {
+        TriageCategory::Conflict => "conflict",
+        TriageCategory::Blocked => "blocked",
+        TriageCategory::NeedsYou => "needs_you",
+        TriageCategory::ReadyToMerge => "ready_to_merge",
+        TriageCategory::Stale => "stale",
+        TriageCategory::LockStuck => "lock_stuck",
+    }
+}
+
+fn notice_category(category: TriageCategory) -> Option<&'static str> {
+    match category {
+        TriageCategory::Stale | TriageCategory::LockStuck => None,
+        notice => Some(triage_label(notice)),
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TransitionDetector {
+    seen: BTreeMap<String, BTreeSet<(TriageCategory, String)>>,
+}
+
+impl TransitionDetector {
+    fn observe(&mut self, snapshot: &ProjectBoardSnapshot, now: Instant) -> Vec<CoalesceRequest> {
+        let current: BTreeMap<(TriageCategory, String), &ProjectExceptionItem> = snapshot
+            .exceptions
+            .iter()
+            .filter(|item| notice_category(item.category).is_some())
+            .map(|item| ((item.category, item.run_id.clone()), item))
+            .collect();
+        let keys: BTreeSet<(TriageCategory, String)> = current.keys().cloned().collect();
+        let Some(previous) = self.seen.insert(snapshot.project_id.clone(), keys) else {
+            return Vec::new();
+        };
+        current
+            .into_iter()
+            .filter(|(key, _)| !previous.contains(key))
+            .filter_map(|((category, run_id), item)| {
+                Some(CoalesceRequest {
+                    project_id: snapshot.project_id.clone(),
+                    provenance: CoalesceProvenance::TransitionNotice,
+                    event: Some(TransitionEvent {
+                        run_id,
+                        from_state: None,
+                        to_state: notice_category(category)?.to_string(),
+                        detail: item.summary.clone(),
+                        observed_at: now,
+                    }),
+                    user_message_id: None,
+                    received_at: now,
+                })
+            })
+            .collect()
+    }
+
+    fn retain_projects(&mut self, keep: impl Fn(&str) -> bool) {
+        self.seen.retain(|project_id, _| keep(project_id));
+    }
+}
+
+pub(crate) fn collect_due_notices(
+    detector: &mut TransitionDetector,
+    fleet: &SharedFleetProjector,
+    coalescer: &SharedWakeCoalescer,
+    now: Instant,
+) -> Vec<CoalescedWake> {
+    let requests: Vec<CoalesceRequest> = fleet.with_projector(|projector| {
+        detector.retain_projects(|id| projector.projects().contains_key(id));
+        projector
+            .projects()
+            .values()
+            .filter_map(|state| state.snapshot.as_ref())
+            .flat_map(|snapshot| detector.observe(snapshot, now))
+            .collect()
+    });
+    coalescer.with_coalescer(|coalescer| {
+        let mut ready = Vec::new();
+        for request in requests {
+            if let WakeAction::Immediate(wake) = coalescer.submit(request) {
+                ready.push(wake);
+            }
+        }
+        ready.extend(coalescer.flush_due(now));
+        ready
+    })
+}
+
+pub(crate) async fn deliver_transition_notices<P>(
+    port: &P,
+    db: &Arc<DeskDb>,
+    wakes: Vec<CoalescedWake>,
+) -> usize
+where
+    P: RoleWakePort + Sync,
+    P::Error: std::fmt::Debug,
+{
+    let mut delivered = 0;
+    for wake in wakes {
+        let lookup = wake.project_id.clone();
+        let has_pm = matches!(
+            run_db(db, move |db| db.active_role_session_id("pm", Some(&lookup))).await,
+            Ok(Some(_))
+        );
+        if !has_pm {
+            continue;
+        }
+        let request = RoleWakeRequest {
+            target: RoleTarget::Pm(wake.project_id.clone()),
+            provenance: WakeProvenance::TransitionNotice,
+            binding_id: None,
+            raw_sha256: None,
+            shared_turn: false,
+            body: json!({ "input": { "text": format!("[Worker transition] {}", wake.summary) } }),
+        };
+        match wake_role(port, db, request).await {
+            Ok(_) => delivered += 1,
+            Err(err) => eprintln!(
+                "transition notice for project {} was not delivered: {err:?}",
+                wake.project_id
+            ),
+        }
+    }
+    delivered
+}
+
+/// Mirrors the persisted E-STOP flag onto the Class A global hold gate so PM slice admission refuses while it is set.
+pub async fn sync_global_hold_with_estop(db: &Arc<DeskDb>, fleet: &SharedFleetProjector) {
+    let (active, _, epoch) = match run_db(db, |db| db.get_estop_state()).await {
+        Ok(state) => state,
+        Err(err) => {
+            eprintln!("E-STOP hold sync could not read the flag: {err}");
+            return;
+        }
+    };
+    fleet.with_projector(|projector| {
+        if active && !projector.hold_gate().is_active() {
+            let generation = u64::try_from(epoch)
+                .unwrap_or(0)
+                .max(projector.hold_gate().last_generation().saturating_add(1));
+            if let Err(err) = projector.activate_global_hold(generation) {
+                eprintln!("E-STOP global hold activation failed: {err}");
+            }
+        }
+        projector.confirm_idle_projects_drained();
+        if !active && let Some(generation) = projector.hold_gate().generation() {
+            projector.clear_global_hold(generation).ok();
+        }
+    });
+}
+
+/// Starts the fleet poll loop: mirrors E-STOP onto the hold gate, registers active projects, polls due ones through `af`, and delivers coalesced transition notices to project PMs through `notice_port`.
+pub fn spawn_fleet_poll_loop<P>(
     db: Arc<DeskDb>,
     home_dir: PathBuf,
     runtime: &OrchestrationRuntime,
+    notice_port: P,
     mut shutdown_rx: watch::Receiver<bool>,
-) {
+) where
+    P: RoleWakePort + Send + Sync + 'static,
+    P::Error: std::fmt::Debug + Send,
+{
     let fleet = runtime.fleet.clone();
+    let coalescer = runtime.coalescer.clone();
     let timeout = fleet.with_projector(|p| p.config().project_timeout);
     let fetcher = AfBoardFetcher::new(Arc::clone(&db), home_dir, timeout);
     tokio::spawn(async move {
+        let mut detector = TransitionDetector::default();
         let mut ticker = tokio::time::interval(FLEET_POLL_TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -348,6 +538,7 @@ pub fn spawn_fleet_poll_loop(
                     if *shutdown_rx.borrow() {
                         break;
                     }
+                    sync_global_hold_with_estop(&db, &fleet).await;
                     sync_registered_projects(&db, &fleet).await;
                     tokio::select! {
                         _ = fleet.poll_due_projects(&fetcher, Instant::now()) => {}
@@ -357,6 +548,8 @@ pub fn spawn_fleet_poll_loop(
                             }
                         }
                     }
+                    let wakes = collect_due_notices(&mut detector, &fleet, &coalescer, Instant::now());
+                    deliver_transition_notices(&notice_port, &db, wakes).await;
                 }
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
@@ -523,5 +716,320 @@ mod tests {
         let page = home_triage_page(&rt, &TriagePageRequest::default()).expect("page");
         assert_eq!(page.total, 5);
         assert_eq!(page.rows[0].category, TriageCategory::Conflict);
+    }
+
+    #[test]
+    fn home_counter_line_names_the_most_severe_triage_row() {
+        let rt = runtime(false);
+        assert!(home_counter_line(&rt).is_none());
+        notice_fleet(&rt, &[]);
+        let quiet = home_counter_line(&rt).expect("line");
+        assert!(!quiet.contains("top="), "{quiet}");
+        let snap = parse_project_board("p1", BOARD).expect("snapshot");
+        rt.fleet.with_projector(|p| {
+            let now = Instant::now();
+            let _ = p.claim_due_projects(now);
+            p.apply_poll_result("p1", ProjectPollResult::Ok(snap), now);
+        });
+        let line = home_counter_line(&rt).expect("line");
+        assert!(line.ends_with("top=conflict:p1"), "{line}");
+        assert!(line.len() <= crate::orchestration::fleet_projector::HOME_COUNTER_MAX_BYTES);
+    }
+
+    use super::super::role_wake::WakeGrant;
+    use af_desk_db::DbError;
+
+    fn live_board(runs: &[(&str, &str, &str)]) -> BoardSnapshot {
+        let entries: Vec<String> = runs
+            .iter()
+            .map(|(run, desired, waiting)| {
+                format!(
+                    r#"{{"run": "{run}", "desired": "{desired}", "waiting": {{"kind": "{waiting}"}}, "card_state": "WORKING"}}"#
+                )
+            })
+            .collect();
+        let raw = format!(
+            r#"{{"schema": "af-board/1", "runs": [{}], "requests": [], "prs": []}}"#,
+            entries.join(",")
+        );
+        parse_board_snapshot(&raw).expect("board")
+    }
+
+    #[test]
+    fn snapshot_keeps_live_runs_with_waiting_state_for_exact_attribution() {
+        let board = live_board(&[
+            ("r-a", "live", "none"),
+            ("r-b", "live", "human"),
+            ("r-gone", "done", "none"),
+        ]);
+        let snap = project_snapshot_from_board("p1", &board);
+        assert_eq!(snap.live_runs, 2);
+        assert_eq!(
+            snap.live_run_refs,
+            vec![
+                LiveRunRef {
+                    run_id: "r-a".to_string(),
+                    waiting: WaitingKind::None,
+                },
+                LiveRunRef {
+                    run_id: "r-b".to_string(),
+                    waiting: WaitingKind::Human,
+                },
+            ]
+        );
+    }
+
+    fn notice_fleet(rt: &OrchestrationRuntime, exceptions: &[(TriageCategory, &str)]) {
+        let now = Instant::now();
+        rt.fleet.with_projector(|p| {
+            p.register_project("p1", now);
+            let _ = p.claim_due_projects(now);
+            p.apply_poll_result(
+                "p1",
+                ProjectPollResult::Ok(ProjectBoardSnapshot {
+                    project_id: "p1".to_string(),
+                    live_runs: 0,
+                    queued_runs: 0,
+                    live_run_refs: Vec::new(),
+                    exceptions: exceptions
+                        .iter()
+                        .map(|(category, run)| exception(*category, run, "summary"))
+                        .collect(),
+                }),
+                now,
+            );
+        });
+    }
+
+    #[test]
+    fn detector_notices_only_new_exceptions_after_a_baseline_and_coalesces_the_burst() {
+        let rt = runtime(false);
+        let mut detector = TransitionDetector::default();
+        let start = Instant::now();
+        notice_fleet(&rt, &[(TriageCategory::NeedsYou, "r-old")]);
+        assert!(collect_due_notices(&mut detector, &rt.fleet, &rt.coalescer, start).is_empty());
+
+        notice_fleet(
+            &rt,
+            &[
+                (TriageCategory::NeedsYou, "r-old"),
+                (TriageCategory::Conflict, "r-1"),
+                (TriageCategory::ReadyToMerge, "r-2"),
+                (TriageCategory::Stale, "r-3"),
+            ],
+        );
+        assert!(collect_due_notices(&mut detector, &rt.fleet, &rt.coalescer, start).is_empty());
+        assert_eq!(
+            rt.coalescer.with_coalescer(|c| c.buffered_project_count()),
+            1
+        );
+
+        let later = start + WakeCoalesceConfig::default().window + Duration::from_secs(1);
+        let wakes = collect_due_notices(&mut detector, &rt.fleet, &rt.coalescer, later);
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].project_id, "p1");
+        assert_eq!(wakes[0].event_count, 2);
+        assert!(collect_due_notices(&mut detector, &rt.fleet, &rt.coalescer, later).is_empty());
+    }
+
+    #[test]
+    fn detector_notices_pass_through_immediately_when_class_b_is_off() {
+        let rt = runtime(true);
+        let mut detector = TransitionDetector::default();
+        let now = Instant::now();
+        notice_fleet(&rt, &[]);
+        assert!(collect_due_notices(&mut detector, &rt.fleet, &rt.coalescer, now).is_empty());
+        notice_fleet(&rt, &[(TriageCategory::Blocked, "r-1")]);
+        let wakes = collect_due_notices(&mut detector, &rt.fleet, &rt.coalescer, now);
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].event_count, 1);
+        assert_eq!(
+            rt.coalescer.with_coalescer(|c| c.buffered_project_count()),
+            0
+        );
+    }
+
+    #[derive(Default)]
+    struct RecordingPort {
+        deliveries: std::sync::Mutex<Vec<(String, WakeProvenance, bool, String)>>,
+    }
+
+    impl RoleWakePort for RecordingPort {
+        type Error = DbError;
+
+        fn ensure_role_session(
+            &self,
+            target: &RoleTarget,
+        ) -> impl Future<Output = Result<String, Self::Error>> + Send {
+            let id = format!("session-{}", target.project_id().unwrap_or("home"));
+            async move { Ok(id) }
+        }
+
+        fn deliver_wake(
+            &self,
+            session_id: String,
+            grant: &WakeGrant,
+            body: serde_json::Value,
+        ) -> impl Future<Output = Result<serde_json::Value, Self::Error>> + Send {
+            let text = body["input"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            self.deliveries.lock().unwrap().push((
+                session_id,
+                grant.provenance(),
+                grant.may_start_sessions(),
+                text,
+            ));
+            async move { Ok(serde_json::json!({})) }
+        }
+    }
+
+    fn db_with_pm(project_name: &str) -> (Arc<DeskDb>, String) {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "af-fleet-notice-{project_name}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let (record, _) = db
+            .create_project(&serde_json::json!({
+                "name": project_name,
+                "path": dir.to_string_lossy(),
+            }))
+            .expect("project");
+        db.ensure_role_session_with_archived("pm", Some(&record.id), false, &serde_json::json!({}))
+            .expect("pm session");
+        (db, record.id)
+    }
+
+    fn notice_wake(project_id: &str) -> CoalescedWake {
+        let now = Instant::now();
+        CoalescedWake {
+            project_id: project_id.to_string(),
+            provenance: CoalesceProvenance::TransitionNotice,
+            event_count: 1,
+            events: Vec::new(),
+            summary: "r-1 -> conflict".to_string(),
+            first_observed_at: now,
+            last_observed_at: now,
+            user_message_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesced_notices_reach_only_existing_project_pms_as_transition_notices() {
+        let (db, project_id) = db_with_pm("notice-pm");
+        let port = RecordingPort::default();
+        let delivered = deliver_transition_notices(
+            &port,
+            &db,
+            vec![notice_wake(&project_id), notice_wake("no-such-project")],
+        )
+        .await;
+        assert_eq!(delivered, 1);
+        let deliveries = port.deliveries.lock().unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].0, format!("session-{project_id}"));
+        assert_eq!(deliveries[0].1, WakeProvenance::TransitionNotice);
+        assert!(!deliveries[0].2);
+        assert!(deliveries[0].3.contains("r-1 -> conflict"));
+    }
+
+    #[tokio::test]
+    async fn coalesced_notices_are_refused_while_estop_is_active() {
+        let (db, project_id) = db_with_pm("notice-estop");
+        db.set_estop(true).expect("estop");
+        let port = RecordingPort::default();
+        let delivered =
+            deliver_transition_notices(&port, &db, vec![notice_wake(&project_id)]).await;
+        assert_eq!(delivered, 0);
+        assert!(port.deliveries.lock().unwrap().is_empty());
+    }
+
+    fn poll_live(rt: &OrchestrationRuntime, project_id: &str, live: usize) {
+        let now = Instant::now();
+        rt.fleet.with_projector(|p| {
+            p.register_project(project_id, now);
+            p.apply_poll_result(
+                project_id,
+                ProjectPollResult::Ok(ProjectBoardSnapshot {
+                    project_id: project_id.to_string(),
+                    live_runs: live,
+                    queued_runs: 0,
+                    live_run_refs: (0..live)
+                        .map(|index| LiveRunRef {
+                            run_id: format!("r-{index}"),
+                            waiting: WaitingKind::None,
+                        })
+                        .collect(),
+                    exceptions: Vec::new(),
+                }),
+                now,
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn estop_flag_drives_the_global_hold_gate_in_both_directions() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let rt = runtime(false);
+        let snaps = vec![ProjectCapacitySnapshot::healthy("p1")];
+        poll_live(&rt, "p1", 0);
+        assert!(admit_pm_slice(&rt, &snaps, "p1", "claude").is_allowed());
+        db.set_estop(true).expect("engage");
+        sync_global_hold_with_estop(&db, &rt.fleet).await;
+        assert_eq!(
+            admit_pm_slice(&rt, &snaps, "p1", "claude"),
+            AdmissionVerdict::Denied(GateDenyReason::GlobalHoldActive)
+        );
+        poll_live(&rt, "p1", 0);
+        db.set_estop(false).expect("release");
+        sync_global_hold_with_estop(&db, &rt.fleet).await;
+        assert!(admit_pm_slice(&rt, &snaps, "p1", "claude").is_allowed());
+    }
+
+    #[tokio::test]
+    async fn released_estop_keeps_the_hold_until_every_project_has_drained() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let rt = runtime(false);
+        let snaps = vec![ProjectCapacitySnapshot::healthy("p1")];
+        poll_live(&rt, "p1", 1);
+        db.set_estop(true).expect("engage");
+        sync_global_hold_with_estop(&db, &rt.fleet).await;
+        poll_live(&rt, "p1", 1);
+        db.set_estop(false).expect("release");
+        sync_global_hold_with_estop(&db, &rt.fleet).await;
+        assert_eq!(
+            admit_pm_slice(&rt, &snaps, "p1", "claude"),
+            AdmissionVerdict::Denied(GateDenyReason::GlobalHoldActive)
+        );
+        poll_live(&rt, "p1", 0);
+        sync_global_hold_with_estop(&db, &rt.fleet).await;
+        assert!(admit_pm_slice(&rt, &snaps, "p1", "claude").is_allowed());
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_polled_before_the_hold_never_confirms_drain() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let rt = runtime(false);
+        let snaps = vec![ProjectCapacitySnapshot::healthy("p1")];
+        poll_live(&rt, "p1", 0);
+        db.set_estop(true).expect("engage");
+        sync_global_hold_with_estop(&db, &rt.fleet).await;
+        db.set_estop(false).expect("release");
+        sync_global_hold_with_estop(&db, &rt.fleet).await;
+        assert_eq!(
+            admit_pm_slice(&rt, &snaps, "p1", "claude"),
+            AdmissionVerdict::Denied(GateDenyReason::GlobalHoldActive)
+        );
     }
 }

@@ -288,6 +288,15 @@ pub struct ProjectExceptionItem {
     pub summary: String,
 }
 
+/// One live run on a project's board with the waiting state that decides whether it occupies an admission slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveRunRef {
+    /// Run identifier exactly as reported by the board.
+    pub run_id: String,
+    /// Board waiting classification of the run.
+    pub waiting: af_factory_core::WaitingKind,
+}
+
 /// Snapshot returned by a per-project independent `af status --project <pid> --board` fetch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectBoardSnapshot {
@@ -297,6 +306,9 @@ pub struct ProjectBoardSnapshot {
     pub live_runs: usize,
     /// Number of queued requests awaiting admission in this project.
     pub queued_runs: usize,
+    /// Live runs retained so capacity attribution can match them exactly by run identifier.
+    #[serde(default)]
+    pub live_run_refs: Vec<LiveRunRef>,
     /// Exception items observed in this project's board snapshot.
     pub exceptions: Vec<ProjectExceptionItem>,
 }
@@ -562,6 +574,7 @@ pub struct FleetProjector {
     config: FleetProjectorConfig,
     projects: BTreeMap<String, ProjectedProjectState>,
     hold_gate: GlobalHoldGate,
+    hold_activated_at: Option<Instant>,
     watch_stream_errors: u64,
     #[cfg(test)]
     guards: ProjectorGuards,
@@ -574,6 +587,7 @@ impl FleetProjector {
             config,
             projects: BTreeMap::new(),
             hold_gate: GlobalHoldGate::default(),
+            hold_activated_at: None,
             watch_stream_errors: 0,
             #[cfg(test)]
             guards: ProjectorGuards::default(),
@@ -600,7 +614,9 @@ impl FleetProjector {
 
     /// Activates a monotonic Class A global hold generation (`G5`).
     pub fn activate_global_hold(&mut self, generation: u64) -> Result<(), HoldGateError> {
-        self.hold_gate.activate(generation)
+        self.hold_gate.activate(generation)?;
+        self.hold_activated_at = Some(Instant::now());
+        Ok(())
     }
 
     /// Records `hold.drained` for a registered project using its authoritative projector health (`G5`).
@@ -622,6 +638,30 @@ impl FleetProjector {
     pub fn clear_global_hold(&mut self, generation: u64) -> Result<(), HoldGateError> {
         let authoritative = self.authoritative_project_health();
         self.hold_gate.clear(generation, &authoritative)
+    }
+
+    /// Records `hold.drained` for every healthy project whose snapshot, polled after the active hold began, shows no live runs (`G5`).
+    pub fn confirm_idle_projects_drained(&mut self) {
+        let (Some(generation), Some(since)) = (self.hold_gate.generation(), self.hold_activated_at)
+        else {
+            return;
+        };
+        let idle: Vec<String> = self
+            .projects
+            .values()
+            .filter(|state| {
+                !state.health.is_degraded()
+                    && state.last_polled_at.is_some_and(|at| at >= since)
+                    && state
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.live_runs == 0)
+            })
+            .map(|state| state.project_id.clone())
+            .collect();
+        for project_id in idle {
+            self.mark_project_drained(generation, &project_id).ok();
+        }
     }
 
     /// Registers a project so it participates in independent polling immediately at `now`.
@@ -1551,6 +1591,7 @@ mod tests {
                     project_id,
                     live_runs: usize::from(is_active),
                     queued_runs: 0,
+                    live_run_refs: Vec::new(),
                     exceptions: Vec::new(),
                 })
             })
@@ -1735,6 +1776,7 @@ mod tests {
                 project_id: "proj-a".to_string(),
                 live_runs: 1,
                 queued_runs: 0,
+                live_run_refs: Vec::new(),
                 exceptions: vec![ProjectExceptionItem {
                     category: TriageCategory::Conflict,
                     run_id: "r1".to_string(),
@@ -1756,6 +1798,7 @@ mod tests {
                 project_id: "proj-other".to_string(),
                 live_runs: 0,
                 queued_runs: 0,
+                live_run_refs: Vec::new(),
                 exceptions: Vec::new(),
             }),
             t0 + Duration::from_secs(5),
@@ -1787,6 +1830,7 @@ mod tests {
                 project_id: "p1".to_string(),
                 live_runs: 4,
                 queued_runs: 0,
+                live_run_refs: Vec::new(),
                 exceptions: vec![
                     ProjectExceptionItem {
                         category: TriageCategory::NeedsYou,
@@ -1824,6 +1868,7 @@ mod tests {
                 project_id: "p1".to_string(),
                 live_runs: 5,
                 queued_runs: 0,
+                live_run_refs: Vec::new(),
                 exceptions: vec![
                     ProjectExceptionItem {
                         category: TriageCategory::Conflict,
@@ -1917,6 +1962,7 @@ mod tests {
                 project_id: "p1".to_string(),
                 live_runs: 0,
                 queued_runs: 0,
+                live_run_refs: Vec::new(),
                 exceptions: Vec::new(),
             }),
             now + Duration::from_secs(10),
@@ -2033,6 +2079,7 @@ mod tests {
                 project_id: "p-main".to_string(),
                 live_runs: 4,
                 queued_runs: 0,
+                live_run_refs: Vec::new(),
                 exceptions: vec![
                     ProjectExceptionItem {
                         category: TriageCategory::ReadyToMerge,
@@ -2118,6 +2165,7 @@ mod tests {
                 project_id: "p8".to_string(),
                 live_runs: 25,
                 queued_runs: 0,
+                live_run_refs: Vec::new(),
                 exceptions: items,
             }),
             now,
@@ -2196,6 +2244,7 @@ mod tests {
                 project_id: "proj:utf8".to_string(),
                 live_runs: 2,
                 queued_runs: 0,
+                live_run_refs: Vec::new(),
                 exceptions: vec![
                     ProjectExceptionItem {
                         category: TriageCategory::Conflict,
@@ -2262,6 +2311,7 @@ mod tests {
                 project_id: "proj-many".to_string(),
                 live_runs: 35,
                 queued_runs: 0,
+                live_run_refs: Vec::new(),
                 exceptions,
             }),
             now,
@@ -2299,6 +2349,7 @@ mod tests {
                 project_id: pid_a.to_string(),
                 live_runs: 2,
                 queued_runs: 0,
+                live_run_refs: Vec::new(),
                 exceptions: vec![
                     ProjectExceptionItem {
                         category: TriageCategory::Conflict,
@@ -2320,6 +2371,7 @@ mod tests {
                 project_id: pid_b.to_string(),
                 live_runs: 1,
                 queued_runs: 0,
+                live_run_refs: Vec::new(),
                 exceptions: vec![ProjectExceptionItem {
                     category: TriageCategory::Conflict,
                     run_id: "작업-3🚀".to_string(),

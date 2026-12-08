@@ -418,6 +418,7 @@ pub struct SpawnTurnParams {
     pub prompt: String,
     pub attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     pub is_queued_recovery: bool,
+    pub turn_wake: Option<crate::orchestration::role_wake::TurnWake>,
 }
 
 /// Probes an installed provider CLI binary in enriched `PATH` directories without reading `AFDESK_TEST_PROVIDER_BIN`.
@@ -2785,6 +2786,7 @@ async fn drain_next_queued_turn(
         prompt,
         attachments,
         is_queued_recovery: true,
+        turn_wake: None,
     });
 }
 
@@ -6179,6 +6181,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             .db
             .next_queued_session_turn_with_attachments(&params.session.id)
         {
+            if params.turn_id != turn_id {
+                params.turn_wake = None;
+            }
             params.thread_id = thread_id;
             params.turn_id = turn_id;
             params.prompt = prompt;
@@ -6217,6 +6222,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             prompt,
             attachments,
             is_queued_recovery,
+            turn_wake,
         } = params;
         let slot_guard = ActiveTurnSlotGuard {
             state: Arc::clone(&state),
@@ -6601,7 +6607,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 &data_dir,
                 crate::orchestration::pm_runtime::PmTurnSpec {
                     session: &session,
-                    user_turn_id: &turn_id,
+                    turn_wake: turn_wake.as_ref(),
                     provider,
                     read_budget: pm_read_budget.clone(),
                 },
@@ -8066,8 +8072,11 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                         &realtime,
                         &data_dir,
                         &session.id,
-                        &turn_id,
-                        reset_for_retry.as_deref(),
+                        UsageLimitRetry {
+                            failed_turn_id: &turn_id,
+                            resets_at: reset_for_retry.as_deref(),
+                            turn_wake: turn_wake.clone(),
+                        },
                     )
                     .await;
                 }
@@ -8132,15 +8141,25 @@ fn is_eligible_for_usage_limit_retry(
     Ok(consecutive <= 3)
 }
 
+struct UsageLimitRetry<'a> {
+    failed_turn_id: &'a str,
+    resets_at: Option<&'a str>,
+    turn_wake: Option<crate::orchestration::role_wake::TurnWake>,
+}
+
 async fn maybe_schedule_usage_limit_auto_retry(
     db: &Arc<DeskDb>,
     state: &Arc<Batch3State>,
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
     session_id: &str,
-    failed_turn_id: &str,
-    resets_at: Option<&str>,
+    retry: UsageLimitRetry<'_>,
 ) {
+    let UsageLimitRetry {
+        failed_turn_id,
+        resets_at,
+        turn_wake,
+    } = retry;
     if !read_sessions_settings(&read_settings_json(data_dir)).auto_retry {
         return;
     }
@@ -8252,6 +8271,7 @@ async fn maybe_schedule_usage_limit_auto_retry(
             prompt: retry_prompt,
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake,
         });
     });
 }
@@ -12175,6 +12195,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "hello".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake: None,
         });
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -12353,6 +12374,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "run nightly".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake: None,
         });
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -12458,6 +12480,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "hang forever".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake: None,
         });
 
         let wait_started = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -13845,6 +13868,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 prompt: text.to_string(),
                 attachments: Vec::new(),
                 is_queued_recovery: false,
+                turn_wake: None,
             });
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             while !wait_completed(&db, &sess.id, idx) {
@@ -13899,6 +13923,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "turn 3".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake: None,
         });
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while !wait_completed(&db, &sess.id, 3) {
@@ -15048,6 +15073,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "Should we split?".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake: None,
         });
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -15102,6 +15128,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "hi".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake: None,
         });
 
         let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -15399,6 +15426,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "Turn 2 follow-up".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake: None,
         });
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -15473,6 +15501,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "S2 follow-up".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            turn_wake: None,
         });
         let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {

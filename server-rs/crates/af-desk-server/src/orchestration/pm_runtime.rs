@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use af_desk_db::{DbError, DeskDb, PmSwarmSlice, SliceState};
 use serde::Serialize;
@@ -15,11 +15,11 @@ use super::fleet_projector::ProjectSyncHealth;
 use super::fleet_runtime::{AdmissionVerdict, OrchestrationRuntime, admit_pm_slice};
 use super::pm_mcp::{
     PmAdmission, PmAdmissionVerdict, PmDigestQuery, PmMcpBackend, PmMcpHandle, PmMcpTurn,
-    PmMessage, PmMessageReceipt, PmMessageTarget, PmPlanCheck, PmSliceVerdict, PmStartRun,
-    PmStartedRun, PmStatusQuery, PmStatusRow, PmToolError, SharedReadBudget, WORKER_DIGEST_LABEL,
-    start_pm_mcp_server,
+    PmMessage, PmMessageReceipt, PmMessageTarget, PmPlanCheck, PmPlanSlice, PmSliceVerdict,
+    PmStartRun, PmStartedRun, PmStatusQuery, PmStatusRow, PmToolError, SharedReadBudget,
+    WORKER_DIGEST_LABEL, start_pm_mcp_server,
 };
-use super::role_wake::{RoleTarget, WakeOrigin, WakeProvenance, authorize_role_wake};
+use super::role_wake::{RoleTarget, TurnWake};
 use super::scope_runtime::{
     AfBoardRunWorktrees, compute_project_scope_status_with,
     plan_slices_scope_check_for_project_at_oid,
@@ -55,7 +55,9 @@ const GLOBAL_ROLE_PROJECT: &str = "global";
 
 fn db_error(err: DbError) -> PmToolError {
     match &err {
-        DbError::NotFound { code, message } => PmToolError::new(*code, message.clone()),
+        DbError::NotFound { code, message } | DbError::Conflict { code, message } => {
+            PmToolError::new(*code, message.clone())
+        }
         _ => PmToolError::new("db_error", err.to_string()),
     }
 }
@@ -83,41 +85,56 @@ fn capacity_health(health: ProjectSyncHealth) -> ProjectHealth {
     }
 }
 
-/// Providers of a project's submitted slices that already hold a run id, in creation order.
-pub fn submitted_slice_providers(slices: &[PmSwarmSlice]) -> Vec<String> {
+/// Maps run id to provider for a project's submitted slices that already hold a run id.
+pub fn submitted_slice_runs(slices: &[PmSwarmSlice]) -> BTreeMap<String, String> {
     slices
         .iter()
-        .filter(|slice| slice.state == SliceState::Submitted && slice.af_run_id.is_some())
-        .map(|slice| slice.pinned_provider.clone())
+        .filter(|slice| slice.state == SliceState::Submitted)
+        .filter_map(|slice| {
+            slice
+                .af_run_id
+                .clone()
+                .map(|run_id| (run_id, slice.pinned_provider.clone()))
+        })
         .collect()
 }
 
-/// Derives capacity snapshots for every tracked project, attributing each live run to a submitted slice's provider and the remainder to `unattributed`.
+fn capacity_waiting(kind: af_factory_core::WaitingKind) -> WaitingKind {
+    match kind {
+        af_factory_core::WaitingKind::None => WaitingKind::None,
+        af_factory_core::WaitingKind::Controller => WaitingKind::Controller,
+        af_factory_core::WaitingKind::Human => WaitingKind::Human,
+        af_factory_core::WaitingKind::ProviderBackoff => WaitingKind::ProviderBackoff,
+        af_factory_core::WaitingKind::Ci => WaitingKind::Ci,
+    }
+}
+
+/// Derives capacity snapshots for every tracked project, attributing each live run to the provider of the submitted slice with the same run id and leaving every other live run `unattributed`.
 pub fn capacity_snapshots_from_fleet(
     rt: &OrchestrationRuntime,
-    submitted: &BTreeMap<String, Vec<String>>,
+    submitted: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Vec<ProjectCapacitySnapshot> {
     rt.fleet.with_projector(|projector| {
         projector
             .projects()
             .values()
             .map(|state| {
-                let live = state.snapshot.as_ref().map_or(0, |s| s.live_runs);
-                let providers = submitted
-                    .get(&state.project_id)
-                    .map_or(&[][..], Vec::as_slice);
+                let providers = submitted.get(&state.project_id);
                 let mut snapshot = ProjectCapacitySnapshot::healthy(state.project_id.clone());
                 snapshot.health = capacity_health(state.health);
-                snapshot.live_runs = (0..live)
-                    .map(|index| LiveRunSlot {
-                        run_id: format!("live-{index}"),
+                snapshot.live_runs = state
+                    .snapshot
+                    .iter()
+                    .flat_map(|board| board.live_run_refs.iter())
+                    .map(|run| LiveRunSlot {
+                        run_id: run.run_id.clone(),
                         request_id: None,
                         provider: providers
-                            .get(index)
+                            .and_then(|runs| runs.get(&run.run_id))
                             .cloned()
                             .unwrap_or_else(|| UNATTRIBUTED_PROVIDER.to_string()),
                         attached: true,
-                        waiting: WaitingKind::None,
+                        waiting: capacity_waiting(run.waiting),
                     })
                     .collect();
                 snapshot
@@ -520,12 +537,16 @@ impl DeskPmBackend {
         let pin = worker_pin_from_start_body(&body, &argv);
         let argv = apply_af_start_worker_pin(argv, pin.as_ref(), false, is_class_b_off())
             .map_err(|(code, message)| PmToolError::new(code, message))?;
+        let estop_epoch = run.estop_epoch;
+        run_db(&self.db, move |db| db.recheck_estop_epoch(estop_epoch))
+            .await
+            .map_err(db_error)?;
         let out = invoke_af_with_options(AfInvokeOptions {
             home_dir: &self.data_dir,
             cwd: &cwd,
             argv: &argv,
             kind: AfCallKind::Write,
-            human: true,
+            human: false,
             timeout_override: None,
             kill_grace_override: None,
             state_root_override: None,
@@ -606,6 +627,49 @@ impl DeskPmBackend {
         }
     }
 
+    async fn check_start_scope(
+        &self,
+        project_id: String,
+        owned_paths: Vec<String>,
+    ) -> Result<PmSliceVerdict, PmToolError> {
+        let project_root = self.project_root().await?;
+        let head = tokio::task::spawn_blocking(move || {
+            crate::swarm_scope_core::resolve_head_oid_with_timeout(
+                &project_root,
+                Duration::from_secs(10),
+            )
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| {
+            PmToolError::new(
+                "scope_check_unavailable",
+                "the project HEAD could not be resolved for the scope check",
+            )
+        })?;
+        let mut verdicts = self
+            .check_plan(PmPlanCheck {
+                project_id,
+                base_oid: head,
+                slices: vec![PmPlanSlice {
+                    slice_ref: "start".to_string(),
+                    owned_paths,
+                    acceptance_command: String::new(),
+                    provider: String::new(),
+                    model: String::new(),
+                    effort: None,
+                }],
+            })
+            .await?;
+        verdicts.pop().ok_or_else(|| {
+            PmToolError::new(
+                "scope_check_unavailable",
+                "the scope check returned no verdict",
+            )
+        })
+    }
+
     async fn check_plan(&self, plan: PmPlanCheck) -> Result<Vec<PmSliceVerdict>, PmToolError> {
         let project_root = self.project_root().await?;
         let candidates: Vec<CandidateSliceScope> = plan
@@ -643,6 +707,11 @@ impl DeskPmBackend {
                     slice_ref: verdict.slice_id,
                     accepted,
                     reasons,
+                    normalized_owned_paths: if accepted {
+                        verdict.normalized_owned_paths
+                    } else {
+                        Vec::new()
+                    },
                 }
             })
             .collect())
@@ -684,7 +753,7 @@ impl PmMcpBackend for DeskPmBackend {
                 if let Ok(slices) =
                     run_db(&self.db, move |db| db.list_pm_swarm_slices(&lookup)).await
                 {
-                    submitted.insert(project_id, submitted_slice_providers(&slices));
+                    submitted.insert(project_id, submitted_slice_runs(&slices));
                 }
             }
             let snapshots = capacity_snapshots_from_fleet(rt, &submitted);
@@ -710,6 +779,14 @@ impl PmMcpBackend for DeskPmBackend {
     ) -> BoxBackendFuture<'_, Result<Vec<PmSliceVerdict>, PmToolError>> {
         Box::pin(self.check_plan(plan))
     }
+
+    fn start_scope_check(
+        &self,
+        project_id: String,
+        owned_paths: Vec<String>,
+    ) -> BoxBackendFuture<'_, Result<PmSliceVerdict, PmToolError>> {
+        Box::pin(self.check_start_scope(project_id, owned_paths))
+    }
 }
 
 /// Running per-turn `afdesk_pm` server; dropping it ends the turn's tool access.
@@ -734,12 +811,12 @@ impl PmTurnMcp {
 /// Per-turn inputs for starting `afdesk_pm` on a PM role session.
 pub struct PmTurnSpec<'a> {
     pub session: &'a af_desk_db::SessionRecord,
-    pub user_turn_id: &'a str,
+    pub turn_wake: Option<&'a TurnWake>,
     pub provider: SupportedProvider,
     pub read_budget: SharedReadBudget,
 }
 
-/// Starts `afdesk_pm` for a user-authored PM role turn; returns `None` for non-PM roles, agy, Class B off, or an E-STOP refusal.
+/// Starts `afdesk_pm` for a PM role turn using the grant delivered with that turn; returns `None` for non-PM roles, agy, Class B off, or a turn without a grant.
 pub async fn start_pm_turn_mcp(
     db: &Arc<DeskDb>,
     state: &Arc<Batch3State>,
@@ -749,19 +826,25 @@ pub async fn start_pm_turn_mcp(
 ) -> Option<PmTurnMcp> {
     let PmTurnSpec {
         session,
-        user_turn_id,
+        turn_wake,
         provider,
         read_budget,
     } = spec;
-    if provider == SupportedProvider::Agy || !super::transport::pm_transport_attached() {
+    if provider == SupportedProvider::Agy || is_class_b_off() {
         return None;
     }
+    let TurnWake {
+        grant,
+        user_turn_id,
+    } = turn_wake?.clone();
     let target = RoleTarget::from_session(&session.role, session.project_id.as_deref())?;
     let RoleTarget::Pm(project_id) = &target else {
         return None;
     };
     let project_id = project_id.clone();
-    let grant = authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct).ok()?;
+    if grant.target() != &target {
+        return None;
+    }
     let backend = Arc::new(DeskPmBackend::new(
         Arc::clone(db),
         Arc::clone(state),
@@ -774,7 +857,7 @@ pub async fn start_pm_turn_mcp(
         grant,
         session_id: session.id.clone(),
         project_id,
-        user_turn_id: user_turn_id.to_string(),
+        user_turn_id,
         db: Arc::clone(db),
         backend,
         read_budget,
@@ -1025,7 +1108,11 @@ mod tests {
         ));
     }
 
-    fn runtime_with(provider_caps: &[(&str, usize)], class_b_off: bool) -> OrchestrationRuntime {
+    fn runtime_with(
+        provider_caps: &[(&str, usize)],
+        class_b_off: bool,
+        live_runs: &[&str],
+    ) -> OrchestrationRuntime {
         let fair = FairLimitsConfig {
             max_global_live_runs: 0,
             default_provider_cap: 0,
@@ -1047,8 +1134,9 @@ mod tests {
                 "p1",
                 ProjectPollResult::Ok(ProjectBoardSnapshot {
                     project_id: "p1".to_string(),
-                    live_runs: 2,
+                    live_runs: live_runs.len(),
                     queued_runs: 0,
+                    live_run_refs: live_refs(live_runs),
                     exceptions: Vec::new(),
                 }),
                 Instant::now(),
@@ -1057,24 +1145,38 @@ mod tests {
         rt
     }
 
-    fn two_claude_submitted() -> BTreeMap<String, Vec<String>> {
+    use super::super::fleet_projector::LiveRunRef;
+
+    fn live_refs(runs: &[&str]) -> Vec<LiveRunRef> {
+        runs.iter()
+            .map(|run| LiveRunRef {
+                run_id: (*run).to_string(),
+                waiting: af_factory_core::WaitingKind::None,
+            })
+            .collect()
+    }
+
+    fn two_claude_submitted() -> BTreeMap<String, BTreeMap<String, String>> {
         BTreeMap::from([(
             "p1".to_string(),
-            vec!["claude".to_string(), "claude".to_string()],
+            BTreeMap::from([
+                ("r-1".to_string(), "claude".to_string()),
+                ("r-2".to_string(), "claude".to_string()),
+            ]),
         )])
     }
 
     #[test]
     fn live_runs_are_attributed_to_submitted_slice_providers_for_provider_caps() {
-        let rt = runtime_with(&[("claude", 2)], false);
+        let rt = runtime_with(&[("claude", 2)], false, &["r-1", "r-2"]);
         let snapshots = capacity_snapshots_from_fleet(&rt, &two_claude_submitted());
         assert_eq!(
             snapshots[0]
                 .live_runs
                 .iter()
-                .map(|run| run.provider.as_str())
+                .map(|run| (run.run_id.as_str(), run.provider.as_str()))
                 .collect::<Vec<_>>(),
-            ["claude", "claude"]
+            [("r-1", "claude"), ("r-2", "claude")]
         );
         assert!(matches!(
             admission_to_pm(admit_pm_slice(&rt, &snapshots, "p1", "claude")),
@@ -1087,14 +1189,36 @@ mod tests {
     }
 
     #[test]
+    fn ended_past_slices_and_unmatched_live_runs_are_never_attributed_by_position() {
+        let rt = runtime_with(&[("claude", 2)], false, &["r-live", "r-foreign"]);
+        let submitted = BTreeMap::from([(
+            "p1".to_string(),
+            BTreeMap::from([
+                ("r-ended".to_string(), "claude".to_string()),
+                ("r-live".to_string(), "codex".to_string()),
+            ]),
+        )]);
+        let snapshots = capacity_snapshots_from_fleet(&rt, &submitted);
+        assert_eq!(
+            snapshots[0]
+                .live_runs
+                .iter()
+                .map(|run| (run.run_id.as_str(), run.provider.as_str()))
+                .collect::<Vec<_>>(),
+            [("r-live", "codex"), ("r-foreign", UNATTRIBUTED_PROVIDER)]
+        );
+        assert!(admit_pm_slice(&rt, &snapshots, "p1", "claude").is_allowed());
+    }
+
+    #[test]
     fn provider_caps_pass_through_under_class_b_off_and_unmatched_runs_stay_unattributed() {
-        let off = runtime_with(&[("claude", 2)], true);
+        let off = runtime_with(&[("claude", 2)], true, &["r-1", "r-2"]);
         let snapshots = capacity_snapshots_from_fleet(&off, &two_claude_submitted());
         assert!(matches!(
             admission_to_pm(admit_pm_slice(&off, &snapshots, "p1", "claude")),
             PmAdmissionVerdict::Admitted
         ));
-        let on = runtime_with(&[("claude", 2)], false);
+        let on = runtime_with(&[("claude", 2)], false, &["r-1", "r-2"]);
         let unmatched = capacity_snapshots_from_fleet(&on, &BTreeMap::new());
         assert!(
             unmatched[0]
@@ -1105,10 +1229,159 @@ mod tests {
         assert!(admit_pm_slice(&on, &unmatched, "p1", "claude").is_allowed());
     }
 
+    fn slice(state: SliceState, run: Option<&str>, provider: &str) -> PmSwarmSlice {
+        PmSwarmSlice {
+            slice_id: format!("s-{}", run.unwrap_or("none")),
+            project_id: "p1".to_string(),
+            mode: af_desk_db::SliceMode::Single,
+            state,
+            provenance: af_desk_db::SliceProvenance::User,
+            declared_owned_paths_json: "[]".to_string(),
+            plan_id: None,
+            plan_sha: None,
+            authorized_estop_epoch: 0,
+            start_attempted: true,
+            request_id: "rq".to_string(),
+            af_run_id: run.map(str::to_string),
+            pinned_provider: provider.to_string(),
+            pinned_model: "m".to_string(),
+            pinned_effort: None,
+            model_observation_status: "unobserved".to_string(),
+            created_at: "t".to_string(),
+            updated_at: "t".to_string(),
+        }
+    }
+
     #[test]
-    fn submitted_slice_providers_ignore_slices_without_a_run() {
+    fn submitted_slice_runs_keep_only_submitted_slices_that_hold_a_run_id() {
+        let slices = [
+            slice(SliceState::Submitted, Some("r-1"), "claude"),
+            slice(SliceState::Submitted, None, "codex"),
+            slice(SliceState::Approved, Some("r-2"), "codex"),
+        ];
+        assert_eq!(
+            submitted_slice_runs(&slices),
+            BTreeMap::from([("r-1".to_string(), "claude".to_string())])
+        );
         let rt = OrchestrationRuntime::from_env();
         assert!(capacity_snapshots_from_fleet(&rt, &BTreeMap::new()).is_empty());
-        assert!(submitted_slice_providers(&[]).is_empty());
+    }
+    fn pm_turn_fixture() -> (Arc<DeskDb>, af_desk_db::SessionRecord, String) {
+        let db =
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db");
+        let dir = std::env::temp_dir().join(format!("af-pm-turn-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let (project, _) = db
+            .create_project(&json!({ "name": "pm-turn", "path": dir.to_string_lossy() }))
+            .expect("project");
+        let (session, _, _) = db
+            .ensure_role_session_with_archived("pm", Some(&project.id), false, &json!({}))
+            .expect("pm session");
+        (Arc::new(db), session, project.id)
+    }
+
+    async fn call_start_session(attachment: &PmSwarmMcpAttachment) -> serde_json::Value {
+        let url = attachment.url.clone();
+        let host = url
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let stream = tokio::net::TcpStream::connect(host.as_str())
+            .await
+            .expect("connect");
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "start_session",
+                "arguments": {
+                    "requestId": "req-grant-1",
+                    "provider": "claude",
+                    "model": "claude-sonnet-4-5",
+                    "ownedPaths": ["src/a.rs"],
+                    "prompt": "implement the change",
+                },
+            },
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(url.as_str())
+            .header("host", host)
+            .header("authorization", format!("Bearer {}", attachment.token))
+            .header("content-type", "application/json")
+            .body(http_body_util::Full::new(bytes::Bytes::from(
+                body.to_string(),
+            )))
+            .expect("request");
+        let response = sender.send_request(request).await.expect("send");
+        let raw = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .expect("body")
+            .to_bytes();
+        serde_json::from_slice(&raw).expect("json")
+    }
+
+    #[tokio::test]
+    async fn pm_turn_serves_only_the_grant_delivered_with_the_turn() {
+        use super::super::role_wake::{WakeOrigin, WakeProvenance, authorize_role_wake};
+
+        let (db, session, project_id) = pm_turn_fixture();
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+        let data_dir = std::env::temp_dir();
+        let start = |wake: Option<TurnWake>| {
+            let db = Arc::clone(&db);
+            let state = Arc::clone(&state);
+            let realtime = Arc::clone(&realtime);
+            let session = session.clone();
+            let data_dir = data_dir.clone();
+            async move {
+                start_pm_turn_mcp(
+                    &db,
+                    &state,
+                    &realtime,
+                    &data_dir,
+                    PmTurnSpec {
+                        session: &session,
+                        turn_wake: wake.as_ref(),
+                        provider: SupportedProvider::Codex,
+                        read_budget: SharedReadBudget::default_turn(),
+                    },
+                )
+                .await
+            }
+        };
+
+        assert!(start(None).await.is_none());
+
+        let grant = authorize_role_wake(
+            &db,
+            RoleTarget::Pm(project_id.clone()),
+            WakeProvenance::TransitionNotice,
+            WakeOrigin::Direct,
+        )
+        .expect("grant");
+        let notice = start(Some(TurnWake {
+            grant,
+            user_turn_id: "turn-notice".to_string(),
+        }))
+        .await
+        .expect("attachment for a granted turn");
+        let reply = call_start_session(&notice.attachment()).await;
+        assert_eq!(
+            reply["result"]["structuredContent"]["error"]["code"], "provenance_not_user",
+            "{reply}"
+        );
+        assert!(db.list_pm_swarm_slices(&project_id).unwrap().is_empty());
     }
 }

@@ -1,19 +1,8 @@
 use crate::providers::PmSwarmMcpAttachment;
 use crate::providers::claude::append_claude_mcp_attachment;
 
-/// Appends the `afdesk_pm` MCP config and allowed tools to Claude provider args; no effect under `AFDESK_B_OFF=1`.
+/// Appends the `afdesk_pm` MCP config and allowed tools to Claude provider args when an attachment is present.
 pub fn append_pm_swarm_mcp_args(args: &mut Vec<String>, pm: Option<&PmSwarmMcpAttachment>) {
-    append_pm_swarm_mcp_args_with(args, pm, super::pm_transport_attached());
-}
-
-pub(crate) fn append_pm_swarm_mcp_args_with(
-    args: &mut Vec<String>,
-    pm: Option<&PmSwarmMcpAttachment>,
-    attached: bool,
-) {
-    if !attached {
-        return;
-    }
     if let Some(pm) = pm
         && let Some(config_path) = &pm.mcp_config_path
     {
@@ -40,7 +29,7 @@ mod tests {
     #[test]
     fn appends_config_and_only_afdesk_pm_tools() {
         let mut args = vec!["-p".to_string()];
-        append_pm_swarm_mcp_args_with(&mut args, Some(&attachment(Some("/tmp/pm.json"))), true);
+        append_pm_swarm_mcp_args(&mut args, Some(&attachment(Some("/tmp/pm.json"))));
         let at = args.iter().position(|a| a == "--mcp-config").expect("flag");
         assert_eq!(args[at + 1], "/tmp/pm.json");
         let joined = args.join(" ");
@@ -49,13 +38,10 @@ mod tests {
     }
 
     #[test]
-    fn appends_nothing_when_detached_or_without_config() {
-        let mut off = vec!["-p".to_string()];
-        append_pm_swarm_mcp_args_with(&mut off, Some(&attachment(Some("/tmp/pm.json"))), false);
-        assert_eq!(off, vec!["-p".to_string()]);
+    fn appends_nothing_without_attachment_or_config() {
         let mut none = vec!["-p".to_string()];
-        append_pm_swarm_mcp_args_with(&mut none, Some(&attachment(None)), true);
-        append_pm_swarm_mcp_args_with(&mut none, None, true);
+        append_pm_swarm_mcp_args(&mut none, Some(&attachment(None)));
+        append_pm_swarm_mcp_args(&mut none, None);
         assert_eq!(none, vec!["-p".to_string()]);
     }
 }

@@ -1259,6 +1259,7 @@ async fn execute_automation_run_inner(
         prompt: ready.prompt,
         attachments: Vec::new(),
         is_queued_recovery: false,
+        turn_wake: None,
     });
 
     tokio::spawn(async move {

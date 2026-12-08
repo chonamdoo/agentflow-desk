@@ -1920,9 +1920,11 @@ pub(crate) fn with_exec_args(mut argv: Vec<String>, exec_args: &[&str]) -> Vec<S
 
 pub(crate) fn worker_pin_from_start_body(body: &Value, argv: &[String]) -> Option<GradeDModelSpec> {
     let model = non_empty_body_str(body, &["model"])
-        .filter(|m| !m.eq_ignore_ascii_case("default") && !m.contains('='))?;
+        .map(|m| m.strip_prefix("worker=").unwrap_or(m))
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default") && !m.contains('='))?;
     let effort = non_empty_body_str(body, &["effort"])
-        .filter(|e| !e.contains('='))
+        .map(|e| e.strip_prefix("worker=").unwrap_or(e))
+        .filter(|e| !e.is_empty() && !e.contains('='))
         .map(ToString::to_string);
     Some(GradeDModelSpec {
         provider: start_provider_from_argv(argv).id().to_string(),
@@ -3361,6 +3363,25 @@ mod tests {
         assert!(worker_pin_from_start_body(&json!({"model": "reviewer=opus"}), &argv).is_none());
         let pin = worker_pin_from_start_body(&json!({"model": "opus"}), &argv).expect("pin");
         assert_eq!(pin, pin_spec("claude", "opus", None));
+    }
+
+    #[test]
+    fn worker_pin_from_start_body_strips_the_worker_assignment_prefix() {
+        let argv = vec!["start".to_string()];
+        let pin = worker_pin_from_start_body(
+            &json!({"model": "worker=opus", "effort": "worker=high"}),
+            &argv,
+        )
+        .expect("pin");
+        assert_eq!(pin, pin_spec("claude", "opus", Some("high")));
+        assert!(worker_pin_from_start_body(&json!({"model": "worker=default"}), &argv).is_none());
+        assert!(worker_pin_from_start_body(&json!({"model": "worker="}), &argv).is_none());
+        let unprefixed_effort = worker_pin_from_start_body(
+            &json!({"model": "worker=opus", "effort": "reviewer=low"}),
+            &argv,
+        )
+        .expect("pin");
+        assert_eq!(unprefixed_effort, pin_spec("claude", "opus", None));
     }
 
     #[test]

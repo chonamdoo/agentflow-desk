@@ -300,6 +300,115 @@ fn require_binding(conn: &Connection, binding_id: &str) -> Result<HomeTargetBind
         .ok_or_else(|| conflict("binding_not_found", "Home target binding not found"))
 }
 
+fn insert_plan_on_conn(
+    conn: &Connection,
+    project_id: &str,
+    plan_id: &str,
+    plan_sha: &str,
+    body_json: &str,
+) -> Result<PmSwarmPlan, DbError> {
+    if load_plan(conn, plan_id)?.is_some() {
+        return Err(conflict("plan_already_exists", "PM plan already exists"));
+    }
+    let note_id = Uuid::new_v4().to_string();
+    let now = now_iso();
+    conn.execute(
+        "INSERT INTO pm_swarm_notes (note_id, project_id, kind, body_json, plan_id, \
+         plan_sha, created_at, updated_at) VALUES (?1, ?2, 'plan', ?3, ?4, ?5, ?6, ?6)",
+        params![note_id, project_id, body_json, plan_id, plan_sha, now],
+    )?;
+    require_plan(conn, plan_id)
+}
+
+fn validate_new_slice(input: &NewPmSwarmSlice) -> Result<(), DbError> {
+    if !matches!(input.pinned_provider.as_str(), "claude" | "codex") {
+        return Err(DbError::InvalidInput {
+            code: "invalid_pinned_provider",
+            message: "pinned provider must be claude or codex".to_string(),
+        });
+    }
+    if serde_json::from_str::<serde_json::Value>(&input.declared_owned_paths_json).is_err() {
+        return Err(DbError::InvalidInput {
+            code: "invalid_declared_owned_paths",
+            message: "declared owned paths must be valid JSON".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn insert_slice_on_conn(
+    conn: &Connection,
+    input: &NewPmSwarmSlice,
+) -> Result<PmSwarmSlice, DbError> {
+    if load_slice(conn, &input.slice_id)?.is_some() {
+        return Err(conflict("slice_already_exists", "PM slice already exists"));
+    }
+    let request_taken: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM pm_swarm_slices WHERE request_id = ?1",
+            [&input.request_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if request_taken.is_some() {
+        return Err(conflict(
+            "request_id_reused",
+            "request_id already used by another slice",
+        ));
+    }
+    let now = now_iso();
+    conn.execute(
+        "INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, \
+         declared_owned_paths_json, plan_id, plan_sha, authorized_estop_epoch, \
+         start_attempted, request_id, pinned_provider, pinned_model, pinned_effort, \
+         created_at, updated_at) \
+         VALUES (?1, ?2, ?3, 'draft', ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, ?12, ?13, ?13)",
+        params![
+            input.slice_id,
+            input.project_id,
+            input.mode.as_str(),
+            input.provenance.as_str(),
+            input.declared_owned_paths_json,
+            input.plan_id,
+            input.plan_sha,
+            input.authorized_estop_epoch,
+            input.request_id,
+            input.pinned_provider,
+            input.pinned_model,
+            input.pinned_effort,
+            now
+        ],
+    )?;
+    require_slice(conn, &input.slice_id)
+}
+
+fn transition_slice_on_conn(
+    conn: &Connection,
+    slice_id: &str,
+    from: SliceState,
+    to: SliceState,
+) -> Result<PmSwarmSlice, DbError> {
+    let slice = require_slice(conn, slice_id)?;
+    if slice.state != from {
+        return Err(conflict(
+            "slice_state_changed",
+            "slice is no longer in the expected state",
+        ));
+    }
+    if to == SliceState::Withdrawn && from == SliceState::Unknown && slice.af_run_id.is_some() {
+        return Err(conflict(
+            "slice_has_run",
+            "an unknown slice with a recorded run cannot be withdrawn",
+        ));
+    }
+    conn.execute(
+        "UPDATE pm_swarm_slices SET state = ?3, updated_at = ?4 \
+         WHERE slice_id = ?1 AND state = ?2",
+        params![slice_id, from.as_str(), to.as_str(), now_iso()],
+    )?;
+    require_slice(conn, slice_id)
+}
+
 fn load_plan(conn: &Connection, plan_id: &str) -> Result<Option<PmSwarmPlan>, DbError> {
     conn.query_row(
         &format!("SELECT {PLAN_COLUMNS} FROM pm_swarm_notes WHERE kind = 'plan' AND plan_id = ?1"),
@@ -766,17 +875,7 @@ impl DeskDb {
         body_json: &str,
     ) -> Result<PmSwarmPlan, DbError> {
         self.with_write_tx(|conn| {
-            if load_plan(conn, plan_id)?.is_some() {
-                return Err(conflict("plan_already_exists", "PM plan already exists"));
-            }
-            let note_id = Uuid::new_v4().to_string();
-            let now = now_iso();
-            conn.execute(
-                "INSERT INTO pm_swarm_notes (note_id, project_id, kind, body_json, plan_id, \
-                 plan_sha, created_at, updated_at) VALUES (?1, ?2, 'plan', ?3, ?4, ?5, ?6, ?6)",
-                params![note_id, project_id, body_json, plan_id, plan_sha, now],
-            )?;
-            require_plan(conn, plan_id)
+            insert_plan_on_conn(conn, project_id, plan_id, plan_sha, body_json)
         })
     }
 
@@ -891,59 +990,35 @@ impl DeskDb {
     }
 
     pub fn create_pm_swarm_slice(&self, input: NewPmSwarmSlice) -> Result<PmSwarmSlice, DbError> {
-        if !matches!(input.pinned_provider.as_str(), "claude" | "codex") {
-            return Err(DbError::InvalidInput {
-                code: "invalid_pinned_provider",
-                message: "pinned provider must be claude or codex".to_string(),
-            });
-        }
-        if serde_json::from_str::<serde_json::Value>(&input.declared_owned_paths_json).is_err() {
-            return Err(DbError::InvalidInput {
-                code: "invalid_declared_owned_paths",
-                message: "declared owned paths must be valid JSON".to_string(),
-            });
+        validate_new_slice(&input)?;
+        self.with_write_tx(|conn| insert_slice_on_conn(conn, &input))
+    }
+
+    /// Stores a plan note and its Draft->Scoped slices in one transaction; any failure leaves nothing behind.
+    pub fn create_pm_plan_with_scoped_slices(
+        &self,
+        project_id: &str,
+        plan_id: &str,
+        plan_sha: &str,
+        body_json: &str,
+        slices: Vec<NewPmSwarmSlice>,
+    ) -> Result<Vec<PmSwarmSlice>, DbError> {
+        for slice in &slices {
+            validate_new_slice(slice)?;
         }
         self.with_write_tx(|conn| {
-            if load_slice(conn, &input.slice_id)?.is_some() {
-                return Err(conflict("slice_already_exists", "PM slice already exists"));
+            insert_plan_on_conn(conn, project_id, plan_id, plan_sha, body_json)?;
+            let mut out = Vec::with_capacity(slices.len());
+            for input in &slices {
+                let created = insert_slice_on_conn(conn, input)?;
+                out.push(transition_slice_on_conn(
+                    conn,
+                    &created.slice_id,
+                    SliceState::Draft,
+                    SliceState::Scoped,
+                )?);
             }
-            let request_taken: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM pm_swarm_slices WHERE request_id = ?1",
-                    [&input.request_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if request_taken.is_some() {
-                return Err(conflict(
-                    "request_id_reused",
-                    "request_id already used by another slice",
-                ));
-            }
-            let now = now_iso();
-            conn.execute(
-                "INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, \
-                 declared_owned_paths_json, plan_id, plan_sha, authorized_estop_epoch, \
-                 start_attempted, request_id, pinned_provider, pinned_model, pinned_effort, \
-                 created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, 'draft', ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, ?12, ?13, ?13)",
-                params![
-                    input.slice_id,
-                    input.project_id,
-                    input.mode.as_str(),
-                    input.provenance.as_str(),
-                    input.declared_owned_paths_json,
-                    input.plan_id,
-                    input.plan_sha,
-                    input.authorized_estop_epoch,
-                    input.request_id,
-                    input.pinned_provider,
-                    input.pinned_model,
-                    input.pinned_effort,
-                    now
-                ],
-            )?;
-            require_slice(conn, &input.slice_id)
+            Ok(out)
         })
     }
 
@@ -959,30 +1034,7 @@ impl DeskDb {
                 "slice transition is not allowed",
             ));
         }
-        self.with_write_tx(|conn| {
-            let slice = require_slice(conn, slice_id)?;
-            if slice.state != from {
-                return Err(conflict(
-                    "slice_state_changed",
-                    "slice is no longer in the expected state",
-                ));
-            }
-            if to == SliceState::Withdrawn
-                && from == SliceState::Unknown
-                && slice.af_run_id.is_some()
-            {
-                return Err(conflict(
-                    "slice_has_run",
-                    "an unknown slice with a recorded run cannot be withdrawn",
-                ));
-            }
-            conn.execute(
-                "UPDATE pm_swarm_slices SET state = ?3, updated_at = ?4 \
-                 WHERE slice_id = ?1 AND state = ?2",
-                params![slice_id, from.as_str(), to.as_str(), now_iso()],
-            )?;
-            require_slice(conn, slice_id)
-        })
+        self.with_write_tx(|conn| transition_slice_on_conn(conn, slice_id, from, to))
     }
 
     pub fn claim_pm_swarm_slice_slot(&self, slice_id: &str) -> Result<PmSwarmSlice, DbError> {

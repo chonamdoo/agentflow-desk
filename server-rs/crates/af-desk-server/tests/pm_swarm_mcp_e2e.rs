@@ -97,6 +97,9 @@ if "afdesk_pm" in servers:
             t.join()
         pm.append(["start_a", out[0]])
         pm.append(["start_b", out[1]])
+    elif scenario == "estop_late":
+        open(os.path.join(log, "hold-host"), "w").write("1")
+        pm.append(["start_late_estop", pm_tool("start_session", start_args("req-late-1"))])
     elif scenario == "agy":
         pm.append(["start_agy", pm_tool("start_session", start_args("req-agy-1", "agy"))])
     elif scenario == "estop":
@@ -125,6 +128,14 @@ set -eu
 cmd="${{1:-}}"
 case "$cmd" in
   host)
+    if [ -f "{root}/logs/hold-host" ] && [ ! -f "{root}/logs/host-go" ]; then
+      : > "{root}/logs/host-ready"
+      i=0
+      while [ ! -f "{root}/logs/host-go" ] && [ "$i" -lt 400 ]; do
+        sleep 0.05
+        i=$((i+1))
+      done
+    fi
     printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d'
     exit 0
     ;;
@@ -133,6 +144,7 @@ case "$cmd" in
     ;;
   start)
     printf '%s\n' "$*" >> "{root}/af-start.log"
+    printf '%s\n' "${{AF_HUMAN_SURFACE-unset}}" >> "{root}/af-start-env.log"
     sleep 0.3
     printf '%s\n' '{{"run":"af-run-pm-1","branch":"af/pm-1","worktree":"{root}/wt"}}'
     exit 0
@@ -511,6 +523,12 @@ impl Fx {
         record
     }
 
+    fn af_start_env_lines(&self) -> Vec<String> {
+        fs::read_to_string(self.sub("af-start-env.log"))
+            .map(|s| s.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
     fn af_start_lines(&self) -> Vec<String> {
         fs::read_to_string(self.sub("af-start.log"))
             .map(|s| s.lines().map(str::to_string).collect())
@@ -640,6 +658,7 @@ async fn pm_turn_serves_five_tools_with_real_effects_and_strict_arguments() {
     );
     assert!(starts[0].contains("--host 0190a1b2-c3d4-7e5f-8a9b-00000000f00d"));
     assert!(starts[0].contains("--provider claude"), "{}", starts[0]);
+    assert_eq!(fx.af_start_env_lines(), vec!["unset".to_string()]);
     let slices = fx
         .db()
         .list_pm_swarm_slices(&seeded.project_id)
@@ -737,6 +756,43 @@ async fn estop_set_mid_turn_refuses_start_session_with_zero_af_starts() {
     fs::write(fx.sub("logs").join("go"), "1").expect("go");
     let record = fx.wait_record("pm record", |r| !r["pm"].is_null()).await;
     let code = error_code(pm_entry(&record, "start_after_estop")).expect("start must be refused");
+    assert!(
+        code == "estop_active" || code == "estop_epoch_changed",
+        "{code}"
+    );
+    assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
+    let slices = fx
+        .db()
+        .list_pm_swarm_slices(&seeded.project_id)
+        .expect("slices");
+    assert!(slices.iter().all(|s| s.af_run_id.is_none()), "{slices:?}");
+}
+
+#[tokio::test]
+async fn estop_set_after_start_preparation_still_means_zero_af_starts() {
+    let fx = Fx::start("estop-late", &[]).await;
+    let seeded = fx.seed().await;
+    fx.set_scenario("estop_late");
+    fx.clear_records();
+    let (st, out) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{}/messages", seeded.pm_session),
+            Some(json!({ "text": "start a worker" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    tokio::time::timeout(TIMEOUT, async {
+        while !fx.sub("logs").join("host-ready").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("start preparation reached the host id lookup");
+    fx.db().set_estop(true).expect("set estop directly");
+    fs::write(fx.sub("logs").join("host-go"), "1").expect("go");
+    let record = fx.wait_record("pm record", |r| !r["pm"].is_null()).await;
+    let code = error_code(pm_entry(&record, "start_late_estop")).expect("start must fail");
     assert!(
         code == "estop_active" || code == "estop_epoch_changed",
         "{code}"
