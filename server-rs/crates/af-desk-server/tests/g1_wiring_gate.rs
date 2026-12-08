@@ -740,7 +740,7 @@ fn verify_home_project_request_decoder_parity(
     }
 
     let web_resp_body =
-        extract_ts_function_body(web_src, "export function parseHomeProjectRequestResult")?;
+        extract_ts_function_body(web_src, "function parseHomeProjectRequestResult")?;
     let web_response_keys = extract_ts_raw_property_reads(&web_resp_body);
     if web_response_keys != rust_all_response_keys {
         return Err(format!(

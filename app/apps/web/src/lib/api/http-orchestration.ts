@@ -71,7 +71,7 @@ function parseHomeProjectCandidate(raw: unknown): HomeProjectCandidate {
   return { projectId, projectName, targetEpoch };
 }
 
-export function parseHomeProjectRequestResult(raw: unknown): HomeProjectRequestResult {
+function parseHomeProjectRequestResult(raw: unknown): HomeProjectRequestResult {
   if (!isRecord(raw)) {
     throw new Error("Invalid home project request response");
   }
