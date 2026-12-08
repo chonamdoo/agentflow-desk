@@ -1809,6 +1809,17 @@ async fn run_room_cli_pass(
             Some(params.readonly_mcp_budget.clone()),
         )
         .await;
+    let skill_mcp_session = if effective_permission.allows_skill_mcp(IsolationScope::Bot) {
+        crate::skill_mcp::maybe_prepare_bot_skill_mcp(
+            Arc::clone(&params.runtime.db),
+            params.runtime.data_dir.clone(),
+            params.bot_id,
+            params.provider,
+        )
+        .await
+    } else {
+        None
+    };
     let external_mcp_session = crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
         &params.runtime.db,
         &params.runtime.data_dir,
@@ -1819,13 +1830,19 @@ async fn run_room_cli_pass(
         Some(params.bot_id),
     )
     .await;
+    let effective_instructions = match skill_mcp_session.as_ref() {
+        Some(active) if !active.compact_index_section.is_empty() => params
+            .instructions
+            .with_section(&active.compact_index_section),
+        _ => params.instructions.clone(),
+    };
     let build_transport = |model_override: Option<&str>| {
         params.provider.try_launch(&TurnRequest {
             prompt: params.prompt,
             resume_token: None,
             model: model_override,
             effort: None,
-            instructions: params.instructions,
+            instructions: &effective_instructions,
             handoff_context: params.transcript_context,
             permission: effective_permission,
             isolation: IsolationScope::Bot,
@@ -1835,7 +1852,9 @@ async fn run_room_cli_pass(
                 .as_ref()
                 .map(|session| session.attachment.clone()),
             session_work_items_mcp: None,
-            skill_mcp: None,
+            skill_mcp: skill_mcp_session
+                .as_ref()
+                .map(|session| session.attachment.clone()),
             external_mcp: external_mcp_session
                 .as_ref()
                 .map(|session| session.attachment.clone()),
@@ -1887,7 +1906,7 @@ async fn run_room_cli_pass(
     let file_sink = FileEvidenceSink::default();
     let activity_sink: crate::providers::drivers::ActivityLabelSink =
         Arc::new(std::sync::Mutex::new(None));
-    let prefix_sha256 = compute_static_prefix_sha256(params.instructions.as_deref());
+    let prefix_sha256 = compute_static_prefix_sha256(effective_instructions.as_deref());
     let started_at_ms = chrono::Utc::now().timestamp_millis();
     let _write_lease = if effective_permission.is_workspace_writable() {
         let lease_outcome = crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
@@ -2087,6 +2106,7 @@ async fn run_room_cli_pass(
     if let Some(session) = readonly_mcp_session {
         session.server.close();
     }
+    drop(skill_mcp_session);
 
     match pass_outcome {
         RoomPassOutcome::Cancelled => {

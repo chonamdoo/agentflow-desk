@@ -61,6 +61,7 @@ pub mod ssh_attach;
 pub mod ssh_config;
 pub mod static_web;
 pub mod storage_maintenance_task;
+pub mod swarm_scope_core;
 pub mod tailscale_serve;
 pub mod tool_approvals;
 pub mod triangulation;
