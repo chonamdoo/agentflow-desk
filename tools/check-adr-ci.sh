@@ -140,6 +140,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "$JOURNEY_RUNNER_PKG|--lib --bins"
   "$PROTOCOL_PKG|"
   "af-desk-db|--test pm_swarm_db --test af_delegate_tool_gate"
+  "af-tamper-verdict|"
 )
 
 G1_SERVER_PKGS_SUMMARY="$(join_by '+' ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"})"

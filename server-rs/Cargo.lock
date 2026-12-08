@@ -91,6 +91,7 @@ dependencies = [
  "af-skill-bundle",
  "af-skills-mcp",
  "af-skills-sync",
+ "af-tamper-verdict",
  "af-vault",
  "bytes",
  "chrono",
@@ -276,6 +277,16 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "af-tamper-verdict"
+version = "0.1.0"
+dependencies = [
+ "icu_normalizer",
+ "sha2",
+ "thiserror",
+ "url",
 ]
 
 [[package]]

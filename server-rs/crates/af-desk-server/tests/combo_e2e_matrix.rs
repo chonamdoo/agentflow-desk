@@ -1997,6 +1997,7 @@ async fn matrix_class_a_safety_pins_e2e() {
                 for non_done in ["live", "aborted", "failed"] {
                     let board_json = json!({
                         "schema": "af-board/1",
+                        "project": { "id": "t6-repo" },
                         "runs": [{ "run": "0194f3a8-0000-7000-8000-00000000c0de", "desired": non_done, "card_state": "DONE" }],
                         "requests": []
                     })
@@ -2005,6 +2006,7 @@ async fn matrix_class_a_safety_pins_e2e() {
                         &board_json,
                         "0194f3a8-0000-7000-8000-00000000c0de",
                         "",
+                        "t6-repo",
                     );
                     assert!(
                         !matches!(polled, Some(PolledAfRunStatus::Done { .. })),
@@ -2013,6 +2015,7 @@ async fn matrix_class_a_safety_pins_e2e() {
                 }
                 let done_json = json!({
                     "schema": "af-board/1",
+                    "project": { "id": "t6-repo" },
                     "runs": [{ "run": "0194f3a8-0000-7000-8000-00000000c0de", "desired": "done", "card_state": "DONE" }],
                     "requests": []
                 })
@@ -2021,7 +2024,8 @@ async fn matrix_class_a_safety_pins_e2e() {
                     parse_af_status_board_for_run(
                         &done_json,
                         "0194f3a8-0000-7000-8000-00000000c0de",
-                        ""
+                        "",
+                        "t6-repo"
                     ),
                     Some(PolledAfRunStatus::Done { .. })
                 ));
