@@ -11,7 +11,7 @@ use gpui::{
 
 use crate::bots_pane::{
     BotChatMessageView, BotListItemView, BotMessagesPageUpdate, BotsPane, BotsPaneCallbacks,
-    WRITE_SCOPE_NOTICE_REPO_TREE, WRITE_SCOPE_NOTICE_UNAVAILABLE,
+    WRITE_SCOPE_NOTICE_REPO_TREE, WRITE_SCOPE_NOTICE_UNAVAILABLE, inspector_width_px,
 };
 use crate::gallery::registry::{
     FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
@@ -25,7 +25,6 @@ const SOURCES: &[&str] = &[
 ];
 const BOT_ID: &str = "bot-demo";
 const CONVERSATION_ID: &str = "conv-demo";
-const INSPECTOR_CARD_WIDTH_PX: f32 = 268.0;
 
 pub const ENTRIES: &[GalleryEntry] = &[
     GalleryEntry {
@@ -86,7 +85,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
     GalleryEntry {
         screen: ScreenId::BotsChat,
         state: "write-scope-repo-tree",
-        class: StateClass::Blocked,
+        class: StateClass::Typical,
         build: write_scope_repo_tree,
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
@@ -197,15 +196,17 @@ struct WriteScopeCardPreview {
 }
 
 impl Render for WriteScopeCardPreview {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::for_mode(self.theme);
+        let viewport_width = f32::from(window.viewport_size().width);
+        let card_width = inspector_width_px(viewport_width) - 1.0 - 2.0 * space::S3_5U;
         div()
             .size_full()
             .overflow_hidden()
             .bg(rgb(palette.s1))
             .p(px(space::S3U))
             .child(
-                div().w(px(INSPECTOR_CARD_WIDTH_PX)).max_w_full().child(
+                div().w(px(card_width)).max_w_full().child(
                     self.pane
                         .read(cx)
                         .render_write_mode_card(&self.bot, palette),

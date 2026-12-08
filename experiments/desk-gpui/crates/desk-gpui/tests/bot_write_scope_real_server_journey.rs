@@ -40,7 +40,8 @@ use gpui::{
 use serde_json::Value;
 
 use crate::bots_pane::{
-    BotListItemView, BotsInspectorTab, BotsPane, BotsPaneCallbacks, LayoutProbe,
+    BotListItemView, BotWriteMode, BotsInspectorTab, BotsPane, BotsPaneCallbacks, LayoutProbe,
+    WRITE_SCOPE_NOTICE_UNAVAILABLE, effective_write_scope_line,
 };
 use crate::theme::ThemeMode;
 
@@ -320,10 +321,9 @@ fn main() {
         let (claude_ro, agy_ro) = slot.borrow_mut().take().expect("bots slot");
         let claude_id = claude_ro.bot_id.clone();
         let agy_id = agy_ro.bot_id.clone();
-        let views = vec![
-            BotListItemView::from_summary(claude_ro),
-            BotListItemView::from_summary(agy_ro),
-        ];
+        let claude_view = BotListItemView::from_summary(claude_ro);
+        let agy_view = BotListItemView::from_summary(agy_ro);
+        let views = vec![claude_view.clone(), agy_view.clone()];
         let probe: LayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
         let pane_probe = Arc::clone(&probe);
         let first_id = claude_id.clone();
@@ -340,53 +340,106 @@ fn main() {
             size(px(VIEWPORT_W), px(VIEWPORT_H)),
         );
         let pane_win = pane.clone();
-        let root_handle = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(win_bounds)),
-                    show: false,
-                    focus: false,
-                    ..Default::default()
-                },
-                move |_, cx| cx.new(|_| JourneyRoot { pane: pane_win }),
-            )
-            .expect("open window");
+        let opened = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            move |_, cx| cx.new(|_| JourneyRoot { pane: pane_win }),
+        );
+        let root_handle = match opened {
+            Ok(handle) => handle,
+            Err(err) => {
+                eprintln!("FAIL: failed to open GPUI window: {err}");
+                if let Some(mut sg) = server_guard_slot.borrow_mut().take() {
+                    sg.shutdown();
+                }
+                drop(tmp_guard.borrow_mut().take());
+                std::process::exit(1);
+            }
+        };
         let any_win: AnyWindowHandle = root_handle.into();
 
+        let mut failures: Vec<String> = Vec::new();
         let claude_probe = draw_permissions(any_win, &pane, &probe, &claude_id, cx);
         let agy_probe = draw_permissions(any_win, &pane, &probe, &agy_id, cx);
 
-        assert!(
-            claude_probe.contains_key("bots-write-scope-effective"),
-            "claude bot must render the effective-now line: {claude_probe:?}"
-        );
-        assert!(
-            !claude_probe.contains_key("bots-write-scope-notice"),
-            "claude read-only bot must show no notice: {claude_probe:?}"
-        );
-        assert!(
-            agy_probe.contains_key("bots-write-scope-effective"),
-            "agy bot must render the effective-now line: {agy_probe:?}"
-        );
-        let notice = agy_probe
-            .get("bots-write-scope-notice")
-            .copied()
-            .unwrap_or_else(|| panic!("agy read-only bot must show the notice: {agy_probe:?}"));
-        assert!(f32::from(notice.size.width) > 1.0 && f32::from(notice.size.height) > 1.0);
-        assert!(f32::from(notice.origin.x) + f32::from(notice.size.width) <= VIEWPORT_W + 1.5);
-
-        for name in ["claude", "codex", "agy"] {
-            assert!(
-                !root_for_run.join(format!("escape-{name}")).exists(),
-                "{name} provider CLI ran from the isolated PATH"
-            );
+        let notice_of = |view: &BotListItemView| {
+            effective_write_scope_line(
+                BotWriteMode::from_wire(view.write_mode.as_deref()),
+                view.effective_write_scope.as_ref(),
+            )
+            .and_then(|line| line.notice)
+        };
+        if notice_of(&claude_view).is_some() {
+            failures.push(format!(
+                "claude read-only bot decoded a notice: {:?}",
+                claude_view.effective_write_scope
+            ));
+        }
+        if notice_of(&agy_view) != Some(WRITE_SCOPE_NOTICE_UNAVAILABLE) {
+            failures.push(format!(
+                "agy read-only bot must decode the unavailable notice, got {:?} from {:?}",
+                notice_of(&agy_view),
+                agy_view.effective_write_scope
+            ));
         }
 
-        println!("BOT_WRITE_SCOPE_GPUI_REAL_SERVER_PASS");
+        if !claude_probe.contains_key("bots-write-scope-effective") {
+            failures.push(format!(
+                "claude bot must render the effective row: {claude_probe:?}"
+            ));
+        }
+        if claude_probe.contains_key("bots-write-scope-notice") {
+            failures.push(format!(
+                "claude read-only bot must render no notice: {claude_probe:?}"
+            ));
+        }
+        if !agy_probe.contains_key("bots-write-scope-effective") {
+            failures.push(format!(
+                "agy bot must render the effective row: {agy_probe:?}"
+            ));
+        }
+        match (
+            agy_probe.get("bots-write-scope-notice").copied(),
+            agy_probe.get("bots-write-mode-seg").copied(),
+        ) {
+            (Some(notice), Some(seg)) => {
+                let (nx, nw) = (f32::from(notice.origin.x), f32::from(notice.size.width));
+                let (sx, sw) = (f32::from(seg.origin.x), f32::from(seg.size.width));
+                if f32::from(notice.size.height) <= 1.0 || nw <= 1.0 {
+                    failures.push(format!("agy notice collapsed: {notice:?}"));
+                }
+                if nx < sx - 1.5 || nx + nw > sx + sw + 1.5 {
+                    failures.push(format!(
+                        "agy notice {notice:?} sits outside the card content {seg:?}"
+                    ));
+                }
+            }
+            other => failures.push(format!(
+                "agy bot must render the notice and card: {other:?}"
+            )),
+        }
+
+        for name in ["claude", "codex", "agy"] {
+            if root_for_run.join(format!("escape-{name}")).exists() {
+                failures.push(format!("{name} provider CLI ran from the isolated PATH"));
+            }
+        }
+
         if let Some(mut sg) = server_guard_slot.borrow_mut().take() {
             sg.shutdown();
         }
         drop(tmp_guard.borrow_mut().take());
-        cx.quit();
+        if failures.is_empty() {
+            println!("BOT_WRITE_SCOPE_GPUI_REAL_SERVER_PASS");
+            std::process::exit(0);
+        }
+        for failure in &failures {
+            eprintln!("FAIL: {failure}");
+        }
+        std::process::exit(1);
     });
 }

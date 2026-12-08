@@ -31,7 +31,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use desk_protocol::{BotSkillItem, BotSummary, CreateBotRequest, DeskClient, DeskConfig, HostMode};
+use desk_protocol::{BotSkillItem, CreateBotRequest, DeskClient, DeskConfig, HostMode};
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Context, Entity, EntityInputHandler,
     IntoElement, Keystroke, Modifiers, ParentElement, Render, Styled, Window, WindowBounds,
