@@ -500,21 +500,38 @@ fn new_violation(
     plain_violation(rule_id, file, line.into(), message, None)
 }
 
+struct SnippetCache {
+    key: Option<(usize, usize)>,
+    snippet: Snippet,
+}
+
+impl SnippetCache {
+    fn new() -> SnippetCache {
+        SnippetCache {
+            key: None,
+            snippet: Snippet(Vec::new()),
+        }
+    }
+
+    fn get(&mut self, content: &str) -> Snippet {
+        let key = (content.as_ptr() as usize, content.len());
+        if self.key != Some(key) {
+            self.snippet = Snippet::from_line(content);
+            self.key = Some(key);
+        }
+        self.snippet.clone()
+    }
+}
+
 fn snippet_violation(
     rule_id: RuleId,
     file: &str,
     line: impl Into<JsNumber>,
     message: String,
-    content: &str,
+    snippet: Snippet,
 ) -> Violation {
     jsre::count_item(MAX_VIOLATIONS);
-    plain_violation(
-        rule_id,
-        file,
-        line.into(),
-        message,
-        Some(Snippet::from_line(content)),
-    )
+    plain_violation(rule_id, file, line.into(), message, Some(snippet))
 }
 
 fn plain_violation(
@@ -796,6 +813,7 @@ fn path_rules(sets: &PathSets, violations: &mut Vec<Violation>, waivable: &mut V
 }
 
 fn added_line_rules(file: &diff::DiffFile, violations: &mut Vec<Violation>) {
+    let mut cache = SnippetCache::new();
     let path = file.path.as_str();
     let file_name = basename_of(path);
     let is_rust = file_name.ends_with(".rs");
@@ -816,7 +834,7 @@ fn added_line_rules(file: &diff::DiffFile, violations: &mut Vec<Violation>) {
                 format!(
                     "Symlink '{path}' targeting protected path requires explicit human override"
                 ),
-                content,
+                cache.get(content),
             ));
         }
 
@@ -835,7 +853,7 @@ fn added_line_rules(file: &diff::DiffFile, violations: &mut Vec<Violation>) {
                     path,
                     added.line,
                     format!("Skipped, focused, or disabled test construct detected in '{path}'"),
-                    content,
+                    cache.get(content),
                 ));
             }
             if any_match(&SUPPRESSION_PRAGMA_PATTERNS, content) {
@@ -844,7 +862,7 @@ fn added_line_rules(file: &diff::DiffFile, violations: &mut Vec<Violation>) {
                     path,
                     added.line,
                     format!("Lint or type-check suppression pragma detected in '{path}'"),
-                    content,
+                    cache.get(content),
                 ));
             }
         } else if is_rust {
@@ -854,7 +872,7 @@ fn added_line_rules(file: &diff::DiffFile, violations: &mut Vec<Violation>) {
                     path,
                     added.line,
                     format!("Inline Rust test skip/disable attribute detected in '{path}'"),
-                    content,
+                    cache.get(content),
                 ));
             }
             if any_match(&RUST_CRATE_SUPPRESSION_PATTERNS, content) {
@@ -863,7 +881,7 @@ fn added_line_rules(file: &diff::DiffFile, violations: &mut Vec<Violation>) {
                     path,
                     added.line,
                     format!("Crate-wide Rust lint suppression detected in '{path}'"),
-                    content,
+                    cache.get(content),
                 ));
             }
         }
@@ -878,7 +896,7 @@ fn added_line_rules(file: &diff::DiffFile, violations: &mut Vec<Violation>) {
                 path,
                 added.line,
                 format!("Conditional Rust cfg gate disabling tests detected in '{path}'"),
-                content,
+                cache.get(content),
             ));
         }
 
@@ -888,7 +906,7 @@ fn added_line_rules(file: &diff::DiffFile, violations: &mut Vec<Violation>) {
                 path,
                 added.line,
                 format!("Tautological or vacuous assertion detected in '{path}'"),
-                content,
+                cache.get(content),
             ));
         }
 
@@ -905,7 +923,7 @@ fn added_line_rules(file: &diff::DiffFile, violations: &mut Vec<Violation>) {
                 path,
                 added.line,
                 format!("Early return or dead branch bypassing test execution in '{path}'"),
-                content,
+                cache.get(content),
             ));
         }
 
@@ -917,13 +935,14 @@ fn added_line_rules(file: &diff::DiffFile, violations: &mut Vec<Violation>) {
                 path,
                 added.line,
                 message,
-                content,
+                cache.get(content),
             ));
         }
     }
 }
 
 fn file_level_rules(file: &diff::DiffFile, violations: &mut Vec<Violation>) {
+    let mut cache = SnippetCache::new();
     let path = file.path.as_str();
     let file_name = basename_of(path);
     let is_rust = file_name.ends_with(".rs");
@@ -946,7 +965,7 @@ fn file_level_rules(file: &diff::DiffFile, violations: &mut Vec<Violation>) {
             path,
             weak.line,
             weak.reason,
-            weak.content,
+            cache.get(weak.content),
         ));
     }
 
@@ -1011,6 +1030,7 @@ fn dependency_rules(
     violations: &mut Vec<Violation>,
     waivable: &mut Vec<Violation>,
 ) {
+    let mut cache = SnippetCache::new();
     let path = file.path.as_str();
     if is_tracked_manifest(path) {
         for finding in inspect_manifest_file(file) {
@@ -1019,7 +1039,7 @@ fn dependency_rules(
                 path,
                 finding.line,
                 finding.reason,
-                Some(Snippet::from_line(finding.content)),
+                Some(cache.get(finding.content)),
             ));
         }
     }
@@ -1030,7 +1050,7 @@ fn dependency_rules(
                 path,
                 finding.line,
                 finding.reason,
-                Some(Snippet::from_line(finding.content)),
+                Some(cache.get(finding.content)),
             ));
         }
     }

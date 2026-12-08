@@ -2904,3 +2904,15 @@ fn budget_cap_inside_a_repetition_is_reported_not_silently_truncated() {
     assert!(!js(r"a*").is_match(&text));
     assert!(guard.exceeded());
 }
+
+#[test]
+fn many_findings_on_one_long_line_trim_the_line_once() {
+    let started = std::time::Instant::now();
+    let spaces = " ".repeat(500_000);
+    let pairs: String = (0..30_000).map(|i| format!("\"a{i}\":\"*\",")).collect();
+    let diff = make_diff("app/package.json", &[&format!("{spaces}{pairs}")]);
+    let context_free = eval(&diff);
+    assert_eq!(context_free.violations().len(), 30_001);
+    let bound = if cfg!(debug_assertions) { 10 } else { 2 };
+    assert!(started.elapsed().as_secs() < bound);
+}
