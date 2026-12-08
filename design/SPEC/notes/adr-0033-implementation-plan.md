@@ -104,7 +104,7 @@ G1·G2가 덮지 못해 이 계획이 맡는 틈:
 
 ### WP-1 봇 쓰기 범위 계약(`af-protocol`)
 
-- **범위.** `server-rs/crates/af-protocol/src/bots.rs`(새 파일)에 타입 넷을 둔다. `BotWriteMode`(`read_only`, `workspace_write`), `BotWriteScopeMode`(`read_only`, `workspace_write`, `unavailable`), `BotWriteScopeReason`(`as_configured`, `repo_tree`, `workspace_unverified`), `BotEffectiveWriteScope { direct: BotDirectWriteScope { mode, reason, blocked_by: Option<CapabilityId> } }`. 전송 이름은 camelCase다(`effectiveWriteScope`, `blockedBy`). `ts_contracts.rs:210-225`의 등록에 네 타입을 `bots.ts`로 올리고 생성 파일을 커밋한다. `af-protocol`의 기존 직렬화 시험 옆에 왕복 시험을 둔다.
+- **범위.** `server-rs/crates/af-protocol/src/bots.rs`(새 파일)에 타입 셋을 둔다. `BotWriteScopeReason`(`as_configured`, `repo_tree`, `workspace_unverified`), `mode`로 구분하는 열거형 `BotDirectWriteScope`(`read_only { reason }`, `workspace_write`, `unavailable { reason, blockedBy: string }`), `BotEffectiveWriteScope { direct }`. 유효한 상태만 표현되고 TS에서는 판별 유니온이 된다(선례 `CapabilityState`). `blockedBy`는 기능 id 문자열이다(`capabilities.rs:119`와 같은 열린 id 규칙, `CONTRACTS.md` §28). 설정값 열거형(`BotWriteMode`)은 소비자가 없어 넣지 않는다. `ts_contracts.rs`의 등록에 세 타입을 `bots.ts`로 올리고 생성 파일을 커밋한다. 왕복 시험과 불변식(`unavailable`은 `blockedBy` 필수, `read_only`는 `reason` 필수) 시험을 둔다.
 - **넣지 않는 것.** `BotSummary` 전체를 옮기지 않는다. 새 필드의 타입만 공유한다.
 - **대안 비교.**
 
@@ -117,7 +117,7 @@ G1·G2가 덮지 못해 이 계획이 맡는 틈:
 - **계약·ADR.** `CONTRACTS.md` 변경 없음. ADR-0029 G2를 따른다.
 - **분류.** Class A. G2 관문의 일부다(`A29:94`). 삭제 조건 없음.
 - **모델 의무.** 없다. 타입 선언이다.
-- **수락 명령.** 표의 `gen-ts-contracts --check`, `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-protocol`, `cargo run --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- contract-parity-gate --repo-root .`.
+- **수락 명령.** 표의 `gen-ts-contracts --check`, `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-protocol`, `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools`(생성 파일 목록을 고정한 시험 포함), `cargo run --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- contract-parity-gate --repo-root .`.
 - **끄면 실패.** Rust 타입의 값 하나의 이름을 바꾸고 생성 파일을 그대로 두면 `--check`가 실패한다(G2의 변이 증명, `A29:114`). 생성 파일을 손으로 고쳐도 같다.
 - **화면.** GPUI, Web, iOS, Android 모두 변화 없음. 이 조각은 서버 응답을 바꾸지 않는다.
 
@@ -130,8 +130,8 @@ G1·G2가 덮지 못해 이 계획이 맡는 틈:
   2. 운영 호출처 여덟(N1)과 시험 호출(`DS/bot_chat_runner.rs:8508,10007`, `DS/providers/claude.rs:2382`, 통합 시험 셋, 노트 §1.9의 F4)을 새 입구로 옮긴다.
   3. 프로바이더 지원 검사를 묶는다. `ensure_provider_supports_bot_turn(provider, &BotTurnPermission)`이 기존 `ensure_provider_supports_permission`(`:141-151`)을 부른다. 지금은 결과가 같다.
   4. `DS/routes_batch3/bots_platform.rs`에 봇 JSON에 `effectiveWriteScope`를 더하는 함수 하나를 두고, 봇을 돌려주는 응답(목록 `:3664`, 상세, 생성, 수정)이 모두 거친다. 값은 `context = Direct`로 1번을 부른 결과에 3번의 판정을 얹은 것이다. 직렬화는 WP-1의 타입으로 한다. `af-desk-db`는 고치지 않는다.
-  5. `DP/src/bots.rs`의 `BotSummary`와 `BotDetail`에 `effective_write_scope: Option<af_protocol::bots::BotEffectiveWriteScope>`를 더한다.
-- **이 시점에 필드가 내는 값.** Claude·Codex 봇은 `read_only` 또는 `workspace_write`, 사유 `as_configured`. AGY 봇은 `workspace_write`이거나, 읽기 전용 설정이면 `unavailable`과 `blockedBy: "providers.agy_read_only"`다. 뒤쪽은 오늘도 실제로 거절되는 조합이다(N2).
+  5. `DP/src/bots.rs`의 `BotSummary`와 `BotDetail`에 `effective_write_scope: Option<af_protocol::bots::BotEffectiveWriteScope>`를 더한다. **관대하게 읽는다.** `deserialize_with`로 모르는 `mode`·`reason` 값이나 모양이 틀린 값을 `None`으로 바꾼다(`DP/src/types.rs:18-48`의 기능 표지 방식). 그냥 `Option`으로 두면 봇 하나의 모르는 값이 목록 전체 디코딩을 실패시킨다(`DP/src/bots.rs:1686-1690`). 시험: 모르는 `mode`를 가진 봇이 섞인 목록이 디코딩되고 그 봇만 `None`이다. 관대한 읽기를 끄면 실패한다.
+- **이 시점에 필드가 내는 값.** Claude·Codex 봇은 `read_only`(사유 `as_configured`) 또는 `workspace_write`. AGY 봇은 `workspace_write`이거나, 읽기 전용 설정이면 `unavailable`(사유 `as_configured`, `blockedBy: "providers.agy_read_only"`)다. 뒤쪽은 오늘도 실제로 거절되는 조합이다(N2).
 - **`direct`만 두는 이유.** 세션 `@봇`과 그룹 룸의 유효 권한은 그 턴의 맥락과 cwd에 달려 있어 봇 단위 값으로 낼 수 없다. 파일 경로는 싣지 않는다.
 - **계약·ADR.** 계약 변경 없음. 응답에 키 하나가 는다.
 - **분류.** Class A. 삭제 조건 없음.

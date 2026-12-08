@@ -6,10 +6,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use af_protocol::bots::{
-    BotDirectWriteScope, BotEffectiveWriteScope, BotWriteMode, BotWriteScopeMode,
-    BotWriteScopeReason,
-};
+use af_protocol::bots::{BotDirectWriteScope, BotEffectiveWriteScope, BotWriteScopeReason};
 use af_protocol::capabilities::{
     CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId, CapabilityState,
     CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
@@ -213,8 +210,6 @@ pub fn build_default_registry() -> ContractRegistry {
     let mut r = ContractRegistry::new();
     r.register_type::<BotDirectWriteScope>("bots.ts");
     r.register_type::<BotEffectiveWriteScope>("bots.ts");
-    r.register_type::<BotWriteMode>("bots.ts");
-    r.register_type::<BotWriteScopeMode>("bots.ts");
     r.register_type::<BotWriteScopeReason>("bots.ts");
     r.register_type::<Capabilities>("capabilities.ts");
     r.register_type::<CapabilityId>("capabilities.ts");

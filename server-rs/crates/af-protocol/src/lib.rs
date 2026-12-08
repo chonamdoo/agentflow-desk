@@ -5,10 +5,7 @@ pub mod capabilities;
 pub mod host_mode;
 pub mod settings;
 
-pub use bots::{
-    BotDirectWriteScope, BotEffectiveWriteScope, BotWriteMode, BotWriteScopeMode,
-    BotWriteScopeReason,
-};
+pub use bots::{BotDirectWriteScope, BotEffectiveWriteScope, BotWriteScopeReason};
 pub use capabilities::{
     CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId, CapabilityState,
     CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
