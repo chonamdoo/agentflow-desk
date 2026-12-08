@@ -327,7 +327,7 @@ cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift -- --s
 cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 ```
 
-- **끄면 실패.** 설계 설정에서 반례 0, 변이 열하나에서 모두 지정 반례(`design/model/README.md:283`의 3번). coverage 행을 빼면 이후 `delegation.rs`를 고쳐도 드리프트가 뜨지 않으므로, 행이 있는지를 README의 표와 함께 리뷰에서 본다.
+- **끄면 실패.** 설계 설정에서 반례 0, 변이 스물셋에서 모두 지정 반례, 성질 열일곱이 각각 하나 이상의 설정에서 반례를 낸다(`design/model/README.md`의 `delegation_model` 절, 1·2라운드 리뷰 뒤 판). coverage 행을 빼면 이후 `delegation.rs`를 고쳐도 드리프트가 뜨지 않으므로, 행이 있는지를 README의 표와 함께 리뷰에서 본다.
 - **멈춤 조건.** 설계에서 반례가 나오면 코드로 막지 않고 `design-change` 이슈로 올린다(`IMPLEMENTER-GUIDE.md:159-171`).
 - **화면.** 없음.
 
@@ -347,15 +347,15 @@ origin, `stepId` 형식, `--host`는 닫혔다(N16). 남은 것은 셋이다.
   3. request-id를 DB에 적은 직후 estop을 다시 읽고 그 뒤에 `af start`를 부른다. 지금은 맨 앞에서 한 번 본다(`delegation.rs:642-648`).
   4. `af_delegate` 승인 소비를 현재 위임의 run과 step에 묶어 검증한다. CAS는 있으나 위임 제출이 부르지 않는다(`DB/write_bots.rs:2867`, 노트 §1.2).
 - **분류.** Class A.
-- **모델 의무.** WP-9의 A1, S1, E1. `delegation.rs`를 고치므로 `delegation_model` 행의 `sync_commit`을 올린다. `features/af_cli/cli.rs`를 고치게 되면 `abort_model`과 `gates_model`에도 드리프트가 뜬다(N15). 인자 조립(`cli.rs`)을 건드리지 않고 값만 바꾸는 쪽으로 구현해 이를 피한다 `[추정: 가능]`.
+- **모델 의무.** WP-9의 A1(결속·선행 소비 포함), S1, P1, P2, E1, E2, E3(사람 승인(2026-12-08), 계약 반영은 WP-10), E4, H1, O1, O2, L1(승인만 소비된 상태 포함). 승인 CAS 소비·위임 행·request-id 영속은 한 SQLite 트랜잭션이고, `af start` 직전에 start-attempted 표지를 별도 영속 단계로 쓴다. `README` 위임 종결 모델 절의 "WP-11 의무"가 정본이다. `delegation.rs`를 고치므로 `delegation_model` 행의 `sync_commit`을 올린다. `features/af_cli/cli.rs`를 고치게 되면 `abort_model`과 `gates_model`에도 드리프트가 뜬다(N15). 인자 조립(`cli.rs`)을 건드리지 않고 값만 바꾸는 쪽으로 구현해 이를 피한다 `[추정: 가능]`.
 - **수락 명령.** `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --test af_delegation_and_room_reply_target_e2e`, `cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift -- --strict`.
-- **끄면 실패.** UUIDv4로 되돌리면 "영속 뒤 죽고 재기동해 다시 제출"한 사례에서 가짜 `af`가 request-id 둘을 받는다. estop 재확인을 지우면 "영속과 제출 사이에 estop"을 넣은 사례에서 `af start`가 나간다. 승인 결속 검증을 지우면 다른 위임의 승인으로 제출이 통과한다.
+- **끄면 실패.** UUIDv4로 되돌리면 "영속 뒤 죽고 재기동해 다시 제출"한 사례에서 가짜 `af`가 request-id 둘을 받는다. estop 재확인을 지우면 "영속과 제출 사이에 estop"을 넣은 사례에서 `af start`가 나간다. 승인 결속 검증을 지우면 다른 위임의 승인으로 제출이 통과한다. 승인 CAS 직후에 서버를 죽여 재기동했을 때 위임 행이 없고 승인만 소진돼 있으면 실패한다(CAS와 행 영속을 한 트랜잭션에서 나누면 걸린다). start-attempted 표지를 `af start` 뒤에 쓰게 하면 "`af start` 뒤 죽고 재기동한" 사례에서 가짜 `af`에 run이 있는데 사유가 "부르지 않음"으로 남아 실패한다. 호스트 id가 없는 가짜 `af` 사례에서 `af start`가 불리면 실패한다. 같은 승인을 동시에 두 소비자가 소비하게 하면(가짜 `af`로 두 위임 제출을 겹침) 두 번째가 거절돼야 하고, CAS의 1회 소비 가드를 지우면 `af` run이 둘 생겨 실패한다. 가짜 `af`가 `busy`·`on_hold`·`queued`로 거절하면 위임은 실패로 끝나고, 재기동 재제출 때는 "부르지 않음"이 아니라 `unknown` 사유가 남아야 한다. estop이 사용자 취소 경로로 `af abort`를 보내면 실패한다(E2). 폴러와 부팅 재개가 estop 중에 상태를 바꾸면 실패한다.
 - **화면.** 새 요소 없음.
 
 ### WP-12 H1 완료 조건 1·2
 
 - **범위.** 두 읽기에 `--project <repoId>`를 붙인다(`delegation.rs:1331-1336,1416-1421`, `C:1300,1364`). 조건 1: `project.id`와 run 일치, `desired == "done"`, `.summary.sha`, `.summary.verify`. 조건 2: 끝난 run에 `--watch --events`를 부르고 `run.done` 줄 원문을 해시한다(`C:1365`). 계약에 없는 `run_done_event_sha256` 의존(`:356-359,455`)과 그 실패 사유(`:1480-1490`)를 지운다. 가짜 `af`를 계약 모양으로 고친다. **"그 필드가 없으면 실패"를 고정한 시험(`tests/af_delegation_and_room_reply_target_e2e.rs:1345-1442`, 노트)은 기대를 바꾼다.** 계약에 맞는 새 기대는 "`run.done` 줄을 얻지 못하면 실패"다. 시험을 지우거나 약하게 하는 것이 아니라 계약에 없는 필드를 고정하던 기대를 계약의 조건으로 옮기는 것이고, 그 사실을 PR에 적는다.
-- **분류.** Class A. **모델 의무.** WP-9의 V1, V2, L1과 `sync_commit`.
+- **분류.** Class A. **모델 의무.** WP-9의 V1, V2, L1과 `sync_commit`. 조건 1·2가 영구 거짓인지 아직 아닌지 가르는 규칙(재시도·기한·읽기 오류)을 이 조각이 정하고 시험한다(`README` "모델이 말하지 않는 것").
 - **수락 명령.** WP-11과 같다.
 - **끄면 실패.** `--project`를 지우면 가짜 `af`의 인자 기록에서 걸린다. `.summary.verify` 확인을 지우면 그 배열이 없는 사례가 통과한다. 원문 대신 다시 직렬화한 JSON을 해시하면 키 순서가 다른 사례에서 어긋난다.
 - **화면.** 완료 알림은 서버가 만든다(`delegation.rs:466`). 이 조각에서는 문구를 바꾸지 않는다.
@@ -363,10 +363,10 @@ origin, `stepId` 형식, `--host`는 닫혔다(N16). 남은 것은 셋이다.
 ### WP-13 H1 조건 3, 영수증, 봉인
 
 - **범위.** 변조 판정을 Rust로 옮긴다(삭제된 테스트 파일을 직접 본다. `af-adr-lint`는 삭제 파일의 내용 규칙을 건너뛴다, 노트 §1.7). 영수증 8필드와 `tamper_verdict_sha256`(지금은 항상 `None`, `delegation.rs:1644` 등 아홉 곳), `type = 'af_run'` 산출물의 1회 봉인(`C:1367-1372`), lockfile 규칙 둘의 1회용 예외, 완료 알림 문구.
-- **분류.** Class A. **모델 의무.** WP-9의 V1, T1, R1.
+- **분류.** Class A. **모델 의무.** WP-9의 V1, T1, R1, R2, O1. `DONE_VERIFIED`와 `bot_deliverables`(`type = 'af_run'`) 봉인은 한 트랜잭션이다(R2).
 - **차등 시험.** 지워진 TS 시험의 입력과 기대값을 Rust 시험 자료로 옮겨 같은 판정과 같은 해시가 나오는지 본다(Lane 1의 차등 동치성).
 - **수락 명령.** 표의 `tamper_verdict`, WP-11의 E2E, `check_model_drift`.
-- **끄면 실패.** 판정 호출을 지우면 테스트 파일을 지운 diff가 완료가 된다. 예외의 규칙 한정을 지우면 `deleted_test_file`이 예외로 통과한다. 봉인의 1회 검사를 지우면 재기동 사례에서 산출물이 둘 생긴다.
+- **끄면 실패.** 판정 호출을 지우면 테스트 파일을 지운 diff가 완료가 된다. 예외의 규칙 한정을 지우면 `deleted_test_file`이 예외로 통과한다. 봉인의 1회 검사를 지우면 재기동 사례에서 산출물이 둘 생긴다. 끝 상태 행을 폴러가 다시 쓰게 하면 취소된 행이 완료로 바뀐다(R1). `DONE_VERIFIED` 기록과 산출물 봉인을 두 트랜잭션으로 나누면 그 사이에서 죽인 사례에서 완료인데 산출물이 없다(R2). 사용자 취소 뒤 `af abort`가 실패하면 그 사실이 기록돼야 한다(O1).
 - **화면.** 네 표면 모두 서버가 만든 알림 문구만 바뀐다. 위임 영수증을 직접 읽는 클라이언트가 있는지 구현 전에 확인한다 `[미확인]`.
 
 ### WP-14 CI에서 돌지 않는 시험의 축소 전용 목록
