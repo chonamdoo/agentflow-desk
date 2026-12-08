@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -21,7 +21,7 @@ async function api<T>(page: Page, method: string, path: string, body?: unknown):
   return (await res.json()) as T;
 }
 
-function makeTempRepo(): string {
+function makeTempRepo(): { repo: string; cleanup: () => void } {
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), "af-e2e-ux2a-")));
   const repo = join(base, "ux2a-demo");
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
@@ -31,7 +31,10 @@ function makeTempRepo(): string {
   writeFileSync(join(repo, "README.md"), "# Demo repo\n");
   git("add", ".");
   git("commit", "-q", "-m", "init");
-  return repo;
+  return {
+    repo,
+    cleanup: () => rmSync(base, { recursive: true, force: true }),
+  };
 }
 
 test("UX #1 & UX #3: model picker connect shortcut and inline tool-call error display", async ({
@@ -40,53 +43,71 @@ test("UX #1 & UX #3: model picker connect shortcut and inline tool-call error di
   const baseUrl = env("CODEDEN_E2E_URL");
   await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
   await api(page, "POST", "/setup/complete", {});
-  const { project } = await api<{ project: { id: string } }>(page, "POST", "/projects", {
-    source: { type: "local", path: makeTempRepo() },
-  });
-
-  const createdAccount = await api<{ account: { id: string } }>(
-    page,
-    "POST",
-    "/provider-accounts",
-    {
-      providerKind: "cursor",
-      label: "Cursor Needs Login",
-      authMode: "subscription_cli",
-      profileIsolation: "isolated_dir",
-    },
-  );
+  const tempRepo = makeTempRepo();
+  let createdAccountId: string | undefined;
 
   try {
+    const { project } = await api<{ project: { id: string } }>(page, "POST", "/projects", {
+      source: { type: "local", path: tempRepo.repo },
+    });
+
+    const [snapshotRes, accountsRes] = await Promise.all([
+      api<{ runner?: { providers?: Array<{ id: string }> } }>(page, "GET", "/snapshot"),
+      api<{
+        accounts: Array<{
+          account: { id: string; providerKind: string };
+          status: { authState: string };
+        }>;
+      }>(page, "GET", "/provider-accounts"),
+    ]);
+    const supportedOrder = ["codex", "claude", "agy"];
+    const presentIds = new Set(
+      (snapshotRes.runner?.providers ?? []).map((p) => p.id).filter((id) => id !== "fake"),
+    );
+    const readyProviders = new Set(
+      accountsRes.accounts
+        .filter((entry) => entry.status.authState === "ready")
+        .map((entry) => entry.account.providerKind),
+    );
+    const targetProvider =
+      supportedOrder.find((id) => presentIds.has(id) && !readyProviders.has(id)) ??
+      [...presentIds].find((id) => !readyProviders.has(id)) ??
+      "codex";
+
+    const createdAccount = await api<{ account: { id: string } }>(
+      page,
+      "POST",
+      "/provider-accounts",
+      {
+        providerKind: targetProvider,
+        label: "Reauth Test Account",
+        authMode: "subscription_cli",
+        profileIsolation: "isolated_dir",
+      },
+    );
+    createdAccountId = createdAccount.account.id;
+
     await test.step("UX #1: model picker shows connect shortcut for provider needing setup/auth", async () => {
       await page.goto(`${baseUrl}/projects/${project.id}/new`);
       await page.getByRole("button", { name: /^Provider and model/ }).click();
       const picker = page.getByTestId("model-picker");
       await expect(picker).toBeVisible();
 
-      const tabs = picker.locator("[data-picker-tab]");
-      const count = await tabs.count();
-      let foundNotice = false;
-      for (let i = 0; i < count; i++) {
-        const tab = tabs.nth(i);
-        const tabId = await tab.getAttribute("data-picker-tab");
-        if (!tabId || tabId === ":favorites" || tabId === "fake") continue;
-        await tab.click();
-        const notice = picker.locator("[data-picker-notice]");
-        if ((await notice.count()) > 0) {
-          foundNotice = true;
-          const connectBtn = picker
-            .locator(
-              '[data-testid="model-picker-connect-shortcut"], [data-testid="model-picker-setup-shortcut"]',
-            )
-            .first();
-          await expect(connectBtn).toBeVisible();
-          await connectBtn.click();
-          await expect(picker).toBeHidden();
-          await expect(page).toHaveURL(/\/(settings\/providers|setup)/);
-          break;
-        }
-      }
-      expect(foundNotice).toBe(true);
+      const targetTab = picker.locator(`[data-picker-tab="${targetProvider}"]`);
+      await expect(targetTab).toBeVisible();
+      await targetTab.click();
+
+      const notice = picker.locator("[data-picker-notice]");
+      await expect(notice).toBeVisible();
+      const connectBtn = picker
+        .locator(
+          '[data-testid="model-picker-connect-shortcut"], [data-testid="model-picker-setup-shortcut"]',
+        )
+        .first();
+      await expect(connectBtn).toBeVisible();
+      await connectBtn.click();
+      await expect(picker).toBeHidden();
+      await expect(page).toHaveURL(/\/(settings\/providers|setup)/);
     });
 
     await test.step("UX #3: failed tool calls render inline error summary without expanding raw logs", async () => {
@@ -194,10 +215,9 @@ test("UX #1 & UX #3: model picker connect shortcut and inline tool-call error di
       await expect(page.getByText("Compiling demo v0.1.0")).toBeHidden();
     });
   } finally {
-    await api(
-      page,
-      "DELETE",
-      `/provider-accounts/${encodeURIComponent(createdAccount.account.id)}`,
-    );
+    if (createdAccountId) {
+      await api(page, "DELETE", `/provider-accounts/${encodeURIComponent(createdAccountId)}`);
+    }
+    tempRepo.cleanup();
   }
 });
