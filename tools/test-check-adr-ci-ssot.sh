@@ -27,7 +27,7 @@ STAGE|2|adr_diff_lint|run_stage_2|ADR diff + manifest lint|tools/lint-diff.sh
 STAGE|3|rustfmt_changed|run_stage_3|rustfmt --edition 2024 --check on changed .rs files|rustfmt
 STAGE|4|clippy_server_rs|run_stage_4|cargo clippy (server-rs workspace)|server-rs/Cargo.toml:--workspace
 STAGE|5|clippy_desk_protocol|run_stage_5|cargo clippy (desk-protocol)|experiments/desk-gpui/Cargo.toml:desk-protocol
-STAGE|6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, and server/MCP budgets|server-rs/Cargo.toml:af-desk-server+af-leader-mcp+af-desk-tools+af-journey-runner
+STAGE|6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, and server budgets|server-rs/Cargo.toml:af-desk-server+af-desk-tools+af-journey-runner
 STAGE|7|repo_guards|run_stage_7|Rust repo guards|tools/lint-diff.sh
 STAGE|8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|server-rs/Cargo.toml:af-desk-server::provider_conformance+agy_ro_failclosed_e2e+bot_resume_reseed_e2e+bot_write_scope_e2e+af_delegation_and_room_reply_target_e2e::resolve_bot_turn_permission+resolved_permission_for_bot_turn+classify_bot_cwd+classify_executed_cwd+repo_cwd+turn_failover_history+ensure_provider_supports_permission+bot_workspace_write
 STAGE|9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|server-rs/Cargo.toml:af-arch-lint,.agent-flow/arch-rules.toml
@@ -106,7 +106,6 @@ node -e '
     [hasTarget(serverMeta, "af-desk-server", "bot_write_scope_e2e", "test"), "af-desk-server::bot_write_scope_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "af_delegation_and_room_reply_target_e2e", "test"), "af-desk-server::af_delegation_and_room_reply_target_e2e test"],
     [hasPkg(serverMeta, "af-protocol"), "server-rs package af-protocol"],
-    [hasPkg(serverMeta, "af-leader-mcp"), "server-rs package af-leader-mcp"],
     [hasPkg(serverMeta, "af-desk-tools"), "server-rs package af-desk-tools"],
     [hasTarget(serverMeta, "af-desk-tools", "af-desk-tools", "bin"), "af-desk-tools bin"],
     [hasPkg(serverMeta, "af-journey-runner"), "server-rs package af-journey-runner"],
@@ -386,7 +385,7 @@ for shell_bin in bash /bin/bash; do
     "rustfmt:--edition 2024 --check" \
     "cargo:clippy --manifest-path $POS_BOX/server-rs/Cargo.toml --workspace --tests -- -D warnings" \
     "cargo:clippy --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --tests -- -D warnings" \
-    "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server -p af-leader-mcp -p af-desk-tools -p af-journey-runner --release" \
+    "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server -p af-desk-tools -p af-journey-runner --release" \
     "gate:size-speed-gate --repo-root $POS_BOX --server-target-dir $POS_BOX/server-rs/target --strict" \
     "lint-diff-stage7:--repo-root $POS_BOX --check-repo-guards --repo-guards-base main" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --lib -- resolve_bot_turn_permission --list" \

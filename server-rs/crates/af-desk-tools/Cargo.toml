@@ -33,7 +33,6 @@ path = "src/bin/af_security_audit_validate.rs"
 
 [dependencies]
 af-journey-runner = { path = "../af-journey-runner" }
-af-leader-mcp = { path = "../af-leader-mcp" }
 af-protocol = { path = "../af-protocol", features = ["ts-gen"] }
 af-redact = { path = "../af-redact" }
 af-review-gate = { path = "../af-review-gate" }
