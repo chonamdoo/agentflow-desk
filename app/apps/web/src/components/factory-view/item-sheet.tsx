@@ -6,6 +6,7 @@ import { SectionLabel } from "@/components/common/bits";
 import { capText } from "@/components/factory/item-cost";
 import { CheckRow, CostValue, SessionLink } from "@/components/factory/item-parts";
 import { PR_STATE_LABEL, STAGE_LABEL, stepLabel } from "@/components/factory/meta";
+import { ItemStageDurationsSection } from "@/components/factory/stage-durations";
 import {
   Sheet,
   SheetContent,
@@ -118,6 +119,10 @@ function Body({ projectId, card }: { projectId: string; card: ViewCard }) {
         <SectionLabel className="mb-1.5">Steps</SectionLabel>
         <Trail item={item} card={card} />
       </section>
+      <ItemStageDurationsSection
+        stageDurations={data.stageDurations ?? []}
+        totalDurationMs={data.totalDurationMs ?? null}
+      />
       <section className="card p-3.5">
         <dl className="kv gap-y-2">
           <Fact label="Issue">

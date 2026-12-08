@@ -29,6 +29,7 @@ import {
   spotChecks,
   spotChecksTitle,
 } from "./scorecard";
+import { ScorecardStageDurationsSection } from "./stage-durations";
 
 const VIEWS: Array<{ id: ScorecardView; label: string }> = [
   { id: "builders", label: "Builder" },
@@ -113,7 +114,10 @@ export function ScorecardCard({ projectId }: { projectId: string }) {
               No finished factory work in the last {days} days.
             </p>
           ) : (
-            <ScorecardTable rows={rows} view={view} names={names} />
+            <>
+              <ScorecardTable rows={rows} view={view} names={names} />
+              <ScorecardStageDurationsSection stageDurations={data.stageDurations ?? []} />
+            </>
           )}
           <p className="px-1 text-3xs text-muted-foreground/80">
             Each item counts for the builder and reviewer of its last attempt. Infrastructure

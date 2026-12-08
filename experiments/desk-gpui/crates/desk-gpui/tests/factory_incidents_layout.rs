@@ -1196,6 +1196,7 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                             failed: 1,
                         }],
                         reviewers: Vec::new(),
+                        stage_durations: Vec::new(),
                     }),
                     VISION_STARTER_TEMPLATE,
                     Some(IncidentsStoreResponse {

@@ -18,6 +18,7 @@ pub mod connectors;
 pub mod derived_sessions;
 pub mod doctor_probe;
 pub mod factory;
+pub mod factory_duration;
 pub mod history_paging;
 pub mod migrate;
 pub mod mobile_push;

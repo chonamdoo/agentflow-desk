@@ -75,6 +75,16 @@ export const FactoryScorecardRow = z.object({
 });
 export type FactoryScorecardRow = z.infer<typeof FactoryScorecardRow>;
 
+export const FactoryScorecardStageDuration = z.object({
+  stage: z.string().min(1),
+  itemCount: z.int().nonnegative(),
+  totalDurationMs: z.number().nonnegative(),
+  avgDurationMs: z.number().nonnegative(),
+  medianDurationMs: z.number().nonnegative(),
+  maxDurationMs: z.number().nonnegative(),
+});
+export type FactoryScorecardStageDuration = z.infer<typeof FactoryScorecardStageDuration>;
+
 /** `GET /api/projects/:id/factory/scorecard`. Each list: most finished work first, then merges. */
 export const FactoryScorecard = z.object({
   projectId: Id,
@@ -89,5 +99,6 @@ export const FactoryScorecard = z.object({
   reviewers: z.array(FactoryScorecardRow),
   /** By builder and reviewer together. */
   pairs: z.array(FactoryScorecardRow),
+  stageDurations: z.array(FactoryScorecardStageDuration).optional(),
 });
 export type FactoryScorecard = z.infer<typeof FactoryScorecard>;
