@@ -1,11 +1,11 @@
 # ADR-0024: 범위 지정 봇 작업 폴더 쓰기(B+ 계획) 및 격리 작업 공간 경계
 
 - **상태**: 채택 (Accepted)
-- **날짜**: 2026-12-05
+- **날짜**: 2026-12-05 (2026-12-08 개정: 저장소 트리 `cwd`의 봇 쓰기를 닫음, §2.5)
 - **적용 범위**: `server-rs` (`af-desk-db`, `af-desk-server`), Mac GPUI (`desk-protocol`, `desk-gpui`), Web (`app/apps/web`, `app/packages/contracts`)
-- **관련 ADR**: [`ADR-0001`](0001-coding-and-design-principles.md), [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0008`](0008-design-system-ssot-and-shared-components.md), [`ADR-0012`](0012-unified-agent-instructions-and-workspace-permission-defaults.md), [`ADR-0023`](0023-large-codebase-context-scoping-and-harness-boundaries.md)
+- **관련 ADR**: [`ADR-0001`](0001-coding-and-design-principles.md), [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0008`](0008-design-system-ssot-and-shared-components.md), [`ADR-0012`](0012-unified-agent-instructions-and-workspace-permission-defaults.md), [`ADR-0023`](0023-large-codebase-context-scoping-and-harness-boundaries.md), [`ADR-0027`](0027-desk-capability-flags-and-fail-closed-gate.md), [`ADR-0033`](0033-agent-shapes-measurement-first-adoption.md)
 
-**결정 한 줄:** 봇의 파일 수정 권한은 기본 닫힘(`read_only`)과 작업 폴더 한정 쓰기(`workspace_write`) 2단계(`BotWriteMode`)로만 노출하고, 실제 쓰기 허용 여부와 작업 디렉터리 격리·단일 쓰기 잠금은 `server-rs` Class A 코어(`ResolvedPermission::for_bot_turn`, `workspace_isolation`)가 결정적으로 강제한다.
+**결정 한 줄:** 봇의 파일 수정 권한은 기본 닫힘(`read_only`)과 작업 폴더 한정 쓰기(`workspace_write`) 2단계(`BotWriteMode`)로만 노출하고, 실제 쓰기 허용 여부와 작업 디렉터리 격리·단일 쓰기 잠금은 `server-rs` Class A 코어(`ResolvedPermission::for_bot_turn`, `workspace_isolation`)가 결정적으로 강제한다. `cwd`가 저장소 트리이거나 종류를 확인하지 못한 턴에는 `workspace_write` 봇에도 쓰기를 주지 않는다(`resolve_bot_turn_permission`, 2026-12-08 개정, §2.5).
 
 ---
 
@@ -35,7 +35,7 @@
 
 | 실행 주체 | `cwd` 해석 규칙 | 프로젝트 바인딩 |
 |---|---|---|
-| 바인딩된 1:1 봇 | 명시적으로 바인딩된 `project_id` 디렉터리 | `true` |
+| 바인딩된 1:1 봇 | 명시적으로 바인딩된 `project_id` 디렉터리. 이 디렉터리가 저장소 트리이면 턴은 쓰기를 받지 않는다(2026-12-08 개정, §2.5) | `true` |
 | 미바인딩 1:1 봇 | `<data_dir_name>-workspaces/bots/<bot_id>/` (최근 프로젝트 암묵 폴백 제거, 준비 실패 시 fail-closed) | `false` |
 | 그룹 룸 턴 | 항상 `<data_dir_name>-workspaces/rooms/<room_id>/` (사용자 Git 저장소 미접근) | `false` |
 | 프로젝트 없는 스크래치 세션 | `<data_dir_name>-workspaces/scratch/<session_id>/` (`"."`, `$HOME`, `/` 금지) | `false` |
@@ -44,20 +44,61 @@
 
 Batch 1에서는 실제 Git worktree 생성이 구현되기 전까지 새 세션 기본 작업 모드를 의도적으로 로컬 프로젝트 디렉터리(`repo_root`)로 고정하고 미구현 worktree 토글을 숨긴다(Batch 2에서 실제 worktree 생성과 함께 재개방).
 
+(2026-12-08 개정) 위 표는 `cwd`를 어디로 잡는지만 정한다. 그 `cwd`에서 쓰기를 주는지는 `cwd` 종류가 따로 정한다(§2.5). 판정은 1:1 봇 턴, 그룹 룸 턴, 세션 `cwd`에서 도는 `@봇` 턴에 똑같이 적용한다. 격리 폴더라도 그 폴더에 `.agent-flow`가 있거나 그 폴더나 조상에 저장소 표지 `.git`이 있으면 턴은 쓰기를 받지 않는다. Batch 2의 worktree는 §2.5의 다시 여는 조건 1번이다.
+
 ### 2.3 컨텍스트별 결정적 권한 해석 (`ResolvedPermission::for_bot_turn`)
 
 `BotWriteMode::WorkspaceWrite`가 설정된 봇이라도 다음 컨텍스트는 무조건 `TurnPermissionPolicy::ReadOnly`로 강제 하향(fail-closed)한다.
 
 - **항상 `ReadOnly`**: `Routine`(예약 실행), `DeepDrillPass1`, `DeepDrillPass2`, `Subagent`, `Session`의 `plan_mode == true` 또는 세션 자체가 읽기 전용인 경우, `Room`의 비타깃 다중 홉(`targeted_single == false`) 또는 딥드릴.
-- **`BotWorkspaceWrite` 허용**: `Direct` 1:1 대화, 쓰기 가능 세션의 `@봇` 핸드오프(`plan_mode == false`), 그룹 룸의 단일 타깃 비딥드릴 턴(`targeted_single == true && !is_deep_drill`).
+- **`BotWorkspaceWrite` 허용**: `Direct` 1:1 대화, 쓰기 가능 세션의 `@봇` 핸드오프(`plan_mode == false`), 그룹 룸의 단일 타깃 비딥드릴 턴(`targeted_single == true && !is_deep_drill`). 세 경우 모두 `cwd` 종류가 `Isolated`일 때만이다. `RepoTree`나 `Unverified`이면 `ReadOnly`로 내린다(2026-12-08 개정, §2.5).
 
 ### 2.4 3종 프로바이더 강제 매핑 및 단일 쓰기 잠금
 
 - **동일 `cwd` 직렬화**: `effective_permission.is_workspace_writable()`인 모든 세션·1:1 봇·그룹 룸 턴은 정규화된 `cwd` 키 기반의 `acquire_workspace_write_lease_cancellable(&cwd)`를 보유한다(대기 시 `"작업 폴더 대기 중…"` 진행 이벤트 송출, 취소 및 120초 타임아웃 지원, `Weak` 참조로 유휴 키 자동 회수).
-- **Claude**: `--tools Read,Edit,Write,Glob,Grep,WebSearch,WebFetch --permission-mode dontAsk` + 정규화된 절대 경로(`//`) 범위 지정 `--allowedTools Read(//<canon_cwd>/**),Edit(//<canon_cwd>/**),Write(//<canon_cwd>/**),Glob(//<canon_cwd>/**),Grep(//<canon_cwd>/**),Read(//<canon_staged>/**),WebSearch,WebFetch` (`Bash` 미허용, `--permission-mode acceptEdits`/`auto` 미사용, 무제한 `Read` 미허용). `NoTools` 첨부 시에도 `Read(//<canon_dir>/**)`로 경로를 한정한다.
-- **Codex**: `--search exec ... -c sandbox_mode="workspace-write" -c approval_policy="never" -c sandbox_workspace_write.network_access=false` (네이티브 Responses `web_search`만 허용, 셸 네트워크 이그레스 차단).
-- **AGY ACP**: `--sandbox` 유지, `permission_outcome_for_policy_with_context`에서 `rawInput` 전 키(`from`/`to`/`source`/`destination`/`uri` 포함)의 경로를 정규화하고, 댕글링 심볼릭 링크를 만나면 즉시 거부(fail-closed)하며 `cwd` 내부만 허용(`execute` 및 빈 경로 `read`/`search` 거부), 읽기 전용 `fetch`/`web`/`think`와 첨부 디렉터리(`readable_dirs`) 읽기 허용.
-- **재개 바인딩 해시(`af-resume-binding/2`)**: `write_mode`, `attachments_dir`, `afdesk_ro_enabled`를 해시에 포함해 권한·첨부·MCP 구성이 바뀌면 기존 CLI 세션을 재사용하지 않고 안전하게 재시드한다.
+- **Claude**: `--tools Read,Edit,Write,Glob,Grep,WebSearch,WebFetch --permission-mode dontAsk` + 정규화된 절대 경로(`//`) 범위 지정 `--allowedTools Read(//<canon_cwd>/**),Edit(//<canon_cwd>/**),Write(//<canon_cwd>/**),Glob(//<canon_cwd>/**),Grep(//<canon_cwd>/**),Read(//<canon_staged>/**),WebSearch,WebFetch` (`Bash` 미허용, `--permission-mode acceptEdits`/`auto` 미사용, 무제한 `Read` 미허용). `NoTools` 첨부 시에도 `Read(//<canon_dir>/**)`로 경로를 한정한다. 이 쓰기 인자는 유효 권한이 `BotWorkspaceWrite`인 턴에만 붙는다. 저장소 트리 `cwd`의 턴은 읽기 전용 권한으로 내려가 이 인자를 받지 않는다(2026-12-08 개정, §2.5).
+- **Codex**: `--search exec ... -c sandbox_mode="workspace-write" -c approval_policy="never" -c sandbox_workspace_write.network_access=false` (네이티브 Responses `web_search`만 허용, 셸 네트워크 이그레스 차단). 이 인자도 유효 권한이 `BotWorkspaceWrite`인 턴에만 붙는다. 저장소 트리 `cwd`의 턴은 받지 않는다(2026-12-08 개정, §2.5).
+- **AGY ACP**: `--sandbox` 유지, `permission_outcome_for_policy_with_context`에서 `rawInput` 전 키(`from`/`to`/`source`/`destination`/`uri` 포함)의 경로를 정규화하고, 댕글링 심볼릭 링크를 만나면 즉시 거부(fail-closed)하며 `cwd` 내부만 허용(`execute` 및 빈 경로 `read`/`search` 거부), 읽기 전용 `fetch`/`web`/`think`와 첨부 디렉터리(`readable_dirs`) 읽기 허용. 편집 종류(`edit`·`write`·`delete`·`move`) 호출은 대상 경로의 구성 요소에 `.git`이나 `.agent-flow`가 있으면 `cwd` 안이어도 거부한다. 저장소 트리 `cwd`의 AGY 봇 턴은 프로세스를 띄우지 않고 `capability_unavailable`(`providers.agy_read_only`)로 거절한다(2026-12-08 개정, §2.5).
+- **재개 바인딩 해시(`af-resume-binding/2`)**: `write_mode`, `attachments_dir`, `afdesk_ro_enabled`를 해시에 포함해 권한·첨부·MCP 구성이 바뀌면 기존 CLI 세션을 재사용하지 않고 안전하게 재시드한다. `permission` 필드에는 `cwd` 종류까지 넣어 계산한 유효 권한이 들어간다. 같은 `workspace_write` 봇이라도 `cwd` 종류가 `Isolated`에서 `RepoTree`나 `Unverified`로 바뀌면 해시가 달라져 재시드한다. 필드 구성은 그대로다(2026-12-08 개정, §2.5).
+
+### 2.5 저장소 트리 `cwd`의 쓰기 닫음 (2026-12-08 개정)
+
+§2.2~§2.4가 연 쓰기는 `cwd` 종류가 `Isolated`일 때만 적용한다. `cwd`가 저장소 트리이거나 종류를 확인하지 못하면 Claude·Codex 봇 턴은 읽기 전용으로 돌고 AGY 봇 턴은 거절한다. 결정의 근거와 견준 대안은 [`ADR-0033`](0033-agent-shapes-measurement-first-adoption.md) §5 H4·H5에 있고, 후속 의무는 같은 문서 §5.6에 있다. 이 절은 그 결정을 구현한 코드가 하는 일을 적는다. 아래 `파일:줄`은 커밋 `10e049fd0` 기준이다. 크레이트를 따로 적지 않은 경로는 `server-rs/crates/af-desk-server/src/` 아래다.
+
+**`cwd` 종류.** `BotCwdKind`(`workspace_isolation.rs:301-306`)는 셋이다.
+
+| 종류 | 조건 | 쓰기 가능 맥락(§2.3)의 턴 |
+|---|---|---|
+| `RepoTree` | `cwd`에 `.agent-flow` 항목이 있다. 또는 `cwd`나 그 조상 디렉터리의 `.git`이 저장소 표지다. 표지는 `HEAD` 파일이나 `objects` 디렉터리를 가진 디렉터리, 또는 `gitdir:`로 시작하는 8,192바이트 이하 파일이다(`has_git_worktree_marker`, `:257-282`) | Claude·Codex는 읽기 전용, AGY는 거절 |
+| `Unverified` | 항목 확인이 "없음"이 아닌 오류로 끝났다. `.git` 이름의 항목이 있는데 위 표지가 아니다. 경로를 풀다가 오류가 났다. 실행하려는 `cwd`가 디렉터리가 아니다. 사전 검사에서 데이터 디렉터리를 알 수 없다 | `RepoTree`와 같다 |
+| `Isolated` | 위 어느 것도 아니다 | `BotWorkspaceWrite` |
+
+- `.agent-flow`는 `cwd` 자신에서만 찾고 `.git`은 `cwd`와 모든 조상에서 찾는다(`classify_cwd_path_with`, `:326-347`). `cwd`의 하위 폴더는 보지 않는다.
+- 적힌 그대로의 경로와 심볼릭 링크를 푼 경로를 둘 다 판정한다. 한쪽이라도 `RepoTree`이면 `RepoTree`이고, 푼 경로를 얻지 못하면 `Unverified`다(`classify_bot_cwd`, `:370-383`). 아직 만들지 않은 폴더는 존재하는 조상까지 풀어서 본다(`canonicalize_existing_prefix`, `:349-368`).
+- 요청 시점의 사전 검사는 계획된 `cwd`를 `classify_bot_cwd`로 본다(`precheck_cwd_kind`, `bot_chat_runner.rs:949-970`). 이 검사는 `cwd`가 디렉터리인지 보지 않는다.
+- 실행 시점에는 `classify_executed_cwd`(`:385-390`)를 쓴다. `cwd`가 디렉터리가 아니면 `Unverified`다. 1:1 턴과 예약 턴(`BotChatOrigin::executed_cwd_kind`, `bot_chat_runner.rs:1039-1045`), 세션 `@봇` 턴(`session_runner.rs:5522`), 그룹 룸 턴(`room_runner.rs:2295`, `:2937`)이 이 함수를 부른다. 세션 `@봇` 턴은 세션이 넘긴 종류를 쓰되, 실행할 때 그 `cwd`가 디렉터리가 아니면 `Unverified`로 바꾼다.
+
+**권한을 내리는 자리.** 봇 턴 권한은 `resolve_bot_turn_permission`(`providers/mod.rs:278-306`) 한 곳에서 정한다. §2.3의 계산 결과가 `BotWorkspaceWrite`인데 `cwd` 종류가 `Isolated`가 아니면 `ResolvedPermission::for_bot`의 권한으로 내린다. 봇을 `read_only`로 둔 것과 같은 권한이다. `cwd` 종류는 입력 구조체의 필수 필드라(`BotTurnPermissionInput`, `:264-270`) 호출처가 빠뜨리면 컴파일되지 않는다. 내린 사유는 `repo_tree`나 `workspace_unverified`로 남고, 봇 응답의 `effectiveWriteScope.direct`가 `mode`·`reason`·`blockedBy`로 알린다(`bot_write_scope.rs:4-42`, `af-protocol` 크레이트의 `src/bots.rs:8-30`).
+
+**Claude·Codex.** 두 어댑터는 유효 권한의 정책이 `BotWorkspaceWrite`일 때만 §2.4의 쓰기 인자를 만든다(`providers/claude.rs:881`, `:1102`, `providers/codex.rs:265-271`). 내려간 턴은 그 분기를 타지 않는다. 이 문서가 확인한 것은 Desk가 만드는 인자까지다. CLI가 읽기 전용을 실제로 집행하는지는 유료 호출 없이 시험할 수 없어 `[미확인]`이다.
+
+**AGY 거절.** AGY는 읽기 전용과 무인 권한을 집행하지 못한다(`AGY_READ_ONLY_UNAVAILABLE_MESSAGE`, `providers/mod.rs:118`). 그래서 내려간 턴을 돌리지 않고 거절한다. 거절은 두 겹이다.
+
+1. 프로바이더 지원 검사(`read_only_lock_rejection`, `providers/mod.rs:188-203`). 프로바이더 기술서에 읽기 전용 잠금이 있고(`providers/agy.rs:137-140`. Claude·Codex는 `None`이다: `providers/claude.rs:831`, `providers/codex.rs:249`) 그 기능 표지 행의 상태가 `available`이 아니면, 읽기 전용·무인 권한의 턴을 `capability_unavailable`로 거절한다. 행은 `providers.agy_read_only`이고 지금 상태는 `disabled`다(`capability/misc.rs:136-140`). 검사는 프로바이더 이름으로 분기하지 않는다. 저장소 때문에 내려간 턴에는 저장소용 문구를 쓴다(`bot_turn_rejection_with_lock`, `providers/mod.rs:224-255`).
+2. AGY 전송 첫머리의 검사(`run_agy_acp_turn`, `agy_acp.rs:3492-3508`). 권한 값만 보고 같은 코드로 거절한다. 기능 표지 행은 읽지 않는다.
+
+첫 겹은 봇 턴의 여섯 자리에서 돈다. 요청 시점(`gate_bot_turn`, `bot_chat_runner.rs:925-947`. 라우트의 `check_bot_agy_read_only`와 `ensure_room_agy_read_only_ok`가 이 결과로 HTTP 거절을 돌려준다), `resolve_with_spec`(`:2363-2378`), 패스 실행 첫머리(`:2829-2845`), failover 후보 거름(`candidate_supports_turn_context`, `:3868-3886`), 그룹 룸 패스(`run_room_cli_pass`, `room_runner.rs:1732-1744`), `try_launch`(`providers/mod.rs:65-66`)다. `cwd`가 `Isolated`인 `workspace_write` AGY 봇은 전과 같이 쓴다. `read_only`로 둔 AGY 봇의 거절은 이 개정 전부터 있던 동작이다.
+
+**AGY 보호 이름.** 보호 이름은 `.git`과 `.agent-flow`다(`BOT_PROTECTED_PATH_NAMES`, `workspace_isolation.rs:297-299`). `BotWorkspaceWrite` 턴의 편집 종류 호출은 대상 경로를 `cwd` 기준 상대 경로로 놓고, 구성 요소 가운데 하나라도 보호 이름과 같으면(ASCII 대소문자 무시) 거부한다. 적힌 그대로의 경로와 심볼릭 링크를 푼 경로 둘 다 본다(`path_has_protected_component`, `agy_acp.rs:752-786`, 호출은 `:1011-1016`). AGY는 저장소 트리에서 돌지 않으므로, 이 규칙이 막는 것은 격리 폴더 안에 생긴 중첩 저장소와 심볼릭 링크 우회다.
+
+**재개 바인딩 해시.** `build_binding_hash_for_cli`(`bot_chat_runner.rs:6094-6110`)가 같은 `resolve_bot_turn_permission`에 `cwd` 종류를 넣어 유효 권한을 얻고, 그 값이 해시의 `permission` 필드가 된다(`:1547`, `:1565`). `write_mode` 필드는 봇에 설정된 값 그대로다. `RepoTree`와 `Unverified`는 같은 권한으로 내려가므로 해시가 같다(`tests/bot_resume_reseed_e2e.rs`의 `repo_tree_demotion_changes_the_binding_hash_input`).
+
+**남은 차이.** 판정은 `cwd`의 하위 폴더를 보지 않는다. 격리 폴더 안에 중첩 저장소(`sub/.git`)가 있어도 `cwd` 종류는 `Isolated`이고, Claude·Codex는 `cwd` 전체에 대한 쓰기 인자를 받는다. Desk가 만드는 인자에는 중첩된 `.git`·`.agent-flow`를 빼는 규칙이 없다(`providers/claude.rs:1102-1117`, `providers/codex.rs:265-271`). `design/SPEC/CONTRACTS.md:1407`은 이 차단을 전 플랫폼에서 동등하게 집행한다고 정하므로, 이 경우에 대해 계약과의 차이가 남는다. AGY는 위의 보호 이름으로 막는다. 두 CLI가 스스로 막는지는 `[미확인]`이다.
+
+**다시 여는 조건.** 둘이다. 서로 다른 것을 연다.
+
+1. **격리 worktree.** `bot_worktrees`에 미러 기반 격리 worktree가 실제로 들어오면 그 worktree에 한해 봇 쓰기를 다시 연다(ADR-0033 §5 H4의 "다시 여는 조건", §2.2의 Batch 2). 지금 이 표에 행을 넣는 운영 코드는 없다. `rg bot_worktrees --glob '*.rs' server-rs/crates`에서 `INSERT`는 시험 한 곳(`af-desk-server/tests/gap_closure_integration.rs:606`)뿐이고, 나머지는 조회(`af-desk-db/src/read_bots.rs:1048-1053`), 해제(`af-desk-db/src/write_bots.rs:4882-4901`), 복원 격리(`host_adopt.rs:1509-1511`)다. 지금 규칙에서는 worktree도 `gitdir:` 파일 때문에 `RepoTree`다. 다시 열려면 판정이 그 worktree를 가려내야 한다 `[추정: 가려내는 방법은 그때의 구현 설계에서 정한다]`.
+2. **`providers.agy_read_only` 잠금 해제.** 풀리면 저장소 트리의 AGY 봇 턴이 거절되지 않고 읽기 전용으로 돈다. 쓰기가 열리는 것은 아니다. 둘이 다 있어야 한다. (1) 기능 표지 행의 상태가 `available`이 된다. (2) AGY 어댑터가 읽기 전용·무인 권한을 실제로 집행하게 하는 변경이 들어오고, 그 변경이 둘째 겹(`agy_acp.rs:3500-3508`)을 지우거나 같은 행으로 판정하게 바꾼다. 행의 상태만 바꾸면 첫 겹만 풀리고 둘째 겹에서 거절된다(ADR-0033 §5 H4의 후속 결정, 2026-12-08 개정).
 
 ---
 
@@ -69,9 +110,18 @@ Batch 1에서는 실제 Git worktree 생성이 구현되기 전까지 새 세션
 | **채택: B+ 범위 지정 쓰기 (`BotWriteMode` + 형제 작업 공간 + `cwd` 잠금)** | `af-desk-db`, `af-desk-server`, GPUI, Web | 사용자 의도대로 지정 폴더만 수정하면서 원장(`$DATA_DIR`)·셸·외부 경로 차단 유지 | 프로바이더별 플래그·ACP 경로 검사 및 바인딩 해시 유지보수 필요 |
 | **봇에 세션과 동일한 `FullBypass`/`Bash` 개방** | `af-desk-server` | 구현 단순 | 루틴·그룹 룸·미바인딩 봇이 임의 명령 및 사용자 저장소 외부 경로를 변경할 위험 |
 
+저장소 트리의 쓰기를 닫은 2026-12-08 개정의 대안 비교는 이 표에 옮기지 않았다. ADR-0033 §5 H4와 H5의 표에 있다.
+
 ---
 
 ## 4. 검증 및 Unship 경계
 
-- **분류**: **Class A 영구 코어** (`ADR-0002 §2.3`). 권한 정책·작업 공간 격리·단일 쓰기 잠금·재개 바인딩 해시는 모델이 진화해도 걷어내지 않는다.
+- **분류**: **Class A 영구 코어** (`ADR-0002 §2.3`). 권한 정책·작업 공간 격리·단일 쓰기 잠금·재개 바인딩 해시는 모델이 진화해도 걷어내지 않는다. 2026-12-08 개정의 `cwd` 종류 판정, 저장소 트리에서 권한을 내리는 규칙, AGY 보호 이름도 Class A이고 삭제 조건이 없다(ADR-0033 §4.3의 Class 문단).
 - **자동 검증**: `af-desk-db` `bot_write_mode` 테스트, `providers::tests::resolved_permission_for_bot_turn_enforces_fail_closed_b_plus_matrix`, `workspace_isolation::tests::*`, `agy_acp::tests::bot_workspace_write_enforces_cwd_containment_and_web_links_while_blocking_execute`, `tests/provider_conformance.rs`, `tests/bot_resume_reseed_e2e.rs`.
+- **2026-12-08 개정의 자동 검증**: `workspace_isolation.rs`의 `classify_bot_cwd_*` 여덟과 `classify_executed_cwd_closes_on_missing_or_non_directory_cwd`, `providers/mod.rs`의 `resolved_permission_for_bot_turn_repo_tree_demotes_every_write_context_and_provider`와 `ensure_provider_supports_permission_follows_capability_row_state`, `agy_acp.rs`의 `bot_workspace_write_rejects_protected_names_in_every_path_form`과 `bot_workspace_write_protected_names_hold_for_canonical_absolute_targets`, `bot_chat_runner.rs`의 `repo_cwd_agy_write_bot_is_refused_at_resolve_and_at_pass_entry_without_spawning`과 `repo_cwd_changes_the_resume_binding_hash_of_a_write_enabled_cli_bot`, `room_runner.rs`의 `repo_cwd_room_pass_refuses_read_only_unsupported_provider`, `tests/bot_write_scope_e2e.rs`, `tests/agy_ro_failclosed_e2e.rs`의 `agy_write_bot_bound_to_a_repository_is_refused_with_repo_copy_and_zero_spawn`, `tests/bot_resume_reseed_e2e.rs`의 `repo_tree_demotion_changes_the_binding_hash_input`. 이 시험들이 보는 것은 Desk 안의 판정과 Desk가 만든 인자다. 프로바이더 CLI의 집행은 보지 않는다.
+
+---
+
+## 5. 개정 기록
+
+- **2026-12-08 (저장소 트리 `cwd`의 쓰기 닫음):** §2.5를 새로 더했다. 고친 곳은 머리말의 날짜·관련 ADR·결정 한 줄, §2.2의 바인딩된 1:1 봇 행과 표 아래 문단, §2.3의 허용 목록, §2.4의 Claude·Codex·AGY·재개 바인딩 해시 줄, §3의 표 아래 문장, §4다. 이전 판은 바인딩된 프로젝트 디렉터리와 쓰기 가능한 세션의 `cwd`에서 세 프로바이더 모두에 쓰기를 열었다. 이 개정 뒤로 그 쓰기는 `cwd` 종류가 `Isolated`일 때만 남는다. 근거는 ADR-0033의 사람 결정 H4 (나)와 H5 (가), 그리고 H4의 후속 결정(AGY 거절)이다. 구현은 `design/SPEC/notes/adr-0033-implementation-plan.md`의 WP-6이고 이 개정문은 WP-7이다.
