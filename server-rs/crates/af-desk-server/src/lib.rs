@@ -32,6 +32,7 @@ pub mod oncall_repro;
 pub mod oncall_repro_switch;
 pub mod power_gate;
 pub mod prompt_compaction;
+pub mod provider_secrets_store;
 pub mod providers;
 pub mod proxy;
 pub mod pty_registry;

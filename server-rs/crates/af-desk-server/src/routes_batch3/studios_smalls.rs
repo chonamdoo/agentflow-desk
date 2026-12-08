@@ -658,10 +658,8 @@ struct ParsedBotCommand {
 }
 
 fn contains_plaintext_secret(text: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "sk-ant-", "sk-proj-", "ghp_", "gho_", "xoxb-", "xoxp-", "AIza",
-    ];
-    PREFIXES.iter().any(|p| text.contains(p))
+    af_redact::inspect_text_for_persistence(text) != af_redact::SecretVerdict::Clean
+        || af_redact::contains_known_plaintext_secret_prefix(text)
 }
 
 fn tokenize_bot_command(raw: &str) -> Result<Vec<String>, String> {

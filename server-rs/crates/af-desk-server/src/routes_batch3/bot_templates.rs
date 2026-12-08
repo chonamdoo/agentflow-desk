@@ -241,16 +241,9 @@ fn redact_secrets(raw: &str) -> (String, bool) {
         .map(|line| {
             let low = line.to_ascii_lowercase();
             let hit = (low.contains("-----begin ") && low.contains("private key-----"))
-                || [
-                    "sk-",
-                    "ghp_",
-                    "github_pat_",
-                    "xoxb-",
-                    "xoxp-",
-                    "AFDESK_VAULT_KEY",
-                ]
-                .iter()
-                .any(|p| line.contains(p));
+                || line.contains("AFDESK_VAULT_KEY")
+                || af_redact::contains_known_plaintext_secret_prefix(line)
+                || af_redact::inspect_text_for_persistence(line) != af_redact::SecretVerdict::Clean;
             if hit {
                 found = true;
                 "[REDACTED_SECRET]"

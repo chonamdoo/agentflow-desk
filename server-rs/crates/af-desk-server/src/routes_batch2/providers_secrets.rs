@@ -27,6 +27,11 @@ use tokio::process::Command;
 use url::Url;
 
 use crate::agy_account::{is_agy_dir_initialized, resolve_agy_account_env, resolve_user_home_dir};
+use crate::provider_secrets_store::{
+    AccountProbeSnapshot, PROBE_CACHE_FILE_NAME, account_vault_secret_key, read_probes_map,
+    read_secrets_map_strict,
+};
+pub(crate) use crate::provider_secrets_store::{has_configured_secret, read_secrets_map};
 use crate::providers::drivers::{
     apply_isolated_env_clear, isolated_bin_dir_from_env, resolve_account_env_for_spec,
 };
@@ -1480,78 +1485,8 @@ pub(crate) fn detect_current_host_kind() -> &'static str {
     }
 }
 
-const PROBE_CACHE_FILE_NAME: &str = "provider-account-probes.json";
 const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 static PROBE_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-struct AccountProbeSnapshot {
-    auth_state: String,
-    #[serde(default)]
-    account_email: Option<String>,
-    #[serde(default)]
-    login_expires_at: Option<String>,
-    last_checked_at: String,
-    #[serde(default)]
-    error_message: Option<String>,
-    #[serde(default)]
-    quota_status: Option<String>,
-}
-
-impl AccountProbeSnapshot {
-    fn ready(quota_status: Option<&str>) -> Self {
-        Self {
-            auth_state: "ready".to_string(),
-            account_email: None,
-            login_expires_at: None,
-            last_checked_at: now_iso(),
-            error_message: None,
-            quota_status: quota_status.map(ToString::to_string),
-        }
-    }
-
-    fn not_connected(error_message: Option<String>) -> Self {
-        Self {
-            auth_state: "not_connected".to_string(),
-            account_email: None,
-            login_expires_at: None,
-            last_checked_at: now_iso(),
-            error_message,
-            quota_status: None,
-        }
-    }
-
-    fn needs_login(
-        account_email: Option<String>,
-        login_expires_at: Option<String>,
-        error_message: String,
-    ) -> Self {
-        Self {
-            auth_state: "needs_login".to_string(),
-            account_email,
-            login_expires_at,
-            last_checked_at: now_iso(),
-            error_message: Some(error_message),
-            quota_status: None,
-        }
-    }
-
-    fn error(error_message: String) -> Self {
-        Self {
-            auth_state: "error".to_string(),
-            account_email: None,
-            login_expires_at: None,
-            last_checked_at: now_iso(),
-            error_message: Some(error_message),
-            quota_status: None,
-        }
-    }
-
-    fn probe_ok(&self) -> bool {
-        matches!(self.auth_state.as_str(), "ready" | "expiring" | "unknown")
-    }
-}
 
 struct AccountStatusContext {
     secrets_map: BTreeMap<String, String>,
@@ -1594,16 +1529,6 @@ async fn load_account_status_context_with_secrets(
         secrets_map,
         probes_map,
         windows_by_account,
-    }
-}
-
-fn read_probes_map(data_dir: &Path) -> BTreeMap<String, AccountProbeSnapshot> {
-    let file = data_dir.join(PROBE_CACHE_FILE_NAME);
-    match fs::read_to_string(&file) {
-        Ok(raw) => {
-            serde_json::from_str::<BTreeMap<String, AccountProbeSnapshot>>(&raw).unwrap_or_default()
-        }
-        Err(_) => BTreeMap::new(),
     }
 }
 
@@ -2857,37 +2782,6 @@ fn extract_non_empty_api_key(body: &mut Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-pub(crate) fn account_probe_status(
-    data_dir: &Path,
-    account_id: &str,
-) -> Option<(String, Option<String>)> {
-    let map = read_probes_map(data_dir);
-    map.get(account_id)
-        .map(|snap| (snap.auth_state.clone(), snap.error_message.clone()))
-}
-
-pub(crate) fn has_configured_secret(data_dir: &Path, keys: &[&str]) -> bool {
-    let map = read_secrets_map(data_dir);
-    keys.iter()
-        .any(|key| map.get(*key).is_some_and(|val| !val.trim().is_empty()))
-}
-
-pub(crate) fn account_secret_configured(data_dir: &Path, account: &Value) -> bool {
-    let Some(secret_key) = account_vault_secret_key(account) else {
-        return false;
-    };
-    has_configured_secret(data_dir, &[secret_key])
-}
-
-fn account_vault_secret_key(account: &Value) -> Option<&str> {
-    account
-        .get("vaultSecretRef")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .map(|s| s.strip_prefix("vault:").unwrap_or(s))
-        .filter(|s| !s.is_empty())
-}
-
 fn persist_secret_entry(
     ctx: &Batch2Context<'_>,
     key: &str,
@@ -2967,19 +2861,6 @@ fn remove_secret_entry(ctx: &Batch2Context<'_>, key: &str) -> Result<(), ()> {
         return Ok(());
     }
     write_secrets_map(ctx.data_dir, &map)
-}
-
-fn read_secrets_map_strict(data_dir: &Path) -> Result<BTreeMap<String, String>, ()> {
-    let file = data_dir.join("secrets.json");
-    match fs::read_to_string(&file) {
-        Ok(raw) => serde_json::from_str::<BTreeMap<String, String>>(&raw).map_err(|_| ()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(_) => Err(()),
-    }
-}
-
-pub(crate) fn read_secrets_map(data_dir: &Path) -> BTreeMap<String, String> {
-    read_secrets_map_strict(data_dir).unwrap_or_default()
 }
 
 fn write_secrets_map(data_dir: &Path, map: &BTreeMap<String, String>) -> Result<(), ()> {
@@ -3310,9 +3191,14 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn make_test_symlink(target: &std::path::Path, link: &std::path::Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn ensure_isolated_profile_dir_rejects_symlinks_and_enforces_0700() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::PermissionsExt;
 
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3325,7 +3211,7 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
 
         let sym_leaf = data_dir.join("profiles").join("sym-leaf");
-        symlink(&outside, &sym_leaf).unwrap();
+        make_test_symlink(&outside, &sym_leaf);
         let sym_acc = json!({
             "id": "sym-leaf",
             "profileIsolation": "isolated_dir",
