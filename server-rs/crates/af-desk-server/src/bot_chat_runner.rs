@@ -3108,6 +3108,96 @@ impl BotCliTurn {
             }
             return Err((err, snapshot_evidence(&evidence_sink)));
         }
+        {
+            let shadow_db = Arc::clone(&self.db);
+            let shadow_data_dir = cancel_ctx.runtime.data_dir.clone();
+            let shadow_host_mode = cancel_ctx.runtime.state.current_host_mode();
+            let shadow_bot_id = self.bot_id.clone();
+            let shadow_actual_provider = self.provider.clone();
+            let shadow_actual_model = effective_model.map(ToString::to_string);
+            let shadow_actual_account = self.account_id.clone();
+            let shadow_attended = !matches!(pass.pass_context, BotTurnContext::Routine);
+            let shadow_write_target = effective_permission
+                .is_workspace_writable()
+                .then(|| self.cli.cwd.clone());
+            let (shadow_autonomy, shadow_ask) = match effective_permission.policy() {
+                TurnPermissionPolicy::BotWorkspaceWrite
+                | TurnPermissionPolicy::WorkspaceAutoEdit => (
+                    af_protocol::policy::AutonomyLevel::WorkspaceAuto,
+                    af_protocol::policy::ApprovalAskPolicy::Owner,
+                ),
+                TurnPermissionPolicy::FullBypass => (
+                    af_protocol::policy::AutonomyLevel::Full,
+                    af_protocol::policy::ApprovalAskPolicy::Owner,
+                ),
+                TurnPermissionPolicy::Supervised => (
+                    af_protocol::policy::AutonomyLevel::Supervised,
+                    af_protocol::policy::ApprovalAskPolicy::Owner,
+                ),
+                TurnPermissionPolicy::UnattendedReject => (
+                    af_protocol::policy::AutonomyLevel::ReadOnly,
+                    af_protocol::policy::ApprovalAskPolicy::Reject,
+                ),
+                TurnPermissionPolicy::ReadOnly => (
+                    af_protocol::policy::AutonomyLevel::ReadOnly,
+                    if shadow_attended {
+                        af_protocol::policy::ApprovalAskPolicy::Owner
+                    } else {
+                        af_protocol::policy::ApprovalAskPolicy::Reject
+                    },
+                ),
+            };
+            crate::policy_shadow::spawn_shadow_task("bot_turn", move || {
+                let (pref_harness, pref_model, pref_account, bot_paused) =
+                    crate::policy_shadow::bot_requested_harness_and_model(
+                        &shadow_db,
+                        &shadow_bot_id,
+                    );
+                let req_provider = pref_harness
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&shadow_actual_provider);
+                let req_model = pref_model.as_deref().or(shadow_actual_model.as_deref());
+                let req_account = pref_account.as_deref().or(shadow_actual_account.as_deref());
+                let _ = crate::policy_shadow::evaluate_provider_site_shadow(
+                    crate::policy_shadow::ProviderShadowParams {
+                        db: &shadow_db,
+                        data_dir: &shadow_data_dir,
+                        host_mode: shadow_host_mode,
+                        site: "bot_turn",
+                        session_id: None,
+                        ctx: crate::policy_shadow::ShadowContext {
+                            bot_id: Some(shadow_bot_id.clone()),
+                            project_id: None,
+                            reference_id: None,
+                        },
+                        scope_paused: bot_paused,
+                        project_paused: false,
+                        requested_provider: req_provider,
+                        requested_model: req_model,
+                        requested_account: req_account,
+                        account_ready: true,
+                        backup_accounts: Vec::new(),
+                        write_target: shadow_write_target.as_deref(),
+                        requested_autonomy: shadow_autonomy,
+                        shape_cap: shadow_autonomy,
+                        parent_cap: af_protocol::policy::AutonomyLevel::Full,
+                        grant: af_protocol::policy::ElevationGrant::Owner,
+                        attended: shadow_attended,
+                        is_blackbox: false,
+                        actual: crate::policy_shadow::ActualExecution {
+                            will_start: true,
+                            deny_reason: None,
+                            provider: Some(shadow_actual_provider.clone()),
+                            model: shadow_actual_model.clone(),
+                            account: shadow_actual_account.clone(),
+                            autonomy: Some(shadow_autonomy),
+                            ask: Some(shadow_ask),
+                        },
+                    },
+                );
+            });
+        }
         let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
         let mut acp_cancel_tx = Some(acp_cancel_tx);
         let pass_outcome = {

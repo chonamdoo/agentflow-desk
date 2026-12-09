@@ -42,6 +42,7 @@ pub struct Batch4State {
     pub pty_sessions: Arc<PtySessionRegistry>,
     publish_lock: Mutex<()>,
     ws_reconcile_interval: std::sync::Mutex<Option<Duration>>,
+    host_mode: std::sync::Mutex<Option<crate::routes_wave0::HostModeHandle>>,
 }
 
 impl Default for Batch4State {
@@ -62,6 +63,7 @@ impl Default for Batch4State {
             pty_sessions: Arc::new(PtySessionRegistry::new()),
             publish_lock: Mutex::new(()),
             ws_reconcile_interval: std::sync::Mutex::new(None),
+            host_mode: std::sync::Mutex::new(None),
         }
     }
 }
@@ -78,6 +80,24 @@ impl Batch4State {
             .lock()
             .ok()
             .and_then(|guard| *guard)
+    }
+
+    pub fn set_host_mode(&self, handle: Option<crate::routes_wave0::HostModeHandle>) {
+        if let Ok(mut guard) = self.host_mode.lock() {
+            *guard = handle;
+        }
+    }
+
+    pub fn current_host_mode(&self) -> af_protocol::host_mode::HostMode {
+        self.host_mode
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .map(crate::routes_wave0::HostModeHandle::current_mode)
+            })
+            .unwrap_or(af_protocol::host_mode::HostMode::Normal)
     }
     pub fn publish_event(
         &self,

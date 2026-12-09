@@ -616,6 +616,28 @@ async fn handle_agent_config(
                     Err(resp) => return Some(resp),
                 };
 
+                if root_name == "project" {
+                    let shadow_db = std::sync::Arc::clone(ctx.db);
+                    let shadow_data_dir = ctx.data_dir.to_path_buf();
+                    let shadow_target = resolved.target_path.clone();
+                    let shadow_project = body_project_id.map(ToString::to_string);
+                    let shadow_rel = resolved.rel_display.clone();
+                    crate::policy_shadow::spawn_shadow_task("agent_config_write", move || {
+                        let _ = crate::policy_shadow::evaluate_protected_path_shadow(
+                            &shadow_db,
+                            &shadow_data_dir,
+                            "agent_config_write",
+                            crate::policy_shadow::ShadowContext {
+                                bot_id: None,
+                                project_id: shadow_project,
+                                reference_id: Some(shadow_rel),
+                            },
+                            &shadow_target,
+                            true,
+                        );
+                    });
+                }
+
                 if *method == Method::POST && resolved.target_path.exists() {
                     return Some(json_error_opts(
                         StatusCode::CONFLICT,

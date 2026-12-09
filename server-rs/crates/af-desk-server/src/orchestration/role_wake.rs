@@ -232,6 +232,8 @@ pub trait RoleWakePort {
         grant: &WakeGrant,
         body: Value,
     ) -> impl Future<Output = Result<Value, Self::Error>> + Send;
+
+    fn host_mode(&self) -> af_protocol::host_mode::HostMode;
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -276,6 +278,54 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
     })
     .await?;
     let session_id = port.ensure_role_session(grant.target()).await?;
+    let shadow_db = Arc::clone(db);
+    let shadow_sid = session_id.clone();
+    let shadow_host_mode = port.host_mode();
+    crate::policy_shadow::spawn_shadow_task("role_wake", move || {
+        let Some(data_dir) = shadow_db.data_dir().map(std::path::Path::to_path_buf) else {
+            return;
+        };
+        let Ok(session) = shadow_db.get_session(&shadow_sid) else {
+            return;
+        };
+        let _ = crate::policy_shadow::evaluate_provider_site_shadow(
+            crate::policy_shadow::ProviderShadowParams {
+                db: &shadow_db,
+                data_dir: &data_dir,
+                host_mode: shadow_host_mode,
+                site: "role_wake",
+                session_id: Some(&session.id),
+                ctx: crate::policy_shadow::ShadowContext {
+                    bot_id: None,
+                    project_id: session.project_id.clone(),
+                    reference_id: Some(session.role.clone()),
+                },
+                scope_paused: false,
+                project_paused: false,
+                requested_provider: &session.provider,
+                requested_model: session.model.as_deref(),
+                requested_account: session.account_id.as_deref(),
+                account_ready: true,
+                backup_accounts: Vec::new(),
+                write_target: None,
+                requested_autonomy: af_protocol::policy::AutonomyLevel::ReadOnly,
+                shape_cap: af_protocol::policy::AutonomyLevel::ReadOnly,
+                parent_cap: af_protocol::policy::AutonomyLevel::Full,
+                grant: af_protocol::policy::ElevationGrant::Owner,
+                attended: true,
+                is_blackbox: false,
+                actual: crate::policy_shadow::ActualExecution {
+                    will_start: true,
+                    deny_reason: None,
+                    provider: Some(session.provider.clone()),
+                    model: session.model.clone(),
+                    account: session.account_id.clone(),
+                    autonomy: Some(af_protocol::policy::AutonomyLevel::ReadOnly),
+                    ask: Some(af_protocol::policy::ApprovalAskPolicy::Owner),
+                },
+            },
+        );
+    });
     let delivery = port.deliver_wake(session_id.clone(), &grant, body).await?;
     Ok(WakeOutcome {
         session_id,

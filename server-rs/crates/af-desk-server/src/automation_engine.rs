@@ -1102,20 +1102,109 @@ pub async fn execute_manual_automation_run(
                 automation_id.to_string(),
                 project_id.map(ToString::to_string),
             );
-            let (run, session_id, behind) = run_db_err(&runtime.db, move |db| {
+            let wait_data_dir = runtime.data_dir.clone();
+            let wait_host_mode = runtime.state.current_host_mode();
+            let wait_db = Arc::clone(&runtime.db);
+            let (run, session_id, behind, wait_shadow) = run_db_err(&runtime.db, move |db| {
                 let auto = db.get_automation(&aid)?;
                 let eff = resolve_effective_project_id(db, &auto, pid_opt.as_deref());
                 let wk = normalize_work_key(auto.work_key.as_deref(), &auto.id);
                 let behind: Vec<String> = db.find_active_automation_runs(&auto.id, &wk, eff.as_deref())?.into_iter().map(|r| r.id).collect();
-                let mut si = json!({ "title": format!("[자동화] {}", auto.name), "provider": resolve_automation_provider(&auto), "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised"), "status": "queued" });
+                let resolved_provider = resolve_automation_provider(&auto);
+                let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
+                let approved_autonomy = auto.approved_autonomy.clone();
+                let auto_enabled = auto.enabled;
+                let auto_id_for_shadow = auto.id.clone();
+                let eff_for_shadow = eff.clone();
+                let mut si = json!({ "title": format!("[자동화] {}", auto.name), "provider": resolved_provider, "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised"), "status": "queued" });
                 if let Some(ref pid) = eff {
                     si["projectId"] = json!(pid);
                 }
                 let (sess, _) = db.create_session(&si)?;
                 let run = db.create_automation_run_with_details(run_spec(&auto.id, eff.as_deref(), "manual", "queued", Some(&sess.id), None, None))?;
-                Ok((run, sess.id, behind))
+                Ok((
+                    run,
+                    sess.id,
+                    behind,
+                    (
+                        auto_id_for_shadow,
+                        eff_for_shadow,
+                        auto_enabled,
+                        resolved_provider,
+                        requested_model,
+                        approved_autonomy,
+                    ),
+                ))
             })
             .await?;
+            let (
+                shadow_auto_id,
+                shadow_eff_pid,
+                shadow_auto_enabled,
+                shadow_provider,
+                shadow_req_model,
+                shadow_approved_autonomy,
+            ) = wait_shadow;
+            crate::policy_shadow::spawn_shadow_task("automation_run_wait", move || {
+                let settings = af_desk_db::read_settings_json(&wait_data_dir);
+                let global_paused =
+                    crate::policy_shadow::read_automations_globally_paused(&settings);
+                let local_paused = !shadow_auto_enabled
+                    || wait_db
+                        .is_automation_paused(&shadow_auto_id, None)
+                        .unwrap_or(false);
+                let project_paused = shadow_eff_pid.as_deref().is_some_and(|pid| {
+                    wait_db
+                        .is_automation_paused(&shadow_auto_id, Some(pid))
+                        .unwrap_or(false)
+                });
+                let actual_autonomy = af_protocol::policy::AutonomyLevel::from_str_lossy(
+                    shadow_approved_autonomy.as_deref(),
+                )
+                .unwrap_or(af_protocol::policy::AutonomyLevel::Supervised);
+                let grant = if shadow_approved_autonomy.is_some() {
+                    af_protocol::policy::ElevationGrant::RequestBody
+                } else {
+                    af_protocol::policy::ElevationGrant::Absent
+                };
+                let _ = crate::policy_shadow::evaluate_provider_site_shadow(
+                    crate::policy_shadow::ProviderShadowParams {
+                        db: &wait_db,
+                        data_dir: &wait_data_dir,
+                        host_mode: wait_host_mode,
+                        site: "automation_run_wait",
+                        session_id: None,
+                        ctx: crate::policy_shadow::ShadowContext {
+                            bot_id: None,
+                            project_id: shadow_eff_pid,
+                            reference_id: Some(shadow_auto_id),
+                        },
+                        scope_paused: global_paused || local_paused,
+                        project_paused,
+                        requested_provider: &shadow_provider,
+                        requested_model: shadow_req_model.as_deref(),
+                        requested_account: None,
+                        account_ready: true,
+                        backup_accounts: Vec::new(),
+                        write_target: None,
+                        requested_autonomy: actual_autonomy,
+                        shape_cap: af_protocol::policy::AutonomyLevel::Full,
+                        parent_cap: af_protocol::policy::AutonomyLevel::Full,
+                        grant,
+                        attended: false,
+                        is_blackbox: false,
+                        actual: crate::policy_shadow::ActualExecution {
+                            will_start: true,
+                            deny_reason: None,
+                            provider: Some(shadow_provider.clone()),
+                            model: None,
+                            account: None,
+                            autonomy: Some(actual_autonomy),
+                            ask: None,
+                        },
+                    },
+                );
+            });
             return Ok(ManualRunOutcome::Queued {
                 run,
                 session_id,
@@ -1179,6 +1268,8 @@ async fn execute_automation_run_inner(
     opts: RunDispatchOpts<'_>,
 ) -> Result<AutomationRunRecord, AutomationExecuteError> {
     let db = Arc::clone(&runtime.db);
+    let data_dir = runtime.data_dir.clone();
+    let host_mode = runtime.state.current_host_mode();
     let (aid, pid_opt, trig, ctx_clone, wk_clone) = (
         automation_id.to_string(),
         project_id.map(ToString::to_string),
@@ -1212,7 +1303,76 @@ async fn execute_automation_run_inner(
             let skipped = db.create_automation_run_with_details(run_spec(&auto.id, eff_pid.as_deref(), &trig, "skipped", None, Some("overlap"), rendered_wk.as_deref()))?;
             return Ok(Err(skipped));
         }
-        let mut session_input = json!({ "title": format!("[자동화] {}", auto.name), "provider": resolve_automation_provider(&auto), "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised"), "role": "worker" });
+        let resolved_provider = resolve_automation_provider(&auto);
+        let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
+        let actual_autonomy = af_protocol::policy::AutonomyLevel::from_str_lossy(
+            auto.approved_autonomy.as_deref(),
+        )
+        .unwrap_or(af_protocol::policy::AutonomyLevel::Supervised);
+        let shadow_db = Arc::clone(&db);
+        let shadow_data_dir = data_dir.clone();
+        let shadow_auto_id = auto.id.clone();
+        let shadow_auto_enabled = auto.enabled;
+        let shadow_eff_pid = eff_pid.clone();
+        let shadow_provider = resolved_provider.clone();
+        let shadow_req_model = requested_model.clone();
+        let shadow_approved_autonomy = auto.approved_autonomy.clone();
+        crate::policy_shadow::spawn_shadow_task("automation_run", move || {
+            let settings = af_desk_db::read_settings_json(&shadow_data_dir);
+            let global_paused = crate::policy_shadow::read_automations_globally_paused(&settings);
+            let local_paused = !shadow_auto_enabled
+                || shadow_db
+                    .is_automation_paused(&shadow_auto_id, None)
+                    .unwrap_or(false);
+            let project_paused = shadow_eff_pid.as_deref().is_some_and(|pid| {
+                shadow_db
+                    .is_automation_paused(&shadow_auto_id, Some(pid))
+                    .unwrap_or(false)
+            });
+            let grant = if shadow_approved_autonomy.is_some() {
+                af_protocol::policy::ElevationGrant::RequestBody
+            } else {
+                af_protocol::policy::ElevationGrant::Absent
+            };
+            let _ = crate::policy_shadow::evaluate_provider_site_shadow(
+                crate::policy_shadow::ProviderShadowParams {
+                    db: &shadow_db,
+                    data_dir: &shadow_data_dir,
+                    host_mode,
+                    site: "automation_run",
+                    session_id: None,
+                    ctx: crate::policy_shadow::ShadowContext {
+                        bot_id: None,
+                        project_id: shadow_eff_pid,
+                        reference_id: Some(shadow_auto_id),
+                    },
+                    scope_paused: global_paused || local_paused,
+                    project_paused,
+                    requested_provider: &shadow_provider,
+                    requested_model: shadow_req_model.as_deref(),
+                    requested_account: None,
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                    write_target: None,
+                    requested_autonomy: actual_autonomy,
+                    shape_cap: af_protocol::policy::AutonomyLevel::Full,
+                    parent_cap: af_protocol::policy::AutonomyLevel::Full,
+                    grant,
+                    attended: false,
+                    is_blackbox: false,
+                    actual: crate::policy_shadow::ActualExecution {
+                        will_start: true,
+                        deny_reason: None,
+                        provider: Some(shadow_provider.clone()),
+                        model: None,
+                        account: None,
+                        autonomy: Some(actual_autonomy),
+                        ask: None,
+                    },
+                },
+            );
+        });
+        let mut session_input = json!({ "title": format!("[자동화] {}", auto.name), "provider": resolved_provider, "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised"), "role": "worker" });
         if let Some(ref pid) = eff_pid {
             session_input["projectId"] = json!(pid);
         }

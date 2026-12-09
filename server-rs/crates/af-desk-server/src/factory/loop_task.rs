@@ -3335,6 +3335,46 @@ impl FactorySupervisor {
         if let Some(report) = self.mid_pass_stop(ctx).await? {
             return Ok(StartCallResult::Stopped(report));
         }
+        {
+            let shadow_db = Arc::clone(&self.db);
+            let shadow_data_dir = self.data_dir.clone();
+            let shadow_host_mode = self.host_mode.current_mode();
+            let shadow_global_kill = self.global_kill_switch.load(Ordering::Acquire);
+            let shadow_project_kill = ctx.project.kill_switch;
+            let shadow_project_id = ctx.project_id.to_string();
+            let shadow_item_id = row.id.clone();
+            let shadow_provider = req.provider.clone();
+            let shadow_repo_path = ctx.project_ref.repo_path.clone();
+            crate::policy_shadow::spawn_shadow_task("af_start_factory", move || {
+                let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
+                    crate::policy_shadow::AfStartShadowParams {
+                        db: &shadow_db,
+                        data_dir: &shadow_data_dir,
+                        host_mode: shadow_host_mode,
+                        site: "af_start_factory",
+                        ctx: crate::policy_shadow::ShadowContext {
+                            bot_id: None,
+                            project_id: Some(shadow_project_id),
+                            reference_id: Some(shadow_item_id),
+                        },
+                        scope_paused: shadow_global_kill,
+                        project_paused: shadow_project_kill,
+                        explicit_provider: shadow_provider.as_deref(),
+                        explicit_model: None,
+                        write_target: Some(&shadow_repo_path),
+                        actual: crate::policy_shadow::ActualExecution {
+                            will_start: true,
+                            deny_reason: None,
+                            provider: shadow_provider.clone(),
+                            model: None,
+                            account: None,
+                            autonomy: None,
+                            ask: None,
+                        },
+                    },
+                );
+            });
+        }
         match self
             .await_cancellable(ctx.entry, self.ports.af.start(ctx.project_ref, req))
             .await?

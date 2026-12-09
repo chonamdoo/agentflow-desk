@@ -645,6 +645,10 @@ impl RoleWakePort for RouteRoleWakePort<'_, '_> {
         let origin = wake_turn_origin(grant.provenance());
         async move { dispatch_granted_role_turn(ctx, session_id, &grant, body, origin).await }
     }
+
+    fn host_mode(&self) -> af_protocol::host_mode::HostMode {
+        self.ctx.host_state.current_mode()
+    }
 }
 
 fn wake_turn_origin(provenance: WakeProvenance) -> TurnOrigin {
@@ -663,6 +667,10 @@ pub(crate) struct EnvRoleWakePort {
 
 impl RoleWakePort for EnvRoleWakePort {
     type Error = SessionTurnDispatchError;
+
+    fn host_mode(&self) -> af_protocol::host_mode::HostMode {
+        self.state.current_host_mode()
+    }
 
     fn ensure_role_session(
         &self,

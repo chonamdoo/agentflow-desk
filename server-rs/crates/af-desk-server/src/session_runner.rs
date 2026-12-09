@@ -6209,11 +6209,191 @@ async fn persist_session_turn_usage(
     persist_usage_snapshot(db, target, Some(snapshot)).await;
 }
 
+fn permission_to_shadow_autonomy(
+    permission: ResolvedPermission,
+    attended: bool,
+) -> (
+    af_protocol::policy::AutonomyLevel,
+    af_protocol::policy::ApprovalAskPolicy,
+) {
+    use af_protocol::policy::{ApprovalAskPolicy, AutonomyLevel};
+    match permission.policy() {
+        TurnPermissionPolicy::ReadOnly => (
+            AutonomyLevel::ReadOnly,
+            if attended {
+                ApprovalAskPolicy::Owner
+            } else {
+                ApprovalAskPolicy::Reject
+            },
+        ),
+        TurnPermissionPolicy::UnattendedReject => (
+            if permission.profile() == ToolProfile::WriteWorker {
+                AutonomyLevel::Supervised
+            } else {
+                AutonomyLevel::ReadOnly
+            },
+            ApprovalAskPolicy::Reject,
+        ),
+        TurnPermissionPolicy::Supervised => (AutonomyLevel::Supervised, ApprovalAskPolicy::Owner),
+        TurnPermissionPolicy::WorkspaceAutoEdit | TurnPermissionPolicy::BotWorkspaceWrite => {
+            (AutonomyLevel::WorkspaceAuto, ApprovalAskPolicy::Owner)
+        }
+        TurnPermissionPolicy::FullBypass => (AutonomyLevel::Full, ApprovalAskPolicy::Owner),
+    }
+}
+
+struct SessionTurnShadowArgs<'a> {
+    db: &'a Arc<DeskDb>,
+    state: &'a Arc<Batch3State>,
+    data_dir: &'a Path,
+    site: &'static str,
+    session: &'a SessionRecord,
+    effective_autonomy: &'a str,
+    permission: ResolvedPermission,
+    requested_provider: &'a str,
+    requested_model: Option<&'a str>,
+    requested_account: Option<&'a str>,
+    account_ready: bool,
+    backup_accounts: Vec<af_protocol::policy::AccountCandidate>,
+    actual_provider: &'a str,
+    actual_model: Option<&'a str>,
+    actual_account: Option<&'a str>,
+    cwd: Option<&'a Path>,
+    will_start: bool,
+    deny_reason: Option<&'static str>,
+}
+
+fn spawn_session_turn_shadow(args: SessionTurnShadowArgs<'_>) {
+    use af_protocol::policy::{AutonomyLevel, ElevationGrant};
+    let db = Arc::clone(args.db);
+    let data_dir = args.data_dir.to_path_buf();
+    let host_mode = args.state.current_host_mode();
+    let site = args.site;
+    let session_id = args.session.id.clone();
+    let project_id = args.session.project_id.clone();
+    let role = args.session.role.clone();
+    let attended = !is_unattended_session(args.session);
+    let requested_autonomy = AutonomyLevel::from_str_lossy(Some(args.effective_autonomy))
+        .unwrap_or(AutonomyLevel::WorkspaceAuto);
+    let shape_cap = if is_pm_or_orchestrator_role(&args.session.role)
+        || args.session.plan_mode
+        || args.permission.profile() != ToolProfile::WriteWorker
+    {
+        AutonomyLevel::ReadOnly
+    } else {
+        AutonomyLevel::Full
+    };
+    let grant = if attended {
+        ElevationGrant::Owner
+    } else {
+        ElevationGrant::Absent
+    };
+    let (actual_autonomy, actual_ask) = permission_to_shadow_autonomy(args.permission, attended);
+    let write_target = args
+        .permission
+        .is_workspace_writable()
+        .then(|| args.cwd.map(Path::to_path_buf))
+        .flatten();
+    let req_provider = args.requested_provider.to_string();
+    let req_model = args.requested_model.map(ToString::to_string);
+    let req_account = args.requested_account.map(ToString::to_string);
+    let account_ready = args.account_ready;
+    let backup_accounts = args.backup_accounts;
+    let act_provider = args.actual_provider.to_string();
+    let act_model = args.actual_model.map(ToString::to_string);
+    let act_account = args.actual_account.map(ToString::to_string);
+    let will_start = args.will_start;
+    let deny_reason = args.deny_reason.map(ToString::to_string);
+    crate::policy_shadow::spawn_shadow_task(site, move || {
+        let _ = crate::policy_shadow::evaluate_provider_site_shadow(
+            crate::policy_shadow::ProviderShadowParams {
+                db: &db,
+                data_dir: &data_dir,
+                host_mode,
+                site,
+                session_id: Some(&session_id),
+                ctx: crate::policy_shadow::ShadowContext {
+                    bot_id: None,
+                    project_id,
+                    reference_id: Some(role),
+                },
+                scope_paused: false,
+                project_paused: false,
+                requested_provider: &req_provider,
+                requested_model: req_model.as_deref(),
+                requested_account: req_account.as_deref(),
+                account_ready,
+                backup_accounts,
+                write_target: write_target.as_deref(),
+                requested_autonomy,
+                shape_cap,
+                parent_cap: AutonomyLevel::Full,
+                grant,
+                attended,
+                is_blackbox: false,
+                actual: crate::policy_shadow::ActualExecution {
+                    will_start,
+                    deny_reason,
+                    provider: Some(act_provider),
+                    model: act_model,
+                    account: act_account,
+                    autonomy: Some(actual_autonomy),
+                    ask: Some(actual_ask),
+                },
+            },
+        );
+    });
+}
+
 /// Spawns a background provider CLI task for a session turn, racing completion against cancellation and timeout.
 pub fn spawn_session_turn(mut params: SpawnTurnParams) {
     if is_pm_or_orchestrator_role(&params.session.role)
         && !matches!(params.db.get_estop_state(), Ok((false, _, _)))
     {
+        let shadow_db = Arc::clone(&params.db);
+        let shadow_data_dir = params.data_dir.clone();
+        let shadow_host_mode = params.state.current_host_mode();
+        let shadow_session = params.session.clone();
+        let shadow_attended = !is_unattended_session(&params.session);
+        crate::policy_shadow::spawn_shadow_task("role_turn", move || {
+            let _ = crate::policy_shadow::evaluate_provider_site_shadow(
+                crate::policy_shadow::ProviderShadowParams {
+                    db: &shadow_db,
+                    data_dir: &shadow_data_dir,
+                    host_mode: shadow_host_mode,
+                    site: "role_turn",
+                    session_id: Some(&shadow_session.id),
+                    ctx: crate::policy_shadow::ShadowContext {
+                        bot_id: None,
+                        project_id: shadow_session.project_id.clone(),
+                        reference_id: Some(shadow_session.role.clone()),
+                    },
+                    scope_paused: false,
+                    project_paused: false,
+                    requested_provider: &shadow_session.provider,
+                    requested_model: shadow_session.model.as_deref(),
+                    requested_account: shadow_session.account_id.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                    write_target: None,
+                    requested_autonomy: af_protocol::policy::AutonomyLevel::ReadOnly,
+                    shape_cap: af_protocol::policy::AutonomyLevel::ReadOnly,
+                    parent_cap: af_protocol::policy::AutonomyLevel::Full,
+                    grant: af_protocol::policy::ElevationGrant::Owner,
+                    attended: shadow_attended,
+                    is_blackbox: false,
+                    actual: crate::policy_shadow::ActualExecution {
+                        will_start: false,
+                        deny_reason: Some("estop_active".to_string()),
+                        provider: Some(shadow_session.provider.clone()),
+                        model: shadow_session.model.clone(),
+                        account: shadow_session.account_id.clone(),
+                        autonomy: Some(af_protocol::policy::AutonomyLevel::ReadOnly),
+                        ask: None,
+                    },
+                },
+            );
+        });
         if let Err(err) = params.db.append_session_turn_message(
             &params.session.id,
             "interrupt",
@@ -6757,6 +6937,31 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         {
             extra_readable_dirs.push(project_dir.clone());
         }
+        let initial_shadow_site = if is_pm_or_orchestrator_role(&session.role) {
+            "role_turn"
+        } else {
+            "session_turn"
+        };
+        spawn_session_turn_shadow(SessionTurnShadowArgs {
+            db: &db,
+            state: &state,
+            data_dir: &data_dir,
+            site: initial_shadow_site,
+            session: &session,
+            effective_autonomy: &effective_autonomy,
+            permission,
+            requested_provider: provider.id(),
+            requested_model: effective_session_model.as_deref(),
+            requested_account: resolved_account_id.as_deref(),
+            account_ready: true,
+            backup_accounts: Vec::new(),
+            actual_provider: provider.id(),
+            actual_model: effective_session_model.as_deref(),
+            actual_account: resolved_account_id.as_deref(),
+            cwd: Some(cli.cwd.as_path()),
+            will_start: true,
+            deny_reason: None,
+        });
         let launched_transport = match provider.try_launch(&TurnRequest {
             prompt: &effective_prompt,
             resume_token: session.resume_token.as_deref(),
@@ -6996,6 +7201,26 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 cwd: Some(cli.cwd.as_path()),
             })
         {
+            spawn_session_turn_shadow(SessionTurnShadowArgs {
+                db: &db,
+                state: &state,
+                data_dir: &data_dir,
+                site: "session_turn_retry",
+                session: &session,
+                effective_autonomy: &effective_autonomy,
+                permission,
+                requested_provider: provider.id(),
+                requested_model: effective_session_model.as_deref(),
+                requested_account: resolved_account_id.as_deref(),
+                account_ready: true,
+                backup_accounts: Vec::new(),
+                actual_provider: provider.id(),
+                actual_model: None,
+                actual_account: resolved_account_id.as_deref(),
+                cwd: Some(cli.cwd.as_path()),
+                will_start: true,
+                deny_reason: None,
+            });
             model_executed = None;
             let retry_launched = retry_base.with_trace(&trace);
             let (retry_transport, retry_claude_fallback) =
@@ -7102,6 +7327,26 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 cwd: Some(cli.cwd.as_path()),
             })
         {
+            spawn_session_turn_shadow(SessionTurnShadowArgs {
+                db: &db,
+                state: &state,
+                data_dir: &data_dir,
+                site: "session_turn_model_fallback",
+                session: &session,
+                effective_autonomy: &effective_autonomy,
+                permission,
+                requested_provider: provider.id(),
+                requested_model: effective_session_model.as_deref(),
+                requested_account: resolved_account_id.as_deref(),
+                account_ready: true,
+                backup_accounts: Vec::new(),
+                actual_provider: provider.id(),
+                actual_model: Some(fallback_model.as_str()),
+                actual_account: resolved_account_id.as_deref(),
+                cwd: Some(cli.cwd.as_path()),
+                will_start: true,
+                deny_reason: None,
+            });
             model_executed = Some(fallback_model.clone());
             if !attempted_models
                 .iter()
@@ -7167,6 +7412,26 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                         err.code,
                         &err.message,
                     ) {
+                        spawn_session_turn_shadow(SessionTurnShadowArgs {
+                            db: &db,
+                            state: &state,
+                            data_dir: &data_dir,
+                            site: "session_turn_claude_auto_fallback",
+                            session: &session,
+                            effective_autonomy: &effective_autonomy,
+                            permission,
+                            requested_provider: provider.id(),
+                            requested_model: effective_session_model.as_deref(),
+                            requested_account: resolved_account_id.as_deref(),
+                            account_ready: true,
+                            backup_accounts: Vec::new(),
+                            actual_provider: provider.id(),
+                            actual_model: model_executed.as_deref(),
+                            actual_account: resolved_account_id.as_deref(),
+                            cwd: Some(cli.cwd.as_path()),
+                            will_start: true,
+                            deny_reason: None,
+                        });
                         let (fallback_cancel_tx, fallback_cancel_rx) = oneshot::channel::<()>();
                         let mut fallback_cancel_tx = Some(fallback_cancel_tx);
                         let fallback_handles = TurnHandles {
@@ -7272,6 +7537,26 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                         .unwrap_or((None, 0));
                 anchor_seen_turn_ids = vec![turn_id.clone()];
                 anchor_floor_position = reseed_floor;
+                spawn_session_turn_shadow(SessionTurnShadowArgs {
+                    db: &db,
+                    state: &state,
+                    data_dir: &data_dir,
+                    site: "session_turn_reseed",
+                    session: &reseed_session,
+                    effective_autonomy: &effective_autonomy,
+                    permission,
+                    requested_provider: provider.id(),
+                    requested_model: effective_session_model.as_deref(),
+                    requested_account: resolved_account_id.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                    actual_provider: provider.id(),
+                    actual_model: effective_session_model.as_deref(),
+                    actual_account: resolved_account_id.as_deref(),
+                    cwd: Some(cli.cwd.as_path()),
+                    will_start: true,
+                    deny_reason: None,
+                });
                 if let Ok(reseed_base) = provider.try_launch(&TurnRequest {
                     prompt: &effective_prompt,
                     resume_token: None,
@@ -7387,6 +7672,26 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     maybe_outcome = None;
                     break;
                 }
+                spawn_session_turn_shadow(SessionTurnShadowArgs {
+                    db: &db,
+                    state: &state,
+                    data_dir: &data_dir,
+                    site: "session_turn_auto_retry",
+                    session: &session,
+                    effective_autonomy: &effective_autonomy,
+                    permission,
+                    requested_provider: provider.id(),
+                    requested_model: effective_session_model.as_deref(),
+                    requested_account: resolved_account_id.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                    actual_provider: provider.id(),
+                    actual_model: effective_session_model.as_deref(),
+                    actual_account: resolved_account_id.as_deref(),
+                    cwd: Some(cli.cwd.as_path()),
+                    will_start: true,
+                    deny_reason: None,
+                });
                 let Ok(retry_base) = provider.try_launch(&TurnRequest {
                     prompt: &effective_prompt,
                     resume_token: session.resume_token.as_deref(),
@@ -8568,6 +8873,7 @@ async fn execute_session_failover_attempt(
     account_id_override: Option<&str>,
     attempt_model: Option<&str>,
     reseed_context: bool,
+    is_account_failover: bool,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> FailoverAttemptOutcome {
     let (account_env, account_env_remove, next_resolved_id) =
@@ -8667,6 +8973,40 @@ async fn execute_session_failover_attempt(
     if let Some(active) = backup_readonly_mcp.as_mut() {
         active.attachment.pm_swarm = ctx.role_extras.pm_swarm.clone();
     }
+    let (shadow_req_account, shadow_account_ready, shadow_backups) = if is_account_failover {
+        let backups = next_resolved_id
+            .as_ref()
+            .map(|id| {
+                vec![af_protocol::policy::AccountCandidate {
+                    account: id.clone(),
+                    ready: true,
+                }]
+            })
+            .unwrap_or_default();
+        (None, false, backups)
+    } else {
+        (attempt_session.account_id.as_deref(), true, Vec::new())
+    };
+    spawn_session_turn_shadow(SessionTurnShadowArgs {
+        db: ctx.db,
+        state: ctx.state,
+        data_dir: ctx.data_dir,
+        site: "session_turn_failover",
+        session: &attempt_session,
+        effective_autonomy: &attempt_session.autonomy,
+        permission: ctx.permission,
+        requested_provider: ctx.provider.id(),
+        requested_model: ctx.effective_model,
+        requested_account: shadow_req_account,
+        account_ready: shadow_account_ready,
+        backup_accounts: shadow_backups,
+        actual_provider: ctx.provider.id(),
+        actual_model: attempt_model,
+        actual_account: next_resolved_id.as_deref(),
+        cwd: Some(ctx.cli.cwd.as_path()),
+        will_start: true,
+        deny_reason: None,
+    });
     let transport = match ctx.provider.try_launch(&TurnRequest {
         prompt: &effective_prompt,
         resume_token: None,
@@ -8982,6 +9322,7 @@ async fn run_session_account_failover(
             session.account_id.as_deref(),
             ctx.effective_model,
             true,
+            true,
             cancel_rx,
         )
         .await
@@ -9126,6 +9467,7 @@ async fn run_session_model_downgrade(
             session.account_id.as_deref(),
             Some(&candidate_model),
             reseeded_from_resume_token,
+            false,
             cancel_rx,
         )
         .await

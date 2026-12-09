@@ -498,7 +498,52 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let generated = match engine {
         ImageEngineKind::OpenAi => generate_openai_test_image(ctx, &req.prompt).await,
         ImageEngineKind::Gemini => generate_gemini_test_image(ctx, &req.prompt).await,
-        ImageEngineKind::Codex => generate_codex_test_image(&probe_env, &req.prompt).await,
+        ImageEngineKind::Codex => {
+            let shadow_db = std::sync::Arc::clone(ctx.db);
+            let shadow_data_dir = ctx.data_dir.to_path_buf();
+            let shadow_host_mode = ctx.host_state.current_mode();
+            let shadow_project_id = req.project_id.clone();
+            crate::policy_shadow::spawn_shadow_task("codex_test_image", move || {
+                let _ = crate::policy_shadow::evaluate_provider_site_shadow(
+                    crate::policy_shadow::ProviderShadowParams {
+                        db: &shadow_db,
+                        data_dir: &shadow_data_dir,
+                        host_mode: shadow_host_mode,
+                        site: "codex_test_image",
+                        session_id: None,
+                        ctx: crate::policy_shadow::ShadowContext {
+                            bot_id: None,
+                            project_id: shadow_project_id,
+                            reference_id: Some("POST /api/images/test".to_string()),
+                        },
+                        scope_paused: false,
+                        project_paused: false,
+                        requested_provider: "codex",
+                        requested_model: None,
+                        requested_account: None,
+                        account_ready: true,
+                        backup_accounts: Vec::new(),
+                        write_target: None,
+                        requested_autonomy: af_protocol::policy::AutonomyLevel::ReadOnly,
+                        shape_cap: af_protocol::policy::AutonomyLevel::ReadOnly,
+                        parent_cap: af_protocol::policy::AutonomyLevel::Full,
+                        grant: af_protocol::policy::ElevationGrant::Owner,
+                        attended: true,
+                        is_blackbox: false,
+                        actual: crate::policy_shadow::ActualExecution {
+                            will_start: true,
+                            deny_reason: None,
+                            provider: Some("codex".to_string()),
+                            model: None,
+                            account: None,
+                            autonomy: Some(af_protocol::policy::AutonomyLevel::ReadOnly),
+                            ask: Some(af_protocol::policy::ApprovalAskPolicy::Owner),
+                        },
+                    },
+                );
+            });
+            generate_codex_test_image(&probe_env, &req.prompt).await
+        }
     };
 
     match generated {

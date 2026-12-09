@@ -1,0 +1,769 @@
+use serde::{Deserialize, Serialize};
+
+use crate::host_mode::HostMode;
+
+const PROTECTED_DIR_SEGMENTS: &[&str] = &[".git", ".agent-flow", ".ssh", ".aws"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyDenyReason {
+    HostBootHold,
+    EstopActive,
+    ScopePaused,
+    ProjectPaused,
+    ProviderDisabled,
+    ModelNotAllowed,
+    AccountUnavailable,
+    ProtectedPath,
+}
+
+impl PolicyDenyReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HostBootHold => "host_boot_hold",
+            Self::EstopActive => "estop_active",
+            Self::ScopePaused => "scope_paused",
+            Self::ProjectPaused => "project_paused",
+            Self::ProviderDisabled => "provider_disabled",
+            Self::ModelNotAllowed => "model_not_allowed",
+            Self::AccountUnavailable => "account_unavailable",
+            Self::ProtectedPath => "protected_path",
+        }
+    }
+
+    pub const fn http_status(self) -> Option<u16> {
+        match self {
+            Self::EstopActive | Self::ProtectedPath => Some(403),
+            Self::HostBootHold
+            | Self::ScopePaused
+            | Self::ProjectPaused
+            | Self::ProviderDisabled
+            | Self::ModelNotAllowed => Some(409),
+            Self::AccountUnavailable => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutonomyLevel {
+    ReadOnly = 0,
+    Supervised = 1,
+    WorkspaceAuto = 2,
+    Full = 3,
+}
+
+impl AutonomyLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Supervised => "supervised",
+            Self::WorkspaceAuto => "auto",
+            Self::Full => "full",
+        }
+    }
+
+    pub const fn rank(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_str_lossy(raw: Option<&str>) -> Option<Self> {
+        let trimmed = raw?.trim();
+        if trimmed.eq_ignore_ascii_case("read_only")
+            || trimmed.eq_ignore_ascii_case("readonly")
+            || trimmed.eq_ignore_ascii_case("read-only")
+        {
+            Some(Self::ReadOnly)
+        } else if trimmed.eq_ignore_ascii_case("supervised") {
+            Some(Self::Supervised)
+        } else if trimmed.eq_ignore_ascii_case("auto")
+            || trimmed.eq_ignore_ascii_case("workspace_auto")
+        {
+            Some(Self::WorkspaceAuto)
+        } else if trimmed.eq_ignore_ascii_case("full") {
+            Some(Self::Full)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElevationGrant {
+    Absent,
+    RequestBody,
+    MobileStandard,
+    BotOrSessionToken,
+    Owner,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalAskPolicy {
+    Owner,
+    Reject,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopInput {
+    pub host_mode: HostMode,
+    pub estop: bool,
+    pub scope_paused: bool,
+    pub project_paused: bool,
+}
+
+impl Default for StopInput {
+    fn default() -> Self {
+        Self {
+            host_mode: HostMode::Normal,
+            estop: false,
+            scope_paused: false,
+            project_paused: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllowlistEntry {
+    pub provider: String,
+    pub model: String,
+    pub account: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountCandidate {
+    pub account: String,
+    pub ready: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelResolutionInput {
+    pub provider: String,
+    pub requested_model: Option<String>,
+    pub default_model: Option<String>,
+    pub requested_account: AccountCandidate,
+    pub backup_switch_enabled: bool,
+    pub backup_accounts: Vec<AccountCandidate>,
+    pub allowlist: Vec<AllowlistEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedModel {
+    pub provider: String,
+    pub model: String,
+    pub account: String,
+    pub used_backup: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtectedPathInput {
+    pub resolved_write_targets: Vec<String>,
+    pub protected_login_dirs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutonomyInput {
+    pub requested: AutonomyLevel,
+    pub owner_cap: AutonomyLevel,
+    pub unattended_cap: AutonomyLevel,
+    pub shape_cap: AutonomyLevel,
+    pub parent_cap: AutonomyLevel,
+    pub grant: ElevationGrant,
+    pub attended: bool,
+    pub is_blackbox: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PolicyModelTarget {
+    Provider(ModelResolutionInput),
+    AfPinned {
+        provider: Option<String>,
+        model: Option<ModelResolutionInput>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyInput {
+    pub stop: StopInput,
+    pub disabled_providers: Vec<String>,
+    pub target: PolicyModelTarget,
+    pub protected_paths: ProtectedPathInput,
+    pub autonomy: AutonomyInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PolicyDecision {
+    Deny(PolicyDenyReason),
+    Allow {
+        resolved_model: Option<ResolvedModel>,
+        autonomy: AutonomyLevel,
+        ask: ApprovalAskPolicy,
+    },
+}
+
+pub fn normalize_provider_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("claude-code") {
+        "claude".to_string()
+    } else if trimmed.eq_ignore_ascii_case("antigravity") {
+        "agy".to_string()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+pub fn stop_decision(input: &StopInput) -> Option<PolicyDenyReason> {
+    if input.host_mode != HostMode::Normal {
+        return Some(PolicyDenyReason::HostBootHold);
+    }
+    if input.estop {
+        return Some(PolicyDenyReason::EstopActive);
+    }
+    if input.scope_paused {
+        return Some(PolicyDenyReason::ScopePaused);
+    }
+    if input.project_paused {
+        return Some(PolicyDenyReason::ProjectPaused);
+    }
+    None
+}
+
+pub fn provider_decision(
+    requested_provider: &str,
+    disabled_providers: &[String],
+) -> Result<String, PolicyDenyReason> {
+    let norm = normalize_provider_key(requested_provider);
+    if norm.is_empty() {
+        return Err(PolicyDenyReason::ProviderDisabled);
+    }
+    if disabled_providers
+        .iter()
+        .any(|entry| normalize_provider_key(entry) == norm)
+    {
+        return Err(PolicyDenyReason::ProviderDisabled);
+    }
+    Ok(norm)
+}
+
+fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn allowlist_has_pair(allowlist: &[AllowlistEntry], provider: &str, model: &str) -> bool {
+    allowlist.iter().any(|entry| {
+        normalize_provider_key(&entry.provider) == provider && entry.model.trim() == model
+    })
+}
+
+fn allowlist_has_triple(
+    allowlist: &[AllowlistEntry],
+    provider: &str,
+    model: &str,
+    account: &str,
+) -> bool {
+    allowlist.iter().any(|entry| {
+        normalize_provider_key(&entry.provider) == provider
+            && entry.model.trim() == model
+            && entry.account.trim() == account
+    })
+}
+
+pub fn resolve_model(input: &ModelResolutionInput) -> Result<ResolvedModel, PolicyDenyReason> {
+    let provider = normalize_provider_key(&input.provider);
+    if provider.is_empty() {
+        return Err(PolicyDenyReason::ModelNotAllowed);
+    }
+    let Some(model) = non_empty_trimmed(input.requested_model.as_deref())
+        .or_else(|| non_empty_trimmed(input.default_model.as_deref()))
+    else {
+        return Err(PolicyDenyReason::ModelNotAllowed);
+    };
+    if !allowlist_has_pair(&input.allowlist, &provider, model) {
+        return Err(PolicyDenyReason::ModelNotAllowed);
+    }
+    let requested_account = input.requested_account.account.trim();
+    if input.requested_account.ready {
+        if !requested_account.is_empty()
+            && allowlist_has_triple(&input.allowlist, &provider, model, requested_account)
+        {
+            return Ok(ResolvedModel {
+                provider,
+                model: model.to_string(),
+                account: requested_account.to_string(),
+                used_backup: false,
+            });
+        }
+        return Err(PolicyDenyReason::ModelNotAllowed);
+    }
+    if input.backup_switch_enabled {
+        for candidate in &input.backup_accounts {
+            let candidate_account = candidate.account.trim();
+            if candidate.ready
+                && !candidate_account.is_empty()
+                && allowlist_has_triple(&input.allowlist, &provider, model, candidate_account)
+            {
+                return Ok(ResolvedModel {
+                    provider,
+                    model: model.to_string(),
+                    account: candidate_account.to_string(),
+                    used_backup: true,
+                });
+            }
+        }
+    }
+    Err(PolicyDenyReason::AccountUnavailable)
+}
+
+fn normalize_slash_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let trimmed = replaced.trim_end_matches('/');
+    if trimmed.is_empty() && replaced.starts_with('/') {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn is_protected_write_target(path: &str, protected_login_dirs: &[String]) -> bool {
+    let norm = normalize_slash_path(path);
+    if norm.is_empty() {
+        return false;
+    }
+    for segment in norm.split('/') {
+        if segment == ".." {
+            return true;
+        }
+        if PROTECTED_DIR_SEGMENTS
+            .iter()
+            .any(|protected| segment.eq_ignore_ascii_case(protected))
+        {
+            return true;
+        }
+    }
+    let norm_lower = norm.to_ascii_lowercase();
+    for dir in protected_login_dirs {
+        let norm_dir = normalize_slash_path(dir);
+        if norm_dir.is_empty() || norm_dir == "/" {
+            continue;
+        }
+        let dir_lower = norm_dir.to_ascii_lowercase();
+        if norm_lower == dir_lower {
+            return true;
+        }
+        if let Some(rest) = norm_lower.strip_prefix(&dir_lower)
+            && rest.starts_with('/')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn has_protected_write_target(input: &ProtectedPathInput) -> bool {
+    input
+        .resolved_write_targets
+        .iter()
+        .any(|target| is_protected_write_target(target, &input.protected_login_dirs))
+}
+
+pub fn effective_autonomy(input: &AutonomyInput) -> (AutonomyLevel, ApprovalAskPolicy) {
+    let mut level = input.requested.min(input.shape_cap);
+    level = level.min(input.owner_cap);
+    level = level.min(input.parent_cap);
+    if !input.attended {
+        level = level.min(input.unattended_cap);
+    }
+    if input.grant != ElevationGrant::Owner {
+        level = level.min(AutonomyLevel::Supervised);
+    }
+    if input.is_blackbox {
+        level = level.min(AutonomyLevel::WorkspaceAuto);
+    }
+    let ask = if input.attended {
+        ApprovalAskPolicy::Owner
+    } else {
+        ApprovalAskPolicy::Reject
+    };
+    (level, ask)
+}
+
+pub fn effective_policy(input: &PolicyInput) -> PolicyDecision {
+    if let Some(reason) = stop_decision(&input.stop) {
+        return PolicyDecision::Deny(reason);
+    }
+    let resolved_model = match &input.target {
+        PolicyModelTarget::Provider(model_input) => {
+            if let Err(reason) = provider_decision(&model_input.provider, &input.disabled_providers)
+            {
+                return PolicyDecision::Deny(reason);
+            }
+            match resolve_model(model_input) {
+                Ok(resolved) => Some(resolved),
+                Err(reason) => return PolicyDecision::Deny(reason),
+            }
+        }
+        PolicyModelTarget::AfPinned { provider, model } => {
+            if let Some(req_provider) = provider.as_deref()
+                && let Err(reason) = provider_decision(req_provider, &input.disabled_providers)
+            {
+                return PolicyDecision::Deny(reason);
+            }
+            if let Some(model_input) = model {
+                if let Err(reason) =
+                    provider_decision(&model_input.provider, &input.disabled_providers)
+                {
+                    return PolicyDecision::Deny(reason);
+                }
+                match resolve_model(model_input) {
+                    Ok(resolved) => Some(resolved),
+                    Err(reason) => return PolicyDecision::Deny(reason),
+                }
+            } else {
+                None
+            }
+        }
+    };
+    if has_protected_write_target(&input.protected_paths) {
+        return PolicyDecision::Deny(PolicyDenyReason::ProtectedPath);
+    }
+    let (autonomy, ask) = effective_autonomy(&input.autonomy);
+    PolicyDecision::Allow {
+        resolved_model,
+        autonomy,
+        ask,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_allowlist() -> Vec<AllowlistEntry> {
+        vec![
+            AllowlistEntry {
+                provider: "claude".to_string(),
+                model: "claude-sonnet-4-6".to_string(),
+                account: "acct-primary".to_string(),
+            },
+            AllowlistEntry {
+                provider: "claude".to_string(),
+                model: "claude-sonnet-4-6".to_string(),
+                account: "acct-backup".to_string(),
+            },
+        ]
+    }
+
+    fn sample_model_input() -> ModelResolutionInput {
+        ModelResolutionInput {
+            provider: "claude".to_string(),
+            requested_model: Some("claude-sonnet-4-6".to_string()),
+            default_model: None,
+            requested_account: AccountCandidate {
+                account: "acct-primary".to_string(),
+                ready: true,
+            },
+            backup_switch_enabled: true,
+            backup_accounts: vec![AccountCandidate {
+                account: "acct-backup".to_string(),
+                ready: true,
+            }],
+            allowlist: sample_allowlist(),
+        }
+    }
+
+    fn sample_autonomy_input() -> AutonomyInput {
+        AutonomyInput {
+            requested: AutonomyLevel::WorkspaceAuto,
+            owner_cap: AutonomyLevel::Full,
+            unattended_cap: AutonomyLevel::Supervised,
+            shape_cap: AutonomyLevel::Full,
+            parent_cap: AutonomyLevel::Full,
+            grant: ElevationGrant::Owner,
+            attended: true,
+            is_blackbox: false,
+        }
+    }
+
+    #[test]
+    fn stop_decision_preserves_precedence_and_deny_codes() {
+        let all_on = StopInput {
+            host_mode: HostMode::BootHold,
+            estop: true,
+            scope_paused: true,
+            project_paused: true,
+        };
+        assert_eq!(stop_decision(&all_on), Some(PolicyDenyReason::HostBootHold));
+        assert_eq!(PolicyDenyReason::HostBootHold.as_str(), "host_boot_hold");
+        assert_eq!(PolicyDenyReason::HostBootHold.http_status(), Some(409));
+
+        let estop = StopInput {
+            host_mode: HostMode::Normal,
+            ..all_on
+        };
+        assert_eq!(stop_decision(&estop), Some(PolicyDenyReason::EstopActive));
+        assert_eq!(PolicyDenyReason::EstopActive.as_str(), "estop_active");
+        assert_eq!(PolicyDenyReason::EstopActive.http_status(), Some(403));
+        assert_eq!(PolicyDenyReason::AccountUnavailable.http_status(), None);
+
+        let scope = StopInput {
+            estop: false,
+            ..estop
+        };
+        assert_eq!(stop_decision(&scope), Some(PolicyDenyReason::ScopePaused));
+        assert_eq!(PolicyDenyReason::ScopePaused.as_str(), "scope_paused");
+
+        let project = StopInput {
+            scope_paused: false,
+            ..scope
+        };
+        assert_eq!(
+            stop_decision(&project),
+            Some(PolicyDenyReason::ProjectPaused)
+        );
+        assert_eq!(PolicyDenyReason::ProjectPaused.as_str(), "project_paused");
+
+        let clear = StopInput::default();
+        assert_eq!(stop_decision(&clear), None);
+    }
+
+    #[test]
+    fn provider_decision_denies_disabled_without_fallback() {
+        let disabled = vec!["codex".to_string(), "claude-code".to_string()];
+        assert_eq!(
+            provider_decision("claude", &disabled),
+            Err(PolicyDenyReason::ProviderDisabled)
+        );
+        assert_eq!(
+            provider_decision("CODEX", &disabled),
+            Err(PolicyDenyReason::ProviderDisabled)
+        );
+        assert_eq!(
+            provider_decision("antigravity", &disabled),
+            Ok("agy".to_string())
+        );
+        assert_eq!(
+            provider_decision("", &disabled),
+            Err(PolicyDenyReason::ProviderDisabled)
+        );
+    }
+
+    #[test]
+    fn resolve_model_enforces_allowlist_default_fill_and_backup_opt_in() {
+        let mut input = sample_model_input();
+        assert_eq!(
+            resolve_model(&input),
+            Ok(ResolvedModel {
+                provider: "claude".to_string(),
+                model: "claude-sonnet-4-6".to_string(),
+                account: "acct-primary".to_string(),
+                used_backup: false,
+            })
+        );
+
+        input.requested_model = None;
+        input.default_model = Some("claude-sonnet-4-6".to_string());
+        assert!(resolve_model(&input).is_ok());
+
+        input.default_model = None;
+        assert_eq!(
+            resolve_model(&input),
+            Err(PolicyDenyReason::ModelNotAllowed)
+        );
+
+        input.requested_model = Some("claude-opus-4-6".to_string());
+        assert_eq!(
+            resolve_model(&input),
+            Err(PolicyDenyReason::ModelNotAllowed)
+        );
+
+        input.requested_model = Some("claude-sonnet-4-6".to_string());
+        input.requested_account.ready = false;
+        assert_eq!(
+            resolve_model(&input),
+            Ok(ResolvedModel {
+                provider: "claude".to_string(),
+                model: "claude-sonnet-4-6".to_string(),
+                account: "acct-backup".to_string(),
+                used_backup: true,
+            })
+        );
+
+        input.backup_switch_enabled = false;
+        assert_eq!(
+            resolve_model(&input),
+            Err(PolicyDenyReason::AccountUnavailable)
+        );
+
+        input.backup_switch_enabled = true;
+        input.backup_accounts = vec![AccountCandidate {
+            account: "acct-unlisted".to_string(),
+            ready: true,
+        }];
+        assert_eq!(
+            resolve_model(&input),
+            Err(PolicyDenyReason::AccountUnavailable)
+        );
+    }
+
+    #[test]
+    fn protected_paths_detect_git_agent_flow_credentials_login_dirs_and_traversal() {
+        let login_dirs = vec![
+            "/Users/alice/.claude".to_string(),
+            "/Users/alice/.codex".to_string(),
+            "/Users/alice/.gemini/antigravity-cli".to_string(),
+        ];
+        assert!(is_protected_write_target("/repo/.git/config", &login_dirs));
+        assert!(is_protected_write_target("/repo/.GIT/HEAD", &login_dirs));
+        assert!(is_protected_write_target(
+            "/repo/.agent-flow/ledger.jsonl",
+            &login_dirs
+        ));
+        assert!(is_protected_write_target(
+            "/Users/alice/.ssh/id_ed25519",
+            &login_dirs
+        ));
+        assert!(is_protected_write_target(
+            "/Users/alice/.aws/credentials",
+            &login_dirs
+        ));
+        assert!(is_protected_write_target(
+            "/Users/alice/.claude/.credentials.json",
+            &login_dirs
+        ));
+        assert!(is_protected_write_target("/repo/../escape", &login_dirs));
+        assert!(!is_protected_write_target("/repo/src/main.rs", &login_dirs));
+        assert!(!is_protected_write_target(
+            "/Users/alice/.claude-notes/a.md",
+            &login_dirs
+        ));
+    }
+
+    #[test]
+    fn effective_autonomy_clamps_all_layers_and_blackbox_cap() {
+        let mut input = sample_autonomy_input();
+        input.requested = AutonomyLevel::Full;
+        assert_eq!(
+            effective_autonomy(&input),
+            (AutonomyLevel::Full, ApprovalAskPolicy::Owner)
+        );
+
+        input.is_blackbox = true;
+        assert_eq!(
+            effective_autonomy(&input),
+            (AutonomyLevel::WorkspaceAuto, ApprovalAskPolicy::Owner)
+        );
+
+        input.is_blackbox = false;
+        input.grant = ElevationGrant::RequestBody;
+        assert_eq!(
+            effective_autonomy(&input),
+            (AutonomyLevel::Supervised, ApprovalAskPolicy::Owner)
+        );
+
+        input.grant = ElevationGrant::MobileStandard;
+        assert_eq!(
+            effective_autonomy(&input),
+            (AutonomyLevel::Supervised, ApprovalAskPolicy::Owner)
+        );
+
+        input.grant = ElevationGrant::Owner;
+        input.attended = false;
+        input.unattended_cap = AutonomyLevel::ReadOnly;
+        assert_eq!(
+            effective_autonomy(&input),
+            (AutonomyLevel::ReadOnly, ApprovalAskPolicy::Reject)
+        );
+    }
+
+    #[test]
+    fn effective_policy_follows_contract_order_and_af_pinned_rules() {
+        let mut input = PolicyInput {
+            stop: StopInput {
+                host_mode: HostMode::Normal,
+                estop: true,
+                scope_paused: false,
+                project_paused: false,
+            },
+            disabled_providers: vec!["claude".to_string()],
+            target: PolicyModelTarget::Provider(sample_model_input()),
+            protected_paths: ProtectedPathInput {
+                resolved_write_targets: vec!["/repo/.git/config".to_string()],
+                protected_login_dirs: Vec::new(),
+            },
+            autonomy: sample_autonomy_input(),
+        };
+        assert_eq!(
+            effective_policy(&input),
+            PolicyDecision::Deny(PolicyDenyReason::EstopActive)
+        );
+
+        input.stop.estop = false;
+        assert_eq!(
+            effective_policy(&input),
+            PolicyDecision::Deny(PolicyDenyReason::ProviderDisabled)
+        );
+
+        input.disabled_providers.clear();
+        assert_eq!(
+            effective_policy(&input),
+            PolicyDecision::Deny(PolicyDenyReason::ProtectedPath)
+        );
+
+        input.protected_paths.resolved_write_targets.clear();
+        assert_eq!(
+            effective_policy(&input),
+            PolicyDecision::Allow {
+                resolved_model: Some(ResolvedModel {
+                    provider: "claude".to_string(),
+                    model: "claude-sonnet-4-6".to_string(),
+                    account: "acct-primary".to_string(),
+                    used_backup: false,
+                }),
+                autonomy: AutonomyLevel::WorkspaceAuto,
+                ask: ApprovalAskPolicy::Owner,
+            }
+        );
+
+        let af_pinned = PolicyInput {
+            stop: StopInput::default(),
+            disabled_providers: vec!["codex".to_string()],
+            target: PolicyModelTarget::AfPinned {
+                provider: None,
+                model: None,
+            },
+            protected_paths: ProtectedPathInput::default(),
+            autonomy: sample_autonomy_input(),
+        };
+        assert_eq!(
+            effective_policy(&af_pinned),
+            PolicyDecision::Allow {
+                resolved_model: None,
+                autonomy: AutonomyLevel::WorkspaceAuto,
+                ask: ApprovalAskPolicy::Owner,
+            }
+        );
+
+        let af_pinned_disabled = PolicyInput {
+            target: PolicyModelTarget::AfPinned {
+                provider: Some("codex".to_string()),
+                model: None,
+            },
+            ..af_pinned
+        };
+        assert_eq!(
+            effective_policy(&af_pinned_disabled),
+            PolicyDecision::Deny(PolicyDenyReason::ProviderDisabled)
+        );
+    }
+}

@@ -1254,6 +1254,19 @@ impl DeskDb {
         self.with_conn(|conn| list_route_steps_on_conn(conn, bot_id))
     }
 
+    pub fn get_workflow_run_bot_id(&self, run_id: &str) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            let bot_id = conn
+                .query_row(
+                    "SELECT bot_id FROM workflow_runs WHERE workflow_run_id = ?1 LIMIT 1",
+                    [run_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(bot_id)
+        })
+    }
+
     pub fn list_workflow_runs(&self, bot_id: Option<&str>) -> Result<Vec<Value>, DbError> {
         let bid = bot_id.map(ToString::to_string);
         self.with_conn(|conn| {

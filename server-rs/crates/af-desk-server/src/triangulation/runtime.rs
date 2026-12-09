@@ -166,6 +166,47 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                 env: res.env,
                 env_remove: res.env_remove,
             };
+            let shadow_db = Arc::clone(&self.db);
+            let shadow_data_dir = self.data_dir.clone();
+            let shadow_host_mode = self.state.current_host_mode();
+            let shadow_pid = pid.to_string();
+            let shadow_model = checker.default_model.clone();
+            let shadow_account = checker.account_id.clone();
+            crate::policy_shadow::spawn_shadow_task("triangulation_second_vote", move || {
+                let _ = crate::policy_shadow::evaluate_provider_site_shadow(
+                    crate::policy_shadow::ProviderShadowParams {
+                        db: &shadow_db,
+                        data_dir: &shadow_data_dir,
+                        host_mode: shadow_host_mode,
+                        site: "triangulation_second_vote",
+                        session_id: None,
+                        ctx: crate::policy_shadow::ShadowContext::default(),
+                        scope_paused: false,
+                        project_paused: false,
+                        requested_provider: &shadow_pid,
+                        requested_model: shadow_model.as_deref(),
+                        requested_account: Some(&shadow_account),
+                        account_ready: true,
+                        backup_accounts: Vec::new(),
+                        write_target: None,
+                        requested_autonomy: af_protocol::policy::AutonomyLevel::ReadOnly,
+                        shape_cap: af_protocol::policy::AutonomyLevel::ReadOnly,
+                        parent_cap: af_protocol::policy::AutonomyLevel::Full,
+                        grant: af_protocol::policy::ElevationGrant::Owner,
+                        attended: false,
+                        is_blackbox: false,
+                        actual: crate::policy_shadow::ActualExecution {
+                            will_start: true,
+                            deny_reason: None,
+                            provider: Some(shadow_pid.clone()),
+                            model: shadow_model.clone(),
+                            account: Some(shadow_account.clone()),
+                            autonomy: Some(af_protocol::policy::AutonomyLevel::ReadOnly),
+                            ask: Some(af_protocol::policy::ApprovalAskPolicy::Reject),
+                        },
+                    },
+                );
+            });
             let transport = build_second_vote_transport(checker, input, &acc_env, &cli.cwd)
                 .map_err(|err| format!("{}: {}", err.code(), err.message()))?;
             let handles = TurnHandles {

@@ -2623,10 +2623,12 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
     trigger_source: &str,
 ) -> Result<Value, DbError> {
     let db_ref = Arc::clone(&runtime.db);
+    let shadow_data_dir = runtime.data_dir.clone();
+    let shadow_host_mode = runtime.state.current_host_mode();
     let bid_req = bot_id.clone();
     let rid_req = routine_id.clone();
     let source_owned = trigger_source.to_string();
-    let (run, bid, resolved_rid, prompt, deep_drill, workflow_id, workflow_run_id) =
+    let (run, bid, resolved_rid, prompt, deep_drill, workflow_id, workflow_run_id, routine_paused) =
         run_db(&db_ref, move |db| {
             let (estop, _) = db.get_estop()?;
             if estop {
@@ -2674,6 +2676,11 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| resolve_routine_prompt(&resolved_rid, &meta));
+            let routine_paused = routine
+                .get("paused")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || routine.get("state").and_then(Value::as_str) == Some("paused");
             let run = db.create_bot_run(
                 &bid,
                 &json!({
@@ -2697,9 +2704,61 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                 deep_drill,
                 workflow_id,
                 wf_run_id,
+                routine_paused,
             ))
         })
         .await?;
+
+    {
+        let shadow_db = Arc::clone(&runtime.db);
+        let shadow_bid = bid.clone();
+        let shadow_rid = resolved_rid.clone();
+        crate::policy_shadow::spawn_shadow_task("routine_dispatch", move || {
+            let (pref_harness, pref_model, pref_account, bot_paused) =
+                crate::policy_shadow::bot_requested_harness_and_model(&shadow_db, &shadow_bid);
+            let req_provider = pref_harness
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("claude");
+            let _ = crate::policy_shadow::evaluate_provider_site_shadow(
+                crate::policy_shadow::ProviderShadowParams {
+                    db: &shadow_db,
+                    data_dir: &shadow_data_dir,
+                    host_mode: shadow_host_mode,
+                    site: "routine_dispatch",
+                    session_id: None,
+                    ctx: crate::policy_shadow::ShadowContext {
+                        bot_id: Some(shadow_bid),
+                        project_id: None,
+                        reference_id: Some(shadow_rid),
+                    },
+                    scope_paused: routine_paused || bot_paused,
+                    project_paused: false,
+                    requested_provider: req_provider,
+                    requested_model: pref_model.as_deref(),
+                    requested_account: pref_account.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                    write_target: None,
+                    requested_autonomy: af_protocol::policy::AutonomyLevel::ReadOnly,
+                    shape_cap: af_protocol::policy::AutonomyLevel::ReadOnly,
+                    parent_cap: af_protocol::policy::AutonomyLevel::Full,
+                    grant: af_protocol::policy::ElevationGrant::Owner,
+                    attended: false,
+                    is_blackbox: false,
+                    actual: crate::policy_shadow::ActualExecution {
+                        will_start: true,
+                        deny_reason: None,
+                        provider: Some(req_provider.to_string()),
+                        model: pref_model.clone(),
+                        account: pref_account.clone(),
+                        autonomy: Some(af_protocol::policy::AutonomyLevel::ReadOnly),
+                        ask: Some(af_protocol::policy::ApprovalAskPolicy::Reject),
+                    },
+                },
+            );
+        });
+    }
 
     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
 
