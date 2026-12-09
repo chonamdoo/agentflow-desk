@@ -13,6 +13,8 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -58,13 +60,13 @@ class ProjectSessionChoiceRenderTest {
         "groundingSkipped":2
     }}}]"""
 
-    private fun assistantMessage(id: String = "i1"): ProjectSessionMessage {
+    private fun assistantMessage(id: String = "i1", blocks: String = blocksJson): ProjectSessionMessage {
         val item = JsonObject(
             mapOf(
                 "id" to JsonPrimitive(id),
                 "kind" to JsonPrimitive("assistant_message"),
                 "text" to JsonPrimitive("고르세요\n```a2ui\n{}\n```"),
-                "genuiBlocks" to Json.parseToJsonElement(blocksJson),
+                "genuiBlocks" to Json.parseToJsonElement(blocks),
             ),
         )
         val dto = SessionDetailResponseDto(items = listOf(SessionItemDto(sessionId = "s1", turnId = "t1", position = 1, item = item)))
@@ -93,6 +95,26 @@ class ProjectSessionChoiceRenderTest {
 
         assertTrue(submitted.isEmpty())
         composeRule.onNodeWithText("선택").performScrollTo().assertIsEnabled().performClick()
+        assertEquals(listOf("안 B"), submitted)
+    }
+
+    @Test
+    fun evidenceLessChoiceMarksTheChosenOptionAsSelected() {
+        val submitted = mutableListOf<String>()
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
+                    SessionMessageRow(assistantMessage(blocks = """[{"fenceIndex":0,"block":{"kind":"choice_list","title":"방식","content":{"options":[{"id":"a","title":"안 A"},{"id":"b","title":"안 B"}]}}}]"""), onChoiceSubmit = { submitted += it })
+                }
+            }
+        }
+
+        optionNode("안 A").performScrollTo().assertIsNotSelected()
+        optionNode("안 B").performScrollTo().performClick()
+
+        optionNode("안 B").assertIsSelected()
+        optionNode("안 A").assertIsNotSelected()
+        composeRule.onNodeWithText("선택").performScrollTo().performClick()
         assertEquals(listOf("안 B"), submitted)
     }
 

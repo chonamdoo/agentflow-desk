@@ -988,6 +988,24 @@ class ProjectSessionViewModelTest {
     }
 
     @Test
+    fun submitChoiceStaysClosedAfterSuccessUntilANewerMessageArrives() = runTest(testDispatcher) {
+        val sent = mutableListOf<String>()
+        val vm = ProjectSessionViewModel(choiceRepo("idle", assistantLast, sent) { Result.success("idle") })
+        vm.openSession("s1")
+        runCurrent()
+
+        vm.submitChoice("안 A")
+        runCurrent()
+        assertFalse(vm.state.value.canSubmitChoice)
+        vm.submitChoice("안 B")
+        runCurrent()
+
+        assertEquals(listOf("안 A"), sent)
+        vm.closeSession()
+        runCurrent()
+    }
+
+    @Test
     fun submitChoiceIsIgnoredForArchivedActiveOrAnsweredSessions() = runTest(testDispatcher) {
         val cases = mapOf(
             "archived" to assistantLast,

@@ -65,11 +65,15 @@ class GenUiCoreGroundedBlocksTest {
     }
 
     @Test
-    fun rootKindIsLiftedFromContentKindAndGroundingSkippedIsCarried() {
+    fun groundingSkippedIsCarriedAndNestedKindIsNotLifted() {
         val block = Json.parseToJsonElement(
-            """{"title":"T","content":{"kind":"choice_list","options":[{"id":"a","title":"A"}],"groundingSkipped":3}}""",
+            """{"kind":"choice_list","title":"T","content":{"options":[{"id":"a","title":"A"}],"groundingSkipped":3}}""",
+        ).jsonObject
+        val nestedOnly = Json.parseToJsonElement(
+            """{"title":"T","content":{"kind":"choice_list","options":[{"id":"a","title":"A"}]}}""",
         ).jsonObject
 
+        assertTrue(GenUiActivityMapper.evaluateCoreBlocks("봇", "i", item(listOf(entry(0, nestedOnly))), 1L).isEmpty())
         val core = GenUiActivityMapper.evaluateCoreBlocks("봇", "i", item(listOf(entry(2, block))), 1L).single()
         val result = core.result as GenUiGateResult.Allowed
 

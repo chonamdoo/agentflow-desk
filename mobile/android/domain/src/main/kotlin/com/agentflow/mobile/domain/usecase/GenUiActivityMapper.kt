@@ -54,17 +54,11 @@ object GenUiActivityMapper {
             val block = entryObj["block"] as? JsonObject ?: return@mapNotNull null
             val fenceIndex = (entryObj["fenceIndex"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: return@mapNotNull null
             val blockId = (entryObj["blockId"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: "$itemId:$fenceIndex"
-            val content = JsonObject(withRootKind(block).filterKeys { it != "a2ui" } + ("blockId" to JsonPrimitive(blockId)))
+            val content = JsonObject(block.filterKeys { it != "a2ui" } + ("blockId" to JsonPrimitive(blockId)))
             val request = toRequest(botDisplayName, AgUiActivity("$MESSAGE_ID_PREFIX$blockId", ACTIVITY_TYPE, content, updatedAt))
                 ?: return@mapNotNull null
             CoreGenUiBlock(fenceIndex, GenUiPolicyGate.evaluate(request))
         }
-
-    private fun withRootKind(block: JsonObject): JsonObject {
-        if (block["kind"] != null || block["componentType"] != null) return block
-        val nested = ((block["content"] as? JsonObject)?.get("kind") ?: (block["payload"] as? JsonObject)?.get("kind")) ?: return block
-        return JsonObject(block + ("kind" to nested))
-    }
 
     private fun toRequest(botDisplayName: String, activity: AgUiActivity): GenUiRequest? {
         val content: JsonObject = activity.content
@@ -181,11 +175,11 @@ object GenUiActivityMapper {
         val optionsArr = (container?.get("options") as? JsonArray)?.takeIf(JsonArray::isNotEmpty)
         val itemsArr = (container?.get("items") as? JsonArray)?.takeIf(JsonArray::isNotEmpty)
         val array = optionsArr ?: itemsArr ?: return persistentListOf()
-        return array.mapIndexedNotNull { idx, elem ->
-            val obj = elem as? JsonObject ?: return@mapIndexedNotNull null
-            val id = obj.firstCleanString("id", "optionId") ?: "opt-${idx + 1}"
+        return array.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val id = obj.firstCleanString("id") ?: return@mapNotNull null
             val title = obj.firstCleanString("title", "label").orEmpty()
-            val subtitle = obj.firstCleanString("subtitle", "detail", "description").orEmpty()
+            val subtitle = obj.firstCleanString("subtitle", "detail").orEmpty()
             val claims = DecisionEvidenceJsonParser.parseOptionClaims(obj)
             GenUiSelectOption(id, title.ifBlank { id }, subtitle, claims.impact, claims.pros, claims.cons)
         }.toImmutableList()

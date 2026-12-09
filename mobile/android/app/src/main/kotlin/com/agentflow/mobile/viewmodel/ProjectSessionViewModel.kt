@@ -46,9 +46,11 @@ data class ProjectSessionUiState(
     val turnStartedAtEpochMs: Long? = null,
     val scrollToLatestSignal: Int = 0,
     val errorMessage: String? = null,
+    val submittedChoiceMessageId: String? = null,
 ) {
     val canSubmitChoice: Boolean
         get() = !isSending &&
+            messages.lastOrNull()?.messageId != submittedChoiceMessageId &&
             session?.isActiveTurn != true &&
             session?.isArchived != true &&
             liveProgressLabel.isNullOrBlank() &&
@@ -356,10 +358,10 @@ class ProjectSessionViewModel internal constructor(
 
     fun submitChoice(optionText: String) {
         if (!mutableState.value.canSubmitChoice) return
-        send(optionText.trim(), persistentListOf(), preservesDraft = true)
+        send(optionText.trim(), persistentListOf(), preservesDraft = true, choiceMessageId = mutableState.value.messages.lastOrNull()?.messageId)
     }
 
-    private fun send(sentText: String, sentAttachments: List<ChatAttachmentDraft>, preservesDraft: Boolean = false) {
+    private fun send(sentText: String, sentAttachments: List<ChatAttachmentDraft>, preservesDraft: Boolean = false, choiceMessageId: String? = null) {
         val current = mutableState.value
         val sentSessionId = current.sessionId
         if (sentSessionId.isBlank() || (sentText.isEmpty() && sentAttachments.isEmpty()) || current.isSending) return
@@ -386,6 +388,7 @@ class ProjectSessionViewModel internal constructor(
                             attachments = latest.attachments.filterNot { it.id in sentIds }.toImmutableList(),
                             isSending = false,
                             sendingAttachmentCount = 0,
+                            submittedChoiceMessageId = choiceMessageId ?: latest.submittedChoiceMessageId,
                             turnStartedAtEpochMs = clockMs(),
                             scrollToLatestSignal = latest.scrollToLatestSignal + 1,
                             errorMessage = null,

@@ -30,6 +30,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -227,7 +229,7 @@ private fun AllowedBody(
                     DecisionOptionCard(
                         titleContent = { Text(cleanTitle, style = MaterialTheme.typography.titleMedium, color = tokens.fg) },
                         claims = option.claims,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { selected = option.id == selectedOptionId },
                         emphasized = isRec || isSplit || option.id == selectedOptionId,
                         onClick = if (optionsEnabled) onSelectOption else null,
                         supportingContent = cleanSub.takeIf(String::isNotEmpty)?.let { sub -> { Text(sub, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) } },
@@ -240,19 +242,28 @@ private fun AllowedBody(
                 return
             }
             result.payload.options.forEach { option ->
-                Column(
+                val isSelected = option.id == selectedOptionId
+                val shape = RoundedCornerShape(12.dp)
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 56.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(shape)
                         .background(tokens.s2)
-                        .border(1.dp, tokens.line, RoundedCornerShape(12.dp))
-                        .clickable(enabled = optionsEnabled, role = Role.Button) { onOptionSelected(result.id, option.id) }
+                        .border(if (isSelected) 2.dp else 1.dp, if (isSelected) tokens.ember else tokens.line, shape)
+                        .semantics { selected = isSelected }
+                        .clickable(enabled = optionsEnabled, role = Role.RadioButton) { onOptionSelected(result.id, option.id) }
                         .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(option.displayName, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                    Text(option.subtitle, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(option.displayName, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                        if (option.subtitle.isNotBlank()) {
+                            Text(option.subtitle, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+                        }
+                    }
+                    if (isSelected) Icon(DsIcons.Check, null, tint = tokens.ember, modifier = Modifier.size(20.dp))
                 }
             }
         }
