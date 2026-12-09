@@ -14,10 +14,10 @@ use super::fair_limits::{
     ProjectCapacitySnapshot, SharedFairScheduler,
 };
 use super::fleet_projector::{
-    FleetProjectorConfig, FleetTriagePage, HOME_COUNTER_MAX_BYTES, LiveRunRef,
-    ProjectBoardSnapshot, ProjectExceptionItem, ProjectFetchError, ProjectSnapshotFetcher,
-    SharedFleetProjector, TriageCategory, TriageCursorError, TriagePageRequest,
-    truncate_utf8_with_ellipsis,
+    FleetProjector, FleetProjectorConfig, FleetTriagePage, HOME_COUNTER_MAX_BYTES, HoldMode,
+    LiveRunRef, ProjectBoardSnapshot, ProjectExceptionItem, ProjectFetchError,
+    ProjectSnapshotFetcher, SharedFleetProjector, TriageCategory, TriageCursorError,
+    TriagePageRequest, truncate_utf8_with_ellipsis,
 };
 use super::role_wake::{
     RoleTarget, RoleWakePort, WakeProvenance, WakeRequest as RoleWakeRequest, wake_role,
@@ -488,7 +488,7 @@ where
     delivered
 }
 
-/// Mirrors the persisted E-STOP flag onto the Class A global hold gate: engaging (or re-engaging under a newer epoch) activates a fresh generation, releasing lifts it as a `pause` hold without drain confirmation.
+/// Mirrors the persisted E-STOP flag onto the Class A global hold gate as a `pause` hold.
 pub async fn sync_global_hold_with_estop(db: &Arc<DeskDb>, fleet: &SharedFleetProjector) {
     let (active, _, epoch) = match run_db(db, |db| db.get_estop_state()).await {
         Ok(state) => state,
@@ -498,22 +498,30 @@ pub async fn sync_global_hold_with_estop(db: &Arc<DeskDb>, fleet: &SharedFleetPr
         }
     };
     let epoch = u64::try_from(epoch).unwrap_or(0);
-    fleet.with_projector(|projector| {
-        let gate = projector.hold_gate();
-        if !active {
-            if gate.is_active() {
-                projector.release_pause_hold();
-            }
-            return;
+    fleet.with_projector(|projector| apply_estop_observation(projector, active, epoch));
+}
+
+/// Applies one observed `(active, estop_epoch)` E-STOP reading: stale epochs are ignored across both activations and releases, engaging under a newer epoch raises a fresh `pause` hold, and `cancel` holds keep their drain-verified clear.
+pub fn apply_estop_observation(projector: &mut FleetProjector, active: bool, estop_epoch: u64) {
+    if !projector.note_estop_observation(active, estop_epoch) {
+        return;
+    }
+    let gate = projector.hold_gate();
+    if !active {
+        if matches!(gate.mode(), Some(HoldMode::Pause { .. })) {
+            projector.release_pause_hold(estop_epoch).ok();
         }
-        if gate.is_active() && epoch <= gate.last_generation() {
-            return;
-        }
-        let generation = epoch.max(gate.last_generation().saturating_add(1));
-        if let Err(err) = projector.activate_global_hold(generation) {
-            eprintln!("E-STOP global hold activation failed: {err}");
-        }
-    });
+        return;
+    }
+    match gate.mode() {
+        Some(HoldMode::Cancel) => return,
+        Some(HoldMode::Pause { estop_epoch: held }) if held >= estop_epoch => return,
+        _ => {}
+    }
+    let generation = gate.last_generation().saturating_add(1);
+    if let Err(err) = projector.activate_global_hold(generation, HoldMode::Pause { estop_epoch }) {
+        eprintln!("E-STOP global hold activation failed: {err}");
+    }
 }
 
 /// Starts the fleet poll loop: mirrors E-STOP onto the hold gate, registers active projects, polls due ones through `af`, and delivers coalesced transition notices to project PMs through `notice_port`.
@@ -676,7 +684,7 @@ mod tests {
             let snaps = vec![ProjectCapacitySnapshot::healthy("p1")];
             assert!(admit_pm_slice(&rt, &snaps, "p1", "claude").is_allowed());
             rt.fleet
-                .with_projector(|p| p.activate_global_hold(1))
+                .with_projector(|p| p.activate_global_hold(1, HoldMode::Cancel))
                 .expect("hold");
             assert_eq!(
                 admit_pm_slice(&rt, &snaps, "p1", "claude"),
@@ -1045,5 +1053,103 @@ mod tests {
             .with_projector(|p| p.hold_gate().generation())
             .expect("second hold");
         assert!(second > first, "{second} must exceed {first}");
+    }
+
+    #[test]
+    fn stale_release_reading_never_lifts_a_newer_pause_hold() {
+        let rt = runtime(false);
+        rt.fleet.with_projector(|p| {
+            apply_estop_observation(p, true, 5);
+            assert_eq!(
+                p.hold_gate().mode(),
+                Some(HoldMode::Pause { estop_epoch: 5 })
+            );
+            apply_estop_observation(p, false, 4);
+            assert!(p.hold_gate().is_active(), "stale release must be ignored");
+            apply_estop_observation(p, false, 5);
+            assert!(
+                p.hold_gate().is_active(),
+                "same-epoch release must be ignored"
+            );
+            apply_estop_observation(p, false, 6);
+            assert!(
+                !p.hold_gate().is_active(),
+                "newer release lifts the pause hold"
+            );
+        });
+    }
+
+    #[test]
+    fn estop_release_keeps_a_cancel_hold_for_its_drain_verified_clear() {
+        let rt = runtime(false);
+        let snaps = vec![ProjectCapacitySnapshot::healthy("p1")];
+        rt.fleet.with_projector(|p| {
+            p.activate_global_hold(1, HoldMode::Cancel)
+                .expect("cancel hold");
+            apply_estop_observation(p, true, 3);
+            assert_eq!(p.hold_gate().mode(), Some(HoldMode::Cancel));
+            apply_estop_observation(p, false, 4);
+            assert_eq!(p.hold_gate().mode(), Some(HoldMode::Cancel));
+        });
+        assert_eq!(
+            admit_pm_slice(&rt, &snaps, "p1", "claude"),
+            AdmissionVerdict::Denied(GateDenyReason::GlobalHoldActive)
+        );
+    }
+
+    #[test]
+    fn stale_active_reading_never_re_activates_a_released_hold_and_cancel_clear_reapplies_live_estop()
+     {
+        let rt = runtime(false);
+        rt.fleet.with_projector(|p| {
+            apply_estop_observation(p, true, 5);
+            assert!(p.hold_gate().is_active());
+            apply_estop_observation(p, false, 6);
+            assert!(!p.hold_gate().is_active());
+            apply_estop_observation(p, true, 5);
+            assert!(
+                !p.hold_gate().is_active(),
+                "stale active=true reading after newer release must never re-activate hold"
+            );
+            apply_estop_observation(p, true, 6);
+            assert!(
+                !p.hold_gate().is_active(),
+                "same-epoch active=true after release at epoch 6 must be ignored"
+            );
+            apply_estop_observation(p, true, 7);
+            assert_eq!(
+                p.hold_gate().mode(),
+                Some(HoldMode::Pause { estop_epoch: 7 })
+            );
+        });
+
+        let cold_rt = runtime(false);
+        cold_rt.fleet.with_projector(|p| {
+            apply_estop_observation(p, false, 6);
+            apply_estop_observation(p, true, 5);
+            assert!(
+                !p.hold_gate().is_active(),
+                "stale active=true after cold release observation must be ignored"
+            );
+        });
+
+        let cancel_rt = runtime(false);
+        let now = Instant::now();
+        cancel_rt.fleet.with_projector(|p| {
+            p.register_project("p1", now);
+            p.activate_global_hold(1, HoldMode::Cancel)
+                .expect("cancel hold");
+            apply_estop_observation(p, true, 3);
+            assert_eq!(p.hold_gate().mode(), Some(HoldMode::Cancel));
+            p.mark_project_drained(1, "p1").expect("drain p1");
+            p.clear_global_hold(1).expect("clear cancel hold");
+            assert!(!p.hold_gate().is_active());
+            apply_estop_observation(p, true, 3);
+            assert_eq!(
+                p.hold_gate().mode(),
+                Some(HoldMode::Pause { estop_epoch: 3 }),
+                "unchanged active E-STOP must re-apply as Pause after Cancel hold clears"
+            );
+        });
     }
 }

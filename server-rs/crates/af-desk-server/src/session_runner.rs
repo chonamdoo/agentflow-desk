@@ -2775,7 +2775,6 @@ async fn drain_next_queued_turn(
     else {
         return;
     };
-    let turn_wake = state.take_queued_turn_wake(&turn_id);
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(db),
         state: Arc::clone(state),
@@ -2787,7 +2786,7 @@ async fn drain_next_queued_turn(
         prompt,
         attachments,
         is_queued_recovery: true,
-        turn_wake,
+        turn_wake: None,
     });
 }
 
@@ -6165,6 +6164,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 params.session.id
             );
         }
+        params.state.clear_queued_turn_wakes(&params.session.id);
         let (db, realtime) = (params.db, params.realtime);
         tokio::spawn(async move { sync_db_events_and_notify(&db, &realtime).await });
         return;
@@ -6176,12 +6176,16 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             .unwrap_or(false)
     {
         if let Ok(active_guard) = params.state.active_turns.lock()
-            && active_guard.contains_key(&params.session.id)
+            && let Some(active) = active_guard.get(&params.session.id)
         {
-            if let Some(wake) = params.turn_wake.take() {
-                params
-                    .state
-                    .park_queued_turn_wake(params.turn_id.clone(), wake);
+            if active.turn_id != params.turn_id
+                && let Some(wake) = params.turn_wake.take()
+            {
+                params.state.park_queued_turn_wake(
+                    &params.session.id,
+                    params.turn_id.clone(),
+                    wake,
+                );
             }
             return;
         }
@@ -6189,14 +6193,12 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             .db
             .next_queued_session_turn_with_attachments(&params.session.id)
         {
-            if params.turn_id != turn_id {
-                if let Some(wake) = params.turn_wake.take() {
-                    params
-                        .state
-                        .park_queued_turn_wake(params.turn_id.clone(), wake);
-                }
-                params.turn_wake = params.state.take_queued_turn_wake(&turn_id);
-            }
+            params.turn_wake = params.state.exchange_queued_turn_wake(
+                &params.session.id,
+                params.turn_id.clone(),
+                params.turn_wake.take(),
+                &turn_id,
+            );
             params.thread_id = thread_id;
             params.turn_id = turn_id;
             params.prompt = prompt;
@@ -6207,6 +6209,11 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             );
         }
         params.is_queued_recovery = true;
+    }
+    if params.is_queued_recovery && params.turn_wake.is_none() {
+        params.turn_wake = params
+            .state
+            .take_queued_turn_wake(&params.session.id, &params.turn_id);
     }
 
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
