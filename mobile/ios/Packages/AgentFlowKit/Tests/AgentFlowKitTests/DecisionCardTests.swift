@@ -545,4 +545,16 @@ final class DecisionCardTests: XCTestCase {
             [.text("앞\n```swift\nlet a = 1\n```\n중간\n```a2ui\n{}\n```"), .fence(1), .text("뒤")]
         )
     }
+
+    func testGenuiFenceCountsTowardFenceIndexCaseInsensitively() {
+        let text = "앞\n```GenUI\n{}\n```\n중간\n```a2ui\n{}\n```\n뒤"
+        XCTAssertEqual(
+            MarkdownBlockParser.splitting(text, replacingA2UiFences: [1]),
+            [.text("앞\n```GenUI\n{}\n```\n중간"), .fence(1), .text("뒤")]
+        )
+        XCTAssertEqual(
+            MarkdownBlockParser.splitting(text, replacingA2UiFences: [0]),
+            [.text("앞"), .fence(0), .text("중간\n```a2ui\n{}\n```\n뒤")]
+        )
+    }
 }

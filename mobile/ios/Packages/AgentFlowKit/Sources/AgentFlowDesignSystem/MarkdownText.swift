@@ -29,7 +29,7 @@ public enum InlineFenceSegment: Equatable, Sendable {
 public enum MarkdownBlockParser {
     public static let bulletMarker = "•"
 
-    public static let a2uiFenceLanguage = "a2ui"
+    public static let inlineBlockFenceLanguages: Set<String> = ["a2ui", "genui"]
 
     public static func splitting(_ text: String, replacingA2UiFences replaced: Set<Int>) -> [InlineFenceSegment] {
         let lines = normalizedLines(text)
@@ -54,7 +54,7 @@ public enum MarkdownBlockParser {
                 break
             }
             let language = trimmed.dropFirst(3).trimmingCharacters(in: .whitespaces).lowercased()
-            if language == a2uiFenceLanguage {
+            if inlineBlockFenceLanguages.contains(language) {
                 defer { fenceOrder += 1 }
                 if replaced.contains(fenceOrder) {
                     flush()
