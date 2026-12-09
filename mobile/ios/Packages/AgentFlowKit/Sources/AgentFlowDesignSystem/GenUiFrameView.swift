@@ -326,7 +326,7 @@ public struct GenUiFrameView: View {
                             onSelectChoice(chosen.id)
                         }
                     }
-                    .allowsHitTesting(!(isSubmitted || isSending || selectedOptionIds.isEmpty))
+                    .disabled(isSubmitted || isSending || selectedOptionIds.isEmpty)
                     .opacity(selectedOptionIds.isEmpty && !isSubmitted ? 0.5 : 1)
                     .accessibilityIdentifier("choice-submit")
                 }
