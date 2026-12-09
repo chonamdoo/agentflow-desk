@@ -1,6 +1,6 @@
 {
   "class": "conversation_ref_verification",
-  "rule": "design/SPEC/notes/decision-card-dc4-conversation-ref-regression-metrics.md §4.1-§4.4; CONTRACTS §26.8 item 11. corpus is listed oldest first; core DB tests seed it per scope and assert the stored card. Seeding: session rows are items kind=user_message whose input.origin is 'owner' unless the row has ownerMarker=false (host-written or legacy rows carry no marker; source only documents why); bot rows are bot_chat_messages with the row's conversationId and linkedApprovalId/linkedRunId; room rows are p4_room_messages with origin_class=row.role and taint=row.taint (default 0). Corpus row generators: {repeat:N,idPrefix,role,text:'... {i} ...'} expands to N rows ids <idPrefix>1..<idPrefix>N placed after the previous rows (newer); {id,role,textRepeat:{unit,count,prefix}} is one row whose text is prefix + unit*count. Window: newest first, at most 200 rows and 1 MiB of UTF-8 text in total; a row that would exceed the byte budget is not read and reading stops. Only rows passing the scope filter count toward the window. classBOff=true runs the case with AFDESK_B_OFF=1. expected.evidence is the surviving evidence of options[0].impact[0] (messageId always filled); expected.unverified are the host-moved entries in order; expected.recommendation null means the recommendation was removed. Clients assert only chip rendering of expected results.",
+  "rule": "design/SPEC/notes/decision-card-dc4-conversation-ref-regression-metrics.md §4.1-§4.4; CONTRACTS §26.8 item 11. corpus is listed oldest first; core DB tests seed it per scope and assert the stored card. Seeding: session rows are items kind=user_message whose input.origin is 'owner' unless the row has ownerMarker=false (host-written or legacy rows carry no marker; source only documents why); bot rows are bot_chat_messages with the row's conversationId and linkedApprovalId/linkedRunId; room rows are p4_room_messages with origin_class=row.role and taint=row.taint (default 0). Corpus row generators: {repeat:N,idPrefix,role,text:'... {i} ...'} expands to N rows ids <idPrefix>1..<idPrefix>N placed after the previous rows (newer); {id,role,textRepeat:{unit,count,prefix}} is one row whose text is prefix + unit*count. Window: newest first, at most 200 rows and 1 MiB of UTF-8 text in total; a row that would exceed the byte budget is not read and reading stops. Only rows passing the scope filter count toward the window. classBOff=true runs the case with AFDESK_B_OFF=1. expected.evidence is the surviving evidence of options[0].impact[0] (messageId always filled); expected.unverified are the host-moved entries in order; expected.recommendation null means the recommendation was removed. Clients assert only chip rendering of expected results. Scope flag purging=true means a history_purge row exists or the room/conversation is archived: the corpus is empty and every conversation_ref is quote_not_found. expected.chips lists the chip primary line for each surviving evidence item: the quote in curly quotes, truncated to the first 79 Unicode scalar values plus U+2026 when it has more than 80 scalar values. expected.metrics: claimsTotal counts claims after normalization and before grounding, claimsGrounded the claims that keep at least one evidence item, unverifiedCount the host-moved entries (claims and recommendation) before the 24-entry display cap, codes the host-moved entries keyed by their final code, evidenceDropped every dropped evidence item at any stage (claim and recommendation evidence), kinds the surviving evidence items of the final card (claim and recommendation evidence), recommendationState none|kept|removed. A claim that loses all evidence is moved with the code of the last item dropped in processing order (normalization before grounding).",
   "cases": [
     {
       "id": "session_found_without_id",
@@ -56,7 +56,21 @@
             "messageId": "u2",
             "quote": "무중단으로 해 주세요"
           }
-        ]
+        ],
+        "chips": [
+          "“무중단으로 해 주세요”"
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 1,
+          "unverifiedCount": 0,
+          "codes": {},
+          "evidenceDropped": 0,
+          "kinds": {
+            "conversation_ref": 1
+          },
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -114,7 +128,21 @@
             "messageId": "u1",
             "quote": "금요일 전에 끝내야"
           }
-        ]
+        ],
+        "chips": [
+          "“금요일 전에 끝내야”"
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 1,
+          "unverifiedCount": 0,
+          "codes": {},
+          "evidenceDropped": 0,
+          "kinds": {
+            "conversation_ref": 1
+          },
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -174,7 +202,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -234,7 +273,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -293,7 +343,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -353,7 +414,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -400,7 +472,21 @@
             "messageId": "u1",
             "quote": "200ms 이내여야"
           }
-        ]
+        ],
+        "chips": [
+          "“200ms 이내여야”"
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 1,
+          "unverifiedCount": 0,
+          "codes": {},
+          "evidenceDropped": 0,
+          "kinds": {
+            "conversation_ref": 1
+          },
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -449,7 +535,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -506,7 +603,21 @@
             "messageId": "u3",
             "quote": "테스트는 꼭 돌려 주세요"
           }
-        ]
+        ],
+        "chips": [
+          "“테스트는 꼭 돌려 주세요”"
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 1,
+          "unverifiedCount": 0,
+          "codes": {},
+          "evidenceDropped": 0,
+          "kinds": {
+            "conversation_ref": 1
+          },
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -555,7 +666,21 @@
             "messageId": "m1",
             "quote": "월 10만 원 이하"
           }
-        ]
+        ],
+        "chips": [
+          "“월 10만 원 이하”"
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 1,
+          "unverifiedCount": 0,
+          "codes": {},
+          "evidenceDropped": 0,
+          "kinds": {
+            "conversation_ref": 1
+          },
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -606,7 +731,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -658,7 +794,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -709,7 +856,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -757,7 +915,21 @@
             "messageId": "g1",
             "quote": "모바일 먼저 출시"
           }
-        ]
+        ],
+        "chips": [
+          "“모바일 먼저 출시”"
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 1,
+          "unverifiedCount": 0,
+          "codes": {},
+          "evidenceDropped": 0,
+          "kinds": {
+            "conversation_ref": 1
+          },
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -807,7 +979,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -866,7 +1049,18 @@
             "origin": "host",
             "code": "invalid_evidence"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "invalid_evidence": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -915,7 +1109,18 @@
             "origin": "host",
             "code": "invalid_evidence"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "invalid_evidence": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -974,7 +1179,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1025,7 +1241,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1076,7 +1303,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1127,7 +1365,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1178,7 +1427,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1232,7 +1492,21 @@
             "quote": "캐시는 쓰지 않는다",
             "messageId": "u2"
           }
-        ]
+        ],
+        "chips": [
+          "“캐시는 쓰지 않는다”"
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 1,
+          "unverifiedCount": 0,
+          "codes": {},
+          "evidenceDropped": 0,
+          "kinds": {
+            "conversation_ref": 1
+          },
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1284,7 +1558,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1335,7 +1620,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1387,7 +1683,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1437,7 +1744,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1487,7 +1805,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1537,7 +1866,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1591,7 +1931,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1647,7 +1998,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1702,7 +2064,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1755,7 +2128,21 @@
             "quote": "옛날에 말한 핵심 제약",
             "messageId": "old1"
           }
-        ]
+        ],
+        "chips": [
+          "“옛날에 말한 핵심 제약”"
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 1,
+          "unverifiedCount": 0,
+          "codes": {},
+          "evidenceDropped": 0,
+          "kinds": {
+            "conversation_ref": 1
+          },
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1814,7 +2201,18 @@
             "origin": "host",
             "code": "quote_not_found"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1865,7 +2263,21 @@
             "quote": "무중단으로 해 주세요",
             "messageId": "u1"
           }
-        ]
+        ],
+        "chips": [
+          "“무중단으로 해 주세요”"
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 1,
+          "unverifiedCount": 0,
+          "codes": {},
+          "evidenceDropped": 1,
+          "kinds": {
+            "conversation_ref": 1
+          },
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -1932,7 +2344,23 @@
             "origin": "host",
             "code": "invalid_evidence"
           }
-        ]
+        ],
+        "chips": [
+          "“무중단으로 해 주세요”"
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 1,
+          "unverifiedCount": 1,
+          "codes": {
+            "invalid_evidence": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {
+            "conversation_ref": 1
+          },
+          "recommendationState": "removed"
+        }
       }
     },
     {
@@ -1982,7 +2410,18 @@
             "origin": "host",
             "code": "invalid_evidence"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "invalid_evidence": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -2030,7 +2469,21 @@
             "quote": "무중단으로 해 주세요",
             "messageId": "u1"
           }
-        ]
+        ],
+        "chips": [
+          "“무중단으로 해 주세요”"
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 1,
+          "unverifiedCount": 0,
+          "codes": {},
+          "evidenceDropped": 0,
+          "kinds": {
+            "conversation_ref": 1
+          },
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -2079,7 +2532,18 @@
             "origin": "host",
             "code": "invalid_evidence"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "invalid_evidence": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -2128,7 +2592,18 @@
             "origin": "host",
             "code": "invalid_evidence"
           }
-        ]
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "invalid_evidence": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     },
     {
@@ -2178,7 +2653,640 @@
             "origin": "host",
             "code": "invalid_evidence"
           }
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "invalid_evidence": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
+      }
+    },
+    {
+      "id": "session_pm_delivered_message_excluded",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "작업자는 DB 마이그레이션을 먼저 끝내세요",
+          "ownerMarker": false,
+          "source": "pm_deliver_message"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "DB 마이그레이션을 먼저 끝내세요"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
         ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "quote_not_found"
+          }
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
+      }
+    },
+    {
+      "id": "explicit_id_to_unmarked_item_not_rescued",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "배포는 금요일 전에 끝내야 해요",
+          "ownerMarker": false,
+          "source": "legacy"
+        },
+        {
+          "id": "u2",
+          "role": "user",
+          "text": "롤백 계획도 같이 준비해 주세요"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "금요일 전에 끝내야 해요",
+                    "messageId": "u1"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "quote_not_found"
+          }
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
+      }
+    },
+    {
+      "id": "mixed_failure_reasons_last_dropped_code_wins",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "DB 마이그레이션은 무중단으로 해 주세요"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "네"
+                  },
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "한 번도 하지 않은 말입니다"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "quote_not_found"
+          }
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 2,
+          "kinds": {},
+          "recommendationState": "none"
+        }
+      }
+    },
+    {
+      "id": "quote_with_bom_invalid",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "가나다라마바 사용자 문장입니다"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "가나다﻿라마바"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "invalid_evidence"
+          }
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "invalid_evidence": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
+      }
+    },
+    {
+      "id": "quote_with_file_separator_control_invalid",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "가나다라마바 사용자 문장입니다"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "가나다\u001c라마바"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "invalid_evidence"
+          }
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "invalid_evidence": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
+      }
+    },
+    {
+      "id": "long_quote_chip_truncated",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "갇갎강개갣 갪갱갸갿걆 걍걔걛걢걩 거걷걾겅게 겓겚겡겨겯 겶경계갃갊 갑갘갟갦갭 갴갻걂걉걐 걗걞걥걬걳 걺겁겈겏겖 겝겤겫겲겹 곀곇갆갍갔 갛갢갩갰갷 갾걅걌걓걚 걡걨걯걶걽 겄겋겒겙겠 겧겮겵겼곃 갂갉감갗갞 갥갬갳갺걁 걈걏걖걝걤 걫걲걹검겇 겎겕겜겣겪 겱겸겿곆갅 갌갓갚갡갨 갯갶갽걄걋 "
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "갇갎강개갣 갪갱갸갿걆 걍걔걛걢걩 거걷걾겅게 겓겚겡겨겯 겶경계갃갊 갑갘갟갦갭 갴갻걂걉걐 걗걞걥걬걳 걺겁겈겏겖 겝겤겫겲겹 곀곇갆갍갔 갛갢갩갰갷 갾걅걌걓걚 걡걨걯걶걽 겄겋겒겙겠 겧겮겵겼"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "evidence": [
+          {
+            "kind": "conversation_ref",
+            "quote": "갇갎강개갣 갪갱갸갿걆 걍걔걛걢걩 거걷걾겅게 겓겚겡겨겯 겶경계갃갊 갑갘갟갦갭 갴갻걂걉걐 걗걞걥걬걳 걺겁겈겏겖 겝겤겫겲겹 곀곇갆갍갔 갛갢갩갰갷 갾걅걌걓걚 걡걨걯걶걽 겄겋겒겙겠 겧겮겵겼",
+            "messageId": "u1"
+          }
+        ],
+        "chips": [
+          "“갇갎강개갣 갪갱갸갿걆 걍걔걛걢걩 거걷걾겅게 겓겚겡겨겯 겶경계갃갊 갑갘갟갦갭 갴갻걂걉걐 걗걞걥걬걳 걺겁겈겏겖 겝겤겫겲겹 곀곇갆갍갔 갛갢갩갰갷 갾…”"
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 1,
+          "unverifiedCount": 0,
+          "codes": {},
+          "evidenceDropped": 0,
+          "kinds": {
+            "conversation_ref": 1
+          },
+          "recommendationState": "none"
+        }
+      }
+    },
+    {
+      "id": "quote_exactly_80_chip_not_truncated",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "갇갎강개갣 갪갱갸갿걆 걍걔걛걢걩 거걷걾겅게 겓겚겡겨겯 겶경계갃갊 갑갘갟갦갭 갴갻걂걉걐 걗걞걥걬걳 걺겁겈겏겖 겝겤겫겲겹 곀곇갆갍갔 갛갢갩갰갷 갾걅걌걓걚 걡걨걯걶걽 겄겋겒겙겠 겧겮겵겼곃 갂갉감갗갞 갥갬갳갺걁 걈걏걖걝걤 걫걲걹검겇 겎겕겜겣겪 겱겸겿곆갅 갌갓갚갡갨 갯갶갽걄걋 "
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "갇갎강개갣 갪갱갸갿걆 걍걔걛걢걩 거걷걾겅게 겓겚겡겨겯 겶경계갃갊 갑갘갟갦갭 갴갻걂걉걐 걗걞걥걬걳 걺겁겈겏겖 겝겤겫겲겹 곀곇갆갍갔 갛갢갩갰갷 갾걅"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "evidence": [
+          {
+            "kind": "conversation_ref",
+            "quote": "갇갎강개갣 갪갱갸갿걆 걍걔걛걢걩 거걷걾겅게 겓겚겡겨겯 겶경계갃갊 갑갘갟갦갭 갴갻걂걉걐 걗걞걥걬걳 걺겁겈겏겖 겝겤겫겲겹 곀곇갆갍갔 갛갢갩갰갷 갾걅",
+            "messageId": "u1"
+          }
+        ],
+        "chips": [
+          "“갇갎강개갣 갪갱갸갿걆 걍걔걛걢걩 거걷걾겅게 겓겚겡겨겯 겶경계갃갊 갑갘갟갦갭 갴갻걂걉걐 걗걞걥걬걳 걺겁겈겏겖 겝겤겫겲겹 곀곇갆갍갔 갛갢갩갰갷 갾걅”"
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 1,
+          "unverifiedCount": 0,
+          "codes": {},
+          "evidenceDropped": 0,
+          "kinds": {
+            "conversation_ref": 1
+          },
+          "recommendationState": "none"
+        }
+      }
+    },
+    {
+      "id": "astral_quote_81_chip_truncated",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "이모지 😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀 끝"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "evidence": [
+          {
+            "kind": "conversation_ref",
+            "quote": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+            "messageId": "u1"
+          }
+        ],
+        "chips": [
+          "“😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀…”"
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 1,
+          "unverifiedCount": 0,
+          "codes": {},
+          "evidenceDropped": 0,
+          "kinds": {
+            "conversation_ref": 1
+          },
+          "recommendationState": "none"
+        }
+      }
+    },
+    {
+      "id": "room_purge_pending_excluded",
+      "scope": {
+        "kind": "room",
+        "roomId": "r1",
+        "purging": true
+      },
+      "corpus": [
+        {
+          "id": "o1",
+          "role": "owner",
+          "text": "모바일 먼저 출시합니다",
+          "taint": 0
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "모바일 먼저 출시"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "quote_not_found"
+          }
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
+      }
+    },
+    {
+      "id": "bot_conversation_archived_excluded",
+      "scope": {
+        "kind": "bot",
+        "botId": "b1",
+        "conversationId": "c1",
+        "purging": true
+      },
+      "corpus": [
+        {
+          "id": "m1",
+          "role": "user",
+          "text": "예산은 월 5만원을 넘으면 안 돼요",
+          "conversationId": "c1"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "월 5만원을 넘으면 안 돼요"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "quote_not_found"
+          }
+        ],
+        "metrics": {
+          "claimsTotal": 1,
+          "claimsGrounded": 0,
+          "unverifiedCount": 1,
+          "codes": {
+            "quote_not_found": 1
+          },
+          "evidenceDropped": 1,
+          "kinds": {},
+          "recommendationState": "none"
+        }
       }
     }
   ]

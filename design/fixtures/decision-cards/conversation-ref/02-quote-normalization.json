@@ -1,6 +1,6 @@
 {
   "class": "conversation_ref_quote_normalization",
-  "rule": "§4.1 order: CRLF->LF, collapse each run of Unicode White_Space (Rust char::is_whitespace, includes U+0085 U+2028 U+2029) into one ASCII space, trim; then invalid (invalidReason control_or_invisible) if any char is Unicode Cc or in af_redact::unicode::is_bidi_or_invisible_control; then invalid (redaction_marker) if it contains '[REDACTED'; then invalid (secret) if af_redact inspect_chat_markdown_for_persistence is not Clean on the normalized text; then length counted in Unicode scalar values (not UTF-16 units, not grapheme clusters) must be 6..=200 (too_short / too_long). No case folding, no NFC/NFD. messageIdCases: trim; empty is absent; more than 64 scalar values or any control/bidi/invisible char is invalid; otherwise valid. Expected values were produced by a Rust program linked against server-rs/crates/af-redact; clients mirror the same order.",
+  "rule": "§4.1 order: CRLF->LF, collapse each run of Unicode White_Space (Rust char::is_whitespace, includes U+0085 U+2028 U+2029) into one ASCII space, trim; then invalid (invalidReason control_or_invisible) if any char is Unicode Cc or in af_redact::unicode::is_bidi_or_invisible_control; then invalid (redaction_marker) if it contains '[REDACTED'; then invalid (secret) if af_redact inspect_chat_markdown_for_persistence is not Clean on the normalized text; then length counted in Unicode scalar values (not UTF-16 units, not grapheme clusters) must be 6..=200 (too_short / too_long). No case folding, no NFC/NFD. messageIdCases: trim; empty is absent; more than 64 scalar values or any control/bidi/invisible char is invalid; otherwise valid. Expected values were produced by a Rust program linked against server-rs/crates/af-redact; clients mirror the same order. Server-only: this fixture and T-ref-norm exercise the host input rules (dc4-core-ref); clients and desk-protocol never apply them, they apply only the stored rules in 03-stored-evidence-chips.json. purge_tombstone_valid shows the purge tombstone text satisfies the 6-scalar minimum.",
   "cases": [
     {
       "id": "collapse_spaces_tabs_newlines",
@@ -200,6 +200,36 @@
         "invalidReason": "secret",
         "normalized": "Bearer test_only_credential",
         "valid": false
+      }
+    },
+    {
+      "id": "bom_rejected",
+      "input": "가나다﻿라마바",
+      "expected": {
+        "chars": 7,
+        "invalidReason": "control_or_invisible",
+        "normalized": "가나다﻿라마바",
+        "valid": false
+      }
+    },
+    {
+      "id": "file_separator_control_rejected",
+      "input": "가나다\u001c라마바",
+      "expected": {
+        "chars": 7,
+        "invalidReason": "control_or_invisible",
+        "normalized": "가나다\u001c라마바",
+        "valid": false
+      }
+    },
+    {
+      "id": "purge_tombstone_valid",
+      "input": "[삭제된 인용]",
+      "expected": {
+        "chars": 8,
+        "invalidReason": null,
+        "normalized": "[삭제된 인용]",
+        "valid": true
       }
     }
   ],

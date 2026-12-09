@@ -1,0 +1,182 @@
+{
+  "class": "stored-mode client rules for conversation_ref (gpui desk-protocol Stored, web isValidStoredEvidenceItem, android, ios)",
+  "rule": "design/SPEC/notes/decision-card-dc4-conversation-ref-regression-metrics.md §4.1 §4.5. Clients apply only the stored rules: kind conversation_ref is valid iff quote is a non-empty string after trimming; no length minimum or maximum, no secret or control check (the host already applied the input rules, and the purge tombstone is stored text). chip.primary is the quote in curly quotes, truncated to the first 79 Unicode scalar values plus U+2026 when the quote has more than 80 scalar values; chip.label is 대화. unverifiedLabels maps a host code to the suffix appended after the claim text: a space then the label; a code absent from the map gets no suffix.",
+  "cases": [
+    {
+      "id": "stored_plain",
+      "evidence": {
+        "kind": "conversation_ref",
+        "quote": "무중단으로 해 주세요",
+        "messageId": "u2"
+      },
+      "expected": {
+        "valid": true,
+        "chip": {
+          "label": "대화",
+          "primary": "“무중단으로 해 주세요”"
+        }
+      }
+    },
+    {
+      "id": "stored_without_message_id",
+      "evidence": {
+        "kind": "conversation_ref",
+        "quote": "무중단으로 해 주세요"
+      },
+      "expected": {
+        "valid": true,
+        "chip": {
+          "label": "대화",
+          "primary": "“무중단으로 해 주세요”"
+        }
+      }
+    },
+    {
+      "id": "stored_exactly_80",
+      "evidence": {
+        "kind": "conversation_ref",
+        "quote": "가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가"
+      },
+      "expected": {
+        "valid": true,
+        "chip": {
+          "label": "대화",
+          "primary": "“가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가”"
+        }
+      }
+    },
+    {
+      "id": "stored_81_truncated",
+      "evidence": {
+        "kind": "conversation_ref",
+        "quote": "가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가"
+      },
+      "expected": {
+        "valid": true,
+        "chip": {
+          "label": "대화",
+          "primary": "“가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가…”"
+        }
+      }
+    },
+    {
+      "id": "stored_astral_81_truncated",
+      "evidence": {
+        "kind": "conversation_ref",
+        "quote": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+      },
+      "expected": {
+        "valid": true,
+        "chip": {
+          "label": "대화",
+          "primary": "“😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀…”"
+        }
+      }
+    },
+    {
+      "id": "stored_tombstone",
+      "evidence": {
+        "kind": "conversation_ref",
+        "quote": "[삭제된 인용]",
+        "note": "purged"
+      },
+      "expected": {
+        "valid": true,
+        "chip": {
+          "label": "대화",
+          "primary": "“[삭제된 인용]”"
+        }
+      }
+    },
+    {
+      "id": "stored_short_quote_still_valid",
+      "evidence": {
+        "kind": "conversation_ref",
+        "quote": "네"
+      },
+      "expected": {
+        "valid": true,
+        "chip": {
+          "label": "대화",
+          "primary": "“네”"
+        }
+      }
+    },
+    {
+      "id": "stored_with_note",
+      "evidence": {
+        "kind": "conversation_ref",
+        "quote": "무중단으로 해 주세요",
+        "note": "소유자 제약"
+      },
+      "expected": {
+        "valid": true,
+        "chip": {
+          "label": "대화",
+          "primary": "“무중단으로 해 주세요”"
+        }
+      }
+    },
+    {
+      "id": "stored_empty_quote_invalid",
+      "evidence": {
+        "kind": "conversation_ref",
+        "quote": ""
+      },
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "id": "stored_whitespace_quote_invalid",
+      "evidence": {
+        "kind": "conversation_ref",
+        "quote": "   "
+      },
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "id": "stored_missing_quote_invalid",
+      "evidence": {
+        "kind": "conversation_ref"
+      },
+      "expected": {
+        "valid": false
+      }
+    }
+  ],
+  "unverifiedLabels": {
+    "invalid_evidence": "(근거 형식 오류)",
+    "file_not_found": "(파일 없음)",
+    "line_out_of_range": "(줄 범위 밖)",
+    "quote_not_found": "(대화에 없음)"
+  },
+  "unverifiedCases": [
+    {
+      "id": "unverified_quote_not_found",
+      "item": {
+        "text": "사용자 제약을 지킨다",
+        "code": "quote_not_found"
+      },
+      "expectedText": "사용자 제약을 지킨다 (대화에 없음)"
+    },
+    {
+      "id": "unverified_invalid_evidence",
+      "item": {
+        "text": "사용자 제약을 지킨다",
+        "code": "invalid_evidence"
+      },
+      "expectedText": "사용자 제약을 지킨다 (근거 형식 오류)"
+    },
+    {
+      "id": "unverified_unknown_code",
+      "item": {
+        "text": "사용자 제약을 지킨다",
+        "code": "some_future_code"
+      },
+      "expectedText": "사용자 제약을 지킨다"
+    }
+  ]
+}

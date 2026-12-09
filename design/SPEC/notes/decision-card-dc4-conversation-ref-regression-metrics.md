@@ -1,19 +1,19 @@
 # 결정 카드: 회귀 시나리오 세트·대화 맥락 근거 `conversation_ref`·선택 지표·부정형 지침 개선 (`dc4`)
 
-- 작성: 2026-12-09, 1라운드 리뷰 반영판. 이슈 #618, PR #627. 설계 변경 절차(`IMPLEMENTER-GUIDE.md` §8). 선행 설계: [`evidence-decision-cards.md`](evidence-decision-cards.md)(`dc1`·`dc2`), [`decision-card-core-grounding-a2ui.md`](decision-card-core-grounding-a2ui.md)(`dc3`). `dc3`는 `origin/main` `7ce12ef4c`에 병합돼 있고 이 문서의 관측은 그 커밋 기준이다.
+- 작성: 2026-12-09, 2라운드 리뷰 반영판. 이슈 #618, PR #627. 설계 변경 절차(`IMPLEMENTER-GUIDE.md` §8). 선행 설계: [`evidence-decision-cards.md`](evidence-decision-cards.md)(`dc1`·`dc2`), [`decision-card-core-grounding-a2ui.md`](decision-card-core-grounding-a2ui.md)(`dc3`). `dc3`는 `origin/main` `7ce12ef4c`에 병합돼 있고 이 문서의 관측은 그 커밋 기준이다.
 - 사람 결정: 소유자가 #618의 네 항목과 진행 순서 2 → 1 → 3 → 4를 승인했다(2026-12-09). 소유자가 §9의 세 결정을 확정했다(2026-12-09): `messageId` 선택(D2), 고정 안내 문구 변경, 기준선 대기 없는 지침 변경(G-a). 이 PR이 `CONTRACTS.md` §26.8(2·5·11·12항)과 공용 픽스처를 함께 바꾼다.
 - 모델: 중단 절차·관문 상태 기계와 무관한 저장·검증·렌더 경로 변경이라 `design/model/`로 나타낼 수 없다(`dc3` 문서 머리말과 같은 사유). 재현은 §3의 여정 명령과 §7의 시험 표로 대신한다.
 - 표기: 확인한 `파일:라인`만 사실로 쓴다. 확인하지 못한 것은 `[미확인]`, 확인한 사실에서 이끌어 낸 판단은 `[판단]`, 계산한 값은 `[계산값]`이다.
-- 1라운드 리뷰(Opus·Neon) 지적을 모두 반영했다. 반영 내역은 PR 본문의 finding → 변경 표에 있다.
+- 1·2라운드 리뷰(Opus·Neon) 지적을 모두 반영했다. 반영 내역은 PR 본문의 finding → 변경 표에 있다. 2라운드에서 정한 것: 모든 패키지 PR은 병합 뒤에도 워크스페이스가 컴파일돼야 한다(§8 불변식), 세션 `TurnOrigin` 호출자는 전부 열거했다(§4.3.1), 클라이언트는 저장 규칙만 적용한다(§4.1·§4.5), 퍼지 경합을 읽기 제외와 완료 시 재적용으로 닫았다(§4.6), 지표 계약을 단위까지 고정했다(§5.1).
 
 ## 0. 요약
 
 1. 회귀 시나리오는 기존 여정 러너(`af-journey-runner`)의 가짜 프로바이더 대본(`fakeScript`)으로 만든다. 파일 3개(`r01` 선택지가 아닌 답변, `r02` 근거 실재, `r03` 대화 인용)로 나누고, `dc3`가 병합돼 있으므로 `r01`·`r02`는 현재 `main`에서 통과해야 하고 수락 증거는 변이 증명이다. 핵심 단언 "선택지가 아닌 답변에는 카드가 생기지 않는다"는 세션·룸 경로에서 서버 상태로, 1:1 봇 경로에서는 GPUI 실서버 렌더 시험으로 확인한다(§3).
 2. `conversation_ref`는 `{ kind, messageId?, quote, note? }`다. 현재 어떤 경로도 에이전트에게 메시지 id를 보여 주지 않으므로(§1 관측 4) 소유자 결정 D2에 따라 `messageId`는 선택이고, 호스트가 같은 대화의 사용자 메시지에서 `quote`를 찾아 찾은 id를 채운다. 명시한 id는 그 메시지에서만 대조한다(§4).
-3. 대조 원문은 **사람이 직접 입력한 메시지**뿐이다: 세션은 소유자 입력 경로에서만 `input.origin = "owner"` 표시를 찍은 `user_message`(표시가 없는 레거시·파생 브리프·재시도·자동화 항목은 제외), 1:1 봇은 `role = 'user'`이며 승인·코딩 연결이 없는 행, 룸은 `origin_class = 'owner'`·`taint = 0` 행이다(§4.3).
+3. 대조 원문은 **사람이 직접 입력한 메시지**뿐이다: 세션은 소유자 입력 경로에서만 `input.origin = "owner"` 표시를 찍은 `user_message`(표시가 없는 레거시·파생 브리프·재시도·자동화·PM이 보낸 메시지 항목은 제외), 1:1 봇은 `role = 'user'`이며 승인·코딩 연결이 없는 행, 룸은 `origin_class = 'owner'`·`taint = 0` 행이다(§4.3).
 4. 호스트 처리 순서는 정규화 → `file_line` 실재 → `conversation_ref` 대조 → 마스킹이다. 세션 경로는 현재 마스킹이 정규화보다 앞서 있어 이를 뒤로 옮긴다(§4.4). 호출 지점은 네 곳이다: 세션 인라인, 1:1 봇 GenUI, 룸 태그, 룸 MCP.
-5. 클라이언트가 직접 파싱하는 비호스트 블록(GPUI 봇·룸 대화의 인라인 `a2ui`)은 `conversation_ref`를 호스트 검증 없이 보이지 않게 하고 새 안내 문구를 붙이지 않는다(§4.5).
-6. 선택 지표는 새 테이블 `decision_card_metrics`에 카드당 한 행, 개수와 닫힌 코드 키만 저장한다. 기록·선택 추정은 모두 `af-desk-server`(Class B)에서 하고 `af-desk-db`는 일반 삽입·갱신 함수만 제공한다. 카드 키는 해시이며 가명이지 비연결이 아니다(§5).
+5. 클라이언트는 호스트가 저장한 근거에 저장 규칙(종류와 비지 않은 `quote`)만 적용하고 입력 규칙(7단계)은 서버만 쓴다. 클라이언트가 직접 파싱하는 비호스트 블록(GPUI 봇·룸 대화의 인라인 `a2ui`)은 `conversation_ref`를 호스트 검증 없이 보이지 않게 하고 새 안내 문구를 붙이지 않는다(§4.5).
+6. 선택 지표는 새 테이블 `decision_card_metrics`에 카드당 한 행, 개수와 닫힌 코드 키만 저장한다. 기록 대상은 세션·봇의 `choice_list`·`form` 블록과 룸의 모든 `action_proposal` 카드다. 기록·선택 추정은 모두 `af-desk-server`(Class B)에서 하고 `af-desk-db`는 일반 삽입·갱신 함수만 제공한다. 카드 키는 해시이며 가명이지 비연결이 아니다(§5).
 7. 부정형 지침 세 문장은 대안 지시로 바꾼다. `r01`~`r03` 통과 뒤 바로 바꾼다(G-a)(§6).
 
 ## 1. 관측 (`origin/main` `7ce12ef4c`)
@@ -26,9 +26,9 @@
 | 4 | 에이전트가 보는 대화 기록에 메시지 id가 없다. 룸은 `[화자]: 본문`, 세션은 `User: 본문`/`Assistant: 본문`만 싣는다 | `room_runner.rs:1281`, `session_runner.rs:868-897` |
 | 5 | 룸 대화 기록은 에이전트에게 가기 전에 마스킹(`RedactedText::redact`)과 화자 위조 줄 무력화(`neutralize_room_prompt_text`)를 거친다 | `room_runner.rs:1276-1281`, `:1137-1150` |
 | 6 | 세션 사용자 메시지는 `items` 행(`kind = 'user_message'`)이며 JSON은 `id`(uuid)·`input.text`·`input.attachments`다. 이 한 곳(`append_session_turn_guarded`)이 모든 `user_message`를 만들고 호출자가 보낸 `from` 같은 부가 필드는 버린다 | `af-desk-db/src/write_sessions.rs:1988-1996`, `:2264-2297`, `routes_batch3/derived_sessions.rs:1143-1147` |
-| 7 | 사람이 쓰지 않은 `user_message`가 같은 경로로 저장된다: 파생 세션 브리프(원본 세션의 마지막 답변 4,000자 포함), 한도 재시도 프롬프트, 자동화 프롬프트(`Trigger context: {json}`), PM 스웜 깨우기 | `derived_sessions.rs:735`, `:1143-1147`, `session_runner.rs:8300-8308`, `automation_engine.rs:1038`, `:1222`, `routes_batch3/sessions_inbox_orch.rs:664`(`deliver_wake`) |
-| 8 | 소유자 HTTP 입력 지점은 `POST /api/sessions/:id/{messages,steer,respond}`(`sessions_inbox_orch.rs:1434`)와 세션 생성 첫 턴(`:1071`)이다. 같은 디스패처를 쓰는 비소유자 지점은 한도 전환 재시도(`:1868`)와 PM 깨우기(`:696`)이고, 명시 대기열(`queued_messages`)은 `POST /api/sessions/:id/queue`(`handle_queue`, `sessions_inbox_orch.rs:2056-2099`)만 `enqueue_session_message`로 채우고(서버 쪽 다른 호출자 없음) 대기열을 소비하는 경로는 즉시 전송(`:2195`)뿐이라 대기열 항목은 모두 소유자 HTTP 요청이 만든다 | `sessions_inbox_orch.rs:262`, `:327`, `:357-404`, `:696`, `:1071`, `:1434`, `:1868`, `:2195` |
-| 9 | `list_items`는 세션의 모든 항목을 상한 없이 읽는다. `items(session_id, thread_id, kind)`와 `items(session_id, thread_id, position)` 인덱스가 있고 `position`은 세션 전체에서 증가한다 | `af-desk-db/src/read.rs:748-750`, `:2418-2429`, `migrations/20261122234537_snapshot_pagination_indexes/migration.sql:2`, `write_sessions.rs:2252-2257` |
+| 7 | 사람이 쓰지 않은 `user_message`가 같은 경로로 저장된다: 파생 세션 브리프(원본 세션의 마지막 답변 4,000자 포함, `POST /api/sessions/:id/handoff`·`review`), 한도 재시도 프롬프트, 자동화 프롬프트(`Trigger context: {json}`), PM 스웜 깨우기, 그리고 PM 에이전트 도구 `deliver_message`가 에이전트가 쓴 문장을 다른 세션에 `messages` 턴으로 넣는 `deliver_user_message_to_session`(함수 이름에 `user`가 있지만 에이전트 글이다) | `derived_sessions.rs:735`, `:1143-1147`, `:1939-1940`, `session_runner.rs:8300-8308`, `automation_engine.rs:1038`, `:1222`, `routes_batch3/sessions_inbox_orch.rs:292-340`, `orchestration/pm_runtime.rs:586-606` |
+| 8 | 운영 코드에서 세션 턴을 추가하는 호출자 전체는 §4.3.1 표에 열거했다. 소유자 HTTP 입력은 `POST /api/sessions/:id/{messages,steer,respond}`(`sessions_inbox_orch.rs:1434`), 세션 생성 첫 턴(`:1071`), 사이드챗 첫 질문(`:1998`), 대기열 즉시 전송(`:2195`)이고, 명시 대기열(`queued_messages`)은 `POST /api/sessions/:id/queue`(`handle_queue`, `:2056-2099`)만 `enqueue_session_message`로 채우며(서버 쪽 다른 호출자 없음) 소비 경로가 즉시 전송뿐이라 대기열 항목은 모두 소유자 HTTP 요청이 만든다. 역할 깨우기 포트는 두 구현이 있다: HTTP 깨우기 엔드포인트(`:2379`, `:2475`)가 쓰는 `RouteRoleWakePort`(`:617-626`)와 플릿 전이 알림이 쓰는 `EnvRoleWakePort`(`:664-710`, `fleet_runtime.rs:474-480`의 `TransitionNotice`) | `sessions_inbox_orch.rs:158-190`, `:262`, `:327`, `:357-404`, `:617-710`, `:1071`, `:1434`, `:1868`, `:1998`, `:2056-2099`, `:2195`, `:2379`, `:2475` |
+| 9 | `list_items`는 세션의 모든 항목을 상한 없이 읽는다. `items(session_id, thread_id, kind)`와 `items(session_id, thread_id, position)` 인덱스가 있고 `position`은 세션 전체에서 증가한다 | `af-desk-db/src/read.rs:748-750`, `:2418-2429`, `migrations/20261122234537_snapshot_pagination_indexes/migration.sql:2`, `write_sessions.rs:2264-2268` |
 | 10 | `bot_chat_messages`는 `message_id`·`conversation_id`·`bot_id`·`seq`·`role`(`user`/`assistant`/`system`/`tool`)·`content`·`linked_run_id`·`linked_approval_id` 등을 가지고 1:1 봇 문맥은 `bot_id`+`conversation_id`로 `seq` 순 조회한다 | `af-desk-db/migrations/20261126163809_bot_conversations_and_pending_actions/migration.sql:1-19`, `af-desk-db/src/bot_turn_context.rs:719-741` |
 | 11 | 룸 메시지는 `msg_id`·`room_id`·`origin_class`·`author_ref`·`taint`·`body_text`·`seq_order`를 가진다. `owner`·`bot`·`system`은 taint 0이고 그 밖의 출처는 taint 1이며, 오염된 체인 안의 `owner` 메시지는 taint 1로 저장될 수 있다 | `migrations/20261124185815_p4_p45_bot_platform/migration.sql:391-404`, `af-desk-db/src/rooms.rs:415-427`, `:1066-1111` |
 | 12 | 룸 메시지 `POST`의 응답은 `message` 객체에 메시지를 싣고, 요청 본문 `originClass`(`owner`/`bot`/`guest`/`external`/`system`)로 출처를 정한다 | `af-desk-db/src/rooms.rs:3413`, `:3069-3100` |
@@ -91,7 +91,7 @@
 
 | 파일 | 선행 | `7ce12ef4c` 기준 | 수락 증거 |
 |---|---|---|---|
-| `tests/journeys/regression/r01-decision-card-negatives.journey.json` | 없음(`dc3` 병합됨) | 통과 | 통과 출력 + 변이 증명(R1-10 양성 대조군이 있어 "항상 통과" 상태가 아님을 보인다) |
+| `tests/journeys/regression/r01-decision-card-negatives.journey.json` | 없음(`dc3` 병합됨) | 통과 | 통과 출력 + 변이 증명(R1-08·R1-09 양성 대조군이 있어 "항상 통과" 상태가 아님을 보인다) |
 | `tests/journeys/regression/r02-decision-card-grounding.journey.json` | 없음(`dc3` 병합됨) | 통과 | 통과 출력 + 변이 증명 |
 | `tests/journeys/regression/r03-decision-card-conversation-ref.journey.json` | `dc4-core-ref` | 실패(근거 종류 없음, `quote_not_found` 코드 없음) | 구현 전 실패 출력 + 구현 후 통과 출력 + 변이 증명 |
 
@@ -148,9 +148,9 @@
 | R3-07 대소문자 차이 | `quote`에서 영문 한 글자의 대소문자만 바꿈 | `quote_not_found` |
 | R3-08 짧은 인용 | `quote`: `네` | `invalid_evidence` |
 | R3-09 비밀 인용 | 첫 턴에 `헤더는 Bearer test_only_credential 로 보내요`를 넣고 그 문자열을 `quote`에 포함(`sk-ant-…` 형태 리터럴은 커밋하지 않는다: 푸시 보호가 걸릴 수 있다, `01-quote-verification.json`의 `quote_with_secret`과 같은 값) | `unverified[0].code = invalid_evidence`, `expectJsonNotContains`를 어시스턴트 항목의 `genuiBlocks` 포인터에 건다(`["Bearer test_only_credential"]`). 응답 전체에는 걸지 않는다 |
-| R3-10 파생 브리프·재시도 제외 | `POST /api/sessions/:id/derive` 계열로 만든 파생 세션(또는 한도 재시도) 첫 사용자 항목의 문장을 인용. 파생 세션 생성 경로는 구현 시 `derived_sessions.rs`의 엔드포인트를 확인한다 `[미확인: 엔드포인트 이름]` | `quote_not_found`. 같은 항목에 `input.origin`이 없음을 `expectJsonAbsent`로 확인 |
-| R3-11 룸 태그 | 룸 `POST …/messages`로 사용자 메시지 `R3_ROOM_GOAL …`을 보낸 뒤 다음 메시지로 `<action_proposal>`에 `quote`만 담은 인용 | `/ownerCards/0/evidenceJson`에 `conversation_ref`와 채워진 `messageId`. 사용자 메시지 id는 `POST` 응답의 `/message/messageId`(`rooms.rs:3413`)로 `save`한다 |
-| R3-12 룸 MCP | 같은 룸에서 대본의 `mcpCalls`로 `propose_next_actions`에 인용을 실음 | R3-11과 같은 단언. 룸 MCP 경로가 대화 대조를 건너뛰지 않음(§4.4 `grounded` 순서) |
+| R3-10 파생 브리프 제외 | `POST /api/sessions/:id/handoff`(`derived_sessions.rs:1939`)로 만든 파생 세션의 첫 사용자 항목 문장을 인용. 가짜 프로바이더가 파생 세션 생성을 지원하는지는 구현 시 `r03` 작성자가 먼저 실행해 확인한다 `[미확인]` | `quote_not_found`. 같은 항목에 `input.origin`이 없음을 `expectJsonAbsent`로 확인 |
+| R3-11 룸 태그 | 룸 `POST …/messages`로 사용자 메시지 `R3_ROOM_GOAL …`을 보낸 뒤 다음 메시지로 `<action_proposal>`의 옵션 주장에 `quote`만 담은 인용 | 옵션 주장의 근거는 카드 행의 `optionsJson`에 저장되므로 `/ownerCards/0/optionsJson`에 `conversation_ref`와 채워진 `messageId`가 든다(`evidenceJson`은 카드 단위 추천·`unverified`만 가진다, `rooms.rs:756-757`). 사용자 메시지 id는 `POST` 응답의 `/message/messageId`(`rooms.rs:3413`)로 `save`한다. 위조 인용의 `quote_not_found`는 `/ownerCards/0/evidenceJson`에서 단언한다 |
+| R3-12 룸 MCP | 같은 룸에서 대본의 `mcpCalls`로 `propose_next_actions`에 인용을 실음 | R3-11과 같은 위치(`optionsJson` 정상, `evidenceJson` 위조)에서 단언. 룸 MCP 경로가 대화 대조를 건너뛰지 않음(§4.4 `grounded` 순서) |
 | R3-13 룸 게스트 제외 | `POST …/messages` 본문에 `originClass: "guest"`(`rooms.rs:3069-3100`)로 심은 메시지의 문장을 인용 | `quote_not_found` |
 | R3-14 1:1 봇 | 봇 대화 첫 턴 후 `POST /api/bots/<봇>/genui` 본문에 `conversationId`와 `conversation_ref`(`quote`) | 응답 `/content/options/0/pros/0/evidence/0/messageId`가 채워짐. `conversationId`를 생략한 같은 본문은 `quote_not_found`(§4.4) |
 
@@ -175,7 +175,7 @@
 | `note` | string | 선택(기존 `note` 규칙) | 같음 |
 
 - `EvidenceItem` 표(`evidence-decision-cards.md` §2.1)의 빈 칸 규칙을 따른다: 이 종류에서 쓰지 않는 필드는 호스트가 제거한다.
-- 입력 허용 키(`decision_evidence.rs:48-51`)에 `messageId`·`quote`를 더한다(11개 → 13개). MCP 도구의 근거 스키마(`evidence_item_schema`, `decision_evidence.rs:277`)도 `additionalProperties: false`라서 두 키와 종류 목록에 `conversation_ref`를 더한다. 입력 검증(`:505-633`)과 저장 모드 검증(`:635-685`)에 분기를 더하고, 저장 모드는 `quote`가 비어 있지 않으면 유효하다(길이·내용 규칙은 입력 단계 몫).
+- 입력 허용 키(`decision_evidence.rs:48-51`)에 `messageId`·`quote`를 더한다(11개 → 13개). MCP 도구의 근거 스키마(`evidence_item_schema`, `decision_evidence.rs:277`)도 `additionalProperties: false`라서 두 키와 종류 목록에 `conversation_ref`를 더한다. 입력 검증(`:505-633`)에 분기를 더한다. 저장 모드 검증(`:635-685`)과 네 클라이언트의 저장 검증은 **저장 규칙만** 가진다: 종류가 `conversation_ref`이고 `quote`가 trim 뒤 비어 있지 않은 문자열이면 유효하다. 길이 범위·제어 문자·비밀 검사는 입력 규칙이라 서버(`dc4-core-ref`)만 적용한다(퍼지 묘비 `[삭제된 인용]`이 저장 텍스트로 남기 때문이고, `af-redact`는 클라이언트에 없다 `desk-protocol/Cargo.toml`).
 - `quote` 형식 규칙은 이 순서로 적용한다. 순서가 달라지면 구현 다섯 곳(코어·`desk-protocol`·웹·Android·iOS)의 결과가 갈라진다.
   1. `\r\n` → `\n`.
   2. Unicode `White_Space`(Rust `char::is_whitespace`) 연속을 ASCII 공백 하나로 접는다. U+0085·U+2028·U+2029는 여기서 공백으로 접힌다.
@@ -186,7 +186,7 @@
   7. 길이를 유니코드 스칼라 값 개수로 센다(UTF-16 코드 단위도 그래핌도 아님). 6 미만·200 초과면 `invalid_evidence`. 절삭하지 않는다. 절삭하면 다른 문장을 인용하게 된다.
 - `messageId`: 앞뒤 공백을 자른다. 비었으면 **생략으로 취급**한다. 스칼라 64개 초과이거나 제어·bidi·숨김 문자가 있으면 `invalid_evidence`.
 - 이 규칙은 순수 정규화(IO 없음)에 속한다(Class A). `kind = conversation_ref` 자체의 수용도 Class A이고, 대화 원문 대조(§4.3)만 Class B다.
-- 공용 픽스처 `design/fixtures/decision-cards/conversation-ref/02-quote-normalization.json`이 이 순서의 기대값을 가진다(아스트랄 문자 200/201개, NFD 한글, U+0085·U+2028·U+2029, ZWSP, RLO, BEL, NUL, 마스킹 표시, 비밀, `messageId` 8종). 기대값은 `af-redact`에 연결한 Rust 프로그램의 출력으로 만들었다.
+- 공용 픽스처: `02-quote-normalization.json`(입력 규칙, **서버 전용**: 아스트랄 문자 200/201개, NFD 한글, U+0085·U+2028·U+2029, ZWSP, RLO, BEL, NUL, U+FEFF, U+001C, 마스킹 표시, 비밀, 묘비 텍스트와 `messageId` 8종)과 `03-stored-evidence-chips.json`(저장 규칙·칩 문자열·코드별 접미사, **클라이언트 전용**)이다. `02`의 기대값은 `af-redact`에 연결한 Rust 프로그램의 출력으로 만들었다. 퍼지 묘비는 `"[삭제된 인용]"`(8 스칼라 값)이라 `02`의 6자 최소도 통과한다.
 
 ### 4.2 결정: `messageId`를 필수로 둘 것인가
 
@@ -215,27 +215,49 @@
 
 - 룸에서 `taint = 0`만으로는 부족하다: `bot`·`system`도 taint 0이다. 반대로 오염된 체인 안의 `owner` 메시지는 taint 1이다(관측 11). 그래서 `origin_class = 'owner'`와 `taint = 0`을 둘 다 요구한다.
 - 승인·코딩 연결 봇 메시지를 제외하는 이유는 승인 답과 코딩 상태의 사본을 다른 곳에 두지 않는다는 규칙(관측 14)을 근거 인용이 우회하지 않게 하기 위함이다.
+- **퍼지 중인 범위 제외**: 룸은 `p4_rooms.state = 'ARCHIVED'`이거나 `history_purge`에 `(kind='room', owner_id)` 행이 있으면, 1:1 봇 대화는 `bot_conversations.archived_at`이 있거나 `history_purge`에 `(kind='bot_conversation', owner_id)` 행이 있으면 말뭉치를 비우고 모든 `conversation_ref`를 `quote_not_found`로 닫는다. 퍼지는 큐에 넣는 즉시 보관 처리하지만 메시지는 60초 주기·배치 50행으로 지워지므로(`storage_maintenance.rs:10`, `storage_maintenance_task.rs:17`) 그 사이 원문이 남아 있다. 1:1 봇 GenUI `POST`와 진행 중이던 룸 턴은 보관 여부를 보지 않고 카드를 저장하므로(`bot_genui_skills.rs:107-158`에 `archived` 확인 없음) 읽기 쪽에서 막아야 묘비 처리 뒤에 원문이 다시 들어오지 않는다. 세션은 퍼지 종류가 없다.
 - 대기열에 들어 있어 에이전트가 아직 보지 못한 소유자 메시지도 `user_message` 행이므로(`write_sessions.rs:2264-2297`이 `should_queue`와 무관하게 삽입) 대조 범위에 들어간다. 사람이 쓴 문장이라 인용해도 위조가 아니다 `[판단]`.
 - **범위 상한**: 최신순으로 최대 `MAX_CONVERSATION_SCAN_MESSAGES` = 200건, 원문 UTF-8 합계 `MAX_CONVERSATION_SCAN_BYTES` = 1 MiB. 한 건이 남은 바이트 예산을 넘으면 그 건을 읽지 않고 거기서 멈춘다(그 건이 첫 건이어도 마찬가지). 범위 밖 메시지는 명시 id가 있어도 `quote_not_found`다. 상수는 `decision_grounding_scalars.rs:9`의 `MAX_GENUI_BLOCKS_PER_ITEM` 옆 패턴으로 둔다 `[판단]`.
 - **정규화·일치**: `quote`는 §4.1의 7단계 결과를 쓰고, 메시지 원문에는 1~3단계(개행 통일·공백 접기·trim)만 적용한 뒤 대소문자를 구분하는 부분 문자열 일치로 본다. 두 메시지에 걸친 인용은 일치하지 않는다(메시지를 잇지 않는다). 유니코드 정규화 형태(NFC/NFD)는 맞추지 않는다: 잠금 파일에 정규화 패키지가 없고(관측 27) 추가하려면 매니페스트를 바꿔야 한다. 한글 입력이 NFD로 저장되는 경로가 있으면 같은 글자가 불일치로 판정되지만 `quote_not_found`로 닫히는 방향이다. 4개 클라이언트가 보내는 한글 정규화 형태는 `[미확인]`이다(클라이언트 입력 방식에 달려 있고 이번 범위에서 코드로 확인하지 못했다).
-- **비용**: 한 턴에서 확인하는 서로 다른 `(messageId, quote)` 쌍을 `MAX_CONVERSATION_REF_CHECKS_PER_TURN` = 64개로 묶고 같은 쌍은 한 번만 확인한다. 초과 쌍은 `quote_not_found`로 닫는다(검사하지 못한 인용을 근거로 남기지 않는다). 말뭉치 메시지는 턴당 한 번만 읽고 한 번만 정규화한다. 최악 입력은 카드당 근거 111개(`evidence-decision-cards.md` §5 계산값) × 말뭉치 1 MiB × 블록 8개(`MAX_GENUI_BLOCKS_PER_ITEM`, `decision_grounding_scalars.rs:9`)로 중복 제거 전 약 888 MiB `[계산값]`이고, 확인 쌍 64개 상한 뒤 턴당 최대 64 MiB 부분 문자열 탐색 `[계산값]`이다. 소요 시간은 측정하지 않았다 `[미확인]`. `T-ref-limits`가 이 최악 입력(64개 서로 다른 쌍 × 1 MiB 말뭉치)을 실행해 통과함을 확인한다.
+- **비용**: 한 판정기 호출(세션은 어시스턴트 항목 하나의 블록 전부, 봇은 `POST` 하나, 룸은 제안 하나)에서 확인하는 서로 다른 `(messageId, quote)` 쌍을 `MAX_CONVERSATION_REF_CHECKS_PER_CALL` = 64개로 묶고 같은 쌍은 한 번만 확인한다. 초과 쌍은 `quote_not_found`로 닫는다(검사하지 못한 인용을 근거로 남기지 않는다). 말뭉치 메시지는 판정기 호출당 한 번만 읽고 한 번만 정규화한다(호출이 여러 번이면 말뭉치도 호출마다 새로 읽는다). 최악 입력은 카드당 근거 111개(`evidence-decision-cards.md` §5 계산값) × 말뭉치 1 MiB × 블록 8개(`MAX_GENUI_BLOCKS_PER_ITEM`, `decision_grounding_scalars.rs:9`)로 중복 제거 전 약 888 MiB `[계산값]`이고, 확인 쌍 64개 상한 뒤 호출당 최대 64 MiB 부분 문자열 탐색 `[계산값]`이다. 소요 시간은 측정하지 않았다 `[미확인]`. `T-ref-limits`가 이 최악 입력(한 호출에 64개 서로 다른 쌍 × 1 MiB 말뭉치)을 실행해 통과함을 확인한다.
 
 #### 4.3.1 세션 소유자 표시 `input.origin`
 
-세션 말뭉치가 사람이 쓴 입력만 담도록 소유자 입력 경로에서만 표시를 찍는다. 관측 7처럼 파생 브리프는 이전 에이전트의 답변을 담고 있어 표시 없이는 에이전트 글이 사용자 발언으로 인용된다.
+세션 말뭉치가 사람이 쓴 입력만 담도록 소유자 입력 경로에서만 표시를 찍는다. 관측 7처럼 파생 브리프는 이전 에이전트의 답변을 담고 있고 PM 도구는 에이전트 문장을 다른 세션에 넣으므로 표시 없이는 에이전트 글이 사용자 발언으로 인용된다.
 
 | | M-a: 소유자 경로에서만 `input.origin = "owner"` 표시 (**채택**) | M-b: 텍스트 모양으로 제외(`Its last reply:`·`Trigger context:` 등) | M-c: 소유자 메시지 id 별도 테이블 |
 |---|---|---|---|
-| 영향 범위 | `append_session_turn_guarded` 인자 1개, 소유자 지점 2곳, 새 읽기 함수 | 말뭉치 필터 | 새 테이블·마이그레이션, 삽입마다 쓰기 |
-| 장점 | 기본이 거절(fail-closed)이다. 새 호스트 경로가 생겨도 표시 없이는 인용되지 않는다. 항목 JSON 안에 있어 세션 삭제와 함께 지워진다 | 변경 없음 | 항목 JSON 불변 |
-| 단점 | 이미 저장된 레거시 항목은 표시가 없어 인용 불가. 소유자 경로가 바뀔 때 표시를 놓칠 수 있다 | 호스트가 새 문구를 추가하면 새는 열린 목록이다. 사용자가 같은 문구를 직접 쓰면 오차단 | 새 테이블, 삭제 연동 필요 |
-| 트레이드오프 | 레거시 항목의 인용 가능성을 포기하고 오염 방지를 얻는다 | | |
+| 영향 범위 | `append_session_turn_guarded`·두 래퍼의 필수 인자 1개와 모든 호출자, 새 읽기 함수 | 말뭉치 필터 | 새 테이블·마이그레이션, 삽입마다 쓰기 |
+| 장점 | 기본이 거절(fail-closed)이다. 새 호스트 경로가 생겨도 인자를 고르지 않으면 컴파일되지 않아 표시 없이 지나가지 못한다. 항목 JSON 안에 있어 세션 삭제와 함께 지워진다 | 변경 없음 | 항목 JSON 불변 |
+| 단점 | 이미 저장된 레거시 항목은 표시가 없어 인용 불가. 호출자 약 130곳(시험 포함)을 한 번에 고친다 | 호스트가 새 문구를 추가하면 새는 열린 목록이다. 사용자가 같은 문구를 직접 쓰면 오차단 | 새 테이블, 삭제 연동 필요 |
+| 트레이드오프 | 레거시 항목의 인용 가능성과 큰 기계적 변경을 받아들이고 오염 방지를 얻는다 | | |
 
-- 표시 값은 `owner` 하나다. 호스트 경로(파생 브리프·재시도·자동화·PM 깨우기)는 표시를 찍지 않는다. 표시가 없는 항목과 레거시 항목은 같은 취급이다.
-- `append_session_turn_guarded`(`write_sessions.rs:1988`)에 `origin: TurnOrigin`(`Owner`/`Host`) 인자를 더한다. 래퍼 `append_session_turn_message`·`append_session_turn_with_model`(`:1935-1986`)은 `Host`를 넘긴다. 소유자 HTTP 지점에서만 `Owner`를 넘긴다. 표시는 `input.origin`에 쓰며 요청 본문의 `origin` 필드는 읽지 않는다(`write_sessions.rs:2269-2277`이 `input`을 `text`·`attachments`로만 만든다).
-- 지점 표(`sessions_inbox_orch.rs`): 소유자 — `POST /api/sessions/:id/{messages,steer,respond}`(`:1434`), 세션 생성 첫 턴(`:1071`), 대기열 즉시 전송(`:2195`). 호스트 — 한도 전환 재시도(`:1868`), PM 깨우기(`:696`), 파생 브리프(`derived_sessions.rs:1143`), 한도 자동 재시도(`session_runner.rs:8308`), 자동화(`automation_engine.rs:1222`, `:1341`). 대기열 즉시 전송(`:2195`)은 `Owner`다. 근거: `queued_messages` 행은 소유자 HTTP 큐 엔드포인트(`:2056-2099`)만 만들고 다른 생성 경로가 없으며(`enqueue_session_message` 서버 호출자 1곳), 소비도 `send-now`뿐이라 큐 행에 출처를 따로 싣지 않고 디스패치 시점에 `Owner`를 넘기면 된다. 행의 `sender`는 요청 본문이 정하는 값이라 출처 증거로 쓰지 않는다. 이를 위해 `dispatch_session_turn_action_locked`(`:357`)에 `TurnOrigin` 인자를 더하고 소유자 지점(`:1434`, `:1071`, `:2195`)은 `Owner`, 호스트 지점(`:696`, `:1868`)은 `Host`를 넘긴다. 구현 시 `dispatch_session_turn_action`(`:158`)의 호출자를 다시 열거해 이 표에 고정한다.
-- 한계: 소유자 HTTP 경로를 에이전트나 외부 스크립트가 호출하면 구별되지 않는다. 이 신뢰 경계는 기존 세션 입력과 같고 새로 만들지 않는다 `[판단]`.
+- 표시 값은 `owner` 하나다. 표시는 `user_message` 항목을 만드는 턴(`messages`·`message`·`send`·`steer`·`respond`)에만 의미가 있고 `interrupt`·`stop`·`compact`는 항목에 입력 텍스트를 만들지 않으므로 표시를 쓰지 않는다.
+- `append_session_turn_guarded`(`write_sessions.rs:1988`), `append_session_turn_with_model`(`:1977`), `append_session_turn_message`(`:1935`)가 모두 `origin: TurnOrigin`(`Owner`/`Host`)을 **기본값 없는 필수 인자**로 받는다. 기본값(예: 래퍼가 `Host`를 넘김)은 새 호출자가 소유자 입력을 `Host`로 두거나 반대로 호스트 입력을 `Owner`로 두는 실수를 컴파일러가 못 잡게 하므로 두지 않는다. 표시는 `input.origin`에 쓰고 요청 본문의 `origin` 필드는 읽지 않는다(`write_sessions.rs:2269-2277`이 `input`을 `text`·`attachments`로만 만든다).
+- 서버 디스패치 경로에 같은 인자를 끝까지 전달한다: `dispatch_session_turn_action`(`sessions_inbox_orch.rs:158`), `dispatch_session_turn_action_inner`(`:188`), `dispatch_granted_role_turn`(`:167`), `dispatch_session_turn_action_locked`(`:357`)가 `TurnOrigin`을 받고 `:404`의 `append_session_turn_guarded`에 넘긴다.
+
+운영 코드의 세션 턴 추가 호출자 전체(`7ce12ef4c`에서 `append_session_turn_*`와 디스패처 호출을 전수 확인):
+
+| # | 호출자 | 위치 | 입력 출처 | 결과 |
+|---|---|---|---|---|
+| 1 | `POST /api/sessions/:id/{messages,steer,respond}` | `sessions_inbox_orch.rs:1434` → `dispatch_session_turn_action` | 소유자 HTTP | `Owner` |
+| 2 | 세션 생성 첫 턴 | `:1071` (`append_session_turn_guarded` 직접) | 소유자 HTTP | `Owner` |
+| 3 | 사이드챗 첫 질문 | `:1998` (`append_session_turn_message`) | 소유자 HTTP | `Owner` |
+| 4 | 대기열 즉시 전송 `send-now` | `:2195` → `_locked` | 큐 행은 소유자 HTTP 큐 엔드포인트(`:2056-2099`)만 만들고 소비는 이 경로뿐 | `Owner` |
+| 5 | 역할 깨우기 HTTP 엔드포인트 | `RouteRoleWakePort::deliver_wake`(`:617-626`) → `dispatch_granted_role_turn`(`:167`); 호출은 `:2379`, `:2475`가 `WakeProvenance::User` 요청(`user_wake`, `:717`)만 만든다 | 소유자 HTTP | `Owner`(`grant.provenance() == WakeProvenance::User`일 때만; 그 밖의 출처는 `Host`) |
+| 6 | 역할 깨우기 플릿 전이 알림 | `EnvRoleWakePort::deliver_wake`(`:664-710`) → `_locked`(`:696`); 요청 출처 `TransitionNotice`(`fleet_runtime.rs:474-480`) | 호스트 | `Host` |
+| 7 | PM 에이전트 도구 `deliver_message` | `deliver_user_message_to_session`(`:292-340`, 디스패치 `:327`), 호출 `orchestration/pm_runtime.rs:595` | **에이전트가 쓴 문장** | `Host`(함수 이름과 달리 사용자 글이 아니다) |
+| 8 | 한도 전환 재시도 | `:1868` → `dispatch_session_turn_action` | 호스트가 만든 프롬프트 | `Host` |
+| 9 | 파생 세션 브리프 | `derived_sessions.rs:1143` | 호스트·이전 에이전트 답변 | `Host` |
+| 10 | 한도 자동 재시도 프롬프트 | `session_runner.rs:8308` | 호스트 | `Host` |
+| 11 | 자동화 실행 | `automation_engine.rs:1222`, `:1341` | 호스트 | `Host` |
+| 12 | 중단 턴 | `orchestration/role_wake.rs:302`, `session_runner.rs:6192` (`interrupt`) | 호스트 | `Host`(입력 텍스트 없음) |
+
+이 표가 호출자 전체다. 구현은 필수 인자라 목록에서 빠진 호출자가 있으면 컴파일이 실패한다. 시험 코드(`af-desk-db/tests`·`af-desk-server/src` 인라인 시험·`af-desk-server/tests`, 약 100곳)는 `Host`를 넘기도록 기계적으로 고치고, 소유자 표시가 필요한 시험만 `Owner`를 쓴다.
+
+- 한계: 소유자 HTTP 경로를 에이전트나 외부 스크립트가 호출하면 구별되지 않는다. 이 신뢰 경계는 기존 세션 입력과 같고 새로 만들지 않는다 `[판단]`. 행의 `sender`(큐 요청 본문 값)는 출처 증거로 쓰지 않는다.
 - 소유자 항목 읽기는 새 DB 함수가 한다: `items`에서 `session_id` 일치·`kind = 'user_message'`·`json_extract(data, '$.input.origin') = 'owner'`를 `position` 내림차순으로 최대 200건 읽는다. `items_thread_kind`는 `thread_id`가 두 번째 열이라 `kind` 조건만으로는 인덱스 이점이 없다(관측 9). 쿼리 계획과 실제 비용은 `dc4-db`가 `EXPLAIN QUERY PLAN`과 시험으로 확인하고, 필요하면 인덱스를 더하는 대신 `position` 인덱스(`items_thread`)를 쓰는 형태를 비교한다 `[미확인]`.
+- 패키지 경계: `TurnOrigin` 시그니처 변경, 위 호출자 전부, 디스패처 전달은 **한 패키지(`dc4-db`)**에 둔다. 그렇지 않으면 `dc4-db`만 병합된 `main`에서 서버가 컴파일되지 않거나, 옛 시그니처를 남기는 shim이 필요해진다(§8 불변식).
 
 ### 4.4 호스트 검증 지점·순서·`code`
 
@@ -255,20 +277,20 @@
 - 대화 범위를 정하지 못하거나 DB 읽기가 실패하면 검사를 건너뛰지 않고 `quote_not_found`로 처리한다(fail-closed, `dc3` §3.1과 같은 원칙).
 - 코드: 새 `code`는 `quote_not_found`(메시지가 없음·사람이 쓴 메시지가 아님·`quote`가 없음·범위 밖·확인 쌍 상한 초과·범위 정하지 못함). 형식 위반은 기존 `invalid_evidence`다.
 - 근거가 버려져 주장의 유효 근거가 0개가 되면 기존 N4로 `unverified`에 옮기고 `code`는 마지막에 버린 사유다. 추천의 근거가 모두 버려지면 N5로 추천을 제거하고 `code: "invalid_evidence"`다(`CONTRACTS.md` §26.8 6항, `dc3` §3.2).
-- **Class B 끔**: `AFDESK_B_OFF=1`(또는 `AF_B_OFF`, `codex_code_mode.rs:9-12`)이면 `conversation_ref` 대화 대조를 하지 않는다. 대조 없이 근거로 남기면 위조가 통과하므로(fail-open) 끔 상태에서는 모든 `conversation_ref` 근거를 `invalid_evidence`로 버린다. 환경 변수는 `af-desk-server` 쪽에서만 읽는다(`account_failover.rs:130-132`와 같은 형태). `af-desk-db`는 읽지 않는다(`w7b1_ratchets.rs:707-716`).
+- **Class B 끔**: `codex_code_mode::is_class_b_disabled()`(`AFDESK_B_OFF=1` 또는 `AF_B_OFF=1`, `codex_code_mode.rs:35-44`)가 참이면 `conversation_ref` 대화 대조를 하지 않는다. 대조 없이 근거로 남기면 위조가 통과하므로(fail-open) 끔 상태에서는 모든 `conversation_ref` 근거를 `invalid_evidence`로 버린다. 환경 변수는 `af-desk-server` 쪽에서만 읽는다. 시험은 환경 변수를 바꾸지 않고 순수 함수 `is_class_b_disabled_values(afdesk, legacy)`가 만드는 값을 판정기에 주입한다. `conversation_grounding.rs`는 Class B 경계를 이 한 파일에 두고 비어 있지 않은 `UNSHIP_TRIGGER` 상수를 선언한다(`w7b1_ratchets.rs:635-657`이 Class B 도입 파일마다 선언을 요구하고 한 PR에 한 파일로 격리하도록 강제한다). 다른 파일은 이 모듈의 함수만 호출하고 환경 변수를 직접 읽지 않는다. `af-desk-db`는 읽지 않는다(`w7b1_ratchets.rs:707-716`).
 - 이 변경은 `file_line` 실재와 달리 `groundingSkipped`가 없다. 인용은 건너뛴 근거를 그대로 두면 위조가 통과하기 때문이다(`dc3` §3.2의 건너뜀 규칙을 쓰지 않는다 `[판단]`). 확인 쌍 상한 초과도 건너뛰지 않고 닫는다.
-- 교차 확인(`dc2`)과의 관계: `format_evidence_ref`(`triangulation.rs:295-316`)는 모르는 종류를 `None`으로 버려 2차 판정자에게 인용 근거만 가진 주장이 근거 없음으로 보인다. `conversation_ref`는 `conv:{quote 앞 80자}` 형태의 참조 문자열로 바꿔 전달한다(IO 없음). `evidenceCheck`는 `file_line`만 확인하므로 인용은 확인 대상이 아니다. 이 변경은 `dc4-core-ref`의 `triangulation.rs` 범위다.
+- 교차 확인(`dc2`)과의 관계: `format_evidence_ref`(`triangulation.rs:295-316`)는 모르는 종류를 `None`으로 버려 2차 판정자에게 인용 근거만 가진 주장이 근거 없음으로 보인다. `conversation_ref`는 `conv:verified:{messageId}` 참조 문자열로만 전달한다(IO 없음). 인용문 자체는 다른 프로바이더에 보내지 않는다: 고위험 행동이면 교차 확인이 자동 실행되고(`triangulation.rs:208-233`) 소유자가 쓴 문장 원문이 다른 회사의 모델로 넘어가는 것을 막기 위해서다. 대안(인용 앞 80자 전달)은 2차 판정자가 인용 내용을 평가할 수 있지만 원문 유출 경로와 퍼지 때 `votes[].evidenceRefs` 정리가 필요해 채택하지 않는다. `evidenceCheck`는 `file_line`만 확인하므로 인용은 확인 대상이 아니다. 이 변경은 `dc4-core-ref`의 `triangulation.rs` 범위다.
 
 ### 4.5 표시 (클라이언트)
 
-- 종류 라벨 `대화`, 주 줄 `“{quote}”`(80자 초과는 `…`로 줄임), 보조 줄은 `note`가 있을 때만. 원문 위치로 이동하는 동작은 이번 범위에 넣지 않는다 `[판단]`(네 화면 각각 대화 화면 스크롤 배선이 필요하고 칩 표시와 독립적으로 추가할 수 있다).
+- 종류 라벨 `대화`, 주 줄 `“{quote}”`(유니코드 스칼라 값 80개 초과면 앞 79개 + `…`, 기존 GPUI `trunc`가 `max-1`자 + `…`인 것과 같다 `evidence_decision_card.rs:250-258`. 기대 문자열은 `01`의 `expected.chips`와 `03`의 `chip`에 있다), 보조 줄은 `note`가 있을 때만. 원문 위치로 이동하는 동작은 이번 범위에 넣지 않는다 `[판단]`(네 화면 각각 대화 화면 스크롤 배선이 필요하고 칩 표시와 독립적으로 추가할 수 있다).
 - 칩에 "확인됨"·체크 글리프·`done` 톤을 쓰지 않는다(`evidence-decision-cards.md` §4.7). 인용은 "그 문장이 사람이 쓴 메시지에 있다"만 증명하고 사용자가 그 의견을 가졌다는 증명은 아니다. 사용자가 붙여 넣은 제3자 글도 같은 메시지에 들어 있을 수 있다 `[판단]`. 라벨을 "요구"·"목표"가 아닌 "대화"로 둔 이유다.
-- **`quote_not_found` 표시**: 네 클라이언트의 코드별 접미사 표(관측 23)에 `quote_not_found` → `(대화에 없음)`을 더한다. 형식은 기존과 같다(`{기존 본문} (대화에 없음)`). `invalid_evidence`는 기존 일반 `[미확인]` 표시를 쓴다.
+- **`quote_not_found` 표시**: 네 클라이언트의 코드별 접미사 표(관측 23)에 `quote_not_found` → `(대화에 없음)`을 더한다. 형식은 기존과 같다(`{기존 본문} (대화에 없음)`). `invalid_evidence`는 기존 `(근거 형식 오류)` 접미사를 그대로 쓴다(`evidence_decision_card.rs:398`, `decision-card.tsx:35`, `DecisionCardModels.kt:27`, `DecisionEvidenceModels.swift`의 같은 표).
 - 구 클라이언트: 모르는 종류는 종류 문자열만 보여 준다(관측 24). 모르는 `code`는 접미사 없이 `[미확인]`으로 보여 준다(관측 23, `evidence-decision-cards.md` §2.6). 후방 호환이 유지된다.
 - 고정 안내 문구: **소유자가 변경을 확정했다**(§9 결정 2). 호스트가 저장한 근거(세션 `genuiBlocks`, 1:1 봇 서버 GenUI, 룸 카드)에는 `"에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인"`을 쓴다. 상수와 그 상수를 고정한 시험이 8곳이다(관측 25). 네 클라이언트의 칩 패키지가 함께 바꾼다.
 - **클라이언트가 직접 파싱한 비호스트 블록**(GPUI 봇·룸 대화의 인라인 `a2ui` 결정 블록, 관측 26)은 호스트가 대조하지 않았다. 이 블록에서는 다음을 지킨다.
-  - `desk-protocol`의 `AgentInput` 정규화(`with_agent_input_evidence_normalized`)가 `conversation_ref`를 **무효 근거로 버린다**. 그 주장은 `invalid_evidence`로 `[미확인]`에 표시된다. `Stored` 모드는 종류를 허용하므로 호스트가 저장한 블록은 영향이 없다.
-  - 새 고정 안내 문구를 쓰지 않는다. 비호스트 블록은 기존 문구 `"에이전트 제시 근거 · 호스트는 형식만 확인"`을 유지한다(클라이언트가 형식만 확인하므로 사실이다). GPUI 렌더 컨텍스트에 `host_verified: bool`(기본 `false`)을 두고 세션 호스트 항목·서버 GenUI·룸 카드만 `true`로 설정한다.
+  - `desk-protocol`의 `AgentInput` 정규화(`with_agent_input_evidence_normalized`)가 `conversation_ref`를 **무효 근거로 버린다**(`Stored` 모드는 종류와 비지 않은 `quote`만 요구하며 `AgentInput`에서만 거부한다). 그 주장은 `invalid_evidence`로 `[미확인]`에 표시된다. `Stored` 모드는 종류를 허용하므로 호스트가 저장한 블록은 영향이 없다.
+  - 새 고정 안내 문구를 쓰지 않는다. 비호스트 블록은 기존 문구 `"에이전트 제시 근거 · 호스트는 형식만 확인"`을 유지한다(클라이언트가 형식만 확인하므로 사실이다). GPUI 렌더 컨텍스트에 `host_verified: bool`(기본 `false`)을 두고 세션 호스트 항목·서버 GenUI·룸 카드만 `true`로 설정한다. 설정 지점은 `thread_pane.rs:7914`·`:7982`(세션 호스트 저장 `genuiBlocks`의 `GenUiRenderContext`)와 봇·룸 창(`bots_pane.rs`)이다. `thread_pane.rs`를 빼면 세션 카드가 기본값 `false`로 남아 옛 문구를 출력한다.
   - 같은 규칙을 다른 클라이언트에 적용할 필요가 있는지 확인했다: 웹과 iOS는 호스트 항목과 짝을 이룬 펜스만 가리고 직접 파싱해 그리지 않으며(관측 26), Android는 서버 GenUI 활동 매퍼만 쓴다(`GenUiActivityMapper.kt:57-80`). 이번 범위의 클라이언트 직접 파싱은 GPUI 한 곳이다.
   - 장기적으로는 봇 대화 펜스도 세션처럼 서버가 정규화·저장하는 방안(Opus 차단-2 (b))이 있다. 이번에는 파급(봇 대화 저장·와이어 변경)이 커서 하지 않고 (a)를 채택한다.
 
@@ -277,21 +299,23 @@
 - 인용은 사용자가 이미 대화에 쓴 문장이고 같은 소유자의 카드에만 실린다. 모바일 푸시 본문에는 카드 내용이 실리지 않는다(관측 32).
 - 비밀 문자열은 두 겹으로 막는다: 형식 규칙 5·6단계가 원문 인용 단계에서 막고(§4.1), `dc3`가 넓힌 블록 전체 마스킹이 저장 직전에 한 번 더 건다(§4.4의 순서 변경 뒤에도 마지막에 있다).
 - 원문 메시지 본문은 저장·전송하지 않는다. 호스트는 대조에만 읽고 메모리에서 버린다.
-- **퍼지**: 사용자가 대화(`bot_conversation`)나 룸을 명시 퍼지해도 카드에 최대 200자 원문 인용이 남는다(관측 13: 퍼지는 카드·GenUI 블록을 건드리지 않는다). 이는 저장 정책의 "명시 삭제만 허용" 약속과 어긋나지 않도록 퍼지 시작 시 같은 트랜잭션에서 해당 범위의 카드·블록의 `conversation_ref` 근거를 묘비로 바꾼다.
-  - 룸: `enqueue_history_purge("room", room_id)`(`storage_maintenance.rs:484`)가 `p4_room_owner_cards`의 해당 `room_id` 행의 `options_json`·`evidence_json` 안 모든 `conversation_ref` 근거를 묘비로 바꾼다.
-  - 봇 대화: `enqueue_bot_conversation_purge`(`storage_maintenance.rs:525`)가 `bot_genui_blocks`의 해당 `conversation_id` 행의 `block_json`을 같은 방식으로 바꾼다.
-  - 묘비 형식: `{ "kind": "conversation_ref", "quote": "[삭제됨]", "note": "purged" }`(`messageId` 제거). 저장 모드 검증은 `quote`가 비어 있지 않으면 유효하므로(§4.1) 칩은 `대화 “[삭제됨]”`로 보인다. 빈 문자열로 두지 않는다.
+- **퍼지**: 사용자가 대화(`bot_conversation`)나 룸을 명시 퍼지해도 카드에 최대 200자 원문 인용이 남는다(관측 13: 퍼지는 카드·GenUI 블록을 건드리지 않는다). 저장 정책의 "명시 삭제만 허용" 약속과 어긋나지 않도록 다음 세 단계로 닫는다.
+  1. **시작 시 묘비**: 퍼지 행(`history_purge`)을 만드는 두 함수 모두에서 같은 트랜잭션 안에서 묘비 함수를 부른다. 룸은 `enqueue_history_purge("room", room_id)`(`storage_maintenance.rs:484`), 봇 대화는 `enqueue_bot_conversation_purge`(`:525`)다. 후자는 전자를 호출하지 않고 자체 트랜잭션에서 `history_purge`에 쓰므로 두 곳에 각각 훅을 둔다(`enqueue_history_purge`의 `bot_conversation` 종류 분기에도 같은 함수를 부른다). 묘비는 `p4_room_owner_cards`의 해당 `room_id` 행(`options_json`·`evidence_json`)과 `bot_genui_blocks`의 해당 `conversation_id` 행(`block_json`)에서 모든 `conversation_ref` 근거의 `quote`를 바꾼다.
+  2. **읽기 제외**: §4.3의 "퍼지 중인 범위 제외"가 시작 직후부터 새 인용 통과를 막는다. 그래서 퍼지 시작 뒤에 저장되는 카드에는 원문 인용이 들어오지 않는다.
+  3. **완료 시 재적용**: `run_history_purge_batch`가 `history_purge`를 `done = 1`로 바꾸는 `room`·`bot_conversation` 두 완료 분기에서 묘비 함수를 한 번 더 부른다. 시작 뒤 저장된 카드가 있더라도 완료 시점에 남은 원문이 없게 하는 안전장치다.
+  - 묘비 형식: `{ "kind": "conversation_ref", "quote": "[삭제된 인용]", "note": "purged" }`(`messageId` 제거, 8 스칼라 값이라 입력 규칙의 6자 최소도 만족한다). 저장 규칙은 `quote`가 비어 있지 않으면 유효하므로(§4.1) 칩은 `대화 “[삭제된 인용]”`으로 보인다. 빈 문자열로 두지 않는다.
+  - 같은 묘비 함수가 `triangulation.votes[].evidenceRefs`의 `conv:` 접두사 항목도 `conv:purged`로 바꾼다. 새 카드는 `conv:verified:{messageId}`만 갖지만(§4.4) 이미 저장된 카드와 안전을 위해 남긴다.
   - 세션은 항목과 `genuiBlocks`가 같은 행이라 세션 삭제 때 함께 사라진다.
-  - 구현은 `dc4-db`이고(`af-desk-db`는 Class A로 환경 변수를 읽지 않으며 묘비는 켜짐·꺼짐과 무관하게 항상 적용한다) 시험 `T-ref-purge`가 퍼지 뒤 카드에서 원문 인용이 0건임을 단언한다.
+  - 구현은 `dc4-db`이고(`af-desk-db`는 Class A로 환경 변수를 읽지 않으며 묘비는 켜짐·꺼짐과 무관하게 항상 적용한다) 시험 `T-ref-purge`(순차)와 `T-ref-purge-race`(퍼지를 큐에 넣은 뒤 대조 → `quote_not_found`, 완료 시 재적용)가 원문 인용 0건을 단언한다.
 
 ### 4.7 영향 범위·계약 변경
 
-- `server-rs/af-desk-server`: `decision_evidence.rs`(허용 키·순수 규칙·저장 모드 검증·MCP 근거 스키마·요약 필드·상수), `decision_grounding.rs`(판정기 일반화·`filled`·`grounded` 순서), `session_genui.rs`(단계 순서), `session_runner.rs`(범위 정보), `routes_batch3/bot_genui_skills.rs`, `room_runner.rs`, `agy_routing.rs`(스키마 설명·MCP 경로), 신규 `conversation_grounding.rs`, `triangulation.rs`(`format_evidence_ref`), `routes_batch3/sessions_inbox_orch.rs`(소유자 지점 `Owner` 인자).
-- `server-rs/af-desk-db`: 말뭉치 읽기 함수 3종(신규 파일), `write_sessions.rs`(`TurnOrigin`·`input.origin`), `storage_maintenance.rs`(묘비), 신규 마이그레이션 없음(§5 마이그레이션과 별개).
-- `experiments/desk-gpui/crates/desk-protocol/src/decision_evidence.rs`·`genui.rs`: `EvidenceItem`에 `messageId`·`quote`, 형식 규칙 미러(`:837-981`), `AgentInput`의 `conversation_ref` 거부.
+- `server-rs/af-desk-server`: `decision_evidence.rs`(허용 키·순수 규칙·저장 모드 검증·MCP 근거 스키마·요약 필드·상수), `decision_grounding.rs`(판정기 일반화·`filled`·`grounded` 순서), `session_genui.rs`(단계 순서), `session_runner.rs`(범위 정보), `routes_batch3/bot_genui_skills.rs`, `room_runner.rs`, `agy_routing.rs`(스키마 설명·MCP 경로), 신규 `conversation_grounding.rs`(Class B 경계, `UNSHIP_TRIGGER`), `triangulation.rs`(`format_evidence_ref`). `sessions_inbox_orch.rs`의 `TurnOrigin` 전달은 `dc4-db` 범위다(§4.3.1).
+- `server-rs/af-desk-db`: 말뭉치 읽기 함수 3종(신규 파일), `write_sessions.rs`(`TurnOrigin`·`input.origin`)와 그 호출자 전부(§4.3.1 표, 서버 호출 지점 포함), `storage_maintenance.rs`(묘비·완료 시 재적용), 신규 마이그레이션 없음(§5 마이그레이션과 별개).
+- `experiments/desk-gpui/crates/desk-protocol/src/decision_evidence.rs`·`genui.rs`: `EvidenceItem`에 `messageId`·`quote`, 저장 규칙(종류가 `conversation_ref`이고 `quote`가 trim 뒤 비어 있지 않으면 유효, `:837-981`의 근거 검증 미러에 분기 추가), `AgentInput`의 `conversation_ref` 거부.
 - 클라이언트 4곳: 칩, 형식 검증, `quote_not_found` 접미사, 고정 안내 문구, iOS는 `DecisionEvidenceJsonParser.swift:13-25`의 필드 수동 파싱에 두 키 추가, GPUI는 `host_verified`.
 - `CONTRACTS.md` §26.8: 2항 `conversation_ref`, 5항 `quote_not_found`, 11항 대조 규칙, 12항 지표. 이 PR에서 고쳤다. 변경 기록 3행.
-- 공용 픽스처: `01-quote-verification.json`(41건)과 `02-quote-normalization.json`(정규화 20건, `messageId` 8건)이다. 코어 DB 시험이 `01`의 `corpus`를 DB에 심어 대조하고(생성 행 `repeat`·`textRepeat` 표기와 `ownerMarker`·`classBOff`는 픽스처 `rule`에 정의), 클라이언트는 `expected` 결과의 칩 표시와 `02`의 형식 규칙을 확인한다. 정규화·형식 규칙이 클라이언트(웹 `decision-card.tsx:341-369`, `desk-protocol`)에도 미러돼 있기 때문이다.
+- 공용 픽스처: `01-quote-verification.json`(51건), `02-quote-normalization.json`(정규화 23건, `messageId` 8건), `03-stored-evidence-chips.json`(저장 규칙 11건, 접미사 3건)이다. 코어 DB 시험이 `01`의 `corpus`를 DB에 심어 대조하고(생성 행 `repeat`·`textRepeat` 표기와 `ownerMarker`·`classBOff`는 픽스처 `rule`에 정의), 클라이언트는 `01`의 `expected.chips`와 `03`을 확인한다. `02`의 입력 규칙은 클라이언트에 미러하지 않는다.
 
 ## 5. 선택 결과 지표 (#618 3번)
 
@@ -303,18 +327,20 @@
 |---|---|---|---|
 | `surface` | 생성 | `session`/`bot`/`room` | 호출 지점 |
 | `option_count` | 생성 | 옵션 수 | 정규화 결과 |
-| `claims_total` | 생성 | 에이전트가 낸 `impact`·`pros`·`cons` 주장 수(N2 뒤 빈 주장 제외) | 정규화 요약 확장 |
-| `claims_grounded` | 생성 | 유효 근거를 가진 채 남은 주장 수 | 〃 |
-| `unverified_count` | 생성 | 최종 `unverified` 목록 길이(`[미확인]` 개수) | 〃 |
+| `claims_total` | 생성 | 정규화 뒤 실재·대조 전의 `impact`·`pros`·`cons` 주장 수(옵션별과 블록 수준 합계, 빈 텍스트 주장 제외) | 정규화 요약 확장 |
+| `claims_grounded` | 생성 | 모든 호스트 단계(정규화·`file_line`·`conversation_ref`)를 거친 뒤 유효 근거가 1개 이상 남은 주장 수 | 〃 |
+| `unverified_count` | 생성 | 호스트가 옮긴 `unverified` 항목 수(주장과 추천 포함), 표시 상한(24건) 절삭 **전** 값. 에이전트가 직접 적은 `[미확인]`은 세지 않는다 | 〃 |
 | `unverified_overflow` | 생성 | `unverifiedOverflow` 값 | 〃 |
+| `evidence_dropped` | 생성 | 모든 단계에서 버려진 근거 항목 수. 주장이 남은 부분 탈락과 추천 근거를 포함한다 | 〃 |
 | `grounding_skipped` | 생성 | `dc3`의 `groundingSkipped` | 〃 |
 | `recommendation_state` | 생성 | `none`/`kept`/`removed` | 정규화 요약(`decision_evidence.rs:215-221`) |
-| `codes_json` | 생성 | `{ "<code>": <개수> }` — 키는 `no_evidence`·`invalid_evidence`·`option_mismatch`·`evidence_rejected`·`file_not_found`·`line_out_of_range`·`quote_not_found` 중에서만 | 열거형 상수 |
-| `kinds_json` | 생성 | `{ "<kind>": <개수> }` — 살아남은 근거 종류별 수. 키는 `file_line`·`command_output`·`measured_value`·`link`·`conversation_ref`·`other` | 열거형 상수 |
+| `codes_json` | 생성 | `{ "<code>": <개수> }` — 호스트가 옮긴 항목마다 그 항목의 최종 `code` 하나를 센다(절삭 전, 합계 = `unverified_count`). 키는 `no_evidence`·`invalid_evidence`·`option_mismatch`·`evidence_rejected`·`file_not_found`·`line_out_of_range`·`quote_not_found` 중에서만 | 열거형 상수 |
+| `kinds_json` | 생성 | `{ "<kind>": <개수> }` — 최종 저장 카드에 남은 근거 항목을 종류별로 센다: 옵션·블록 수준 주장의 근거와 `recommendation.evidence`를 포함하고 `unverified` 항목 안의 근거는 제외한다. 키는 `file_line`·`command_output`·`measured_value`·`link`·`conversation_ref`·`other` | 열거형 상수 |
 | `selected_at` | 선택 | 시각 | 서버 시계 |
 | `selected_index` | 선택 | 선택한 옵션의 0 기반 순번. 알 수 없으면 `NULL` | 5.3 |
 | `selected_is_recommended` | 선택 | 추천이 있고 일치하면 1, 불일치 0, 추천 없음·순번 모름 `NULL` | 카드의 추천 옵션 순번과 비교 |
 
+- 기록 대상: 세션·1:1 봇의 GenUI 블록 중 `kind`가 `choice_list` 또는 `form`인 것과 룸의 모든 `action_proposal` 카드다(`bot_genui_skills.rs:107-158`은 `metric_card` 같은 다른 종류도 받지만 결정 카드가 아니므로 기록하지 않는다). 계산 단위의 정답은 `01-quote-verification.json`의 `expected.metrics`(단일 주장 카드의 `claimsTotal`·`claimsGrounded`·`unverifiedCount`·`codes`·`evidenceDropped`·`kinds`·`recommendationState`)와 `T-met-record`가 고정한다.
 - #618이 요구한 항목(고른 옵션, 추천 일치 여부, `[미확인]` 개수, 강등 사유 코드별 개수, 근거 종류별 개수)이 모두 채워진다. 근거 품질의 분모는 `claims_total`이고 `command_output` 비율은 `kinds_json`에서 계산한다.
 - 이 지표는 도구 출력 저장안(보류)을 다시 판단할 근거로 쓴다(#618 3번). 판단 기준 값은 이 문서가 정하지 않는다.
 
@@ -335,18 +361,18 @@ S1로 정한다. 마이그레이션 디렉터리명은 기존 관례를 따른�
 
 ### 5.3 기록 주체와 카드 키
 
-- **기록은 모두 `af-desk-server`(Class B)에서 한다.** `af-desk-db`는 Class A 접두사라 `AFDESK_B_OFF`를 읽지 못하고(관측 28) 지표 기록을 직접 하지 않는다. `af-desk-db`는 평범한 함수만 둔다: `insert_decision_card_metrics(row)`(이미 있으면 무시)·`record_decision_card_selection(card_key, selected_at, selected_index, is_recommended)`(`selected_at IS NULL`일 때만 갱신)·집계 함수. 서버 모듈 `decision_metrics.rs`가 `AFDESK_B_OFF`를 읽고 꺼져 있으면 호출하지 않는다.
+- **기록은 모두 `af-desk-server`(Class B)에서 한다.** `af-desk-db`는 Class A 접두사라 `AFDESK_B_OFF`를 읽지 못하고(관측 28) 지표 기록을 직접 하지 않는다. `af-desk-db`는 평범한 함수만 둔다: `insert_decision_card_metrics(row)`(이미 있으면 무시)·`record_decision_card_selection(card_key, selected_at, selected_index, is_recommended)`(`selected_at IS NULL`일 때만 갱신)·집계 함수. 서버 모듈 `decision_metrics.rs`가 `codex_code_mode::is_class_b_disabled()`를 읽고(시험은 `is_class_b_disabled_values` 값을 주입) 꺼져 있으면 호출하지 않는다. 이 파일이 지표 쪽 Class B 경계이며 비어 있지 않은 `UNSHIP_TRIGGER` 상수를 선언한다(`w7b1_ratchets.rs:635-657`). 다른 파일은 이 모듈 함수만 호출한다.
 - **카드 키**: `card_key = hex(sha256("{surface}\0{scope_id}\0{card_or_block_id}"))[..32]`(앞 32 hex). `\0`은 NUL 구분자이고 `scope_id`는 세션 `session_id`·봇 `bot_id`·룸 `room_id`다. `card_or_block_id`는 세션 `"{item_id}:{fence_index}"`(관측 20), 1:1 봇 `block_id`, 룸 `card_id`다. 생성 훅과 선택 훅이 이 한 함수(`decision_card_key(surface, scope_id, id)`)를 공유한다.
 - **세션 생성 기록 시점**: 블록 id의 `item_id`는 `complete_session_turn_with_params` 트랜잭션 안에서 만들어지므로(관측 20) `session_runner.rs`가 완료 호출이 돌려준 `itemId`로 카드 키를 계산해 그 뒤에 기록한다. 블록 쪽 요약은 `build_session_genui_blocks`가 `fenceIndex`와 함께 돌려주는 구조체(`SessionGenuiBlocks { entries, stats }`)에서 가져온다. 완료 호출이 실패하면 기록하지 않는다.
-- 룸 생성 기록: 카드 저장이 돌려준 `card_id`로 기록한다. 1:1 봇: 저장된 `block_id`로 기록한다.
+- **룸 생성 기록**: 태그·MCP 경로 모두 카드 저장이 `room_runner.rs`의 `commit_p4_room_bot_turn` 한 곳(`:4003`)이므로 기록 호출은 `room_runner.rs`에 둔다. 현재 `RoomBotTurnOutcome`(`rooms.rs:298-303`)에는 새 카드 id가 없으므로 `created_card_ids: Vec<String>`을 더하고(`insert_owner_card_tx`가 만드는 `card_id`를 모아 이 커밋이 만든 `action_proposal` 카드만 담는다, `rooms.rs:1139-1150`) 이 변경은 `dc4-db`에 둔다. 판정 요약은 `ActionProposalSpec.evidence_summary`가 이미 제안과 함께 이동하므로(MCP 경로도 `agy_routing.rs:1762-1769`가 같은 제안을 슬롯에 넣는다) 판정기가 그 요약에 합쳐 넣고 `room_runner.rs`가 읽는다 `[판단]`; 이 흐름의 실제 필드 배선은 구현 시 확인한다 `[미확인]`. 1:1 봇: 저장된 `block_id`로 기록한다.
 
 선택을 잡는 지점:
 
 | 경로 | 잡는 지점 | 선택 순번 결정 |
 |---|---|---|
-| 룸 카드 | `handle_room_card_commit`이 확정에 성공한 직후(`bots_platform.rs:3143-3166`, 서버 쪽) | 요청 본문 `optionId`를 카드 `optionsJson` 배열에서 찾아 순번을 얻는다. 못 찾으면 `NULL` |
+| 룸 카드 | `handle_room_card_commit`이 확정에 성공한 직후(`bots_platform.rs:3143-3166`, 서버 쪽) | 요청 본문 `optionId`를 카드 `optionsJson` 배열에서 찾아 순번을 얻는다. 못 찾으면 `NULL`. **`actionKind: "dismiss"`(`bots_platform.rs:3272-3281`)는 선택이 아니다**: 행에 `selected_at`을 쓰지 않는다 |
 | 1:1 봇 GenUI | 제출 성공 직후 서버 쪽(`bot_genui_skills.rs:173-` 경로가 `submit_bot_genui_block`을 부른 뒤, 관측 30) | 제출 값 객체의 문자열 값 중 블록 옵션 id와 정확히 일치하는 값이 **하나뿐이면** 그 옵션 순번, 아니면 `selected_at`만 기록하고 `selected_index`는 `NULL`. 키 이름에 의존하지 않는다. 현재 GPUI는 서버 GenUI에 `on_select_choice`를 연결하지 않아(관측 30) 이 경로의 선택 클라이언트가 없고, 제출은 폼 값 형태다 |
-| 세션 인라인 | `POST …/messages`의 소유자 지점이 `append_session_turn_guarded`를 `Owner`로 부르고 중복이 아닌 새 항목이 생긴 직후 서버 쪽(`sessions_inbox_orch.rs:404`, `:1071` 근방) | 새 사용자 항목 바로 앞 항목이 `genuiBlocks`를 가진 어시스턴트 항목이고, 새 텍스트가 그 블록의 옵션 표시 이름(`title` → `label` → `id`, `dc3` §3.4)과 정확히 같으면 그 옵션. 한 항목에 블록이 둘 이상이면 `fenceIndex`가 가장 작은 일치 블록을 쓴다 |
+| 세션 인라인 | 소유자 HTTP 디스패치(`sessions_inbox_orch.rs:1434`의 `messages`·`steer`·`respond`와 `send-now` `:2195`)가 `Owner`로 새 `user_message` 항목을 만든 직후 서버 쪽(`_locked`의 `:404` 근방). 세션 생성 첫 턴(`:1071`)과 사이드챗(`:1998`)은 앞 항목이 없어 선택 지점이 아니다 | "바로 앞 항목"은 **같은 `session_id`에서 새 항목의 `position`보다 작은 것 중 가장 큰 `position`**의 항목이다(스레드 무관). 그 항목이 `genuiBlocks`를 가진 어시스턴트 항목이고 새 텍스트를 trim한 값이 그 블록 옵션 표시 이름(`title` → `label` → `id`, `dc3` §3.4)을 trim한 값과 정확히 같으면 그 옵션. 한 항목에 블록이 둘 이상이면 `fenceIndex`가 가장 작은 일치 블록을 쓴다 |
 
 세션 선택 기록의 대안:
 
@@ -357,7 +383,7 @@ S1로 정한다. 마이그레이션 디렉터리명은 기존 관례를 따른�
 | 단점 | 옵션 이름과 같은 문장을 직접 입력해도 선택으로 집계된다 | 네 클라이언트를 `dc3` 뒤에 다시 바꾼다 |
 | 트레이드오프 | 약간의 과집계를 받아들이고 클라이언트 영향을 없앤다 | |
 
-M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상 그 옵션을 고른 것이라 지표 목적에서 오차가 작다 `[판단]`. 소유자 지점에서만 추정하므로 호스트 경로 메시지는 선택으로 세지 않는다. 추가 읽기는 새 항목 바로 앞 항목 1건이다(`items_thread`의 `position` 인덱스, `write_sessions.rs:2252-2257`이 이미 `MAX(position)`을 읽는다). 쿼리 계획과 비용은 `dc4-db`가 시험으로 확인한다 `[미확인]`.
+M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상 그 옵션을 고른 것이라 지표 목적에서 오차가 작다 `[판단]`. 소유자 지점에서만 추정하므로 호스트 경로 메시지는 선택으로 세지 않는다. 추가 읽기는 새 항목 바로 앞 항목 1건이다(`items_thread`의 `position` 인덱스, `write_sessions.rs:2264-2268`이 이미 `MAX(position)`을 읽는다). 쿼리 계획과 비용은 `dc4-db`가 시험으로 확인한다 `[미확인]`.
 
 첫 선택만 센다: 행의 `selected_at`이 이미 있으면 갱신하지 않는다.
 
@@ -377,14 +403,14 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 ### 5.5 읽기와 집계
 
 - `GET /api/decision-metrics/summary?since=<ms>&surface=<session|bot|room>`(`features/read_api/decision_metrics.rs` 신설, 형태는 `usage.rs:148-154`를 따른다). 응답: 카드 수, `claims_total`·`claims_grounded`, 코드별 합계, 종류별 합계, 카드당 평균 `[미확인]` 수, 선택 수, 추천 일치율(`selected_is_recommended = 1` / 추천이 있는 선택). `command_output` 비율은 `kinds_json`의 `command_output`을 종류별 합계로 나눈 값이며 응답이 둘 다 돌려준다.
-- 잘못된 쿼리: `since`가 정수가 아니거나 `surface`가 허용 값 밖이면 `400`(`invalid_since`·`invalid_surface`, `DbError::InvalidInput` 형태). 빈 결과는 `200`과 0 합계다.
+- 잘못된 쿼리: `since`가 정수가 아니거나 `surface`가 허용 값 밖이면 `400`(`invalid_since`·`invalid_surface`, `DbError::InvalidInput` 형태). 빈 결과는 `200`과 0 합계다. 지표가 Class B로 꺼져 있으면(`is_class_b_disabled()`) `404`와 코드 `decision_metrics_disabled`를 돌려준다. 꺼진 기능을 빈 합계로 응답하면 "카드 0건"으로 오인되기 때문이다.
 - CLI 아닌 이유: `af-desk-tools`는 `af-desk-db`를 의존하지 않아(관측 28) DB를 직접 열려면 `Cargo.toml` 변경이 필요하다. 이 슬라이스는 매니페스트를 바꾸지 않는다.
 - 클라이언트 화면은 이번에 없다. 읽기 전용 서버 API이고 클라이언트 표시를 가리는 규칙(`docs/adr/0027-desk-capability-flags-and-fail-closed-gate.md`)의 대상이 아닐 것으로 본다 `[판단]`.
 
 ### 5.6 영향 범위·계약 변경
 
-- `af-desk-db`: 마이그레이션, 신규 `decision_metrics.rs`(평범한 삽입·갱신·집계 함수).
-- `af-desk-server`: 정규화 요약 확장, 신규 `decision_metrics.rs`(기록·키·끔 판정), 네 호출 지점의 생성 기록, 룸 확정·봇 제출·세션 소유자 지점의 선택 기록, 읽기 API 라우터 등록.
+- `af-desk-db`: 마이그레이션, 신규 `decision_metrics.rs`(평범한 삽입·갱신·집계 함수), `rooms.rs`(`RoomBotTurnOutcome.created_card_ids`).
+- `af-desk-server`: 정규화·판정 요약 확장(`decision_evidence.rs`·`decision_grounding.rs`), 신규 `decision_metrics.rs`(기록·키·끔 판정·`UNSHIP_TRIGGER`), 생성 기록 호출(세션 `session_runner.rs`, 룸 `room_runner.rs`, 봇 `bot_genui_skills.rs`), 선택 기록 호출(`bots_platform.rs`, `bot_genui_skills.rs`, `sessions_inbox_orch.rs`), 읽기 API 신규 `features/read_api/decision_metrics.rs`와 라우터 등록 `routes_batch1/mod.rs:6`·`:78`(`features/read_api/mod.rs`는 `pub mod` 선언만 가진다). `agy_routing.rs`는 건드리지 않는다.
 - `CONTRACTS.md` §26.8 12항(지표 저장은 Class B, 개수·코드만, 첫 선택만 집계, 가명 키)과 변경 기록. 이 PR에서 고쳤다.
 
 ## 6. 부정형 지침을 대안 지시로 바꾸기 (#618 4번)
@@ -425,37 +451,38 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 | id | 대상 패키지 | 내용 | 기대 |
 |---|---|---|---|
 | `T-reg-r01` | `dc4-reg-neg` | `r01` R1-01~R1-09 | 선택지가 아닌 답변에 세션 `genuiBlocks` 키 0, 룸 `action_proposal` 카드 0행. 양성 대조군(R1-08·R1-09)은 카드 생성. 현재 `main`에서 통과 + 변이 증명 |
-| `T-reg-gpui-bot` | `dc4-gpui` | GPUI 실서버 시험(`bot_genui_skills_g66_g67_real_server.rs` 확장): 실제 서버와 가짜 프로바이더로 1:1 봇 대화 턴을 만들어 일반·감사·종료 인사 응답은 결정 카드 0개, `choice_list` 펜스 응답은 카드 1개를 렌더 | 봇 경로 "카드가 생기지 않음" 증거(양성 대조군 포함) |
+| `T-reg-gpui-bot` | `dc4-reg-bot` | GPUI 실서버 시험(`bot_genui_skills_g66_g67_real_server.rs` 확장): 실제 서버와 가짜 프로바이더로 1:1 봇 대화 턴을 만들어 일반·감사·종료 인사 응답은 결정 카드 0개, `choice_list` 펜스 응답은 카드 1개를 렌더(현재 `main`에서 통과해야 하며 `dc4-core-ref`에 의존하지 않는다) | 봇 경로 "카드가 생기지 않음" 증거(양성 대조군 포함) |
 | `T-reg-r02` | `dc4-reg-ground` | `r02` R2-01~R2-07 | `file_not_found`·`line_out_of_range`·`no_evidence`·`invalid_evidence`가 네 경로에서 기대대로. 현재 `main`에서 통과 + 변이 증명 |
 | `T-reg-r03` | `dc4-reg-ref` | `r03` R3-01~R3-14 | 정상 인용 유지·`messageId` 채움, 위조·어시스턴트·타 세션·대소문자 차이·파생 브리프·게스트는 `quote_not_found`, 짧은·비밀 인용은 `invalid_evidence`. 구현 전 실패 + 후 통과 + 변이 증명 |
 | `T-ref-norm` | `dc4-core-ref` | `02-quote-normalization.json` 전 케이스와 `messageIdCases` | 코어 순수 형식 규칙 결과가 픽스처 기대와 같음 |
-| `T-ref-corpus` | `dc4-db`·`dc4-core-ref` | `01-quote-verification.json` 41건을 임시 DB에 심어 세 범위로 대조 | 소유자 표시 없는 세션 항목·`linked_*` 있는 봇 행·어시스턴트 행·`owner`이지만 taint 1·`bot`/`system` taint 0 룸 행은 대상이 아님. 범위 경계(200건·1 MiB), 명시 id, 두 메시지 걸침, 부분 탈락, 추천 제거 포함 |
-| `T-ref-limits` | `dc4-core-ref` | 서로 다른 인용 64개 × 1 MiB 말뭉치 최악 입력, 65번째 쌍 | 통과, 65번째는 `quote_not_found`. 같은 쌍 중복 확인 1회 |
+| `T-ref-corpus` | `dc4-db`·`dc4-core-ref` | `01-quote-verification.json` 51건을 임시 DB에 심어 세 범위로 대조. 퍼지 중 범위(`purging`)는 말뭉치가 비어 있음 | 소유자 표시 없는 세션 항목(레거시·파생·재시도·자동화·PM 전달)·`linked_*` 있는 봇 행·어시스턴트 행·`owner`이지만 taint 1·`bot`/`system` taint 0 룸 행은 대상이 아님. 범위 경계(200건·1 MiB), 명시 id(표시 없는 항목 포함), 두 메시지 걸침, 부분 탈락, 추천 제거, 혼합 실패 사유의 마지막 코드, U+FEFF·U+001C 인용 포함 |
+| `T-ref-limits` | `dc4-core-ref` | 한 판정기 호출에 서로 다른 인용 64개 × 1 MiB 말뭉치 최악 입력, 65번째 쌍 | 통과, 65번째는 `quote_not_found`. 같은 쌍 중복 확인 1회. 한도는 호출 단위(세션 어시스턴트 항목·봇 `POST`·룸 제안) |
 | `T-ref-failclosed` | `dc4-core-ref` | DB 읽기 실패 주입, `conversationId` 없는 봇 블록, 범위 없는 세션 | 모든 인용 `quote_not_found` |
-| `T-ref-classb` | `dc4-core-ref` | `AFDESK_B_OFF=1`에서 `conversation_ref`, 끄면 대조 | 켜짐에서는 `invalid_evidence`, 꺼짐 해제에서는 대조(꺼서 통과하는 시험이 아님) |
+| `T-ref-classb` | `dc4-core-ref` | `is_class_b_disabled_values` 주입값이 켜짐일 때 `conversation_ref`, 꺼짐일 때 대조(환경 변수를 바꾸지 않는다) | 켜짐에서는 `invalid_evidence`, 꺼짐 해제에서는 대조(꺼서 통과하는 시험이 아님) |
 | `T-ref-order` | `dc4-core-ref` | 세션 경로에서 비밀·마커가 든 인용과 옵션 제목 마스킹 | 인용은 `invalid_evidence`, 옵션 제목의 비밀은 저장본에서 가려짐(마스킹이 뒤로 가도 기존 마스킹 유지) |
 | `T-ref-writeback` | `dc4-core-ref` | `messageId` 생략 인용만 있고 버려진 근거가 0인 세션·봇 블록 | 저장본에 `messageId`가 채워짐(`dropped_evidence == 0` 조기 반환 없음) |
 | `T-ref-wiring` | `dc4-core-ref` | 4개 호출 지점의 판정기 호출 제거(변이) | `T-reg-r03`과 통합 시험이 실패 |
-| `T-ref-origin` | `dc4-db`·`dc4-core-ref` | 소유자 HTTP 지점은 `input.origin = "owner"`, 한도 재시도·파생 브리프·자동화·PM 깨우기는 표시 없음, `send-now`는 `input.origin = "owner"` | 표시가 지점 표(§4.3.1)와 일치 |
-| `T-ref-purge` | `dc4-db` | 룸·봇 대화 퍼지 시작 뒤 해당 범위 카드·GenUI 블록의 `quote` | 원문 0건, 묘비 `[삭제됨]`, 다른 범위는 불변 |
-| `T-ref-triangulation` | `dc4-core-ref` | `format_evidence_ref`가 `conversation_ref`를 `conv:` 참조로 변환 | 2차 판정 입력에 인용 근거가 보임 |
-| `T-ref-chip-gpui` | `dc4-gpui` | 픽스처 `expected`의 칩, `quote_not_found` 접미사 `(대화에 없음)`, 새 안내 문구 | 라벨 `대화`, 주 줄 `“…”`, 80자 초과 `…` |
+| `T-ref-origin` | `dc4-db` | §4.3.1 표의 12개 호출자별로 항목의 `input.origin`을 단언: 1~5는 `owner`(5는 `WakeProvenance::User`일 때만, 다른 출처는 표시 없음), 6~12는 표시 없음. 픽스처 `session_pm_delivered_message_excluded`는 7(PM `deliver_message`)이 만든 항목이 말뭉치에서 빠짐을 보인다 | 표시가 표와 일치. `TurnOrigin` 인자가 필수라 호출자를 빠뜨리면 컴파일 실패 |
+| `T-ref-purge` | `dc4-db` | 룸·봇 대화 퍼지 시작 뒤 해당 범위 카드·GenUI 블록의 `quote`와 `triangulation.votes[].evidenceRefs`의 `conv:` 항목. `enqueue_history_purge`와 `enqueue_bot_conversation_purge` 양쪽 | 원문 0건, 묘비 `[삭제된 인용]`·`conv:purged`, 다른 범위는 불변 |
+| `T-ref-purge-race` | `dc4-db` | 퍼지를 큐에 넣은 뒤(메시지는 아직 남은 상태) 그 범위에 대조 → `quote_not_found`. 1:1 봇 `POST`로 카드가 저장돼도 원문이 들어오지 않음. `run_history_purge_batch` 완료 때 묘비 재적용 | 순서와 무관하게 원문 0건 |
+| `T-ref-triangulation` | `dc4-core-ref` | `format_evidence_ref`가 `conversation_ref`를 `conv:verified:{messageId}`로만 변환 | 2차 판정 입력에 인용문이 없고 근거가 있음은 보임 |
+| `T-ref-chip-gpui` | `dc4-gpui` | `01`의 `expected.chips`와 `03`(저장 규칙·묘비·접미사 표), 새 안내 문구 | 라벨 `대화`, 주 줄 `“…”`(스칼라 80개 초과는 앞 79개 + `…`), `[삭제된 인용]` 저장본이 칩으로 표시됨, 빈 `quote`는 무효, `(대화에 없음)`·`(근거 형식 오류)` |
 | `T-ref-nonhost-gpui` | `dc4-gpui` | 봇·룸 대화의 직접 파싱 블록에 `conversation_ref`를 넣음 | 근거로 표시되지 않고 `[미확인]`, 안내 문구는 기존 "호스트는 형식만 확인", 호스트 저장 블록은 새 문구 |
-| `T-ref-protocol` | `dc4-gpui` | `desk-protocol` 근거 검증 미러에 새 종류(`Stored` 허용, `AgentInput` 거부) | 코어와 같은 형식 판정(`T-ref-norm` 픽스처 공유) |
-| `T-ref-chip-web` | `dc4-web` | 〃 + 형식 규칙 미러(`decision-card.tsx:341-369`) + 안내 문구·접미사 | 〃 |
-| `T-ref-chip-android` | `dc4-android` | 〃 + `DecisionEvidenceKind` 확장(`DecisionCardModels.kt:50-57`) | 〃 |
-| `T-ref-chip-ios` | `dc4-ios` | 〃 + `DecisionEvidenceKind`(`DecisionEvidenceModels.swift:5-8`) + `DecisionEvidenceJsonParser.swift` 필드 파싱 | 〃. `messageId`·`quote`가 비지 않게 파싱됨 |
-| `T-ref-e2e-web` | `dc4-web` | Playwright(`app/apps/web/e2e/`, `session-decision-card.spec.ts` 확장): 실제 서버와 가짜 프로바이더로 소유자가 세션에서 말한 문장을 `conversation_ref`로 인용하는 결정 카드를 만들고 칩 `대화 “…”`, 위조 인용의 `(대화에 없음)`, 새 안내 문구를 확인 | `REVIEW.md` §8 실서버 증거 |
-| `T-ref-e2e-gpui` | `dc4-gpui` | `genui_thread_g57_real_server.rs` 확장: 같은 시나리오 | 〃 |
-| `T-ref-e2e-ios` | `dc4-ios` | `AgentFlowKitRealServerTests`의 `SessionDecisionCardRealServerTests.swift` 확장 | 〃 |
-| `T-ref-e2e-android` | `dc4-android` | 수동 에뮬레이터 E2E(`dc3` #616·PR #625와 같은 절차, 인수 증거): 격리 `af-desk-server` 실서버를 띄우고 AVD `Medium_Phone`에 `adb reverse`로 연결, `POST /api/network/mobile-pair {"allowLoopback":true}`가 준 페어 URI를 `am start -d <pairUri>`로 열어 SAS 페어링, uiautomator로 소유자 문장을 인용한 `conversation_ref` 카드의 칩 `대화 “…”`, 위조 인용의 `(대화에 없음)`, 새 안내 문구를 확인하고 서버 `GET`으로 저장본(`messageId` 채움)을 단언한다. 명령·uiautomator 덤프·`GET` 출력을 PR에 붙인다. 보조로 DTO 매핑·렌더 시험(`DecisionCardRenderTest.kt` 확장)을 함께 낸다 | 실서버 증거(`REVIEW.md` §8) |
-| `T-met-record` | `dc4-db`·`dc4-core-metrics` | 생성 기록: 코드·종류 맵의 키가 허용 집합 안, 원문 문자열이 저장 행 어디에도 없음(센티널 문자열 검색 0건) | 통과 |
+| `T-ref-protocol` | `dc4-gpui` | `desk-protocol`: `Stored`는 종류와 비지 않은 `quote`면 허용(`03`), `AgentInput`은 `conversation_ref`를 버림 | `02`는 서버 전용이라 쓰지 않는다. `03` 케이스 전부 일치 |
+| `T-ref-chip-web` | `dc4-web` | 〃 + 저장 검증(`decision-card.tsx:341-369`)의 저장 규칙 + 와이어 Zod 스키마(`decision-queries.ts:76-90`의 `DecisionEvidenceItemWireSchema`)에 `messageId`·`quote` 명시 + 안내 문구·접미사 | 〃 |
+| `T-ref-chip-android` | `dc4-android` | 〃 + `DecisionEvidenceKind` 확장(`DecisionCardModels.kt:50-57`), 저장 규칙 | 〃 |
+| `T-ref-chip-ios` | `dc4-ios` | 〃 + `DecisionEvidenceKind`(`DecisionEvidenceModels.swift:5-8`) + `DecisionEvidenceJsonParser.swift` 필드 파싱, 저장 규칙 | 〃. `messageId`·`quote`가 비지 않게 파싱됨 |
+| `T-ref-e2e-web` | `dc4-e2e-web` | Playwright(`app/apps/web/e2e/`, `session-decision-card.spec.ts` 확장): 실제 서버와 가짜 프로바이더로 소유자가 세션에서 말한 문장을 `conversation_ref`로 인용하는 결정 카드를 만들고 칩 `대화 “…”`, 위조 인용의 `(대화에 없음)`, 새 안내 문구를 확인(`dc4-db`·`dc4-core-ref` 병합 뒤에만 실행 가능) | `REVIEW.md` §8 실서버 증거 |
+| `T-ref-e2e-gpui` | `dc4-e2e-gpui` | `genui_thread_g57_real_server.rs` 확장: 같은 시나리오 | 〃 |
+| `T-ref-e2e-ios` | `dc4-e2e-ios` | `AgentFlowKitRealServerTests`의 `SessionDecisionCardRealServerTests.swift` 확장 | 〃 |
+| `T-ref-e2e-android` | `dc4-e2e-android` | 수동 에뮬레이터 E2E(`dc3` #616·PR #625와 같은 절차, 인수 증거): 격리 `af-desk-server` 실서버를 띄우고 AVD `Medium_Phone`에 `adb reverse`로 연결, `POST /api/network/mobile-pair {"allowLoopback":true}`가 준 페어 URI를 `am start -d <pairUri>`로 열어 SAS 페어링, uiautomator로 소유자 문장을 인용한 `conversation_ref` 카드의 칩 `대화 “…”`, 위조 인용의 `(대화에 없음)`, 새 안내 문구를 확인하고 서버 `GET`으로 저장본(`messageId` 채움)을 단언한다. 명령·uiautomator 덤프·`GET` 출력을 PR에 붙인다. 보조로 DTO 매핑·렌더 시험(`DecisionCardRenderTest.kt` 확장)을 함께 낸다 | 실서버 증거(`REVIEW.md` §8) |
+| `T-met-record` | `dc4-db`·`dc4-core-metrics` | `01`의 `expected.metrics`를 서버 계산과 대조(`claimsTotal`·`claimsGrounded`·`unverifiedCount`·`codes`·`evidenceDropped`·`kinds`·`recommendationState`), 코드·종류 맵 키가 허용 집합 안, 원문 문자열이 저장 행 어디에도 없음(센티널 문자열 검색 0건), `metric_card` 등 비결정 블록은 행이 생기지 않음 | 통과 |
 | `T-met-key` | `dc4-core-metrics` | `decision_card_key` 입력(`surface`·`scope_id`·`id`) 고정 벡터 | 생성 훅·선택 훅이 같은 키 |
-| `T-met-select` | `dc4-core-metrics` | 세션: 소유자 지점에서 옵션 표시 이름과 같은 메시지가 `selected_index`를 채움, 다른 문장·호스트 경로는 안 채움, 두 번째 선택은 갱신 안 함, 블록 둘일 때 가장 작은 `fenceIndex` | 통과 |
-| `T-met-route-room` | `dc4-core-metrics` | 룸 카드 확정이 `selected_index`·`selected_is_recommended`를 채움 | 통과 |
+| `T-met-select` | `dc4-core-metrics` | 세션: 소유자 지점에서 새 텍스트(trim)가 직전 어시스턴트 항목(같은 `session_id`, 더 작은 `position` 중 최대)의 옵션 표시 이름과 같으면 `selected_index`를 채움, 다른 문장·호스트 경로·세션 생성 첫 턴은 안 채움, 두 번째 선택은 갱신 안 함, 블록 둘일 때 가장 작은 `fenceIndex` | 통과 |
+| `T-met-route-room` | `dc4-core-metrics` | 룸 카드 확정이 `selected_index`·`selected_is_recommended`를 채움. `dismiss`는 행에 `selected_at`을 쓰지 않음. `created_card_ids`로 생성 행 키가 확정 때의 키와 같음 | 통과 |
 | `T-met-route-bot` | `dc4-core-metrics` | 봇 GenUI 제출: 일치하는 옵션 id가 하나면 순번, 아니면 `NULL` | 통과 |
 | `T-met-api` | `dc4-core-metrics` | `GET /api/decision-metrics/summary` 집계 값, 잘못된 `since`·`surface` | 심은 행의 합계와 일치, 잘못된 입력은 `400` |
-| `T-met-off` | `dc4-core-metrics` | `AFDESK_B_OFF` 켜면 행이 생기지 않음, 끄면 생김 | 둘 다 확인 |
+| `T-met-off` | `dc4-core-metrics` | `is_class_b_disabled_values` 주입값이 켜짐이면 행이 생기지 않고 `GET /api/decision-metrics/summary`가 `404 decision_metrics_disabled`, 꺼짐이면 생김 | 둘 다 확인 |
 | `T-met-journey` | `dc4-reg-metrics` | `r02`·`r03` 뒤 `GET /api/decision-metrics/summary`로 카드 수와 코드별 합계 | 심은 시나리오 개수와 일치 |
 | `T-guid-delivery` | `dc4-guidance` | 1:1 봇 녹화의 `instructionsContains` 새 문구, `…NotContains` 옛 문구. MCP·룸·세션 상수 단위 시험 | 통과 |
 | `T-guid-regress` | `dc4-guidance` | 문구 변경 뒤 `r01`~`r03` 재실행 | 변경 전과 같은 통과 |
@@ -470,22 +497,30 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 | `dc4-spec` | `design/SPEC/notes/decision-card-dc4-*.md`, `design/SPEC/CONTRACTS.md` §26.8 11·12항과 변경 기록, `design/fixtures/decision-cards/conversation-ref/*.json` | 없음(이 PR) | 설계·계약·픽스처 |
 | `dc4-reg-neg` | `tests/journeys/regression/r01-decision-card-negatives.journey.json` | 없음 | `T-reg-r01` |
 | `dc4-reg-ground` | `tests/journeys/regression/r02-decision-card-grounding.journey.json` | 없음 | `T-reg-r02` |
-| `dc4-db` | `server-rs/crates/af-desk-db/**`(신규 마이그레이션, `conversation_quotes.rs`·`decision_metrics.rs`, `lib.rs`, `write_sessions.rs`의 `TurnOrigin`·`input.origin`, `storage_maintenance.rs`의 묘비). 환경 변수 읽기 없음 | `dc4-spec`(시그니처) | `T-ref-origin`(DB 쪽), `T-ref-purge`, `T-ref-corpus`(DB 쪽), 지표 삽입·갱신 시험 |
-| `dc4-core-ref` | `server-rs/crates/af-desk-server/src/{decision_evidence.rs, decision_grounding.rs, session_genui.rs, session_runner.rs, agy_routing.rs, room_runner.rs, triangulation.rs, conversation_grounding.rs(신규)}`, `routes_batch3/{bot_genui_skills.rs, sessions_inbox_orch.rs}`(소유자 지점 `Owner` 인자) | `dc3`(병합됨), `dc4-db` | `T-ref-norm`·`T-ref-limits`·`T-ref-failclosed`·`T-ref-classb`·`T-ref-order`·`T-ref-writeback`·`T-ref-wiring`·`T-ref-triangulation`·`T-ref-origin`(서버 쪽) |
-| `dc4-core-metrics` | `server-rs/crates/af-desk-server/src/{decision_metrics.rs(신규), features/read_api/decision_metrics.rs(신규), features/read_api/mod.rs(라우터 등록), decision_evidence.rs(요약 확장), decision_grounding.rs(요약 전달), session_genui.rs(`SessionGenuiBlocks`), session_runner.rs·room_runner.rs·agy_routing.rs(생성 기록 호출)}`, `routes_batch3/{bot_genui_skills.rs, bots_platform.rs, sessions_inbox_orch.rs}`(선택 기록 호출) | `dc4-core-ref`(같은 파일), `dc4-db` | `T-met-key`·`T-met-select`·`T-met-route-*`·`T-met-api`·`T-met-off` |
+| `dc4-db` | `server-rs/crates/af-desk-db/**`(신규 마이그레이션, `conversation_quotes.rs`·`decision_metrics.rs`, `lib.rs`, `write_sessions.rs`의 `TurnOrigin` 필수 인자·`input.origin`, `rooms.rs`의 `RoomBotTurnOutcome.created_card_ids`, `storage_maintenance.rs`의 묘비·완료 시 재적용)와 **`TurnOrigin`의 모든 호출자**: `server-rs/crates/af-desk-server/src/routes_batch3/{sessions_inbox_orch.rs(`dispatch_session_turn_action`·`_inner`·`_locked`·`dispatch_granted_role_turn`·`deliver_user_message_to_session`·두 `RoleWakePort` 구현·`:1071`·`:1998`), derived_sessions.rs}`, `orchestration/role_wake.rs`, `session_runner.rs`, `automation_engine.rs`, 시험(`af-desk-db/tests`·`af-desk-server/tests`·인라인 시험)의 기계적 `Host` 인자. DB 쪽은 환경 변수를 읽지 않는다 | `dc4-spec`(시그니처) | `T-ref-origin`, `T-ref-purge`, `T-ref-purge-race`, `T-ref-corpus`(DB 쪽), 지표 삽입·갱신 시험 |
+| `dc4-core-ref` | `server-rs/crates/af-desk-server/src/{decision_evidence.rs, decision_grounding.rs, session_genui.rs, session_runner.rs, agy_routing.rs, room_runner.rs, triangulation.rs, conversation_grounding.rs(신규, Class B 경계·`UNSHIP_TRIGGER`)}`, `routes_batch3/bot_genui_skills.rs`. `sessions_inbox_orch.rs`는 건드리지 않는다 | `dc3`(병합됨), `dc4-db` | `T-ref-norm`·`T-ref-corpus`(서버 쪽)·`T-ref-limits`·`T-ref-failclosed`·`T-ref-classb`·`T-ref-order`·`T-ref-writeback`·`T-ref-wiring`·`T-ref-triangulation` |
+| `dc4-core-metrics` | `server-rs/crates/af-desk-server/src/{decision_metrics.rs(신규, Class B 경계·`UNSHIP_TRIGGER`), features/read_api/decision_metrics.rs(신규), routes_batch1/mod.rs(라우터 등록), decision_evidence.rs(요약 확장), decision_grounding.rs(요약 전달), session_genui.rs(`SessionGenuiBlocks`), session_runner.rs·room_runner.rs(생성 기록 호출)}`, `routes_batch3/{bot_genui_skills.rs, bots_platform.rs, sessions_inbox_orch.rs}`(선택 기록 호출). `agy_routing.rs`는 건드리지 않는다 | `dc4-core-ref`(같은 파일), `dc4-db` | `T-met-key`·`T-met-select`·`T-met-route-*`·`T-met-api`·`T-met-off`·`T-met-record` |
 | `dc4-reg-ref` | `tests/journeys/regression/r03-decision-card-conversation-ref.journey.json` | `dc4-core-ref` | `T-reg-r03` |
 | `dc4-reg-metrics` | `r02`·`r03`에 지표 단언 단계 추가 | `dc4-core-metrics`, `dc4-reg-ground`, `dc4-reg-ref` | `T-met-journey` |
-| `dc4-gpui` | `experiments/desk-gpui/crates/desk-gpui/src/{evidence_decision_card.rs, evidence_decision_card_tests.rs, genui_view.rs, bots_pane.rs(`host_verified` 설정)}`, `experiments/desk-gpui/crates/desk-gpui/src/gallery/fixtures/decision_cards.rs`(안내 문구 사본), `desk-gpui/tests/{genui_thread_g57_real_server.rs, bot_genui_skills_g66_g67_real_server.rs}`, `experiments/desk-gpui/crates/desk-protocol/src/{decision_evidence.rs, genui.rs}` | `dc4-spec`(픽스처로 병렬) | `T-ref-chip-gpui`·`T-ref-nonhost-gpui`·`T-ref-protocol`·`T-ref-e2e-gpui`·`T-reg-gpui-bot` |
-| `dc4-web` | `app/apps/web/src/components/ui/decision-card.tsx`, `app/apps/web/test/decision-card.test.tsx`, `app/apps/web/e2e/session-decision-card.spec.ts` | `dc4-spec`(픽스처로 병렬) | `T-ref-chip-web`·`T-ref-e2e-web` |
-| `dc4-android` | `mobile/android/core/model/.../DecisionCardModels.kt`, 매퍼·시험(`DecisionCardRenderTest.kt` 등) | `dc4-spec`(픽스처로 병렬) | `T-ref-chip-android`·`T-ref-e2e-android` |
-| `dc4-ios` | `mobile/ios/Packages/AgentFlowKit/Sources/{AgentFlowDomain/Models/DecisionEvidenceModels.swift, AgentFlowAGUI/DecisionEvidenceJsonParser.swift}`, `Tests/AgentFlowKitTests/DecisionCardTests.swift`, `mobile/ios/Packages/AgentFlowKitRealServerTests/**/SessionDecisionCardRealServerTests.swift` | `dc4-spec`(픽스처로 병렬) | `T-ref-chip-ios`·`T-ref-e2e-ios` |
+| `dc4-reg-bot` | `experiments/desk-gpui/crates/desk-gpui/tests/bot_genui_skills_g66_g67_real_server.rs` | 없음 | `T-reg-gpui-bot` |
+| `dc4-gpui` | `experiments/desk-gpui/crates/desk-gpui/src/{evidence_decision_card.rs, evidence_decision_card_tests.rs, genui_view.rs, bots_pane.rs(`host_verified` 설정), thread_pane.rs(`host_verified` 설정, `:7914`·`:7982`)}`, `experiments/desk-gpui/crates/desk-gpui/src/gallery/fixtures/decision_cards.rs`(안내 문구 사본), `experiments/desk-gpui/crates/desk-protocol/src/{decision_evidence.rs, genui.rs}` | `dc4-spec`(픽스처로 병렬) | `T-ref-chip-gpui`·`T-ref-nonhost-gpui`·`T-ref-protocol` |
+| `dc4-web` | `app/apps/web/src/components/ui/decision-card.tsx`, `app/apps/web/src/lib/decision-queries.ts`(와이어 Zod 스키마), `app/apps/web/test/decision-card.test.tsx` | `dc4-spec`(픽스처로 병렬) | `T-ref-chip-web` |
+| `dc4-android` | `mobile/android/core/model/.../DecisionCardModels.kt`, 매퍼·시험(`DecisionCardRenderTest.kt` 등) | `dc4-spec`(픽스처로 병렬) | `T-ref-chip-android` |
+| `dc4-ios` | `mobile/ios/Packages/AgentFlowKit/Sources/{AgentFlowDomain/Models/DecisionEvidenceModels.swift, AgentFlowAGUI/DecisionEvidenceJsonParser.swift}`, `Tests/AgentFlowKitTests/DecisionCardTests.swift` | `dc4-spec`(픽스처로 병렬) | `T-ref-chip-ios` |
+| `dc4-e2e-gpui` | `experiments/desk-gpui/crates/desk-gpui/tests/genui_thread_g57_real_server.rs` | `dc4-gpui`, `dc4-db`, `dc4-core-ref` | `T-ref-e2e-gpui` |
+| `dc4-e2e-web` | `app/apps/web/e2e/session-decision-card.spec.ts` | `dc4-web`, `dc4-db`, `dc4-core-ref` | `T-ref-e2e-web` |
+| `dc4-e2e-ios` | `mobile/ios/Packages/AgentFlowKitRealServerTests/**/SessionDecisionCardRealServerTests.swift` | `dc4-ios`, `dc4-db`, `dc4-core-ref` | `T-ref-e2e-ios` |
+| `dc4-e2e-android` | 수동 에뮬레이터 E2E 증거(PR 본문), 보조 `DecisionCardRenderTest.kt` | `dc4-android`, `dc4-db`, `dc4-core-ref` | `T-ref-e2e-android` |
 | `dc4-guidance` | `server-rs/crates/af-desk-server/src/decision_evidence.rs`(상수 문장), `agy_routing.rs`(도구 설명), `design/SPEC/notes/evidence-decision-cards.md`(문구 사본) | `dc4-core-ref`·`dc4-core-metrics`(같은 파일), `dc4-reg-neg`·`dc4-reg-ground`·`dc4-reg-ref` 통과 | `T-guid-*` |
+
+**불변식: 모든 패키지 PR은 병합된 상태에서 워크스페이스가 컴파일돼야 한다.** 시그니처를 바꾸는 패키지는 그 시그니처의 모든 호출자를 같은 PR에서 바꾼다(shim·옛 시그니처 유지 금지). 이 규칙 때문에 `TurnOrigin`과 그 서버 호출자가 `dc4-db`에 함께 있다.
 
 병렬 가능 묶음(서로 다른 파일 집합이라 동시에 작업할 수 있다):
 
-1. `dc4-spec` / `dc4-reg-neg` / `dc4-reg-ground` / `dc4-db` / `dc4-gpui` / `dc4-web` / `dc4-android` / `dc4-ios` — 파일 겹침 없음. 클라이언트 4개는 `dc4-spec`의 픽스처를 입력으로 병렬 진행한다. `dc4-gpui`는 `desk-protocol`과 `desk-gpui` 두 크레이트(독립 워크스페이스)에 걸쳐도 서버 파일과 겹치지 않는다.
-2. 겹침이 있어 순서를 지키는 것: `dc4-db` → `dc4-core-ref` → `dc4-core-metrics` → `dc4-guidance`. `dc4-core-ref`는 `dc4-db`와 파일은 안 겹치지만 `af-desk-db` 함수를 호출하므로 컴파일 순서상 `dc4-db`가 먼저 병합돼야 한다(파일 겹침이 없다는 것과 병합 순서는 별개다). `dc4-core-ref`·`dc4-core-metrics`·`dc4-guidance`는 `decision_evidence.rs`와 네 호출 지점을 공유한다.
-3. 여정 파일 3개는 서로 다른 파일이라 동시에 작성할 수 있다. `r03`의 통과 시점만 `dc4-core-ref`에 묶인다.
+1. 먼저 병렬로 시작할 수 있는 것: `dc4-spec` / `dc4-reg-neg` / `dc4-reg-ground` / `dc4-reg-bot` / `dc4-db` / `dc4-gpui` / `dc4-web` / `dc4-android` / `dc4-ios` — 파일 겹침이 없고 서로의 병합을 기다리지 않는다. 클라이언트 칩 패키지 4개는 `dc4-spec`의 픽스처 `01`(`expected.chips`)·`03`을 입력으로 쓰고 서버 구현이 없어도 단위 시험으로 완결된다. `dc4-gpui`는 `desk-protocol`과 `desk-gpui` 두 크레이트(독립 워크스페이스)에 걸쳐도 서버 파일과 겹치지 않는다.
+2. 서버 순서: `dc4-db` → `dc4-core-ref` → `dc4-core-metrics` → `dc4-guidance`. `dc4-core-ref`는 `af-desk-db` 함수와 `TurnOrigin`을 쓰므로 `dc4-db`가 먼저 병합돼야 한다. 세 패키지는 `decision_evidence.rs`·`decision_grounding.rs`·`session_runner.rs`·`room_runner.rs`·`bot_genui_skills.rs`를 공유하고 `dc4-core-metrics`는 `sessions_inbox_orch.rs`도 만지므로(`dc4-db` 뒤) 병렬이 아니다.
+3. E2E 패키지 4개(`dc4-e2e-*`)는 서버가 `conversation_ref`를 받아야 실서버에서 칩을 만들 수 있으므로(현재 서버는 `quote`·`messageId` 키를 거부하고 모르는 종류를 버린다, `decision_evidence.rs:513`, `:631`) `dc4-db`·`dc4-core-ref`와 각 클라이언트 칩 패키지가 병합된 뒤에만 착수·병합한다. 칩 패키지가 E2E 증거 없이 병합돼 `REVIEW.md` §8을 어기는 일을 막으려는 분리다.
+4. 여정 파일 3개는 서로 다른 파일이라 동시에 작성할 수 있다. `r03`의 통과 시점만 `dc4-core-ref`에 묶인다.
 
 `dc3`는 main에 병합됐다(`7ce12ef4c`, #622–#626). `dc3-gpui`가 `evidence_decision_card.rs`를 바꿨으므로 `dc4-*` 클라이언트 패키지는 최신 main을 기준으로 착수한다. 순서 충돌은 없다.
 
@@ -497,22 +532,22 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 | 2 | 고정 안내 문구를 "호스트는 형식만 확인"에서 "호스트는 형식과 원본 존재만 확인"으로 바꾼다(§4.5) | 변경: "에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인" | 네 클라이언트 상수와 그 상수를 고정한 시험(관측 25), `dc4-*` 클라이언트 칩 PR에서 반영. 비호스트 블록은 기존 문구 유지(§4.5) |
 | 3 | 부정형 지침 변경 전에 지표 기준선을 요구할지(§6.2) | G-a: 기준선 대기 없음, `r01`~`r03` 통과 뒤 즉시 | `dc4-guidance` PR에 기존 카드 0건 명시 |
 
-1라운드 리뷰 반영에서 소유자 확정을 바꾼 항목은 없다. 아래 선택은 리뷰 반영에서 정한 구현 방침이며 §4.3.1·§4.4·§4.5·§5.3에 대안 비교가 있다: 세션 소유자 표시(M-a), 클라이언트 직접 파싱 블록 처리((a)), Class B 끔 상태의 fail-closed, 카드 키 정의.
+1·2라운드 리뷰 반영에서 소유자 확정을 바꾼 항목은 없다. 아래 선택은 리뷰 반영에서 정한 구현 방침이며 §4.3.1·§4.4·§4.5·§5.3에 대안 비교가 있다: 세션 소유자 표시(M-a), 클라이언트 직접 파싱 블록 처리((a)), Class B 끔 상태의 fail-closed, 카드 키 정의.
 
 ## 10. `[미확인]` 모음
 
 이번 라운드에서 코드로 해소한 항목: 룸 `POST` 응답의 메시지 id(`/message/messageId`, 관측 12), 룸에 비소유자 메시지를 넣는 경로(`originClass`, 관측 12), 푸시 본문(관측 32), Android 모르는 근거 종류 표시(관측 24), 봇 GenUI 제출 값 키(키 이름에 의존하지 않는 규칙으로 대체, §5.3), 지침 문구 고정 시험(관측 21 → `server-rs`에 없음, 문서 사본만).
 
-- 파생 세션 생성 엔드포인트 이름(R3-10). `derived_sessions.rs`의 경로를 구현 시 확인한다.
+- 가짜 프로바이더에서 `POST /api/sessions/:id/handoff`가 파생 세션을 만들어 첫 사용자 항목까지 내는지(R3-10). `r03` 작성자가 먼저 실행해 확인하고 불가하면 DB 시험(`T-ref-origin`)이 그 경로를 맡는다.
 - 4개 클라이언트가 보내는 한글 입력의 유니코드 정규화 형태(§4.3). 불일치는 `quote_not_found`로 닫힌다.
 - 세션 소유자 항목 읽기·선택 추정 쿼리의 실제 계획·비용(§4.3.1, §5.3). `dc4-db`가 `EXPLAIN QUERY PLAN`으로 확인한다.
 - 확인 쌍 64개 × 1 MiB 최악 입력의 소요 시간(§4.3). `T-ref-limits`가 통과만 확인한다.
+- 룸 MCP 경로의 `ActionProposalSpec.evidence_summary`가 판정 요약을 제안과 함께 `room_runner.rs`의 카드 저장까지 나르는지(§5.3). 구현 시 필드 배선을 확인한다.
 - 룸 태그 경로 안내와 세션 PM·오케스트레이터 안내가 녹화의 `instructions`/`prompt` 중 어디에 실리는지(§6.3). `dc4-guidance`가 실측한다.
-- `dispatch_session_turn_action` 호출자의 최종 열거(§4.3.1). `send-now`는 큐 행이 소유자 HTTP로만 생성되므로 `Owner`로 해소했다.
 - 읽기 API가 클라이언트 표시 가림 규칙(`snapshot.capabilities`)의 대상인지(§5.5). 화면이 없어 아닐 것으로 본다.
 
 ## 11. Unship (`ADR-0002` §2.3)
 
-- `conversation_ref` 대조(`conversation_grounding.rs`)는 Class B다. 3개월 실측에서 `quote_not_found`와 `conversation_ref` 근거가 결정 카드 근거의 1% 미만이면 판정기의 대화 분기와 허용 키를 지우고 클라이언트 칩 분기를 제거한다. 순수 정규화와 강등 규칙, 소유자 표시(`input.origin`)는 영구 코어(Class A) 쪽에 남는다.
-- `decision_card_metrics`와 지표 기록은 Class B다. 도구 출력 저장안(보류)에 대한 판단이 끝나면 테이블·API·기록 호출을 모두 지운다. 판단 전에도 `AFDESK_B_OFF`로 끌 수 있다.
+- `conversation_ref` 대조(`conversation_grounding.rs`, `UNSHIP_TRIGGER` 상수 선언)는 Class B다. 3개월 실측에서 `quote_not_found`와 `conversation_ref` 근거가 결정 카드 근거의 1% 미만이면 판정기의 대화 분기와 허용 키를 지우고 클라이언트 칩 분기를 제거한다. 순수 정규화와 강등 규칙, 소유자 표시(`input.origin`)는 영구 코어(Class A) 쪽에 남는다.
+- `decision_card_metrics`와 지표 기록(`decision_metrics.rs`, `UNSHIP_TRIGGER` 상수 선언)은 Class B다. 도구 출력 저장안(보류)에 대한 판단이 끝나면 테이블·API·기록 호출을 모두 지운다. 판단 전에도 `AFDESK_B_OFF`로 끌 수 있다.
 - 회귀 세트 `tests/journeys/regression/r0*`는 지우지 않는다. 호스트 강제 규칙이 남는 한 필요하다.
