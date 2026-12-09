@@ -643,7 +643,10 @@ fn is_bidi_or_invisible_control(ch: char) -> bool {
     )
 }
 
-fn strip_untrusted_control_and_bidi_chars(value: &str, preserve_newlines: bool) -> String {
+pub(crate) fn strip_untrusted_control_and_bidi_chars(
+    value: &str,
+    preserve_newlines: bool,
+) -> String {
     value
         .chars()
         .filter(|&ch| {

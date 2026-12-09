@@ -203,7 +203,10 @@ fn inline_a2ui_normalization_and_genui_choice_form_evidence_render() {
         let _ = render_genui_block_default(&form_block, "설계 봇", pal, &cb);
         assert!(render_option_claims_section(&claims, pal).is_some());
         assert!(render_option_claims_section(&OptionClaims::default(), pal).is_none());
-        assert!(render_unverified_section(&ee, &el, pal).is_none());
+        assert!(
+            render_unverified_section_with_heading(&ee, &el, pal, UNVERIFIED_HEADING_KO, 0)
+                .is_none()
+        );
         assert!(render_genui_evidence_header(&ee, false, &el, pal).is_none());
     }
 }

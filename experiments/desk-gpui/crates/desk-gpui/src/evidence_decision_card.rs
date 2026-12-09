@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use desk_protocol::decision_evidence::{
     EVIDENCE_OUTPUT_DISPLAY_LINES, MAX_EVIDENCE_LINE, MAX_TRIANGULATION_CHECK_REFS,
@@ -12,14 +12,16 @@ use desk_protocol::{
     RoomActionKind, RoomActionProposalOption, RoomCardEvidenceState, RoomOwnerCard, UnverifiedItem,
 };
 use gpui::{
-    Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, Stateful,
-    StatefulInteractiveElement, Styled, div, px, rgb, rgba,
+    Bounds, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels,
+    Stateful, StatefulInteractiveElement, Styled, div, px, rgb, rgba,
 };
 
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemePalette, dashed_unfilled_pill, genui, neutral_chip, radius,
     space, status_pill, type_scale, well_surface,
 };
+
+pub type GenUiLayoutProbe = Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>;
 
 pub const EVIDENCE_PROVENANCE_NOTICE_KO: &str = "에이전트 제시 근거 · 호스트는 형식만 확인";
 pub const ROOM_MISSING_EVIDENCE_NOTICE_KO: &str = "근거 미제시";
@@ -1104,14 +1106,6 @@ pub fn render_option_claims_section(claims: &OptionClaims, p: &ThemePalette) -> 
     Some(box_el)
 }
 
-pub fn render_unverified_section(
-    evidence: &CardEvidence,
-    labels: &HashMap<String, String>,
-    p: &ThemePalette,
-) -> Option<Div> {
-    render_unverified_section_with_heading(evidence, labels, p, UNVERIFIED_HEADING_KO, 0)
-}
-
 pub fn render_unverified_section_with_heading(
     evidence: &CardEvidence,
     labels: &HashMap<String, String>,
@@ -1128,7 +1122,7 @@ pub fn render_unverified_section_probed(
     p: &ThemePalette,
     heading: &str,
     grounding_skipped: u32,
-    heading_probe: Option<(crate::genui_view::GenUiLayoutProbe, String)>,
+    heading_probe: Option<(GenUiLayoutProbe, String)>,
 ) -> Option<Div> {
     let heading = heading.trim();
     let skipped = format_grounding_skipped(grounding_skipped);
