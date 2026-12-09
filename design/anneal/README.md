@@ -7,6 +7,7 @@ Local / opt-in Linux formal verification harness using [`google/anneal`](https:/
 - Production source: `server-rs/crates/af-desk-server/src/orchestration/hold_gate_scalars.rs`
 - Production callers: `GlobalHoldGate::{note_estop_observation, activate, release_pause}` in `server-rs/crates/af-desk-server/src/orchestration/fleet_projector.rs`
 - Verification package: `design/anneal/hold_gate_scalars/{request.json,Spec.lean,Proof.lean}` (`scope: crate`)
+- Second package (`dc3`, #616): `design/anneal/decision_grounding_scalars/` proves `server-rs/crates/af-desk-server/src/decision_grounding_scalars.rs`; see its README.
 
 ### Universally Proven Invariants (`Spec.specs`)
 
