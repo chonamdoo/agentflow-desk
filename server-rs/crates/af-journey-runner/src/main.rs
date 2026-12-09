@@ -134,7 +134,16 @@ fn load_spec(path: &Path) -> Result<JourneySpec, String> {
 }
 
 fn default_dir(dir: Option<PathBuf>) -> Result<PathBuf, String> {
-    let fallback = || find_repo_root().map(|r| r.join("tests/journeys"));
+    default_dir_for_run(dir, false)
+}
+
+fn default_dir_for_run(dir: Option<PathBuf>, expect_fail: bool) -> Result<PathBuf, String> {
+    let sub = if expect_fail {
+        "tests/journeys-redlist"
+    } else {
+        "tests/journeys"
+    };
+    let fallback = || find_repo_root().map(|r| r.join(sub));
     dir.or_else(fallback).ok_or_else(|| "specify --dir".into())
 }
 
@@ -200,7 +209,7 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
                     vec![p]
                 }
                 _ => {
-                    let dir = default_dir(o.dir)?;
+                    let dir = default_dir_for_run(o.dir, o.expect_fail)?;
                     paths.fixtures_dir = Some(resolve_fixtures_dir_for_journey_path(&dir));
                     collect_journeys(&dir)?
                 }
@@ -315,14 +324,15 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let expect_fail = opts.expect_fail;
     let Ok(rt) = tokio::runtime::Runtime::new() else {
-        return ExitCode::from(1);
+        return ExitCode::from(if expect_fail { 2 } else { 1 });
     };
     match rt.block_on(execute(cmd, opts)) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("ERROR: {err}");
-            ExitCode::from(1)
+            ExitCode::from(if expect_fail { 2 } else { 1 })
         }
     }
 }
@@ -365,5 +375,23 @@ mod tests {
         assert_eq!(ef.only.as_deref(), Some("X01"));
         assert!(parse_cli("validate", &v(&["--expect-fail"])).is_err());
         assert!(parse_cli("run", &v(&["--expect-fail", "--serve-for-l2"])).is_err());
+
+        let red_dir = default_dir_for_run(None, true).expect("redlist dir");
+        assert!(
+            red_dir.ends_with("tests/journeys-redlist"),
+            "{}",
+            red_dir.display()
+        );
+        let norm_dir = default_dir_for_run(None, false).expect("journeys dir");
+        assert!(
+            norm_dir.ends_with("tests/journeys"),
+            "{}",
+            norm_dir.display()
+        );
+        let custom = PathBuf::from("/tmp/custom-journeys");
+        assert_eq!(
+            default_dir_for_run(Some(custom.clone()), true).expect("custom"),
+            custom
+        );
     }
 }

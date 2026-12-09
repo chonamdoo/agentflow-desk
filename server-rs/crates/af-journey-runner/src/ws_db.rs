@@ -267,3 +267,64 @@ pub fn check_db_assert_classified(db_path: &Path, assert: &DbAssert) -> Result<u
     }
     Ok(count)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn ws_closed_and_missing_client_map_to_harness_while_timeout_maps_to_assertion() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = tokio::spawn(async move {
+            let (stream1, _) = listener.accept().await.expect("acc1");
+            let mut ws1 = tokio_tungstenite::accept_async(stream1).await.expect("hs1");
+            ws1.send(Message::Text(r#"{"type":"hello"}"#.into()))
+                .await
+                .expect("hello1");
+            drop(ws1);
+
+            let (stream2, _) = listener.accept().await.expect("acc2");
+            let mut ws2 = tokio_tungstenite::accept_async(stream2).await.expect("hs2");
+            ws2.send(Message::Text(r#"{"type":"hello"}"#.into()))
+                .await
+                .expect("hello2");
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            drop(ws2);
+        });
+
+        let mut pool = WsClientPool::connect_all(port, &["dropper".into(), "silent".into()])
+            .await
+            .expect("connect");
+
+        let closed_err = pool
+            .wait_for_event_classified("dropper", "any.event", 1000, &BTreeMap::new())
+            .await
+            .expect_err("closed ws must fail");
+        assert!(
+            matches!(closed_err, CheckError::Harness(ref m) if m.contains("closed")),
+            "{closed_err:?}"
+        );
+
+        let missing_err = pool
+            .wait_for_event_classified("ghost", "any.event", 100, &BTreeMap::new())
+            .await
+            .expect_err("missing client must fail");
+        assert!(
+            matches!(missing_err, CheckError::Harness(ref m) if m.contains("missing")),
+            "{missing_err:?}"
+        );
+
+        let timeout_err = pool
+            .wait_for_event_classified("silent", "never.arrives", 80, &BTreeMap::new())
+            .await
+            .expect_err("timeout must fail");
+        assert!(
+            matches!(timeout_err, CheckError::Assertion(ref m) if m.contains("timeout")),
+            "{timeout_err:?}"
+        );
+
+        let _ = srv.await;
+    }
+}

@@ -364,8 +364,38 @@ fn is_normal_rel_path(rel: &str) -> bool {
         && comps.all(|c| matches!(c, Component::Normal(_)))
 }
 
+fn has_empty_fake_assert_array(raw: &Value) -> Option<(String, String)> {
+    let steps = raw.get("steps")?.as_array()?;
+    for st in steps {
+        let sid = st.get("id").and_then(Value::as_str).unwrap_or("");
+        let Some(fa) = st.get("fakeAssert").and_then(Value::as_object) else {
+            continue;
+        };
+        for section in ["recording", "afRecording", "ghRecording"] {
+            let Some(obj) = fa.get(section).and_then(Value::as_object) else {
+                continue;
+            };
+            for (k, v) in obj {
+                if v.as_array().is_some_and(Vec::is_empty) {
+                    return Some((sid.to_string(), format!("{section}.{k}")));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_empty_opt_str(v: &Option<String>) -> bool {
+    v.as_deref().is_some_and(str::is_empty)
+}
+
 pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
-    let s: JourneySpec = serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    let raw_val: Value = serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    if let Some((sid, field)) = has_empty_fake_assert_array(&raw_val) {
+        return Err(format!("step '{sid}' empty array in fakeAssert.{field}"));
+    }
+    let s: JourneySpec =
+        serde_json::from_value(raw_val).map_err(|e| format!("invalid JSON: {e}"))?;
     if s.schema_version != SUPPORTED_SCHEMA_VERSION {
         return Err(format!("unsupported schemaVersion {}", s.schema_version));
     }
@@ -466,14 +496,54 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
             {
                 return Err(format!("step '{}' empty fakeAssert", st.id));
             }
-            if let Some(ni) = &fa.no_invocations
-                && let Some(prov) = &ni.provider
-                && !SUPPORTED_PROVIDERS.contains(&prov.as_str())
+            if let Some(rec) = &fa.recording
+                && (rec.invocation_order == Some(0)
+                    || is_empty_opt_str(&rec.provider)
+                    || is_empty_opt_str(&rec.model)
+                    || is_empty_opt_str(&rec.effort))
             {
-                return Err(format!(
-                    "step '{}' unsupported noInvocations provider '{prov}'",
-                    st.id
-                ));
+                return Err(format!("step '{}' invalid fakeAssert.recording", st.id));
+            }
+            if let Some(af_rec) = &fa.af_recording
+                && (af_rec.invocation_order == Some(0)
+                    || is_empty_opt_str(&af_rec.command)
+                    || is_empty_opt_str(&af_rec.composition)
+                    || is_empty_opt_str(&af_rec.provider)
+                    || is_empty_opt_str(&af_rec.model)
+                    || is_empty_opt_str(&af_rec.effort)
+                    || is_empty_opt_str(&af_rec.absent_command))
+            {
+                return Err(format!("step '{}' invalid fakeAssert.afRecording", st.id));
+            }
+            if let Some(gh_rec) = &fa.gh_recording
+                && (gh_rec.invocation_order == Some(0)
+                    || is_empty_opt_str(&gh_rec.command)
+                    || is_empty_opt_str(&gh_rec.absent_command))
+            {
+                return Err(format!("step '{}' invalid fakeAssert.ghRecording", st.id));
+            }
+            if let Some(ni) = &fa.no_invocations {
+                if let Some(prov) = &ni.provider {
+                    if !SUPPORTED_PROVIDERS.contains(&prov.as_str()) {
+                        return Err(format!(
+                            "step '{}' unsupported noInvocations provider '{prov}'",
+                            st.id
+                        ));
+                    }
+                    if !provs.is_empty() && !provs.contains_key(prov) {
+                        return Err(format!(
+                            "step '{}' noInvocations provider '{prov}' is not stubbed in fixtures.fakeProviders",
+                            st.id
+                        ));
+                    }
+                } else if !provs.is_empty()
+                    && !SUPPORTED_PROVIDERS.iter().all(|p| provs.contains_key(*p))
+                {
+                    return Err(format!(
+                        "step '{}' noInvocations without provider requires all supported providers stubbed in fixtures.fakeProviders",
+                        st.id
+                    ));
+                }
             }
         }
         if let Some(wa) = &st.ws_action
@@ -670,8 +740,32 @@ mod tests {
         no_inv_all["steps"][0]["fakeAssert"] = json!({"noInvocations": {}});
         assert!(chk(no_inv_all).is_ok());
 
+        let mut no_inv_all_partial = base_doc();
+        no_inv_all_partial["fixtures"]["fakeProviders"] = json!({
+            "claude": {"mode": "ok"},
+            "codex": {"mode": "ok"}
+        });
+        no_inv_all_partial["steps"][0]["fakeAssert"] = json!({"noInvocations": {}});
+        assert!(chk(no_inv_all_partial).is_err());
+
+        let mut no_inv_all_full = base_doc();
+        no_inv_all_full["fixtures"]["fakeProviders"] = json!({
+            "claude": {"mode": "ok"},
+            "codex": {"mode": "ok"},
+            "agy": {"mode": "ok"}
+        });
+        no_inv_all_full["steps"][0]["fakeAssert"] = json!({"noInvocations": {}});
+        assert!(chk(no_inv_all_full).is_ok());
+
+        let mut no_inv_unstubbed = base_doc();
+        no_inv_unstubbed["fixtures"]["fakeProviders"] = json!({"claude": {"mode": "ok"}});
+        no_inv_unstubbed["steps"][0]["fakeAssert"] =
+            json!({"noInvocations": {"provider": "codex"}});
+        assert!(chk(no_inv_unstubbed).is_err());
+
         for prov in SUPPORTED_PROVIDERS {
             let mut d = base_doc();
+            d["fixtures"]["fakeProviders"] = json!({ prov: {"mode": "ok"} });
             d["steps"][0]["fakeAssert"] = json!({"noInvocations": {"provider": prov}});
             assert!(chk(d).is_ok(), "{prov}");
         }
@@ -688,11 +782,47 @@ mod tests {
         empty_rec["steps"][0]["fakeAssert"] = json!({"recording": {}});
         assert!(chk(empty_rec).is_err());
 
+        let mut empty_arr_only = base_doc();
+        empty_arr_only["steps"][0]["fakeAssert"] =
+            json!({"recording": {"bypassFlagsContains": []}});
+        assert!(chk(empty_arr_only).is_err());
+
+        let mut empty_arr_mixed = base_doc();
+        empty_arr_mixed["steps"][0]["fakeAssert"] = json!({
+            "recording": {
+                "provider": "claude",
+                "bypassFlagsContains": []
+            }
+        });
+        assert!(chk(empty_arr_mixed).is_err());
+
+        for bad_fa in [
+            json!({"recording": {"invocationOrder": 0}}),
+            json!({"recording": {"provider": ""}}),
+            json!({"recording": {"model": ""}}),
+            json!({"recording": {"effort": ""}}),
+            json!({"afRecording": {"invocationOrder": 0}}),
+            json!({"afRecording": {"command": ""}}),
+            json!({"afRecording": {"composition": ""}}),
+            json!({"afRecording": {"provider": ""}}),
+            json!({"afRecording": {"model": ""}}),
+            json!({"afRecording": {"effort": ""}}),
+            json!({"afRecording": {"absentCommand": ""}}),
+            json!({"afRecording": {"command": "start", "argvContains": []}}),
+            json!({"ghRecording": {"invocationOrder": 0}}),
+            json!({"ghRecording": {"command": ""}}),
+            json!({"ghRecording": {"absentCommand": ""}}),
+            json!({"ghRecording": {"command": "pr list", "argvContains": []}}),
+        ] {
+            let mut d = base_doc();
+            d["steps"][0]["fakeAssert"] = bad_fa.clone();
+            assert!(chk(d).is_err(), "{bad_fa}");
+        }
+
         let mut ok_bypass = base_doc();
         ok_bypass["steps"][0]["fakeAssert"] = json!({
             "recording": {
                 "bypassPresent": false,
-                "bypassFlagsContains": [],
                 "bypassFlagsNotContains": ["--dangerously-skip-permissions"]
             }
         });
@@ -724,14 +854,61 @@ mod tests {
             .join("tests/journeys/schema/journey.v1.schema.json");
         let raw_schema = std::fs::read_to_string(&schema_path).expect("read schema");
         let doc = validate_schema_document(&raw_schema).expect("valid schema");
-        assert!(
-            doc.pointer("/$defs/fakeAssert/properties/noInvocations")
-                .is_some()
+
+        let mut expected_provs: Vec<&str> = SUPPORTED_PROVIDERS.to_vec();
+        expected_provs.sort_unstable();
+        let mut ni_provs: Vec<&str> = doc
+            .pointer("/$defs/noInvocationsAssert/properties/provider/enum")
+            .and_then(Value::as_array)
+            .expect("noInvocations provider enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        ni_provs.sort_unstable();
+        assert_eq!(ni_provs, expected_provs);
+
+        let mut fp_keys: Vec<&str> = doc
+            .pointer("/properties/fixtures/properties/fakeProviders/properties")
+            .and_then(Value::as_object)
+            .expect("fakeProviders properties")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fp_keys.sort_unstable();
+        assert_eq!(fp_keys, expected_provs);
+
+        assert_eq!(
+            doc.pointer("/properties/steps/items/properties/actor/oneOf/0/enum"),
+            Some(&json!(["mobile:standard", "mobile:readonly"]))
         );
-        assert!(
-            doc.pointer("/$defs/noInvocationsAssert/properties/provider/enum")
-                .is_some()
+        assert_eq!(
+            doc.pointer("/properties/steps/items/properties/actor/oneOf/1/not/pattern"),
+            Some(&json!("^mobile:"))
         );
+
+        for def in ["recordingAssert", "afRecordingAssert", "ghRecordingAssert"] {
+            let props = doc
+                .pointer(&format!("/$defs/{def}/properties"))
+                .and_then(Value::as_object)
+                .expect("def properties");
+            assert_eq!(
+                props
+                    .get("invocationOrder")
+                    .and_then(|v| v.get("minimum"))
+                    .and_then(Value::as_u64),
+                Some(1),
+                "{def}.invocationOrder"
+            );
+            for (k, v) in props {
+                if v.get("type").and_then(Value::as_str) == Some("array") {
+                    assert_eq!(
+                        v.get("minItems").and_then(Value::as_u64),
+                        Some(1),
+                        "{def}.{k} must require minItems=1"
+                    );
+                }
+            }
+        }
         assert!(
             doc.pointer("/$defs/recordingAssert/properties/bypassPresent")
                 .is_some()

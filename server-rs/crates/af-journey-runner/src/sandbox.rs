@@ -22,9 +22,10 @@ use url::{Host, Url};
 use crate::fake_cli::{
     AfInvocationRecord, FakeCliStateConfig, FakeProviderSpec, FakeScriptRule, GhInvocationRecord,
     InvocationRecord, SUPPORTED_PROVIDERS, read_af_invocations_jsonl, read_gh_invocations_jsonl,
-    read_invocations_jsonl, write_workspace_file_confined,
+    read_invocations_jsonl, read_invocations_strict, write_workspace_file_confined,
 };
 use crate::schema::{GitRepoFixture, StageSkillFixture};
+use crate::ws_db::CheckError;
 
 pub const SANDBOX_TOKEN: &str = "journey-l1-sandbox-token-0123456789abcdef";
 pub const CLOSED_LOOPBACK_PROXY_URL: &str = "http://127.0.0.1:1";
@@ -715,6 +716,7 @@ impl OutOfProcessSandbox {
             &serde_json::to_vec(&cfg.fake_script).map_err(s)?,
             None,
         )?;
+        write_mode(&fake.join("invocations.jsonl"), b"", None)?;
         let (rq, sq) = (
             sh_quote(&cfg.paths.runner_bin.display().to_string()),
             sh_quote(&fake.display().to_string()),
@@ -801,6 +803,15 @@ impl OutOfProcessSandbox {
 
     pub fn read_invocations(&self) -> Result<Vec<InvocationRecord>, String> {
         read_invocations_jsonl(&self.invocations_path())
+    }
+
+    pub fn read_invocations_strict(&self) -> Result<Vec<InvocationRecord>, String> {
+        read_invocations_strict(&self.invocations_path())
+    }
+
+    pub fn has_stubbed_provider(&self, provider: &str) -> bool {
+        self.cfg.stubbed_providers.contains_key(provider)
+            && self.path("bin").join(provider).is_file()
     }
 
     pub fn read_af_invocations(&self) -> Result<Vec<AfInvocationRecord>, String> {
@@ -903,14 +914,32 @@ impl OutOfProcessSandbox {
         Ok(tok.to_string())
     }
 
+    async fn poll_get_ok(&self, path: &str, label: &str) -> Result<Value, CheckError> {
+        let (st, payload) = self
+            .request(Method::GET, path, None)
+            .await
+            .map_err(CheckError::Harness)?;
+        if st != StatusCode::OK {
+            return Err(CheckError::Harness(format!("{label}: {st} {payload}")));
+        }
+        Ok(payload)
+    }
+
     pub async fn wait_for_session_terminal(&self, sid: &str) -> Result<Value, String> {
+        self.wait_for_session_terminal_classified(sid)
+            .await
+            .map_err(CheckError::into_message)
+    }
+
+    pub async fn wait_for_session_terminal_classified(
+        &self,
+        sid: &str,
+    ) -> Result<Value, CheckError> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let path = format!("/api/sessions/{sid}/snapshot");
+        let label = format!("snapshot {sid}");
         loop {
-            let (st, snap) = self.request(Method::GET, &path, None).await?;
-            if st != StatusCode::OK {
-                return Err(format!("snapshot {sid}: {st} {snap}"));
-            }
+            let snap = self.poll_get_ok(&path, &label).await?;
             let st_s = snap["session"]["status"].as_str().unwrap_or("");
             let busy = snap["turns"].as_array().is_some_and(|ts| {
                 ts.iter().any(|t| {
@@ -924,7 +953,7 @@ impl OutOfProcessSandbox {
                 return Ok(snap);
             }
             if Instant::now() >= deadline {
-                return Err(format!("timeout session {sid}"));
+                return Err(CheckError::Assertion(format!("timeout session {sid}")));
             }
             sleep(Duration::from_millis(25)).await;
         }
@@ -936,13 +965,22 @@ impl OutOfProcessSandbox {
         conv_id: &str,
         msg_id: &str,
     ) -> Result<Value, String> {
+        self.wait_for_bot_terminal_classified(bot_id, conv_id, msg_id)
+            .await
+            .map_err(CheckError::into_message)
+    }
+
+    pub async fn wait_for_bot_terminal_classified(
+        &self,
+        bot_id: &str,
+        conv_id: &str,
+        msg_id: &str,
+    ) -> Result<Value, CheckError> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let path = format!("/api/bots/{bot_id}/messages?conversationId={conv_id}");
+        let label = format!("bot messages {bot_id}");
         loop {
-            let (st, payload) = self.request(Method::GET, &path, None).await?;
-            if st != StatusCode::OK {
-                return Err(format!("bot messages {bot_id}: {st} {payload}"));
-            }
+            let payload = self.poll_get_ok(&path, &label).await?;
             let done = payload["messages"]
                 .as_array()
                 .and_then(|arr| arr.iter().find(|m| m["messageId"].as_str() == Some(msg_id)))
@@ -954,7 +992,9 @@ impl OutOfProcessSandbox {
                 return Ok(payload);
             }
             if Instant::now() >= deadline {
-                return Err(format!("timeout bot {bot_id} message {msg_id}"));
+                return Err(CheckError::Assertion(format!(
+                    "timeout bot {bot_id} message {msg_id}"
+                )));
             }
             sleep(Duration::from_millis(25)).await;
         }
@@ -965,13 +1005,21 @@ impl OutOfProcessSandbox {
         bot_id: &str,
         run_id: &str,
     ) -> Result<Value, String> {
+        self.wait_for_bot_run_terminal_classified(bot_id, run_id)
+            .await
+            .map_err(CheckError::into_message)
+    }
+
+    pub async fn wait_for_bot_run_terminal_classified(
+        &self,
+        bot_id: &str,
+        run_id: &str,
+    ) -> Result<Value, CheckError> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let path = format!("/api/bots/{bot_id}/runs");
+        let label = format!("bot runs {bot_id}");
         loop {
-            let (st, payload) = self.request(Method::GET, &path, None).await?;
-            if st != StatusCode::OK {
-                return Err(format!("bot runs {bot_id}: {st} {payload}"));
-            }
+            let payload = self.poll_get_ok(&path, &label).await?;
             if let Some(run) = payload["runs"]
                 .as_array()
                 .and_then(|arr| arr.iter().find(|r| r["runId"].as_str() == Some(run_id)))
@@ -982,20 +1030,29 @@ impl OutOfProcessSandbox {
                 }
             }
             if Instant::now() >= deadline {
-                return Err(format!("timeout bot run {bot_id} {run_id}"));
+                return Err(CheckError::Assertion(format!(
+                    "timeout bot run {bot_id} {run_id}"
+                )));
             }
             sleep(Duration::from_millis(25)).await;
         }
     }
 
     pub async fn wait_for_room_terminal(&self, room_id: &str) -> Result<Value, String> {
+        self.wait_for_room_terminal_classified(room_id)
+            .await
+            .map_err(CheckError::into_message)
+    }
+
+    pub async fn wait_for_room_terminal_classified(
+        &self,
+        room_id: &str,
+    ) -> Result<Value, CheckError> {
         let deadline = Instant::now() + Duration::from_secs(15);
         let path = format!("/api/bots/rooms/{room_id}");
+        let label = format!("room {room_id}");
         loop {
-            let (st, room) = self.request(Method::GET, &path, None).await?;
-            if st != StatusCode::OK {
-                return Err(format!("room {room_id}: {st} {room}"));
-            }
+            let room = self.poll_get_ok(&path, &label).await?;
             let st_s = room["state"].as_str().unwrap_or("");
             if matches!(
                 st_s,
@@ -1009,7 +1066,9 @@ impl OutOfProcessSandbox {
                 return Ok(room);
             }
             if Instant::now() >= deadline {
-                return Err(format!("timeout room {room_id} state={st_s}"));
+                return Err(CheckError::Assertion(format!(
+                    "timeout room {room_id} state={st_s}"
+                )));
             }
             sleep(Duration::from_millis(25)).await;
         }
@@ -1020,6 +1079,16 @@ impl OutOfProcessSandbox {
         project_id: &str,
         min_updated_at: &str,
     ) -> Result<Value, String> {
+        self.wait_for_factory_tick_classified(project_id, min_updated_at)
+            .await
+            .map_err(CheckError::into_message)
+    }
+
+    pub async fn wait_for_factory_tick_classified(
+        &self,
+        project_id: &str,
+        min_updated_at: &str,
+    ) -> Result<Value, CheckError> {
         self.wait_for_factory_tick_with_mode(project_id, min_updated_at, false)
             .await
     }
@@ -1029,6 +1098,16 @@ impl OutOfProcessSandbox {
         project_id: &str,
         min_updated_at: &str,
     ) -> Result<Value, String> {
+        self.wait_for_factory_tick_settled_classified(project_id, min_updated_at)
+            .await
+            .map_err(CheckError::into_message)
+    }
+
+    pub async fn wait_for_factory_tick_settled_classified(
+        &self,
+        project_id: &str,
+        min_updated_at: &str,
+    ) -> Result<Value, CheckError> {
         self.wait_for_factory_tick_with_mode(project_id, min_updated_at, true)
             .await
     }
@@ -1038,14 +1117,12 @@ impl OutOfProcessSandbox {
         project_id: &str,
         min_updated_at: &str,
         allow_equal_updated_at: bool,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, CheckError> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let path = format!("/api/projects/{project_id}/factory");
+        let label = format!("factory {project_id}");
         loop {
-            let (st, snap) = self.request(Method::GET, &path, None).await?;
-            if st != StatusCode::OK {
-                return Err(format!("factory {project_id}: {st} {snap}"));
-            }
+            let snap = self.poll_get_ok(&path, &label).await?;
             let done = snap["loop"]["loop"]["lastPassAt"].is_string()
                 && (min_updated_at.is_empty()
                     || snap["loop"]["updatedAt"].as_str().is_some_and(|u| {
@@ -1059,7 +1136,9 @@ impl OutOfProcessSandbox {
                 return Ok(snap);
             }
             if Instant::now() >= deadline {
-                return Err(format!("timeout factory tick {project_id}"));
+                return Err(CheckError::Assertion(format!(
+                    "timeout factory tick {project_id}"
+                )));
             }
             sleep(Duration::from_millis(20)).await;
         }
@@ -1904,5 +1983,52 @@ mod tests {
         assert!(!map.contains_key("AFDESK_VAULT_KEY"));
         assert!(!map.contains_key("afdesk_vault_key"));
         assert_eq!(map.get("TMPDIR").map(String::as_str), Some("/tmp/sbox"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_session_terminal_classified_maps_non_200_and_transport_errors_to_harness() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"error\":\"crash\"}";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("af-sb-poll-err-{}", std::process::id()));
+        fs::create_dir_all(&root).expect("mkdir");
+        let mut sb = OutOfProcessSandbox {
+            root: root.clone(),
+            base_url: format!("http://127.0.0.1:{port}"),
+            port,
+            repos: BTreeMap::new(),
+            staged_skills: BTreeMap::new(),
+            cfg: SandboxLaunchConfig::default(),
+            seq: 0,
+            child: None,
+            _root_guard: TempRootGuard(root),
+        };
+        let err_500 = sb
+            .wait_for_session_terminal_classified("s1")
+            .await
+            .expect_err("500 must fail");
+        assert!(
+            matches!(err_500, CheckError::Harness(ref m) if m.contains("500")),
+            "{err_500:?}"
+        );
+        let _ = srv.await;
+
+        sb.base_url = "http://127.0.0.1:1".into();
+        let err_conn = sb
+            .wait_for_session_terminal_classified("s1")
+            .await
+            .expect_err("closed port must fail");
+        assert!(matches!(err_conn, CheckError::Harness(_)), "{err_conn:?}");
     }
 }
