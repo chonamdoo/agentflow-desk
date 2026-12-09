@@ -1403,9 +1403,12 @@ fn canonicalize_genui_option_ids(block: &mut Value) {
                 if id.is_empty() {
                     return false;
                 }
-                if non_empty_str_field(obj, "title").is_none()
-                    && non_empty_str_field(obj, "label").is_none()
-                {
+                let has_name = |field: &str| {
+                    obj.get(field)
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !canonical_option_id(text).is_empty())
+                };
+                if !has_name("title") && !has_name("label") {
                     obj.insert("title".to_string(), Value::String(id.clone()));
                 }
                 obj.insert("id".to_string(), Value::String(id));
@@ -1427,8 +1430,14 @@ fn canonicalize_genui_option_ids(block: &mut Value) {
     }
 }
 
+fn canonicalize_genui_option_ids_if_allowed(block: &mut Value) {
+    if genui_block_allows_options(block) {
+        canonicalize_genui_option_ids(block);
+    }
+}
+
 pub fn normalize_genui_block_agent_input(block: &mut Value, clean_text: &impl Fn(&str) -> String) {
-    canonicalize_genui_option_ids(block);
+    canonicalize_genui_option_ids_if_allowed(block);
     let Some(root) = block.as_object_mut() else {
         return;
     };
@@ -1553,7 +1562,7 @@ pub fn normalize_stored_decision(
         recommendation,
         unverified,
         unverified_overflow: overflow,
-        grounding_skipped: 0,
+        grounding_skipped: raw_evidence.grounding_skipped,
         triangulation: raw_evidence.triangulation,
     };
 
@@ -2374,6 +2383,29 @@ mod tests {
                 .iter()
                 .all(|u| u["optionId"].is_null() || u["optionId"] == "a")
         );
+    }
+
+    #[test]
+    fn control_only_titles_fall_back_to_the_canonical_id_and_forms_keep_ids() {
+        let mut block = json!({
+            "kind": "choice_list",
+            "options": [{ "id": "a", "title": "\u{202e}\u{7}", "label": " " }]
+        });
+        normalize_genui_block_agent_input(&mut block, &redact_clean_text);
+        assert_eq!(block["options"][0]["title"], "a");
+        let mut form = json!({ "kind": "form", "fields": [], "options": [{ "id": "\u{202e}" }] });
+        canonicalize_genui_option_ids_if_allowed(&mut form);
+        assert_eq!(form["options"][0]["id"], "\u{202e}");
+    }
+
+    #[test]
+    fn stored_decision_preserves_grounding_skipped() {
+        let raw = CardEvidence {
+            grounding_skipped: 5,
+            ..CardEvidence::default()
+        };
+        let (_, _, out) = normalize_stored_decision(&[], &OptionClaims::default(), raw);
+        assert_eq!(out.grounding_skipped, 5);
     }
 
     #[test]
