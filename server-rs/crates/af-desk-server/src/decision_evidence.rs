@@ -1016,13 +1016,20 @@ pub(crate) fn non_empty_str_field<'a>(obj: &'a Map<String, Value>, key: &str) ->
         .filter(|s| !s.is_empty())
 }
 
+pub(crate) fn genui_block_kind(root: &Map<String, Value>) -> Option<String> {
+    let content = root.get("content").and_then(Value::as_object);
+    let payload = root.get("payload").and_then(Value::as_object);
+    [Some(root), content, payload]
+        .into_iter()
+        .flatten()
+        .find_map(|map| {
+            non_empty_str_field(map, "kind").or_else(|| non_empty_str_field(map, "componentType"))
+        })
+        .map(|kind| kind.to_lowercase())
+}
+
 pub(crate) fn is_optionless_genui_block(root: &Map<String, Value>) -> bool {
-    let content_obj = root.get("content").and_then(Value::as_object);
-    let raw_kind = non_empty_str_field(root, "kind")
-        .or_else(|| non_empty_str_field(root, "componentType"))
-        .or_else(|| content_obj.and_then(|c| non_empty_str_field(c, "kind")))
-        .or_else(|| content_obj.and_then(|c| non_empty_str_field(c, "componentType")));
-    raw_kind.is_some_and(|k| k.eq_ignore_ascii_case("form"))
+    genui_block_kind(root).is_some_and(|kind| kind == "form")
 }
 
 pub(crate) fn genui_block_allows_options(block: &Value) -> bool {

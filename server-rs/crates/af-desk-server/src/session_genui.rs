@@ -4,12 +4,14 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
+use af_redact::strip_untrusted_control_and_bidi_chars;
+
 use crate::agy_routing::redact_clean_text;
 use crate::decision_evidence::{
-    GENUI_CONTAINER_PATHS, is_optionless_genui_block, non_empty_str_field,
+    GENUI_CONTAINER_PATHS, genui_block_kind, non_empty_str_field,
     normalize_genui_block_agent_input, resolve_genui_options_key,
 };
-use crate::decision_grounding::FileLineGrounder;
+use crate::decision_grounding::{FileLineGrounder, container_at};
 use crate::decision_grounding_scalars::{admit_genui_block, fence_closes};
 
 pub const A2UI_CATALOG_ID: &str = "agentflow.a2ui.v1";
@@ -111,16 +113,11 @@ enum DecisionKind {
 
 fn decision_kind(block: &Value) -> Option<DecisionKind> {
     let root = block.as_object()?;
-    if is_optionless_genui_block(root) {
-        return Some(DecisionKind::Form);
+    match genui_block_kind(root)?.as_str() {
+        "form" => Some(DecisionKind::Form),
+        "choice_list" => Some(DecisionKind::ChoiceList),
+        _ => None,
     }
-    let content = root.get("content").and_then(Value::as_object);
-    let raw = non_empty_str_field(root, "kind")
-        .or_else(|| non_empty_str_field(root, "componentType"))
-        .or_else(|| content.and_then(|c| non_empty_str_field(c, "kind")))
-        .or_else(|| content.and_then(|c| non_empty_str_field(c, "componentType")))?;
-    raw.eq_ignore_ascii_case("choice_list")
-        .then_some(DecisionKind::ChoiceList)
 }
 
 fn options_container(block: &Value) -> Option<(&Map<String, Value>, &'static str)> {
@@ -314,12 +311,31 @@ fn hoist_root_kind(block: &mut Value, kind: DecisionKind) {
     let Some(root) = block.as_object_mut() else {
         return;
     };
-    if non_empty_str_field(root, "kind").is_none() {
-        let name = match kind {
-            DecisionKind::ChoiceList => "choice_list",
-            DecisionKind::Form => "form",
+    let name = match kind {
+        DecisionKind::ChoiceList => "choice_list",
+        DecisionKind::Form => "form",
+    };
+    root.insert("kind".to_string(), Value::String(name.to_string()));
+}
+
+fn strip_option_name_controls(block: &mut Value) {
+    for path in GENUI_CONTAINER_PATHS {
+        let Some(container) = container_at(block, path) else {
+            continue;
         };
-        root.insert("kind".to_string(), Value::String(name.to_string()));
+        let Some(key) = resolve_genui_options_key(container, true) else {
+            continue;
+        };
+        let Some(Value::Array(options)) = container.get_mut(key) else {
+            continue;
+        };
+        for option in options.iter_mut().filter_map(Value::as_object_mut) {
+            for field in ["title", "label", "subtitle", "detail"] {
+                if let Some(Value::String(text)) = option.get_mut(field) {
+                    *text = strip_untrusted_control_and_bidi_chars(text, false);
+                }
+            }
+        }
     }
 }
 
@@ -333,10 +349,11 @@ pub fn build_session_genui_blocks(text: &str, grounder: &mut FileLineGrounder) -
         let Some(kind) = decision_kind(&block) else {
             continue;
         };
+        hoist_root_kind(&mut block, kind);
+        strip_option_name_controls(&mut block);
         redact_block_strings(&mut block);
         normalize_genui_block_agent_input(&mut block, &redact_clean_text);
         grounder.ground_genui_block(&mut block);
-        hoist_root_kind(&mut block, kind);
         let mut entry = Map::new();
         entry.insert("fenceIndex".to_string(), json!(fence.index));
         if kind == DecisionKind::ChoiceList
@@ -356,8 +373,14 @@ pub fn build_session_genui_blocks(text: &str, grounder: &mut FileLineGrounder) -
     blocks
 }
 
+pub fn has_target_fence_open(text: &str) -> bool {
+    text.lines().any(|line| {
+        parse_fence_open(line.trim_start()).is_some_and(|(_, _, rest)| is_a2ui_lang(rest.trim()))
+    })
+}
+
 pub async fn build_session_genui_blocks_in(text: &str, root: Option<PathBuf>) -> Vec<Value> {
-    if !text.contains("```") && !text.contains("~~~") {
+    if !has_target_fence_open(text) {
         return Vec::new();
     }
     let text = text.to_string();
@@ -643,5 +666,58 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         assert!(blocks[0].get("a2ui").is_none());
         assert!(blocks[0]["block"].get("options").is_none());
+    }
+
+    #[test]
+    fn kind_is_read_from_root_content_or_payload_trimmed_and_overwritten() {
+        let option = json!([{ "id": "a", "title": "A" }]);
+        for block in [
+            json!({ "kind": " CHOICE_LIST ", "options": option }),
+            json!({ "content": { "kind": "Choice_List", "options": option } }),
+            json!({ "payload": { "kind": " choice_list", "options": option } }),
+            json!({ "payload": { "componentType": "CHOICE_LIST ", "options": option } }),
+        ] {
+            let text = format!("```a2ui\n{block}\n```");
+            let blocks = build_session_genui_blocks(&text, &mut FileLineGrounder::new(None));
+            assert_eq!(blocks.len(), 1, "{block}");
+            assert_eq!(blocks[0]["block"]["kind"], "choice_list", "{block}");
+        }
+        let form = "```a2ui\n{\"payload\":{\"kind\":\" Form \"},\"title\":\"f\"}\n```";
+        let blocks = build_session_genui_blocks(form, &mut FileLineGrounder::new(None));
+        assert_eq!(blocks[0]["block"]["kind"], "form");
+        assert!(blocks[0].get("a2ui").is_none());
+        let other = "```a2ui\n{\"kind\":\"chart\",\"payload\":{\"kind\":\"choice_list\"}}\n```";
+        assert!(build_session_genui_blocks(other, &mut FileLineGrounder::new(None)).is_empty());
+    }
+
+    #[test]
+    fn option_names_lose_control_and_bidi_characters() {
+        let text = "```a2ui\n{\"kind\":\"choice_list\",\"options\":[{\"id\":\"a\",\"title\":\"A\\u202e\\u0007B\",\"subtitle\":\"s\\u2066x\"}]}\n```";
+        let blocks = build_session_genui_blocks(text, &mut FileLineGrounder::new(None));
+        let option = &blocks[0]["block"]["options"][0];
+        assert_eq!(option["title"], "AB");
+        assert_eq!(option["subtitle"], "sx");
+        let components = blocks[0]["a2ui"]["components"]
+            .as_array()
+            .expect("components");
+        let text_of = |id: &str| {
+            components
+                .iter()
+                .find(|c| c["id"] == id)
+                .map(|c| c["text"].clone())
+        };
+        assert_eq!(text_of("t_a"), Some(json!("AB")));
+        assert_eq!(text_of("s_a"), Some(json!("sx")));
+    }
+
+    #[test]
+    fn target_fence_precheck_matches_only_target_opening_lines() {
+        assert!(has_target_fence_open("x\n  ```a2ui\n{}\n```"));
+        assert!(has_target_fence_open("~~~~GenUI\n{}"));
+        assert!(has_target_fence_open("\u{a0}```a2ui\n{}"));
+        assert!(!has_target_fence_open("```rust\nlet a = 1;\n```"));
+        assert!(!has_target_fence_open("mention ```a2ui``` inline"));
+        assert!(!has_target_fence_open("```a2ui json\n{}\n```"));
+        assert!(!has_target_fence_open("no fences"));
     }
 }

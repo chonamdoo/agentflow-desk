@@ -15,7 +15,9 @@ use crate::decision_evidence::{
 use crate::decision_grounding_scalars::{
     FILE_ADMIT_SKIP, GROUNDING_LINE_OUT_OF_RANGE, admit_grounding_file, classify_line_range,
 };
-use crate::file_line_check::{count_file_lines, file_line_numbers_valid, normalize_file_line_path};
+use crate::file_line_check::{
+    count_segment_lines, file_line_numbers_valid, normalize_file_line_path, relative_segments,
+};
 
 pub const CODE_FILE_NOT_FOUND: &str = "file_not_found";
 pub const CODE_LINE_OUT_OF_RANGE: &str = "line_out_of_range";
@@ -60,15 +62,6 @@ impl FileLineGrounder {
         }
     }
 
-    fn count_for(&mut self, path: &str) -> LineCount {
-        let root = self.root.as_deref();
-        *self.lines.entry(path.to_string()).or_insert_with(|| {
-            normalize_file_line_path(path)
-                .and_then(|valid| count_file_lines(&valid, root))
-                .map_err(|_| CODE_FILE_NOT_FOUND)
-        })
-    }
-
     fn check(
         &mut self,
         item: &EvidenceItem,
@@ -78,20 +71,35 @@ impl FileLineGrounder {
             return None;
         }
         let path = item.path.as_deref().unwrap_or_default();
-        let admission =
-            admit_grounding_file(self.lines.len() as u64, self.lines.contains_key(path));
-        if admission == FILE_ADMIT_SKIP {
-            summary.grounding_skipped += 1;
-            return None;
-        }
-        let count = match self.count_for(path) {
-            Ok(count) => count,
-            Err(code) => return Some(code),
+        let Ok(segments) =
+            normalize_file_line_path(path).and_then(|valid| relative_segments(&valid))
+        else {
+            return Some(CODE_FILE_NOT_FOUND);
         };
         let line = item.line.unwrap_or(0);
         if !file_line_numbers_valid(line, item.line_end) {
             return Some(CODE_FILE_NOT_FOUND);
         }
+        let Some(root) = self.root.as_deref() else {
+            return Some(CODE_FILE_NOT_FOUND);
+        };
+        let key = segments
+            .iter()
+            .map(|seg| seg.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        let admission =
+            admit_grounding_file(self.lines.len() as u64, self.lines.contains_key(&key));
+        if admission == FILE_ADMIT_SKIP {
+            summary.grounding_skipped += 1;
+            return None;
+        }
+        let count = match *self.lines.entry(key).or_insert_with(|| {
+            count_segment_lines(&segments, Some(root)).map_err(|_| CODE_FILE_NOT_FOUND)
+        }) {
+            Ok(count) => count,
+            Err(code) => return Some(code),
+        };
         let verdict = classify_line_range(
             u64::from(line),
             u64::from(item.line_end.unwrap_or(0)),
@@ -233,6 +241,8 @@ impl FileLineGrounder {
             };
             if container_has_any_evidence_field(container, allow_options) {
                 total.merge(&self.ground_genui_container(container, allow_options));
+            } else {
+                container.remove("groundingSkipped");
             }
         }
         total
@@ -280,6 +290,8 @@ impl FileLineGrounder {
                 "groundingSkipped".to_string(),
                 Value::Number(summary.grounding_skipped.into()),
             );
+        } else {
+            container.remove("groundingSkipped");
         }
         if summary.dropped_evidence == 0 {
             return summary;
@@ -722,6 +734,64 @@ mod tests {
             evidence.unverified_overflow as usize,
             MAX_GROUNDING_FILES_PER_TURN as usize - MAX_UNVERIFIED_ITEMS
         );
+    }
+
+    #[test]
+    fn t1_unchecked_paths_do_not_use_the_file_cap() {
+        let root = TempRoot::new();
+        root.write("f.rs", b"a\n");
+        let mut claims: Vec<EvidenceClaim> = (0..=MAX_GROUNDING_FILES_PER_TURN as usize)
+            .map(|n| file_claim(&format!("bad{n}"), &format!(".env.n{n}"), 1, None))
+            .collect();
+        claims.insert(0, file_claim("real", "f.rs", 5, None));
+        let (kept, evidence, summary) = ground(claims, None, &root.0);
+        assert_eq!(summary.grounding_skipped, 0);
+        assert!(kept.impact.is_empty());
+        assert!(
+            evidence
+                .unverified
+                .iter()
+                .any(|u| u.text == "real" && u.code.as_deref() == Some("line_out_of_range"))
+        );
+    }
+
+    #[test]
+    fn t1_equivalent_relative_paths_share_one_cache_slot() {
+        let root = TempRoot::new();
+        root.write("src/a.rs", b"a\nb\n");
+        let mut grounder = FileLineGrounder::new(Some(&root.0));
+        let mut summary = GroundingSummary::default();
+        for path in ["src/a.rs", "./src/a.rs", "src/./a.rs", "src//a.rs"] {
+            let item = EvidenceItem {
+                kind: "file_line".to_string(),
+                path: Some(path.to_string()),
+                line: Some(2),
+                ..EvidenceItem::default()
+            };
+            assert_eq!(grounder.check(&item, &mut summary), None, "{path}");
+        }
+        assert_eq!(grounder.lines.len(), 1);
+    }
+
+    #[test]
+    fn injected_grounding_skipped_is_removed_when_nothing_was_skipped() {
+        let root = TempRoot::new();
+        root.write("f.rs", b"a\n");
+        let evidence_option = json!({
+            "id": "a",
+            "title": "A",
+            "impact": [{ "text": "c", "evidence": [{ "kind": "file_line", "path": "f.rs", "line": 1 }] }]
+        });
+        for mut block in [
+            json!({ "kind": "choice_list", "groundingSkipped": 99, "content": { "groundingSkipped": 99, "options": [{ "id": "a", "title": "A" }] } }),
+            json!({ "kind": "choice_list", "groundingSkipped": 99, "content": { "groundingSkipped": 99, "options": [evidence_option.clone()] } }),
+            json!({ "kind": "choice_list", "groundingSkipped": 99, "payload": { "groundingSkipped": 99, "options": [evidence_option] } }),
+        ] {
+            let before = block.to_string();
+            let summary = FileLineGrounder::new(Some(&root.0)).ground_genui_block(&mut block);
+            assert_eq!(summary.grounding_skipped, 0);
+            assert!(!block.to_string().contains("groundingSkipped"), "{before}");
+        }
     }
 
     #[test]

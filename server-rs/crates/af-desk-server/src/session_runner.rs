@@ -5458,7 +5458,7 @@ async fn build_session_turn_genui_blocks(
     session: &SessionRecord,
     text: &str,
 ) -> Vec<Value> {
-    if !text.contains("```") && !text.contains("~~~") {
+    if !crate::session_genui::has_target_fence_open(text) {
         return Vec::new();
     }
     let root = resolve_session_read_workspace_dir(db, data_dir, session)
