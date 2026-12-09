@@ -180,7 +180,7 @@ object GenUiActivityMapper {
         return array.mapNotNull { elem ->
             val obj = elem as? JsonObject ?: return@mapNotNull null
             val idPrim = obj["id"] as? JsonPrimitive
-            val id = idPrim?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) ?: return@mapNotNull null
+            val id = DecisionEvidenceSanitizer.cleanId(idPrim?.takeIf { it.isString }?.contentOrNull).takeIf(String::isNotEmpty) ?: return@mapNotNull null
             val title = obj.firstCleanString("title", "label").orEmpty()
             val subtitle = obj.firstCleanString("subtitle", "detail").orEmpty()
             val claims = DecisionEvidenceJsonParser.parseOptionClaims(obj)
@@ -201,11 +201,11 @@ object GenUiActivityMapper {
             val parsedOptions = parseSelectOptionsLossy(container)
             when {
                 basePayload.options.isNotEmpty() && parsedOptions.isNotEmpty() -> {
-                    val baseIdCounts = basePayload.options.groupingBy { DecisionEvidenceSanitizer.cleanText(it.id) }.eachCount()
+                    val baseIdCounts = basePayload.options.groupingBy { DecisionEvidenceSanitizer.cleanId(it.id) }.eachCount()
                     val queues = mutableMapOf<String, ArrayDeque<GenUiSelectOption>>()
                     parsedOptions.forEach { queues.getOrPut(it.id, ::ArrayDeque).addLast(it) }
                     basePayload.options.map { o ->
-                        val cleanId = DecisionEvidenceSanitizer.cleanText(o.id)
+                        val cleanId = DecisionEvidenceSanitizer.cleanId(o.id)
                         val q = queues[cleanId]
                         if (q.isNullOrEmpty()) {
                             o
