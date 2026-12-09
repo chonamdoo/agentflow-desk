@@ -54,7 +54,9 @@ object GenUiActivityMapper {
             val block = entryObj["block"] as? JsonObject ?: return@mapNotNull null
             val fenceIndex = (entryObj["fenceIndex"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: return@mapNotNull null
             val blockId = (entryObj["blockId"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: "$itemId:$fenceIndex"
-            val content = JsonObject(block.filterKeys { it != "a2ui" } + ("blockId" to JsonPrimitive(blockId)))
+            val isChoiceList = (block["kind"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase() == "choice_list"
+            val dropped = if (isChoiceList) setOf("a2ui", "components", "messages") else emptySet()
+            val content = JsonObject(block.filterKeys { it !in dropped } + ("blockId" to JsonPrimitive(blockId)))
             val request = toRequest(botDisplayName, AgUiActivity("$MESSAGE_ID_PREFIX$blockId", ACTIVITY_TYPE, content, updatedAt))
                 ?: return@mapNotNull null
             CoreGenUiBlock(fenceIndex, GenUiPolicyGate.evaluate(request))
@@ -177,7 +179,8 @@ object GenUiActivityMapper {
         val array = optionsArr ?: itemsArr ?: return persistentListOf()
         return array.mapNotNull { elem ->
             val obj = elem as? JsonObject ?: return@mapNotNull null
-            val id = obj.firstCleanString("id") ?: return@mapNotNull null
+            val idPrim = obj["id"] as? JsonPrimitive
+            val id = DecisionEvidenceSanitizer.cleanId(idPrim?.takeIf { it.isString }?.contentOrNull).takeIf(String::isNotEmpty) ?: return@mapNotNull null
             val title = obj.firstCleanString("title", "label").orEmpty()
             val subtitle = obj.firstCleanString("subtitle", "detail").orEmpty()
             val claims = DecisionEvidenceJsonParser.parseOptionClaims(obj)
@@ -198,11 +201,11 @@ object GenUiActivityMapper {
             val parsedOptions = parseSelectOptionsLossy(container)
             when {
                 basePayload.options.isNotEmpty() && parsedOptions.isNotEmpty() -> {
-                    val baseIdCounts = basePayload.options.groupingBy { DecisionEvidenceSanitizer.cleanText(it.id) }.eachCount()
+                    val baseIdCounts = basePayload.options.groupingBy { DecisionEvidenceSanitizer.cleanId(it.id) }.eachCount()
                     val queues = mutableMapOf<String, ArrayDeque<GenUiSelectOption>>()
                     parsedOptions.forEach { queues.getOrPut(it.id, ::ArrayDeque).addLast(it) }
                     basePayload.options.map { o ->
-                        val cleanId = DecisionEvidenceSanitizer.cleanText(o.id)
+                        val cleanId = DecisionEvidenceSanitizer.cleanId(o.id)
                         val q = queues[cleanId]
                         if (q.isNullOrEmpty()) {
                             o

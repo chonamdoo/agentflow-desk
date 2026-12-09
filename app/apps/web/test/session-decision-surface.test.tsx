@@ -8,6 +8,7 @@ import {
   renderableDecisionEntries,
   stripRenderedA2UiFences,
 } from "@/components/thread/session-decision-surface";
+import { hasChoiceOptions } from "@/components/ui/core-choice-surface";
 import { createMockClient } from "@/lib/api/mock";
 import { renderWithClient } from "./utils";
 
@@ -143,6 +144,72 @@ describe("session inline decision surface from core genuiBlocks", () => {
     block.content.groundingSkipped = 3;
     const { surface } = mount(wire({ block: block as Rec }));
     expect(surface.textContent).toContain("검사 생략 3건");
+  });
+
+  it("does not mark an option with an empty id as active before any selection", () => {
+    const block = {
+      kind: "choice_list",
+      title: "순서",
+      content: {
+        options: [
+          { id: "", label: "이름 없음" },
+          { id: "b", label: "B 안" },
+        ],
+      },
+    };
+    const { surface } = mount(wire({ block, a2ui: null }));
+    const pressed = Array.from(surface.querySelectorAll("button[aria-pressed]"));
+    expect(pressed.map((button) => button.getAttribute("aria-pressed"))).toEqual(["false"]);
+    expect(surface.textContent).not.toContain("이름 없음");
+  });
+
+  it("does not offer a choice surface when every option lacks an id", () => {
+    expect(
+      hasChoiceOptions({ kind: "choice_list", content: { options: [{ id: "  " }, {}] } }),
+    ).toBe(false);
+    expect(
+      hasChoiceOptions({ kind: "choice_list", content: { options: [{ id: "" }, { id: "b" }] } }),
+    ).toBe(true);
+  });
+
+  it("sends exactly the text it displays for an id-only option stored with the canonical id as title", async () => {
+    const block = {
+      kind: "choice_list",
+      title: "순서",
+      content: { options: [{ id: "only-id", title: "only-id" }] },
+    };
+    const { sendMessage, surface } = mount(wire({ block, a2ui: null }));
+    const option = within(surface).getByRole("button", { name: "only-id" });
+    const shown = option.textContent ?? "";
+    fireEvent.click(option);
+    fireEvent.click(confirmOf(surface));
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledWith("s-1", { text: shown }, "send"));
+  });
+
+  it("falls back to the cleaned id for the displayed and submitted name", async () => {
+    const block = {
+      kind: "choice_list",
+      title: "순서",
+      content: { options: [{ id: "\u202Etxt.exe" }] },
+    };
+    const { sendMessage, surface } = mount(wire({ block, a2ui: null }));
+    const option = within(surface).getByRole("button", { name: "txt.exe" });
+    expect(option.textContent).toBe("txt.exe");
+    fireEvent.click(option);
+    fireEvent.click(confirmOf(surface));
+    await waitFor(() =>
+      expect(sendMessage).toHaveBeenCalledWith("s-1", { text: "txt.exe" }, "send"),
+    );
+  });
+
+  it("shows skipped evidence checks on a session form", () => {
+    const block = {
+      kind: "form",
+      title: "정보",
+      content: { fields: [{ id: "a", label: "A" }], groundingSkipped: 4 },
+    };
+    const { surface } = mount(wire({ block, a2ui: null }));
+    expect(surface.textContent).toContain("검사 생략 4건");
   });
 
   it("lets an a2ui-less choice_list be picked and confirmed, using label then id as the name", async () => {

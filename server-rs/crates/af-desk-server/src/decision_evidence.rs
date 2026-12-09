@@ -175,6 +175,8 @@ pub struct CardEvidence {
     pub unverified: Vec<UnverifiedItem>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unverified_overflow: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub grounding_skipped: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triangulation: Option<CardTriangulation>,
 }
@@ -184,6 +186,7 @@ impl CardEvidence {
         self.recommendation.is_none()
             && self.unverified.is_empty()
             && self.unverified_overflow == 0
+            && self.grounding_skipped == 0
             && self.triangulation.is_none()
     }
 }
@@ -270,6 +273,7 @@ pub fn evidence_rejected_card() -> CardEvidence {
             code: Some("evidence_rejected".to_string()),
         }],
         unverified_overflow: 0,
+        grounding_skipped: 0,
         triangulation: None,
     }
 }
@@ -925,6 +929,7 @@ fn synthesize_card_evidence(
         recommendation,
         unverified: agent_unverified,
         unverified_overflow: overflow,
+        grounding_skipped: 0,
         triangulation: None,
     };
     if card.is_empty() { None } else { Some(card) }
@@ -1496,6 +1501,7 @@ pub fn normalize_stored_decision(
         recommendation,
         unverified,
         unverified_overflow: overflow,
+        grounding_skipped: raw_evidence.grounding_skipped,
         triangulation: raw_evidence.triangulation,
     };
 
@@ -2283,6 +2289,33 @@ mod tests {
         for item in &ev.unverified {
             assert_eq!(item.code.as_deref(), Some("invalid_evidence"));
         }
+    }
+
+    #[test]
+    fn bot_progress_group_items_without_ids_are_stored_unchanged() {
+        let original = json!({
+            "kind": "progress_group",
+            "title": "진행",
+            "items": [
+                { "label": "no id" },
+                { "id": " \u{202e} ", "label": "x" },
+                { "id": "a" },
+                { "id": "a" }
+            ]
+        });
+        let mut block = original.clone();
+        normalize_genui_block_agent_input(&mut block, &redact_clean_text);
+        assert_eq!(block, original);
+    }
+
+    #[test]
+    fn stored_decision_preserves_grounding_skipped() {
+        let raw = CardEvidence {
+            grounding_skipped: 5,
+            ..CardEvidence::default()
+        };
+        let (_, _, out) = normalize_stored_decision(&[], &OptionClaims::default(), raw);
+        assert_eq!(out.grounding_skipped, 5);
     }
 
     #[test]

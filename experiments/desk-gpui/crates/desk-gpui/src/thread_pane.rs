@@ -5475,11 +5475,23 @@ fn parse_list_item_line(trimmed: &str) -> Option<(bool, String)> {
     None
 }
 
+pub(crate) fn choice_submit_label(
+    options: &[desk_protocol::GenUiOption],
+    option_id: &str,
+) -> String {
+    options
+        .iter()
+        .find(|opt| opt.id == option_id)
+        .map(|opt| opt.title.trim().to_string())
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| option_id.to_string())
+}
+
 pub(crate) fn parse_message_blocks(text: &str) -> Vec<MessageBlock> {
-    let lines: Vec<&str> = text
-        .split('\n')
-        .map(|raw_line| raw_line.strip_suffix('\r').unwrap_or(raw_line))
-        .collect();
+    let mut lines: Vec<&str> = text.lines().collect();
+    if text.ends_with('\n') {
+        lines.push("");
+    }
     let mut blocks = Vec::new();
     let mut prose_lines: Vec<&str> = Vec::new();
     let mut code_lines: Vec<&str> = Vec::new();
@@ -7951,19 +7963,10 @@ fn render_assistant_message(
                                 });
                             let choice_tx = a2ui_ctx.tx.clone();
                             let choice_session_id = a2ui_ctx.session_id.clone();
-                            let choice_titles: Vec<(String, String)> = a2ui_block
-                                .options()
-                                .into_iter()
-                                .map(|opt| (opt.id, opt.title))
-                                .collect();
+                            let choice_options = a2ui_block.options();
                             let on_select_choice: GenUiChoiceHandler =
                                 Arc::new(move |bid: String, option_id: String| {
-                                    let label = choice_titles
-                                        .iter()
-                                        .find(|(id, _)| *id == option_id)
-                                        .map(|(_, title)| title.trim().to_string())
-                                        .filter(|t| !t.is_empty())
-                                        .unwrap_or(option_id);
+                                    let label = choice_submit_label(&choice_options, &option_id);
                                     let _ = choice_tx.try_send(A2UiThreadAction::SelectChoice {
                                         session_id: choice_session_id.clone(),
                                         block_id: bid,
@@ -9593,6 +9596,47 @@ mod tests {
             other => panic!("expected Sent, got {other:?}"),
         }
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn choice_submit_label_equals_displayed_name_for_canonical_core_title() {
+        let block: desk_protocol::GenUiBlock = serde_json::from_value(serde_json::json!({
+            "blockId": "b",
+            "botId": "",
+            "status": "open",
+            "content": {
+                "kind": "choice_list",
+                "options": [{"id": "ab", "title": "ab"}, {"id": "\u{202e}cd\u{7}", "title": "cd"}]
+            }
+        }))
+        .expect("block");
+        let options = block.options();
+        for opt in &options {
+            assert_eq!(choice_submit_label(&options, &opt.id), opt.title.trim());
+        }
+        assert_eq!(choice_submit_label(&options, "\u{202e}cd\u{7}"), "cd");
+    }
+
+    #[test]
+    fn choice_submit_label_matches_displayed_option_when_root_and_content_both_carry_options() {
+        let entry: desk_protocol::InlineGenUiBlock = serde_json::from_value(serde_json::json!({
+            "blockId": "b",
+            "fenceIndex": 0,
+            "block": {
+                "kind": "choice_list",
+                "options": [{"id": "r", "title": "루트"}],
+                "content": {"options": [{"id": "n", "title": "중첩"}]}
+            }
+        }))
+        .expect("entry");
+        let block = entry.to_genui_block("b").expect("block");
+        let options = block.options();
+        assert_eq!(options.len(), 1);
+        assert_eq!(
+            choice_submit_label(&options, &options[0].id),
+            options[0].title
+        );
+        assert_eq!(options[0].title, "중첩");
     }
 
     #[test]

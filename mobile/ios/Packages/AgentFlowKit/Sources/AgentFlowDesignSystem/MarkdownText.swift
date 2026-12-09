@@ -39,11 +39,11 @@ public enum MarkdownBlockParser {
     }
 
     public static func targetFences(in text: String) -> [TargetFence] {
-        targetFences(inLines: normalizedLines(text))
+        targetFences(inLines: fenceLines(text))
     }
 
     public static func textWithoutTargetFences(_ text: String) -> String {
-        let lines = normalizedLines(text)
+        let lines = fenceLines(text)
         var removed = Set<Int>()
         for fence in targetFences(inLines: lines) { removed.formUnion(fence.openLine...fence.closeLine) }
         return lines.enumerated().filter { !removed.contains($0.offset) }.map(\.element).joined(separator: "\n")
@@ -80,19 +80,44 @@ public enum MarkdownBlockParser {
         return result
     }
 
-    private static func fenceRun(_ line: String) -> (marker: Character, length: Int, info: String)? {
-        let body = line.drop(while: { $0.isWhitespace })
+    static func fenceLines(_ text: String) -> [String] {
+        var lines: [String] = []
+        var current = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" {
+                if current.last == "\r" { current.removeLast() }
+                lines.append(String(current))
+                current = String.UnicodeScalarView()
+            } else {
+                current.append(scalar)
+            }
+        }
+        if !current.isEmpty { lines.append(String(current)) }
+        return lines
+    }
+
+    static func isFenceWhitespace(_ scalar: Unicode.Scalar) -> Bool {
+        UnicodeWhiteSpace.contains(scalar)
+    }
+
+    private static func fenceRun(_ line: String) -> (marker: Unicode.Scalar, length: Int, info: String)? {
+        let body = line.unicodeScalars.drop(while: isFenceWhitespace)
         guard let marker = body.first, marker == "`" || marker == "~" else { return nil }
         let run = body.prefix(while: { $0 == marker })
         guard run.count >= 3 else { return nil }
         let rest = body.dropFirst(run.count)
         if marker == "`", rest.contains("`") { return nil }
-        let info = String(rest.drop(while: { $0.isWhitespace }).reversed().drop(while: { $0.isWhitespace }).reversed())
-        return (marker, run.count, info)
+        let leading = rest.drop(while: isFenceWhitespace)
+        var end = leading.endIndex
+        while end > leading.startIndex {
+            let before = leading.index(before: end)
+            if isFenceWhitespace(leading[before]) { end = before } else { break }
+        }
+        return (marker, run.count, String(leading[leading.startIndex..<end]))
     }
 
     public static func splitting(_ text: String, replacingA2UiFences replaced: Set<Int>) -> [InlineFenceSegment] {
-        let lines = normalizedLines(text)
+        let lines = fenceLines(text)
         let fences = targetFences(inLines: lines).filter { replaced.contains($0.index) }
         var segments: [InlineFenceSegment] = []
         var cursor = 0

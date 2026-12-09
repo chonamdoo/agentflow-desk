@@ -12,7 +12,7 @@ use crate::decision_evidence::{
     CardEvidence, CardTriangulation, EvidenceClaim, OptionClaims, deserialize_claims_lossy,
     filter_stored_claims_only, normalize_genui_container_in_place_with_options,
     normalize_stored_decision, parse_block_claims_from_container,
-    parse_card_evidence_from_container, parse_claims_lossy,
+    parse_card_evidence_from_container, parse_claims_lossy, strip_untrusted_control_and_bidi_chars,
 };
 use crate::error::DeskError;
 
@@ -639,12 +639,16 @@ fn first_non_blank(candidates: [String; 2]) -> String {
 
 impl From<GenUiOptionWire> for GenUiOption {
     fn from(wire: GenUiOptionWire) -> Self {
+        let id = wire.id.trim().to_string();
+        let cleaned_id = strip_untrusted_control_and_bidi_chars(&id, false)
+            .trim()
+            .to_string();
         let title = first_non_blank([wire.title, wire.label]);
-        let title = first_non_blank([title, wire.id.clone()]);
+        let title = first_non_blank([title, cleaned_id]);
         Self {
             subtitle: first_non_blank([wire.subtitle, wire.detail]),
             title,
-            id: wire.id,
+            id,
             selected: wire.selected,
             impact: wire.impact,
             pros: wire.pros,
@@ -1300,6 +1304,7 @@ impl GenUiBlock {
             })
             .or_else(|| extract_vec_field(Some(&self.payload), "items"))
             .unwrap_or_default();
+        opts.retain(|opt| !opt.id.trim().is_empty());
         for opt in &mut opts {
             opt.impact = filter_stored_claims_only(&opt.impact);
             opt.pros = filter_stored_claims_only(&opt.pros);

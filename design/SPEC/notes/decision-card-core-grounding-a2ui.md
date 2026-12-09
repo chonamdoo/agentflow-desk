@@ -83,11 +83,12 @@ C2는 요구(생성 시 실재 검증)를 충족할 수 없어 C1로 정한다.
 - 근거가 버려져 주장의 유효 근거가 0개가 되면 기존 N4 규칙대로 `unverified`로 옮긴다. 이때 `code`는 그 주장에서 마지막으로 버린 사유(`file_not_found` 또는 `line_out_of_range`)다.
 - 추천의 근거가 모두 버려지면 기존 N5 규칙대로 추천을 제거하고 `code: "invalid_evidence"`로 옮긴다.
 - 파일 내용은 저장·전송하지 않는다. 줄 수만 쓴다.
+- 잔여 위험(중간 경로 TOCTOU): 검사기는 `O_NOFOLLOW`로 경로를 마디별로 열고 열린 fd와 디스크의 `dev`/`ino`를 다시 대조하지만, 마디 열기와 재대조 사이에 같은 사용자가 중간 디렉터리를 바꿔치기하는 경쟁은 완전히 닫지 못한다. `openat` 연쇄는 `unsafe` 금지와 `rustix` 미채택(매니페스트 변경 불가)으로 쓰지 않았다. 노출은 줄 수 하나(파일 내용 비전송)이고 공격자는 같은 사용자 권한이어야 한다. Windows 경로(`cfg(not(unix))`)는 `symlink_metadata`로 마디를 확인하고 마지막 파일을 `FILE_FLAG_OPEN_REPARSE_POINT`로 열 뿐이어서 중간 디렉터리의 정션(마운트 포인트)을 다시 대조하지 못한다(`is_symlink`가 정션을 심볼릭 링크로 보지 않는다). 비-Windows 비-unix 대상은 플래그 없이 같은 마디 확인만 한다. 삭제·승급 조건(Unship Trigger): `rustix`(또는 안전한 `openat2`/`RESOLVE_BENEATH` 래퍼)가 허용되면 `open_regular_file`을 fd 기준 `openat` 연쇄로 교체하고 재대조 단계를 지운다.
 
 ### 3.3 세션 인라인 블록 저장
 
 - 펜스 추출은 코어 `session_genui.rs` `extract_a2ui_fences`와 GPUI `thread_pane.rs`의 줄 단위 상태 기계와 같다. 네 화면이 같은 알고리즘을 쓴다.
-  1. 줄 단위로 읽고 앞 공백(Unicode `White_Space`, Rust `char::is_whitespace`와 같은 집합, NBSP 포함)을 무시한다.
+  1. 줄 단위로 읽는다. 줄은 LF에서만 나누고 LF 바로 앞의 CR 하나만 지운다(Rust `str::lines`와 같다. LF 없이 텍스트 끝에 있는 CR을 포함해 그 밖의 CR은 일반 문자다). 앞 공백, 정보 문자열의 앞뒤 공백, 닫는 줄 뒤의 공백 모두(Unicode `White_Space`, Rust `char::is_whitespace`와 같은 집합, NBSP·NEL 포함, U+001C–U+001F 제외)을 무시한다.
   2. 여는 줄: `` ` `` 또는 `~` 3개 이상. 백틱 여는 줄의 정보 문자열에 백틱이 있으면 펜스가 아니다(본문 속 ```` ```a2ui``` ```` 언급). 나머지(정보 문자열)를 trim해서 `a2ui` 또는 `genui`와 대소문자 무시로 **정확히** 같을 때만 대상 펜스다(`a2ui json`은 대상 아님).
   3. 펜스 안에서는 닫는 줄 말고는 아무것도 해석하지 않는다(다른 언어 펜스 안의 예시 `a2ui` 펜스는 세지 않는다).
   4. 닫는 줄: 여는 줄과 같은 문자, 길이가 여는 줄 이상, 그 뒤에 공백만.
@@ -146,6 +147,9 @@ C2는 요구(생성 시 실재 검증)를 충족할 수 없어 C1로 정한다.
 
 - 코어는 저장 전에 결정 블록의 루트 `kind`를 정식값(`choice_list` 또는 `form`, 소문자·공백 없음)으로 덮어쓴다. 판정은 루트·`content`·`payload` 순으로 `kind`를 찾아 trim·소문자 비교한다. 클라이언트는 루트 `kind`만 본다.
 - 코어는 옵션 이름·부제목에서 제어 문자와 양방향(bidi) 제어 문자를 지운 값을 저장한다. 클라이언트는 저장값을 trim만 해서 표시·전송한다.
+- 옵션 id 표준화는 세션 `choice_list` 블록에만 코어가 적용한다(`session_genui.rs`). 제어·양방향 문자를 지우고 trim한 값을 저장하고, 비면 그 옵션을 `options`와 `items` 모두에서 빼며, 객체가 아닌 옵션 원소도 뺀다. 같은 표준형 id가 다시 나오면 처음 것만 남긴다. `title`·`label`이 모두 비거나 제어·양방향 문자뿐이면 표준형 id를 `title`로 저장한다. `recommendation.optionId`와 `unverified[].optionId`도 같은 표준형으로 바꾼다. 공용 정규화(`normalize_genui_block_agent_input`)는 옵션 id를 건드리지 않으므로 봇 블록(`progress_group` 항목 포함)은 `items`가 그대로 저장되고, 봇 경로의 id 정리는 네 화면이 id에서 표시 이름을 가져올 때 같은 방식(제어·양방향 문자 제거, trim)으로 한다.
+- `choice_list` 블록은 코어가 surface를 직접 만들므로, 모델이 넣은 루트 `a2ui`·`components`·`messages` 키를 저장 전에 지운다. `form` 블록은 타입이 틀린 키만 지운다(`a2ui`가 객체가 아니거나 `components`·`messages`가 배열이 아닌 경우). 올바른 타입이면 모델이 쓴 A2UI 폼의 기존 동작대로 둔다.
+- 룸 카드도 `groundingSkipped`를 `CardEvidence`에 싣는다(0이면 생략). 네 화면의 룸 카드가 `검사 생략 N건`을 표시한다.
 - 코어는 `block` 전체 문자열 값(옵션 `title`·`subtitle`·`label`·`detail`, 블록 `title`, `form` 필드 포함)에 `af_redact`의 비밀 가림을 적용한 뒤 surface를 만든다. 근거 필드만 가리던 기존 정규화를 넓힌다.
 - 한 assistant 항목의 결정 블록은 최대 `MAX_GENUI_BLOCKS_PER_ITEM`(8)개다. 넘는 펜스는 `genuiBlocks`에 넣지 않고 원문으로 남긴다. `genuiBlocks` 직렬화 크기는 `MAX_GENUI_BLOCKS_BYTES`(256 KiB) 이하이며, 넘으면 뒤에서부터 항목을 뺀다.
 - `dataModel.unverifiedText`는 A2UI 평가기의 문자열 상한(4,096자, `a2ui-expressions.ts:256`, `a2ui_expressions.rs`)보다 작게 4,000자에서 자르고 끝에 `…`를 붙인다. 목록 전체는 `block`의 `unverified`에 그대로 있다.

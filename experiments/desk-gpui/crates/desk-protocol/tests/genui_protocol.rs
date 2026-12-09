@@ -1537,3 +1537,136 @@ fn core_block_with_odd_root_scalars_still_builds_a_card_with_its_stored_decision
     assert_eq!(block.options().len(), 2);
     assert_eq!(block.decision_evidence().unverified.len(), 1);
 }
+
+#[test]
+fn core_block_ignores_model_root_a2ui_keys_and_nested_kind() {
+    let entry: desk_protocol::InlineGenUiBlock = serde_json::from_value(json!({
+        "blockId": "x",
+        "fenceIndex": 0,
+        "block": {
+            "kind": "choice_list",
+            "a2ui": null,
+            "components": 7,
+            "messages": "x",
+            "content": {
+                "kind": "form",
+                "options": [{"id": "a", "title": "A"}]
+            }
+        }
+    }))
+    .expect("entry");
+    let block = entry.to_genui_block("item:a2ui:0").expect("block");
+    assert_eq!(block.kind, desk_protocol::GenUiKind::ChoiceList);
+    assert_eq!(block.options().len(), 1);
+    let content = block
+        .content
+        .as_ref()
+        .and_then(|c| c.as_object())
+        .expect("content");
+    for key in ["a2ui", "components", "messages"] {
+        assert!(!content.contains_key(key), "{key}");
+    }
+}
+
+#[test]
+fn options_without_id_are_skipped() {
+    let block: desk_protocol::GenUiBlock = serde_json::from_value(json!({
+        "blockId": "b",
+        "botId": "",
+        "status": "open",
+        "content": {
+            "kind": "choice_list",
+            "options": [
+                {"title": "id 없음"},
+                {"id": "  ", "title": "공백 id"},
+                {"id": "ok", "title": "정상"}
+            ]
+        }
+    }))
+    .expect("block");
+    let ids: Vec<String> = block.options().into_iter().map(|o| o.id).collect();
+    assert_eq!(ids, vec!["ok".to_string()]);
+}
+
+#[test]
+fn option_id_is_trimmed_and_used_as_title_fallback() {
+    let block: desk_protocol::GenUiBlock = serde_json::from_value(json!({
+        "blockId": "b",
+        "botId": "",
+        "status": "open",
+        "content": {"kind": "choice_list", "options": [{"id": " a "}]}
+    }))
+    .expect("block");
+    let options = block.options();
+    assert_eq!(options[0].id, "a");
+    assert_eq!(options[0].title, "a");
+}
+
+#[test]
+fn form_block_keeps_root_a2ui_key() {
+    let entry: desk_protocol::InlineGenUiBlock = serde_json::from_value(json!({
+        "blockId": "x",
+        "fenceIndex": 0,
+        "block": {"kind": "form", "a2ui": {"keep": true}, "fields": []}
+    }))
+    .expect("entry");
+    let block = entry.to_genui_block("item:a2ui:0").expect("block");
+    let content = block
+        .content
+        .as_ref()
+        .and_then(|c| c.as_object())
+        .expect("content");
+    assert!(content.contains_key("a2ui"));
+}
+
+#[test]
+fn room_card_evidence_carries_grounding_skipped() {
+    let card: desk_protocol::RoomOwnerCard = serde_json::from_value(json!({
+        "cardId": "c",
+        "kind": "action_proposal",
+        "roomId": "r",
+        "reason": "x",
+        "status": "pending",
+        "optionsJson": r#"[{"optionId":"o","actionKind":"dismiss","label":"닫기"}]"#,
+        "evidenceJson": {"groundingSkipped": 3}
+    }))
+    .expect("card");
+    assert_eq!(card.parsed_evidence().grounding_skipped, 3);
+}
+
+#[test]
+fn id_only_option_title_uses_cleaned_id() {
+    let block: desk_protocol::GenUiBlock = serde_json::from_value(json!({
+        "blockId": "b",
+        "botId": "",
+        "status": "open",
+        "content": {"kind": "choice_list", "options": [{"id": "\u{202e}ab\u{7}"}]}
+    }))
+    .expect("block");
+    assert_eq!(block.options()[0].title, "ab");
+}
+
+fn room_card_with_evidence(evidence: serde_json::Value) -> desk_protocol::RoomOwnerCard {
+    serde_json::from_value(json!({
+        "cardId": "c",
+        "kind": "action_proposal",
+        "roomId": "r",
+        "reason": "x",
+        "status": "pending",
+        "optionsJson": r#"[{"optionId":"o","actionKind":"dismiss","label":"닫기"}]"#,
+        "evidenceJson": evidence
+    }))
+    .expect("card")
+}
+
+#[test]
+fn room_card_grounding_skipped_only_is_present_and_zero_is_missing_evidence() {
+    assert_eq!(
+        room_card_with_evidence(json!({"groundingSkipped": 3})).evidence_state(),
+        desk_protocol::RoomCardEvidenceState::Present
+    );
+    assert_eq!(
+        room_card_with_evidence(json!({"groundingSkipped": 0})).evidence_state(),
+        desk_protocol::RoomCardEvidenceState::MissingEvidence
+    );
+}

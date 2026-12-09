@@ -4,6 +4,10 @@ import SwiftUI
 /// Renders a bot-drawn UI block inside the banded frame. Blocks that fail the gate (approval
 /// buttons, state badges, cost figures, gate results, authority chrome) become plain prose.
 public struct GenUiFrameView: View {
+    public static func isChoiceConfirmDisabled(isSubmitted: Bool, isSending: Bool, hasSelection: Bool) -> Bool {
+        isSubmitted || isSending || !hasSelection
+    }
+
     /// Forms with more fields than this open in a sheet instead of inline.
     public static let inlineFieldLimit = 3
 
@@ -326,8 +330,7 @@ public struct GenUiFrameView: View {
                             onSelectChoice(chosen.id)
                         }
                     }
-                    .allowsHitTesting(!(isSubmitted || isSending || selectedOptionIds.isEmpty))
-                    .opacity(selectedOptionIds.isEmpty && !isSubmitted ? 0.5 : 1)
+                    .disabled(Self.isChoiceConfirmDisabled(isSubmitted: isSubmitted, isSending: isSending, hasSelection: !selectedOptionIds.isEmpty))
                     .accessibilityIdentifier("choice-submit")
                 }
             }

@@ -110,6 +110,39 @@ final class SessionDecisionCardWiringTests: XCTestCase {
         XCTAssertTrue(texts.contains("(파일 없음)"))
     }
 
+    func testCoreCanonicalIdTitleIsDisplayedAndSubmittedVerbatim() throws {
+        let json = #"""
+        [{"blockId":"i:0","fenceIndex":0,"block":{"kind":"choice_list","title":"고르기","content":{"options":[{"title":"아이디 없음"},{"id":"   ","title":"공백"},{"id":"ab","title":"ab"}]}}}]
+        """#
+        let block = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "봇").first?.block)
+        XCTAssertEqual(block.options.map(\.id), ["ab"])
+        XCTAssertEqual(block.options.map(\.title), block.options.map(\.id))
+    }
+
+    func testOptionIdTrimMatchesRustWhiteSpaceSet() throws {
+        let json = #"""
+        [{"blockId":"i:0","fenceIndex":0,"block":{"kind":"choice_list","title":"고르기","content":{"options":[{"id":"\u3000\u0085a\u00a0","title":"A"},{"id":"\u200bb\u200b","title":"B"},{"id":"\u001cc","title":"C"}]}}}]
+        """#
+        let block = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "봇").first?.block)
+        XCTAssertEqual(block.options.map(\.id), ["a", "\u{200B}b\u{200B}", "\u{1C}c"])
+    }
+
+    func testIdOnlyOptionNameStripsBidiAndControlWhileIdStaysRaw() throws {
+        let json = #"""
+        [{"blockId":"i:0","fenceIndex":0,"block":{"kind":"choice_list","title":"고르기","content":{"options":[{"id":"\u202etxt.exe"}]}}}]
+        """#
+        let block = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "봇").first?.block)
+        XCTAssertEqual(block.options.map(\.id), ["\u{202E}txt.exe"])
+        XCTAssertEqual(block.options.map(\.title), ["txt.exe"])
+    }
+
+    func testChoiceConfirmDisabledUntilSelectionAndWhileSubmittedOrSending() {
+        XCTAssertTrue(GenUiFrameView.isChoiceConfirmDisabled(isSubmitted: false, isSending: false, hasSelection: false))
+        XCTAssertTrue(GenUiFrameView.isChoiceConfirmDisabled(isSubmitted: true, isSending: false, hasSelection: true))
+        XCTAssertTrue(GenUiFrameView.isChoiceConfirmDisabled(isSubmitted: false, isSending: true, hasSelection: true))
+        XCTAssertFalse(GenUiFrameView.isChoiceConfirmDisabled(isSubmitted: false, isSending: false, hasSelection: true))
+    }
+
     func testSubmitChoiceLeavesDraftAndAttachmentsAndMarksSuccessOnly() {
         let reducer = ProjectSessionReducer()
         let attachment = ChatAttachmentDraft(name: "a.png", mimeType: "image/png", dataBase64: "AA==", sizeBytes: 1)

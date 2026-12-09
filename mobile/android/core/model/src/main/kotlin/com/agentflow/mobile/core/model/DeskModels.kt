@@ -876,8 +876,17 @@ data class ProjectSessionMessage(
 
 data class InlineA2UiFence(val index: Int, val json: String, val firstLine: Int, val lastLine: Int)
 
+fun isRustWhitespace(c: Char): Boolean = when (c) {
+    in '\u0009'..'\u000D', ' ', '\u0085', '\u00A0', '\u1680', in '\u2000'..'\u200A', '\u2028', '\u2029', '\u202F', '\u205F', '\u3000' -> true
+    else -> false
+}
+
 object InlineA2UiFences {
-    private val lineBreak = Regex("\r\n|\n|\r")
+    private fun isTargetTag(lang: String): Boolean {
+        if (lang.length != 4 && lang.length != 5) return false
+        val lower = buildString { lang.forEach { append(if (it in 'A'..'Z') it + 32 else it) } }
+        return lower == "a2ui" || lower == "genui"
+    }
 
     private class Open(val char: Char, val length: Int, val isTarget: Boolean)
 
@@ -888,17 +897,18 @@ object InlineA2UiFences {
         if (length < 3) return null
         val info = trimmed.substring(length)
         if (first == '`' && info.contains('`')) return null
-        val lang = info.trim()
-        return Open(first, length, lang.equals("a2ui", ignoreCase = true) || lang.equals("genui", ignoreCase = true))
+        val lang = info.trim(::isRustWhitespace)
+        return Open(first, length, isTargetTag(lang))
     }
 
     private fun isClose(trimmed: String, open: Open): Boolean {
         val length = trimmed.takeWhile { it == open.char }.length
-        return length >= open.length && trimmed.substring(length).isBlank()
+        return length >= open.length && trimmed.substring(length).all(::isRustWhitespace)
     }
 
     private fun splitLines(text: String): List<String> {
-        val lines = text.split(lineBreak)
+        val segments = text.split('\n')
+        val lines = segments.mapIndexed { n, line -> if (n < segments.lastIndex) line.removeSuffix("\r") else line }
         return if (lines.size > 1 && lines.last().isEmpty()) lines.dropLast(1) else lines
     }
 
@@ -908,7 +918,7 @@ object InlineA2UiFences {
         var openLine = 0
         val code = mutableListOf<String>()
         lines.forEachIndexed { number, line ->
-            val trimmed = line.trimStart()
+            val trimmed = line.dropWhile(::isRustWhitespace)
             val current = open
             if (current == null) {
                 parseOpen(trimmed)?.let {

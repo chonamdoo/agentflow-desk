@@ -499,6 +499,7 @@ impl RoomOwnerCard {
         if map.contains_key("recommendation")
             || map.contains_key("unverified")
             || map.contains_key("unverifiedOverflow")
+            || map.contains_key("groundingSkipped")
         {
             return true;
         }

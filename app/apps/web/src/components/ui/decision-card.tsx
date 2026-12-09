@@ -12,7 +12,9 @@ const MAX_EVIDENCE_LINE = 1_000_000;
 const MAX_EVIDENCE_PATH_CHARS = 256;
 const FORBIDDEN_TITLE_PHRASES = ["agentflow 검증 요약", "actiondescriptor"] as const;
 const KNOWN_TOP_KEYS = new Set(
-  "impact pros cons recommendation unverified unverifiedOverflow triangulation".split(" "),
+  "impact pros cons recommendation unverified unverifiedOverflow triangulation groundingSkipped".split(
+    " ",
+  ),
 );
 const ROOM_ACTION_LABELS: Dict = {
   save_research_artifact: "시장조사 문서 저장",
@@ -121,6 +123,7 @@ export interface CardEvidence {
   readonly unverified: readonly UnverifiedItem[];
   readonly unverifiedOverflow: number;
   readonly triangulation?: CardTriangulation;
+  readonly groundingSkipped?: number;
 }
 export interface ParsedRoomCardDecision {
   readonly evidenceState: "legacy" | "missing_evidence" | "present";
@@ -181,7 +184,7 @@ const isHidden = (c: number) =>
   c === 0xfeff ||
   (c >= 0xe0000 && c <= 0xe007f);
 const hasHidden = (raw: string) => Array.from(raw).some((ch) => isHidden(ch.codePointAt(0) ?? 0));
-const cleanText = (raw: string | undefined, keepNl = false) =>
+export const cleanText = (raw: string | undefined, keepNl = false) =>
   typeof raw !== "string"
     ? ""
     : Array.from(raw)
@@ -456,11 +459,13 @@ function parseRawCardEvidence(c: Rec): CardEvidence {
   });
   const overflow = int(c, "unverifiedOverflow");
   const triangulation = parseTriangulation(c.triangulation);
+  const groundingSkipped = groundingSkippedOf(c);
   return {
     ...(recommendation ? { recommendation } : {}),
     unverified,
     unverifiedOverflow: overflow && overflow > 0 ? overflow : 0,
     ...(triangulation ? { triangulation } : {}),
+    ...(groundingSkipped > 0 ? { groundingSkipped } : {}),
   };
 }
 
@@ -577,6 +582,7 @@ function normalizeStoredDecision(
       unverified,
       unverifiedOverflow: overflow,
       ...(rawEvidence.triangulation ? { triangulation: rawEvidence.triangulation } : {}),
+      ...(rawEvidence.groundingSkipped ? { groundingSkipped: rawEvidence.groundingSkipped } : {}),
     },
   };
 }
@@ -584,7 +590,12 @@ function normalizeStoredDecision(
 export const isOptionClaimsEmpty = (c: OptionClaims | undefined) =>
   !c || (!c.impact.length && !c.pros.length && !c.cons.length);
 export const isCardEvidenceEmpty = (e: CardEvidence | undefined) =>
-  !e || (!e.recommendation && !e.unverified.length && !e.unverifiedOverflow && !e.triangulation);
+  !e ||
+  (!e.recommendation &&
+    !e.unverified.length &&
+    !e.unverifiedOverflow &&
+    !e.triangulation &&
+    !e.groundingSkipped);
 
 function genUiContainerOrder(record: Rec): Rec[] {
   const content = isRec(record.content) ? record.content : null;
@@ -1061,6 +1072,20 @@ export function DecisionUnverifiedSection(p: {
   );
 }
 
+export function groundingSkippedOf(container: Rec | null | undefined): number {
+  const skipped = container?.groundingSkipped;
+  return typeof skipped === "number" && Number.isInteger(skipped) && skipped > 0 ? skipped : 0;
+}
+
+export function DecisionGroundingSkipped({ count }: { readonly count: number }) {
+  if (count <= 0) return null;
+  return (
+    <p data-slot="decision-grounding-skipped" className="m-0 t-3xs text-fg3">
+      검사 생략 {count}건
+    </p>
+  );
+}
+
 export const DecisionRecommendationBadge = () => (
   <span data-slot="decision-recommended-badge" style={EMBER_TINT} className={EMBER_PILL}>
     추천
@@ -1148,6 +1173,7 @@ export function DecisionRoomCardEvidence({
         overflow={evidence.unverifiedOverflow}
         optionLabelsById={labels}
       />
+      <DecisionGroundingSkipped count={evidence.groundingSkipped ?? 0} />
     </div>
   );
 }

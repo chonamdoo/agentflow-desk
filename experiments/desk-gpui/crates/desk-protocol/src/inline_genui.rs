@@ -53,7 +53,16 @@ impl InlineGenUiBlock {
     pub fn to_genui_block(&self, block_id: &str) -> Option<GenUiBlock> {
         let mut content = self.block.as_object()?.clone();
         if let Some(Value::Object(inner)) = content.remove("content") {
+            let canonical_kind = content.get("kind").cloned();
             content.extend(inner);
+            if let Some(kind) = canonical_kind {
+                content.insert("kind".into(), kind);
+            }
+        }
+        if content.get("kind").and_then(Value::as_str) == Some("choice_list") {
+            for key in ["a2ui", "components", "messages"] {
+                content.remove(key);
+            }
         }
         let mut wire = Map::new();
         wire.insert("blockId".into(), Value::String(block_id.to_string()));
@@ -245,8 +254,7 @@ pub fn extract_target_fences(text: &str) -> (Vec<TargetFence>, String) {
     let mut kept: Vec<&str> = Vec::new();
     let mut open: Option<(char, usize, bool)> = None;
     let mut body: Vec<&str> = Vec::new();
-    for raw in text.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
+    for line in text.lines() {
         let trimmed = line.trim_start();
         match open {
             None => match parse_fence_open(trimmed) {

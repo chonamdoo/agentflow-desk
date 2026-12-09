@@ -203,7 +203,10 @@ fn inline_a2ui_normalization_and_genui_choice_form_evidence_render() {
         let _ = render_genui_block_default(&form_block, "설계 봇", pal, &cb);
         assert!(render_option_claims_section(&claims, pal).is_some());
         assert!(render_option_claims_section(&OptionClaims::default(), pal).is_none());
-        assert!(render_unverified_section(&ee, &el, pal).is_none());
+        assert!(
+            render_unverified_section_with_heading(&ee, &el, pal, UNVERIFIED_HEADING_KO, 0)
+                .is_none()
+        );
         assert!(render_genui_evidence_header(&ee, false, &el, pal).is_none());
     }
 }
@@ -686,4 +689,14 @@ fn grounding_skipped_note_renders_only_when_positive() {
         format_grounding_skipped(3).as_deref(),
         Some("검사 생략 3건")
     );
+}
+
+#[test]
+fn room_card_context_keeps_grounding_skipped_count() {
+    let card: RoomOwnerCard = de(
+        r#"{"cardId":"c-gs","kind":"action_proposal","roomId":"r1","chainId":"ch1","reason":"g","optionsJson":"[]","evidenceJson":{"groundingSkipped":3}}"#,
+    );
+    let ctx = RoomDecisionEvidenceContext::from_card(&card, &[]);
+    assert_eq!(ctx.state, S::Present);
+    assert_eq!(ctx.evidence.grounding_skipped, 3);
 }

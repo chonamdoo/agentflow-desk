@@ -10,13 +10,16 @@ import { Button } from "@/components/ui/button";
 import {
   type CardEvidence,
   claimsEvidenceOf,
+  cleanText,
   DecisionCardHeader,
+  DecisionGroundingSkipped,
   DecisionRecommendationBadge,
   DecisionUnverifiedSection,
   EMPTY_OPTION_CLAIMS,
   type EvidenceItem,
   EvidenceList,
   findGenUiDecisionContainer,
+  groundingSkippedOf,
   type OptionClaims,
   resolveGenUiChoiceDecision,
 } from "@/components/ui/decision-card";
@@ -36,6 +39,7 @@ const CLAIM_FIELDS = [
 const isRec = (value: unknown): value is Rec =>
   Boolean(value) && typeof value === "object" && !Array.isArray(value);
 const text = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+const optionIdOf = (raw: Rec): string => cleanText(typeof raw.id === "string" ? raw.id : undefined);
 
 interface ChoiceOptionView {
   readonly id: string;
@@ -64,7 +68,7 @@ interface Decision {
 }
 
 function optionDisplayName(raw: Rec): string {
-  return text(raw.title) || text(raw.label) || text(raw.id);
+  return text(raw.title) || text(raw.label) || optionIdOf(raw);
 }
 
 function optionSubtitle(raw: Rec): string {
@@ -78,23 +82,22 @@ function readDecision(block: Rec): Decision {
     : undefined;
   const options = rawOptions ?? [];
   const resolved = resolveGenUiChoiceDecision(
-    options.map((option) => ({ id: text(option.id) })),
+    options.map((option) => ({ id: optionIdOf(option) })),
     container,
   );
   const claimsById = new Map<string, OptionClaims>();
   const labelsById = new Map<string, string>();
   options.forEach((option, index) => {
-    const id = text(option.id);
+    const id = optionIdOf(option);
     claimsById.set(id, resolved.claimsByItemIndex[index] ?? EMPTY_OPTION_CLAIMS);
     labelsById.set(id, optionDisplayName(option));
   });
-  const skipped = container?.groundingSkipped;
   return {
     container,
     evidence: resolved.evidence,
     claimsById,
     labelsById,
-    skipped: typeof skipped === "number" && Number.isInteger(skipped) && skipped > 0 ? skipped : 0,
+    skipped: groundingSkippedOf(container),
   };
 }
 
@@ -103,7 +106,7 @@ export function hasChoiceOptions(block: Rec): boolean {
   const options = container
     ? [container.options, container.items].find(Array.isArray)?.filter(isRec)
     : undefined;
-  return (options?.length ?? 0) > 0;
+  return (options?.filter((option) => optionIdOf(option) !== "").length ?? 0) > 0;
 }
 
 function claimLines(claims: OptionClaims): string[] {
@@ -120,17 +123,19 @@ function viewFromBlock(block: Rec, decision: Decision, selected: string): Choice
     : [];
   return {
     title: text(block.title) || text(decision.container?.title),
-    options: options.map((option) => {
-      const id = text(option.id);
-      const claims = decision.claimsById.get(id) ?? EMPTY_OPTION_CLAIMS;
-      return {
-        id,
-        title: optionDisplayName(option),
-        subtitle: optionSubtitle(option),
-        lines: claimLines(claims),
-        chips: claimsEvidenceOf(claims),
-      };
-    }),
+    options: options
+      .filter((option) => optionIdOf(option) !== "")
+      .map((option) => {
+        const id = optionIdOf(option);
+        const claims = decision.claimsById.get(id) ?? EMPTY_OPTION_CLAIMS;
+        return {
+          id,
+          title: optionDisplayName(option),
+          subtitle: optionSubtitle(option),
+          lines: claimLines(claims),
+          chips: claimsEvidenceOf(claims),
+        };
+      }),
     heading: decision.evidence.unverified.length > 0 ? "[미확인]" : "",
     recommendation: "",
     unverifiedFallback: "",
@@ -301,11 +306,7 @@ export function CoreChoiceSurface({
               )}
             </div>
           ))}
-        {decision.skipped > 0 && (
-          <p data-slot="decision-grounding-skipped" className="m-0 t-3xs text-fg3">
-            검사 생략 {decision.skipped}건
-          </p>
-        )}
+        <DecisionGroundingSkipped count={decision.skipped} />
         {view.options.length > 0 && (
           <div className="flex min-w-0 flex-wrap items-center gap-2 pt-1">
             <Button

@@ -1,6 +1,6 @@
 {
   "class": "fence_extraction",
-  "rule": "design/SPEC/notes/decision-card-core-grounding-a2ui.md §3.3; textWithoutTargetFences removes target fence lines (open..close inclusive) and joins remaining lines with \\n; leading whitespace = Unicode White_Space (Rust char::is_whitespace), a backtick opening line whose info string contains a backtick is not a fence",
+  "rule": "design/SPEC/notes/decision-card-core-grounding-a2ui.md §3.3; textWithoutTargetFences removes target fence lines (open..close inclusive) and joins remaining lines with \\n; leading whitespace = Unicode White_Space (Rust char::is_whitespace), a backtick opening line whose info string contains a backtick is not a fence; lines split on LF only (a CR immediately before LF is removed; any other CR, including one at the very end without LF, is ordinary text) like Rust str::lines",
   "cases": [
     {
       "id": "info_string_extra_word",
@@ -134,6 +134,122 @@
           }
         ],
         "textWithoutTargetFences": "앞\n뒤"
+      }
+    },
+    {
+      "id": "bare_cr_is_not_a_line_break",
+      "text": "x\r```a2ui\n{\"x\":1}\nz\r```\n```a2ui\n{\"kind\":\"choice_list\"}\n```",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"kind\":\"choice_list\"}"
+          }
+        ],
+        "textWithoutTargetFences": "x\r```a2ui\n{\"x\":1}\nz\r```"
+      }
+    },
+    {
+      "id": "crlf_line_endings",
+      "text": "앞\r\n```a2ui\r\n{\"kind\":\"choice_list\"}\r\n```\r\n뒤",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"kind\":\"choice_list\"}"
+          }
+        ],
+        "textWithoutTargetFences": "앞\n뒤"
+      }
+    },
+    {
+      "id": "nel_indented_fences",
+      "text": "```a2ui\n{\"a\":1}\n```\n```a2ui\n{\"b\":2}\n```",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"a\":1}"
+          },
+          {
+            "index": 1,
+            "json": "{\"b\":2}"
+          }
+        ],
+        "textWithoutTargetFences": ""
+      }
+    },
+    {
+      "id": "fs_control_is_not_whitespace",
+      "text": "\u001c```a2ui\n{\"x\":1}\n```\n```a2ui\n{\"kind\":\"choice_list\"}\n```",
+      "expected": {
+        "fences": [],
+        "textWithoutTargetFences": "\u001c```a2ui\n{\"x\":1}\n```\n```a2ui\n{\"kind\":\"choice_list\"}\n```"
+      }
+    },
+    {
+      "id": "info_trailing_nel_is_whitespace",
+      "text": "```a2ui\n{\"kind\":\"choice_list\"}\n```",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"kind\":\"choice_list\"}"
+          }
+        ],
+        "textWithoutTargetFences": ""
+      }
+    },
+    {
+      "id": "close_trailing_nel_is_whitespace",
+      "text": "```a2ui\n{\"kind\":\"choice_list\"}\n```\nafter",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"kind\":\"choice_list\"}"
+          }
+        ],
+        "textWithoutTargetFences": "after"
+      }
+    },
+    {
+      "id": "info_trailing_fs_is_not_whitespace",
+      "text": "```a2ui\u001c\n{\"x\":1}\n```\n```a2ui\n{\"kind\":\"choice_list\"}\n```",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"kind\":\"choice_list\"}"
+          }
+        ],
+        "textWithoutTargetFences": "```a2ui\u001c\n{\"x\":1}\n```"
+      }
+    },
+    {
+      "id": "close_trailing_fs_does_not_close",
+      "text": "```a2ui\n{\"kind\":\"choice_list\"}\n```\u001c\n```\nafter",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"kind\":\"choice_list\"}\n```\u001c"
+          }
+        ],
+        "textWithoutTargetFences": "after"
+      }
+    },
+    {
+      "id": "final_line_cr_without_lf_is_kept",
+      "text": "```a2ui\n{\"kind\":\"choice_list\"}\n```\nlast\r",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"kind\":\"choice_list\"}"
+          }
+        ],
+        "textWithoutTargetFences": "last\r"
       }
     }
   ]

@@ -216,6 +216,7 @@ impl FileLineGrounder {
             .collect();
         let mut evidence = spec.evidence.take().map(|b| *b).unwrap_or_default();
         let summary = self.ground_card(&mut options, &mut OptionClaims::default(), &mut evidence);
+        evidence.grounding_skipped = summary.grounding_skipped as u32;
         for (opt, (_, claims)) in spec.options.iter_mut().zip(options) {
             opt.impact = claims.impact;
             opt.pros = claims.pros;
@@ -282,6 +283,7 @@ impl FileLineGrounder {
                 .get("unverifiedOverflow")
                 .and_then(Value::as_u64)
                 .map_or(0, |n| n.min(u64::from(u32::MAX)) as u32),
+            grounding_skipped: 0,
             triangulation: None,
         };
         let summary = self.ground_card(&mut options, &mut block_claims, &mut evidence);
@@ -734,6 +736,34 @@ mod tests {
             evidence.unverified_overflow as usize,
             MAX_GROUNDING_FILES_PER_TURN as usize - MAX_UNVERIFIED_ITEMS
         );
+    }
+
+    #[test]
+    fn room_card_carries_grounding_skipped_past_the_file_cap() {
+        let root = TempRoot::new();
+        let total = MAX_GROUNDING_FILES_PER_TURN as usize + 1;
+        for n in 0..total {
+            root.write(&format!("f{n}.rs"), b"a\n");
+        }
+        let room_input = json!({
+            "reason": "r",
+            "options": [{ "optionId": "a", "actionKind": "dismiss", "label": "A" }]
+        });
+        let mut spec = validate_action_proposal(&room_input).expect("room proposal");
+        spec.options[0].impact = (0..total)
+            .map(|n| file_claim(&format!("c{n}"), &format!("f{n}.rs"), 1, None))
+            .collect();
+        let summary = FileLineGrounder::new(Some(&root.0)).ground_action_proposal(&mut spec);
+        assert_eq!(summary.grounding_skipped, 1);
+        let evidence = spec.evidence.expect("skipped count alone keeps evidence");
+        assert_eq!(evidence.grounding_skipped, 1);
+        assert_eq!(
+            serde_json::to_value(&*evidence).expect("json")["groundingSkipped"],
+            1
+        );
+        let mut clean = validate_action_proposal(&room_input).expect("room proposal");
+        FileLineGrounder::new(Some(&root.0)).ground_action_proposal(&mut clean);
+        assert!(clean.evidence.is_none());
     }
 
     #[test]
