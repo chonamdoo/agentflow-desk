@@ -15,7 +15,11 @@ import { foldDigest } from "@/lib/orchestration";
 import { DigestDisclosure, WakeLine } from "./digest-fold";
 import { Markdown } from "./markdown";
 import { SenderMessage } from "./sender-message";
-import { SessionDecisionSurfaces, stripRenderedA2UiFences } from "./session-decision-surface";
+import {
+  renderableDecisionEntries,
+  SessionDecisionSurfaces,
+  stripRenderedA2UiFences,
+} from "./session-decision-surface";
 
 /** A file (or an image shown by name): long names are cut with an ellipsis, full on hover. */
 const VIDEO_CHIP_MEDIA_TYPES = new Set(["video/mp4", "video/quicktime", "video/webm"]);
@@ -285,14 +289,17 @@ export function AssistantMessage({
   current?: boolean;
 }) {
   const formatted = timestamp ? messageTimestamp(timestamp) : "";
-  const blocks = sessionId ? item.genuiBlocks : undefined;
+  const rendered = useMemo(
+    () => (sessionId ? renderableDecisionEntries(item.genuiBlocks) : []),
+    [sessionId, item.genuiBlocks],
+  );
   return (
     <div className="group relative">
-      <Markdown streaming={streaming}>{stripRenderedA2UiFences(item.text, blocks)}</Markdown>
-      {sessionId && blocks && blocks.length > 0 && (
+      <Markdown streaming={streaming}>{stripRenderedA2UiFences(item.text, rendered)}</Markdown>
+      {sessionId && rendered.length > 0 && (
         <SessionDecisionSurfaces
           sessionId={sessionId}
-          blocks={blocks}
+          rendered={rendered}
           current={current && !streaming}
         />
       )}

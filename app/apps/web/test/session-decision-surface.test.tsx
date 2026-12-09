@@ -4,6 +4,10 @@ import { AssistantMessageItem } from "@codeden/contracts";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AssistantMessage } from "@/components/thread/messages";
+import {
+  renderableDecisionEntries,
+  stripRenderedA2UiFences,
+} from "@/components/thread/session-decision-surface";
 import { createMockClient } from "@/lib/api/mock";
 import { renderWithClient } from "./utils";
 
@@ -204,5 +208,74 @@ describe("session inline decision surface from core genuiBlocks", () => {
     const container = surface.parentElement as HTMLElement;
     expect(container.textContent).toContain("남겨야 할 표");
     expect(container.textContent).not.toContain("가려질 선택");
+  });
+
+  it("keeps blank lines inside other code blocks when hiding a rendered fence", () => {
+    const text = [
+      "```python",
+      "a = 1",
+      "",
+      "",
+      "",
+      "b = 2",
+      "```",
+      "",
+      "",
+      "",
+      "```a2ui",
+      '{"kind":"choice_list","title":"가려질 선택"}',
+      "```",
+    ].join("\n");
+    expect(stripRenderedA2UiFences(text, renderableDecisionEntries(item(wire()).genuiBlocks))).toBe(
+      ["```python", "a = 1", "", "", "", "b = 2", "```", "", "", ""].join("\n"),
+    );
+  });
+
+  it("leaves a fence as raw code when its core entry cannot render", () => {
+    const text = ["앞", "```a2ui", '{"kind":"mystery"}', "```"].join("\n");
+    const blocks = [{ blockId: "it-1:0", fenceIndex: 0, block: { kind: "mystery", title: "x" } }];
+    const rendered = renderableDecisionEntries(item(blocks).genuiBlocks);
+    expect(rendered).toEqual([]);
+    expect(stripRenderedA2UiFences(text, rendered)).toBe(text);
+    const { surface } = mount(wire(), { text });
+    expect(surface.parentElement?.textContent).not.toContain("mystery");
+  });
+
+  it("matches the choice_list kind after trimming and lowercasing", () => {
+    const base = first();
+    const block = { ...base.block, kind: " Choice_List " };
+    const { surface } = mount(wire({ block, a2ui: null }));
+    fireEvent.click(within(surface).getByRole("button", { name: /안 A/ }));
+    expect(confirmOf(surface).disabled).toBe(false);
+  });
+
+  it("shows no [미확인] heading when only checks were skipped", () => {
+    const base = first();
+    const block = clone(base.block) as { content: Rec };
+    block.content.groundingSkipped = 2;
+    block.content.unverified = [];
+    const a2ui = clone(base.a2ui) as { dataModel: Rec };
+    a2ui.dataModel.unverified = [];
+    const { surface } = mount(wire({ block: block as Rec, a2ui }));
+    expect(surface.textContent).not.toContain("[미확인]");
+    expect(surface.textContent).toContain("검사 생략 2건");
+  });
+
+  it("is read-only while the session is working", async () => {
+    const base = createMockClient();
+    const snapshot = await base.getSnapshot();
+    const template = snapshot.sessions[0] as (typeof snapshot.sessions)[0];
+    const working = { ...template, id: "s-1", status: "running" as const, archivedAt: undefined };
+    const client = {
+      ...base,
+      getSnapshot: async () => ({ ...snapshot, sessions: [working] }),
+    };
+    renderWithClient(
+      <AssistantMessage item={item(wire())} streaming={false} sessionId="s-1" current />,
+      client,
+    );
+    const surface = screen.getByTestId("session-inline-decision");
+    const option = within(surface).getByRole("button", { name: /안 A/ }) as HTMLButtonElement;
+    await waitFor(() => expect(option.disabled).toBe(true));
   });
 });

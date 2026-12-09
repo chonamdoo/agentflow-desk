@@ -1,34 +1,56 @@
-import type { AssistantGenuiBlock } from "@codeden/contracts";
+import { type AssistantGenuiBlock, isActiveSession } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
-import { CoreChoiceSurface } from "@/components/ui/core-choice-surface";
-import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
+import { useRef, useState } from "react";
+import { CoreChoiceSurface, hasChoiceOptions } from "@/components/ui/core-choice-surface";
+import {
+  type GenUiBlock,
+  GenUiSurface,
+  isRenderableGenUiBlock,
+  normalizeServerGenUiBlock,
+} from "@/components/ui/genui";
 import { stripA2UiFencesByIndex } from "@/lib/a2ui-fences";
 import { useClient } from "@/lib/api";
 import { useProjectArchived, useSession } from "@/lib/queries";
 
-export function stripRenderedA2UiFences(
-  text: string,
-  blocks: readonly AssistantGenuiBlock[] | undefined,
-): string {
-  if (!blocks || blocks.length === 0) return text;
-  return stripA2UiFencesByIndex(text, new Set(blocks.map((block) => block.fenceIndex)))
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+export interface RenderedDecisionEntry {
+  readonly entry: AssistantGenuiBlock;
+  readonly generic: GenUiBlock | null;
 }
 
 function isChoiceList(entry: AssistantGenuiBlock): boolean {
   const kind = entry.block.kind;
-  return typeof kind === "string" && kind.toLowerCase() === "choice_list";
+  return typeof kind === "string" && kind.trim().toLowerCase() === "choice_list";
+}
+
+export function renderableDecisionEntries(
+  blocks: readonly AssistantGenuiBlock[] | undefined,
+): RenderedDecisionEntry[] {
+  const rendered: RenderedDecisionEntry[] = [];
+  for (const entry of blocks ?? []) {
+    if (isChoiceList(entry)) {
+      if (hasChoiceOptions(entry.block)) rendered.push({ entry, generic: null });
+      continue;
+    }
+    const generic = normalizeServerGenUiBlock({ ...entry.block, blockId: entry.blockId });
+    if (isRenderableGenUiBlock(generic)) rendered.push({ entry, generic });
+  }
+  return rendered;
+}
+
+export function stripRenderedA2UiFences(
+  text: string,
+  rendered: readonly RenderedDecisionEntry[],
+): string {
+  return stripA2UiFencesByIndex(text, new Set(rendered.map(({ entry }) => entry.fenceIndex)));
 }
 
 export function SessionDecisionSurfaces({
   sessionId,
-  blocks,
+  rendered,
   current,
 }: {
   sessionId: string;
-  blocks: readonly AssistantGenuiBlock[];
+  rendered: readonly RenderedDecisionEntry[];
   current: boolean;
 }) {
   const client = useClient();
@@ -47,23 +69,14 @@ export function SessionDecisionSurfaces({
       inFlight.current = false;
     },
   });
-  const selectable = current && !session?.archivedAt && !projectArchived;
-  const surfaces = useMemo(
-    () =>
-      blocks.map((entry) =>
-        isChoiceList(entry)
-          ? null
-          : normalizeServerGenUiBlock({ ...entry.block, blockId: entry.blockId }),
-      ),
-    [blocks],
-  );
+  const selectable =
+    current && !session?.archivedAt && !projectArchived && !(session && isActiveSession(session));
   return (
     <div
       data-testid="session-inline-decision"
       className="my-2 flex min-w-0 max-w-full flex-col gap-2.5"
     >
-      {blocks.map((entry, index) => {
-        const generic = surfaces[index];
+      {rendered.map(({ entry, generic }) => {
         if (generic) {
           return (
             <GenUiSurface

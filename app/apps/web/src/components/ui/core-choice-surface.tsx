@@ -98,6 +98,14 @@ function readDecision(block: Rec): Decision {
   };
 }
 
+export function hasChoiceOptions(block: Rec): boolean {
+  const container = findGenUiDecisionContainer(block, true);
+  const options = container
+    ? [container.options, container.items].find(Array.isArray)?.filter(isRec)
+    : undefined;
+  return (options?.length ?? 0) > 0;
+}
+
 function claimLines(claims: OptionClaims): string[] {
   return CLAIM_FIELDS.flatMap(([field, label]) =>
     claims[field].map((claim) => `${label}: ${claim.text}`),

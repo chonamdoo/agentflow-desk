@@ -11,6 +11,15 @@ interface FenceOpen {
   readonly info: string;
 }
 
+const LEADING_WHITESPACE =
+  /^[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/u;
+const TRAILING_WHITESPACE =
+  /[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/u;
+
+const trimStartWhitespace = (value: string): string => value.replace(LEADING_WHITESPACE, "");
+const trimWhitespace = (value: string): string =>
+  trimStartWhitespace(value).replace(TRAILING_WHITESPACE, "");
+
 function parseFenceOpen(trimmed: string): FenceOpen | null {
   const char = trimmed[0];
   if (char !== "`" && char !== "~") return null;
@@ -25,11 +34,11 @@ function parseFenceOpen(trimmed: string): FenceOpen | null {
 function isFenceClose(trimmed: string, open: FenceOpen): boolean {
   let length = 0;
   while (trimmed[length] === open.char) length += 1;
-  return length >= open.length && trimmed.slice(length).trim() === "";
+  return length >= open.length && trimWhitespace(trimmed.slice(length)) === "";
 }
 
 function isTargetInfo(info: string): boolean {
-  const lang = info.trim().toLowerCase();
+  const lang = trimWhitespace(info).toLowerCase();
   return lang === "a2ui" || lang === "genui";
 }
 
@@ -47,7 +56,7 @@ export function scanA2UiFences(lines: readonly string[]): A2UiFence[] {
   let body: string[] = [];
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
     const line = lines[lineIndex] ?? "";
-    const trimmed = line.trimStart();
+    const trimmed = trimStartWhitespace(line);
     if (!open) {
       const next = parseFenceOpen(trimmed);
       if (next) {
