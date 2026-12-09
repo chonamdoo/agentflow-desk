@@ -86,6 +86,7 @@ pub struct SubscriptionCandidate {
     pub priority: i64,
     pub created_at: String,
     pub default_model: Option<String>,
+    pub default_effort: Option<String>,
 }
 
 pub fn collect_usable_subscription_providers(
@@ -117,6 +118,9 @@ pub fn collect_usable_subscription_providers(
                 priority,
                 created_at: txt(acc, "createdAt").unwrap_or_default(),
                 default_model: txt(acc, "defaultModel"),
+                default_effort: crate::bot_chat_runner::normalize_valid_effort(
+                    acc.get("defaultEffort").and_then(Value::as_str),
+                ),
             })
         })
         .collect();
@@ -861,6 +865,7 @@ mod tests {
                 priority: 1,
                 created_at: "2026-01-01".into(),
                 default_model: None,
+                default_effort: None,
             },
             SubscriptionCandidate {
                 account_id: "c2".into(),
@@ -868,6 +873,7 @@ mod tests {
                 priority: 2,
                 created_at: "2026-01-02".into(),
                 default_model: None,
+                default_effort: None,
             },
         ];
         assert_eq!(

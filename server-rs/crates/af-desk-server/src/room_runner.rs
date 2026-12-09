@@ -1582,6 +1582,7 @@ struct RoomCliRunParams<'a> {
     provider: SupportedProvider,
     account_id: Option<&'a str>,
     model: Option<&'a str>,
+    effort: Option<&'a str>,
     account_env: &'a AccountRuntimeEnv,
     bot_id: &'a str,
     display_name: &'a str,
@@ -1842,7 +1843,7 @@ async fn run_room_cli_pass(
             prompt: params.prompt,
             resume_token: None,
             model: model_override,
-            effort: None,
+            effort: params.effort,
             instructions: &effective_instructions,
             handoff_context: params.transcript_context,
             permission: effective_permission,
@@ -2256,14 +2257,23 @@ async fn execute_single_room_bot_cli(
     let bot_id_for_db = bot_id.clone();
     let resolved = run_db(&runtime.db, move |db| {
         let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
+        let effort =
+            crate::bot_chat_runner::resolve_account_default_effort(db, account_id.as_deref());
         let instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
         let mut skill_events = Vec::new();
         collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
-        Ok((provider, model, account_id, instructions, skill_events))
+        Ok((
+            provider,
+            model,
+            account_id,
+            effort,
+            instructions,
+            skill_events,
+        ))
     })
     .await;
 
-    let (raw_provider, raw_model, account_id, instructions, skill_events) = match resolved {
+    let (raw_provider, raw_model, account_id, effort, instructions, skill_events) = match resolved {
         Ok(tuple) => tuple,
         Err(err) => {
             return TurnExecutionResult::Failed(BotTurnFailure {
@@ -2439,6 +2449,7 @@ async fn execute_single_room_bot_cli(
                     provider,
                     account_id: account_id.as_deref(),
                     model: model.as_deref(),
+                    effort: effort.as_deref(),
                     account_env: &account_env,
                     bot_id: &bot_id,
                     display_name: &display_name,
@@ -2505,6 +2516,7 @@ async fn execute_single_room_bot_cli(
                 provider,
                 account_id: account_id.as_deref(),
                 model: model.as_deref(),
+                effort: effort.as_deref(),
                 account_env: &account_env,
                 bot_id: &bot_id,
                 display_name: &display_name,
@@ -2593,6 +2605,7 @@ async fn execute_single_room_bot_cli(
                 provider,
                 account_id: account_id.as_deref(),
                 model: model.as_deref(),
+                effort: effort.as_deref(),
                 account_env: &account_env,
                 bot_id: &bot_id,
                 display_name: &display_name,
@@ -2925,12 +2938,15 @@ async fn run_room_deep_drill_entry_pass1(
     let estop_epoch = params.estop_epoch;
     let bot_id = bot["botId"].as_str().unwrap_or_default().to_string();
     let bot_id_for_db = bot_id.clone();
-    let Ok((raw_provider, raw_model, account_id, instructions)) = run_db(&runtime.db, move |db| {
-        let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
-        let instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
-        Ok((provider, model, account_id, instructions))
-    })
-    .await
+    let Ok((raw_provider, raw_model, account_id, effort, instructions)) =
+        run_db(&runtime.db, move |db| {
+            let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
+            let effort =
+                crate::bot_chat_runner::resolve_account_default_effort(db, account_id.as_deref());
+            let instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
+            Ok((provider, model, account_id, effort, instructions))
+        })
+        .await
     else {
         return DeepDrillEntryOutcome::Completed {
             rewritten_prompt: None,
@@ -3003,6 +3019,7 @@ async fn run_room_deep_drill_entry_pass1(
             provider,
             account_id: account_id.as_deref(),
             model: model.as_deref(),
+            effort: effort.as_deref(),
             account_env: &account_env,
             bot_id: &bot_id,
             display_name: &display_name,
@@ -4667,6 +4684,7 @@ mod tests {
             provider: SupportedProvider::Claude,
             account_id: Some("acct-1"),
             model: Some("claude-sonnet-5-5"),
+            effort: None,
             account_env: &account_env,
             bot_id: "bot-a",
             display_name: "Alpha",
@@ -4780,6 +4798,7 @@ mod tests {
                 provider: SupportedProvider::Agy,
                 account_id: None,
                 model: None,
+                effort: None,
                 account_env: &account_env,
                 bot_id: "bot-a",
                 display_name: "Alpha",
@@ -4820,6 +4839,183 @@ mod tests {
             assert!(!never_run.exists());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn account_default_effort_flows_to_room_transport_args() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let guard = TempDirGuard(
+            std::env::temp_dir().join(format!("room-effort-{}", uuid::Uuid::new_v4())),
+        );
+        let dir = &guard.0;
+        std::fs::create_dir_all(dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let high_acct = db
+            .create_provider_account(&json!({
+                "id": "acct-effort-1",
+                "providerKind": "claude",
+                "label": "Claude High",
+                "authMode": "subscription_cli",
+                "defaultEffort": "high",
+                "enabled": true,
+            }))
+            .expect("insert account");
+        let high_id = high_acct["id"].as_str().expect("high id");
+        let resolved_high =
+            crate::bot_chat_runner::resolve_account_default_effort(&db, Some(high_id));
+        assert_eq!(resolved_high.as_deref(), Some("high"));
+
+        let bogus_acct = db
+            .create_provider_account(&json!({
+                "id": "acct-effort-bad",
+                "providerKind": "claude",
+                "label": "Claude Bogus",
+                "authMode": "subscription_cli",
+                "defaultEffort": "ultra",
+                "enabled": true,
+            }))
+            .expect("insert bogus account");
+        let bogus_id = bogus_acct["id"].as_str().expect("bogus id");
+        assert_eq!(
+            crate::bot_chat_runner::resolve_account_default_effort(&db, Some(bogus_id)),
+            None
+        );
+
+        db.create_bot(&json!({
+            "botId": "bot-a",
+            "slug": "alpha",
+            "displayName": "Alpha",
+            "role": "reviewer",
+            "agentHarness": "claude"
+        }))
+        .expect("create bot-a");
+        let created_room = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-effort",
+                "name": "Effort Room",
+                "mode": "pipeline",
+                "members": ["bot-a"]
+            }))
+            .expect("create room");
+        let room_id = created_room["roomId"]
+            .as_str()
+            .expect("room id")
+            .to_string();
+
+        let runtime = RoomRunnerRuntime {
+            db,
+            state: Arc::new(Batch3State::default()),
+            realtime: Arc::new(Batch4State::default()),
+            data_dir: dir.clone(),
+        };
+        let snapshot = RoomExecutionSnapshot {
+            room_id,
+            name: "Effort Room".to_string(),
+            mode: "pipeline".to_string(),
+            coordinator_bot_id: None,
+            state: "TURN_ACTIVE".to_string(),
+            turn_owner: Some("bot-a".to_string()),
+            turn_seq: 1,
+            hops: 0,
+            max_hops: 6,
+            standup_next_index: 0,
+            pending_pipeline_index: 0,
+            active_chain_id: None,
+            taint: 0,
+            active_chain_tokens_used: 0,
+            active_chain_token_budget: 50_000,
+            members: vec!["bot-a".to_string()],
+            messages: Vec::new(),
+            chain_visits: BTreeMap::new(),
+        };
+        let turn_instructions = TurnInstructions::compose(
+            Some("role".to_string()),
+            EffectiveInstructions::empty_for_compat(),
+        );
+        let captured_args_path = dir.join("captured-args.txt");
+        let mock_cli = dir.join("mock-claude.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = format!(
+                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"id\":\"msg_1\",\"model\":\"claude-sonnet-5-5\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}' '{{\"type\":\"result\",\"result\":\"Room review complete\"}}'\n",
+                captured_args_path.display()
+            );
+            std::fs::write(&mock_cli, script).expect("write mock");
+            std::fs::set_permissions(&mock_cli, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let cli = ProviderCli {
+            binary: mock_cli,
+            path: std::env::var("PATH").unwrap_or_default(),
+            cwd: dir.clone(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
+            test_exec_env: None,
+        };
+        let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
+        let account_env = AccountRuntimeEnv::default();
+        let params = RoomCliRunParams {
+            runtime: &runtime,
+            snapshot: &snapshot,
+            run_id: "run-effort",
+            cli: &cli,
+            provider: SupportedProvider::Claude,
+            account_id: Some(high_id),
+            model: Some("claude-sonnet-5-5"),
+            effort: resolved_high.as_deref(),
+            account_env: &account_env,
+            bot_id: "bot-a",
+            display_name: "Alpha",
+            prompt: "Review",
+            instructions: &turn_instructions,
+            transcript_context: None,
+            tool_profile: ToolProfile::NoTools,
+            write_mode: BotWriteMode::ReadOnly,
+            turn_context: BotTurnContext::Room {
+                targeted_single: false,
+                is_deep_drill: false,
+            },
+            routing: None,
+            hop_number: 1,
+            effective_max_hops: 6,
+            phase: "running",
+            label: "Alpha",
+            estop_epoch: 0,
+            readonly_mcp_budget: &budget,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
+        };
+        let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+        let outcome = run_room_cli_pass(&params, &mut cancel_rx).await;
+        match outcome {
+            TurnExecutionResult::Succeeded(_) => {}
+            TurnExecutionResult::Failed(ref failure) => {
+                panic!(
+                    "expected Succeeded, got Failed: {}: {}",
+                    failure.error.code, failure.error.message
+                );
+            }
+            TurnExecutionResult::Stopped { .. } => panic!("expected Succeeded, got Stopped"),
+            TurnExecutionResult::BudgetExceeded { .. } => {
+                panic!("expected Succeeded, got BudgetExceeded");
+            }
+            TurnExecutionResult::Cancelled { .. } => panic!("expected Succeeded, got Cancelled"),
+        }
+        let args_text = std::fs::read_to_string(&captured_args_path).expect("args");
+        let args_lines: Vec<&str> = args_text.lines().collect();
+        assert!(
+            args_lines.windows(2).any(|w| w == ["--effort", "high"]),
+            "{args_lines:?}"
+        );
     }
 
     #[test]

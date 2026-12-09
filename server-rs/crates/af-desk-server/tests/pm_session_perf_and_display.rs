@@ -412,13 +412,13 @@ if [ -f "$LOG" ]; then
 fi
 printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "$LOG"
 if [ "$COUNT" -eq 0 ]; then
-  printf '%s\n' '{"type":"assistant","message":{"id":"msg-1","model":"claude-opus-5-5","usage":{"input_tokens":2,"output_tokens":831,"cache_read_input_tokens":185445,"cache_creation_input_tokens":2053}}}'
+  printf '%s\n' '{"type":"assistant","message":{"id":"msg-1","model":"claude-opus-4-1","usage":{"input_tokens":2,"output_tokens":831,"cache_read_input_tokens":185445,"cache_creation_input_tokens":2053}}}'
   printf '%s\n' '{"type":"result","subtype":"success","result":"초기 분석을 완료했습니다. 제약조건: 서버 전용 변경만 허용.","session_id":"bloated-claude-tok-1","usage":{"input_tokens":2,"output_tokens":831,"cache_read_input_tokens":185445,"cache_creation_input_tokens":2053}}'
 elif [ "$COUNT" -eq 1 ]; then
-  printf '%s\n' '{"type":"assistant","message":{"id":"msg-2","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":120,"cache_read_input_tokens":11000,"cache_creation_input_tokens":800}}}'
+  printf '%s\n' '{"type":"assistant","message":{"id":"msg-2","model":"claude-opus-4-1","usage":{"input_tokens":200,"output_tokens":120,"cache_read_input_tokens":11000,"cache_creation_input_tokens":800}}}'
   printf '%s\n' '{"type":"result","subtype":"success","result":"네, 무엇을 도와드릴까요?","session_id":"fresh-claude-tok-2","usage":{"input_tokens":200,"output_tokens":120,"cache_read_input_tokens":11000,"cache_creation_input_tokens":800}}'
 else
-  printf '%s\n' '{"type":"assistant","message":{"id":"msg-3","model":"claude-opus-5-5","usage":{"input_tokens":150,"output_tokens":90,"cache_read_input_tokens":12500,"cache_creation_input_tokens":200}}}'
+  printf '%s\n' '{"type":"assistant","message":{"id":"msg-3","model":"claude-opus-4-1","usage":{"input_tokens":150,"output_tokens":90,"cache_read_input_tokens":12500,"cache_creation_input_tokens":200}}}'
   printf '%s\n' '{"type":"result","subtype":"success","result":"계속 이어서 진행할게요.","session_id":"fresh-claude-tok-2","usage":{"input_tokens":150,"output_tokens":90,"cache_read_input_tokens":12500,"cache_creation_input_tokens":200}}'
 fi
 "#;
@@ -449,7 +449,7 @@ fi
                 "projectId": project_id,
                 "role": "pm",
                 "provider": "claude",
-                "model": "claude-opus-5-5",
+                "model": "claude-opus-4-1",
                 "cwd": harness.repo_dir.display().to_string(),
                 "text": "모바일 앱 릴리즈 전에 반드시 서버만 수정해야 해"
             })),
@@ -935,7 +935,7 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_providers_
     let d_below = evaluate_session_resume_policy(
         "pm",
         "claude",
-        Some("claude-opus-5-5"),
+        Some("claude-opus-4-1"),
         Some("tok-1"),
         Some(&below),
         Some(("completed", None)),
@@ -951,7 +951,7 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_providers_
     let d_at = evaluate_session_resume_policy(
         "pm",
         "claude",
-        Some("claude-opus-5-5"),
+        Some("claude-opus-4-1"),
         Some("tok-1"),
         Some(&at_threshold),
         Some(("completed", None)),
@@ -966,7 +966,7 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_providers_
     let d_orch = evaluate_session_resume_policy(
         "orchestrator",
         "claude",
-        Some("claude-opus-5-5"),
+        Some("claude-opus-4-1"),
         Some("tok-orch"),
         Some(&at_threshold),
         Some(("completed", None)),
@@ -977,7 +977,7 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_providers_
     let d_agent = evaluate_session_resume_policy(
         "agent",
         "claude",
-        Some("claude-opus-5-5"),
+        Some("claude-opus-4-1"),
         Some("tok-agent"),
         Some(&at_threshold),
         Some(("completed", None)),
@@ -1113,6 +1113,43 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_providers_
         d_gpt4o.reseed_reason,
         Some(SessionReseedReason::ContextThresholdExceeded)
     );
+
+    let below_1m = SessionLatestUsage {
+        last_context_tokens: 449_999,
+        peak_context_tokens: 449_999,
+        ..below.clone()
+    };
+    let d_below_1m = evaluate_session_resume_policy(
+        "pm",
+        "claude",
+        Some("claude-opus-5-5"),
+        Some("tok-1m"),
+        Some(&below_1m),
+        Some(("completed", None)),
+    );
+    assert_eq!(d_below_1m.effective_resume_token.as_deref(), Some("tok-1m"));
+    assert_eq!(d_below_1m.reseed_reason, None);
+    assert!(!d_below_1m.use_structured_handoff);
+
+    let at_1m = SessionLatestUsage {
+        last_context_tokens: 450_000,
+        peak_context_tokens: 450_000,
+        ..below.clone()
+    };
+    let d_at_1m = evaluate_session_resume_policy(
+        "pm",
+        "claude",
+        Some("claude-opus-5-5"),
+        Some("tok-1m"),
+        Some(&at_1m),
+        Some(("completed", None)),
+    );
+    assert_eq!(d_at_1m.effective_resume_token, None);
+    assert_eq!(
+        d_at_1m.reseed_reason,
+        Some(SessionReseedReason::ContextThresholdExceeded)
+    );
+    assert!(d_at_1m.use_structured_handoff);
 
     let d_no_tok_after_timeout = evaluate_session_resume_policy(
         "pm",

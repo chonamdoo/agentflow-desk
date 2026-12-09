@@ -1590,7 +1590,14 @@ pub fn should_retry_bot_session_not_found(
 /// Estimates the model context window in tokens for 1:1 bot resume compaction threshold checks.
 pub fn model_context_window_for_id(model: Option<&str>) -> i64 {
     let lower = model.unwrap_or("").trim().to_ascii_lowercase();
-    if lower.contains("gemini") {
+    if lower.contains("gemini")
+        || lower.contains("[1m]")
+        || lower.contains("-1m")
+        || lower.contains("opus-5")
+        || lower.contains("sonnet-5")
+        || lower.contains("opus-4-6")
+        || lower.contains("sonnet-4-6")
+    {
         1_000_000
     } else if lower.contains("gpt-4o") || lower.contains("o1") || lower.contains("o3") {
         128_000
@@ -1599,14 +1606,25 @@ pub fn model_context_window_for_id(model: Option<&str>) -> i64 {
     }
 }
 
-/// Returns `true` when 1:1 bot context exceeds `min(90K, 50% of model window)` and requires checkpoint re-seeding.
-pub fn should_reseed_bot_resume(last_input_tokens: i64, model_context_window: i64) -> bool {
-    let half_window = (model_context_window.max(0)) / 2;
-    let threshold = if half_window > 0 {
+/// Computes the proportional compaction token threshold for a model context window.
+pub fn compaction_token_threshold_for_window(model_context_window: i64) -> i64 {
+    if model_context_window <= 0 {
+        return BOT_COMPACTION_TOKEN_THRESHOLD;
+    }
+    if model_context_window > DEFAULT_MODEL_CONTEXT_WINDOW {
+        return (model_context_window / 100).saturating_mul(45);
+    }
+    let half_window = model_context_window / 2;
+    if half_window > 0 {
         BOT_COMPACTION_TOKEN_THRESHOLD.min(half_window)
     } else {
         BOT_COMPACTION_TOKEN_THRESHOLD
-    };
+    }
+}
+
+/// Returns `true` when context tokens reach the window-scaled compaction threshold and require checkpoint re-seeding.
+pub fn should_reseed_bot_resume(last_input_tokens: i64, model_context_window: i64) -> bool {
+    let threshold = compaction_token_threshold_for_window(model_context_window);
     threshold > 0 && last_input_tokens >= threshold
 }
 
@@ -3938,9 +3956,18 @@ pub(crate) fn read_vault_secret_keys(data_dir: &Path) -> BTreeMap<String, Value>
     serde_json::from_str::<BTreeMap<String, Value>>(&raw).unwrap_or_default()
 }
 
-fn normalize_valid_effort(raw: Option<&str>) -> Option<String> {
+pub(crate) fn normalize_valid_effort(raw: Option<&str>) -> Option<String> {
     let norm = raw?.trim().to_ascii_lowercase();
     matches!(norm.as_str(), "low" | "medium" | "high" | "xhigh").then_some(norm)
+}
+
+pub(crate) fn resolve_account_default_effort(
+    db: &DeskDb,
+    account_id: Option<&str>,
+) -> Option<String> {
+    let aid = account_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let acct = db.get_provider_account(aid).ok()?;
+    normalize_valid_effort(acct.get("defaultEffort").and_then(Value::as_str))
 }
 
 fn is_account_rate_limited(

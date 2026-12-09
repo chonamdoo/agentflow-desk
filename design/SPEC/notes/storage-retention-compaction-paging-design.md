@@ -104,7 +104,8 @@
   3. **`estop=1` 증거 보존:** 봇 요약 호출·임시 스크린샷 삭제만 중지하고, 비-봇 `events` 프루닝·사용자 명시 퍼지는 안전 계속.
   4. **1:1 `--resume` 재시드 프로토콜:** `min(90K, 50% 창)` 초과 시 요약 저장 → `--resume` 토큰 폐기 → 요약 + 최근 20건으로 새 세션 시작.
      - **임계치 유지 근거(2026-12-06):** 서버 구현은 `BOT_COMPACTION_TOKEN_THRESHOLD = 90_000`([bot_chat_runner.rs:1300](../../../server-rs/crates/af-desk-server/src/bot_chat_runner.rs#L1300))과 `should_reseed_bot_resume`의 `BOT_COMPACTION_TOKEN_THRESHOLD.min(half_window)`([bot_chat_runner.rs:1441-1449](../../../server-rs/crates/af-desk-server/src/bot_chat_runner.rs#L1441-L1449))를 그대로 유지한다. `OpenBot` `#2963`(`0ba58d2125`)이 고정 `100K`를 컨텍스트 창별 표(`1M → 367K`, `200K → 167K`, `128K → 95K`)로 교체했으나, AgentFlow Desk는 컨텍스트 손실 실측치가 아직 없어 임계치를 바꾸지 않고 `90_000`을 유지한다.
-     - **재검토·Unship 트리거([ADR-0002 §2.3](../../../docs/adr/0002-deletable-harness-working-bots-and-rust-core.md#L36)):** 컨텍스트 손실 실측치가 확보되면 `BOT_COMPACTION_TOKEN_THRESHOLD = 90_000`(`min(90K, 50% 창)`) 임계치를 재평가한다.
+     - **대용량 창 비례 스케일링 갱신(2026-12-09):** `<= 200K` 모델은 `min(90K, 50% 창)`을 유지하되, `> 200K` 모델(예: `1M` 창 모델)이 `90K` 상한에 묶여 조기 재시드되지 않도록 `compaction_token_threshold_for_window`로 창 크기의 45%(`1M → 450K`)를 적용한다.
+     - **재검토·Unship 트리거([ADR-0002 §2.3](../../../docs/adr/0002-deletable-harness-working-bots-and-rust-core.md#L36)):** 컨텍스트 손실 실측치가 확보되면 `BOT_COMPACTION_TOKEN_THRESHOLD = 90_000`(`<= 200K`: `min(90K, 50% 창)`, `> 200K`: 45%) 임계치를 재평가한다.
 - **Codex GPT-6.2 Astra (`xhigh`)에서 채택:**
   1. `server.rs:181-214` 락 순서 교정(`desk.server.lock` 선행 획득) + `host_adopt.rs:765`(`create_sqlite_online_snapshot`)을 재사용한 실제 `VACUUM INTO` 백업을 파괴적 유지보수 전제 조건으로 고정.
   2. `bot_page` + `content_revision` + 64비트 십진 문자열 커서 및 `bot_stream`(`VACUUM` 불변 SSE 커서).

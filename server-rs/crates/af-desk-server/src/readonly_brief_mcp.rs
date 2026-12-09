@@ -751,6 +751,7 @@ pub struct TurnReadOnlyCallBudget {
     attached: Arc<AtomicBool>,
     audit_log: Arc<Mutex<Vec<ReadOnlyMcpCallRecord>>>,
     shared_reads: Option<SharedReadBudget>,
+    started_at: Instant,
 }
 
 impl TurnReadOnlyCallBudget {
@@ -762,6 +763,7 @@ impl TurnReadOnlyCallBudget {
             attached: Arc::new(AtomicBool::new(false)),
             audit_log: Arc::new(Mutex::new(Vec::new())),
             shared_reads: None,
+            started_at: Instant::now(),
         }
     }
 
@@ -820,6 +822,36 @@ impl TurnReadOnlyCallBudget {
     /// Returns the number of reserved call slots consumed across the turn so far.
     pub fn used_calls(&self) -> usize {
         self.used_calls.load(Ordering::Acquire)
+    }
+
+    pub fn budget_meta(&self) -> Value {
+        let local_used = self.used_calls();
+        let local_remaining = self.max_calls.saturating_sub(local_used);
+        match &self.shared_reads {
+            Some(shared) => {
+                let shared_used = shared.used();
+                let shared_remaining = shared.remaining();
+                json!({
+                    "com.agentflow.desk/budget": {
+                        "readsUsed": local_used,
+                        "readsRemaining": local_remaining.min(shared_remaining),
+                        "readLimit": self.max_calls,
+                        "sharedReadsUsed": shared_used,
+                        "sharedReadsRemaining": shared_remaining,
+                        "sharedReadLimit": shared.max(),
+                        "elapsedSecs": shared.elapsed_secs(),
+                    }
+                })
+            }
+            None => json!({
+                "com.agentflow.desk/budget": {
+                    "readsUsed": local_used,
+                    "readsRemaining": local_remaining,
+                    "readLimit": self.max_calls,
+                    "elapsedSecs": self.started_at.elapsed().as_secs(),
+                }
+            }),
+        }
     }
 
     /// Appends a ground-truth audit record to the turn-level audit log.
@@ -1435,21 +1467,23 @@ fn is_valid_response(message: &Map<String, Value>) -> bool {
     }
 }
 
-fn structured_tool_result(payload: Value) -> Value {
+fn structured_tool_result(payload: Value, meta: Value) -> Value {
     let safe_structured = redact_mcp_output(payload);
     let text = serde_json::to_string(&safe_structured).unwrap_or_else(|_| "{}".to_string());
     json!({
         "content": [{ "type": "text", "text": text }],
         "structuredContent": safe_structured,
+        "_meta": meta,
         "isError": false,
     })
 }
 
-fn error_tool_result(payload: Value) -> Value {
+fn error_tool_result(payload: Value, meta: Value) -> Value {
     let safe_payload = redact_mcp_output(payload);
     let text = serde_json::to_string(&safe_payload).unwrap_or_else(|_| "{}".to_string());
     json!({
         "content": [{ "type": "text", "text": text }],
+        "_meta": meta,
         "isError": true,
     })
 }
@@ -2355,7 +2389,7 @@ impl ReadOnlyShared {
                 duration_ms: started.elapsed().as_millis() as u64,
                 source_statuses: BTreeMap::new(),
             });
-            return Ok(error_tool_result(err_payload));
+            return Ok(error_tool_result(err_payload, self.budget.budget_meta()));
         };
 
         let allowed_keys: &[&str] = if name == TOOL_LIST_INCOMPLETE_ITEMS {
@@ -2378,7 +2412,7 @@ impl ReadOnlyShared {
                 duration_ms: started.elapsed().as_millis() as u64,
                 source_statuses: BTreeMap::new(),
             });
-            return Ok(error_tool_result(err_payload));
+            return Ok(error_tool_result(err_payload, self.budget.budget_meta()));
         }
 
         let project_id = match parse_project_id_arg(args_map) {
@@ -2395,7 +2429,7 @@ impl ReadOnlyShared {
                     duration_ms: started.elapsed().as_millis() as u64,
                     source_statuses: BTreeMap::new(),
                 });
-                return Ok(error_tool_result(err_payload));
+                return Ok(error_tool_result(err_payload, self.budget.budget_meta()));
             }
         };
 
@@ -2414,7 +2448,7 @@ impl ReadOnlyShared {
                         duration_ms: started.elapsed().as_millis() as u64,
                         source_statuses: BTreeMap::new(),
                     });
-                    return Ok(error_tool_result(err_payload));
+                    return Ok(error_tool_result(err_payload, self.budget.budget_meta()));
                 }
             }
         } else {
@@ -2434,7 +2468,7 @@ impl ReadOnlyShared {
                 duration_ms: started.elapsed().as_millis() as u64,
                 source_statuses: BTreeMap::new(),
             });
-            return Ok(error_tool_result(err_payload));
+            return Ok(error_tool_result(err_payload, self.budget.budget_meta()));
         }
 
         let project = match self
@@ -2456,7 +2490,7 @@ impl ReadOnlyShared {
                     duration_ms: started.elapsed().as_millis() as u64,
                     source_statuses: BTreeMap::new(),
                 });
-                return Ok(error_tool_result(err_payload));
+                return Ok(error_tool_result(err_payload, self.budget.budget_meta()));
             }
             Err(err) => {
                 let err_payload = json!({
@@ -2471,7 +2505,7 @@ impl ReadOnlyShared {
                     duration_ms: started.elapsed().as_millis() as u64,
                     source_statuses: BTreeMap::new(),
                 });
-                return Ok(error_tool_result(err_payload));
+                return Ok(error_tool_result(err_payload, self.budget.budget_meta()));
             }
         };
 
@@ -2599,7 +2633,7 @@ impl ReadOnlyShared {
             duration_ms: started.elapsed().as_millis() as u64,
             source_statuses,
         });
-        Ok(structured_tool_result(payload))
+        Ok(structured_tool_result(payload, self.budget.budget_meta()))
     }
 }
 
@@ -2668,5 +2702,156 @@ mod tests {
         assert!(second.try_reserve().is_err());
         assert_eq!(second.used_calls(), 0);
         assert_eq!(shared.used(), 1);
+    }
+
+    #[test]
+    fn budget_meta_reflects_shared_budget_exhaustion() {
+        let shared = SharedReadBudget::new(2);
+        let ro = TurnReadOnlyCallBudget::with_shared_reads(6, shared.clone());
+        shared.try_reserve().expect("pm read 1");
+        shared.try_reserve().expect("pm read 2");
+
+        let meta = ro.budget_meta();
+        let entry = &meta["com.agentflow.desk/budget"];
+        assert_eq!(entry["readsUsed"], json!(0));
+        assert_eq!(entry["readsRemaining"], json!(0));
+        assert_eq!(entry["readLimit"], json!(6));
+        assert_eq!(entry["sharedReadsUsed"], json!(2));
+        assert_eq!(entry["sharedReadsRemaining"], json!(0));
+        assert_eq!(entry["sharedReadLimit"], json!(2));
+        assert!(entry["elapsedSecs"].as_u64().is_some());
+        assert!(ro.try_reserve().is_err());
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn call_tool_emits_budget_meta_on_success_and_call_cap_errors() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let root_guard = TempDirGuard(
+            std::env::temp_dir().join(format!("af-ro-budget-meta-{}", Uuid::new_v4())),
+        );
+        let proj_dir = root_guard.0.join("proj");
+        let data_dir = root_guard.0.join("data");
+        std::fs::create_dir_all(proj_dir.join(".git")).expect("create proj dir");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let now = Utc::now().to_rfc3339();
+        let proj_path = proj_dir.display().to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, is_git_repo, created_at, updated_at, archived_at) \
+                 VALUES ('p-meta', 'repo', 'Meta Project', 'meta-project', ?1, 1, ?2, ?2, NULL)",
+                af_desk_db::rusqlite::params![proj_path, now],
+            )?;
+            conn.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, state, autonomy_level, exec_tier, policy_epoch, created_at, updated_at) \
+                 VALUES ('bot-1', 'pm-meta', 'PM Meta', 'specialist', 'pm', ?1, 'active', 0, 1, 1, 1700000000000, 1700000000000)",
+                af_desk_db::rusqlite::params!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_capabilities (bot_id, capability, scope_json) \
+                 VALUES ('bot-1', 'project.read', '{\"projectIds\":[\"p-meta\"]}')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed db");
+
+        let backend: Arc<dyn ProjectBriefBackend> =
+            Arc::new(DeskProjectBriefBackend::new(db, data_dir));
+        let config = ReadOnlyBriefMcpConfig {
+            max_calls_per_turn: 1,
+            ..ReadOnlyBriefMcpConfig::default()
+        };
+        let shared = SharedReadBudget::new(3);
+        let budget = TurnReadOnlyCallBudget::with_shared_reads(config.max_calls_per_turn, shared);
+        let server =
+            ReadOnlyBriefMcpServer::start_with_budget("bot-1".to_string(), backend, config, budget)
+                .await
+                .expect("start");
+        server.open();
+        let port = server.port();
+
+        let post_rpc = |id: u64, method: &str, params: Value| {
+            let body = serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .expect("serialize");
+            let token = server.token().to_string();
+            async move {
+                let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                    .await
+                    .expect("connect");
+                let request = format!(
+                    "POST {MCP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(request.as_bytes()).await.expect("write");
+                let mut raw = String::new();
+                stream.read_to_string(&mut raw).await.expect("read");
+                let (_, json_body) = raw.split_once("\r\n\r\n").expect("http split");
+                serde_json::from_str::<Value>(json_body).expect("parse json")
+            }
+        };
+
+        let init = post_rpc(1, "initialize", json!({})).await;
+        assert!(init.get("result").is_some(), "{init}");
+
+        let ok_call = post_rpc(
+            2,
+            "tools/call",
+            json!({
+                "name": TOOL_GET_PROJECT_BRIEF,
+                "arguments": { "projectId": "p-meta" },
+            }),
+        )
+        .await;
+        let ok_res = &ok_call["result"];
+        assert_eq!(ok_res["isError"], json!(false), "{ok_call}");
+        let ok_meta = &ok_res["_meta"]["com.agentflow.desk/budget"];
+        assert_eq!(ok_meta["readsUsed"], json!(1), "{ok_call}");
+        assert_eq!(ok_meta["readsRemaining"], json!(0), "{ok_call}");
+        assert_eq!(ok_meta["readLimit"], json!(1), "{ok_call}");
+        assert_eq!(ok_meta["sharedReadsUsed"], json!(1), "{ok_call}");
+        assert_eq!(ok_meta["sharedReadsRemaining"], json!(2), "{ok_call}");
+        assert_eq!(ok_meta["sharedReadLimit"], json!(3), "{ok_call}");
+        assert!(ok_meta["elapsedSecs"].as_u64().is_some(), "{ok_call}");
+        assert!(
+            ok_res["structuredContent"].get("_meta").is_none(),
+            "{ok_call}"
+        );
+
+        let capped_call = post_rpc(
+            3,
+            "tools/call",
+            json!({
+                "name": TOOL_GET_PROJECT_BRIEF,
+                "arguments": { "projectId": "p-meta" },
+            }),
+        )
+        .await;
+        let capped_res = &capped_call["result"];
+        assert_eq!(capped_res["isError"], json!(true), "{capped_call}");
+        assert!(
+            capped_res.get("structuredContent").is_none(),
+            "{capped_call}"
+        );
+        let cap_meta = &capped_res["_meta"]["com.agentflow.desk/budget"];
+        assert_eq!(cap_meta["readsUsed"], json!(1), "{capped_call}");
+        assert_eq!(cap_meta["readsRemaining"], json!(0), "{capped_call}");
+        assert_eq!(cap_meta["sharedReadsRemaining"], json!(2), "{capped_call}");
+        assert!(cap_meta["elapsedSecs"].as_u64().is_some(), "{capped_call}");
     }
 }

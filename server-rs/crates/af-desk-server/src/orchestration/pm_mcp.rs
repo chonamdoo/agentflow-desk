@@ -3,6 +3,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use af_desk_db::{
     DbError, DeskDb, NewPmSwarmSlice, PmSwarmSlice, SliceMode, SliceProvenance, SliceState,
@@ -78,6 +79,7 @@ const INVALID_PARAMS_CODE: &str = "invalid_params";
 pub struct SharedReadBudget {
     max: usize,
     used: Arc<AtomicUsize>,
+    started_at: Instant,
 }
 
 impl SharedReadBudget {
@@ -85,6 +87,7 @@ impl SharedReadBudget {
         Self {
             max,
             used: Arc::new(AtomicUsize::new(0)),
+            started_at: Instant::now(),
         }
     }
 
@@ -114,6 +117,37 @@ impl SharedReadBudget {
     pub fn used(&self) -> usize {
         self.used.load(Ordering::Acquire)
     }
+
+    pub fn max(&self) -> usize {
+        self.max
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.max.saturating_sub(self.used())
+    }
+
+    pub fn elapsed_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    pub fn budget_meta(&self) -> Value {
+        let used = self.used();
+        json!({
+            "com.agentflow.desk/budget": {
+                "readsUsed": used,
+                "readsRemaining": self.max.saturating_sub(used),
+                "readLimit": self.max,
+                "elapsedSecs": self.elapsed_secs(),
+            }
+        })
+    }
+}
+
+fn with_budget_meta(mut result: Value, meta: Value) -> Value {
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("_meta".to_string(), meta);
+    }
+    result
 }
 
 /// Domain error surfaced to the model as an `isError: true` envelope.
@@ -977,10 +1011,13 @@ impl PmShared {
         }
         let schema_id = schema_id_for(name);
         if self.closed.load(Ordering::Acquire) {
-            return Ok(err_tool_call_result(
-                schema_id,
-                "turn_ended",
-                "This turn has already ended. Tool call rejected.",
+            return Ok(with_budget_meta(
+                err_tool_call_result(
+                    schema_id,
+                    "turn_ended",
+                    "This turn has already ended. Tool call rejected.",
+                ),
+                self.turn.read_budget.budget_meta(),
             ));
         }
         let empty = Map::new();
@@ -988,12 +1025,16 @@ impl PmShared {
             Ok(args) => self.run_tool(name, args).await,
             Err(err) => Err(err),
         };
+        let meta = self.turn.read_budget.budget_meta();
         Ok(match outcome {
-            Ok(data) => ok_tool_call_result(schema_id, data),
-            Err(err) => err_tool_call_result(
-                schema_id,
-                &err.code,
-                truncate_utf8(&redact_text(&err.message), MAX_ERROR_MESSAGE_LEN),
+            Ok(data) => with_budget_meta(ok_tool_call_result(schema_id, data), meta),
+            Err(err) => with_budget_meta(
+                err_tool_call_result(
+                    schema_id,
+                    &err.code,
+                    truncate_utf8(&redact_text(&err.message), MAX_ERROR_MESSAGE_LEN),
+                ),
+                meta,
             ),
         })
     }
@@ -2515,9 +2556,33 @@ mod tests {
         ro.try_reserve().expect("ro one");
         ro.try_reserve().expect("ro two");
         let first = call(&f.server, PM_TOOL_GET_PROJECT_STATUS, json!({})).await;
+        assert_valid(&first, PM_TOOL_GET_PROJECT_STATUS);
         assert_eq!(first["isError"], false);
+        assert_eq!(
+            first["_meta"]["com.agentflow.desk/budget"]["readsUsed"],
+            json!(3)
+        );
+        assert_eq!(
+            first["_meta"]["com.agentflow.desk/budget"]["readsRemaining"],
+            json!(0)
+        );
+        assert_eq!(
+            first["_meta"]["com.agentflow.desk/budget"]["readLimit"],
+            json!(3)
+        );
+        assert!(
+            first["_meta"]["com.agentflow.desk/budget"]["elapsedSecs"]
+                .as_u64()
+                .is_some()
+        );
+        assert!(first["structuredContent"].get("_meta").is_none());
         let capped = call(&f.server, PM_TOOL_GET_PROJECT_STATUS, json!({})).await;
+        assert_valid(&capped, PM_TOOL_GET_PROJECT_STATUS);
         assert_eq!(error_code(&capped), "call_cap_reached");
+        assert_eq!(
+            capped["_meta"]["com.agentflow.desk/budget"]["readsRemaining"],
+            json!(0)
+        );
         assert!(ro.try_reserve().is_err());
         assert_eq!(
             ro.used_calls(),

@@ -73,7 +73,7 @@ pub fn build_second_vote_transport(
         prompt: &prompt,
         resume_token: None,
         model: checker.default_model.as_deref(),
-        effort: None,
+        effort: checker.default_effort.as_deref(),
         instructions: &instructions,
         handoff_context: None,
         permission,
@@ -753,6 +753,7 @@ mod tests {
             priority: 1,
             created_at: "2026-12-06T00:00:00Z".into(),
             default_model: Some("test-model".into()),
+            default_effort: None,
         }
     }
 
@@ -863,5 +864,37 @@ mod tests {
         std::fs::write(sibling_workspace_root(&data_dir), "block").expect("file");
         assert!(ensure_scratch_session_workspace_dir(&data_dir, "triangulation").is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn second_vote_transport_passes_configured_default_effort() {
+        let raw_card = pj(
+            r#"{"cardId":"c1","kind":"action_proposal","status":"pending","prompt":"Pick","optionsJson":"[{\"optionId\":\"opt-1\",\"actionKind\":\"dismiss\",\"label\":\"A\"}]","evidenceJson":"{}"}"#,
+        );
+        let card = extract_room_card_input(&raw_card, Some(P::Claude), None).expect("card");
+        let san = sanitize_second_vote_input(&card, "cross_provider");
+        let (env, cwd) = (AccountRuntimeEnv::default(), Path::new("/tmp"));
+
+        let mut claude = cand(P::Claude);
+        claude.default_effort = Some("high".to_string());
+        let T::OneShotCli { spawn: cs, .. } =
+            build_second_vote_transport(&claude, &san, &env, cwd).expect("claude")
+        else {
+            panic!("expected OneShotCli")
+        };
+        assert!(cs.args.windows(2).any(|w| w == ["--effort", "high"]));
+
+        let mut codex = cand(P::Codex);
+        codex.default_effort = Some("high".to_string());
+        let T::OneShotCli { spawn: xs, .. } =
+            build_second_vote_transport(&codex, &san, &env, cwd).expect("codex")
+        else {
+            panic!("expected OneShotCli")
+        };
+        assert!(
+            xs.args.iter().any(|a| a == "model_reasoning_effort=high"),
+            "{:?}",
+            xs.args
+        );
     }
 }
