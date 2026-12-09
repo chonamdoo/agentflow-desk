@@ -639,15 +639,34 @@ async fn estop_refuses_every_role_turn_path_and_bindings_stay_retryable_after_re
 
 #[tokio::test]
 async fn estop_interrupts_running_role_turn_and_never_drains_its_queue() {
-    estop_halts_running_role_turn("drain", false).await;
+    halt_running_role_turn("drain", Halt::HttpEstop).await;
 }
 
 #[tokio::test]
 async fn mcp_estop_interrupts_running_role_turn_like_http_estop() {
-    estop_halts_running_role_turn("mcp-drain", true).await;
+    halt_running_role_turn("mcp-drain", Halt::McpEstop).await;
 }
 
-async fn estop_halts_running_role_turn(label: &str, via_mcp: bool) {
+#[tokio::test]
+async fn interrupt_drops_the_wake_parked_for_a_queued_role_turn() {
+    halt_running_role_turn("interrupt-drain", Halt::Interrupt).await;
+}
+
+#[derive(Clone, Copy)]
+enum Halt {
+    HttpEstop,
+    McpEstop,
+    Interrupt,
+}
+
+fn parked_wakes(h: &Harness, session_id: &str) -> usize {
+    h.server
+        .state()
+        .batch3_state
+        .parked_turn_wake_count(session_id)
+}
+
+async fn halt_running_role_turn(label: &str, halt: Halt) {
     let h = Harness::start(label).await;
     let (alpha, _) = h.project("Alpha").await;
     let pm_sid = pm_session(&h, &alpha).await;
@@ -675,29 +694,46 @@ async fn estop_halts_running_role_turn(label: &str, via_mcp: bool) {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{second}");
+    assert_eq!(
+        parked_wakes(&h, &pm_sid),
+        1,
+        "queued user turn parks its wake"
+    );
 
-    if via_mcp {
-        let (st, out) = h
-            .req(
-                Method::POST,
-                "/mcp",
-                Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": { "name": "desk.bots.estop", "arguments": { "enabled": true } }
-                })),
-            )
-            .await;
-        assert_eq!(st, StatusCode::OK, "{out}");
-        assert!(out.get("error").is_none(), "{out}");
-        assert_ne!(out["result"]["isError"], json!(true), "{out}");
-    } else {
-        set_estop_on(&h).await;
+    match halt {
+        Halt::McpEstop => {
+            let (st, out) = h
+                .req(
+                    Method::POST,
+                    "/mcp",
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "desk.bots.estop", "arguments": { "enabled": true } }
+                    })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{out}");
+            assert!(out.get("error").is_none(), "{out}");
+            assert_ne!(out["result"]["isError"], json!(true), "{out}");
+        }
+        Halt::HttpEstop => set_estop_on(&h).await,
+        Halt::Interrupt => {
+            let (st, out) = h
+                .req(
+                    Method::POST,
+                    &format!("/api/sessions/{pm_sid}/interrupt"),
+                    Some(json!({})),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{out}");
+        }
     }
     let detail = h.wait_idle(&pm_sid, 2).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(h.call_count(), 1, "{detail}");
+    assert_eq!(parked_wakes(&h, &pm_sid), 0, "halt drops parked wakes");
     let statuses: Vec<&str> = detail["turns"]
         .as_array()
         .expect("turns")

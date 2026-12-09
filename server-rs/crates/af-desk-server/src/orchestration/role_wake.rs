@@ -291,6 +291,7 @@ pub async fn halt_role_turns(
     let ids = run_db(db, |db| db.list_role_session_ids()).await?;
     for id in &ids {
         crate::session_runner::cancel_active_turn(state, id);
+        state.clear_queued_turn_wakes(id);
     }
     let result = run_db(db, |db| {
         let mut interrupted = 0;

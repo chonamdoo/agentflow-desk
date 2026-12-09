@@ -93,10 +93,20 @@ impl ProjectSyncHealth {
     }
 }
 
+/// How an active global hold may be lifted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HoldMode {
+    /// E-STOP `pause` hold raised at `estop_epoch`; lifts without drain confirmation once a newer E-STOP epoch reports release.
+    Pause { estop_epoch: u64 },
+    /// `cancel` hold; lifts only through the drain-verified clear (`G5`).
+    Cancel,
+}
+
 /// Class A global hold drain gate (`G5`), preserved even if all Class B modules are unshipped.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct GlobalHoldGate {
     active_generation: Option<u64>,
+    active_mode: Option<HoldMode>,
     last_generation: u64,
     drained_projects: BTreeSet<String>,
 }
@@ -125,6 +135,14 @@ pub enum HoldGateError {
     /// Attempted to clear a global hold before every registered project emitted `hold.drained`.
     #[error("cannot clear global hold before all projects are drained: {missing:?}")]
     UndrainedProjects { missing: Vec<String> },
+    /// Attempted to lift a `cancel` hold through the `pause` release path.
+    #[error("a cancel hold lifts only through the drain-verified clear")]
+    CancelHoldNeedsDrain,
+    /// Observed an E-STOP release whose epoch is not newer than the epoch that raised the active pause hold.
+    #[error(
+        "stale E-STOP release at epoch {observed}; the active pause hold was raised at epoch {hold_epoch}"
+    )]
+    StaleEstopRelease { hold_epoch: u64, observed: u64 },
 }
 
 impl GlobalHoldGate {
@@ -138,6 +156,11 @@ impl GlobalHoldGate {
         self.active_generation
     }
 
+    /// Returns how the active hold may be lifted, if a hold is active.
+    pub fn mode(&self) -> Option<HoldMode> {
+        self.active_mode
+    }
+
     /// Returns the highest hold generation activated so far.
     pub fn last_generation(&self) -> u64 {
         self.last_generation
@@ -148,8 +171,8 @@ impl GlobalHoldGate {
         &self.drained_projects
     }
 
-    /// Activates a strictly monotonic Class A global hold generation, clearing prior drain records.
-    pub fn activate(&mut self, generation: u64) -> Result<(), HoldGateError> {
+    /// Activates a strictly monotonic Class A global hold generation in `mode`, clearing prior drain records.
+    pub fn activate(&mut self, generation: u64, mode: HoldMode) -> Result<(), HoldGateError> {
         if generation == 0 || generation <= self.last_generation {
             return Err(HoldGateError::NonMonotonicGeneration {
                 last: self.last_generation,
@@ -158,6 +181,7 @@ impl GlobalHoldGate {
         }
         self.last_generation = generation;
         self.active_generation = Some(generation);
+        self.active_mode = Some(mode);
         self.drained_projects.clear();
         Ok(())
     }
@@ -234,13 +258,35 @@ impl GlobalHoldGate {
     ) -> Result<(), HoldGateError> {
         self.verify_all_drained(generation, authoritative_projects)?;
         self.active_generation = None;
+        self.active_mode = None;
         self.drained_projects.clear();
         Ok(())
     }
 
-    /// Releases the active hold as a `pause` hold, which lifts without drain confirmation; `cancel` holds keep going through [`Self::clear`].
-    pub fn release_pause(&mut self) {
+    /// Lifts the active `pause` hold without drain confirmation when `observed_estop_epoch` is newer than the epoch that raised it; `cancel` holds and stale releases are refused.
+    pub fn release_pause(&mut self, observed_estop_epoch: u64) -> Result<(), HoldGateError> {
+        match self.active_mode {
+            None => Err(HoldGateError::HoldNotActive),
+            Some(HoldMode::Cancel) => Err(HoldGateError::CancelHoldNeedsDrain),
+            Some(HoldMode::Pause { estop_epoch }) if observed_estop_epoch <= estop_epoch => {
+                Err(HoldGateError::StaleEstopRelease {
+                    hold_epoch: estop_epoch,
+                    observed: observed_estop_epoch,
+                })
+            }
+            Some(HoldMode::Pause { .. }) => {
+                self.active_generation = None;
+                self.active_mode = None;
+                self.drained_projects.clear();
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_clear_unchecked_for_test(&mut self) {
         self.active_generation = None;
+        self.active_mode = None;
         self.drained_projects.clear();
     }
 }
@@ -610,9 +656,13 @@ impl FleetProjector {
             .collect()
     }
 
-    /// Activates a monotonic Class A global hold generation (`G5`).
-    pub fn activate_global_hold(&mut self, generation: u64) -> Result<(), HoldGateError> {
-        self.hold_gate.activate(generation)
+    /// Activates a monotonic Class A global hold generation in `mode` (`G5`).
+    pub fn activate_global_hold(
+        &mut self,
+        generation: u64,
+        mode: HoldMode,
+    ) -> Result<(), HoldGateError> {
+        self.hold_gate.activate(generation, mode)
     }
 
     /// Records `hold.drained` for a registered project using its authoritative projector health (`G5`).
@@ -636,9 +686,9 @@ impl FleetProjector {
         self.hold_gate.clear(generation, &authoritative)
     }
 
-    /// Lifts the active global hold as a `pause` hold when the E-STOP flag is released, without drain confirmation.
-    pub fn release_pause_hold(&mut self) {
-        self.hold_gate.release_pause();
+    /// Lifts the active `pause` hold when a newer E-STOP epoch reports release, without drain confirmation.
+    pub fn release_pause_hold(&mut self, observed_estop_epoch: u64) -> Result<(), HoldGateError> {
+        self.hold_gate.release_pause(observed_estop_epoch)
     }
 
     /// Registers a project so it participates in independent polling immediately at `now`.
@@ -1894,12 +1944,40 @@ mod tests {
     }
 
     #[test]
+    fn pause_release_refuses_cancel_holds_and_stale_estop_epochs() {
+        let mut gate = GlobalHoldGate::default();
+        assert_eq!(gate.release_pause(1), Err(HoldGateError::HoldNotActive));
+        gate.activate(1, HoldMode::Cancel).expect("cancel");
+        assert_eq!(
+            gate.release_pause(99),
+            Err(HoldGateError::CancelHoldNeedsDrain)
+        );
+        assert!(gate.is_active());
+        gate.force_clear_unchecked_for_test();
+        gate.activate(2, HoldMode::Pause { estop_epoch: 7 })
+            .expect("pause");
+        assert_eq!(
+            gate.release_pause(7),
+            Err(HoldGateError::StaleEstopRelease {
+                hold_epoch: 7,
+                observed: 7
+            })
+        );
+        assert!(gate.is_active());
+        gate.release_pause(8).expect("newer release");
+        assert!(!gate.is_active());
+        assert_eq!(gate.mode(), None);
+    }
+
+    #[test]
     fn class_a_global_hold_gate_enforces_generation_registry_and_health() {
         let now = Instant::now();
         let mut projector = FleetProjector::new(FleetProjectorConfig::default());
-        projector.activate_global_hold(1).expect("activate gen 1");
+        projector
+            .activate_global_hold(1, HoldMode::Cancel)
+            .expect("activate gen 1");
         assert!(matches!(
-            projector.activate_global_hold(1),
+            projector.activate_global_hold(1, HoldMode::Cancel),
             Err(HoldGateError::NonMonotonicGeneration { last: 1, got: 1 })
         ));
         assert!(matches!(

@@ -368,6 +368,9 @@ async fn dispatch_session_turn_action_locked(
 
     if is_control {
         cancel_active_turn(env.state, &sid);
+        if action != "compact" {
+            env.state.clear_queued_turn_wakes(&sid);
+        }
     }
     let act = action.clone();
     let sid_c = sid.clone();
@@ -1499,6 +1502,7 @@ pub async fn handle(
                 let _guard = lock.lock().await;
                 if archive {
                     cancel_active_turn(ctx.state, &sid);
+                    ctx.state.clear_queued_turn_wakes(&sid);
                     ctx.realtime.pty_sessions.kill_for_session(&sid).await;
                 }
                 let sid_c = sid.clone();
