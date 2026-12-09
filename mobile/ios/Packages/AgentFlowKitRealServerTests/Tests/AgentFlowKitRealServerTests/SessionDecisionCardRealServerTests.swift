@@ -46,15 +46,112 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
         return "두 안 중 하나를 골라 주세요.\n```a2ui\n\(json)\n```"
     }
 
-    private static func providerScript(reply: String) throws -> String {
-        func line(_ object: [String: Any]) throws -> String {
-            let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
-            return String(decoding: data, as: UTF8.self)
+    private static func conversationRefDecisionReply() throws -> String {
+        let decision: [String: Any] = [
+            "kind": "choice_list",
+            "title": "예산 검토",
+            "content": [
+                "options": [
+                    [
+                        "id": "a",
+                        "title": "예산 제한 유지",
+                        "impact": [
+                            [
+                                "text": "소유자 예산 제약 반영",
+                                "evidence": [["kind": "conversation_ref", "quote": "월 5만원을 넘으면 안 돼요"]]
+                            ]
+                        ],
+                        "pros": [
+                            [
+                                "text": "존재하지 않는 예산 인용",
+                                "evidence": [["kind": "conversation_ref", "quote": "월 50만원까지 써도 돼요"]]
+                            ]
+                        ]
+                    ],
+                    ["id": "b", "title": "보류", "subtitle": "추가 확인"]
+                ]
+            ]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: decision, options: [.sortedKeys, .withoutEscapingSlashes])
+        let json = String(decoding: data, as: UTF8.self)
+        return "예산 기준안을 정리했습니다.\n```a2ui\n\(json)\n```"
+    }
+
+    private static func roomProposalReply() throws -> String {
+        let proposal: [String: Any] = [
+            "reason": "예산 기준 확인",
+            "prompt": "적용 방식을 선택하세요.",
+            "options": [
+                [
+                    "optionId": "opt-1",
+                    "actionKind": "dismiss",
+                    "label": "예산 상한 유지",
+                    "pros": [
+                        [
+                            "text": "소유자 예산 제약 반영",
+                            "evidence": [["kind": "conversation_ref", "quote": "월 5만원을 넘으면 안 돼요"]]
+                        ]
+                    ]
+                ],
+                [
+                    "optionId": "opt-2",
+                    "actionKind": "dismiss",
+                    "label": "대안 검토",
+                    "pros": [
+                        [
+                            "text": "기준 수치 확인",
+                            "evidence": [["kind": "measured_value", "metric": "budget", "value": "50000"]]
+                        ]
+                    ]
+                ]
+            ],
+            "recommendation": [
+                "optionId": "opt-1",
+                "reason": "소유자 예산 제약 준수",
+                "evidence": [["kind": "conversation_ref", "quote": "월 5만원을 넘으면 안 돼요"]]
+            ]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: proposal, options: [.sortedKeys, .withoutEscapingSlashes])
+        let json = String(decoding: data, as: UTF8.self)
+        return "제안합니다.\n<action_proposal>\(json)</action_proposal>\n<room_control action=\"complete\"/>"
+    }
+
+    private static func triangulationVoteReply() throws -> String {
+        let vote: [String: Any] = [
+            "optionId": "opt-2",
+            "reason": "대안 검토 필요",
+            "evidenceRefs": ["metric:budget=50000"]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: vote, options: [.sortedKeys, .withoutEscapingSlashes])
+        let json = String(decoding: data, as: UTF8.self)
+        return "<triangulation_vote>\(json)</triangulation_vote>"
+    }
+
+    private static func codexLine(_ object: [String: Any]) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func providerScript(reply: String, triangulationReply: String? = nil) throws -> String {
+        let thread = try codexLine(["type": "thread.started", "thread_id": "ios-dc3-thread"])
+        let message = try codexLine(["type": "item.completed", "item": ["id": "m1", "type": "agent_message", "text": reply]])
+        let done = try codexLine(["type": "turn.completed", "usage": ["input_tokens": 1, "output_tokens": 1]])
+        let result = try codexLine(["type": "result", "subtype": "success", "session_id": "ios-dc3-session", "result": reply])
+        let triBranch: String
+        if let triangulationReply {
+            let triMessage = try codexLine(["type": "item.completed", "item": ["id": "m2", "type": "agent_message", "text": triangulationReply]])
+            triBranch = """
+                  *"skeptical refuter stance"*)
+            cat <<'AFDC4TRIEOF'
+            \(thread)
+            \(triMessage)
+            \(done)
+            AFDC4TRIEOF
+                    ;;
+            """
+        } else {
+            triBranch = ""
         }
-        let thread = try line(["type": "thread.started", "thread_id": "ios-dc3-thread"])
-        let message = try line(["type": "item.completed", "item": ["id": "m1", "type": "agent_message", "text": reply]])
-        let done = try line(["type": "turn.completed", "usage": ["input_tokens": 1, "output_tokens": 1]])
-        let result = try line(["type": "result", "subtype": "success", "session_id": "ios-dc3-session", "result": reply])
         return """
         #!/bin/sh
         set -eu
@@ -62,11 +159,16 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
         cat >/dev/null 2>&1 || true
         case "$CLI_ARGS" in
           *exec*)
+            case "$CLI_ARGS" in
+        \(triBranch)
+              *)
         cat <<'AFDC3EOF'
         \(thread)
         \(message)
         \(done)
         AFDC3EOF
+                ;;
+            esac
             ;;
           *)
         cat <<'AFDC3EOF'
@@ -222,6 +324,217 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
         await server.stop()
         try? await profileStore.deleteProfile(id: profile.id)
         if let caughtError { throw caughtError }
+    }
+
+    @MainActor
+    private func withRealServer(
+        providerScript: String,
+        label: String,
+        body: (RealAfDeskServerHandle, LiveAgentFlowRepository) async throws -> Void
+    ) async throws {
+        guard let rawServerBin = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawServerBin.isEmpty,
+              FileManager.default.isExecutableFile(atPath: rawServerBin) else {
+            return XCTFail("AFDESK_SERVER_BIN must point to an executable af-desk-server binary")
+        }
+        let migrationsDir = repoRootFromTestFile()
+            .appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: migrationsDir.path), "Migrations directory missing at \(migrationsDir.path)")
+
+        let server = try RealAfDeskServerHandle.start(
+            serverBinPath: rawServerBin,
+            migrationsDir: migrationsDir,
+            providerScriptOverride: providerScript
+        )
+        let profileStore = RemoteProfileStore(tokenStore: RealServerTokenStore())
+        let profile = RemoteHostProfile(
+            id: server.baseURL.absoluteString,
+            label: label,
+            baseURL: server.baseURL
+        )
+
+        var caughtError: Error?
+        do {
+            try await profileStore.saveProfile(profile, bearerToken: server.token)
+            _ = try await profileStore.selectProfile(id: profile.id)
+            let repo = LiveAgentFlowRepository(
+                apiClient: AgentFlowAPIClient(),
+                profileStore: profileStore,
+                signer: RealServerStubSigner()
+            )
+            _ = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/setup/complete"),
+                token: server.token,
+                body: [:]
+            )
+            try await body(server, repo)
+        } catch {
+            caughtError = error
+        }
+
+        await server.stop()
+        try? await profileStore.deleteProfile(id: profile.id)
+        if let caughtError { throw caughtError }
+    }
+
+    @MainActor
+    func testRealServerConversationRefGroundsOwnerQuoteAndDowngradesForgedQuote() async throws {
+        try await withRealServer(
+            providerScript: try Self.providerScript(reply: try Self.conversationRefDecisionReply()),
+            label: "RealDc4ConversationRef"
+        ) { server, repo in
+            let projectDir = server.rootDir.appendingPathComponent("dc4-project", isDirectory: true)
+            try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+
+            let createdProject = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/projects"),
+                token: server.token,
+                body: ["source": ["type": "local", "path": projectDir.path]]
+            )
+            let projectId = try XCTUnwrap((createdProject["project"] as? [String: Any])?["id"] as? String)
+            let started = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/sessions"),
+                token: server.token,
+                body: [
+                    "projectId": projectId,
+                    "provider": "codex",
+                    "purpose": "Conversation ref ios e2e",
+                    "input": ["text": "이번 분기 예산은 월 5만원을 넘으면 안 돼요."]
+                ]
+            )
+            XCTAssertEqual(started["status"] as? String, "started")
+            let sessionId = try XCTUnwrap(started["sessionId"] as? String)
+
+            var fetchedDetail: ProjectSessionDetail?
+            try await waitUntil(description: "assistant item carrying conversation_ref genuiBlocks") {
+                let detail = try await repo.fetchSessionDetail(sessionId: sessionId)
+                let hasCard = detail.messages.contains { $0.role == .assistant && $0.genuiBlocksJson != nil }
+                if hasCard {
+                    fetchedDetail = detail
+                }
+                return hasCard
+            }
+            let detail = try XCTUnwrap(fetchedDetail)
+            let ownerMessageId = try XCTUnwrap(detail.messages.first { $0.role == .user }?.id)
+            XCTAssertFalse(ownerMessageId.isEmpty)
+            let cardMessage = try XCTUnwrap(detail.messages.first { $0.role == .assistant && $0.genuiBlocksJson != nil })
+
+            let coreBlocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: cardMessage.genuiBlocksJson, agentName: "어시스턴트")
+            XCTAssertEqual(coreBlocks.count, 1)
+            let block = try XCTUnwrap(coreBlocks.first?.block)
+            XCTAssertEqual(block.rawKind, GenUiAllowedKind.choiceList.rawValue)
+
+            let optionA = try XCTUnwrap(block.options.first { $0.id == "a" })
+            let groundedClaim = try XCTUnwrap(optionA.claims.impact.first)
+            XCTAssertEqual(groundedClaim.text, "소유자 예산 제약 반영")
+            let evidence = try XCTUnwrap(groundedClaim.evidence.first)
+            XCTAssertEqual(evidence.kind, DecisionEvidenceKind.conversationRef.rawValue)
+            XCTAssertEqual(evidence.messageId, ownerMessageId)
+            XCTAssertEqual(evidence.chipLabelKo, "대화")
+            XCTAssertEqual(evidence.formattedPrimaryText, "“월 5만원을 넘으면 안 돼요”")
+            XCTAssertTrue(optionA.claims.pros.isEmpty)
+
+            let forged = try XCTUnwrap(block.decisionEvidence.unverified.first)
+            XCTAssertEqual(forged.text, "존재하지 않는 예산 인용")
+            XCTAssertEqual(forged.code, "quote_not_found")
+            XCTAssertEqual(forged.codeNoteKo, "(대화에 없음)")
+            XCTAssertEqual(forged.optionId, "a")
+
+            let presentation = DecisionCardPresentation(block: block)
+            XCTAssertEqual(presentation.evidenceNotice, "에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인")
+            XCTAssertEqual(presentation.unverifiedItems.first?.codeNote, "(대화에 없음)")
+        }
+    }
+
+    @MainActor
+    func testRealServerRoomTriangulationDisplaysConversationRefLabel() async throws {
+        try await withRealServer(
+            providerScript: try Self.providerScript(
+                reply: try Self.roomProposalReply(),
+                triangulationReply: try Self.triangulationVoteReply()
+            ),
+            label: "RealDc4RoomTriangulation"
+        ) { server, repo in
+            _ = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/provider-accounts"),
+                token: server.token,
+                body: [
+                    "providerKind": "codex",
+                    "label": "codex-e2e",
+                    "authMode": "subscription_cli",
+                    "enabled": true
+                ]
+            )
+            _ = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/bots"),
+                token: server.token,
+                body: [
+                    "botId": "bot-conv",
+                    "slug": "bot-conv",
+                    "displayName": "ConvBot",
+                    "role": "architect",
+                    "agentHarness": "codex"
+                ]
+            )
+            let room = try await repo.createRoom(
+                name: "ConvRef Room",
+                mode: "coordinator",
+                botIds: ["bot-conv"],
+                maxHops: 4,
+                coordinatorBotId: "bot-conv",
+                starterPrompt: nil
+            )
+            _ = try await repo.sendRoomMessage(
+                roomId: room.id,
+                content: "이번 분기 예산은 월 5만원을 넘으면 안 돼요.",
+                turnSeq: nil,
+                targetBotId: nil,
+                attachments: []
+            )
+
+            var initialCard: RoomOwnerCard?
+            try await waitUntil(description: "room action_proposal card created") {
+                let fetched = try await repo.fetchRoomDetail(roomId: room.id)
+                guard fetched.state != "TURN_ACTIVE",
+                      let card = fetched.ownerCards.first(where: { $0.kind == .actionProposal }) else {
+                    return false
+                }
+                initialCard = card
+                return true
+            }
+            let card = try XCTUnwrap(initialCard)
+
+            let triResponse = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/bots/rooms/\(room.id)/cards/\(card.cardId)/triangulate"),
+                token: server.token,
+                body: [:]
+            )
+            XCTAssertNotNil(triResponse["triangulation"])
+
+            let updatedRoom = try await repo.fetchRoomDetail(roomId: room.id)
+            let updatedCard = try XCTUnwrap(updatedRoom.ownerCards.first { $0.cardId == card.cardId })
+
+            let recEvidence = try XCTUnwrap(updatedCard.decisionEvidence.recommendation?.evidence.first)
+            XCTAssertEqual(recEvidence.kind, DecisionEvidenceKind.conversationRef.rawValue)
+            XCTAssertFalse((recEvidence.messageId ?? "").isEmpty)
+            XCTAssertEqual(recEvidence.chipLabelKo, "대화")
+            XCTAssertEqual(recEvidence.formattedPrimaryText, "“월 5만원을 넘으면 안 돼요”")
+
+            let tri = try XCTUnwrap(updatedCard.decisionEvidence.triangulation)
+            XCTAssertEqual(tri.outcome, .split)
+            let proposerVote = try XCTUnwrap(tri.votes.first { $0.source == "proposer" })
+            XCTAssertTrue(proposerVote.evidenceRefs.contains { $0.hasPrefix("conv:verified:") })
+
+            let presentation = DecisionCardPresentation(roomCard: updatedCard)
+            XCTAssertEqual(presentation.evidenceNotice, "에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인")
+            let triPresentation = try XCTUnwrap(presentation.triangulation)
+            XCTAssertTrue(triPresentation.splitDifferingEvidenceRefs.contains("대화 인용"))
+            XCTAssertTrue(triPresentation.splitDifferingEvidenceRefs.contains("metric:budget=50000"))
+            XCTAssertFalse(triPresentation.splitDifferingEvidenceRefs.contains { $0.contains("conv:") })
+            XCTAssertTrue(presentation.allVisibleTexts.contains("대화 인용"))
+            XCTAssertFalse(presentation.allVisibleTexts.contains { $0.contains("conv:") })
+        }
     }
 }
 #endif
