@@ -3739,6 +3739,26 @@ async fn execute_room_chain(
                 else {
                     return;
                 };
+                let metrics_enabled = crate::decision_metrics::is_enabled();
+                if metrics_enabled
+                    && let Some(spec) = parsed.action_proposal.as_ref()
+                    && let Some(card_id) = outcome.created_card_ids.first()
+                {
+                    let metrics = crate::decision_metrics::CardMetrics::from_proposal(spec);
+                    let (rid, cid) = (req.room_id.clone(), card_id.clone());
+                    let _ = run_db(&runtime.db, move |db| {
+                        crate::decision_metrics::record_card_created(
+                            db,
+                            metrics_enabled,
+                            crate::decision_metrics::SURFACE_ROOM,
+                            &rid,
+                            &cid,
+                            metrics,
+                        );
+                        Ok(())
+                    })
+                    .await;
+                }
                 if expected_chain_id.is_none() {
                     expected_chain_id = outcome.room["activeChainId"]
                         .as_str()
@@ -4153,16 +4173,18 @@ pub(crate) async fn parse_and_ground_room_response(
     raw_text: &str,
     routing_call: Option<RoutingCall>,
 ) -> (ParsedRoomResponse, Option<RoomActionProposalInsert>) {
-    let parsed = redact_parsed_room_response(parse_room_response_for_provider(
+    let mut parsed = redact_parsed_room_response(parse_room_response_for_provider(
         provider,
         raw_text,
         routing_call,
     ));
-    let mut proposal = parsed.action_proposal.clone();
-    if let Some(spec) = proposal.as_mut() {
+    if let Some(spec) = parsed.action_proposal.as_mut() {
         scope.ground(spec).await;
     }
-    let insert = proposal.as_ref().and_then(proposal_spec_to_db_insert);
+    let insert = parsed
+        .action_proposal
+        .as_ref()
+        .and_then(proposal_spec_to_db_insert);
     (parsed, insert)
 }
 

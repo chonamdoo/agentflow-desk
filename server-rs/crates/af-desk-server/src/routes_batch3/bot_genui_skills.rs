@@ -141,7 +141,7 @@ pub async fn handle_bot_genui_route(
                 obj.insert("botId".into(), Value::String(bot_id.clone()));
                 obj.entry("status").or_insert_with(|| json!("open"));
             }
-            crate::decision_evidence::normalize_genui_block_agent_input(
+            let normalization = crate::decision_evidence::normalize_genui_block_agent_input(
                 &mut body,
                 &crate::agy_routing::redact_clean_text,
             );
@@ -150,10 +150,42 @@ pub async fn handle_bot_genui_route(
                 &bot_id,
                 body.get("conversationId").and_then(Value::as_str),
             );
-            crate::decision_grounding::ground_genui_block_in(root, conversation, &mut body).await;
+            let grounding = crate::decision_grounding::ground_genui_block_in(
+                root,
+                conversation,
+                &mut body,
+            )
+            .await;
+            let metrics_enabled = crate::decision_metrics::is_enabled();
+            let metrics = metrics_enabled
+                .then(|| {
+                    crate::decision_metrics::CardMetrics::from_block(
+                        &body,
+                        &normalization,
+                        &grounding,
+                    )
+                })
+                .flatten();
             let bid = bot_id.clone();
             return Some(
-                match run_db(ctx.db, move |db| db.create_bot_genui_block(&bid, &body)).await {
+                match run_db(ctx.db, move |db| {
+                    let stored = db.create_bot_genui_block(&bid, &body)?;
+                    if let Some(metrics) = metrics
+                        && let Some(block_id) = stored.get("blockId").and_then(Value::as_str)
+                    {
+                        crate::decision_metrics::record_card_created(
+                            db,
+                            metrics_enabled,
+                            crate::decision_metrics::SURFACE_BOT,
+                            &bid,
+                            block_id,
+                            metrics,
+                        );
+                    }
+                    Ok(stored)
+                })
+                .await
+                {
                     Ok(stored) => {
                         json_response_opts(StatusCode::CREATED, &stored, ctx.csp_host, ctx.skip_csp)
                     }
@@ -191,8 +223,22 @@ pub async fn handle_bot_genui_route(
         let bid = bot_id.clone();
         let blk_id = block_id.to_string();
         let actor = ctx.actor.to_string();
+        let metrics_enabled = crate::decision_metrics::is_enabled();
         let res = run_db(ctx.db, move |db| {
-            db.submit_bot_genui_block(&bid, &blk_id, &values, &actor)
+            let record = db.submit_bot_genui_block(&bid, &blk_id, &values, &actor)?;
+            if metrics_enabled
+                && let Ok(Some(block)) = db.get_bot_genui_block(&record.bot_id, &record.block_id)
+            {
+                crate::decision_metrics::record_bot_selection(
+                    db,
+                    metrics_enabled,
+                    &record.bot_id,
+                    &record.block_id,
+                    &block,
+                    &record.values,
+                );
+            }
+            Ok(record)
         })
         .await;
         return Some(match res {

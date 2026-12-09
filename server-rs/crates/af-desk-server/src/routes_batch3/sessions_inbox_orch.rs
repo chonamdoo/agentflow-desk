@@ -382,6 +382,7 @@ async fn dispatch_session_turn_action_locked(
     let sid_c = sid.clone();
     let data_dir_for_db = env.data_dir.to_path_buf();
     let granted = grant.cloned();
+    let metrics_enabled = crate::decision_metrics::is_enabled();
     let (val, spawn_info) = run_db(env.db, move |db| {
         let (role_guard, turn_grant) = if is_control {
             (None, None)
@@ -414,6 +415,21 @@ async fn dispatch_session_turn_action_locked(
             origin,
         )?;
         let is_duplicate = val.get("duplicate").and_then(Value::as_bool) == Some(true);
+        if metrics_enabled
+            && origin == TurnOrigin::Owner
+            && !is_control
+            && !is_duplicate
+            && let Some(item_id) = val.get("itemId").and_then(Value::as_str)
+            && let Some(text) = extract_prompt_text(&body)
+        {
+            crate::decision_metrics::record_session_selection(
+                db,
+                metrics_enabled,
+                &sid_c,
+                item_id,
+                &text,
+            );
+        }
         if !is_duplicate && !saved_attachments.is_empty() {
             let project_id = db.get_session(&sid_c).ok().and_then(|s| s.project_id);
             register_saved_attachments_as_artifacts_on_db(

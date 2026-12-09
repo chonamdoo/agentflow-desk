@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -33,15 +33,24 @@ pub struct GroundingSummary {
     pub recommendation_removed: bool,
     pub grounding_skipped: usize,
     pub filled: usize,
+    pub moved_codes: BTreeMap<&'static str, usize>,
 }
 
 impl GroundingSummary {
+    fn note_moved(&mut self, code: &'static str) {
+        self.moved += 1;
+        *self.moved_codes.entry(code).or_insert(0) += 1;
+    }
+
     fn merge(&mut self, other: &GroundingSummary) {
         self.dropped_evidence += other.dropped_evidence;
         self.moved += other.moved;
         self.recommendation_removed |= other.recommendation_removed;
         self.filled += other.filled;
         self.grounding_skipped += other.grounding_skipped;
+        for (code, count) in &other.moved_codes {
+            *self.moved_codes.entry(code).or_insert(0) += count;
+        }
     }
 
     pub fn format_mcp_summary(&self) -> String {
@@ -163,7 +172,7 @@ impl FileLineGrounder {
                         origin: "host".to_string(),
                         code: Some(code.to_string()),
                     });
-                    summary.moved += 1;
+                    summary.note_moved(code);
                 }
                 _ => claims.push(claim),
             }
@@ -209,7 +218,7 @@ impl FileLineGrounder {
                     origin: "host".to_string(),
                     code: Some(CODE_INVALID_EVIDENCE.to_string()),
                 });
-                summary.moved += 1;
+                summary.note_moved(CODE_INVALID_EVIDENCE);
                 summary.recommendation_removed = true;
                 evidence.recommendation = None;
             }
@@ -243,6 +252,7 @@ impl FileLineGrounder {
             .collect();
         let mut evidence = spec.evidence.take().map(|b| *b).unwrap_or_default();
         let summary = self.ground_card(&mut options, &mut OptionClaims::default(), &mut evidence);
+        spec.evidence_summary.extra.grounding = summary.clone();
         evidence.grounding_skipped = summary.grounding_skipped as u32;
         for (opt, (_, claims)) in spec.options.iter_mut().zip(options) {
             opt.impact = claims.impact;
@@ -959,7 +969,7 @@ mod tests {
             json!({ "kind": "choice_list", "title": "t", "content": input })
         );
         let mut grounder = FileLineGrounder::new(Some(&root.0));
-        let blocks = build_session_genui_blocks(&text, &mut grounder);
+        let blocks = build_session_genui_blocks(&text, &mut grounder).entries;
         let session_unverified: Vec<UnverifiedItem> =
             serde_json::from_value(blocks[0]["block"]["content"]["unverified"].clone())
                 .expect("session unverified");

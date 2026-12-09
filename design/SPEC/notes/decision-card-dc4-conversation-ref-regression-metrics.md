@@ -388,6 +388,13 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 
 첫 선택만 센다: 행의 `selected_at`이 이미 있으면 갱신하지 않는다.
 
+구현에서 정한 세부(`dc4-core-metrics`):
+
+- 세션 선택의 새 항목 `position`: 항목 추가 응답(`append_session_turn_guarded`)은 `itemId`만 돌려주고 `position`이 없다. 서버는 `session_item_before(session_id, i64::MAX)`로 최신 항목부터 거슬러 올라가 `itemId`가 같은 항목을 찾은 뒤(최대 4단계, 못 찾으면 기록하지 않는다) 그 항목의 `position`으로 `session_item_before`를 다시 불러 바로 앞 항목을 얻는다.
+- 요약의 확장 위치: `EvidenceNormalizationSummary`가 `claims_total`·옮긴 항목의 코드별 개수·`GroundingSummary`를 함께 가진다. `normalize_genui_block_agent_input`은 컨테이너별 요약을 합쳐 돌려주고, 정규화가 구조 오류로 근거를 통째로 버린 블록은 `evidence_rejected` 한 건을 옮긴 항목으로 세며 `claims_total`은 0이다. 룸은 `FileLineGrounder::ground_action_proposal`이 판정 요약을 `spec.evidence_summary.grounding`에 넣고 `parse_and_ground_room_response`가 판정한 제안을 `parsed.action_proposal`에 되돌려 쓰므로 태그·MCP 두 경로가 같은 요약을 `room_runner.rs`에 넘긴다.
+- 세션 생성 기록은 `SessionGenuiBlocks.stats`(블록마다 정규화·판정 요약)와 저장된 블록에서 `CardMetrics`를 계산한다. 구조 값(`option_count`·`claims_grounded`·`kinds_json`·`unverified_overflow`)은 최종 저장 블록에서 세고, 개수(`claims_total`·`unverified_count`·`evidence_dropped`·`codes_json`)는 단계별 요약을 더한다. Class B가 꺼져 있으면 계산도 하지 않는다.
+- 1:1 봇 선택은 제출 뒤 저장된 블록을 다시 읽어 옵션 id를 정하고, 룸 선택은 `actionKind: "dismiss"`가 아니라 `committed`로 확정된 경우에만 기록한다.
+
 ### 5.4 개인정보
 
 | 사항 | 결정 | 이유 |
