@@ -16,7 +16,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 
 object DecisionCardCopy {
-    const val EVIDENCE_HEADER_NOTICE = "에이전트 제시 근거 · 호스트는 형식만 확인"
+    const val EVIDENCE_HEADER_NOTICE = "에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인"
     const val MISSING_EVIDENCE_LABEL = "근거 미제시"
     const val IMPACT_LABEL = "영향 범위"
     const val PROS_LABEL = "장점"
@@ -27,6 +27,7 @@ object DecisionCardCopy {
     const val CODE_INVALID_EVIDENCE = "(근거 형식 오류)"
     const val CODE_FILE_NOT_FOUND = "(파일 없음)"
     const val CODE_LINE_OUT_OF_RANGE = "(줄 범위 밖)"
+    const val CODE_QUOTE_NOT_FOUND = "(대화에 없음)"
     const val CODE_OPTION_MISMATCH = "(추천 대상 옵션 없음)"
     const val CODE_EVIDENCE_REJECTED = "(근거 구조 오류로 전체 제외)"
     fun groundingSkippedLabel(count: Int): String = "검사 생략 ${count}건"
@@ -49,7 +50,7 @@ object DecisionCardCopy {
 
 enum class DecisionEvidenceKind(val wire: String, val chipLabelKo: String) {
     FILE_LINE("file_line", "파일"), COMMAND_OUTPUT("command_output", "명령"),
-    MEASURED_VALUE("measured_value", "실측"), LINK("link", "링크");
+    MEASURED_VALUE("measured_value", "실측"), LINK("link", "링크"), CONVERSATION_REF("conversation_ref", "대화");
 
     companion object {
         fun fromWire(raw: String?): DecisionEvidenceKind? = entries.firstOrNull { it.wire == raw }
@@ -62,6 +63,7 @@ data class DecisionEvidenceItem(
     val kind: String = "", val path: String? = null, val line: Int? = null, val lineEnd: Int? = null,
     val command: String? = null, val output: String? = null, val metric: String? = null, val value: String? = null,
     val url: String? = null, val title: String? = null, val note: String? = null,
+    val quote: String? = null, val messageId: String? = null,
 ) {
     val parsedKind: DecisionEvidenceKind? get() = DecisionEvidenceKind.fromWire(kind)
     val chipLabel: String get() = parsedKind?.chipLabelKo ?: DecisionEvidenceSanitizer.cleanText(kind).ifBlank { "근거" }
@@ -105,6 +107,7 @@ data class DecisionUnverifiedItem(
             "invalid_evidence" -> DecisionCardCopy.CODE_INVALID_EVIDENCE
             "file_not_found" -> DecisionCardCopy.CODE_FILE_NOT_FOUND
             "line_out_of_range" -> DecisionCardCopy.CODE_LINE_OUT_OF_RANGE
+            "quote_not_found" -> DecisionCardCopy.CODE_QUOTE_NOT_FOUND
             "option_mismatch" -> DecisionCardCopy.CODE_OPTION_MISMATCH
             "evidence_rejected" -> DecisionCardCopy.CODE_EVIDENCE_REJECTED
             else -> null
@@ -254,6 +257,7 @@ object DecisionEvidenceSanitizer {
             DecisionEvidenceKind.COMMAND_OUTPUT -> cleanText(item.command).isNotEmpty() && cleanText(item.output, true).isNotEmpty()
             DecisionEvidenceKind.MEASURED_VALUE -> cleanText(item.metric).isNotEmpty() && cleanText(item.value).isNotEmpty()
             DecisionEvidenceKind.LINK -> item.url?.let(::safeExternalUrl) != null
+            DecisionEvidenceKind.CONVERSATION_REF -> cleanText(item.quote).isNotEmpty()
             null -> true
         }
     }
@@ -270,7 +274,16 @@ object DecisionEvidenceSanitizer {
         DecisionEvidenceKind.COMMAND_OUTPUT -> "$ ${cleanText(item.command)}"
         DecisionEvidenceKind.MEASURED_VALUE -> "${cleanText(item.metric)} = ${cleanText(item.value)}"
         DecisionEvidenceKind.LINK -> cleanText(item.title).ifEmpty { item.safeLinkUrl ?: cleanText(item.url) }
+        DecisionEvidenceKind.CONVERSATION_REF -> formatConversationQuote(cleanText(item.quote))
         null -> cleanText(item.note).ifEmpty { cleanText(item.kind) }
+    }
+
+    private const val MAX_QUOTE_CHIP_SCALARS = 80
+
+    private fun formatConversationQuote(quote: String): String {
+        val scalars = quote.codePointCount(0, quote.length)
+        val shown = if (scalars > MAX_QUOTE_CHIP_SCALARS) quote.substring(0, quote.offsetByCodePoints(0, MAX_QUOTE_CHIP_SCALARS - 1)) + "…" else quote
+        return "“$shown”"
     }
 
     fun formatCommandOutputLines(rawOutput: String): String {
@@ -355,6 +368,7 @@ object DecisionEvidenceSanitizer {
         metric = item.metric?.let { cleanText(it) }, value = item.value?.let { cleanText(it) },
         url = if (item.parsedKind == DecisionEvidenceKind.LINK) item.url?.let(::safeExternalUrl) else item.url?.let { cleanText(it) },
         title = cleanText(item.title).ifEmpty { null }, note = cleanText(item.note).ifEmpty { null },
+        quote = item.quote?.let { cleanText(it) }, messageId = item.messageId?.let { cleanText(it) }?.ifEmpty { null },
     )
 
     private fun sanitizeTriangulation(raw: DecisionTriangulation): DecisionTriangulation? {
@@ -453,6 +467,7 @@ object DecisionEvidenceJsonParser {
         DecisionEvidenceItem(
             kind, obj.str("path"), parsedLine, parsedLineEnd,
             obj.str("command"), obj.str("output"), obj.str("metric"), obj.str("value"), obj.str("url"), obj.str("title"), obj.str("note"),
+            obj.str("quote"), obj.str("messageId"),
         )
     }.toImmutableList()
 

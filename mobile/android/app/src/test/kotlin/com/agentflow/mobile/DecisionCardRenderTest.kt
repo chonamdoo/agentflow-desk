@@ -239,6 +239,42 @@ class DecisionCardRenderTest {
     }
 
     @Test
+    fun conversationRefChipsRenderQuoteNoteTombstoneAndNotFoundSuffix() {
+        val longQuote = "가".repeat(81)
+        val result = GenUiGateResult.Allowed(
+            id = "gen-conv", botDisplayName = "설계 봇", kind = GenUiAllowedKind.SELECT_LIST, title = "대화 근거",
+            payload = GenUiPayload(
+                options = persistentListOf(
+                    GenUiSelectOption(
+                        id = "opt-a", title = "안 A",
+                        impact = persistentListOf(
+                            DecisionEvidenceClaim("제약 준수", persistentListOf(DecisionEvidenceItem(kind = "conversation_ref", quote = "무중단으로 해 주세요", messageId = "u2", note = "소유자 제약"))),
+                            DecisionEvidenceClaim("삭제된 대화", persistentListOf(DecisionEvidenceItem(kind = "conversation_ref", quote = "[삭제된 인용]"))),
+                            DecisionEvidenceClaim("긴 인용", persistentListOf(DecisionEvidenceItem(kind = "conversation_ref", quote = longQuote))),
+                        ),
+                    ),
+                ),
+                unverified = persistentListOf(DecisionUnverifiedItem("사용자 제약을 지킨다", optionId = "opt-a", field = "impact", origin = "host", code = "quote_not_found")),
+            ),
+        )
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) { GenUiFrame(result) }
+            }
+        }
+
+        composeRule.onAllNodesWithText("대화", useUnmergedTree = true).assertCountEquals(3)
+        composeRule.onNodeWithText("“무중단으로 해 주세요”").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("소유자 제약").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("“[삭제된 인용]”").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("“" + "가".repeat(79) + "…”").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("사용자 제약을 지킨다 (대화에 없음)").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText(DecisionCardCopy.EVIDENCE_HEADER_NOTICE).performScrollTo().assertIsDisplayed()
+        assertNoForbiddenWording()
+    }
+
+    @Test
     @Config(sdk = [34], qualifiers = "w360dp-h2400dp-xhdpi")
     fun donutHoleScopingRecomposesOnlyChangedDecisionCardAndSkipsSiblingAndHeader() {
         val option = RoomOwnerCardOption("opt-1", RoomCardActionKind.START_CODING_NEW_BRANCH, "새 브랜치")
