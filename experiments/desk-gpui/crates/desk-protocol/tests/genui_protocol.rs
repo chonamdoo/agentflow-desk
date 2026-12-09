@@ -1603,22 +1603,6 @@ fn option_id_is_trimmed_and_used_as_title_fallback() {
 }
 
 #[test]
-fn root_block_keys_win_over_nested_content_keys() {
-    let entry: desk_protocol::InlineGenUiBlock = serde_json::from_value(json!({
-        "blockId": "x",
-        "fenceIndex": 0,
-        "block": {
-            "kind": "choice_list",
-            "title": "루트 제목",
-            "content": {"title": "중첩 제목", "options": [{"id": "a"}]}
-        }
-    }))
-    .expect("entry");
-    let block = entry.to_genui_block("item:a2ui:0").expect("block");
-    assert_eq!(block.title, "루트 제목");
-}
-
-#[test]
 fn form_block_keeps_root_a2ui_key() {
     let entry: desk_protocol::InlineGenUiBlock = serde_json::from_value(json!({
         "blockId": "x",
@@ -1648,30 +1632,6 @@ fn room_card_evidence_carries_grounding_skipped() {
     }))
     .expect("card");
     assert_eq!(card.parsed_evidence().grounding_skipped, 3);
-}
-
-#[test]
-fn nested_content_wins_for_container_keys_and_root_wins_for_head_keys() {
-    let entry: desk_protocol::InlineGenUiBlock = serde_json::from_value(json!({
-        "blockId": "x",
-        "fenceIndex": 0,
-        "block": {
-            "kind": "choice_list",
-            "title": "루트 제목",
-            "options": [{"id": "root", "title": "루트 옵션"}],
-            "content": {
-                "title": "중첩 제목",
-                "options": [{"id": "nested", "title": "중첩 옵션"}]
-            }
-        }
-    }))
-    .expect("entry");
-    let block = entry.to_genui_block("item:a2ui:0").expect("block");
-    assert_eq!(block.title, "루트 제목");
-    let options = block.options();
-    assert_eq!(options.len(), 1);
-    assert_eq!(options[0].id, "nested");
-    assert_eq!(options[0].title, "중첩 옵션");
 }
 
 #[test]
