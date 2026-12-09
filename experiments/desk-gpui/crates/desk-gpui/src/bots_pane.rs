@@ -17318,16 +17318,14 @@ fn render_assistant_markdown_blocks_with_params(
                 content: code,
                 closed,
             } => {
-                let fence_index = lang
-                    .as_deref()
-                    .is_some_and(|l| l.eq_ignore_ascii_case("a2ui"))
-                    .then(|| {
-                        a2ui_fence_seen += 1;
-                        a2ui_fence_seen - 1
-                    });
-                if lang.as_deref().is_some_and(|l| {
+                let is_inline_fence = lang.as_deref().is_some_and(|l| {
                     l.eq_ignore_ascii_case("a2ui") || l.eq_ignore_ascii_case("genui")
-                }) {
+                });
+                let fence_index = is_inline_fence.then(|| {
+                    a2ui_fence_seen += 1;
+                    a2ui_fence_seen - 1
+                });
+                if is_inline_fence {
                     let block_id = format!("{}:a2ui:{b_ix}", params.message_id);
                     if params.is_streaming_msg && !closed {
                         container = container.child(
