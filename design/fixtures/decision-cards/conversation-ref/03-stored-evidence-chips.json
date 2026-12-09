@@ -1,6 +1,6 @@
 {
   "class": "stored-mode rules for conversation_ref (host stored validator, gpui desk-protocol Stored, web isValidStoredEvidenceItem, android, ios)",
-  "rule": "design/SPEC/notes/decision-card-dc4-conversation-ref-regression-metrics.md §4.1 §4.5. The host stored-mode validator and the four clients apply only these stored rules: kind conversation_ref is valid iff the cleaned quote is non-empty. Cleaning, in this order: (1) remove every Unicode Cc character (including LF, CR, TAB) and every character of host input rule step 4, i.e. U+061C, U+200B-U+200F, U+2028-U+202E, U+2060, U+2066-U+2069, U+FEFF, U+E0000-U+E007F (af_redact::is_bidi_or_invisible_control); (2) trim Unicode White_Space (Rust char::is_whitespace: U+0009-U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000-U+200A, U+2028, U+2029, U+202F, U+205F, U+3000) at both ends. Characters outside that set (U+FE0F, U+3164, U+00AD, ...) are kept. Controls are removed, they are never a reason to reject a quote that is non-empty after cleaning. chip.primary is built from the cleaned quote: curly quotes, and when the cleaned quote has more than 80 Unicode scalar values only its first 79 followed by U+2026. Cleaning is the identity on every host-stored valid quote (the valid outputs of 02 and the expected evidence of 01) and on the purge tombstone, so a stored card renders its quote unchanged. There is no length minimum or maximum and no secret check on the stored path (the host applied the input rules before storing). chip.label is 대화; chip.secondary is the note when present and absent (null) otherwise (the purge tombstone carries no note, so its chip has a single line). unverifiedLabels maps a host code to the suffix appended after the claim text: a space then the label; a code absent from the map gets no suffix. Invisible and format characters appear as \\uXXXX escapes in this file.",
+  "rule": "design/SPEC/notes/decision-card-dc4-conversation-ref-regression-metrics.md §4.1 §4.5. The host stored-mode validator and the four clients apply only these stored rules: kind conversation_ref is valid iff the cleaned quote is non-empty. Cleaning, in this order: (1) remove every Unicode Cc character (including LF, CR, TAB) and every character of host input rule step 4, i.e. U+061C, U+200B-U+200F, U+2028-U+202E, U+2060, U+2066-U+2069, U+FEFF, U+E0000-U+E007F (af_redact::is_bidi_or_invisible_control); (2) trim Unicode White_Space (Rust char::is_whitespace: U+0009-U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000-U+200A, U+2028, U+2029, U+202F, U+205F, U+3000) at both ends. Characters outside that set (U+FE0F, U+3164, U+00AD, ...) are kept. Controls are removed, they are never a reason to reject a quote that is non-empty after cleaning. chip.primary is built from the cleaned quote: curly quotes, and when the cleaned quote has more than 80 Unicode scalar values only its first 79 followed by U+2026. Cleaning is the identity on every host-stored valid quote (the valid outputs of 02 and the expected evidence of 01) and on the purge tombstone, so a stored card renders its quote unchanged. There is no length minimum or maximum and no secret check on the stored path (the host applied the input rules before storing). chip.label is 대화; chip.secondary is the note when present and absent (null) otherwise (the purge tombstone carries no note, so its chip has a single line). unverifiedLabels maps a host code to the suffix appended after the claim text: a space then the label; a code absent from the map gets no suffix. Invisible and format characters appear as \\uXXXX escapes in this file. voteRefCases maps a raw triangulation vote evidenceRef to the label clients show: exactly conv:purged -> 삭제된 인용, any other value starting with conv: -> 대화 인용, every other ref unchanged. voteRefDedupCases: de-duplication and the highlighting of evidence that differs between votes compare the display label, so refs that map to one label are one entry and are never flagged as differing; order of first appearance is kept. stored_hangul_filler_kept looks blank by design: U+3164 is outside the closed cleaning set.",
   "cases": [
     {
       "id": "stored_plain",
@@ -344,6 +344,66 @@
         "code": "some_future_code"
       },
       "expectedText": "사용자 제약을 지킨다"
+    },
+    {
+      "id": "unverified_file_not_found",
+      "item": {
+        "text": "사용자 제약을 지킨다",
+        "code": "file_not_found"
+      },
+      "expectedText": "사용자 제약을 지킨다 (파일 없음)"
+    }
+  ],
+  "voteRefCases": [
+    {
+      "id": "vote_ref_0",
+      "ref": "conv:verified:u2",
+      "display": "대화 인용"
+    },
+    {
+      "id": "vote_ref_1",
+      "ref": "conv:verified:",
+      "display": "대화 인용"
+    },
+    {
+      "id": "vote_ref_2",
+      "ref": "conv:u1",
+      "display": "대화 인용"
+    },
+    {
+      "id": "vote_ref_3",
+      "ref": "conv:purged",
+      "display": "삭제된 인용"
+    },
+    {
+      "id": "vote_ref_4",
+      "ref": "conv:purgedx",
+      "display": "대화 인용"
+    },
+    {
+      "id": "vote_ref_5",
+      "ref": "file:src/a.rs:1",
+      "display": "file:src/a.rs:1"
+    },
+    {
+      "id": "vote_ref_6",
+      "ref": "cmd:cargo test",
+      "display": "cmd:cargo test"
+    }
+  ],
+  "voteRefDedupCases": [
+    {
+      "id": "dedup_by_display_label",
+      "refs": [
+        "conv:verified:a",
+        "conv:verified:b",
+        "conv:purged",
+        "conv:purged"
+      ],
+      "display": [
+        "대화 인용",
+        "삭제된 인용"
+      ]
     }
   ]
 }
