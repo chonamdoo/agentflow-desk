@@ -25,6 +25,8 @@ object DecisionCardCopy {
     const val UNVERIFIED_HEADER = "[미확인]"
     const val SPLIT_CHOICE_BADGE = "교차 확인 선택"
     const val CODE_INVALID_EVIDENCE = "(근거 형식 오류)"
+    const val CODE_FILE_NOT_FOUND = "(파일 없음)"
+    const val CODE_LINE_OUT_OF_RANGE = "(줄 범위 밖)"
     const val CODE_OPTION_MISMATCH = "(추천 대상 옵션 없음)"
     const val CODE_EVIDENCE_REJECTED = "(근거 구조 오류로 전체 제외)"
     val FORBIDDEN_WORDS: List<String> = listOf("확신", "정답")
@@ -39,7 +41,7 @@ object DecisionCardCopy {
     fun allStaticLabels(): List<String> = listOf(
         EVIDENCE_HEADER_NOTICE, MISSING_EVIDENCE_LABEL, IMPACT_LABEL, PROS_LABEL, CONS_LABEL,
         RECOMMENDATION_BADGE, UNVERIFIED_HEADER, SPLIT_CHOICE_BADGE, "파일 확인", "파일 불일치",
-        CODE_INVALID_EVIDENCE, CODE_OPTION_MISMATCH, CODE_EVIDENCE_REJECTED, "제안자", "재질의 확인", "확인자",
+        CODE_INVALID_EVIDENCE, CODE_FILE_NOT_FOUND, CODE_LINE_OUT_OF_RANGE, CODE_OPTION_MISMATCH, CODE_EVIDENCE_REJECTED, "제안자", "재질의 확인", "확인자",
     ) + DecisionEvidenceKind.entries.map { it.chipLabelKo } +
         TriangulationOutcome.entries.map { it.labelKo } + TriangulationIndependence.entries.map { it.labelKo }
 }
@@ -100,6 +102,8 @@ data class DecisionUnverifiedItem(
     val codeNoteKo: String?
         get() = when (code?.trim()?.lowercase(Locale.ROOT)) {
             "invalid_evidence" -> DecisionCardCopy.CODE_INVALID_EVIDENCE
+            "file_not_found" -> DecisionCardCopy.CODE_FILE_NOT_FOUND
+            "line_out_of_range" -> DecisionCardCopy.CODE_LINE_OUT_OF_RANGE
             "option_mismatch" -> DecisionCardCopy.CODE_OPTION_MISMATCH
             "evidence_rejected" -> DecisionCardCopy.CODE_EVIDENCE_REJECTED
             else -> null
