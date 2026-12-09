@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../../server-rs/crates/af-desk-server/src/orchestration",
+    "crate_root": "hold_gate_scalars.rs",
+    "crate_name": "hold_gate_scalars",
+    "edition": "2024",
+    "target": "x86_64-unknown-linux-gnu",
+    "cfg": [],
+    "source_files": ["hold_gate_scalars.rs"]
+  },
+  "scope": {
+    "kind": "crate"
+  },
+  "proof": {
+    "source_root": ".",
+    "specification": "Spec.specs",
+    "theorem": "Proof.verify",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}
