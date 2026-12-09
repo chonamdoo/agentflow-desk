@@ -1,32 +1,9 @@
-import { expect, type Page, test } from "@playwright/test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, test } from "@playwright/test";
+import { type E2eServer, startE2eServer } from "./support/server";
 
-const env = (name: string) => {
-  const value = process.env[name];
-  if (!value) throw new Error(`global setup did not set ${name}`);
-  return value;
-};
-
-async function api<T>(page: Page, method: string, path: string, body?: unknown): Promise<T> {
-  const res = await page.request.fetch(`${env("CODEDEN_E2E_URL")}/api${path}`, {
-    method,
-    headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
-    data: body,
-  });
-  expect(res.ok(), `${method} ${path}: ${res.status()} ${await res.text()}`).toBe(true);
-  return (await res.json()) as T;
-}
-
-async function projectId(page: Page): Promise<string> {
-  const repo = env("CODEDEN_E2E_REPO");
-  const snap = await api<{ projects: { id: string; path: string }[] }>(page, "GET", "/snapshot");
-  const norm = (p: string) => p.replaceAll("\\", "/").toLowerCase();
-  const found = snap.projects.find((p) => norm(p.path) === norm(repo));
-  if (found) return found.id;
-  const created = await api<{ project: { id: string } }>(page, "POST", "/projects", {
-    source: { type: "local", path: repo },
-  });
-  return created.project.id;
-}
+let server: E2eServer;
 
 const DECISION = {
   kind: "choice_list",
@@ -54,47 +31,103 @@ const DECISION = {
   },
 };
 
-const PROMPT = `두 안 중 하나를 골라 주세요.\n\`\`\`a2ui\n${JSON.stringify(DECISION)}\n\`\`\``;
+const REPLY_TEXT = `두 안 중 하나를 골라 주세요.\n\`\`\`a2ui\n${JSON.stringify(DECISION)}\n\`\`\``;
 
-test("a session reply carrying a decision block renders as a core-normalized card and a pick is sent as the next message", async ({
-  page,
-}) => {
-  const pageErrors: string[] = [];
-  page.on("pageerror", (err) => pageErrors.push(err.message));
-  await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
-  await api(page, "POST", "/setup/complete", {});
-  await api(page, "PATCH", "/settings", {
-    providers: { orchestrator: { provider: "fake" }, pm: { provider: "fake" } },
+function writeDecisionProviderBin(base: string): string {
+  const scriptPath = join(base, "decision-card-provider.mjs");
+  const script = `
+import { readFileSync } from "node:fs";
+
+const args = process.argv.slice(2);
+const stdinText = (() => {
+  try {
+    return readFileSync(0, "utf8");
+  } catch {
+    return "";
+  }
+})();
+const input = args.join(" ") + "\\n" + stdinText;
+const text = input.includes("안 A") ? "ACK_PICKED" : ${JSON.stringify(REPLY_TEXT)};
+if (args.includes("exec")) {
+  process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: "e2e-dc-thread" }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "item.completed", item: { id: "m1", type: "agent_message", text } }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }) + "\\n");
+} else {
+  process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: "e2e-dc-session", result: text }) + "\\n");
+}
+`;
+  writeFileSync(scriptPath, script, "utf8");
+  const wrapperPath = join(base, "decision-card-provider");
+  const escaped = [process.execPath, scriptPath]
+    .map((arg) => `'${arg.replaceAll("'", "'\\''")}'`)
+    .join(" ");
+  writeFileSync(wrapperPath, `#!/bin/sh\nexec ${escaped} "$@"\n`, { mode: 0o755 });
+  return wrapperPath;
+}
+
+test.describe("session decision card on a real server", () => {
+  test.beforeAll(async () => {
+    test.setTimeout(120_000);
+    server = await startE2eServer({
+      env: (base, e2eEnv) => ({
+        ...e2eEnv,
+        AFDESK_TEST: "1",
+        AFDESK_TEST_PROVIDER_BIN: writeDecisionProviderBin(base),
+      }),
+    });
   });
-  const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
-    projectId: await projectId(page),
-    provider: "fake",
-    purpose: "Decision card e2e",
-    input: { text: PROMPT },
+
+  test.afterAll(async () => {
+    await server?.stop();
   });
-  expect(started.status).toBe("started");
 
-  await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${started.sessionId}`);
-  const card = page.getByTestId("session-inline-decision");
-  await expect(card).toBeVisible({ timeout: 30_000 });
+  test("a session reply carrying a decision block renders as a core-normalized card and a pick is sent as the next message", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const headers = { authorization: `Bearer ${server.token}` };
+    const api = async <T>(method: string, path: string, data?: unknown): Promise<T> => {
+      const res = await page.request.fetch(`${server.url}/api${path}`, { method, headers, data });
+      expect(res.ok(), `${method} ${path}: ${res.status()} ${await res.text()}`).toBe(true);
+      return (await res.json()) as T;
+    };
 
-  await expect(card.getByText("안 A")).toBeVisible();
-  await expect(card.getByText("안 B")).toBeVisible();
-  await expect(card.getByText("영향 범위: README 첫 줄")).toBeVisible();
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    const { project } = await api<{ project: { id: string } }>("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const started = await api<{ status: string; sessionId: string }>("POST", "/sessions", {
+      projectId: project.id,
+      provider: "codex",
+      purpose: "Decision card e2e",
+      input: { text: "결정 카드 요청" },
+    });
+    expect(started.status).toBe("started");
 
-  const unverified = card.locator('[data-slot="decision-unverified"]');
-  await expect(unverified).toContainText("[미확인]");
-  await expect(unverified).toContainText("없는 파일 근거");
-  await expect(unverified).toContainText("(파일 없음)");
-  await expect(card.getByText("장점: 없는 파일 근거")).toBeVisible();
+    await page.goto(`${server.url}/sessions/${started.sessionId}`);
+    const card = page.getByTestId("session-inline-decision");
+    await expect(card).toBeVisible({ timeout: 30_000 });
 
-  const confirm = card.getByRole("button", { name: "선택", exact: true });
-  await expect(confirm).toBeDisabled();
-  await card.getByRole("button", { name: /안 A/ }).click();
-  await expect(confirm).toBeEnabled();
-  await confirm.click();
+    await expect(card.getByText("안 A", { exact: true }).first()).toBeVisible();
+    await expect(card.getByText("안 B", { exact: true }).first()).toBeVisible();
+    await expect(card.getByText("영향 범위: README 첫 줄")).toBeVisible();
+    await expect(card.getByText("README.md:1")).toBeVisible();
 
-  await expect(page.getByText("Echo: 안 A", { exact: true })).toBeVisible({ timeout: 30_000 });
-  await expect(card.getByRole("button", { name: /안 A/ })).toBeDisabled();
-  expect(pageErrors).toEqual([]);
+    const unverified = card.locator('[data-slot="decision-unverified"]');
+    await expect(unverified).toContainText("[미확인]");
+    await expect(unverified).toContainText("없는 파일 근거");
+    await expect(unverified).toContainText("(파일 없음)");
+
+    const confirm = card.getByRole("button", { name: "선택", exact: true });
+    await expect(confirm).toBeDisabled();
+    await card.getByRole("button", { name: /안 A/ }).click();
+    await expect(confirm).toBeEnabled();
+    await confirm.click();
+
+    await expect(page.getByText("ACK_PICKED")).toBeVisible({ timeout: 30_000 });
+    await expect(card.getByRole("button", { name: /안 A/ })).toBeDisabled();
+    expect(pageErrors).toEqual([]);
+  });
 });
