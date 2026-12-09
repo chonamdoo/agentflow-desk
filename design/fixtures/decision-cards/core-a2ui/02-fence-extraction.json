@@ -1,6 +1,6 @@
 {
   "class": "fence_extraction",
-  "rule": "design/SPEC/notes/decision-card-core-grounding-a2ui.md §3.3; textWithoutTargetFences removes target fence lines (open..close inclusive) and joins remaining lines with \\n",
+  "rule": "design/SPEC/notes/decision-card-core-grounding-a2ui.md §3.3; textWithoutTargetFences removes target fence lines (open..close inclusive) and joins remaining lines with \\n; leading whitespace = Unicode White_Space (Rust char::is_whitespace), a backtick opening line whose info string contains a backtick is not a fence",
   "cases": [
     {
       "id": "info_string_extra_word",
@@ -108,6 +108,32 @@
           }
         ],
         "textWithoutTargetFences": ""
+      }
+    },
+    {
+      "id": "inline_fence_on_line_start",
+      "text": "```a2ui``` 블록 예시입니다\n```a2ui\n{\"kind\":\"choice_list\"}\n```",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"kind\":\"choice_list\"}"
+          }
+        ],
+        "textWithoutTargetFences": "```a2ui``` 블록 예시입니다"
+      }
+    },
+    {
+      "id": "nbsp_indented_fence",
+      "text": "앞\n ```a2ui\n{\"kind\":\"choice_list\"}\n ```\n뒤",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"kind\":\"choice_list\"}"
+          }
+        ],
+        "textWithoutTargetFences": "앞\n뒤"
       }
     }
   ]
