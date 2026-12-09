@@ -175,8 +175,10 @@ pub fn choice_list_a2ui_surface(block: &Value) -> Option<Value> {
         let id = non_empty_str_field(obj, "id")?.to_string();
         let option_title = non_empty_str_field(obj, "title")
             .or_else(|| non_empty_str_field(obj, "label"))
-            .unwrap_or(&id)
-            .to_string();
+            .map_or_else(
+                || strip_untrusted_control_and_bidi_chars(&id, false),
+                ToString::to_string,
+            );
         let subtitle =
             non_empty_str_field(obj, "subtitle").or_else(|| non_empty_str_field(obj, "detail"));
         let mut column_children = vec![format!("t_{id}")];
@@ -318,6 +320,34 @@ fn hoist_root_kind(block: &mut Value, kind: DecisionKind) {
     root.insert("kind".to_string(), Value::String(name.to_string()));
 }
 
+const MODEL_SUPPLIED_SURFACE_KEYS: [&str; 3] = ["a2ui", "components", "messages"];
+
+fn strip_model_surface_keys(block: &mut Value) {
+    if let Some(root) = block.as_object_mut() {
+        for key in MODEL_SUPPLIED_SURFACE_KEYS {
+            root.remove(key);
+        }
+    }
+}
+
+fn drop_options_without_id(block: &mut Value) {
+    for path in GENUI_CONTAINER_PATHS {
+        let Some(container) = container_at(block, path) else {
+            continue;
+        };
+        let Some(key) = resolve_genui_options_key(container, true) else {
+            continue;
+        };
+        if let Some(Value::Array(options)) = container.get_mut(key) {
+            options.retain(|option| {
+                option
+                    .as_object()
+                    .is_some_and(|obj| non_empty_str_field(obj, "id").is_some())
+            });
+        }
+    }
+}
+
 fn strip_option_name_controls(block: &mut Value) {
     for path in GENUI_CONTAINER_PATHS {
         let Some(container) = container_at(block, path) else {
@@ -349,7 +379,9 @@ pub fn build_session_genui_blocks(text: &str, grounder: &mut FileLineGrounder) -
         let Some(kind) = decision_kind(&block) else {
             continue;
         };
+        strip_model_surface_keys(&mut block);
         hoist_root_kind(&mut block, kind);
+        drop_options_without_id(&mut block);
         strip_option_name_controls(&mut block);
         redact_block_strings(&mut block);
         normalize_genui_block_agent_input(&mut block, &redact_clean_text);
@@ -688,6 +720,44 @@ mod tests {
         assert!(blocks[0].get("a2ui").is_none());
         let other = "```a2ui\n{\"kind\":\"chart\",\"payload\":{\"kind\":\"choice_list\"}}\n```";
         assert!(build_session_genui_blocks(other, &mut FileLineGrounder::new(None)).is_empty());
+    }
+
+    #[test]
+    fn model_supplied_surface_keys_are_stripped_from_stored_blocks() {
+        let text = "```a2ui\n{\"kind\":\"choice_list\",\"a2ui\":null,\"components\":[{\"id\":\"x\"}],\"messages\":[1],\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}\n```";
+        let blocks = build(text);
+        let block = blocks[0]["block"].as_object().expect("block");
+        for key in ["a2ui", "components", "messages"] {
+            assert!(!block.contains_key(key), "{key} must be stripped");
+        }
+        assert_eq!(blocks[0]["a2ui"]["root"], "root");
+    }
+
+    #[test]
+    fn options_without_non_empty_id_are_dropped_from_stored_blocks() {
+        let text = "```a2ui\n{\"kind\":\"choice_list\",\"options\":[{\"title\":\"no id\"},{\"id\":\"  \",\"title\":\"blank\"},{\"id\":3},\"x\",{\"id\":\"a\",\"title\":\"A\"}]}\n```";
+        let blocks = build(text);
+        let options = blocks[0]["block"]["options"].as_array().expect("options");
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0]["id"], "a");
+        assert!(blocks[0].get("a2ui").is_some());
+    }
+
+    #[test]
+    fn option_name_derived_from_id_loses_control_and_bidi_characters() {
+        let text =
+            "```a2ui\n{\"kind\":\"choice_list\",\"options\":[{\"id\":\"a\\u202eb\\u0007\"}]}\n```";
+        let blocks = build(text);
+        let components = blocks[0]["a2ui"]["components"]
+            .as_array()
+            .expect("components");
+        let title = components
+            .iter()
+            .find(|c| {
+                c["component"] == "Text" && c["id"].as_str().is_some_and(|i| i.starts_with("t_"))
+            })
+            .expect("title text");
+        assert_eq!(title["text"], "ab");
     }
 
     #[test]

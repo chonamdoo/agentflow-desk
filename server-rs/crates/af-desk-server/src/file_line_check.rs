@@ -97,6 +97,9 @@ fn classify_open_error(path: &Path, err: &std::io::Error) -> &'static str {
 
 #[cfg(unix)]
 fn open_regular_file(root: &Path, segments: &[OsString]) -> Result<File, &'static str> {
+    if segments.is_empty() {
+        return Err("invalid_format");
+    }
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
     let open = |path: &Path, flags: i32| -> Result<File, &'static str> {
@@ -138,6 +141,9 @@ fn open_regular_file(root: &Path, segments: &[OsString]) -> Result<File, &'stati
 
 #[cfg(not(unix))]
 fn open_regular_file(root: &Path, segments: &[OsString]) -> Result<File, &'static str> {
+    if segments.is_empty() {
+        return Err("invalid_format");
+    }
     let mut cur = root.to_path_buf();
     let last_idx = segments.len() - 1;
     for (idx, seg) in segments.iter().enumerate() {
@@ -150,7 +156,13 @@ fn open_regular_file(root: &Path, segments: &[OsString]) -> Result<File, &'stati
             return Err("not_found");
         }
     }
-    let file = File::open(&cur).map_err(|_| "not_found")?;
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&cur)
+        .map_err(|_| "not_found")?;
     let meta = file.metadata().map_err(|_| "not_found")?;
     if !meta.file_type().is_file() {
         return Err("not_found");
@@ -304,6 +316,19 @@ mod tests {
         );
         assert_eq!(root.check("big.txt", 1, None), Err("too_large"));
         assert_eq!(root.check("edge.txt", 1, None), Ok(()));
+    }
+
+    #[test]
+    fn file_line_check_open_rejects_empty_segments() {
+        let root = TempRoot::new();
+        assert_eq!(
+            open_regular_file(&root.0, &[]).err(),
+            Some("invalid_format")
+        );
+        assert_eq!(
+            count_segment_lines(&[], Some(&root.0)),
+            Err("invalid_format")
+        );
     }
 
     #[cfg(unix)]
