@@ -29,7 +29,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{BotSkillItem, CreateBotRequest, DeskClient, DeskConfig, HostMode};
 use gpui::{
@@ -122,6 +122,26 @@ fn resolve_desk_server_bin() -> PathBuf {
     candidate
 }
 
+const DC4_CARD_REPLY: &str = "선택지를 비교했습니다.\n\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"배포 방식 선택\",\"options\":[{\"id\":\"opt-1\",\"title\":\"안 A\"},{\"id\":\"opt-2\",\"title\":\"안 B\"}]}\n```\n";
+
+const DC4_CONVERSATION: &str = "dc4-conversation";
+
+const DC4_CASES: &[(&str, &str, usize)] = &[
+    (
+        "R1_PLAIN",
+        "설명 요청에 답합니다.\n\n두 번째 문단도 일반 산문입니다.",
+        0,
+    ),
+    (
+        "R1_NUMBERED",
+        "절차는 다음과 같습니다.\n\n1. 설정을 연다\n2. 값을 바꾼다\n3. 저장한다\n\nA 또는 B를 쓰면 됩니다.",
+        0,
+    ),
+    ("R1_THANKS", "천만에요. 필요하면 다시 불러 주세요.", 0),
+    ("R1_CLOSING", "수고하셨습니다.", 0),
+    ("R1_REAL_CARD", DC4_CARD_REPLY, 1),
+];
+
 fn write_fake_codex_and_af(bin_dir: &Path, data_dir: &Path, prompt_log: &Path) -> PathBuf {
     std::fs::create_dir_all(bin_dir).expect("bin_dir");
     let af_bin = bin_dir.join("af");
@@ -135,10 +155,24 @@ fn write_fake_codex_and_af(bin_dir: &Path, data_dir: &Path, prompt_log: &Path) -
     )
     .expect("write af");
     std::fs::set_permissions(&af_bin, std::fs::Permissions::from_mode(0o755)).expect("chmod af");
+    let mut reply_cases = String::from("case \"$last\" in\n");
+    for (marker, reply, _) in DC4_CASES {
+        let reply_file = bin_dir.join(format!("reply-{marker}.jsonl"));
+        let event = json!({
+            "type": "item.completed",
+            "item": { "id": "m1", "type": "agent_message", "text": reply }
+        });
+        std::fs::write(&reply_file, format!("{event}\n")).expect("write reply");
+        reply_cases.push_str(&format!(
+            "*{marker}*) cat \"{}\"; exit 0;;\n",
+            reply_file.display()
+        ));
+    }
+    reply_cases.push_str("esac\n");
     std::fs::write(
         &codex_bin,
         format!(
-            "#!/bin/sh\nset -eu\nfor arg do last=$arg; done\nprintf '%s\\n---TURN---\\n' \"$last\" >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"gpui-real-thread\"}}'\nprintf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"GPUI 실서버 턴 완료\"}}}}'\n",
+            "#!/bin/sh\nset -eu\nfor arg do last=$arg; done\nprintf '%s\\n---TURN---\\n' \"$last\" >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"gpui-real-thread\"}}'\n{reply_cases}printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"GPUI 실서버 턴 완료\"}}}}'\n",
             prompt_log.display()
         ),
     )
@@ -158,6 +192,73 @@ fn write_fake_codex_and_af(bin_dir: &Path, data_dir: &Path, prompt_log: &Path) -
     )
     .expect("write tools.lock.json");
     af_bin
+}
+
+fn rendered_decision_cards(message_id: &str, content: &str) -> usize {
+    crate::thread_pane::parse_message_blocks(content)
+        .into_iter()
+        .enumerate()
+        .filter(|(ix, block)| match block {
+            crate::thread_pane::MessageBlock::Code {
+                lang: Some(lang),
+                content,
+                closed: true,
+            } if desk_protocol::is_target_fence_info(lang) => {
+                crate::genui_view::parse_inline_a2ui_block(
+                    &format!("{message_id}:a2ui:{ix}"),
+                    content,
+                )
+                .is_some_and(|block| block.kind == desk_protocol::GenUiKind::ChoiceList)
+            }
+            _ => false,
+        })
+        .count()
+}
+
+async fn dc4_bot_reply(
+    client: &DeskClient,
+    marker: &str,
+    expected: &str,
+) -> crate::bots_pane::BotChatMessageView {
+    let created = client
+        .create_bot(&CreateBotRequest {
+            slug: format!("gpui-dc4-{}", marker.to_ascii_lowercase().replace('_', "-")),
+            display_name: format!("GPUI DC4 {marker}"),
+            kind: "specialist".to_string(),
+            role: "ops".to_string(),
+            autonomy_level: 2,
+            write_mode: Some("workspace_write".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("create dc4 bot");
+    client
+        .send_bot_message(&created.bot_id, &format!("{marker} 요청입니다"), None)
+        .await
+        .expect("send_bot_message");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let messages = client
+                .list_bot_messages(&created.bot_id)
+                .await
+                .expect("list_bot_messages");
+            if let Some(msg) = messages
+                .into_iter()
+                .find(|m| m.role == "assistant" && m.content.trim() == expected.trim())
+            {
+                return crate::bots_pane::BotChatMessageView {
+                    message_id: msg.message_id,
+                    conversation_id: msg.conversation_id,
+                    role: msg.role,
+                    content: msg.content,
+                    ..Default::default()
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("wait assistant reply for {marker}"))
 }
 
 fn start_isolated_server(
@@ -343,7 +444,7 @@ fn main() {
         .build()
         .expect("tokio rt");
 
-    let (bot, skills) = rt.block_on(async {
+    let (bot, skills, dc4_replies) = rt.block_on(async {
         let client = DeskClient::new(DeskConfig::new(base_url.clone(), token).expect("cfg"))
             .expect("client");
         let (st, acc) = http_post_json(
@@ -450,22 +551,29 @@ fn main() {
         .await
         .expect("wait genui turn");
 
+        let mut dc4_replies = Vec::new();
+        for (marker, reply, expected_cards) in DC4_CASES {
+            let view = dc4_bot_reply(&client, marker, reply).await;
+            dc4_replies.push((*marker, *expected_cards, view));
+        }
+
         let bots = client.list_bots().await.expect("list_bots");
         let bot = bots
             .into_iter()
             .find(|b| b.bot_id == created.bot_id)
             .expect("bot summary");
-        (bot, skills)
+        (bot, skills, dc4_replies)
     });
 
     let dispatched: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let dispatched_ref = Arc::clone(&dispatched);
-    let bot_slot = std::cell::RefCell::new(Some((bot, skills)));
+    let bot_slot = std::cell::RefCell::new(Some((bot, skills, dc4_replies)));
 
     Application::new().run(move |cx: &mut App| {
-        let (bot, skills) = bot_slot.borrow_mut().take().expect("bot slot");
+        let (bot, skills, dc4_replies) = bot_slot.borrow_mut().take().expect("bot slot");
         let bot_id = bot.bot_id.clone();
-        let bot_view = BotListItemView::from_summary(bot.clone());
+        let mut bot_view = BotListItemView::from_summary(bot.clone());
+        bot_view.conversation_id = Some(DC4_CONVERSATION.to_string());
         let cb = test_callbacks(Arc::clone(&dispatched_ref));
         let pane = cx.new(|cx| {
             let mut p = BotsPane::new(cx, cb);
@@ -522,6 +630,43 @@ fn main() {
         assert!(
             prompt_captured.contains("- target: canary"),
             "{prompt_captured}"
+        );
+
+        for (marker, expected_cards, view) in &dc4_replies {
+            assert_eq!(
+                rendered_decision_cards(&view.message_id, &view.content),
+                *expected_cards,
+                "{marker}: {}",
+                view.content
+            );
+        }
+        let dc4_pane_bot = bot.bot_id.clone();
+        let dc4_views: Vec<_> = dc4_replies
+            .iter()
+            .map(|(_, _, v)| crate::bots_pane::BotChatMessageView {
+                conversation_id: Some(DC4_CONVERSATION.to_string()),
+                ..v.clone()
+            })
+            .collect();
+        let _ = any_win.update(cx, |_, window, cx| {
+            pane.update(cx, |p, cx| {
+                p.set_messages(
+                    &dc4_pane_bot,
+                    Instant::now(),
+                    Some(DC4_CONVERSATION.to_string()),
+                    None,
+                    dc4_views,
+                    cx,
+                );
+            });
+            window.draw(cx).clear();
+        });
+        assert_eq!(
+            pane.read(cx)
+                .messages_by_bot
+                .get(&dc4_pane_bot)
+                .map(Vec::len),
+            Some(dc4_replies.len())
         );
 
         println!("BOT_GENUI_SKILLS_GPUI_REAL_SERVER_PASS");
