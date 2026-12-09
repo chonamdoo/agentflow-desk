@@ -131,6 +131,9 @@ pub(crate) fn session_violates_agy_read_only(
     session: &SessionRecord,
     provider_override: Option<&str>,
 ) -> bool {
+    if crate::providers::read_only_supported(crate::providers::SupportedProvider::Agy) {
+        return false;
+    }
     let effective_autonomy =
         crate::session_runner::effective_session_autonomy_on_db(db, data_dir, session);
     let effective_provider = provider_override.unwrap_or(&session.provider);

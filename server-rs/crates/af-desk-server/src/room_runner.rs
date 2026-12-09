@@ -4618,6 +4618,8 @@ mod tests {
             binary: mock_cli,
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
             test_exec_env: None,
         };
         let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
@@ -4725,6 +4727,8 @@ mod tests {
             binary: never_run.clone(),
             path: String::new(),
             cwd: dir.clone(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
             test_exec_env: None,
         };
         let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
