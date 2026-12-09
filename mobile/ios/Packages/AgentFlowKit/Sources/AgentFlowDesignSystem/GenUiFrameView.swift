@@ -306,6 +306,7 @@ public struct GenUiFrameView: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .allowsHitTesting(!(onSelectChoice == nil || isSubmitted || isSending))
 
                         if let optionClaims = decisionPresentation.optionClaimsById[option.id] {
                             DecisionOptionClaimsView(claims: optionClaims)

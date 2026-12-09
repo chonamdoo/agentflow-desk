@@ -248,7 +248,9 @@ public struct DecisionUnverifiedSectionView: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 Divider().overlay(palette.line)
                 HStack(spacing: AgentFlowSpace.u2) {
-                    DecisionDashedPill(glyph: "?", text: DecisionCardCopy.unverifiedHeader)
+                    if !items.isEmpty || overflowText != nil {
+                        DecisionDashedPill(glyph: "?", text: DecisionCardCopy.unverifiedHeader)
+                    }
                     if let skippedText { Text(skippedText).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3) }
                 }
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in

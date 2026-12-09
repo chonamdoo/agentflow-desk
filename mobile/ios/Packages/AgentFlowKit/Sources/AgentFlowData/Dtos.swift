@@ -1713,7 +1713,8 @@ extension DtoMapper {
             model: dto.model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.model : nil,
             updatedAt: updatedAt,
             afRun: afRun,
-            linkedCardState: linkedCardState
+            linkedCardState: linkedCardState,
+            archivedAt: dto.archivedAt
         )
     }
 

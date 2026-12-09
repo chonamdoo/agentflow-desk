@@ -150,4 +150,29 @@ final class SessionDecisionCardWiringTests: XCTestCase {
         XCTAssertTrue(done.state.attachments.isEmpty)
         XCTAssertEqual(done.state.confirmedChoiceCount, 0)
     }
+
+    func testSkippedCountShowsWithoutUnverifiedHeader() throws {
+        let json = #"""
+        [{"blockId":"i:0","fenceIndex":0,"block":{"kind":"choice_list","title":"고르기","content":{"options":[{"id":"x"}],"groundingSkipped":2}}}]
+        """#
+        let block = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "봇").first?.block)
+        let texts = DecisionCardPresentation(block: block).allVisibleTexts
+        XCTAssertFalse(texts.contains("[미확인]"))
+        XCTAssertTrue(texts.contains("검사 생략 2건"))
+    }
+
+    func testArchivedSessionSummaryIsDetectedByFieldOrStatus() {
+        XCTAssertTrue(ProjectSessionSummary(id: "a", projectId: "p", title: "t", status: "idle", archivedAt: "2026-01-01T00:00:00Z").isArchived)
+        XCTAssertTrue(ProjectSessionSummary(id: "a", projectId: "p", title: "t", status: "Archived").isArchived)
+        XCTAssertFalse(ProjectSessionSummary(id: "a", projectId: "p", title: "t", status: "idle", archivedAt: " ").isArchived)
+    }
+
+    func testOpeningAnotherSessionClearsChoiceSendFlag() {
+        let reducer = ProjectSessionReducer()
+        var state = ProjectSessionState(sessionId: "s1")
+        state = reducer.reduce(state: state, intent: .submitChoice("안 A")).state
+        XCTAssertTrue(state.activeSendIsChoice)
+        state = reducer.reduce(state: state, intent: .open(sessionId: "s2", projectName: "", cachedSession: nil)).state
+        XCTAssertFalse(state.activeSendIsChoice)
+    }
 }

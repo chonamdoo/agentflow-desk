@@ -621,9 +621,11 @@ public struct DecisionCardPresentation: Sendable, Equatable, Hashable {
         }
         if let blockClaims { appendClaims(blockClaims, to: &texts) }
         for key in optionClaimsById.keys.sorted() { if let c = optionClaimsById[key] { appendClaims(c, to: &texts) } }
-        if !unverifiedItems.isEmpty || unverifiedOverflowText != nil || groundingSkippedText != nil {
+        if !unverifiedItems.isEmpty || unverifiedOverflowText != nil {
             texts.append(DecisionCardCopy.unverifiedHeader)
-            if let skipped = groundingSkippedText { texts.append(skipped) }
+        }
+        if let skipped = groundingSkippedText { texts.append(skipped) }
+        if !unverifiedItems.isEmpty || unverifiedOverflowText != nil {
             for item in unverifiedItems { texts += [item.contextChip, item.text, item.codeNote].compactMap { $0 } }
             if let overflow = unverifiedOverflowText { texts.append(overflow) }
         }

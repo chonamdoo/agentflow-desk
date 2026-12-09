@@ -81,11 +81,14 @@ public enum MarkdownBlockParser {
     }
 
     private static func fenceRun(_ line: String) -> (marker: Character, length: Int, info: String)? {
-        let body = line.drop(while: { $0 == " " || $0 == "\t" })
+        let body = line.drop(while: { $0.isWhitespace })
         guard let marker = body.first, marker == "`" || marker == "~" else { return nil }
         let run = body.prefix(while: { $0 == marker })
         guard run.count >= 3 else { return nil }
-        return (marker, run.count, body.dropFirst(run.count).trimmingCharacters(in: .whitespaces))
+        let rest = body.dropFirst(run.count)
+        if marker == "`", rest.contains("`") { return nil }
+        let info = String(rest.drop(while: { $0.isWhitespace }).reversed().drop(while: { $0.isWhitespace }).reversed())
+        return (marker, run.count, info)
     }
 
     public static func splitting(_ text: String, replacingA2UiFences replaced: Set<Int>) -> [InlineFenceSegment] {

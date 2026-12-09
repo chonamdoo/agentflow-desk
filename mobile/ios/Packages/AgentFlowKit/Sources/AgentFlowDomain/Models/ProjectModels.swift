@@ -11,6 +11,12 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
     public let updatedAt: Date?
     public let afRun: String?
     public let linkedCardState: CardState?
+    public let archivedAt: String?
+
+    public var isArchived: Bool {
+        if archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { return true }
+        return status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "archived"
+    }
 
     public init(
         id: String,
@@ -22,7 +28,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         model: String? = nil,
         updatedAt: Date? = nil,
         afRun: String? = nil,
-        linkedCardState: CardState? = nil
+        linkedCardState: CardState? = nil,
+        archivedAt: String? = nil
     ) {
         self.id = id
         self.projectId = projectId
@@ -34,6 +41,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         self.updatedAt = updatedAt
         self.afRun = afRun
         self.linkedCardState = linkedCardState
+        self.archivedAt = archivedAt
     }
 
     public static func isActiveTurnStatus(_ rawStatus: String?) -> Bool {
@@ -106,7 +114,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             model: model,
             updatedAt: updatedAt,
             afRun: afRun,
-            linkedCardState: linkedCardState
+            linkedCardState: linkedCardState,
+            archivedAt: archivedAt
         )
     }
 }

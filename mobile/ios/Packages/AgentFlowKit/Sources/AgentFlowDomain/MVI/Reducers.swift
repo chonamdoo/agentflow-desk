@@ -1730,6 +1730,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.attachments = []
                 next.selectedModel = nil
                 next.activeSendToken = nil
+                next.activeSendIsChoice = false
                 next.isSending = false
                 next.isInterrupting = false
                 next.isAwaitingReply = false

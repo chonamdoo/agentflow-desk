@@ -104,13 +104,16 @@ public struct ProjectSessionView: View {
                     )
                 }
 
+                let choiceSession = state.session ?? cachedSession
+                let choiceTurnInFlight = state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true)
+                let choiceBlocked = choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
                 let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
                 ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
                     let isLatest = offset == lastAssistantOffset && !state.messages[(offset + 1)...].contains { $0.role == .user }
                     messageCard(
                         message,
                         palette: palette,
-                        canChoose: isLatest && canCompose && !state.isSending && !state.isTurnInFlight && !state.isAwaitingReply
+                        canChoose: isLatest && canCompose && !choiceBlocked
                     )
                 }
 
