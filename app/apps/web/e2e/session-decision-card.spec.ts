@@ -114,6 +114,7 @@ test.describe("session decision card on a real server", () => {
     await expect(card.getByText("안 B", { exact: true }).first()).toBeVisible();
     await expect(card.getByText("영향 범위: README 첫 줄")).toBeVisible();
     await expect(card.getByText("README.md:1")).toBeVisible();
+    await expect(card).toContainText("에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인");
 
     const unverified = card.locator('[data-slot="decision-unverified"]');
     await expect(unverified).toContainText("[미확인]");

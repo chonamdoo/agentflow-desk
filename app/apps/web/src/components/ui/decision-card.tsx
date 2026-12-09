@@ -34,6 +34,7 @@ const CODE_SUFFIXES: Dict = {
   no_evidence: "(근거 없음)",
   file_not_found: "(파일 없음)",
   line_out_of_range: "(줄 범위 밖)",
+  quote_not_found: "(대화에 없음)",
   invalid_evidence: "(근거 형식 오류)",
   option_mismatch: "(추천 대상 옵션 없음)",
   evidence_rejected: "(근거 구조 오류로 전체 제외)",
@@ -46,7 +47,14 @@ const COMMENT_KIND_LABELS: Dict = {
   dangling_doc: "대상 없는 문서 주석",
   non_public_doc: "비공개 문서 주석",
 };
-const KIND_CHIPS: Dict = { file_line: "파일", measured_value: "실측", link: "링크" };
+const KIND_CHIPS: Dict = {
+  file_line: "파일",
+  measured_value: "실측",
+  link: "링크",
+  conversation_ref: "대화",
+};
+const QUOTE_CHIP_MAX_SCALARS = 80;
+const HOST_PROVENANCE_NOTICE = "에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인";
 const OUTCOME_LABELS = { agree: "합의", split: "갈림", abstain: "교차 확인 실패" } as const;
 const INDEPENDENCE_LABELS = {
   same_provider: "같은 프로바이더 확인",
@@ -78,6 +86,8 @@ export interface EvidenceItem {
   readonly url?: string;
   readonly title?: string;
   readonly note?: string;
+  readonly messageId?: string;
+  readonly quote?: string;
 }
 export interface EvidenceClaim {
   readonly text: string;
@@ -368,6 +378,7 @@ function isValidStoredEvidenceItem(item: EvidenceItem): boolean {
     return cleanText(item.metric).length > 0 && cleanText(item.value).length > 0;
   }
   if (kind === "link") return isSafeReadonlyWebUrl(item.url) !== null;
+  if (kind === "conversation_ref") return cleanText(item.quote) !== "";
   return true;
 }
 
@@ -393,6 +404,8 @@ const parseEvidence = (raw: unknown): EvidenceItem[] =>
       url: str(e, "url"),
       title: str(e, "title"),
       note: str(e, "note"),
+      messageId: str(e, "messageId"),
+      quote: str(e, "quote"),
     };
   });
 
@@ -777,16 +790,33 @@ export function uniqKeys(values: readonly string[]): string[] {
   });
 }
 
+export function voteRefLabel(raw: string): string {
+  const ref = cleanText(raw);
+  return ref === "conv:purged" ? "삭제된 인용" : ref.startsWith("conv:") ? "대화 인용" : ref;
+}
+
+export function voteRefLabels(refs: readonly string[]): string[] {
+  return [...new Set(refs.map(voteRefLabel).filter(Boolean))];
+}
+
 function diffRefsOf(votes: readonly TriangulationVote[]): ReadonlySet<string> {
-  if (votes.length < 2)
-    return new Set(votes.flatMap((v) => v.evidenceRefs.map((r) => cleanText(r))));
+  if (votes.length < 2) return new Set(votes.flatMap((v) => voteRefLabels(v.evidenceRefs)));
   const counts = new Map<string, number>();
   for (const v of votes) {
-    for (const r of new Set(v.evidenceRefs.map((x) => cleanText(x)).filter(Boolean))) {
+    for (const r of voteRefLabels(v.evidenceRefs)) {
       counts.set(r, (counts.get(r) ?? 0) + 1);
     }
   }
   return new Set([...counts.entries()].filter(([, n]) => n < votes.length).map(([r]) => r));
+}
+
+function quoteChipText(raw: string | undefined): string {
+  const scalars = Array.from(cleanText(raw));
+  const text =
+    scalars.length > QUOTE_CHIP_MAX_SCALARS
+      ? `${scalars.slice(0, QUOTE_CHIP_MAX_SCALARS - 1).join("")}…`
+      : scalars.join("");
+  return text ? `“${text}”` : "";
 }
 
 export function DecisionEvidenceItemView({ item }: { readonly item: EvidenceItem }) {
@@ -831,11 +861,19 @@ export function DecisionEvidenceItemView({ item }: { readonly item: EvidenceItem
         : `${cleanPath}:${item.line}${hasValidLineEnd ? `-${item.lineEnd}` : ""}`
       : kind === "measured_value"
         ? [cleanText(item.metric), cleanText(item.value)].filter(Boolean).join(" = ")
-        : "";
+        : kind === "conversation_ref"
+          ? quoteChipText(item.quote)
+          : "";
   return (
     <div className={WELL_ROW}>
       <Chip>{KIND_CHIPS[kind] ?? kind}</Chip>
-      {mono && <span className={MONO_FG2}>{mono}</span>}
+      {mono && (
+        <span
+          className={kind === "conversation_ref" ? "min-w-0 break-words t-2xs text-fg2" : MONO_FG2}
+        >
+          {mono}
+        </span>
+      )}
       {title && <span className="t-2xs text-fg2">{title}</span>}
       {kind === "link" &&
         (safeUrl ? (
@@ -861,7 +899,7 @@ export function EvidenceList(p: {
 }) {
   if (!p.items.length) return null;
   const keys = uniqKeys(
-    p.items.map((i) => `${i.kind}:${i.path ?? i.command ?? i.metric ?? i.url ?? ""}`),
+    p.items.map((i) => `${i.kind}:${i.path ?? i.command ?? i.metric ?? i.url ?? i.quote ?? ""}`),
   );
   return (
     <div className={cn("flex flex-col gap-1", p.className)}>
@@ -969,7 +1007,7 @@ export function DecisionTriangulationSummary(p: {
       {isSplit && tri.votes.length > 0 && (
         <ul className={LIST}>
           {tri.votes.map((v, idx) => {
-            const cleanRefs = v.evidenceRefs.map((r) => cleanText(r)).filter(Boolean);
+            const cleanRefs = voteRefLabels(v.evidenceRefs);
             const refKeys = uniqKeys(cleanRefs);
             const optId = cleanText(v.optionId);
             const chosen = cleanText(labels.get(optId) ?? optId);
@@ -1103,9 +1141,7 @@ export function DecisionCardHeader(p: {
   const recId = rec ? cleanText(rec.optionId) : "";
   return (
     <>
-      {showProvenance && (
-        <p className="m-0 t-3xs text-fg3">에이전트 제시 근거 · 호스트는 형식만 확인</p>
-      )}
+      {showProvenance && <p className="m-0 t-3xs text-fg3">{HOST_PROVENANCE_NOTICE}</p>}
       {rec && (
         <div
           data-slot="decision-recommendation"
