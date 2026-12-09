@@ -5,7 +5,7 @@ use desk_protocol::decision_evidence::{
     EVIDENCE_OUTPUT_DISPLAY_LINES, MAX_EVIDENCE_LINE, MAX_TRIANGULATION_CHECK_REFS,
     MAX_TRIANGULATION_EVIDENCE_REFS, MAX_TRIANGULATION_VOTES, TRIANGULATION_BUTTON_LABEL,
     TriangulationMode, TriangulationOutcome, canonical_triangulation_source,
-    validate_file_line_path, validate_readonly_web_url,
+    cleaned_conversation_quote, validate_file_line_path, validate_readonly_web_url,
 };
 use desk_protocol::{
     CardEvidence, EvidenceClaim, EvidenceItem, GenUiOption, OptionClaims, Recommendation,
@@ -226,14 +226,6 @@ fn clean_chars(raw: &str, nl_space: bool) -> String {
         .collect()
 }
 
-fn clean_conversation_quote(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| !c.is_control() && !is_hidden(c))
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
 pub fn sanitize_single_line_text(raw: &str) -> String {
     clean_chars(raw, true).trim().to_string()
 }
@@ -374,7 +366,7 @@ pub fn format_evidence_item(item: &EvidenceItem) -> Option<EvidenceChipView> {
             let quote = item
                 .quote
                 .as_deref()
-                .map(clean_conversation_quote)
+                .map(cleaned_conversation_quote)
                 .filter(|q| !q.is_empty())?;
             c.kind_label = "대화".into();
             c.wrap_primary = true;

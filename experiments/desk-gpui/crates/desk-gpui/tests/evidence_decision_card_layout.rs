@@ -323,6 +323,26 @@ fn layout_checks(win: &mut Window, cx: &mut App) -> Vec<String> {
                     ));
                 }
             }
+            for (note, extra) in [
+                (None, 0.0),
+                (Some("소유자 제약"), type_scale::LH_XS2 + space::S0_5U),
+            ] {
+                let item: desk_protocol::EvidenceItem = de(&format!(
+                    r#"{{"kind":"conversation_ref","quote":{quote80},"note":{}}}"#,
+                    note.map_or("null".to_string(), jstr)
+                ));
+                let chip = format_evidence_item(&item).expect("quote chip");
+                let (h, _) = chk.run(
+                    &format!("{tag}/quote-chip"),
+                    w,
+                    render_recommendation_chip_views(&[chip], p).expect("chips"),
+                );
+                let max_h = 2.0 * type_scale::LH_XS2 + extra + 2.0 * space::S1U + 2.0 + 1.5;
+                if h > max_h {
+                    chk.out
+                        .push(format!("{tag}/quote-chip: h={h:.1} > {max_h:.1}"));
+                }
+            }
             let qc = render_option_claims_section(&quote_claims, p).expect("qc");
             chk.run_k(&format!("{tag}/quote-claims"), w, qc, 1);
             let c = render_option_claims_section(&claims, p).expect("c");

@@ -111,8 +111,6 @@ fn q3_legacy_vs_empty_object_unverified_and_forbidden_wording() {
     let mut copy: Vec<String> = [
         EVIDENCE_PROVENANCE_NOTICE_KO,
         EVIDENCE_PROVENANCE_NOTICE_HOST_KO,
-        "대화",
-        "사용자 제약을 지킨다 (대화에 없음)",
         ROOM_MISSING_EVIDENCE_NOTICE_KO,
         SECTION_IMPACT_KO,
         SECTION_PROS_KO,
@@ -124,6 +122,19 @@ fn q3_legacy_vs_empty_object_unverified_and_forbidden_wording() {
     .map(str::to_string)
     .collect();
     copy.push(format_unverified_overflow(5).expect("ov"));
+    let quote_chip = format_evidence_item(&EvidenceItem {
+        kind: "conversation_ref".into(),
+        quote: Some("무중단으로 해 주세요".into()),
+        ..Default::default()
+    })
+    .expect("quote chip");
+    copy.push(quote_chip.kind_label);
+    let quote_row = format_unverified_row(
+        &de(r#"{"text":"사용자 제약을 지킨다","origin":"host","code":"quote_not_found"}"#),
+        &labels,
+    )
+    .expect("quote row");
+    copy.push(quote_row.text);
     assert_eq!(format_unverified_overflow(0), None);
     let unv_items: Vec<UnverifiedItem> = de(r#"[
         {"text":"항목","optionId":"opt-1","field":"pros","origin":"host","code":"invalid_evidence"},

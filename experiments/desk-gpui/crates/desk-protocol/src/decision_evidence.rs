@@ -956,6 +956,12 @@ fn validate_evidence_item_raw(raw: &Value, context: &str) -> Result<Option<Evide
     }
 }
 
+pub fn cleaned_conversation_quote(raw: &str) -> String {
+    strip_untrusted_control_and_bidi_chars(raw, false)
+        .trim()
+        .to_string()
+}
+
 pub fn is_valid_stored_evidence_item(item: &EvidenceItem) -> bool {
     let kind = item.kind.trim();
     if kind.is_empty() {
@@ -1004,11 +1010,10 @@ pub fn is_valid_stored_evidence_item(item: &EvidenceItem) -> bool {
             .url
             .as_deref()
             .is_some_and(|u| validate_readonly_web_url(u).is_ok()),
-        "conversation_ref" => item.quote.as_deref().is_some_and(|q| {
-            !strip_untrusted_control_and_bidi_chars(q, false)
-                .trim()
-                .is_empty()
-        }),
+        "conversation_ref" => item
+            .quote
+            .as_deref()
+            .is_some_and(|q| !cleaned_conversation_quote(q).is_empty()),
         _ => true,
     }
 }
