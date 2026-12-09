@@ -85,7 +85,7 @@ public enum GenUiActivityMapper {
                 guard !id.isEmpty else { return nil }
                 let name = ["title", "label"]
                     .lazy.compactMap { string(o[$0]).map { DecisionEvidenceValidator.cleanText($0, preserveNewlines: false) } }
-                    .first(where: { !$0.isEmpty }) ?? id
+                    .first(where: { !$0.isEmpty }) ?? UnicodeWhiteSpace.trimmed(DecisionEvidenceValidator.cleanText(id, preserveNewlines: false))
                 let detail = ["subtitle", "detail"]
                     .lazy.compactMap { string(o[$0]).map { DecisionEvidenceValidator.cleanText($0, preserveNewlines: false) } }
                     .first(where: { !$0.isEmpty }) ?? ""

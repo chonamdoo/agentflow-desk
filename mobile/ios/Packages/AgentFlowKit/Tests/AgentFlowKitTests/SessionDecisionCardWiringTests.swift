@@ -127,6 +127,15 @@ final class SessionDecisionCardWiringTests: XCTestCase {
         XCTAssertEqual(block.options.map(\.id), ["a", "\u{200B}b\u{200B}", "\u{1C}c"])
     }
 
+    func testIdOnlyOptionNameStripsBidiAndControlWhileIdStaysRaw() throws {
+        let json = #"""
+        [{"blockId":"i:0","fenceIndex":0,"block":{"kind":"choice_list","title":"고르기","content":{"options":[{"id":"\u202etxt.exe"}]}}}]
+        """#
+        let block = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "봇").first?.block)
+        XCTAssertEqual(block.options.map(\.id), ["\u{202E}txt.exe"])
+        XCTAssertEqual(block.options.map(\.title), ["txt.exe"])
+    }
+
     func testChoiceConfirmDisabledUntilSelectionAndWhileSubmittedOrSending() {
         XCTAssertTrue(GenUiFrameView.isChoiceConfirmDisabled(isSubmitted: false, isSending: false, hasSelection: false))
         XCTAssertTrue(GenUiFrameView.isChoiceConfirmDisabled(isSubmitted: true, isSending: false, hasSelection: true))
