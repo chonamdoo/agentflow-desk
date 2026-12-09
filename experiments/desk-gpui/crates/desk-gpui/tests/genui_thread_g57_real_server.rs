@@ -123,7 +123,8 @@ mod add_bot_modal {
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -131,9 +132,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use desk_protocol::decision_evidence::TriangulationOutcome;
 use desk_protocol::{
-    DeskClient, DeskConfig, Item, SessionSnapshot, StartSessionOutcome, StartSessionRequest,
-    TurnStatus, WhenBusy,
+    CreateBotRequest, DeskClient, DeskConfig, Item, SessionSnapshot, StartSessionOutcome,
+    StartSessionRequest, TurnStatus, WhenBusy,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, ClipboardItem, Context, Entity,
@@ -210,6 +212,50 @@ impl Render for IsolatedFormRoot {
             .h(px(400.0))
             .child(render_genui_block(&self.block, &ctx))
     }
+}
+
+struct IsolatedDecisionBlockRoot {
+    block: desk_protocol::GenUiBlock,
+    layout_probe: GenUiLayoutProbe,
+}
+
+impl Render for IsolatedDecisionBlockRoot {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let callbacks = GenUiCallbacks::default();
+        let mut ctx = GenUiRenderContext::new("G57 비교 봇", palette, &callbacks);
+        ctx.scope_key = Some("g57-tri-scope");
+        ctx.provenance = evidence_decision_card::BlockProvenance::HostStored;
+        ctx.layout_probe = Some(Arc::clone(&self.layout_probe));
+        div()
+            .w(px(640.0))
+            .h(px(600.0))
+            .child(render_genui_block(&self.block, &ctx))
+    }
+}
+
+fn http_post_json(base_url: &str, token: &str, path: &str, body: &Value) -> (u16, Value) {
+    let addr = base_url.strip_prefix("http://").expect("http url");
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    let payload = serde_json::to_vec(body).expect("serialize");
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).expect("write header");
+    stream.write_all(&payload).expect("write body");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read response");
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body_str) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let parsed = serde_json::from_str(body_str.trim()).unwrap_or(Value::Null);
+    (status, parsed)
 }
 
 struct ThreadRoot {
@@ -329,12 +375,38 @@ fn build_fake_claude_script(root: &Path) -> String {
         "result": choice_result,
     }))
     .expect("encode fake claude choice json");
+    let conv_ref_result = concat!(
+        "예산 제약을 기준으로 안을 비교했습니다.\n\n",
+        "```a2ui\n",
+        r#"{"kind":"choice_list","title":"예산 기준안 선택","options":[{"id":"a","title":"월 5만원 상한 준수","pros":[{"text":"예산 제약 충족","evidence":[{"kind":"conversation_ref","quote":"월 5만원을 넘으면 안 돼요"}]}],"cons":[{"text":"위조된 예산 상향 주장","evidence":[{"kind":"conversation_ref","quote":"월 50만원까지 써도 돼요"}]}]},{"id":"b","title":"대안 재검토"}]}"#,
+        "\n```"
+    );
+    let conv_ref_json = serde_json::to_string(&json!({
+        "type": "result",
+        "subtype": "success",
+        "session_id": "cl-g57-real-1",
+        "result": conv_ref_result,
+    }))
+    .expect("encode fake claude conv_ref json");
 
     format!(
         "#!/bin/sh\n\
          set -eu\n\
          COUNT_FILE=\"{r}/logs/count.txt\"\n\
          LOG_DIR=\"{r}/logs\"\n\
+         case \"$*\" in\n\
+           *triangulation_vote*)\n\
+             printf '%s\\n' \"$@\" > \"$LOG_DIR/tri-call.log\"\n\
+             CONV_REF=$(printf '%s\\n' \"$@\" | sed -n 's/.*\\(conv:verified:[^\"\\\\]*\\).*/\\1/p')\n\
+             if [ -n \"$CONV_REF\" ]; then\n\
+               TRI_REF=\"\\\\\\\"$CONV_REF\\\\\\\"\"\n\
+             else\n\
+               TRI_REF=\"\"\n\
+             fi\n\
+             printf '%s\\n' \"{{\\\"type\\\":\\\"result\\\",\\\"subtype\\\":\\\"success\\\",\\\"session_id\\\":\\\"cl-g57-tri-1\\\",\\\"result\\\":\\\"<triangulation_vote>{{\\\\\\\"optionId\\\\\\\":\\\\\\\"b\\\\\\\",\\\\\\\"reason\\\\\\\":\\\\\\\"교차 검토 의견\\\\\\\",\\\\\\\"evidenceRefs\\\\\\\":[$TRI_REF]}}</triangulation_vote>\\\"}}\"\n\
+             exit 0\n\
+             ;;\n\
+         esac\n\
          N=0\n\
          if [ -f \"$COUNT_FILE\" ]; then\n\
            N=$(cat \"$COUNT_FILE\")\n\
@@ -346,8 +418,12 @@ fn build_fake_claude_script(root: &Path) -> String {
            printf '%s\\n' '{result_json}'\n\
          elif [ \"$N\" = \"2\" ] || [ \"$N\" = \"3\" ]; then\n\
            printf '%s\\n' '{choice_json}'\n\
-         else\n\
+         elif [ \"$N\" = \"4\" ]; then\n\
            printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-g57-real-1\",\"result\":\"FORM_CONFIRMED\"}}'\n\
+         elif [ \"$N\" = \"5\" ]; then\n\
+           printf '%s\\n' '{conv_ref_json}'\n\
+         else\n\
+           printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-g57-real-1\",\"result\":\"BOT_TURN_OK\"}}'\n\
          fi\n"
     )
 }
@@ -1427,6 +1503,371 @@ fn main() {
                     "server snapshot's next user message must equal the option display name"
                 );
             }
+
+            let conv_user_text = "이번 분기 예산은 월 5만원을 넘으면 안 돼요";
+            rt_run
+                .block_on(client_1.send_session_message(
+                    &session_id,
+                    conv_user_text,
+                    WhenBusy::Queue,
+                ))
+                .expect("send conversation_ref owner message");
+            let snap_conv = rt_run.block_on(wait_for_completed_turn(&client_1, &session_id, 5));
+            let call5 = read_call_log(&root_clone, 5);
+            assert!(
+                call5.contains(conv_user_text),
+                "fake-claude turn 5 did not receive owner constraint: {call5}"
+            );
+            let owner_user_item_id = snap_conv
+                .items
+                .iter()
+                .rev()
+                .find_map(|rec| match &rec.item {
+                    Item::UserMessage(u) if u.input.text.contains(conv_user_text) => {
+                        Some(u.id.clone())
+                    }
+                    _ => None,
+                })
+                .expect("owner UserMessage item id");
+            let conv_items = snapshot_to_thread_items(&snap_conv);
+            let conv_asst_id = conv_items
+                .iter()
+                .rev()
+                .find(|it| it.role_kind == ThreadRoleKind::Assistant)
+                .expect("conv_ref assistant item")
+                .id
+                .clone();
+            let conv_block_id = format!("{conv_asst_id}:a2ui:0");
+            let conv_last_msg = snap_conv
+                .items
+                .iter()
+                .rev()
+                .find_map(|rec| match &rec.item {
+                    Item::AssistantMessage(msg) => Some(msg),
+                    _ => None,
+                })
+                .expect("conv_ref assistant message");
+            let conv_stored = conv_last_msg
+                .genui_blocks
+                .iter()
+                .find(|entry| entry.fence_index == 0)
+                .expect("server must store the conversation_ref choice fence");
+            let conv_content = conv_stored.block.get("content").unwrap_or(&conv_stored.block);
+            let valid_ev = &conv_content["options"][0]["pros"][0]["evidence"][0];
+            assert_eq!(valid_ev["kind"], "conversation_ref");
+            assert_eq!(valid_ev["quote"], "월 5만원을 넘으면 안 돼요");
+            assert_eq!(
+                valid_ev["messageId"].as_str(),
+                Some(owner_user_item_id.as_str()),
+                "host must populate messageId from owner UserMessage item id: {valid_ev}"
+            );
+            assert!(
+                conv_content["options"][0]["cons"]
+                    .as_array()
+                    .is_none_or(|a| a.is_empty()),
+                "forged conversation_ref claim must be removed from option cons: {}",
+                conv_stored.block
+            );
+            let conv_stored_unverified = conv_content
+                .get("unverified")
+                .and_then(Value::as_array)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "server must store forged claim under unverified: {}",
+                        conv_stored.block
+                    )
+                });
+            assert!(
+                conv_stored_unverified.iter().any(|item| {
+                    item["code"] == "quote_not_found" && item["text"] == "위조된 예산 상향 주장"
+                }),
+                "forged quote must be in unverified with code quote_not_found: {conv_stored_unverified:?}"
+            );
+            assert!(
+                conv_stored.a2ui.is_some(),
+                "conversation_ref choice_list must carry core a2ui surface"
+            );
+            let conv_surface = conv_stored
+                .choice_surface(&conv_block_id)
+                .expect("core choice surface for conversation_ref");
+            let conv_unv_head = conv_surface.node("unv_head").expect("unv_head node");
+            assert_eq!(
+                conv_surface.text(conv_unv_head, &conv_surface.data_model(None)),
+                "[미확인]"
+            );
+
+            let conv_block = conv_stored
+                .to_genui_block(&conv_block_id)
+                .expect("conv_ref stored GenUiBlock");
+            let conv_labels =
+                evidence_decision_card::build_genui_option_labels(&conv_block.options());
+            let pros_claims = evidence_decision_card::format_claims(&conv_block.options()[0].pros);
+            assert_eq!(pros_claims.len(), 1, "pros claims: {pros_claims:?}");
+            assert_eq!(pros_claims[0].evidence.len(), 1);
+            assert_eq!(pros_claims[0].evidence[0].kind_label, "대화");
+            assert_eq!(
+                pros_claims[0].evidence[0].primary_line,
+                "“월 5만원을 넘으면 안 돼요”"
+            );
+            let conv_unv_rows: Vec<String> = conv_block
+                .decision_evidence()
+                .unverified
+                .iter()
+                .filter_map(|item| {
+                    evidence_decision_card::format_unverified_row(item, &conv_labels)
+                })
+                .map(|row| row.text)
+                .collect();
+            assert!(
+                conv_unv_rows
+                    .iter()
+                    .any(|t| t.contains("위조된 예산 상향 주장") && t.ends_with("(대화에 없음)")),
+                "forged conversation_ref row must contain (대화에 없음): {conv_unv_rows:?}"
+            );
+
+            let _ = thread_pane.update(cx, |pane, cx| {
+                pane.begin_session_load(&session_id);
+                pane.session_status = "idle".to_string();
+                pane.set_items(session_id.clone(), conv_items.clone());
+                cx.notify();
+            });
+            a2ui_probe.lock().expect("lp").clear();
+            a2ui_click_probe.lock().expect("cp").clear();
+            pump_draw(any_win, cx).await;
+            let conv_block_key = format!("genui-block:{conv_block_id}");
+            let conv_unv_key = format!("genui-unverified-heading:{conv_block_id}");
+            let conv_host_notice_key = evidence_decision_card::evidence_notice_probe_key(
+                &conv_block_id,
+                evidence_decision_card::BlockProvenance::HostStored,
+            );
+            let conv_client_notice_key = evidence_decision_card::evidence_notice_probe_key(
+                &conv_block_id,
+                evidence_decision_card::BlockProvenance::ClientParsed,
+            );
+            {
+                let probe = a2ui_probe.lock().expect("lp");
+                for required_key in [&conv_block_key, &conv_unv_key, &conv_host_notice_key] {
+                    let bounds = probe.get(required_key).unwrap_or_else(|| {
+                        panic!(
+                            "missing layout probe {required_key} in {:?}",
+                            probe.keys().collect::<Vec<_>>()
+                        )
+                    });
+                    assert!(
+                        bounds.size.width > px(0.0) && bounds.size.height > px(0.0),
+                        "zero-size bounds for {required_key}: {bounds:?}"
+                    );
+                }
+                assert!(
+                    !probe.contains_key(&conv_client_notice_key),
+                    "core-stored conversation_ref block must not use client-parsed notice"
+                );
+            }
+
+            let (acc_st, acc_body) = http_post_json(
+                &base_url_1,
+                TEST_TOKEN,
+                "/api/provider-accounts",
+                &json!({
+                    "id": "acc-g57-claude",
+                    "providerKind": "claude",
+                    "label": "G57 Claude",
+                    "authMode": "subscription_cli",
+                    "defaultModel": "claude-sonnet-4-5"
+                }),
+            );
+            assert_eq!(acc_st, 201, "{acc_body}");
+
+            let (bot_conv_id, bot_user_msg_id, tri_res, tri_block) = rt_run.block_on(async {
+                let tri_bot = client_1
+                    .create_bot(&CreateBotRequest {
+                        slug: "g57-convref-tri-bot".to_string(),
+                        display_name: "G57 비교 봇".to_string(),
+                        kind: "specialist".to_string(),
+                        role: "ops".to_string(),
+                        autonomy_level: 2,
+                        write_mode: Some("workspace_write".to_string()),
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("create tri bot");
+                client_1
+                    .send_bot_message(&tri_bot.bot_id, conv_user_text, None)
+                    .await
+                    .expect("send bot message");
+                let page = timeout(Duration::from_secs(15), async {
+                    loop {
+                        let page = client_1
+                            .list_bot_messages_page(&tri_bot.bot_id, None, None, 40)
+                            .await
+                            .expect("list_bot_messages_page");
+                        if page.messages.iter().any(|m| m.role == "user")
+                            && page.messages.iter().any(|m| m.role == "assistant")
+                        {
+                            return page;
+                        }
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                })
+                .await
+                .expect("wait bot conversation turn");
+                let conv_id = page.conversation_id.clone().expect("bot conversationId");
+                let user_msg_id = page
+                    .messages
+                    .iter()
+                    .find(|m| m.role == "user" && m.content.contains(conv_user_text))
+                    .expect("bot user message")
+                    .message_id
+                    .clone();
+                let (genui_st, genui_body) = http_post_json(
+                    &base_url_1,
+                    TEST_TOKEN,
+                    &format!("/api/bots/{}/genui", tri_bot.bot_id),
+                    &json!({
+                        "blockId": "g57-tri-convref-blk",
+                        "conversationId": conv_id,
+                        "kind": "choice_list",
+                        "title": "예산 기준안 비교",
+                        "content": {
+                            "options": [
+                                {
+                                    "id": "a",
+                                    "title": "월 5만원 상한 준수",
+                                    "pros": [{
+                                        "text": "사용자 예산 제약 충족",
+                                        "evidence": [{
+                                            "kind": "conversation_ref",
+                                            "quote": "월 5만원을 넘으면 안 돼요"
+                                        }]
+                                    }]
+                                },
+                                {
+                                    "id": "b",
+                                    "title": "추가 검토"
+                                }
+                            ],
+                            "recommendation": {
+                                "optionId": "a",
+                                "reason": "예산 상한 준수",
+                                "evidence": [{
+                                    "kind": "conversation_ref",
+                                    "quote": "월 5만원을 넘으면 안 돼요"
+                                }]
+                            }
+                        }
+                    }),
+                );
+                assert_eq!(genui_st, 201, "{genui_body}");
+                assert_eq!(
+                    genui_body["content"]["recommendation"]["evidence"][0]["messageId"].as_str(),
+                    Some(user_msg_id.as_str()),
+                    "bot genui POST must populate recommendation conversation_ref messageId: {genui_body}"
+                );
+                let tri_res = client_1
+                    .triangulate_bot_genui(&tri_bot.bot_id, "g57-tri-convref-blk")
+                    .await
+                    .expect("triangulate_bot_genui");
+                let blocks = client_1
+                    .list_bot_genui(&tri_bot.bot_id)
+                    .await
+                    .expect("list_bot_genui");
+                let block = blocks
+                    .into_iter()
+                    .find(|b| b.block_id == "g57-tri-convref-blk")
+                    .expect("triangulated bot genui block");
+                (conv_id, user_msg_id, tri_res, block)
+            });
+
+            let server_tri = tri_res
+                .triangulation
+                .as_ref()
+                .expect("server triangulation result");
+            assert_eq!(server_tri.outcome, "split", "{server_tri:?}");
+            let expected_raw_conv_ref = format!("conv:verified:{bot_user_msg_id}");
+            assert!(
+                server_tri
+                    .votes
+                    .iter()
+                    .all(|v| v.evidence_refs.contains(&expected_raw_conv_ref)),
+                "real server triangulation votes must contain {expected_raw_conv_ref} (conv={bot_conv_id}): {server_tri:?}"
+            );
+
+            let tri_labels =
+                evidence_decision_card::build_genui_option_labels(&tri_block.options());
+            let tri_ev = tri_block.decision_evidence();
+            let tri_view = evidence_decision_card::build_triangulation_view(&tri_ev, &tri_labels)
+                .expect("triangulation view");
+            assert_eq!(tri_view.outcome, TriangulationOutcome::Split);
+            assert_eq!(tri_view.votes.len(), 2, "{tri_view:?}");
+            for vote in &tri_view.votes {
+                assert!(
+                    vote.evidence_refs
+                        .iter()
+                        .any(|r| r.text == "대화 인용" && !r.is_diff),
+                    "conv: vote ref must render as 대화 인용 without diff flag: {vote:?}"
+                );
+                assert!(
+                    vote.evidence_refs
+                        .iter()
+                        .all(|r| !r.text.contains("conv:") && !r.text.contains(&bot_user_msg_id)),
+                    "raw conv: ref or messageId must never appear in rendered view: {vote:?}"
+                );
+            }
+            assert!(
+                evidence_decision_card::render_triangulation_section(
+                    &tri_ev,
+                    &tri_labels,
+                    crate::theme::ThemePalette::for_mode(ThemeMode::Dark),
+                )
+                .is_some()
+            );
+
+            let tri_probe: GenUiLayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
+            let tri_probe_win = Arc::clone(&tri_probe);
+            let tri_win: AnyWindowHandle = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(640.0), px(600.0)),
+                        ))),
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        cx.new(|_| IsolatedDecisionBlockRoot {
+                            block: tri_block,
+                            layout_probe: tri_probe_win,
+                        })
+                    },
+                )
+                .expect("open triangulated bot genui window")
+                .into();
+            pump_draw(tri_win, cx).await;
+            let tri_block_key = "genui-block:g57-tri-convref-blk";
+            let tri_notice_key = evidence_decision_card::evidence_notice_probe_key(
+                "g57-tri-convref-blk",
+                evidence_decision_card::BlockProvenance::HostStored,
+            );
+            {
+                let probe = tri_probe.lock().expect("tri_probe");
+                for required_key in [tri_block_key, tri_notice_key.as_str()] {
+                    let bounds = probe.get(required_key).unwrap_or_else(|| {
+                        panic!(
+                            "missing triangulated layout probe {required_key} in {:?}",
+                            probe.keys().collect::<Vec<_>>()
+                        )
+                    });
+                    assert!(
+                        bounds.size.width > px(0.0) && bounds.size.height > px(0.0),
+                        "zero-size bounds for {required_key}: {bounds:?}"
+                    );
+                }
+            }
+            let _ = tri_win.update(cx, |_, window, _| {
+                window.remove_window();
+            });
 
             if let Ok(mut sg) = server_guard_task.lock()
                 && let Some(mut child) = sg.take()
