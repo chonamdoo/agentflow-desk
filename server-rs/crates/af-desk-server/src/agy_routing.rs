@@ -2774,6 +2774,12 @@ mod tests {
                 .expect("kind description")
                 .to_string();
         assert!(kind_description.contains("the owner's exact words from this conversation"));
+        let quote_description =
+            crate::decision_evidence::evidence_item_schema()["properties"]["quote"]["description"]
+                .as_str()
+                .expect("quote description")
+                .to_string();
+        assert!(quote_description.contains("exact words"));
         walk_schema(&def["inputSchema"], "inputSchema");
 
         let tri_def = submit_triangulation_vote_tool_definition(&[

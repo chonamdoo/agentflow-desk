@@ -889,7 +889,7 @@ When you ask the user to choose between options, structure the message per optio
 
 ### 7.5 데스크 코어: PM, Home Orchestrator
 
-`build_pm_role_prompt`(`session_runner.rs:537-559`)와 `build_orchestrator_role_prompt`(`:561-576`)에 `DECISION_EVIDENCE_PROSE_GUIDANCE`를 덧붙인다. 문구는 §7.4와 같은 상수다.
+`build_pm_role_prompt`(`session_runner.rs:537-559`)와 `build_orchestrator_role_prompt`(`:561-576`)에 `SESSION_DECISION_EVIDENCE_PROSE_GUIDANCE`를 덧붙인다. 문구는 §7.4와 같은 상수다.
 
 ### 7.6 GenUI 결정 도구 안내
 
@@ -900,7 +900,7 @@ When you ask the user to choose between options, structure the message per optio
 - 옵션이 없는 도구(`form`, 향후 단일 요청형 `ask_approval`·`ask_form`): 최상위에 `impact`·`pros`·`cons`·`unverified`만 두고 `recommendation`은 허용하지 않는다(**Q2-A 확정**; 입력 시 호스트가 제거 후 `unverified`에 `field: "recommendation"`, `origin: "host"`, `code: "option_mismatch"`로 이동).
 - `af` 코어의 `waiting.kind == "human"`과 Web·모바일 렌더링은 이 안내의 대상이 아니다(§1.2).
 
-**Q4-A 확정(2026-12-06, §12):** 1:1 봇과 데스크 코어(PM·Home Orchestrator)에는 새 MCP 결정 도구를 신설하지 않고 현행 방식(§7.4–§7.5 프롬프트 안내 `DECISION_EVIDENCE_PROSE_GUIDANCE` + 인라인 fenced `choice_list` JSON의 §4 호스트 정규화)을 유지한다. 산문 응답에는 호스트 강제가 없으며, 인라인 `choice_list` JSON과 `POST /api/bots/:botId/genui`에는 §4의 호스트 강제가 적용된다.
+**Q4-A 확정(2026-12-06, §12):** 1:1 봇과 데스크 코어(PM·Home Orchestrator)에는 새 MCP 결정 도구를 신설하지 않고 현행 방식(§7.4–§7.5 프롬프트 안내 `DECISION_EVIDENCE_PROSE_GUIDANCE`(PM·Home Orchestrator는 `SESSION_DECISION_EVIDENCE_PROSE_GUIDANCE`) + 인라인 fenced `choice_list` JSON의 §4 호스트 정규화)을 유지한다. 산문 응답에는 호스트 강제가 없으며, 인라인 `choice_list` JSON과 `POST /api/bots/:botId/genui`에는 §4의 호스트 강제가 적용된다.
 
 ## 8. 테스트 명세
 

@@ -93,8 +93,8 @@
 |---|---|---|---|
 | `tests/journeys/regression/r01-decision-card-negatives.journey.json` | 없음(`dc3` 병합됨) | 통과 | 통과 출력 + 변이 증명(R1-08·R1-09 양성 대조군이 있어 "항상 통과" 상태가 아님을 보인다) |
 | `tests/journeys/regression/r02-decision-card-grounding.journey.json` | 없음(`dc3` 병합됨) | 통과 | 통과 출력 + 변이 증명 |
-| `tests/journeys/regression/r04-decision-card-guidance-delivery.journey.json` | `dc4-guidance` | 통과 | 1:1 봇은 새 문구만(`conversation_ref` 없음), PM·오케스트레이터는 `conversation_ref` 포함, 룸 태그는 새 문구, 옛 `Do not infer` 없음 | 통과 출력 + 상수 되돌리기 변이 증명 |
 | `tests/journeys/regression/r03-decision-card-conversation-ref.journey.json` | `dc4-core-ref` | 실패(근거 종류 없음, `quote_not_found` 코드 없음) | 구현 전 실패 출력 + 구현 후 통과 출력 + 변이 증명 |
+| `tests/journeys/regression/r04-decision-card-guidance-delivery.journey.json` | `dc4-guidance` | 실패(새 문구 없음) | 구현 후 통과 출력 + 상수 되돌리기 변이 증명. 1:1 봇은 새 문구만(`conversation_ref` 없음), PM·오케스트레이터는 세션 전용 문구 포함, 룸 태그는 새 문구, 옛 `Do not infer` 없음 |
 
 - 공통 머리: `schemaVersion: 1`, `category: "regression"`(`tests/journeys/schema/journey.v1.schema.json:8`), `ciBucket: "ci2"`, `tiers: ["T0_fake"]`, `maxLiveTurns: 0`, `clients: ["clientA"]`, `fixtures.gitRepos`에 `src/target.rs`(2줄)를 둔 `main`. `j07`의 픽스처 모양이다(`tests/journeys/feature/j07-decision-cards.journey.json:1-22`).
 - `fakeScript`는 첫 일치가 적용되므로(관측 1) 시나리오마다 고유 마커 `R1_*`·`R2_*`·`R3_*`를 사용자 입력에 넣고 규칙의 `promptContains`로 건다. 한 마커가 다른 마커의 부분 문자열이면 안 되고, 세션은 이전 대화가 프롬프트에 실리므로(`session_runner.rs:868-897`) 앞 턴 마커가 뒤 턴 규칙에 일치하지 않게 마커를 서로 겹치지 않게 쓴다.
@@ -435,6 +435,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 
 - `origin`·`code`는 저장 뒤가 아니라 호스트가 정규화하는 동안 채우고, `triangulation`은 교차 확인이 실행될 때만 채워진다(`evidence-decision-cards.md` §4.7). 대체 문장이 이 사실에 맞게 쓴다.
 - 같은 문장 안에서 근거 종류 나열에 `conversation_ref`(`{"kind":"conversation_ref","quote":"..."}`: 사용자가 이 대화에서 한 말을 그대로 옮긴 인용, `messageId`는 대화 기록에서 직접 본 경우에만 쓰고 모르면 생략)를 더하고, MCP 도구 설명(`agy_routing.rs:380`)과 `evidence_item_schema`(`decision_evidence.rs:277`)의 설명도 같은 문장으로 맞춘다.
+- 1:1 봇과 룸 심층 탐색의 산문 안내(`DECISION_EVIDENCE_PROSE_GUIDANCE`)에는 `conversation_ref` 안내를 넣지 않는다. 이 경로의 블록은 호스트 검증 대상이 아니어서 `conversation_ref`가 `[미확인]`으로 표시된다(§4.5, `CONTRACTS.md` §26.8 11번). 안내는 세션 전용 상수 `SESSION_DECISION_EVIDENCE_PROSE_GUIDANCE`만 담는다.
 - 세 상수를 참조하는 시험은 상수 값을 사용한다(관측 21). 문구 문자열 자체를 고정한 소스 시험은 `server-rs`에 없다(`Do not infer`·`Never write` 직접 검색에서 `decision_evidence.rs` 상수 정의 3줄만 일치). 문서 사본에는 있으므로 `dc4-guidance`가 `evidence-decision-cards.md`의 사본(`:760`·`:863`·`:879` 근방)도 함께 고친다.
 
 ### 6.2 결정과 대안

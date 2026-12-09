@@ -202,7 +202,7 @@
           "provider": "claude",
           "instructionsContains": [
             "Write only claims you can attach evidence to, and put the rest under the [미확인] heading.",
-            "conversation_ref"
+            "the user's exact words"
           ],
           "instructionsNotContains": [
             "Do not infer"
@@ -238,7 +238,7 @@
           "provider": "claude",
           "instructionsContains": [
             "Write only claims you can attach evidence to, and put the rest under the [미확인] heading.",
-            "conversation_ref"
+            "the user's exact words"
           ],
           "instructionsNotContains": [
             "Do not infer"
