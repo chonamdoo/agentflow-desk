@@ -42,13 +42,13 @@ function isTargetInfo(info: string): boolean {
   return lang === "a2ui" || lang === "genui";
 }
 
-export function splitTextLines(text: string): string[] {
+function splitTextLines(text: string): string[] {
   const lines = text.split(/\r?\n/);
   if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
   return lines;
 }
 
-export function scanA2UiFences(lines: readonly string[]): A2UiFence[] {
+function scanA2UiFences(lines: readonly string[]): A2UiFence[] {
   const fences: A2UiFence[] = [];
   let open: FenceOpen | null = null;
   let target = false;

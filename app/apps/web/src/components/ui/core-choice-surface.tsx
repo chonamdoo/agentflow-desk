@@ -63,7 +63,7 @@ interface Decision {
   readonly skipped: number;
 }
 
-export function optionDisplayName(raw: Rec): string {
+function optionDisplayName(raw: Rec): string {
   return text(raw.title) || text(raw.label) || text(raw.id);
 }
 
