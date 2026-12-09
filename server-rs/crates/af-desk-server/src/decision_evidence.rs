@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use af_redact::{
     SecretVerdict, inspect_chat_markdown_for_persistence, is_bidi_or_invisible_control,
@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::agy_routing::{bounded_trimmed_text, reject_unknown_keys, validate_readonly_web_url};
+use crate::decision_grounding::GroundingSummary;
 
 pub const MAX_CLAIMS_PER_LIST: usize = 3;
 pub const MAX_EVIDENCE_PER_CLAIM: usize = 2;
@@ -261,6 +262,14 @@ pub struct EvidenceNormalizationSummary {
     pub dropped_evidence: usize,
     pub dropped_claims: usize,
     pub recommendation: RecommendationOutcome,
+    pub claims_total: usize,
+    pub extra: Box<SummaryExtra>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SummaryExtra {
+    pub moved_codes: BTreeMap<&'static str, usize>,
+    pub grounding: GroundingSummary,
 }
 
 impl EvidenceNormalizationSummary {
@@ -272,6 +281,30 @@ impl EvidenceNormalizationSummary {
             self.dropped_claims,
             self.recommendation.as_str()
         )
+    }
+
+    pub(crate) fn note_moved(&mut self, code: &'static str) {
+        self.moved += 1;
+        *self.extra.moved_codes.entry(code).or_insert(0) += 1;
+    }
+
+    fn absorb(&mut self, other: Self) {
+        self.moved += other.moved;
+        self.dropped_evidence += other.dropped_evidence;
+        self.dropped_claims += other.dropped_claims;
+        self.claims_total += other.claims_total;
+        if other.recommendation != RecommendationOutcome::None {
+            self.recommendation = other.recommendation;
+        }
+        for (code, count) in other.extra.moved_codes {
+            *self.extra.moved_codes.entry(code).or_insert(0) += count;
+        }
+    }
+
+    fn rejected() -> Self {
+        let mut summary = Self::default();
+        summary.note_moved("evidence_rejected");
+        summary
     }
 }
 
@@ -865,7 +898,7 @@ fn normalize_claim_list_raw(
                 origin: "host".to_string(),
                 code: Some(code.to_string()),
             });
-            acc.summary.moved += 1;
+            acc.summary.note_moved(code);
         } else {
             kept.push(EvidenceClaim {
                 text: cleaned_text,
@@ -980,7 +1013,7 @@ fn normalize_recommendation_raw(
             origin: "host".to_string(),
             code: Some("option_mismatch".to_string()),
         });
-        summary.moved += 1;
+        summary.note_moved("option_mismatch");
         summary.recommendation = RecommendationOutcome::RemovedOptionMismatch;
         return Ok(None);
     }
@@ -992,7 +1025,7 @@ fn normalize_recommendation_raw(
             origin: "host".to_string(),
             code: Some("no_evidence".to_string()),
         });
-        summary.moved += 1;
+        summary.note_moved("no_evidence");
         summary.recommendation = RecommendationOutcome::RemovedNoEvidence;
         return Ok(None);
     }
@@ -1099,6 +1132,7 @@ pub fn normalize_room_evidence_agent_input(
         &mut rec_moved,
         &mut summary,
     )?;
+    summary.claims_total = total_claims.saturating_sub(summary.dropped_claims);
     let evidence =
         synthesize_card_evidence(recommendation, agent_unverified, claim_moved, rec_moved);
     if let Some(ev) = &evidence {
@@ -1349,6 +1383,7 @@ fn try_normalize_genui_container_agent_input(
         &mut rec_moved,
         &mut summary,
     )?;
+    summary.claims_total = total_claims.saturating_sub(summary.dropped_claims);
     let evidence =
         synthesize_card_evidence(recommendation, agent_unverified, claim_moved, rec_moved);
 
@@ -1469,21 +1504,29 @@ fn normalize_genui_container_in_place_with_options(
     container: &mut Map<String, Value>,
     allow_options: bool,
     clean_text: &impl Fn(&str) -> String,
-) {
+) -> EvidenceNormalizationSummary {
     if !container_has_any_evidence_field(container, allow_options) {
-        return;
+        return EvidenceNormalizationSummary::default();
     }
     match try_normalize_genui_container_agent_input(container, allow_options, clean_text) {
         Ok(normalized) => {
-            apply_normalized_to_genui_container(container, &normalized, allow_options)
+            apply_normalized_to_genui_container(container, &normalized, allow_options);
+            normalized.summary
         }
-        Err(_) => strip_genui_container_evidence(container, allow_options, true),
+        Err(_) => {
+            strip_genui_container_evidence(container, allow_options, true);
+            EvidenceNormalizationSummary::rejected()
+        }
     }
 }
 
-pub fn normalize_genui_block_agent_input(block: &mut Value, clean_text: &impl Fn(&str) -> String) {
+pub fn normalize_genui_block_agent_input(
+    block: &mut Value,
+    clean_text: &impl Fn(&str) -> String,
+) -> EvidenceNormalizationSummary {
+    let mut total = EvidenceNormalizationSummary::default();
     let Some(root) = block.as_object_mut() else {
-        return;
+        return total;
     };
     let allow_options = !is_optionless_genui_block(root);
     let mut normalized_nested = false;
@@ -1491,29 +1534,42 @@ pub fn normalize_genui_block_agent_input(block: &mut Value, clean_text: &impl Fn
         if let Some(Value::Object(nested_payload)) = content.get_mut("payload")
             && container_has_any_evidence_field(nested_payload, allow_options)
         {
-            normalize_genui_container_in_place_with_options(
+            total.absorb(normalize_genui_container_in_place_with_options(
                 nested_payload,
                 allow_options,
                 clean_text,
-            );
+            ));
             normalized_nested = true;
         }
         if container_has_any_evidence_field(content, allow_options) {
-            normalize_genui_container_in_place_with_options(content, allow_options, clean_text);
+            total.absorb(normalize_genui_container_in_place_with_options(
+                content,
+                allow_options,
+                clean_text,
+            ));
             normalized_nested = true;
         }
     }
     if let Some(Value::Object(payload)) = root.get_mut("payload")
         && container_has_any_evidence_field(payload, allow_options)
     {
-        normalize_genui_container_in_place_with_options(payload, allow_options, clean_text);
+        total.absorb(normalize_genui_container_in_place_with_options(
+            payload,
+            allow_options,
+            clean_text,
+        ));
         normalized_nested = true;
     }
     if normalized_nested {
         strip_genui_container_evidence(root, allow_options, false);
     } else if container_has_any_evidence_field(root, allow_options) {
-        normalize_genui_container_in_place_with_options(root, allow_options, clean_text);
+        total.absorb(normalize_genui_container_in_place_with_options(
+            root,
+            allow_options,
+            clean_text,
+        ));
     }
+    total
 }
 
 pub fn normalize_stored_decision(

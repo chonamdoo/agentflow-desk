@@ -120,6 +120,7 @@ SERVER_TEST_TARGETS=(
   "agy_pm_sandbox_e2e"
   "dc3_grounding_wiring_e2e"
   "dc4_session_turn_origin"
+  "dc4_decision_metrics_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
@@ -135,6 +136,8 @@ SERVER_LIB_TEST_FILTERS=(
   "session_genui"
   "file_line_check"
   "owner_input"
+  "decision_metrics"
+  "conversation_grounding"
 )
 
 G1_SERVER_PKGS=(
