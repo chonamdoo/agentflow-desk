@@ -594,9 +594,9 @@ final class DecisionCardTests: XCTestCase {
             let pres = DecisionCardPresentation(block: block)
             let kept = try XCTUnwrap(pres.optionClaimsById["a"]?.impact.first, id)
             XCTAssertEqual(kept.text, claimText, id)
-            XCTAssertEqual(kept.evidence.map(\.formattedPrimaryText), chips, id)
+            XCTAssertEqual(kept.evidence.map { Array($0.formattedPrimaryText.unicodeScalars) }, chips.map { Array($0.unicodeScalars) }, id)
             XCTAssertEqual(kept.evidence.map(\.chipLabelKo), Array(repeating: "대화", count: chips.count), id)
-            XCTAssertEqual(kept.evidence.map { $0.messageId?.isEmpty == false }, Array(repeating: true, count: chips.count), id)
+            XCTAssertEqual(kept.evidence.map(\.messageId), evidence.map { $0.objectValue?["messageId"]?.stringValue }, id)
             XCTAssertTrue(kept.evidence.allSatisfy { $0.quote?.isEmpty == false }, id)
             checked += 1
         }
@@ -619,7 +619,7 @@ final class DecisionCardTests: XCTestCase {
                 let item = try XCTUnwrap(kept?.evidence.first, id)
                 let chip = try XCTUnwrap(expected["chip"]?.objectValue, id)
                 XCTAssertEqual(item.chipLabelKo, chip["label"]?.stringValue, id)
-                XCTAssertEqual(item.formattedPrimaryText, chip["primary"]?.stringValue, id)
+                XCTAssertEqual(Array(item.formattedPrimaryText.unicodeScalars), Array((chip["primary"]?.stringValue ?? "").unicodeScalars), id)
                 XCTAssertEqual(item.formattedSecondaryText, chip["secondary"]?.stringValue, id)
                 XCTAssertTrue(pres.unverifiedItems.isEmpty, id)
             } else {
@@ -633,6 +633,11 @@ final class DecisionCardTests: XCTestCase {
         let fixture = try conversationRefFixture("03-stored-evidence-chips.json")
         let labels = try XCTUnwrap(fixture["unverifiedLabels"]?.objectValue)
         XCTAssertEqual(labels["quote_not_found"]?.stringValue, DecisionCardCopy.quoteNotFoundCodeNote)
+        XCTAssertEqual(labels["invalid_evidence"]?.stringValue, DecisionCardCopy.invalidEvidenceCodeNote)
+        XCTAssertEqual(labels["file_not_found"]?.stringValue, DecisionCardCopy.fileNotFoundCodeNote)
+        XCTAssertEqual(labels["line_out_of_range"]?.stringValue, DecisionCardCopy.lineOutOfRangeCodeNote)
+        XCTAssertEqual(labels.count, 4)
+        XCTAssertTrue(DecisionCardCopy.allStaticLabels.contains(DecisionCardCopy.quoteNotFoundCodeNote))
         let cases = try XCTUnwrap(fixture["unverifiedCases"]?.arrayValue)
         XCTAssertEqual(cases.count, 3)
         for entry in cases {
@@ -644,5 +649,41 @@ final class DecisionCardTests: XCTestCase {
             let composed = shown.text + (shown.codeNote.map { " " + $0 } ?? "")
             XCTAssertEqual(composed, obj["expectedText"]?.stringValue, id)
         }
+    }
+
+    func testConversationChipTruncatesByUnicodeScalarsNotGraphemes() {
+        let quote = String(repeating: "e\u{0301}", count: 50)
+        XCTAssertEqual(quote.count, 50)
+        XCTAssertEqual(quote.unicodeScalars.count, 100)
+        let chip = DecisionEvidenceItem(kind: "conversation_ref", quote: quote).formattedPrimaryText
+        XCTAssertEqual(Array(chip.unicodeScalars), Array(("“" + String(String.UnicodeScalarView(quote.unicodeScalars.prefix(79))) + "…”").unicodeScalars))
+    }
+
+    func testConversationChipSanitizesAndStoredRuleUsesUnicodeWhitespace() {
+        let messy = DecisionEvidenceItem(kind: "conversation_ref", quote: "\u{3000}앞\n뒤\u{202E}끝\u{3000}")
+        XCTAssertEqual(messy.formattedPrimaryText, "“앞 뒤끝”")
+        XCTAssertFalse(DecisionEvidenceValidator.isValidStoredEvidenceItem(DecisionEvidenceItem(kind: "conversation_ref", quote: "\u{3000}\u{00A0}\u{2003}")))
+        XCTAssertTrue(DecisionEvidenceValidator.isValidStoredEvidenceItem(DecisionEvidenceItem(kind: "conversation_ref", quote: "네")))
+        for hidden in ["\u{200B}", "\u{FEFF}", "\u{7}", "\u{202E}"] {
+            XCTAssertFalse(DecisionEvidenceValidator.isValidStoredEvidenceItem(DecisionEvidenceItem(kind: "conversation_ref", quote: hidden)), hidden.debugDescription)
+        }
+        XCTAssertEqual(DecisionEvidenceItem(kind: "conversation_ref", quote: "a\u{202E}b").formattedPrimaryText, "“ab”")
+    }
+
+    func testRoomOwnerCardCarriesConversationRefEvidenceAndInvalidQuoteFallsToUnverified() throws {
+        let card = try decodeRoomCard(#"""
+        {"cardId":"c-conv","kind":"action_proposal","roomId":"room-1","reason":"대화 근거","status":"pending",
+         "optionsJson":"[{\"optionId\":\"o1\",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\",\"impact\":[{\"text\":\"제약 준수\",\"evidence\":[{\"kind\":\"conversation_ref\",\"messageId\":\"m1\",\"quote\":\"무중단으로 해 주세요\",\"note\":\"소유자 제약\"}]},{\"text\":\"빈 인용\",\"evidence\":[{\"kind\":\"conversation_ref\",\"quote\":\"  \"}]}]}]",
+         "evidenceJson":"{}"}
+        """#)
+        let impact = card.options[0].claims.impact
+        XCTAssertEqual(impact.map(\.text), ["제약 준수"])
+        let item = try XCTUnwrap(impact.first?.evidence.first)
+        XCTAssertEqual(item.messageId, "m1")
+        XCTAssertEqual(item.chipLabelKo, "대화")
+        XCTAssertEqual(item.formattedPrimaryText, "“무중단으로 해 주세요”")
+        XCTAssertEqual(item.formattedSecondaryText, "소유자 제약")
+        XCTAssertEqual(card.decisionEvidence.unverified.map(\.text), ["빈 인용"])
+        XCTAssertEqual(card.decisionEvidence.unverified.map(\.code), ["invalid_evidence"])
     }
 }

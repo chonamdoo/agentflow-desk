@@ -57,8 +57,13 @@ public struct DecisionEvidenceItem: Codable, Sendable, Equatable, Hashable {
 
     private static let maxConversationChipScalars = 80
 
+    static func cleanedConversationQuote(_ raw: String) -> String {
+        let spaced = String(String.UnicodeScalarView(raw.unicodeScalars.map { ["\n", "\r", "\t"].contains($0) ? " " : $0 }))
+        return UnicodeWhiteSpace.trimmed(DecisionEvidenceValidator.cleanText(spaced, preserveNewlines: false))
+    }
+
     private static func conversationChipText(_ raw: String) -> String {
-        let quote = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let quote = cleanedConversationQuote(raw)
         let scalars = quote.unicodeScalars
         guard scalars.count > maxConversationChipScalars else { return "“\(quote)”" }
         var clipped = String.UnicodeScalarView()
@@ -271,7 +276,7 @@ public enum DecisionCardCopy {
             evidenceNotice, missingEvidenceNotice, impactLabel, prosLabel, consLabel,
             recommendationBadge, unverifiedHeader, triangulationSectionLabel, splitHighlightLabel,
             invalidEvidenceCodeNote, optionMismatchCodeNote, evidenceRejectedCodeNote,
-            fileNotFoundCodeNote, lineOutOfRangeCodeNote,
+            fileNotFoundCodeNote, lineOutOfRangeCodeNote, quoteNotFoundCodeNote,
             verifiedEvidenceCountLabel(1), failedEvidenceCountLabel(1), overflowLabel(1)
         ] + DecisionEvidenceKind.allCases.map(\.chipLabelKo)
           + DecisionTriangulationOutcome.allCases.map(\.labelKo)
@@ -374,7 +379,7 @@ public enum DecisionEvidenceValidator {
             return !cleanText(item.metric ?? "", preserveNewlines: false).isEmpty
                 && !cleanText(item.value ?? "", preserveNewlines: false).isEmpty
         case .link: return item.url.flatMap(safeWebURL) != nil
-        case .conversationRef: return !(item.quote ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .conversationRef: return !DecisionEvidenceItem.cleanedConversationQuote(item.quote ?? "").isEmpty
         case nil: return !cleanText(item.kind, preserveNewlines: false).isEmpty
         }
     }
