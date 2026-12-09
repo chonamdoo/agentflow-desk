@@ -170,16 +170,25 @@ impl GlobalHoldGate {
 
     /// Records an observed `(active, estop_epoch)` E-STOP reading and returns `true` when it should be applied; stale epochs are ignored across both activations and releases, while an unchanged active epoch may re-apply once a `cancel` hold clears.
     pub fn note_estop_observation(&mut self, active: bool, estop_epoch: u64) -> bool {
-        match self.last_estop_observed {
-            Some((seen_epoch, _)) if estop_epoch < seen_epoch => false,
-            Some((seen_epoch, seen_active)) if estop_epoch == seen_epoch => {
-                active && seen_active && self.active_mode.is_none()
-            }
-            _ => {
-                self.last_estop_observed = Some((estop_epoch, active));
-                true
-            }
+        let (has_seen, seen_epoch, seen_active) = match self.last_estop_observed {
+            Some((epoch, was_active)) => (true, epoch, was_active),
+            None => (false, 0, false),
+        };
+        if super::hold_gate_scalars::should_record_estop_observation(
+            has_seen,
+            seen_epoch,
+            estop_epoch,
+        ) {
+            self.last_estop_observed = Some((estop_epoch, active));
         }
+        super::hold_gate_scalars::should_apply_estop_observation(
+            has_seen,
+            seen_epoch,
+            seen_active,
+            self.active_mode.is_some(),
+            active,
+            estop_epoch,
+        )
     }
 
     /// Returns the set of projects that have reported `hold.drained` for the active generation.
@@ -189,18 +198,24 @@ impl GlobalHoldGate {
 
     /// Activates a strictly monotonic Class A global hold generation in `mode`, clearing prior drain records.
     pub fn activate(&mut self, generation: u64, mode: HoldMode) -> Result<(), HoldGateError> {
-        if generation == 0 || generation <= self.last_generation {
+        if !super::hold_gate_scalars::can_activate_generation(self.last_generation, generation) {
             return Err(HoldGateError::NonMonotonicGeneration {
                 last: self.last_generation,
                 got: generation,
             });
         }
-        if let HoldMode::Pause { estop_epoch } = mode
-            && self
-                .last_estop_observed
-                .is_none_or(|(seen_epoch, _)| estop_epoch > seen_epoch)
-        {
-            self.last_estop_observed = Some((estop_epoch, true));
+        if let HoldMode::Pause { estop_epoch } = mode {
+            let (has_seen, seen_epoch) = match self.last_estop_observed {
+                Some((epoch, _)) => (true, epoch),
+                None => (false, 0),
+            };
+            if super::hold_gate_scalars::should_record_estop_observation(
+                has_seen,
+                seen_epoch,
+                estop_epoch,
+            ) {
+                self.last_estop_observed = Some((estop_epoch, true));
+            }
         }
         self.last_generation = generation;
         self.active_generation = Some(generation);
@@ -288,20 +303,28 @@ impl GlobalHoldGate {
 
     /// Lifts the active `pause` hold without drain confirmation when `observed_estop_epoch` is newer than the epoch that raised it; `cancel` holds and stale releases are refused.
     pub fn release_pause(&mut self, observed_estop_epoch: u64) -> Result<(), HoldGateError> {
-        match self.active_mode {
-            None => Err(HoldGateError::HoldNotActive),
-            Some(HoldMode::Cancel) => Err(HoldGateError::CancelHoldNeedsDrain),
-            Some(HoldMode::Pause { estop_epoch }) if observed_estop_epoch <= estop_epoch => {
-                Err(HoldGateError::StaleEstopRelease {
-                    hold_epoch: estop_epoch,
-                    observed: observed_estop_epoch,
-                })
+        let (mode_tag, hold_epoch) = match self.active_mode {
+            None => (super::hold_gate_scalars::HOLD_MODE_NONE, 0),
+            Some(HoldMode::Cancel) => (super::hold_gate_scalars::HOLD_MODE_CANCEL, 0),
+            Some(HoldMode::Pause { estop_epoch }) => {
+                (super::hold_gate_scalars::HOLD_MODE_PAUSE, estop_epoch)
             }
-            Some(HoldMode::Pause { .. }) => {
-                if self
-                    .last_estop_observed
-                    .is_none_or(|(seen_epoch, _)| observed_estop_epoch > seen_epoch)
-                {
+        };
+        match super::hold_gate_scalars::classify_pause_release(
+            mode_tag,
+            hold_epoch,
+            observed_estop_epoch,
+        ) {
+            super::hold_gate_scalars::PAUSE_RELEASE_OK => {
+                let (has_seen, seen_epoch) = match self.last_estop_observed {
+                    Some((epoch, _)) => (true, epoch),
+                    None => (false, 0),
+                };
+                if super::hold_gate_scalars::should_record_estop_observation(
+                    has_seen,
+                    seen_epoch,
+                    observed_estop_epoch,
+                ) {
                     self.last_estop_observed = Some((observed_estop_epoch, false));
                 }
                 self.active_generation = None;
@@ -309,6 +332,16 @@ impl GlobalHoldGate {
                 self.drained_projects.clear();
                 Ok(())
             }
+            super::hold_gate_scalars::PAUSE_RELEASE_ERR_CANCEL_NEEDS_DRAIN => {
+                Err(HoldGateError::CancelHoldNeedsDrain)
+            }
+            super::hold_gate_scalars::PAUSE_RELEASE_ERR_STALE_ESTOP => {
+                Err(HoldGateError::StaleEstopRelease {
+                    hold_epoch,
+                    observed: observed_estop_epoch,
+                })
+            }
+            _ => Err(HoldGateError::HoldNotActive),
         }
     }
 
@@ -2568,5 +2601,103 @@ mod tests {
 
         let recovered_shared = shared.poll_due_projects(&fast_fetcher, t0).await;
         assert_eq!(recovered_shared.succeeded, 1);
+    }
+
+    #[test]
+    fn hold_gate_scalars_cover_boundaries_and_hold_transitions() {
+        use super::super::hold_gate_scalars::*;
+
+        assert!(!can_activate_generation(0, 0));
+        assert!(can_activate_generation(0, 1));
+        assert!(!can_activate_generation(1, 1));
+        assert!(!can_activate_generation(u64::MAX, 0));
+        assert!(!can_activate_generation(u64::MAX, u64::MAX));
+        assert!(can_activate_generation(u64::MAX - 1, u64::MAX));
+
+        assert!(should_record_estop_observation(false, 0, 0));
+        assert!(!should_record_estop_observation(true, 0, 0));
+        assert!(!should_record_estop_observation(true, u64::MAX, u64::MAX));
+        assert!(should_record_estop_observation(
+            true,
+            u64::MAX - 1,
+            u64::MAX
+        ));
+
+        assert!(should_apply_estop_observation(
+            false, 0, false, false, false, 0
+        ));
+        assert!(!should_apply_estop_observation(
+            true, 5, true, false, true, 4
+        ));
+        assert!(should_apply_estop_observation(
+            true, 5, true, false, true, 5
+        ));
+        assert!(!should_apply_estop_observation(
+            true, 5, true, true, true, 5
+        ));
+        assert!(!should_apply_estop_observation(
+            true, 5, false, false, true, 5
+        ));
+        assert!(should_apply_estop_observation(
+            true,
+            u64::MAX - 1,
+            false,
+            true,
+            false,
+            u64::MAX
+        ));
+
+        assert_eq!(
+            classify_pause_release(HOLD_MODE_NONE, 0, u64::MAX),
+            PAUSE_RELEASE_ERR_NOT_ACTIVE
+        );
+        assert_eq!(
+            classify_pause_release(99, 0, u64::MAX),
+            PAUSE_RELEASE_ERR_NOT_ACTIVE
+        );
+        assert_eq!(
+            classify_pause_release(HOLD_MODE_CANCEL, 0, u64::MAX),
+            PAUSE_RELEASE_ERR_CANCEL_NEEDS_DRAIN
+        );
+        assert_eq!(
+            classify_pause_release(HOLD_MODE_PAUSE, u64::MAX, u64::MAX),
+            PAUSE_RELEASE_ERR_STALE_ESTOP
+        );
+        assert_eq!(
+            classify_pause_release(HOLD_MODE_PAUSE, 7, 6),
+            PAUSE_RELEASE_ERR_STALE_ESTOP
+        );
+        assert_eq!(
+            classify_pause_release(HOLD_MODE_PAUSE, u64::MAX - 1, u64::MAX),
+            PAUSE_RELEASE_OK
+        );
+
+        let mut gate = GlobalHoldGate::default();
+        assert!(gate.note_estop_observation(true, 5));
+        assert!(!gate.note_estop_observation(true, 4));
+        assert!(!gate.note_estop_observation(false, 5));
+        gate.activate(1, HoldMode::Cancel).expect("cancel");
+        assert!(!gate.note_estop_observation(true, 5));
+        let mut reg = BTreeMap::new();
+        reg.insert("p0".to_string(), ProjectSyncHealth::Healthy);
+        gate.mark_project_drained(1, "p0", ProjectSyncHealth::Healthy)
+            .expect("drain");
+        gate.clear(1, &reg).expect("clear");
+        assert!(gate.note_estop_observation(true, 5));
+        gate.activate(
+            2,
+            HoldMode::Pause {
+                estop_epoch: u64::MAX - 1,
+            },
+        )
+        .expect("max-1");
+        assert_eq!(
+            gate.release_pause(u64::MAX - 1),
+            Err(HoldGateError::StaleEstopRelease {
+                hold_epoch: u64::MAX - 1,
+                observed: u64::MAX - 1,
+            })
+        );
+        gate.release_pause(u64::MAX).expect("max release");
     }
 }
