@@ -63,7 +63,8 @@ pub struct Batch3State {
     pub active_turns: Mutex<HashMap<String, ActiveTurnHandle>>,
     pub session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub session_limit_retry_epochs: Mutex<HashMap<String, u64>>,
-    pub queued_turn_wakes: Mutex<HashMap<String, crate::orchestration::role_wake::TurnWake>>,
+    pub queued_turn_wakes:
+        Mutex<HashMap<String, HashMap<String, crate::orchestration::role_wake::TurnWake>>>,
     pub active_room_runs: Mutex<HashMap<String, ActiveRoomRunHandle>>,
     pub room_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub card_commit_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
@@ -135,27 +136,83 @@ impl Batch3State {
         guard.get(session_id).copied().unwrap_or(0)
     }
 
-    /// Keeps the wake of a turn queued behind a running turn in memory so the queue drain can restore it; a restart drops it (fail-closed).
+    /// Keeps the wake of a turn queued behind a running turn in memory so a later queue pick-up can restore it; a restart drops it (fail-closed).
     pub fn park_queued_turn_wake(
         &self,
+        session_id: &str,
         turn_id: String,
         wake: crate::orchestration::role_wake::TurnWake,
     ) {
         self.queued_turn_wakes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(session_id.to_string())
+            .or_default()
             .insert(turn_id, wake);
     }
 
-    /// Removes and returns the wake parked for queued turn `turn_id`.
+    /// Removes and returns the wake parked for queued turn `turn_id` of `session_id`.
     pub fn take_queued_turn_wake(
         &self,
+        session_id: &str,
         turn_id: &str,
     ) -> Option<crate::orchestration::role_wake::TurnWake> {
+        let mut guard = self
+            .queued_turn_wakes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let parked = guard.get_mut(session_id)?;
+        let wake = parked.remove(turn_id);
+        if parked.is_empty() {
+            guard.remove(session_id);
+        }
+        wake
+    }
+
+    /// Atomically parks `wake` under `own_turn_id` and returns the wake parked for `picked_turn_id` when a queue pick-up runs a different turn; returns `wake` unchanged when both are the same turn.
+    pub fn exchange_queued_turn_wake(
+        &self,
+        session_id: &str,
+        own_turn_id: String,
+        wake: Option<crate::orchestration::role_wake::TurnWake>,
+        picked_turn_id: &str,
+    ) -> Option<crate::orchestration::role_wake::TurnWake> {
+        if own_turn_id == picked_turn_id {
+            return wake;
+        }
+        let mut guard = self
+            .queued_turn_wakes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(wake) = wake {
+            guard
+                .entry(session_id.to_string())
+                .or_default()
+                .insert(own_turn_id, wake);
+        }
+        let parked = guard.get_mut(session_id)?;
+        let taken = parked.remove(picked_turn_id);
+        if parked.is_empty() {
+            guard.remove(session_id);
+        }
+        taken
+    }
+
+    /// Drops every wake parked for `session_id`, used when its queued turns are interrupted, stopped, halted, or archived.
+    pub fn clear_queued_turn_wakes(&self, session_id: &str) {
         self.queued_turn_wakes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(turn_id)
+            .remove(session_id);
+    }
+
+    /// Returns how many wakes are parked for `session_id`.
+    pub fn parked_turn_wake_count(&self, session_id: &str) -> usize {
+        self.queued_turn_wakes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .map_or(0, HashMap::len)
     }
 
     /// Returns the per-room async mutex used to serialize multi-bot chain execution and cancellation.
@@ -1168,5 +1225,73 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn turn_wake(
+        db: &af_desk_db::DeskDb,
+        user_turn_id: &str,
+    ) -> crate::orchestration::role_wake::TurnWake {
+        use crate::orchestration::role_wake::{
+            RoleTarget, TurnWake, WakeOrigin, WakeProvenance, authorize_role_wake,
+        };
+        TurnWake {
+            grant: authorize_role_wake(
+                db,
+                RoleTarget::Orchestrator,
+                WakeProvenance::User,
+                WakeOrigin::Direct,
+            )
+            .expect("grant"),
+            user_turn_id: user_turn_id.to_string(),
+        }
+    }
+
+    #[test]
+    fn queue_pick_up_parks_its_own_wake_and_restores_the_picked_turn_wake() {
+        let db =
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("db");
+        let state = super::Batch3State::default();
+        let older = turn_wake(&db, "t-older");
+        let newer = turn_wake(&db, "t-newer");
+        state.park_queued_turn_wake("s1", "t-older".to_string(), older.clone());
+        let restored = state.exchange_queued_turn_wake(
+            "s1",
+            "t-newer".to_string(),
+            Some(newer.clone()),
+            "t-older",
+        );
+        assert_eq!(restored, Some(older));
+        assert_eq!(
+            state.take_queued_turn_wake("s1", "t-newer"),
+            Some(newer.clone())
+        );
+        assert_eq!(state.parked_turn_wake_count("s1"), 0);
+        assert_eq!(
+            state.exchange_queued_turn_wake(
+                "s1",
+                "t-same".to_string(),
+                Some(newer.clone()),
+                "t-same"
+            ),
+            Some(newer)
+        );
+        assert_eq!(state.parked_turn_wake_count("s1"), 0);
+    }
+
+    #[test]
+    fn clearing_a_session_drops_only_its_parked_wakes() {
+        let db =
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("db");
+        let state = super::Batch3State::default();
+        state.park_queued_turn_wake("s1", "a".to_string(), turn_wake(&db, "a"));
+        state.park_queued_turn_wake("s1", "b".to_string(), turn_wake(&db, "b"));
+        state.park_queued_turn_wake("s2", "c".to_string(), turn_wake(&db, "c"));
+        state.clear_queued_turn_wakes("s1");
+        assert_eq!(state.parked_turn_wake_count("s1"), 0);
+        assert_eq!(state.parked_turn_wake_count("s2"), 1);
+        assert!(state.take_queued_turn_wake("s1", "a").is_none());
+        assert!(state.take_queued_turn_wake("s2", "c").is_some());
     }
 }

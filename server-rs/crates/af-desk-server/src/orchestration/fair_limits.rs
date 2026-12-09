@@ -912,7 +912,7 @@ impl SharedFairScheduler {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fleet_projector::HoldGateError;
+    use super::super::fleet_projector::{HoldGateError, HoldMode};
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1196,7 +1196,8 @@ mod tests {
         let mut hold = GlobalHoldGate::default();
         let mut sched = FairScheduler::new(FairLimitsConfig::default());
         sched.guards = guards;
-        hold.activate(1).map_err(|e| e.to_string())?;
+        hold.activate(1, HoldMode::Cancel)
+            .map_err(|e| e.to_string())?;
 
         let mut p0 = ProjectCapacitySnapshot::healthy("p0");
         p0.queued.push(make_req("q0", "claude"));
@@ -1214,7 +1215,7 @@ mod tests {
         registry.insert("p1".to_string(), ProjectSyncHealth::Healthy);
 
         if clear_before_drain {
-            hold.release_pause();
+            hold.force_clear_unchecked_for_test();
         }
         if !hold.is_active() {
             return Err("G5 violated: cleared global hold before all projects drained".to_string());
@@ -1547,7 +1548,7 @@ mod tests {
             AttachDecision::Allowed
         );
 
-        hold.activate(42).expect("activate hold");
+        hold.activate(42, HoldMode::Cancel).expect("activate hold");
         assert_eq!(
             sched.select_next_admission(&hold, &snaps),
             AdmissionDecision::Denied(GateDenyReason::GlobalHoldActive)
