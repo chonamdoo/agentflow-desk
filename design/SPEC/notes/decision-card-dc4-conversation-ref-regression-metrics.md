@@ -451,7 +451,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 
 - 보호한다: 에이전트가 `origin`·`code`·`triangulation`을 직접 쓰면 입력 단계에서 거부·정리된다(`evidence-decision-cards.md` §4.7). 근거 없는 주장이 `[미확인]`으로 옮겨진다. 문구가 바뀌어도 이 호스트 강제가 같은 결과를 내야 한다. 이는 `r01`~`r03`과 기존 호스트 시험의 몫이다.
 - 보호하지 못한다: 모델이 새 문구를 따르는지. 가짜 프로바이더는 대본을 그대로 재생한다.
-- 안내 문구 전달 확인: 1:1 봇은 `fakeAssert.recording.instructionsContains`/`promptContains`와 `…NotContains`로 새 문구가 전달되고 옛 부정형 문장이 없음을 확인한다(`schema.rs:104-123`, 선례 `j01-bots.journey.json:13`·`:15`). MCP 도구 설명(`agy_routing.rs:380`)은 프롬프트가 아닌 도구 스키마에 실려 녹화에 남지 않으므로 기존 단위 시험(`agy_routing.rs:2566`)이 맡는다. 룸 태그 경로 안내(`room_runner.rs:1342`)와 세션 PM·오케스트레이터 안내(`session_runner.rs:544`, `:563`)가 녹화의 `instructions`와 `prompt` 중 어느 쪽에 실리는지는 구현 시 `dc4-guidance`가 실측해 시험에 반영한다 `[미확인]`.
+- 안내 문구 전달 확인: 1:1 봇은 `fakeAssert.recording.instructionsContains`/`promptContains`와 `…NotContains`로 새 문구가 전달되고 옛 부정형 문장이 없음을 확인한다(`schema.rs:104-123`, 선례 `j01-bots.journey.json:13`·`:15`). MCP 도구 설명(`agy_routing.rs:380`)은 프롬프트가 아닌 도구 스키마에 실려 녹화에 남지 않으므로 기존 단위 시험(`agy_routing.rs:2566`)이 맡는다. 룸 태그 경로 안내(`room_runner.rs:1342`)와 세션 PM·오케스트레이터 안내(`session_runner.rs:544`, `:563`)는 모두 녹화의 `instructions`에 실린다(`dc4-guidance` 실측, `prompt`에는 없다). `tests/journeys/regression/r04-decision-card-guidance-delivery.journey.json`이 1:1 봇·룸 태그·PM·오케스트레이터의 `instructionsContains`와 `instructionsNotContains`로 이를 고정한다.
 - 모델 행동 효과: 변경 뒤 쌓이는 `decision_card_metrics`의 `codes_json`(`no_evidence` 비율)·`kinds_json`으로 본다. 변경 전 기준선은 0건이라 전후 비교는 하지 않는다(G-a 확정).
 
 ## 7. 시험 표
@@ -559,7 +559,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 - 세션 소유자 항목 읽기·직전 항목 읽기·`MAX(position)`·퍼지 묘비 쿼리의 계획은 `dc4-db`가 `EXPLAIN QUERY PLAN` 시험으로 고정했다(인덱스 사용, 전체 스캔·임시 정렬 없음). 실제 소요 시간은 측정하지 않았다 `[미확인]`.
 - 확인 쌍 64개 × 1 MiB 최악 입력의 소요 시간(§4.3). `T-ref-limits`가 통과만 확인한다.
 - 해소(`dc4-core-ref`): `ActionProposalSpec.evidence_summary`는 MCP 도구 응답 요약 줄에만 쓰이고 카드 저장(`proposal_spec_to_db_insert`)에는 실리지 않으며, 정규화가 옮긴 `unverified`와 판정 결과는 `spec.evidence`와 옵션 주장으로 저장에 전달되므로 카드 저장에는 추가 배선이 필요 없다. 지표는 이 요약을 읽는다: `dc4-core-metrics`가 요약에 판정 결과(`extra.grounding`)와 옮긴 항목의 코드별 개수를 더해 `room_runner.rs`의 생성 기록(§5.3)에 쓴다.
-- 룸 태그 경로 안내와 세션 PM·오케스트레이터 안내가 녹화의 `instructions`/`prompt` 중 어디에 실리는지(§6.3). `dc4-guidance`가 실측한다.
+- 해소(`dc4-guidance`): 룸 태그 경로 안내와 세션 PM·오케스트레이터 안내는 녹화의 `instructions`에 실린다(§6.3, `r04`).
 - 읽기 API가 클라이언트 표시 가림 규칙(`snapshot.capabilities`)의 대상인지(§5.5). 화면이 없어 아닐 것으로 본다.
 
 ## 11. Unship (`ADR-0002` §2.3)

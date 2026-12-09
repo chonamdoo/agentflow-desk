@@ -757,7 +757,7 @@ evidence_normalized moved=<n> dropped_evidence=<n> dropped_claims=<n> recommenda
 `DECISION_EVIDENCE_GUIDANCE`:
 
 ```text
-Decision cards: when you offer the owner a choice, give every option `impact` (what it touches), `pros`, and `cons` as short claims, and attach `evidence` to each claim. Evidence is exactly one of: `file_line` (repo-relative `path` + `line`), `command_output` (`command` + its actual `output`), `measured_value` (`metric` + measured `value`), `link` (public https `url`). Do not infer. A claim you could not back with evidence belongs in the card-level `unverified` list, not in `impact`/`pros`/`cons`; the host moves any claim without valid evidence there and shows it as [미확인]. Add one card-level `recommendation` {optionId, reason, evidence} only when you have evidence for it; otherwise omit it. Never write `origin`, `code`, or `triangulation`.
+Decision cards: when you offer the owner a choice, give every option `impact` (what it touches), `pros`, and `cons` as short claims, and attach `evidence` to each claim. Evidence is exactly one of: `file_line` (repo-relative `path` + `line`), `command_output` (`command` + its actual `output`), `measured_value` (`metric` + measured `value`), `link` (public https `url`), `conversation_ref` (`quote`: the owner's exact words from this conversation; add `messageId` only if you saw it in the conversation record, otherwise omit it). Write only claims you can attach evidence to; list everything else under card-level `unverified`. A claim you could not back with evidence belongs in the card-level `unverified` list, not in `impact`/`pros`/`cons`; the host moves any claim without valid evidence there and shows it as [미확인]. Add one card-level `recommendation` {optionId, reason, evidence} only when you have evidence for it; otherwise omit it. Leave `origin`, `code`, and `triangulation` to the host: the host sets `origin` and `code` while it normalizes your card, and sets `triangulation` only when it runs a cross-check.
 ```
 
 ### 7.2 룸 MCP: `propose_next_actions` 도구 정의
@@ -770,7 +770,7 @@ Decision cards: when you offer the owner a choice, give every option `impact` (w
 {
   "type": "object",
   "properties": {
-    "kind": { "type": "string", "enum": ["file_line", "command_output", "measured_value", "link"], "description": "file_line needs path+line; command_output needs command+output; measured_value needs metric+value; link needs url." },
+    "kind": { "type": "string", "enum": ["file_line", "command_output", "measured_value", "link", "conversation_ref"], "description": "file_line needs path+line; command_output needs command+output; measured_value needs metric+value; link needs url; conversation_ref needs quote (the owner's exact words from this conversation; add messageId only if you saw it in the conversation record, otherwise omit it)." },
     "path": { "type": "string", "maxLength": 256, "description": "file_line: repo-relative path. No absolute paths, no '..'." },
     "line": { "type": "integer", "minimum": 1, "maximum": 1000000, "description": "file_line: first line." },
     "lineEnd": { "type": "integer", "minimum": 1, "maximum": 1000000, "description": "file_line: optional last line, >= line." },
@@ -780,7 +780,9 @@ Decision cards: when you offer the owner a choice, give every option `impact` (w
     "value": { "type": "string", "maxLength": 120, "description": "measured_value: the measured value with unit." },
     "url": { "type": "string", "maxLength": 2048, "description": "link: public http(s) URL without credentials." },
     "title": { "type": "string", "maxLength": 120, "description": "link: optional title." },
-    "note": { "type": "string", "maxLength": 160, "description": "Optional short note." }
+    "note": { "type": "string", "maxLength": 160, "description": "Optional short note." },
+    "messageId": { "type": "string", "maxLength": 64, "description": "conversation_ref: optional. Use only an id you saw in the conversation record; omit it when unsure, the host fills it." },
+    "quote": { "type": "string", "minLength": 6, "maxLength": 200, "description": "conversation_ref: exact sentence the owner wrote, 6 to 200 characters." }
   },
   "required": ["kind"],
   "additionalProperties": false
@@ -860,7 +862,7 @@ Decision cards: when you offer the owner a choice, give every option `impact` (w
 `(false, _, true)`(`:978`) 문자열 끝에 덧붙인다.
 
 ```text
- Each option may also carry "impact", "pros", and "cons" arrays of {"text":"...","evidence":[...]}, and the proposal may carry "recommendation":{"optionId":"opt-1","reason":"...","evidence":[...]} and "unverified":[{"text":"..."}]. Evidence items are one of {"kind":"file_line","path":"...","line":1}, {"kind":"command_output","command":"...","output":"..."}, {"kind":"measured_value","metric":"...","value":"..."}, {"kind":"link","url":"https://..."}. Do not infer: a claim without evidence is moved to [미확인] by the host. Options without "optionId" are opt-1, opt-2, ... in order. Unknown keys or oversize evidence arrays strip the evidence fields to [미확인] (unknown top-level keys still reject the proposal).
+ Each option may also carry "impact", "pros", and "cons" arrays of {"text":"...","evidence":[...]}, and the proposal may carry "recommendation":{"optionId":"opt-1","reason":"...","evidence":[...]} and "unverified":[{"text":"..."}]. Evidence items are one of {"kind":"file_line","path":"...","line":1}, {"kind":"command_output","command":"...","output":"..."}, {"kind":"measured_value","metric":"...","value":"..."}, {"kind":"link","url":"https://..."}, {"kind":"conversation_ref","quote":"..."} (the owner's exact words from this conversation; add "messageId" only if you saw it in the conversation record). Attach evidence to each claim; the host moves a claim without evidence to [미확인]. Options without "optionId" are opt-1, opt-2, ... in order. Unknown keys or oversize evidence arrays strip the evidence fields to [미확인] (unknown top-level keys still reject the proposal).
 ```
 
 `ROOM_RESPONSE_GUIDANCE`(`room_runner.rs:49`)에는 이미 외부 사실의 근거 확보와 미확인 항목 명시가 있다. 끝에 한 문장만 덧붙인다.
@@ -876,7 +878,7 @@ Decision cards: when you offer the owner a choice, give every option `impact` (w
 `DECISION_EVIDENCE_PROSE_GUIDANCE`:
 
 ```text
-When you ask the user to choose between options, structure the message per option as: 영향 범위, 장점, 단점. End every claim with its evidence in backticks: `path:line`, `$ command -> output`, a measured value, or a URL. Put claims you could not verify under a separate [미확인] heading. Finish with one 추천 line naming the option, the reason, and its evidence; omit it if you have no evidence. If you emit an inline `choice_list` JSON block, attach `impact`, `pros`, `cons` (each with `evidence[]`), card-level `recommendation`, and `unverified` in the same schema; the host moves unsupported claims to [미확인]. Do not infer.
+When you ask the user to choose between options, structure the message per option as: 영향 범위, 장점, 단점. End every claim with its evidence in backticks: `path:line`, `$ command -> output`, a measured value, a URL, or the owner's exact words from this conversation as a quote (`conversation_ref` with `quote` in a `choice_list` block; add `messageId` only if you saw it in the conversation record). Put claims you could not verify under a separate [미확인] heading. Finish with one 추천 line naming the option, the reason, and its evidence; omit it if you have no evidence. If you emit an inline `choice_list` JSON block, attach `impact`, `pros`, `cons` (each with `evidence[]`), card-level `recommendation`, and `unverified` in the same schema; the host moves unsupported claims to [미확인]. Write only claims you can attach evidence to, and put the rest under the [미확인] heading.
 ```
 
 ### 7.5 데스크 코어: PM, Home Orchestrator

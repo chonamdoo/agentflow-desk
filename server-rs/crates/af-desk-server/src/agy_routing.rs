@@ -2761,6 +2761,19 @@ mod tests {
         let def = propose_next_actions_tool_definition();
         let desc = def["description"].as_str().expect("description");
         assert!(desc.contains(DECISION_EVIDENCE_GUIDANCE));
+        assert!(desc.contains(
+            "`conversation_ref` (`quote`: the owner's exact words from this conversation"
+        ));
+        assert!(desc.contains("Write only claims you can attach evidence to; list everything else under card-level `unverified`."));
+        assert!(desc.contains("Leave `origin`, `code`, and `triangulation` to the host"));
+        assert!(!desc.contains("Do not infer"));
+        assert!(!desc.contains("Never write"));
+        let kind_description =
+            crate::decision_evidence::evidence_item_schema()["properties"]["kind"]["description"]
+                .as_str()
+                .expect("kind description")
+                .to_string();
+        assert!(kind_description.contains("the owner's exact words from this conversation"));
         walk_schema(&def["inputSchema"], "inputSchema");
 
         let tri_def = submit_triangulation_vote_tool_definition(&[
