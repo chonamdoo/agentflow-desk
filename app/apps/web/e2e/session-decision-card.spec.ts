@@ -1,6 +1,6 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 let server: E2eServer;
@@ -31,7 +31,64 @@ const DECISION = {
   },
 };
 
+const CONV_REF_DECISION = {
+  kind: "choice_list",
+  title: "예산 반영 방식",
+  content: {
+    options: [
+      {
+        id: "opt-valid",
+        title: "예산 제한 적용",
+        pros: [
+          {
+            text: "소유자 예산 발언 인용",
+            evidence: [{ kind: "conversation_ref", quote: "월 5만원을 넘으면 안 돼요" }],
+          },
+        ],
+        cons: [
+          {
+            text: "위조된 예산 상한 인용",
+            evidence: [{ kind: "conversation_ref", quote: "월 50만원까지 써도 돼요" }],
+          },
+        ],
+      },
+      { id: "opt-keep", title: "기존 유지", subtitle: "변경 없음" },
+    ],
+  },
+};
+
+const ROOM_CONV_REF_PROPOSAL = {
+  reason: "예산 반영 제안",
+  prompt: "옵션을 고르세요",
+  options: [
+    {
+      optionId: "opt-1",
+      actionKind: "save_research_artifact",
+      label: "옵션 A",
+      params: { title: "예산 검토", content: "# 예산 검토" },
+      pros: [
+        {
+          text: "소유자 예산 발언 준수",
+          evidence: [{ kind: "conversation_ref", quote: "월 5만원을 넘으면 안 돼요" }],
+        },
+      ],
+    },
+    {
+      optionId: "opt-2",
+      actionKind: "dismiss",
+      label: "옵션 B",
+    },
+  ],
+  recommendation: {
+    optionId: "opt-1",
+    reason: "대화 인용 근거에 부합합니다",
+    evidence: [{ kind: "conversation_ref", quote: "월 5만원을 넘으면 안 돼요" }],
+  },
+};
+
 const REPLY_TEXT = `두 안 중 하나를 골라 주세요.\n\`\`\`a2ui\n${JSON.stringify(DECISION)}\n\`\`\``;
+const CONV_REF_REPLY_TEXT = `예산 제약을 확인해 선택지를 정리했습니다.\n\`\`\`a2ui\n${JSON.stringify(CONV_REF_DECISION)}\n\`\`\``;
+const ROOM_CONV_REF_REPLY_TEXT = `예산 제약을 반영해 옵션을 제안합니다.\n<action_proposal>${JSON.stringify(ROOM_CONV_REF_PROPOSAL)}</action_proposal>\n<room_control action="complete"/>`;
 
 function writeDecisionProviderBin(base: string): string {
   const scriptPath = join(base, "decision-card-provider.mjs");
@@ -47,7 +104,24 @@ const stdinText = (() => {
   }
 })();
 const input = args.join(" ") + "\\n" + stdinText;
-const text = input.includes("안 A") ? "ACK_PICKED" : ${JSON.stringify(REPLY_TEXT)};
+let text;
+if (input.includes("skeptical refuter stance")) {
+  const match = input.match(/conv:verified:[^\\s"\\\\]+/);
+  const convRef = match ? match[0] : "";
+  text = "<triangulation_vote>" + JSON.stringify({
+    optionId: "opt-2",
+    reason: "2차 의견으로 옵션 B를 제안합니다",
+    evidenceRefs: convRef ? [convRef] : [],
+  }) + "</triangulation_vote>";
+} else if (input.includes("ROOM_CONV_REF_TRI_MARKER")) {
+  text = ${JSON.stringify(ROOM_CONV_REF_REPLY_TEXT)};
+} else if (input.includes("안 A")) {
+  text = "ACK_PICKED";
+} else if (input.includes("이번 분기 예산은 월 5만원을 넘으면 안 돼요")) {
+  text = ${JSON.stringify(CONV_REF_REPLY_TEXT)};
+} else {
+  text = ${JSON.stringify(REPLY_TEXT)};
+}
 if (args.includes("exec")) {
   process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: "e2e-dc-thread" }) + "\\n");
   process.stdout.write(JSON.stringify({ type: "item.completed", item: { id: "m1", type: "agent_message", text } }) + "\\n");
@@ -63,6 +137,15 @@ if (args.includes("exec")) {
     .join(" ");
   writeFileSync(wrapperPath, `#!/bin/sh\nexec ${escaped} "$@"\n`, { mode: 0o755 });
   return wrapperPath;
+}
+
+function makeApi(page: Page) {
+  const headers = { authorization: `Bearer ${server.token}` };
+  return async <T>(method: string, path: string, data?: unknown): Promise<T> => {
+    const res = await page.request.fetch(`${server.url}/api${path}`, { method, headers, data });
+    expect(res.ok(), `${method} ${path}: ${res.status()} ${await res.text()}`).toBe(true);
+    return (await res.json()) as T;
+  };
 }
 
 test.describe("session decision card on a real server", () => {
@@ -86,12 +169,7 @@ test.describe("session decision card on a real server", () => {
   }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
-    const headers = { authorization: `Bearer ${server.token}` };
-    const api = async <T>(method: string, path: string, data?: unknown): Promise<T> => {
-      const res = await page.request.fetch(`${server.url}/api${path}`, { method, headers, data });
-      expect(res.ok(), `${method} ${path}: ${res.status()} ${await res.text()}`).toBe(true);
-      return (await res.json()) as T;
-    };
+    const api = makeApi(page);
 
     await page.goto(server.launchUrl);
     await api("POST", "/setup/complete", {});
@@ -129,6 +207,182 @@ test.describe("session decision card on a real server", () => {
 
     await expect(page.getByText("ACK_PICKED")).toBeVisible({ timeout: 30_000 });
     await expect(card.getByRole("button", { name: /안 A/ })).toBeDisabled();
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("session conversation_ref populates host messageId, rejects forged quotes, and renders quote chips and suffix", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const api = makeApi(page);
+
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    const { project } = await api<{ project: { id: string } }>("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const started = await api<{ status: string; sessionId: string }>("POST", "/sessions", {
+      projectId: project.id,
+      provider: "codex",
+      purpose: "Conversation ref decision card e2e",
+      input: { text: "이번 분기 예산은 월 5만원을 넘으면 안 돼요" },
+    });
+    expect(started.status).toBe("started");
+
+    await page.goto(`${server.url}/sessions/${started.sessionId}`);
+    const card = page.getByTestId("session-inline-decision");
+    await expect(card).toBeVisible({ timeout: 30_000 });
+
+    const sessionSnap = await api<{
+      items?: {
+        item?: {
+          id?: string;
+          kind?: string;
+          genuiBlocks?: {
+            block?: {
+              content?: {
+                options?: {
+                  pros?: {
+                    evidence?: { kind?: string; messageId?: string; quote?: string }[];
+                  }[];
+                }[];
+                unverified?: { text?: string; origin?: string; code?: string }[];
+              };
+            };
+          }[];
+        };
+      }[];
+    }>("GET", `/sessions/${started.sessionId}`);
+    const items = (sessionSnap.items ?? []).map((entry) => entry.item);
+    const userItem = items.find((item) => item?.kind === "user_message");
+    expect(userItem?.id).toBeTruthy();
+    const assistantItem = items.find((item) => item?.kind === "assistant_message");
+    const blockContent = assistantItem?.genuiBlocks?.[0]?.block?.content;
+    const validEvidence = blockContent?.options?.[0]?.pros?.[0]?.evidence?.[0];
+    expect(validEvidence?.kind).toBe("conversation_ref");
+    expect(validEvidence?.quote).toBe("월 5만원을 넘으면 안 돼요");
+    expect(validEvidence?.messageId).toBe(userItem?.id);
+    expect(
+      blockContent?.unverified?.some(
+        (entry) => entry.code === "quote_not_found" && entry.origin === "host",
+      ),
+    ).toBe(true);
+
+    await expect(card.getByText("대화", { exact: true })).toBeVisible();
+    await expect(card.getByText("“월 5만원을 넘으면 안 돼요”")).toBeVisible();
+    await expect(card).toContainText("에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인");
+
+    const unverified = card.locator('[data-slot="decision-unverified"]');
+    await expect(unverified).toContainText("[미확인]");
+    await expect(unverified).toContainText("위조된 예산 상한 인용");
+    await expect(unverified).toContainText("(대화에 없음)");
+    const cardText = (await card.textContent()) ?? "";
+    expect(cardText).not.toContain(userItem?.id ?? "");
+    expect(cardText).not.toContain("월 50만원까지 써도 돼요");
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("room decision card triangulation renders conv: vote refs as 대화 인용 without exposing raw conv: strings", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const api = makeApi(page);
+
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+
+    const accountRes = await api<{ account: { id: string } }>("POST", "/provider-accounts", {
+      id: "acc-convref-tri-claude",
+      providerKind: "claude",
+      label: "Claude ConvRef Tri E2E",
+      authMode: "subscription_cli",
+      profileIsolation: "isolated_dir",
+      profileDir: "profiles/acc-convref-tri-claude",
+      enabled: true,
+    });
+    const accountId = accountRes.account.id;
+
+    const botRes = await api<{ bot: { botId: string } }>("POST", "/bots", {
+      displayName: "ConvRef Tri Bot",
+      slug: "convref-tri-bot",
+      role: "architect",
+      agentHarness: "claude",
+      accountId,
+    });
+    const botId = botRes.bot.botId;
+    expect(botId).toBeTruthy();
+
+    const roomRes = await api<{ roomId: string }>("POST", "/bots/rooms", {
+      name: "대화 인용 교차 확인 룸",
+      mode: "coordinator",
+      coordinatorBotId: botId,
+      memberBotIds: [botId],
+    });
+    const roomId = roomRes.roomId;
+    expect(roomId).toBeTruthy();
+
+    await api("POST", `/bots/rooms/${encodeURIComponent(roomId)}/messages`, {
+      content: "ROOM_CONV_REF_TRI_MARKER 이번 분기 예산은 월 5만원을 넘으면 안 돼요",
+    });
+
+    let cardId = "";
+    await expect
+      .poll(
+        async () => {
+          const roomSnap = await api<{
+            ownerCards?: { cardId: string }[];
+          }>("GET", `/bots/rooms/${encodeURIComponent(roomId)}`);
+          const card = roomSnap.ownerCards?.[0];
+          if (!card?.cardId) return "";
+          cardId = card.cardId;
+          return cardId;
+        },
+        { timeout: 30_000 },
+      )
+      .not.toBe("");
+
+    const triRes = await api<{
+      triangulation?: {
+        outcome?: string;
+        votes?: { source?: string; evidenceRefs?: string[] }[];
+      };
+    }>(
+      "POST",
+      `/bots/rooms/${encodeURIComponent(roomId)}/cards/${encodeURIComponent(cardId)}/triangulate`,
+      {},
+    );
+    expect(triRes.triangulation?.outcome).toBe("split");
+    expect(triRes.triangulation?.votes?.length).toBe(2);
+    const rawConvIds: string[] = [];
+    for (const vote of triRes.triangulation?.votes ?? []) {
+      const convRefs = (vote.evidenceRefs ?? []).filter((ref) => ref.startsWith("conv:verified:"));
+      expect(convRefs.length).toBeGreaterThan(0);
+      for (const ref of convRefs) {
+        const msgId = ref.slice("conv:verified:".length);
+        expect(msgId).toBeTruthy();
+        rawConvIds.push(msgId);
+      }
+    }
+
+    await page.goto(`${server.url}/bots?room=${encodeURIComponent(roomId)}`);
+    const cardEv = page.getByTestId(`room-owner-card-evidence-${cardId}`);
+    await expect(cardEv).toBeVisible({ timeout: 30_000 });
+    await expect(cardEv).toContainText("에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인");
+
+    const tri = cardEv.locator('[data-slot="decision-triangulation"]');
+    await expect(tri).toBeVisible();
+    await expect(tri).toContainText("갈림");
+    await expect(tri.getByText("대화 인용", { exact: true })).toHaveCount(2);
+    const triText = (await tri.textContent()) ?? "";
+    expect(triText).not.toContain("conv:");
+    const cardText = (await cardEv.textContent()) ?? "";
+    expect(cardText).not.toContain("conv:");
+    for (const msgId of rawConvIds) {
+      expect(triText).not.toContain(msgId);
+      expect(cardText).not.toContain(msgId);
+    }
     expect(pageErrors).toEqual([]);
   });
 });
