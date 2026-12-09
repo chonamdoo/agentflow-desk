@@ -133,6 +133,7 @@ import com.agentflow.mobile.core.network.dto.RoomMessagesPageResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.dto.SessionItemDto
+import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
 import com.agentflow.mobile.core.network.dto.UsageReportDto
 import com.agentflow.mobile.core.network.dto.WorkflowHandoffDto
 import com.agentflow.mobile.core.network.dto.WorkflowRunDto
@@ -155,6 +156,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonPrimitive
 
 object DeskMappers {
+    private const val SESSION_BLOCK_SOURCE = "어시스턴트"
     fun mapBot(dto: BotDto, fallbackExecutionMode: String? = null): BotSummary {
         val cardState = if (dto.state.equals("active", ignoreCase = true)) CardState.IDLE else mapCardState(dto.state)
         val seed = dto.avatarSeed ?: dto.botId
@@ -1099,11 +1101,14 @@ object DeskMappers {
                     text = text,
                     attachmentsElement = obj["attachments"] ?: outputObj?.get("attachments"),
                 ) ?: return null
+                val coreBlocks = GenUiActivityMapper.evaluateCoreBlocks(SESSION_BLOCK_SOURCE, id, obj, createdAtEpochMs)
                 ProjectSessionMessage(
                     messageId = id,
                     role = BotChatRole.ASSISTANT,
                     content = content,
                     createdAtEpochMs = createdAtEpochMs,
+                    genuiBlocks = coreBlocks.map { it.result }.toImmutableList(),
+                    renderedFenceIndices = coreBlocks.map { it.fenceIndex }.toImmutableList(),
                 )
             }
             "error" -> {

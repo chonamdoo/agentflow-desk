@@ -90,7 +90,7 @@ class GenUiActivityMapperDecisionCardTest {
         assertEquals("Direct Nested", directNestedAllowed.payload.options.single().title)
         assertNull(directNestedAllowed.payload.triangulation)
 
-        val emptyOuterOpts = """{"componentType":"choice_list","options":[],"payload":{"options":[{"id":null,"optionId":" opt-1\u202E ","title":null,"label":"안\u001B A","subtitle":null,"detail":"세부\u202E"}]}}"""
+        val emptyOuterOpts = """{"componentType":"choice_list","options":[],"payload":{"options":[{"id":" opt-1\u202E ","title":null,"label":"안\u001B A","subtitle":null,"detail":"세부\u202E","description":"무시"},{"optionId":"no-id","title":"id 없음"}]}}"""
         val fallbackAllowed = evalJson(emptyOuterOpts, "genui:empty-outer") as GenUiGateResult.Allowed
         val cleanOpt = fallbackAllowed.payload.options.single()
         assertEquals("opt-1", cleanOpt.id)

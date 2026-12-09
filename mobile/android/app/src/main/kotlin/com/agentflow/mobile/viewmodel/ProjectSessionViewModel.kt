@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
+import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.ProjectSessionDetail
@@ -45,7 +46,16 @@ data class ProjectSessionUiState(
     val turnStartedAtEpochMs: Long? = null,
     val scrollToLatestSignal: Int = 0,
     val errorMessage: String? = null,
-)
+    val submittedChoiceMessageId: String? = null,
+) {
+    val canSubmitChoice: Boolean
+        get() = !isSending &&
+            messages.lastOrNull()?.messageId != submittedChoiceMessageId &&
+            session?.isActiveTurn != true &&
+            session?.isArchived != true &&
+            liveProgressLabel.isNullOrBlank() &&
+            messages.lastOrNull()?.role == BotChatRole.ASSISTANT
+}
 
 @HiltViewModel
 class ProjectSessionViewModel internal constructor(
@@ -343,9 +353,17 @@ class ProjectSessionViewModel internal constructor(
 
     fun sendMessage() {
         val current = mutableState.value
+        send(current.inputText.trim(), current.attachments)
+    }
+
+    fun submitChoice(optionText: String) {
+        if (!mutableState.value.canSubmitChoice) return
+        send(optionText.trim(), persistentListOf(), preservesDraft = true, choiceMessageId = mutableState.value.messages.lastOrNull()?.messageId)
+    }
+
+    private fun send(sentText: String, sentAttachments: List<ChatAttachmentDraft>, preservesDraft: Boolean = false, choiceMessageId: String? = null) {
+        val current = mutableState.value
         val sentSessionId = current.sessionId
-        val sentText = current.inputText.trim()
-        val sentAttachments = current.attachments
         if (sentSessionId.isBlank() || (sentText.isEmpty() && sentAttachments.isEmpty()) || current.isSending) return
 
         val sendId = ++nextSendId
@@ -363,13 +381,14 @@ class ProjectSessionViewModel internal constructor(
                     val latest = mutableState.value
                     if (latest.sessionId == sentSessionId && activeSendId == sendId) {
                         activeSendId = null
-                        val shouldClearInput = latest.inputText.trim() == sentText
+                        val shouldClearInput = !preservesDraft && latest.inputText.trim() == sentText
                         val sentIds = sentAttachments.mapTo(mutableSetOf()) { it.id }
                         mutableState.value = latest.copy(
                             inputText = if (shouldClearInput) "" else latest.inputText,
                             attachments = latest.attachments.filterNot { it.id in sentIds }.toImmutableList(),
                             isSending = false,
                             sendingAttachmentCount = 0,
+                            submittedChoiceMessageId = choiceMessageId ?: latest.submittedChoiceMessageId,
                             turnStartedAtEpochMs = clockMs(),
                             scrollToLatestSignal = latest.scrollToLatestSignal + 1,
                             errorMessage = null,

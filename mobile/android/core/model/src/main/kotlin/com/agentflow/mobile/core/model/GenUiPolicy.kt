@@ -99,6 +99,9 @@ data class GenUiSelectOption(
     val pros: ImmutableList<DecisionEvidenceClaim> = persistentListOf(),
     val cons: ImmutableList<DecisionEvidenceClaim> = persistentListOf(),
 ) {
+    val displayName: String
+        get() = title.ifBlank { id }
+
     val claims: DecisionOptionClaims
         get() = DecisionOptionClaims(impact = impact, pros = pros, cons = cons)
 }
@@ -141,6 +144,7 @@ data class GenUiPayload(
     val unverified: ImmutableList<DecisionUnverifiedItem> = persistentListOf(),
     val unverifiedOverflow: Int = 0,
     val triangulation: DecisionTriangulation? = null,
+    val groundingSkipped: Int = 0,
 ) {
     val blockClaims: DecisionOptionClaims
         get() = DecisionOptionClaims(impact = impact, pros = pros, cons = cons)
@@ -151,6 +155,7 @@ data class GenUiPayload(
             unverified = unverified,
             unverifiedOverflow = unverifiedOverflow,
             triangulation = triangulation,
+            groundingSkipped = groundingSkipped,
         )
 
     val hasDecisionEvidence: Boolean
