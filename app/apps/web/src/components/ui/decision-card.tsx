@@ -184,7 +184,7 @@ const isHidden = (c: number) =>
   c === 0xfeff ||
   (c >= 0xe0000 && c <= 0xe007f);
 const hasHidden = (raw: string) => Array.from(raw).some((ch) => isHidden(ch.codePointAt(0) ?? 0));
-const cleanText = (raw: string | undefined, keepNl = false) =>
+export const cleanText = (raw: string | undefined, keepNl = false) =>
   typeof raw !== "string"
     ? ""
     : Array.from(raw)

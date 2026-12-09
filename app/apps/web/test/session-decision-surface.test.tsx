@@ -186,6 +186,22 @@ describe("session inline decision surface from core genuiBlocks", () => {
     await waitFor(() => expect(sendMessage).toHaveBeenCalledWith("s-1", { text: shown }, "send"));
   });
 
+  it("falls back to the cleaned id for the displayed and submitted name", async () => {
+    const block = {
+      kind: "choice_list",
+      title: "순서",
+      content: { options: [{ id: "\u202Etxt.exe" }] },
+    };
+    const { sendMessage, surface } = mount(wire({ block, a2ui: null }));
+    const option = within(surface).getByRole("button", { name: "txt.exe" });
+    expect(option.textContent).toBe("txt.exe");
+    fireEvent.click(option);
+    fireEvent.click(confirmOf(surface));
+    await waitFor(() =>
+      expect(sendMessage).toHaveBeenCalledWith("s-1", { text: "txt.exe" }, "send"),
+    );
+  });
+
   it("shows skipped evidence checks on a session form", () => {
     const block = {
       kind: "form",

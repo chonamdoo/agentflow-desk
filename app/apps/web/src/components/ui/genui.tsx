@@ -18,6 +18,7 @@ import { BotCharacter } from "@/components/ui/bot-character";
 import { Button } from "@/components/ui/button";
 import {
   type CardEvidence,
+  cleanText,
   DecisionCardHeader,
   DecisionGroundingSkipped,
   DecisionOptionClaimsSection,
@@ -888,7 +889,7 @@ function GenUiChoiceListRenderer({
     block.decisionEvidence,
   );
   const optionLabelsById = new Map(
-    items.map((item) => [item.id, item.label ?? item.title ?? item.id]),
+    items.map((item) => [item.id, item.label || item.title || cleanText(item.id)]),
   );
   const hasDecisionData =
     claimsByItemIndex.some((claims) => !isOptionClaimsEmpty(claims)) ||
@@ -913,7 +914,7 @@ function GenUiChoiceListRenderer({
       />
       {items.map((item, idx) => {
         const active = selectedId === item.id;
-        const primaryLabel = item.label ?? item.title ?? item.id;
+        const primaryLabel = item.label || item.title || cleanText(item.id);
         const detailText = item.detail ?? item.subtitle;
         const itemClaims = claimsByItemIndex[idx] ?? EMPTY_OPTION_CLAIMS;
         const hasItemClaims = !isOptionClaimsEmpty(itemClaims);
