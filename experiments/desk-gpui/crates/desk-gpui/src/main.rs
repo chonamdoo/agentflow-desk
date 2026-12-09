@@ -12127,7 +12127,7 @@ fn bot_mention_candidate(bot: &BotListItemView) -> BotMentionCandidate {
     }
 }
 
-fn bot_chat_msg_to_view(msg: BotChatMessage) -> BotChatMessageView {
+pub(crate) fn bot_chat_msg_to_view(msg: BotChatMessage) -> BotChatMessageView {
     let created_label = msg.created_at.as_ref().and_then(|v| {
         if let Some(s) = v.as_str() {
             return crate::backend::format_iso_hhmm(s);
