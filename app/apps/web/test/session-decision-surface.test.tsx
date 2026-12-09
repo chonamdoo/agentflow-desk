@@ -8,6 +8,7 @@ import {
   renderableDecisionEntries,
   stripRenderedA2UiFences,
 } from "@/components/thread/session-decision-surface";
+import { hasChoiceOptions } from "@/components/ui/core-choice-surface";
 import { createMockClient } from "@/lib/api/mock";
 import { renderWithClient } from "./utils";
 
@@ -160,6 +161,29 @@ describe("session inline decision surface from core genuiBlocks", () => {
     const pressed = Array.from(surface.querySelectorAll("button[aria-pressed]"));
     expect(pressed.map((button) => button.getAttribute("aria-pressed"))).toEqual(["false"]);
     expect(surface.textContent).not.toContain("이름 없음");
+  });
+
+  it("does not offer a choice surface when every option lacks an id", () => {
+    expect(
+      hasChoiceOptions({ kind: "choice_list", content: { options: [{ id: "  " }, {}] } }),
+    ).toBe(false);
+    expect(
+      hasChoiceOptions({ kind: "choice_list", content: { options: [{ id: "" }, { id: "b" }] } }),
+    ).toBe(true);
+  });
+
+  it("sends exactly the text it displays for an id-only option stored with the canonical id as title", async () => {
+    const block = {
+      kind: "choice_list",
+      title: "순서",
+      content: { options: [{ id: "only-id", title: "only-id" }] },
+    };
+    const { sendMessage, surface } = mount(wire({ block, a2ui: null }));
+    const option = within(surface).getByRole("button", { name: "only-id" });
+    const shown = option.textContent ?? "";
+    fireEvent.click(option);
+    fireEvent.click(confirmOf(surface));
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledWith("s-1", { text: shown }, "send"));
   });
 
   it("shows skipped evidence checks on a session form", () => {
