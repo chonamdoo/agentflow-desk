@@ -1,15 +1,11 @@
 use std::collections::BTreeSet;
 
-use af_desk_db::project_brief_read::{
-    ProjectQaReadAccess, resolve_bot_project_readable_ids,
-};
+use af_desk_db::project_brief_read::{ProjectQaReadAccess, resolve_bot_project_readable_ids};
 use af_desk_db::qa_summary_read::{
     ScopedQaQueryStats, parse_project_scope, resolve_bot_capability_readable_project_ids,
 };
 use af_desk_db::{DbError, DeskDb};
-use af_skill_bundle::qa_summary::{
-    QaAttemptState, QaOverallVerdict, QaPlatform, QaVerdict,
-};
+use af_skill_bundle::qa_summary::{QaAttemptState, QaOverallVerdict, QaPlatform, QaVerdict};
 use rusqlite::params;
 use serde_json::json;
 
@@ -214,7 +210,10 @@ fn fixed_fixture_android_pass_ios_cancelled_never_passes_all_required() {
         .expect("all pass outcome");
     let all_pass_brief = all_pass.brief.expect("all pass brief");
     assert!(all_pass_brief.qa_all_required_pass);
-    assert_eq!(all_pass_brief.summary.overall.verdict, QaOverallVerdict::Pass);
+    assert_eq!(
+        all_pass_brief.summary.overall.verdict,
+        QaOverallVerdict::Pass
+    );
     assert!(!all_pass_brief.summary.is_af_run_done);
 }
 
@@ -344,12 +343,8 @@ fn cross_project_p2_denied_for_project_and_inbox_reads() {
         .expect("allowed");
     assert_eq!(clamped_max.len(), 20);
 
-    db.upsert_bot_capability(
-        "bot-pm",
-        "project.read",
-        &json!({ "allRegistered": true }),
-    )
-    .expect("grant allRegistered");
+    db.upsert_bot_capability("bot-pm", "project.read", &json!({ "allRegistered": true }))
+        .expect("grant allRegistered");
     assert!(
         db.check_bot_project_readable("bot-pm", "proj-archived")
             .expect("archived check")
@@ -616,7 +611,11 @@ fn list_sealed_af_run_receipts_distinguishes_sealed_from_unsealed_and_handles_mi
     assert_eq!(r1.af_run_id, "af-run-sealed-1");
     assert_eq!(r1.sealed_sha256, sealed_sha_1);
     assert_eq!(r1.artifact_sha256.as_deref(), Some(artifact_sha_1.as_str()));
-    assert!(r1.sealed_at.as_deref().is_some_and(|ts| ts.contains("2026-11-26")));
+    assert!(
+        r1.sealed_at
+            .as_deref()
+            .is_some_and(|ts| ts.contains("2026-11-26"))
+    );
 
     let r2 = receipts
         .get("af-run-sealed-json")
