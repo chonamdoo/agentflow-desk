@@ -133,6 +133,7 @@ import com.agentflow.mobile.core.network.dto.RoomMessagesPageResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.dto.SessionItemDto
+import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
 import com.agentflow.mobile.core.network.dto.UsageReportDto
 import com.agentflow.mobile.core.network.dto.WorkflowHandoffDto
 import com.agentflow.mobile.core.network.dto.WorkflowRunDto
@@ -155,6 +156,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonPrimitive
 
 object DeskMappers {
+    private const val SESSION_BLOCK_SOURCE = "어시스턴트"
     fun mapBot(dto: BotDto, fallbackExecutionMode: String? = null): BotSummary {
         val cardState = if (dto.state.equals("active", ignoreCase = true)) CardState.IDLE else mapCardState(dto.state)
         val seed = dto.avatarSeed ?: dto.botId
@@ -1064,6 +1066,14 @@ object DeskMappers {
         }
     }
 
+    private fun renderedFenceIndices(item: JsonObject): ImmutableList<Int> =
+        (item["genuiBlocks"] as? JsonArray).orEmpty()
+            .mapNotNull { entry ->
+                val entryObj = entry as? JsonObject ?: return@mapNotNull null
+                if (entryObj["block"] !is JsonObject) null else entryObj["fenceIndex"].primitiveContentOrNull()?.toIntOrNull()
+            }
+            .toImmutableList()
+
     private fun mapSessionItem(entry: SessionItemDto): ProjectSessionMessage? {
         val obj = entry.item as? JsonObject ?: return null
         val kind = obj["kind"].primitiveContentOrNull()?.trim()?.lowercase().orEmpty()
@@ -1104,6 +1114,8 @@ object DeskMappers {
                     role = BotChatRole.ASSISTANT,
                     content = content,
                     createdAtEpochMs = createdAtEpochMs,
+                    genuiBlocks = GenUiActivityMapper.evaluateCoreBlocks(SESSION_BLOCK_SOURCE, id, obj, createdAtEpochMs).toImmutableList(),
+                    renderedFenceIndices = renderedFenceIndices(obj),
                 )
             }
             "error" -> {

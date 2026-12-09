@@ -43,12 +43,17 @@ object GenUiActivityMapper {
         activities
             .filter { it.activityType.equals(ACTIVITY_TYPE, ignoreCase = true) }
             .sortedBy { it.updatedAt }
-            .flatMap { expandCoreBlocks(it) }
+            .flatMap { expandCoreBlocks(it).ifEmpty { listOf(it) } }
             .mapNotNull { toRequest(botDisplayName, it) }
             .map(GenUiPolicyGate::evaluate)
 
-    private fun expandCoreBlocks(activity: AgUiActivity): List<AgUiActivity> {
-        val coreBlocks = (activity.content["genuiBlocks"] as? JsonArray)
+    fun evaluateCoreBlocks(botDisplayName: String, itemId: String, item: JsonObject, updatedAt: Long): List<GenUiGateResult> =
+        expandCoreBlocks(AgUiActivity("$MESSAGE_ID_PREFIX$itemId", ACTIVITY_TYPE, item, updatedAt))
+            .mapNotNull { toRequest(botDisplayName, it) }
+            .map(GenUiPolicyGate::evaluate)
+
+    private fun expandCoreBlocks(activity: AgUiActivity): List<AgUiActivity> =
+        (activity.content["genuiBlocks"] as? JsonArray)
             ?.mapNotNull { entry ->
                 val entryObj = entry as? JsonObject ?: return@mapNotNull null
                 val block = entryObj["block"] as? JsonObject ?: return@mapNotNull null
@@ -59,8 +64,6 @@ object GenUiActivityMapper {
                 AgUiActivity("$MESSAGE_ID_PREFIX$blockId", activity.activityType, content, activity.updatedAt)
             }
             .orEmpty()
-        return coreBlocks.ifEmpty { listOf(activity) }
-    }
 
     private fun toRequest(botDisplayName: String, activity: AgUiActivity): GenUiRequest? {
         val content: JsonObject = activity.content

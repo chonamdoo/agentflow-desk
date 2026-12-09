@@ -864,7 +864,24 @@ data class ProjectSessionMessage(
     val content: String,
     val createdAtEpochMs: Long = 0L,
     val isError: Boolean = false,
-)
+    val genuiBlocks: ImmutableList<GenUiGateResult> = persistentListOf(),
+    val renderedFenceIndices: ImmutableList<Int> = persistentListOf(),
+) {
+    val displayContent: String
+        get() = InlineA2UiFences.strip(content, renderedFenceIndices)
+}
+
+object InlineA2UiFences {
+    private val fence = Regex("```a2ui[ \\t]*\\r?\\n[\\s\\S]*?```")
+
+    fun strip(text: String, indices: List<Int>): String {
+        if (indices.isEmpty()) return text
+        var index = -1
+        return fence.replace(text) { match -> if (++index in indices) "" else match.value }
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
+    }
+}
 
 @Immutable
 data class ProjectSessionDetail(

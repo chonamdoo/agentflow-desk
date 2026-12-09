@@ -343,9 +343,16 @@ class ProjectSessionViewModel internal constructor(
 
     fun sendMessage() {
         val current = mutableState.value
+        send(current.inputText.trim(), current.attachments)
+    }
+
+    fun submitChoice(optionText: String) {
+        send(optionText.trim(), persistentListOf())
+    }
+
+    private fun send(sentText: String, sentAttachments: List<ChatAttachmentDraft>) {
+        val current = mutableState.value
         val sentSessionId = current.sessionId
-        val sentText = current.inputText.trim()
-        val sentAttachments = current.attachments
         if (sentSessionId.isBlank() || (sentText.isEmpty() && sentAttachments.isEmpty()) || current.isSending) return
 
         val sendId = ++nextSendId
