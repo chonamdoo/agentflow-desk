@@ -12,7 +12,7 @@ pub const AGY_PM_SANDBOX_UNAVAILABLE_CODE: &str = "agy_pm_sandbox_unavailable";
 
 pub const MACOS_SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
 
-pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs, its export in server-rs/crates/af-desk-server/src/providers/mod.rs, its host-context wiring in server-rs/crates/af-desk-server/src/routes_batch3/mod.rs, server-rs/crates/af-desk-server/src/server.rs, and server-rs/crates/af-desk-server/src/providers/drivers.rs, its spawn wrapping in server-rs/crates/af-desk-server/src/agy_acp.rs (restoring the fail-closed CAPABILITY_UNAVAILABLE_CODE reject), its probe in server-rs/crates/af-desk-server/src/capability/misc.rs, server-rs/crates/af-desk-server/tests/agy_pm_sandbox_e2e.rs, and its CI entry in tools/check-adr-ci.sh and tools/test-check-adr-ci-ssot.sh when upstream agy CLI ships a native read-only permission lock that enforces filesystem and network isolation without an OS Seatbelt wrapper.";
+pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs, its export in server-rs/crates/af-desk-server/src/providers/mod.rs, its host-context wiring in server-rs/crates/af-desk-server/src/routes_batch3/mod.rs, server-rs/crates/af-desk-server/src/routes_batch3/sessions_inbox_orch.rs, server-rs/crates/af-desk-server/src/server.rs, and server-rs/crates/af-desk-server/src/providers/drivers.rs, agy_routing::RoutingMcpServer::port in server-rs/crates/af-desk-server/src/agy_routing.rs, its spawn wrapping in server-rs/crates/af-desk-server/src/agy_acp.rs (restoring the fail-closed CAPABILITY_UNAVAILABLE_CODE reject), its probe in server-rs/crates/af-desk-server/src/capability/misc.rs, server-rs/crates/af-desk-server/tests/agy_pm_sandbox_e2e.rs, and its CI entry in tools/check-adr-ci.sh and tools/test-check-adr-ci-ssot.sh when upstream agy CLI ships a native read-only permission lock that enforces filesystem and network isolation without an OS Seatbelt wrapper.";
 
 const MACOS_SYSTEM_ROOT_SYMLINKS: &[&str] = &["/tmp", "/var", "/etc"];
 
@@ -117,6 +117,13 @@ pub struct DefaultAgyReadPolicy {
 pub struct AgyPmSandboxSession {
     _profile_guard: SandboxProfileGuard,
     _leader_tmp_guard: Option<SandboxLeaderTmpGuard>,
+    allowed_loopback_ports: Vec<u16>,
+}
+
+impl AgyPmSandboxSession {
+    pub fn allows_loopback_port(&self, port: u16) -> bool {
+        port != 0 && self.allowed_loopback_ports.contains(&port)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -447,6 +454,42 @@ fn normalize_lexical_absolute(
     Ok(normalized)
 }
 
+fn canonicalize_with_dangling_tail(
+    path: &Path,
+    field: &'static str,
+) -> Result<PathBuf, AgyPmSandboxError> {
+    let mut tail_rev: Vec<OsString> = Vec::new();
+    let mut cursor = path.to_path_buf();
+    loop {
+        match fs::canonicalize(&cursor) {
+            Ok(canon_base) => {
+                let mut combined = canon_base;
+                for part in tail_rev.into_iter().rev() {
+                    combined.push(part);
+                }
+                return Ok(combined);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let (Some(name), Some(parent)) = (cursor.file_name(), cursor.parent()) {
+                    tail_rev.push(name.to_os_string());
+                    cursor = parent.to_path_buf();
+                } else {
+                    return Err(AgyPmSandboxError::InvalidPath {
+                        field,
+                        detail: format!("path failed canonicalization ({}): {err}", path.display()),
+                    });
+                }
+            }
+            Err(err) => {
+                return Err(AgyPmSandboxError::InvalidPath {
+                    field,
+                    detail: format!("path failed canonicalization ({}): {err}", path.display()),
+                });
+            }
+        }
+    }
+}
+
 fn resolve_checked_path(
     normalized: &Path,
     field: &'static str,
@@ -514,36 +557,32 @@ fn resolve_checked_path(
     }
 
     let resolved = if hit_missing {
-        let canon_base =
-            fs::canonicalize(&existing_prefix).map_err(|err| AgyPmSandboxError::InvalidPath {
-                field,
-                detail: format!(
-                    "ancestor failed canonicalization ({}): {err}",
-                    existing_prefix.display()
-                ),
-            })?;
-        let mut combined = canon_base;
-        for part in missing_tail {
-            combined.push(part);
+        match fs::canonicalize(&existing_prefix) {
+            Ok(canon_base) => {
+                let mut combined = canon_base;
+                for part in missing_tail {
+                    combined.push(part);
+                }
+                combined
+            }
+            Err(err) if !reject_symlinks && err.kind() == std::io::ErrorKind::NotFound => {
+                canonicalize_with_dangling_tail(normalized, field)?
+            }
+            Err(err) => {
+                return Err(AgyPmSandboxError::InvalidPath {
+                    field,
+                    detail: format!(
+                        "ancestor failed canonicalization ({}): {err}",
+                        existing_prefix.display()
+                    ),
+                });
+            }
         }
-        combined
     } else {
         match fs::canonicalize(normalized) {
             Ok(canon) => canon,
             Err(err) if !reject_symlinks && err.kind() == std::io::ErrorKind::NotFound => {
-                if let (Some(parent), Some(name)) = (normalized.parent(), normalized.file_name()) {
-                    let canon_parent =
-                        fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-                    canon_parent.join(name)
-                } else {
-                    return Err(AgyPmSandboxError::InvalidPath {
-                        field,
-                        detail: format!(
-                            "path failed canonicalization ({}): {err}",
-                            normalized.display()
-                        ),
-                    });
-                }
+                canonicalize_with_dangling_tail(normalized, field)?
             }
             Err(err) => {
                 return Err(AgyPmSandboxError::InvalidPath {
@@ -735,7 +774,7 @@ fn build_seatbelt_profile_with_leader(
         validate_leader_tmp_dir(&config.leader_tmp_dir, config.workspace_root.as_deref())?;
     let mut denied_paths = Vec::with_capacity(config.denied_read_paths.len());
     for raw_path in &config.denied_read_paths {
-        let resolved = validate_denied_read_path(raw_path, true)?;
+        let resolved = validate_denied_read_path(raw_path, false)?;
         push_unique_path(&mut denied_paths, resolved);
     }
     let mut allowed_paths = Vec::with_capacity(config.allowed_read_subpaths.len());
@@ -851,6 +890,9 @@ fn build_seatbelt_profile_with_leader(
         } => {
             emit_allowed_loopback_ports(&mut out, allowed_loopback_ports, &denied_ports);
             out.push_str("(allow network-outbound (remote tcp \"*:443\"))\n");
+            if !allowed_loopback_ports.contains(&443) || denied_ports.contains(&443) {
+                out.push_str("(deny network-outbound (remote ip \"localhost:443\"))\n");
+            }
             out.push_str("(allow network-outbound (remote udp \"*:53\"))\n");
             out.push_str(
                 "(allow network-outbound (remote unix-socket (path-literal \"/var/run/mDNSResponder\")))\n",
@@ -1058,6 +1100,113 @@ fn collect_attachment_parent_dirs(attachments: &[PathBuf]) -> Vec<PathBuf> {
     dirs
 }
 
+fn collapse_lexical_dots(abs_path: &Path) -> PathBuf {
+    let mut collapsed = PathBuf::new();
+    for component in abs_path.components() {
+        match component {
+            Component::Prefix(p) => collapsed.push(p.as_os_str()),
+            Component::RootDir => collapsed.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if collapsed.parent().is_some() {
+                    collapsed.pop();
+                }
+            }
+            Component::Normal(part) => collapsed.push(part),
+        }
+    }
+    collapsed
+}
+
+fn collect_symlink_chain_targets(
+    raw_path: &Path,
+    max_hops: usize,
+) -> Result<Vec<PathBuf>, AgyPmSandboxError> {
+    let abs = absolute_path(raw_path);
+    let mut current = normalize_lexical_absolute(&abs, "denied_read_paths")?;
+    let mut targets: Vec<PathBuf> = Vec::new();
+    for _ in 0..max_hops {
+        let mut prefix = PathBuf::new();
+        let mut components = current.components();
+        let mut next_hop: Option<PathBuf> = None;
+        while let Some(component) = components.next() {
+            match component {
+                Component::Prefix(p) => prefix.push(p.as_os_str()),
+                Component::RootDir => prefix.push(Component::RootDir.as_os_str()),
+                Component::CurDir | Component::ParentDir => continue,
+                Component::Normal(part) => {
+                    prefix.push(part);
+                    if is_macos_system_root_symlink(&prefix) {
+                        continue;
+                    }
+                    match fs::symlink_metadata(&prefix) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            let link_target = fs::read_link(&prefix).map_err(|err| {
+                                AgyPmSandboxError::InvalidPath {
+                                    field: "denied_read_paths",
+                                    detail: format!(
+                                        "failed to inspect symlink ({}): {err}",
+                                        prefix.display()
+                                    ),
+                                }
+                            })?;
+                            let mut combined = if link_target.is_absolute() {
+                                link_target
+                            } else {
+                                prefix
+                                    .parent()
+                                    .map(|parent| parent.join(&link_target))
+                                    .unwrap_or(link_target)
+                            };
+                            for rest in components {
+                                match rest {
+                                    Component::Normal(seg) => combined.push(seg),
+                                    Component::ParentDir => combined.push(".."),
+                                    Component::CurDir
+                                    | Component::Prefix(_)
+                                    | Component::RootDir => {}
+                                }
+                            }
+                            let collapsed = collapse_lexical_dots(&absolute_path(&combined));
+                            let normalized =
+                                normalize_lexical_absolute(&collapsed, "denied_read_paths")?;
+                            next_hop = Some(normalized);
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        let Some(hop) = next_hop else {
+            break;
+        };
+        if targets.iter().any(|existing| path_eq_ci(existing, &hop)) {
+            break;
+        }
+        push_unique_path(&mut targets, hop.clone());
+        current = hop;
+    }
+    Ok(targets)
+}
+
+fn push_denied_path_with_symlink_targets(
+    out: &mut Vec<PathBuf>,
+    raw_path: &Path,
+) -> Result<(), AgyPmSandboxError> {
+    let primary = validate_denied_read_path(raw_path, false)?;
+    push_unique_path(out, primary);
+    for target in collect_symlink_chain_targets(raw_path, 8)? {
+        if target.parent().is_none() {
+            continue;
+        }
+        let resolved = validate_denied_read_path(&target, false)?;
+        push_unique_path(out, resolved);
+    }
+    Ok(())
+}
+
 pub fn collect_default_read_policy_for(
     cwd: &Path,
     turn_inputs: Option<&AgyPmSandboxTurnInputs>,
@@ -1142,12 +1291,13 @@ pub fn collect_default_read_policy_for(
     let allow_keychain_auth = !force_file_token_storage;
     for home in &home_dirs {
         for subpath in HOME_SENSITIVE_CREDENTIAL_SUBPATHS {
-            let resolved = validate_denied_read_path(&home.join(subpath), false)?;
-            push_unique_path(&mut denied_read_paths, resolved);
+            push_denied_path_with_symlink_targets(&mut denied_read_paths, &home.join(subpath))?;
         }
         if !allow_keychain_auth {
-            let keychains = validate_denied_read_path(&home.join("Library/Keychains"), false)?;
-            push_unique_path(&mut denied_read_paths, keychains);
+            push_denied_path_with_symlink_targets(
+                &mut denied_read_paths,
+                &home.join("Library/Keychains"),
+            )?;
         }
     }
 
@@ -1273,6 +1423,26 @@ fn collect_default_read_policy(
     )
 }
 
+fn effective_allowed_loopback_ports(config: &AgyPmSandboxConfig) -> Vec<u16> {
+    let raw = match &config.network_policy {
+        AgyPmNetworkPolicy::StrictLoopbackOnly {
+            allowed_loopback_ports,
+        }
+        | AgyPmNetworkPolicy::AgyModelApiAndLoopback {
+            allowed_loopback_ports,
+            ..
+        } => allowed_loopback_ports.as_slice(),
+    };
+    let mut effective: Vec<u16> = raw
+        .iter()
+        .copied()
+        .filter(|port| *port != 0 && !config.denied_loopback_ports.contains(port))
+        .collect();
+    effective.sort_unstable();
+    effective.dedup();
+    effective
+}
+
 pub fn prepare_agy_pm_sandbox_command(
     command: Command,
     cwd: &Path,
@@ -1285,6 +1455,7 @@ pub fn prepare_agy_pm_sandbox_command(
     require_sandbox_support(support)?;
 
     if let Some(config) = explicit_config {
+        let allowed_loopback_ports = effective_allowed_loopback_ports(config);
         let (wrapped, profile_guard) =
             wrap_tokio_command_with_options(command, config, support, clear_inherited_env)?;
         return Ok((
@@ -1292,6 +1463,7 @@ pub fn prepare_agy_pm_sandbox_command(
             AgyPmSandboxSession {
                 _profile_guard: profile_guard,
                 _leader_tmp_guard: None,
+                allowed_loopback_ports,
             },
         ));
     }
@@ -1327,6 +1499,7 @@ pub fn prepare_agy_pm_sandbox_command(
             allow_keychain_auth: read_policy.allow_keychain_auth,
         },
     };
+    let effective_ports = effective_allowed_loopback_ports(&config);
     let (wrapped, profile_guard) =
         wrap_tokio_command_with_options(command, &config, support, clear_inherited_env)?;
     Ok((
@@ -1334,6 +1507,7 @@ pub fn prepare_agy_pm_sandbox_command(
         AgyPmSandboxSession {
             _profile_guard: profile_guard,
             _leader_tmp_guard: Some(leader_guard),
+            allowed_loopback_ports: effective_ports,
         },
     ))
 }
@@ -1868,11 +2042,13 @@ mod tests {
         fs::write(&token_file, "secret-token").expect("write token");
         let manifest_path = my_skill_mcp.join("manifest.json");
         fs::write(&manifest_path, "{}").expect("manifest");
+        let missing_kube_target = Path::new("../missing-kube-target");
+        let missing_config_target = temp_root.join("missing-config-dir");
         #[cfg(unix)]
-        create_dangling_link_fixture(
-            &temp_root.join("missing-kube-target"),
-            &fake_home.join(".kube"),
-        );
+        {
+            create_dangling_link_fixture(missing_kube_target, &fake_home.join(".kube"));
+            create_dangling_link_fixture(&missing_config_target, &fake_home.join(".config"));
+        }
 
         let turn_inputs = AgyPmSandboxTurnInputs {
             attachment_paths: Vec::new(),
@@ -1956,12 +2132,49 @@ mod tests {
                 .iter()
                 .any(|p| path_eq_ci(p, &canon_home.join("Library/Keychains")))
         );
+        let canon_temp_root =
+            validate_denied_read_path(&temp_root, false).expect("canon temp_root");
         assert!(
             policy
                 .denied_read_paths
                 .iter()
                 .any(|p| path_eq_ci(p, &canon_home.join(".kube")))
         );
+        assert!(
+            policy
+                .denied_read_paths
+                .iter()
+                .any(|p| path_eq_ci(p, &canon_temp_root.join("missing-kube-target")))
+        );
+        assert!(
+            policy
+                .denied_read_paths
+                .iter()
+                .any(|p| path_eq_ci(p, &canon_home.join(".config/gh")))
+        );
+        assert!(
+            policy
+                .denied_read_paths
+                .iter()
+                .any(|p| path_eq_ci(p, &canon_temp_root.join("missing-config-dir/gh")))
+        );
+        let profile_leader = make_temp_dir("policy-leader");
+        let profile_from_policy = build_seatbelt_profile(&AgyPmSandboxConfig {
+            leader_tmp_dir: profile_leader.clone(),
+            workspace_root: Some(clone_ws.clone()),
+            denied_read_paths: policy.denied_read_paths.clone(),
+            allowed_read_subpaths: policy.allowed_read_subpaths.clone(),
+            denied_loopback_ports: vec![41234, 41235],
+            network_policy: AgyPmNetworkPolicy::AgyModelApiAndLoopback {
+                allowed_loopback_ports: vec![45679],
+                allow_keychain_auth: policy.allow_keychain_auth,
+            },
+        })
+        .expect("build_seatbelt_profile must accept dangling leaf and ancestor symlinks");
+        assert!(
+            profile_from_policy.contains("(deny network-outbound (remote ip \"localhost:443\"))")
+        );
+        let _ = fs::remove_dir_all(&profile_leader);
         assert!(!policy.allow_keychain_auth);
 
         let canon_att =

@@ -3874,6 +3874,24 @@ where
     .await
 }
 
+fn filter_sandbox_work_items_mcp(
+    work_items: Option<&SessionWorkItemsMcpAttachment>,
+    sandbox_session: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxSession>,
+) -> Option<SessionWorkItemsMcpAttachment> {
+    let attachment = work_items?;
+    let Some(session) = sandbox_session else {
+        return Some(attachment.clone());
+    };
+    let port_allowed =
+        crate::providers::agy_sandbox_profile::extract_loopback_http_port(&attachment.url)
+            .is_some_and(|port| session.allows_loopback_port(port));
+    if port_allowed {
+        Some(attachment.clone())
+    } else {
+        None
+    }
+}
+
 async fn run_agy_acp_turn_with_sandbox<F>(
     mut command: Command,
     mut request: AcpTurnRequest<'_>,
@@ -3893,7 +3911,7 @@ where
         })?),
         None => None,
     };
-    let _sandbox_session = if crate::providers::is_read_only_or_unattended_permission(
+    let sandbox_session = if crate::providers::is_read_only_or_unattended_permission(
         request.plan.tool_profile,
         request.plan.permission_policy,
     ) {
@@ -4020,7 +4038,10 @@ where
     state.evidence_sink = request.evidence_sink;
     state.routing = routing_server.as_ref().map(RoutingAttachment::new);
     state.readonly_mcp = request.plan.readonly_mcp.as_deref().cloned();
-    state.session_work_items_mcp = request.plan.session_work_items_mcp.as_deref().cloned();
+    state.session_work_items_mcp = filter_sandbox_work_items_mcp(
+        request.plan.session_work_items_mcp.as_deref(),
+        sandbox_session.as_ref(),
+    );
     state.tool_approval = request.tool_approval.clone();
     state.skill_mcp = request.plan.skill_mcp.as_deref().cloned();
     state.external_mcp = request.plan.external_mcp.as_deref().cloned();
@@ -9781,5 +9802,75 @@ done
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_sandbox_work_items_mcp_omits_denied_desk_port_and_keeps_allowed_ports() {
+        use crate::providers::agy_sandbox_profile::{
+            AgyPmNetworkPolicy, AgyPmSandboxConfig, AgyPmSandboxHostContext, AgyPmSandboxSupport,
+            prepare_agy_pm_sandbox_command,
+        };
+
+        let temp_root =
+            std::env::temp_dir().join(format!("af-agy-wi-filter-{}", uuid::Uuid::new_v4()));
+        let leader = temp_root.join("leader");
+        std::fs::create_dir_all(&leader).expect("mkdir leader");
+
+        let attachment = SessionWorkItemsMcpAttachment {
+            url: "http://127.0.0.1:41234/mcp".to_string(),
+            token: "test-token".to_string(),
+            server_name: "agentflow_work_items".to_string(),
+            token_env_var: "AF_WI_TOKEN".to_string(),
+            allowed_tool_names: vec!["work_items_list".to_string()],
+            mcp_config_path: None,
+        };
+
+        assert_eq!(
+            filter_sandbox_work_items_mcp(Some(&attachment), None),
+            Some(attachment.clone())
+        );
+
+        let denied_cfg = AgyPmSandboxConfig {
+            leader_tmp_dir: leader.clone(),
+            workspace_root: None,
+            denied_read_paths: vec![],
+            allowed_read_subpaths: vec![],
+            denied_loopback_ports: vec![41234],
+            network_policy: AgyPmNetworkPolicy::StrictLoopbackOnly {
+                allowed_loopback_ports: vec![41234, 45679],
+            },
+        };
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env("HOME", temp_root.display().to_string());
+        let (_wrapped, denied_session) = prepare_agy_pm_sandbox_command(
+            cmd,
+            &temp_root,
+            None,
+            Some(&AgyPmSandboxHostContext {
+                desk_port: Some(41234),
+                ..Default::default()
+            }),
+            Some(&denied_cfg),
+            AgyPmSandboxSupport::Supported,
+            false,
+        )
+        .expect("prepare sandbox with denied port");
+        assert!(!denied_session.allows_loopback_port(41234));
+        assert!(denied_session.allows_loopback_port(45679));
+        assert_eq!(
+            filter_sandbox_work_items_mcp(Some(&attachment), Some(&denied_session)),
+            None
+        );
+
+        let separate_attachment = SessionWorkItemsMcpAttachment {
+            url: "http://127.0.0.1:45679/mcp".to_string(),
+            ..attachment
+        };
+        assert_eq!(
+            filter_sandbox_work_items_mcp(Some(&separate_attachment), Some(&denied_session)),
+            Some(separate_attachment)
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }
