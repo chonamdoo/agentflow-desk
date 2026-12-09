@@ -27,7 +27,7 @@
 | 5 | 룸 대화 기록은 에이전트에게 가기 전에 마스킹(`RedactedText::redact`)과 화자 위조 줄 무력화(`neutralize_room_prompt_text`)를 거친다 | `room_runner.rs:1276-1281`, `:1137-1150` |
 | 6 | 세션 사용자 메시지는 `items` 행(`kind = 'user_message'`)이며 JSON은 `id`(uuid)·`input.text`·`input.attachments`다. 이 한 곳(`append_session_turn_guarded`)이 모든 `user_message`를 만들고 호출자가 보낸 `from` 같은 부가 필드는 버린다 | `af-desk-db/src/write_sessions.rs:1988-1996`, `:2264-2297`, `routes_batch3/derived_sessions.rs:1143-1147` |
 | 7 | 사람이 쓰지 않은 `user_message`가 같은 경로로 저장된다: 파생 세션 브리프(원본 세션의 마지막 답변 4,000자 포함), 한도 재시도 프롬프트, 자동화 프롬프트(`Trigger context: {json}`), PM 스웜 깨우기 | `derived_sessions.rs:735`, `:1143-1147`, `session_runner.rs:8300-8308`, `automation_engine.rs:1038`, `:1222`, `routes_batch3/sessions_inbox_orch.rs:664`(`deliver_wake`) |
-| 8 | 소유자 HTTP 입력 지점은 `POST /api/sessions/:id/{messages,steer,respond}`(`sessions_inbox_orch.rs:1434`)와 세션 생성 첫 턴(`:1071`)이다. 같은 디스패처를 쓰는 비소유자 지점은 한도 전환 재시도(`:1868`)와 PM 깨우기(`:696`)이고, 대기열 즉시 전송(`:2195`)은 원 입력자 추적이 없다 | `sessions_inbox_orch.rs:262`, `:327`, `:357-404`, `:696`, `:1071`, `:1434`, `:1868`, `:2195` |
+| 8 | 소유자 HTTP 입력 지점은 `POST /api/sessions/:id/{messages,steer,respond}`(`sessions_inbox_orch.rs:1434`)와 세션 생성 첫 턴(`:1071`)이다. 같은 디스패처를 쓰는 비소유자 지점은 한도 전환 재시도(`:1868`)와 PM 깨우기(`:696`)이고, 명시 대기열(`queued_messages`)은 `POST /api/sessions/:id/queue`(`handle_queue`, `sessions_inbox_orch.rs:2056-2099`)만 `enqueue_session_message`로 채우고(서버 쪽 다른 호출자 없음) 대기열을 소비하는 경로는 즉시 전송(`:2195`)뿐이라 대기열 항목은 모두 소유자 HTTP 요청이 만든다 | `sessions_inbox_orch.rs:262`, `:327`, `:357-404`, `:696`, `:1071`, `:1434`, `:1868`, `:2195` |
 | 9 | `list_items`는 세션의 모든 항목을 상한 없이 읽는다. `items(session_id, thread_id, kind)`와 `items(session_id, thread_id, position)` 인덱스가 있고 `position`은 세션 전체에서 증가한다 | `af-desk-db/src/read.rs:748-750`, `:2418-2429`, `migrations/20261122234537_snapshot_pagination_indexes/migration.sql:2`, `write_sessions.rs:2252-2257` |
 | 10 | `bot_chat_messages`는 `message_id`·`conversation_id`·`bot_id`·`seq`·`role`(`user`/`assistant`/`system`/`tool`)·`content`·`linked_run_id`·`linked_approval_id` 등을 가지고 1:1 봇 문맥은 `bot_id`+`conversation_id`로 `seq` 순 조회한다 | `af-desk-db/migrations/20261126163809_bot_conversations_and_pending_actions/migration.sql:1-19`, `af-desk-db/src/bot_turn_context.rs:719-741` |
 | 11 | 룸 메시지는 `msg_id`·`room_id`·`origin_class`·`author_ref`·`taint`·`body_text`·`seq_order`를 가진다. `owner`·`bot`·`system`은 taint 0이고 그 밖의 출처는 taint 1이며, 오염된 체인 안의 `owner` 메시지는 taint 1로 저장될 수 있다 | `migrations/20261124185815_p4_p45_bot_platform/migration.sql:391-404`, `af-desk-db/src/rooms.rs:415-427`, `:1066-1111` |
@@ -54,7 +54,7 @@
 | 32 | 모바일 푸시는 `bot_approvals`만 보내고 본문은 `"{봇 이름}: {승인 종류} 승인 필요"` 고정 문자열이라 카드 내용이 실리지 않는다 | `routes_batch3/mobile_parity.rs:245-266`, `:625-685` |
 | 33 | 2차 판정 프롬프트의 근거 참조는 종류 4개만 문자열로 바꾸고 모르는 종류는 버린다 | `af-desk-server/src/triangulation.rs:295-316` |
 | 34 | 로컬 DB에 결정 카드가 0건이라 실측 기준선이 없다 | `decision-card-core-grounding-a2ui.md` §1 관측 1 |
-| 35 | 클라이언트 실서버 시험이 있다: 웹 `app/apps/web/e2e/session-decision-card.spec.ts`, GPUI `desk-gpui/tests/genui_thread_g57_real_server.rs`·`bot_genui_skills_g66_g67_real_server.rs`, iOS `mobile/ios/Packages/AgentFlowKitRealServerTests/.../SessionDecisionCardRealServerTests.swift`. Android는 `mobile/android/app/src`에 `main`·`test`만 있고 계측 시험 폴더가 없다 | 같은 경로 |
+| 35 | 클라이언트 실서버 시험이 있다: 웹 `app/apps/web/e2e/session-decision-card.spec.ts`, GPUI `desk-gpui/tests/genui_thread_g57_real_server.rs`·`bot_genui_skills_g66_g67_real_server.rs`, iOS `mobile/ios/Packages/AgentFlowKitRealServerTests/.../SessionDecisionCardRealServerTests.swift`. Android는 `mobile/android/app/src`에 `main`·`test`만 있고 계측 시험 폴더가 없어 자동 하네스가 없고 실서버 증거는 `dc3`와 같은 수동 에뮬레이터 절차로 낸다 | 같은 경로 |
 
 ## 2. 공통 결정과 대안
 
@@ -233,7 +233,7 @@
 
 - 표시 값은 `owner` 하나다. 호스트 경로(파생 브리프·재시도·자동화·PM 깨우기)는 표시를 찍지 않는다. 표시가 없는 항목과 레거시 항목은 같은 취급이다.
 - `append_session_turn_guarded`(`write_sessions.rs:1988`)에 `origin: TurnOrigin`(`Owner`/`Host`) 인자를 더한다. 래퍼 `append_session_turn_message`·`append_session_turn_with_model`(`:1935-1986`)은 `Host`를 넘긴다. 소유자 HTTP 지점에서만 `Owner`를 넘긴다. 표시는 `input.origin`에 쓰며 요청 본문의 `origin` 필드는 읽지 않는다(`write_sessions.rs:2269-2277`이 `input`을 `text`·`attachments`로만 만든다).
-- 지점 표(`sessions_inbox_orch.rs`): 소유자 — `POST /api/sessions/:id/{messages,steer,respond}`(`:1434`), 세션 생성 첫 턴(`:1071`). 호스트 — 한도 전환 재시도(`:1868`), PM 깨우기(`:696`), 파생 브리프(`derived_sessions.rs:1143`), 한도 자동 재시도(`session_runner.rs:8308`), 자동화(`automation_engine.rs:1222`, `:1341`). 대기열 즉시 전송(`:2195`)은 입력자 추적이 없어 `Host`로 둔다(fail-closed, 소유자가 `send-now`한 메시지의 문장은 인용되지 않을 수 있다). 구현 시 `dispatch_session_turn_action`(`:158`)의 호출자를 다시 열거해 이 표에 고정한다.
+- 지점 표(`sessions_inbox_orch.rs`): 소유자 — `POST /api/sessions/:id/{messages,steer,respond}`(`:1434`), 세션 생성 첫 턴(`:1071`), 대기열 즉시 전송(`:2195`). 호스트 — 한도 전환 재시도(`:1868`), PM 깨우기(`:696`), 파생 브리프(`derived_sessions.rs:1143`), 한도 자동 재시도(`session_runner.rs:8308`), 자동화(`automation_engine.rs:1222`, `:1341`). 대기열 즉시 전송(`:2195`)은 `Owner`다. 근거: `queued_messages` 행은 소유자 HTTP 큐 엔드포인트(`:2056-2099`)만 만들고 다른 생성 경로가 없으며(`enqueue_session_message` 서버 호출자 1곳), 소비도 `send-now`뿐이라 큐 행에 출처를 따로 싣지 않고 디스패치 시점에 `Owner`를 넘기면 된다. 행의 `sender`는 요청 본문이 정하는 값이라 출처 증거로 쓰지 않는다. 이를 위해 `dispatch_session_turn_action_locked`(`:357`)에 `TurnOrigin` 인자를 더하고 소유자 지점(`:1434`, `:1071`, `:2195`)은 `Owner`, 호스트 지점(`:696`, `:1868`)은 `Host`를 넘긴다. 구현 시 `dispatch_session_turn_action`(`:158`)의 호출자를 다시 열거해 이 표에 고정한다.
 - 한계: 소유자 HTTP 경로를 에이전트나 외부 스크립트가 호출하면 구별되지 않는다. 이 신뢰 경계는 기존 세션 입력과 같고 새로 만들지 않는다 `[판단]`.
 - 소유자 항목 읽기는 새 DB 함수가 한다: `items`에서 `session_id` 일치·`kind = 'user_message'`·`json_extract(data, '$.input.origin') = 'owner'`를 `position` 내림차순으로 최대 200건 읽는다. `items_thread_kind`는 `thread_id`가 두 번째 열이라 `kind` 조건만으로는 인덱스 이점이 없다(관측 9). 쿼리 계획과 실제 비용은 `dc4-db`가 `EXPLAIN QUERY PLAN`과 시험으로 확인하고, 필요하면 인덱스를 더하는 대신 `position` 인덱스(`items_thread`)를 쓰는 형태를 비교한다 `[미확인]`.
 
@@ -436,7 +436,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 | `T-ref-order` | `dc4-core-ref` | 세션 경로에서 비밀·마커가 든 인용과 옵션 제목 마스킹 | 인용은 `invalid_evidence`, 옵션 제목의 비밀은 저장본에서 가려짐(마스킹이 뒤로 가도 기존 마스킹 유지) |
 | `T-ref-writeback` | `dc4-core-ref` | `messageId` 생략 인용만 있고 버려진 근거가 0인 세션·봇 블록 | 저장본에 `messageId`가 채워짐(`dropped_evidence == 0` 조기 반환 없음) |
 | `T-ref-wiring` | `dc4-core-ref` | 4개 호출 지점의 판정기 호출 제거(변이) | `T-reg-r03`과 통합 시험이 실패 |
-| `T-ref-origin` | `dc4-db`·`dc4-core-ref` | 소유자 HTTP 지점은 `input.origin = "owner"`, 한도 재시도·파생 브리프·자동화·PM 깨우기·`send-now`는 표시 없음 | 표시가 지점 표(§4.3.1)와 일치 |
+| `T-ref-origin` | `dc4-db`·`dc4-core-ref` | 소유자 HTTP 지점은 `input.origin = "owner"`, 한도 재시도·파생 브리프·자동화·PM 깨우기는 표시 없음, `send-now`는 `input.origin = "owner"` | 표시가 지점 표(§4.3.1)와 일치 |
 | `T-ref-purge` | `dc4-db` | 룸·봇 대화 퍼지 시작 뒤 해당 범위 카드·GenUI 블록의 `quote` | 원문 0건, 묘비 `[삭제됨]`, 다른 범위는 불변 |
 | `T-ref-triangulation` | `dc4-core-ref` | `format_evidence_ref`가 `conversation_ref`를 `conv:` 참조로 변환 | 2차 판정 입력에 인용 근거가 보임 |
 | `T-ref-chip-gpui` | `dc4-gpui` | 픽스처 `expected`의 칩, `quote_not_found` 접미사 `(대화에 없음)`, 새 안내 문구 | 라벨 `대화`, 주 줄 `“…”`, 80자 초과 `…` |
@@ -448,7 +448,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 | `T-ref-e2e-web` | `dc4-web` | Playwright(`app/apps/web/e2e/`, `session-decision-card.spec.ts` 확장): 실제 서버와 가짜 프로바이더로 소유자가 세션에서 말한 문장을 `conversation_ref`로 인용하는 결정 카드를 만들고 칩 `대화 “…”`, 위조 인용의 `(대화에 없음)`, 새 안내 문구를 확인 | `REVIEW.md` §8 실서버 증거 |
 | `T-ref-e2e-gpui` | `dc4-gpui` | `genui_thread_g57_real_server.rs` 확장: 같은 시나리오 | 〃 |
 | `T-ref-e2e-ios` | `dc4-ios` | `AgentFlowKitRealServerTests`의 `SessionDecisionCardRealServerTests.swift` 확장 | 〃 |
-| `T-ref-e2e-android` | `dc4-android` | 에뮬레이터 시험. `mobile/android/app/src`에 계측 시험 폴더가 없어(관측 35) 하네스를 새로 두거나 없으면 DTO 매핑·렌더 시험(`DecisionCardRenderTest.kt` 확장)을 보조 증거로 제출하고 `미실행(사유)`를 PR에 적는다 | 하네스 유무에 따라 증거 등급을 PR이 명시 |
+| `T-ref-e2e-android` | `dc4-android` | 수동 에뮬레이터 E2E(`dc3` #616·PR #625와 같은 절차, 인수 증거): 격리 `af-desk-server` 실서버를 띄우고 AVD `Medium_Phone`에 `adb reverse`로 연결, `POST /api/network/mobile-pair {"allowLoopback":true}`가 준 페어 URI를 `am start -d <pairUri>`로 열어 SAS 페어링, uiautomator로 소유자 문장을 인용한 `conversation_ref` 카드의 칩 `대화 “…”`, 위조 인용의 `(대화에 없음)`, 새 안내 문구를 확인하고 서버 `GET`으로 저장본(`messageId` 채움)을 단언한다. 명령·uiautomator 덤프·`GET` 출력을 PR에 붙인다. 보조로 DTO 매핑·렌더 시험(`DecisionCardRenderTest.kt` 확장)을 함께 낸다 | 실서버 증거(`REVIEW.md` §8) |
 | `T-met-record` | `dc4-db`·`dc4-core-metrics` | 생성 기록: 코드·종류 맵의 키가 허용 집합 안, 원문 문자열이 저장 행 어디에도 없음(센티널 문자열 검색 0건) | 통과 |
 | `T-met-key` | `dc4-core-metrics` | `decision_card_key` 입력(`surface`·`scope_id`·`id`) 고정 벡터 | 생성 훅·선택 훅이 같은 키 |
 | `T-met-select` | `dc4-core-metrics` | 세션: 소유자 지점에서 옵션 표시 이름과 같은 메시지가 `selected_index`를 채움, 다른 문장·호스트 경로는 안 채움, 두 번째 선택은 갱신 안 함, 블록 둘일 때 가장 작은 `fenceIndex` | 통과 |
@@ -508,8 +508,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 - 세션 소유자 항목 읽기·선택 추정 쿼리의 실제 계획·비용(§4.3.1, §5.3). `dc4-db`가 `EXPLAIN QUERY PLAN`으로 확인한다.
 - 확인 쌍 64개 × 1 MiB 최악 입력의 소요 시간(§4.3). `T-ref-limits`가 통과만 확인한다.
 - 룸 태그 경로 안내와 세션 PM·오케스트레이터 안내가 녹화의 `instructions`/`prompt` 중 어디에 실리는지(§6.3). `dc4-guidance`가 실측한다.
-- `dispatch_session_turn_action` 호출자의 최종 열거와 `send-now`(`sessions_inbox_orch.rs:2195`)의 입력자 추적(§4.3.1). 현재는 `Host`(fail-closed).
-- Android 에뮬레이터 시험 하네스 유무(관측 35). 없으면 보조 증거와 `미실행(사유)`를 PR에 적는다.
+- `dispatch_session_turn_action` 호출자의 최종 열거(§4.3.1). `send-now`는 큐 행이 소유자 HTTP로만 생성되므로 `Owner`로 해소했다.
 - 읽기 API가 클라이언트 표시 가림 규칙(`snapshot.capabilities`)의 대상인지(§5.5). 화면이 없어 아닐 것으로 본다.
 
 ## 11. Unship (`ADR-0002` §2.3)
