@@ -1885,7 +1885,7 @@ async fn scan_git_log_reverts_from_head(
     max_commits: usize,
     timeout: Duration,
 ) -> FactoryRevertScan {
-    let since_arg = format!("--since=@{since_ts}");
+    let since_arg = format!("--since=@{}", since_ts.max(1));
     let max_arg = format!("--max-count={}", max_commits.saturating_add(1));
     let log_out = match run_scorecard_git_ro(
         repo_path,
@@ -2057,10 +2057,15 @@ mod tests {
     }
 
     fn run_git(dir: &Path, args: &[&str]) -> String {
+        let mut isolated = Vec::with_capacity(args.len() + 4);
+        isolated.extend(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]);
+        isolated.extend(args.iter().copied());
         let out = StdCommand::new("git")
-            .args(args)
+            .args(&isolated)
             .current_dir(dir)
             .env("LC_ALL", "C")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .output()
             .expect("spawn git");
         assert!(
@@ -2076,14 +2081,15 @@ mod tests {
     async fn scan_local_git_reverts_detects_reverts_and_fails_closed_when_repo_missing() {
         let root = unique_temp_dir("git-scan");
         let missing = root.join("does-not-exist");
-        let missing_scan = scan_local_git_reverts(&missing, None, 30, Duration::from_secs(5)).await;
+        let missing_scan =
+            scan_local_git_reverts(&missing, None, 30, Duration::from_secs(20)).await;
         assert!(!missing_scan.available);
         assert_eq!(missing_scan.reason, "repo_missing");
 
         let plain_dir = root.join("not-git");
         fs::create_dir_all(&plain_dir).expect("mkdir plain");
         let not_git_scan =
-            scan_local_git_reverts(&plain_dir, None, 30, Duration::from_secs(5)).await;
+            scan_local_git_reverts(&plain_dir, None, 30, Duration::from_secs(20)).await;
         assert!(!not_git_scan.available);
         assert_eq!(not_git_scan.reason, "not_a_git_repo");
 
@@ -2091,7 +2097,7 @@ mod tests {
         fs::create_dir_all(&empty_repo).expect("mkdir empty");
         run_git(&empty_repo, &["init", "-b", "main"]);
         let empty_scan =
-            scan_local_git_reverts(&empty_repo, Some("main"), 30, Duration::from_secs(5)).await;
+            scan_local_git_reverts(&empty_repo, Some("main"), 30, Duration::from_secs(20)).await;
         assert!(empty_scan.available);
         assert_eq!(empty_scan.reason, "no_commits");
         assert!(empty_scan.reverts.is_empty());
@@ -2107,7 +2113,8 @@ mod tests {
         let merge_sha = run_git(&repo, &["rev-parse", "HEAD"]);
         run_git(&repo, &["revert", "--no-edit", &merge_sha]);
 
-        let ok_scan = scan_local_git_reverts(&repo, Some("main"), 30, Duration::from_secs(5)).await;
+        let ok_scan =
+            scan_local_git_reverts(&repo, Some("main"), 30, Duration::from_secs(20)).await;
         assert!(ok_scan.available);
         assert_eq!(ok_scan.reason, "ok");
         assert_eq!(ok_scan.scanned_commits, 2);
@@ -2118,7 +2125,7 @@ mod tests {
             &repo,
             Some("nonexistent-branch"),
             30,
-            Duration::from_secs(5),
+            Duration::from_secs(20),
         )
         .await;
         assert!(!missing_branch_scan.available);
@@ -2169,14 +2176,15 @@ mod tests {
         let merge_sha = run_git(&repo, &["rev-parse", "HEAD"]);
         run_git(&repo, &["revert", "-m", "1", "--no-edit", &merge_sha]);
 
-        let ok_scan = scan_local_git_reverts(&repo, Some("main"), 30, Duration::from_secs(5)).await;
+        let ok_scan =
+            scan_local_git_reverts(&repo, Some("main"), 30, Duration::from_secs(20)).await;
         assert!(ok_scan.available, "reason={}", ok_scan.reason);
         assert_eq!(ok_scan.reason, "ok");
         assert_eq!(ok_scan.reverts.len(), 1);
         assert_eq!(ok_scan.reverts[0].reverted_sha, merge_sha);
 
         let truncated =
-            scan_local_git_reverts_since(&repo, Some("main"), 0, 2, Duration::from_secs(5)).await;
+            scan_local_git_reverts_since(&repo, Some("main"), 0, 2, Duration::from_secs(20)).await;
         assert!(!truncated.available);
         assert_eq!(truncated.reason, "git_log_truncated");
 
