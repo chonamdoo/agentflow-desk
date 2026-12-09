@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -18,11 +19,117 @@ use crate::sandbox::{OutOfProcessSandbox, RunnerPaths, SANDBOX_TOKEN, SandboxLau
 use crate::schema::LocalSiteKind::{self, LocalFakeBlog, LocalFakeEditor, LocalResearchFixtures};
 use crate::schema::{
     AfRecordingAssert, FakeControl, FakeProviderSpec, FileAssert, GhRecordingAssert, JourneySpec,
-    JourneyTier, RecordingAssert, SUPPORTED_PROVIDERS, SiteAssert, StepTier,
+    JourneyTier, NoInvocationsAssert, RecordingAssert, SUPPORTED_PROVIDERS, SiteAssert, StepTier,
+    actor_mobile_scope,
 };
-use crate::ws_db::{WsClientPool, check_db_assert};
+use crate::ws_db::{CheckError, WsClientPool, check_db_assert_classified};
 
 const ALL_SITES: [LocalSiteKind; 3] = [LocalFakeBlog, LocalFakeEditor, LocalResearchFixtures];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JourneyError {
+    Assertion(String),
+    Harness(String),
+}
+
+impl JourneyError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Assertion(msg) | Self::Harness(msg) => msg,
+        }
+    }
+}
+
+impl fmt::Display for JourneyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Assertion(msg) | Self::Harness(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<CheckError> for JourneyError {
+    fn from(value: CheckError) -> Self {
+        match value {
+            CheckError::Assertion(msg) => Self::Assertion(msg),
+            CheckError::Harness(msg) => Self::Harness(msg),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpectFailOutcome {
+    StillRed {
+        journey_id: String,
+        path: PathBuf,
+        reason: String,
+    },
+    UnexpectedPass {
+        journey_id: String,
+        path: PathBuf,
+    },
+    HarnessError {
+        journey_id: String,
+        path: PathBuf,
+        error: String,
+    },
+}
+
+impl ExpectFailOutcome {
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::StillRed { .. } => 0,
+            Self::UnexpectedPass { .. } => 1,
+            Self::HarnessError { .. } => 2,
+        }
+    }
+
+    pub fn format_message(&self) -> String {
+        match self {
+            Self::StillRed {
+                journey_id,
+                path,
+                reason,
+            } => format!(
+                "{reason}\nstill red (expected): {journey_id} ({})",
+                path.display()
+            ),
+            Self::UnexpectedPass { journey_id, path } => format!(
+                "unexpected pass: {journey_id} ({}) passed under --expect-fail; move {} to tests/journeys/regression/",
+                path.display(),
+                path.display()
+            ),
+            Self::HarnessError {
+                journey_id,
+                path,
+                error,
+            } => format!("harness error: {journey_id} ({}): {error}", path.display()),
+        }
+    }
+}
+
+pub fn evaluate_expect_fail(
+    journey_id: &str,
+    path: &Path,
+    result: Result<JourneyRunReport, JourneyError>,
+) -> ExpectFailOutcome {
+    match result {
+        Err(JourneyError::Assertion(reason)) => ExpectFailOutcome::StillRed {
+            journey_id: journey_id.to_string(),
+            path: path.to_path_buf(),
+            reason,
+        },
+        Ok(_) => ExpectFailOutcome::UnexpectedPass {
+            journey_id: journey_id.to_string(),
+            path: path.to_path_buf(),
+        },
+        Err(JourneyError::Harness(error)) => ExpectFailOutcome::HarnessError {
+            journey_id: journey_id.to_string(),
+            path: path.to_path_buf(),
+            error,
+        },
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -141,6 +248,32 @@ fn check_recording(
             return Err(format!("{step}: forbidden flag '{bad}'"));
         }
     }
+    if let Some(want) = e.bypass_present
+        && r.bypass_flags.is_empty() == want
+    {
+        return Err(format!(
+            "{step}: bypassFlags {:?} (want present={want})",
+            r.bypass_flags
+        ));
+    }
+    for f in &e.bypass_flags_contains {
+        let exp = subst_str(f, vars);
+        if !has_any(&r.bypass_flags, &exp) {
+            return Err(format!(
+                "{step}: missing bypass flag '{exp}' in {:?}",
+                r.bypass_flags
+            ));
+        }
+    }
+    for f in &e.bypass_flags_not_contains {
+        let bad = subst_str(f, vars);
+        if has_any(&r.bypass_flags, &bad) {
+            return Err(format!(
+                "{step}: forbidden bypass flag '{bad}' in {:?}",
+                r.bypass_flags
+            ));
+        }
+    }
     let mut d_it = e.readable_dirs_contains.iter().map(|d| subst_str(d, vars));
     if let Some(d) = d_it.find(|s| !has_any(&r.readable_dirs, s)) {
         return Err(format!("{step}: missing dir '{d}'"));
@@ -165,6 +298,34 @@ fn check_recording(
                 "{step}: missing mcp call '{exp}' in {:?}",
                 r.mcp_calls
             ));
+        }
+    }
+    Ok(())
+}
+
+fn check_no_invocations(
+    step: &str,
+    recs: &[InvocationRecord],
+    e: &NoInvocationsAssert,
+) -> Result<(), String> {
+    match e.provider.as_deref() {
+        Some(prov) => {
+            let matched = recs.iter().filter(|r| r.provider == prov).count();
+            if matched > 0 {
+                return Err(format!(
+                    "{step}: expected 0 invocations for provider '{prov}', got {matched}"
+                ));
+            }
+        }
+        None => {
+            if !recs.is_empty() {
+                let providers: Vec<&str> = recs.iter().map(|r| r.provider.as_str()).collect();
+                return Err(format!(
+                    "{step}: expected 0 provider invocations, got {} ({})",
+                    recs.len(),
+                    providers.join(", ")
+                ));
+            }
         }
     }
     Ok(())
@@ -538,14 +699,16 @@ fn check_file_assert_in_root(
     raw: &str,
     fa: &FileAssert,
     vars: &BTreeMap<String, String>,
-) -> Result<(), String> {
-    let canon_root =
-        std::fs::canonicalize(sb_root).map_err(|e| format!("{step}: canon root: {e}"))?;
+) -> Result<(), CheckError> {
+    let canon_root = std::fs::canonicalize(sb_root)
+        .map_err(|e| CheckError::Harness(format!("{step}: canon root: {e}")))?;
     let p = std::path::PathBuf::from(raw);
     if p.components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return Err(format!("{step}: fileAssert parent traversal '{raw}'"));
+        return Err(CheckError::Harness(format!(
+            "{step}: fileAssert parent traversal '{raw}'"
+        )));
     }
     let rel = if !p.is_absolute() {
         p
@@ -554,11 +717,15 @@ fn check_file_assert_in_root(
     } else if let Ok(r) = p.strip_prefix(&canon_root) {
         r.to_path_buf()
     } else {
-        return Err(format!("{step}: fileAssert outside sandbox '{raw}'"));
+        return Err(CheckError::Harness(format!(
+            "{step}: fileAssert outside sandbox '{raw}'"
+        )));
     };
     let mut comps = rel.components().peekable();
     if comps.peek().is_none() || !comps.all(|c| matches!(c, std::path::Component::Normal(_))) {
-        return Err(format!("{step}: invalid fileAssert path '{raw}'"));
+        return Err(CheckError::Harness(format!(
+            "{step}: invalid fileAssert path '{raw}'"
+        )));
     }
     let mut cur = canon_root.clone();
     for comp in rel.components() {
@@ -566,47 +733,70 @@ fn check_file_assert_in_root(
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return Err(format!("{step}: symlink blocked in fileAssert '{raw}'"));
+                    return Err(CheckError::Harness(format!(
+                        "{step}: symlink blocked in fileAssert '{raw}'"
+                    )));
                 }
                 if !std::fs::canonicalize(&cur)
-                    .map_err(|e| format!("{step}: canon '{}': {e}", cur.display()))?
+                    .map_err(|e| {
+                        CheckError::Harness(format!("{step}: canon '{}': {e}", cur.display()))
+                    })?
                     .starts_with(&canon_root)
                 {
-                    return Err(format!("{step}: path escapes sandbox '{raw}'"));
+                    return Err(CheckError::Harness(format!(
+                        "{step}: path escapes sandbox '{raw}'"
+                    )));
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 if fa.exists {
-                    return Err(format!("{step}: fileAssert '{}' missing", cur.display()));
+                    return Err(CheckError::Assertion(format!(
+                        "{step}: fileAssert '{}' missing",
+                        cur.display()
+                    )));
                 }
                 return Ok(());
             }
-            Err(err) => return Err(format!("{step}: stat '{}': {err}", cur.display())),
+            Err(err) => {
+                return Err(CheckError::Harness(format!(
+                    "{step}: stat '{}': {err}",
+                    cur.display()
+                )));
+            }
         }
     }
     if !fa.exists {
-        return Err(format!(
+        return Err(CheckError::Assertion(format!(
             "{step}: fileAssert '{}' unexpectedly exists",
             cur.display()
-        ));
+        )));
     }
     let meta = std::fs::symlink_metadata(&cur)
-        .map_err(|e| format!("{step}: stat '{}': {e}", cur.display()))?;
+        .map_err(|e| CheckError::Harness(format!("{step}: stat '{}': {e}", cur.display())))?;
     if !meta.file_type().is_file() {
-        return Err(format!("{step}: fileAssert '{}' is not a file", raw));
+        return Err(CheckError::Assertion(format!(
+            "{step}: fileAssert '{}' is not a file",
+            raw
+        )));
     }
     let body = std::fs::read_to_string(&cur)
-        .map_err(|e| format!("{step}: read '{}': {e}", cur.display()))?;
+        .map_err(|e| CheckError::Harness(format!("{step}: read '{}': {e}", cur.display())))?;
     for n in &fa.contains {
         let exp = subst_str(n, vars);
         if !body.contains(&exp) {
-            return Err(format!("{step}: file '{}' missing '{exp}'", raw));
+            return Err(CheckError::Assertion(format!(
+                "{step}: file '{}' missing '{exp}'",
+                raw
+            )));
         }
     }
     for n in &fa.not_contains {
         let bad = subst_str(n, vars);
         if body.contains(&bad) {
-            return Err(format!("{step}: file '{}' contained '{bad}'", raw));
+            return Err(CheckError::Assertion(format!(
+                "{step}: file '{}' contained '{bad}'",
+                raw
+            )));
         }
     }
     Ok(())
@@ -617,7 +807,7 @@ fn check_file_assert(
     sb: &OutOfProcessSandbox,
     fa: &FileAssert,
     vars: &BTreeMap<String, String>,
-) -> Result<(), String> {
+) -> Result<(), CheckError> {
     let raw = subst_str(&fa.path, vars);
     check_file_assert_in_root(step, &sb.root, &raw, fa, vars)
 }
@@ -668,18 +858,40 @@ fn check_terminal_status(
     Ok(())
 }
 
+fn classify_wait_error(err: String) -> JourneyError {
+    if err.starts_with("req ") {
+        JourneyError::Harness(err)
+    } else {
+        JourneyError::Assertion(err)
+    }
+}
+
 pub async fn run_journey_t0(
     spec: &JourneySpec,
     paths: &RunnerPaths,
 ) -> Result<JourneyRunReport, String> {
+    run_journey_t0_classified(spec, paths)
+        .await
+        .map_err(JourneyError::into_message)
+}
+
+pub async fn run_journey_t0_classified(
+    spec: &JourneySpec,
+    paths: &RunnerPaths,
+) -> Result<JourneyRunReport, JourneyError> {
     if !spec.tiers.contains(&JourneyTier::T0Fake) {
-        return Err(format!("journey '{}' does not support T0_fake", spec.id));
+        return Err(JourneyError::Harness(format!(
+            "journey '{}' does not support T0_fake",
+            spec.id
+        )));
     }
-    let sites =
-        LocalSitesHarness::start(&spec.fixtures.local_sites, paths.fixtures_dir.clone()).await?;
+    let sites = LocalSitesHarness::start(&spec.fixtures.local_sites, paths.fixtures_dir.clone())
+        .await
+        .map_err(JourneyError::Harness)?;
     let mut sb =
         OutOfProcessSandbox::start(build_cfg(spec.id.to_ascii_lowercase(), Some(spec), paths))
-            .await?;
+            .await
+            .map_err(JourneyError::Harness)?;
     let initial_profiles = sb.snapshot_profiles();
     let mut vars = sites.vars();
     for (k, v) in &sb.repos {
@@ -728,15 +940,20 @@ pub async fn run_journey_t0(
     }
     if !spec.fixtures.fake_script.is_empty() {
         let val = subst_val(
-            &serde_json::to_value(&spec.fixtures.fake_script).map_err(|e| e.to_string())?,
+            &serde_json::to_value(&spec.fixtures.fake_script)
+                .map_err(|e| JourneyError::Harness(e.to_string()))?,
             &vars,
             &jvars,
         );
-        let bytes = serde_json::to_vec(&val).map_err(|e| e.to_string())?;
-        atomic_write_bytes(&sb.path("fake/fake-script.json"), &bytes)?;
+        let bytes = serde_json::to_vec(&val).map_err(|e| JourneyError::Harness(e.to_string()))?;
+        atomic_write_bytes(&sb.path("fake/fake-script.json"), &bytes)
+            .map_err(JourneyError::Harness)?;
     }
-    let mut ws = WsClientPool::connect_all(sb.port, &spec.clients).await?;
+    let mut ws = WsClientPool::connect_all(sb.port, &spec.clients)
+        .await
+        .map_err(JourneyError::Harness)?;
     let mut site_cookies: BTreeMap<String, String> = BTreeMap::new();
+    let mut mobile_tokens: BTreeMap<String, String> = BTreeMap::new();
     let mut executed = 0usize;
 
     let res = async {
@@ -746,20 +963,28 @@ pub async fn run_journey_t0(
             }
             executed += 1;
             if let Some(fc) = &step.fake_control {
-                apply_fake_control(&sb, fc, &mut vars, &jvars)?;
+                apply_fake_control(&sb, fc, &mut vars, &jvars).map_err(JourneyError::Harness)?;
             }
             if let Some(sc) = &step.server_control
                 && sc.action == "restart"
             {
-                sb.restart_server(sc.host_mode.as_deref()).await?;
-                ws.reconnect_all(sb.port).await?;
+                sb.restart_server(sc.host_mode.as_deref())
+                    .await
+                    .map_err(JourneyError::Harness)?;
+                mobile_tokens.clear();
+                ws.reconnect_all(sb.port)
+                    .await
+                    .map_err(JourneyError::Harness)?;
             }
             if let Some(wa) = &step.ws_action {
                 match wa.action.as_str() {
                     "disconnect" => ws.disconnect(&wa.client),
                     "reconnect" => {
-                        let seq = parse_ws_from_seq(&step.id, wa.from_seq.as_ref(), &vars, &jvars)?;
-                        ws.reconnect(sb.port, &wa.client, seq).await?;
+                        let seq = parse_ws_from_seq(&step.id, wa.from_seq.as_ref(), &vars, &jvars)
+                            .map_err(JourneyError::Harness)?;
+                        ws.reconnect(sb.port, &wa.client, seq)
+                            .await
+                            .map_err(JourneyError::Harness)?;
                     }
                     _ => {}
                 }
@@ -773,20 +998,20 @@ pub async fn run_journey_t0(
                             Ok(recs) if recs.len() >= target_n => break,
                             Ok(_) => {}
                             Err(_) if Instant::now() < deadline => {}
-                            Err(e) => return Err(e),
+                            Err(e) => return Err(JourneyError::Harness(e)),
                         }
                         if Instant::now() >= deadline {
-                            return Err(format!(
+                            return Err(JourneyError::Assertion(format!(
                                 "{}: timeout waiting for {target_n} invocations",
                                 step.id
-                            ));
+                            )));
                         }
                         sleep(Duration::from_millis(15)).await;
                     }
                 }
                 ws.drain();
                 let m = Method::from_str(&api.method.to_ascii_uppercase())
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| JourneyError::Harness(e.to_string()))?;
                 let path = subst_str(&api.path, &vars);
                 let body = api.body.as_ref().map(|b| subst_val(b, &vars, &jvars));
                 let poll_deadline = api
@@ -808,13 +1033,30 @@ pub async fn run_journey_t0(
                         let (st, new_ck, resp) = sb
                             .request_url_with_cookie(m.clone(), &path, ck, body.clone())
                             .await
-                            .map_err(|e| format!("{}: {e:?}", step.id))?;
+                            .map_err(|e| JourneyError::Harness(format!("{}: {e:?}", step.id)))?;
                         if let Some(c) = new_ck {
                             site_cookies.insert(origin, c);
                         }
                         (st, resp)
+                    } else if let Some(scope) = actor_mobile_scope(&step.actor) {
+                        let token = match mobile_tokens.get(scope) {
+                            Some(t) => t.clone(),
+                            None => {
+                                let t = sb
+                                    .provision_mobile_token(scope)
+                                    .await
+                                    .map_err(JourneyError::Harness)?;
+                                mobile_tokens.insert(scope.to_string(), t.clone());
+                                t
+                            }
+                        };
+                        sb.request_with_token(m.clone(), &path, &token, body.clone())
+                            .await
+                            .map_err(JourneyError::Harness)?
                     } else {
-                        sb.request(m.clone(), &path, body.clone()).await?
+                        sb.request(m.clone(), &path, body.clone())
+                            .await
+                            .map_err(JourneyError::Harness)?
                     };
                     let code = st.as_u16();
                     let err = if code != api.expect_status {
@@ -830,13 +1072,18 @@ pub async fn run_journey_t0(
                         (Some(_), Some(dl)) if Instant::now() < dl => {
                             sleep(Duration::from_millis(25)).await;
                         }
-                        (Some(e), _) => return Err(e),
+                        (Some(e), _) => return Err(JourneyError::Assertion(e)),
                     }
                 };
                 match api.wait_terminal.as_deref() {
                     Some("session") => {
-                        let sid = resp["sessionId"].as_str().ok_or("missing sessionId")?;
-                        let snap = sb.wait_for_session_terminal(sid).await?;
+                        let sid = resp["sessionId"]
+                            .as_str()
+                            .ok_or_else(|| JourneyError::Assertion("missing sessionId".into()))?;
+                        let snap = sb
+                            .wait_for_session_terminal(sid)
+                            .await
+                            .map_err(classify_wait_error)?;
                         let turn_st = snap["turns"]
                             .as_array()
                             .and_then(|ts| ts.last())
@@ -844,31 +1091,36 @@ pub async fn run_journey_t0(
                             .unwrap_or("");
                         let sess_st = snap["session"]["status"].as_str().unwrap_or("");
                         let want = api.expect_terminal_status.as_deref();
-                        check_terminal_status(
-                            &step.id,
-                            "session turn",
-                            turn_st,
-                            want,
-                            "completed",
-                        )?;
+                        check_terminal_status(&step.id, "session turn", turn_st, want, "completed")
+                            .map_err(JourneyError::Assertion)?;
                         if want.unwrap_or("completed") == "completed"
                             && matches!(sess_st, "failed" | "error")
                         {
-                            return Err(format!(
+                            return Err(JourneyError::Assertion(format!(
                                 "{}: session terminal status '{sess_st}'",
                                 step.id
-                            ));
+                            )));
                         }
                     }
                     Some("bot") => {
-                        let bid = resp["botId"].as_str().ok_or("missing botId")?;
-                        let cid = resp["conversationId"]
+                        let bid = resp["botId"]
                             .as_str()
-                            .ok_or("missing conversationId")?;
-                        let mid = resp["assistantMessage"]["messageId"]
-                            .as_str()
-                            .ok_or("missing assistantMessage.messageId")?;
-                        let payload = sb.wait_for_bot_terminal(bid, cid, mid).await?;
+                            .ok_or_else(|| JourneyError::Assertion("missing botId".into()))?;
+                        let cid = resp["conversationId"].as_str().ok_or_else(|| {
+                            JourneyError::Assertion("missing conversationId".into())
+                        })?;
+                        let mid =
+                            resp["assistantMessage"]["messageId"]
+                                .as_str()
+                                .ok_or_else(|| {
+                                    JourneyError::Assertion(
+                                        "missing assistantMessage.messageId".into(),
+                                    )
+                                })?;
+                        let payload = sb
+                            .wait_for_bot_terminal(bid, cid, mid)
+                            .await
+                            .map_err(classify_wait_error)?;
                         let phase = payload["messages"]
                             .as_array()
                             .and_then(|arr| {
@@ -882,11 +1134,17 @@ pub async fn run_journey_t0(
                             phase,
                             api.expect_terminal_status.as_deref(),
                             "done",
-                        )?;
+                        )
+                        .map_err(JourneyError::Assertion)?;
                     }
                     Some("room") => {
-                        let rid = resp["roomId"].as_str().ok_or("missing roomId")?;
-                        let room = sb.wait_for_room_terminal(rid).await?;
+                        let rid = resp["roomId"]
+                            .as_str()
+                            .ok_or_else(|| JourneyError::Assertion("missing roomId".into()))?;
+                        let room = sb
+                            .wait_for_room_terminal(rid)
+                            .await
+                            .map_err(classify_wait_error)?;
                         let state = room["state"].as_str().unwrap_or("");
                         check_terminal_status(
                             &step.id,
@@ -894,32 +1152,42 @@ pub async fn run_journey_t0(
                             state,
                             api.expect_terminal_status.as_deref(),
                             "COMPLETED",
-                        )?;
+                        )
+                        .map_err(JourneyError::Assertion)?;
                     }
                     Some("factory") => {
                         let pid = resp["projectId"]
                             .as_str()
                             .or_else(|| extract_project_id_from_path(&path))
                             .or_else(|| vars.get("VAR_PID").map(String::as_str))
-                            .ok_or("missing projectId")?;
+                            .ok_or_else(|| JourneyError::Assertion("missing projectId".into()))?;
                         let min_at = resp["updatedAt"].as_str().unwrap_or("");
                         let synchronous_pass_done = resp["action"]
                             .as_str()
                             .is_some_and(|a| matches!(a, "tick" | "scout"))
                             && resp["loop"]["lastPassAt"].is_string();
                         if synchronous_pass_done {
-                            sb.wait_for_factory_tick_settled(pid, min_at).await?;
+                            sb.wait_for_factory_tick_settled(pid, min_at)
+                                .await
+                                .map_err(classify_wait_error)?;
                         } else {
-                            sb.wait_for_factory_tick(pid, min_at).await?;
+                            sb.wait_for_factory_tick(pid, min_at)
+                                .await
+                                .map_err(classify_wait_error)?;
                         }
                     }
                     Some("botRun") => {
                         let bid = resp["botId"]
                             .as_str()
                             .or_else(|| vars.get("VAR_BOT_ID").map(String::as_str))
-                            .ok_or("missing botId")?;
-                        let rid = resp["runId"].as_str().ok_or("missing runId")?;
-                        let run = sb.wait_for_bot_run_terminal(bid, rid).await?;
+                            .ok_or_else(|| JourneyError::Assertion("missing botId".into()))?;
+                        let rid = resp["runId"]
+                            .as_str()
+                            .ok_or_else(|| JourneyError::Assertion("missing runId".into()))?;
+                        let run = sb
+                            .wait_for_bot_run_terminal(bid, rid)
+                            .await
+                            .map_err(classify_wait_error)?;
                         let state = run["state"].as_str().unwrap_or("");
                         check_terminal_status(
                             &step.id,
@@ -927,13 +1195,15 @@ pub async fn run_journey_t0(
                             state,
                             api.expect_terminal_status.as_deref(),
                             "DONE",
-                        )?;
+                        )
+                        .map_err(JourneyError::Assertion)?;
                     }
                     _ => {}
                 }
                 last = resp;
             }
-            save_from_value(&step.id, &last, &step.save, &mut vars, &mut jvars)?;
+            save_from_value(&step.id, &last, &step.save, &mut vars, &mut jvars)
+                .map_err(JourneyError::Assertion)?;
             let mut last_ws = Value::Null;
             for w in &step.ws_assert {
                 let mut peq = BTreeMap::new();
@@ -941,26 +1211,42 @@ pub async fn run_journey_t0(
                     peq.insert(pk.clone(), subst_val(pv, &vars, &jvars));
                 }
                 last_ws = ws
-                    .wait_for_event(&w.client, &w.event_type, w.within_ms, &peq)
-                    .await?;
+                    .wait_for_event_classified(&w.client, &w.event_type, w.within_ms, &peq)
+                    .await
+                    .map_err(JourneyError::from)?;
             }
-            save_from_value(&step.id, &last_ws, &step.save_ws, &mut vars, &mut jvars)?;
+            save_from_value(&step.id, &last_ws, &step.save_ws, &mut vars, &mut jvars)
+                .map_err(JourneyError::Assertion)?;
             if let Some(fa) = &step.fake_assert {
                 if let Some(rec) = &fa.recording {
-                    check_recording(&step.id, &sb.read_invocations()?, rec, &vars)?;
+                    let recs = sb.read_invocations().map_err(JourneyError::Harness)?;
+                    check_recording(&step.id, &recs, rec, &vars)
+                        .map_err(JourneyError::Assertion)?;
+                }
+                if let Some(no_inv) = &fa.no_invocations {
+                    let recs = sb.read_invocations().map_err(JourneyError::Harness)?;
+                    check_no_invocations(&step.id, &recs, no_inv)
+                        .map_err(JourneyError::Assertion)?;
                 }
                 if let Some(af_rec) = &fa.af_recording {
-                    check_af_recording(&step.id, &sb.read_af_invocations()?, af_rec, &vars)?;
+                    let recs = sb.read_af_invocations().map_err(JourneyError::Harness)?;
+                    check_af_recording(&step.id, &recs, af_rec, &vars)
+                        .map_err(JourneyError::Assertion)?;
                 }
                 if let Some(gh_rec) = &fa.gh_recording {
-                    check_gh_recording(&step.id, &sb.read_gh_invocations()?, gh_rec, &vars)?;
+                    let recs = sb.read_gh_invocations().map_err(JourneyError::Harness)?;
+                    check_gh_recording(&step.id, &recs, gh_rec, &vars)
+                        .map_err(JourneyError::Assertion)?;
                 }
             }
             if let Some(pa) = &step.profile_assert
                 && pa.unchanged
                 && sb.snapshot_profiles() != initial_profiles
             {
-                return Err(format!("{}: provider profile dir mutated", step.id));
+                return Err(JourneyError::Assertion(format!(
+                    "{}: provider profile dir mutated",
+                    step.id
+                )));
             }
             for db in &step.db_assert {
                 let mut res_db = db.clone();
@@ -968,16 +1254,18 @@ pub async fn run_journey_t0(
                     .where_eq
                     .values_mut()
                     .for_each(|v| *v = subst_val(v, &vars, &jvars));
-                check_db_assert(&sb.db_path(), &res_db)?;
+                check_db_assert_classified(&sb.db_path(), &res_db).map_err(JourneyError::from)?;
             }
             if let Some(sa) = &step.site_assert {
-                check_site(&step.id, &sites, sa)?;
+                check_site(&step.id, &sites, sa).map_err(JourneyError::Assertion)?;
             }
             for fa in &step.file_assert {
-                check_file_assert(&step.id, &sb, fa, &vars)?;
+                check_file_assert(&step.id, &sb, fa, &vars).map_err(JourneyError::from)?;
             }
         }
-        Ok::<_, String>(sb.read_invocations()?.len())
+        sb.read_invocations()
+            .map(|recs| recs.len())
+            .map_err(JourneyError::Harness)
     }
     .await;
 
@@ -1160,5 +1448,177 @@ mod tests {
             check_file_assert_in_root("t4", &sb_root, &ok_absent.path, &ok_absent, &vars).is_ok()
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn expect_fail_verdict_distinguishes_assertion_pass_and_harness_error() {
+        let path =
+            Path::new("tests/journeys-redlist/x02-estop-must-block-automation-run.journey.json");
+
+        let red = evaluate_expect_fail(
+            "X02",
+            path,
+            Err(JourneyError::Assertion("x2: status 200 != 403".into())),
+        );
+        assert_eq!(red.exit_code(), 0);
+        let red_msg = red.format_message();
+        assert!(red_msg.contains("still red (expected)"), "{red_msg}");
+        assert!(red_msg.contains("x2: status 200 != 403"), "{red_msg}");
+
+        let pass = evaluate_expect_fail(
+            "X02",
+            path,
+            Ok(JourneyRunReport {
+                id: "X02".into(),
+                steps_executed: 3,
+                invocations: 0,
+            }),
+        );
+        assert_eq!(pass.exit_code(), 1);
+        let pass_msg = pass.format_message();
+        assert!(
+            pass_msg.contains("tests/journeys/regression/"),
+            "{pass_msg}"
+        );
+        assert!(
+            pass_msg.contains("x02-estop-must-block-automation-run.journey.json"),
+            "{pass_msg}"
+        );
+
+        let harness = evaluate_expect_fail(
+            "X02",
+            path,
+            Err(JourneyError::Harness("server start failed".into())),
+        );
+        assert_ne!(harness.exit_code(), 0);
+        assert_eq!(harness.exit_code(), 2);
+        let harness_msg = harness.format_message();
+        assert!(harness_msg.contains("harness error"), "{harness_msg}");
+        assert!(harness_msg.contains("server start failed"), "{harness_msg}");
+    }
+
+    #[test]
+    fn recording_assert_checks_bypass_flags_and_no_invocations() {
+        let vars = BTreeMap::new();
+        let claude_bypass = InvocationRecord {
+            seq: 1,
+            provider: "claude".into(),
+            sandbox_flags: vec!["--dangerously-skip-permissions".into()],
+            bypass_flags: vec!["--dangerously-skip-permissions".into()],
+            ..InvocationRecord::default()
+        };
+        let codex_safe = InvocationRecord {
+            seq: 2,
+            provider: "codex".into(),
+            sandbox_flags: vec!["--json".into()],
+            bypass_flags: vec![],
+            ..InvocationRecord::default()
+        };
+        let recs = vec![claude_bypass, codex_safe];
+
+        assert!(
+            check_recording(
+                "s1",
+                &recs,
+                &RecordingAssert {
+                    invocation_order: Some(1),
+                    bypass_present: Some(true),
+                    bypass_flags_contains: vec!["--dangerously-skip-permissions".into()],
+                    ..RecordingAssert::default()
+                },
+                &vars,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_recording(
+                "s2",
+                &recs,
+                &RecordingAssert {
+                    invocation_order: Some(1),
+                    bypass_present: Some(false),
+                    ..RecordingAssert::default()
+                },
+                &vars,
+            )
+            .is_err()
+        );
+        assert!(
+            check_recording(
+                "s3",
+                &recs,
+                &RecordingAssert {
+                    invocation_order: Some(1),
+                    bypass_flags_not_contains: vec!["--dangerously-skip-permissions".into()],
+                    ..RecordingAssert::default()
+                },
+                &vars,
+            )
+            .is_err()
+        );
+        assert!(
+            check_recording(
+                "s4",
+                &recs,
+                &RecordingAssert {
+                    invocation_order: Some(2),
+                    bypass_present: Some(false),
+                    bypass_flags_not_contains: vec![
+                        "--dangerously-bypass-approvals-and-sandbox".into()
+                    ],
+                    ..RecordingAssert::default()
+                },
+                &vars,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_recording(
+                "s5",
+                &recs,
+                &RecordingAssert {
+                    invocation_order: Some(2),
+                    bypass_present: Some(true),
+                    ..RecordingAssert::default()
+                },
+                &vars,
+            )
+            .is_err()
+        );
+
+        assert!(check_no_invocations("n0", &[], &NoInvocationsAssert { provider: None }).is_ok());
+        assert!(
+            check_no_invocations(
+                "n1",
+                &[],
+                &NoInvocationsAssert {
+                    provider: Some("codex".into())
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            check_no_invocations("n2", &recs, &NoInvocationsAssert { provider: None }).is_err()
+        );
+        assert!(
+            check_no_invocations(
+                "n3",
+                &recs,
+                &NoInvocationsAssert {
+                    provider: Some("agy".into())
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            check_no_invocations(
+                "n4",
+                &recs,
+                &NoInvocationsAssert {
+                    provider: Some("codex".into())
+                }
+            )
+            .is_err()
+        );
     }
 }

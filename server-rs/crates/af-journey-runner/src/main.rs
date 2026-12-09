@@ -6,7 +6,10 @@ use std::process::ExitCode;
 
 use af_journey_runner::bench_server::{ServerBenchConfig, run_server_bench};
 use af_journey_runner::fake_cli::{run_fake_af_main, run_fake_cli_main, run_fake_gh_main};
-use af_journey_runner::runner::{run_journey_t0, serve_for_l2};
+use af_journey_runner::runner::{
+    ExpectFailOutcome, evaluate_expect_fail, run_journey_t0, run_journey_t0_classified,
+    serve_for_l2,
+};
 use af_journey_runner::sandbox::{
     find_repo_root, resolve_default_paths, resolve_fixtures_dir_for_journey_path,
     resolve_schema_path_for_journey_path,
@@ -26,6 +29,7 @@ struct CliOpts {
     mig: Option<PathBuf>,
     serve_l2: bool,
     exit_stdin: bool,
+    expect_fail: bool,
     cold_runs: usize,
     warm_requests: usize,
 }
@@ -67,6 +71,10 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
                 o.exit_stdin = true;
                 i += 1;
             }
+            "--expect-fail" if cmd == "run" => {
+                o.expect_fail = true;
+                i += 1;
+            }
             "--cold-runs" if cmd == "bench-server" => {
                 let raw = flag_val(args, &mut i, "--cold-runs")?;
                 o.cold_runs = raw
@@ -88,6 +96,9 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
     }
     if (cmd != "validate" && !pos.is_empty()) || pos.len() > 1 {
         return Err(format!("unexpected positional argument for {cmd}"));
+    }
+    if o.expect_fail && o.serve_l2 {
+        return Err("--expect-fail cannot be combined with --serve-for-l2".into());
     }
     if cmd == "validate" {
         o.dir = pos.into_iter().next().or(o.dir);
@@ -140,7 +151,7 @@ fn find_spec(sel: &str, dir: Option<&Path>) -> Result<JourneySpec, String> {
     Err(format!("journey not found: {sel}"))
 }
 
-async fn execute(cmd: &str, o: CliOpts) -> Result<(), String> {
+async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
     match cmd {
         "validate" => {
             let root = default_dir(o.dir)?;
@@ -151,13 +162,13 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<(), String> {
                 let _ = load_spec(&f)?;
             }
             println!("{}", json!({"ok": true}));
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         "self-test" => {
             let paths = resolve_default_paths(o.srv.as_deref(), o.mig.as_deref())?;
             run_class_a_self_tests(&paths).await?;
             println!("{}", json!({"selfTests": "pass", "count": 3}));
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         "run" => {
             if o.tier != "fake" {
@@ -179,7 +190,8 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<(), String> {
                     .as_deref()
                     .map(|s| find_spec(s, dir.as_deref()))
                     .transpose()?;
-                return serve_for_l2(spec.as_ref(), &paths, o.exit_stdin).await;
+                serve_for_l2(spec.as_ref(), &paths, o.exit_stdin).await?;
+                return Ok(ExitCode::SUCCESS);
             }
             let files = match &o.only {
                 Some(sel) if Path::new(sel).is_file() => {
@@ -193,6 +205,46 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<(), String> {
                     collect_journeys(&dir)?
                 }
             };
+            if o.expect_fail {
+                let mut matched = 0usize;
+                let mut has_harness_error = false;
+                let mut has_unexpected_pass = false;
+                for f in files {
+                    let spec = load_spec(&f)?;
+                    if o.only
+                        .as_deref()
+                        .is_some_and(|s| !Path::new(s).is_file() && spec.id != s)
+                    {
+                        continue;
+                    }
+                    matched += 1;
+                    let res = run_journey_t0_classified(&spec, &paths).await;
+                    let outcome = evaluate_expect_fail(&spec.id, &f, res);
+                    match &outcome {
+                        ExpectFailOutcome::StillRed { .. } => {
+                            println!("{}", outcome.format_message());
+                        }
+                        ExpectFailOutcome::UnexpectedPass { .. } => {
+                            has_unexpected_pass = true;
+                            eprintln!("ERROR: {}", outcome.format_message());
+                        }
+                        ExpectFailOutcome::HarnessError { .. } => {
+                            has_harness_error = true;
+                            eprintln!("ERROR: {}", outcome.format_message());
+                        }
+                    }
+                }
+                if matched == 0 {
+                    return Err("no matching journeys".into());
+                }
+                if has_harness_error {
+                    return Ok(ExitCode::from(2));
+                }
+                if has_unexpected_pass {
+                    return Ok(ExitCode::from(1));
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
             let mut reports = Vec::new();
             for f in files {
                 let spec = load_spec(&f)?;
@@ -209,7 +261,7 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<(), String> {
             }
             let out = json!({"t0":"pass","live":{"pass":0,"fail":0,"notRun":0},"reports":reports});
             println!("{out}");
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         "bench-server" => {
             let paths = resolve_default_paths(o.srv.as_deref(), o.mig.as_deref())?;
@@ -224,7 +276,7 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<(), String> {
                 "{}",
                 serde_json::to_string(&report).map_err(|e| e.to_string())?
             );
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         _ => Err(format!("unknown command: {cmd}")),
     }
@@ -267,7 +319,7 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     };
     match rt.block_on(execute(cmd, opts)) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("ERROR: {err}");
             ExitCode::from(1)
@@ -303,5 +355,15 @@ mod tests {
         assert!(parse_cli("run", &v(&["extra-pos"])).is_err());
         let val = parse_cli("validate", &v(&["tests/journeys"])).expect("v");
         assert_eq!(val.dir, Some("tests/journeys".into()));
+
+        let ef = parse_cli(
+            "run",
+            &v(&["--tier", "fake", "--expect-fail", "--only", "X01"]),
+        )
+        .expect("expect-fail");
+        assert!(ef.expect_fail);
+        assert_eq!(ef.only.as_deref(), Some("X01"));
+        assert!(parse_cli("validate", &v(&["--expect-fail"])).is_err());
+        assert!(parse_cli("run", &v(&["--expect-fail", "--serve-for-l2"])).is_err());
     }
 }

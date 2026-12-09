@@ -114,10 +114,43 @@ pub struct RecordingAssert {
     pub resume_token_present: Option<bool>,
     pub sandbox_flags_contains: Vec<String>,
     pub sandbox_flags_not_contains: Vec<String>,
+    pub bypass_present: Option<bool>,
+    pub bypass_flags_contains: Vec<String>,
+    pub bypass_flags_not_contains: Vec<String>,
     pub readable_dirs_contains: Vec<String>,
     pub cwd_contains: Vec<String>,
     pub cwd_not_contains: Vec<String>,
     pub mcp_calls_contains: Vec<String>,
+}
+
+impl RecordingAssert {
+    pub fn is_empty(&self) -> bool {
+        self.invocation_order.is_none()
+            && self.provider.is_none()
+            && self.model.is_none()
+            && self.effort.is_none()
+            && self.account_env_key_prefix.is_none()
+            && self.instructions_contains.is_empty()
+            && self.instructions_not_contains.is_empty()
+            && self.prompt_contains.is_empty()
+            && self.prompt_not_contains.is_empty()
+            && self.resume_token_present.is_none()
+            && self.sandbox_flags_contains.is_empty()
+            && self.sandbox_flags_not_contains.is_empty()
+            && self.bypass_present.is_none()
+            && self.bypass_flags_contains.is_empty()
+            && self.bypass_flags_not_contains.is_empty()
+            && self.readable_dirs_contains.is_empty()
+            && self.cwd_contains.is_empty()
+            && self.cwd_not_contains.is_empty()
+            && self.mcp_calls_contains.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct NoInvocationsAssert {
+    pub provider: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -172,6 +205,7 @@ impl GhRecordingAssert {
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct FakeAssert {
     pub recording: Option<RecordingAssert>,
+    pub no_invocations: Option<NoInvocationsAssert>,
     pub af_recording: Option<AfRecordingAssert>,
     pub gh_recording: Option<GhRecordingAssert>,
 }
@@ -297,6 +331,14 @@ pub struct JourneySpec {
     pub steps: Vec<StepSpec>,
 }
 
+pub fn actor_mobile_scope(actor: &str) -> Option<&str> {
+    match actor {
+        "mobile:standard" => Some("mobile:standard"),
+        "mobile:readonly" => Some("mobile:readonly"),
+        _ => None,
+    }
+}
+
 pub fn is_valid_sql_ident(name: &str) -> bool {
     let mut c = name.chars();
     let h = c
@@ -381,6 +423,12 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
         {
             return Err(format!("invalid or duplicate step id '{}'", st.id));
         }
+        if st.actor.starts_with("mobile:") && actor_mobile_scope(&st.actor).is_none() {
+            return Err(format!(
+                "step '{}' unsupported mobile actor '{}'",
+                st.id, st.actor
+            ));
+        }
         if let Some(a) = &st.api {
             let m = a.method.to_ascii_uppercase();
             let ok = matches!(
@@ -401,8 +449,12 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
                 return Err(format!("step '{}' invalid api spec", st.id));
             }
         }
-        if st.fake_assert.as_ref().is_some_and(|fa| {
-            (fa.recording.is_none() && fa.af_recording.is_none() && fa.gh_recording.is_none())
+        if let Some(fa) = &st.fake_assert {
+            if (fa.recording.is_none()
+                && fa.no_invocations.is_none()
+                && fa.af_recording.is_none()
+                && fa.gh_recording.is_none())
+                || fa.recording.as_ref().is_some_and(RecordingAssert::is_empty)
                 || fa
                     .af_recording
                     .as_ref()
@@ -411,8 +463,18 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
                     .gh_recording
                     .as_ref()
                     .is_some_and(GhRecordingAssert::is_empty)
-        }) {
-            return Err(format!("step '{}' empty fakeAssert", st.id));
+            {
+                return Err(format!("step '{}' empty fakeAssert", st.id));
+            }
+            if let Some(ni) = &fa.no_invocations
+                && let Some(prov) = &ni.provider
+                && !SUPPORTED_PROVIDERS.contains(&prov.as_str())
+            {
+                return Err(format!(
+                    "step '{}' unsupported noInvocations provider '{prov}'",
+                    st.id
+                ));
+            }
         }
         if let Some(wa) = &st.ws_action
             && (!clients.contains(wa.client.as_str())
@@ -598,5 +660,89 @@ mod tests {
         bad_file["steps"][0]["fileAssert"] =
             json!([{"path": "/tmp/x", "exists": false, "contains": ["nope"]}]);
         assert!(chk(bad_file).is_err());
+    }
+
+    #[test]
+    fn validates_no_invocations_bypass_asserts_and_mobile_actors() {
+        let chk = |d: Value| parse_and_validate_journey(&d.to_string());
+
+        let mut no_inv_all = base_doc();
+        no_inv_all["steps"][0]["fakeAssert"] = json!({"noInvocations": {}});
+        assert!(chk(no_inv_all).is_ok());
+
+        for prov in SUPPORTED_PROVIDERS {
+            let mut d = base_doc();
+            d["steps"][0]["fakeAssert"] = json!({"noInvocations": {"provider": prov}});
+            assert!(chk(d).is_ok(), "{prov}");
+        }
+
+        let mut bad_prov = base_doc();
+        bad_prov["steps"][0]["fakeAssert"] = json!({"noInvocations": {"provider": "unknown"}});
+        assert!(chk(bad_prov).is_err());
+
+        let mut bad_field = base_doc();
+        bad_field["steps"][0]["fakeAssert"] = json!({"noInvocations": {"unknownField": true}});
+        assert!(chk(bad_field).is_err());
+
+        let mut empty_rec = base_doc();
+        empty_rec["steps"][0]["fakeAssert"] = json!({"recording": {}});
+        assert!(chk(empty_rec).is_err());
+
+        let mut ok_bypass = base_doc();
+        ok_bypass["steps"][0]["fakeAssert"] = json!({
+            "recording": {
+                "bypassPresent": false,
+                "bypassFlagsContains": [],
+                "bypassFlagsNotContains": ["--dangerously-skip-permissions"]
+            }
+        });
+        assert!(chk(ok_bypass).is_ok());
+
+        for actor in ["mobile:standard", "mobile:readonly", "clientA"] {
+            let mut d = base_doc();
+            d["steps"][0]["actor"] = json!(actor);
+            assert!(chk(d).is_ok(), "{actor}");
+        }
+        assert_eq!(
+            actor_mobile_scope("mobile:standard"),
+            Some("mobile:standard")
+        );
+        assert_eq!(
+            actor_mobile_scope("mobile:readonly"),
+            Some("mobile:readonly")
+        );
+        assert_eq!(actor_mobile_scope("clientA"), None);
+
+        let mut bad_mobile = base_doc();
+        bad_mobile["steps"][0]["actor"] = json!("mobile:admin");
+        assert!(chk(bad_mobile).is_err());
+
+        let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("repo root")
+            .join("tests/journeys/schema/journey.v1.schema.json");
+        let raw_schema = std::fs::read_to_string(&schema_path).expect("read schema");
+        let doc = validate_schema_document(&raw_schema).expect("valid schema");
+        assert!(
+            doc.pointer("/$defs/fakeAssert/properties/noInvocations")
+                .is_some()
+        );
+        assert!(
+            doc.pointer("/$defs/noInvocationsAssert/properties/provider/enum")
+                .is_some()
+        );
+        assert!(
+            doc.pointer("/$defs/recordingAssert/properties/bypassPresent")
+                .is_some()
+        );
+        assert!(
+            doc.pointer("/$defs/recordingAssert/properties/bypassFlagsContains")
+                .is_some()
+        );
+        assert!(
+            doc.pointer("/$defs/recordingAssert/properties/bypassFlagsNotContains")
+                .is_some()
+        );
     }
 }

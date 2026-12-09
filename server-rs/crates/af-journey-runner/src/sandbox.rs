@@ -837,10 +837,70 @@ impl OutOfProcessSandbox {
         path: &str,
         body: Option<Value>,
     ) -> Result<(StatusCode, Value), String> {
+        self.request_with_token(method, path, SANDBOX_TOKEN, body)
+            .await
+    }
+
+    pub async fn request_with_token(
+        &self,
+        method: Method,
+        path: &str,
+        token: &str,
+        body: Option<Value>,
+    ) -> Result<(StatusCode, Value), String> {
         let url = format!("{}{path}", self.base_url);
-        loopback_http(method, &url, Some(SANDBOX_TOKEN), body)
+        loopback_http(method, &url, Some(token), body)
             .await
             .map_err(|e| format!("req {path}: {e:?}"))
+    }
+
+    pub async fn provision_mobile_token(&self, scope: &str) -> Result<String, String> {
+        let (pair_st, pair_body) = self
+            .request(
+                Method::POST,
+                "/api/network/mobile-pair",
+                Some(json!({ "allowLoopback": true, "scope": scope })),
+            )
+            .await?;
+        if pair_st != StatusCode::OK {
+            return Err(format!(
+                "mobile-pair ({scope}) failed: {pair_st} {pair_body}"
+            ));
+        }
+        let code = pair_body["code"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| format!("mobile-pair ({scope}) missing code: {pair_body}"))?;
+        let exchange_url = format!("{}/api/auth/pair/exchange", self.base_url);
+        let (ex_st, ex_body) = loopback_http(
+            Method::POST,
+            &exchange_url,
+            None,
+            Some(json!({
+                "code": code,
+                "scope": scope,
+                "deviceName": format!("Journey {scope}"),
+                "platform": "ios",
+            })),
+        )
+        .await
+        .map_err(|e| format!("pair exchange ({scope}): {e:?}"))?;
+        if ex_st != StatusCode::OK {
+            return Err(format!("pair exchange ({scope}) failed: {ex_st} {ex_body}"));
+        }
+        let actual_scope = ex_body["scope"].as_str().unwrap_or("");
+        if actual_scope != scope {
+            return Err(format!(
+                "pair exchange scope mismatch: expected '{scope}', got '{actual_scope}'"
+            ));
+        }
+        let tok = ex_body["sessionToken"]
+            .as_str()
+            .filter(|t| t.starts_with("cds_"))
+            .ok_or_else(|| {
+                format!("pair exchange ({scope}) missing cds_ sessionToken: {ex_body}")
+            })?;
+        Ok(tok.to_string())
     }
 
     pub async fn wait_for_session_terminal(&self, sid: &str) -> Result<Value, String> {

@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use af_journey_runner::local_sites::LocalSitesHarness;
-use af_journey_runner::runner::run_journey_t0;
+use af_journey_runner::runner::{JourneyError, run_journey_t0, run_journey_t0_classified};
 use af_journey_runner::sandbox::{
     RunnerPaths, loopback_http, loopback_http_with_cookie, validate_loopback_url,
 };
@@ -317,4 +317,297 @@ async fn runner_cli_anchors_fixtures_and_schema_from_unrelated_cwd() {
         .expect("w");
     assert!(st.success());
     let _ = fs::remove_dir_all(&unrelated);
+}
+
+#[tokio::test]
+async fn expect_fail_cli_distinguishes_assertion_failure_pass_and_harness_errors() {
+    let p = ensure_paths();
+    let dir = std::env::temp_dir().join(format!("af-expect-fail-cli-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let run_ef = |file: &Path, srv: &Path| {
+        Command::new(&p.runner_bin)
+            .args(["run", "--tier", "fake", "--expect-fail", "--only"])
+            .arg(file)
+            .arg("--server-bin")
+            .arg(srv)
+            .arg("--migrations-dir")
+            .arg(&p.migrations_dir)
+            .output()
+            .expect("spawn runner")
+    };
+
+    let red_path = dir.join("still-red.journey.json");
+    fs::write(
+        &red_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "EF-red",
+            "title": "expected assertion failure",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [{
+                "id": "s1-red",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "expect 403 on health to fail assertion",
+                "api": { "method": "GET", "path": "/api/health", "expectStatus": 403 }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write red");
+    let red_out = run_ef(&red_path, &p.server_bin);
+    let red_stdout = String::from_utf8_lossy(&red_out.stdout);
+    assert_eq!(
+        red_out.status.code(),
+        Some(0),
+        "stdout={red_stdout} stderr={}",
+        String::from_utf8_lossy(&red_out.stderr)
+    );
+    assert!(red_stdout.contains("still red (expected)"), "{red_stdout}");
+    assert!(red_stdout.contains("status 200 != 403"), "{red_stdout}");
+
+    let pass_path = dir.join("now-green.journey.json");
+    fs::write(
+        &pass_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "EF-pass",
+            "title": "unexpected pass",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [{
+                "id": "s1-pass",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "health returns 200",
+                "api": { "method": "GET", "path": "/api/health", "expectStatus": 200 }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write pass");
+    let pass_out = run_ef(&pass_path, &p.server_bin);
+    let pass_stderr = String::from_utf8_lossy(&pass_out.stderr);
+    assert_eq!(pass_out.status.code(), Some(1), "stderr={pass_stderr}");
+    assert!(
+        pass_stderr.contains("tests/journeys/regression/"),
+        "{pass_stderr}"
+    );
+    assert!(
+        pass_stderr.contains(&pass_path.display().to_string()),
+        "{pass_stderr}"
+    );
+
+    let bad_schema_path = dir.join("bad-schema.journey.json");
+    fs::write(&bad_schema_path, r#"{"schemaVersion": 99}"#).expect("write bad schema");
+    let schema_out = run_ef(&bad_schema_path, &p.server_bin);
+    assert_ne!(schema_out.status.code(), Some(0));
+
+    let missing_srv = dir.join("nonexistent-af-desk-server");
+    let srv_out = run_ef(&red_path, &missing_srv);
+    assert_ne!(srv_out.status.code(), Some(0));
+
+    let bad_db_path = dir.join("bad-db.journey.json");
+    fs::write(
+        &bad_db_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "EF-bad-db",
+            "title": "harness db error must not count as expected red",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [{
+                "id": "s1-bad-db",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "query nonexistent table",
+                "api": { "method": "GET", "path": "/api/health", "expectStatus": 200 },
+                "dbAssert": [{ "table": "no_such_table_xyz", "minRows": 1 }]
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write bad db");
+    let db_out = run_ef(&bad_db_path, &p.server_bin);
+    assert_ne!(db_out.status.code(), Some(0));
+    assert_eq!(db_out.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn no_invocations_assert_checks_all_and_per_provider_end_to_end() {
+    let paths = ensure_paths();
+    let mut doc = json!({
+        "schemaVersion": 1,
+        "id": "T-no-invocations",
+        "title": "noInvocations all and per provider",
+        "category": "regression",
+        "ciBucket": "ci1",
+        "tiers": ["T0_fake"],
+        "maxLiveTurns": 0,
+        "fixtures": {
+            "fakeProviders": {
+                "claude": { "mode": "ok" },
+                "codex": { "mode": "ok" }
+            }
+        },
+        "steps": [
+            {
+                "id": "s1-zero-before-turn",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "no provider invoked initially",
+                "api": { "method": "GET", "path": "/api/health", "expectStatus": 200 },
+                "fakeAssert": { "noInvocations": {} }
+            },
+            {
+                "id": "s2-claude-only",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "invoke claude and assert codex not invoked",
+                "api": {
+                    "method": "POST",
+                    "path": "/api/sessions",
+                    "expectStatus": 201,
+                    "waitTerminal": "session",
+                    "body": { "provider": "claude", "text": "hello", "cwd": "$REPO_MAIN" }
+                },
+                "fakeAssert": {
+                    "recording": {
+                        "provider": "claude",
+                        "bypassPresent": false
+                    },
+                    "noInvocations": { "provider": "codex" }
+                }
+            }
+        ]
+    });
+    let ok_spec = parse_and_validate_journey(&doc.to_string()).expect("ok spec");
+    let rep = run_journey_t0_classified(&ok_spec, &paths)
+        .await
+        .expect("ok run");
+    assert_eq!(rep.invocations, 1);
+
+    let mut fail_claude = doc.clone();
+    fail_claude["steps"]
+        .as_array_mut()
+        .expect("steps")
+        .push(json!({
+            "id": "s3-assert-no-claude",
+            "tier": "T0",
+            "actor": "clientA",
+            "intent": "must fail because claude was invoked",
+            "fakeAssert": { "noInvocations": { "provider": "claude" } }
+        }));
+    let fc_spec = parse_and_validate_journey(&fail_claude.to_string()).expect("fc spec");
+    let fc_err = run_journey_t0_classified(&fc_spec, &paths)
+        .await
+        .expect_err("claude invoked");
+    assert!(
+        matches!(fc_err, JourneyError::Assertion(ref m) if m.contains("provider 'claude'")),
+        "{fc_err:?}"
+    );
+
+    doc["steps"].as_array_mut().expect("steps").push(json!({
+        "id": "s3-assert-no-any",
+        "tier": "T0",
+        "actor": "clientA",
+        "intent": "must fail because a provider was invoked",
+        "fakeAssert": { "noInvocations": {} }
+    }));
+    let fa_spec = parse_and_validate_journey(&doc.to_string()).expect("fa spec");
+    let fa_err = run_journey_t0_classified(&fa_spec, &paths)
+        .await
+        .expect_err("any invoked");
+    assert!(
+        matches!(fa_err, JourneyError::Assertion(ref m) if m.contains("expected 0 provider invocations")),
+        "{fa_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn mobile_actor_provisions_cds_token_and_enforces_scope_end_to_end() {
+    let paths = ensure_paths();
+    let doc = json!({
+        "schemaVersion": 1,
+        "id": "T-mobile-actor",
+        "title": "mobile:standard and mobile:readonly actor scopes",
+        "category": "regression",
+        "ciBucket": "ci1",
+        "tiers": ["T0_fake"],
+        "maxLiveTurns": 0,
+        "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+        "steps": [
+            {
+                "id": "m1-standard-allowed",
+                "tier": "T0",
+                "actor": "mobile:standard",
+                "intent": "mobile:standard authenticates on allowed endpoint",
+                "api": { "method": "GET", "path": "/api/bots", "expectStatus": 200 }
+            },
+            {
+                "id": "m2-standard-denied-secrets",
+                "tier": "T0",
+                "actor": "mobile:standard",
+                "intent": "mobile:standard is denied /api/secrets by is_cds_denied_path",
+                "api": {
+                    "method": "GET",
+                    "path": "/api/secrets",
+                    "expectStatus": 403,
+                    "expectJson": { "/error/code": "forbidden" }
+                }
+            },
+            {
+                "id": "m3-owner-allowed-secrets",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "owner actor can read /api/secrets",
+                "api": { "method": "GET", "path": "/api/secrets", "expectStatus": 200 }
+            },
+            {
+                "id": "m4-readonly-denied-mutation",
+                "tier": "T0",
+                "actor": "mobile:readonly",
+                "intent": "mobile:readonly cannot mutate /api/bots",
+                "api": {
+                    "method": "POST",
+                    "path": "/api/bots",
+                    "expectStatus": 403,
+                    "body": { "botId": "ro-bot", "slug": "ro-bot", "displayName": "RO" },
+                    "expectJson": { "/error/code": "forbidden" }
+                }
+            },
+            {
+                "id": "m5-reprovision-after-restart",
+                "tier": "T0",
+                "actor": "mobile:standard",
+                "intent": "re-provisions mobile token after server restart",
+                "serverControl": { "action": "restart" },
+                "api": {
+                    "method": "GET",
+                    "path": "/api/secrets",
+                    "expectStatus": 403,
+                    "expectJson": { "/error/code": "forbidden" }
+                }
+            }
+        ]
+    });
+    let spec = parse_and_validate_journey(&doc.to_string()).expect("mobile spec");
+    let rep = run_journey_t0_classified(&spec, &paths)
+        .await
+        .expect("mobile actor journey");
+    assert_eq!(rep.steps_executed, 5);
 }
