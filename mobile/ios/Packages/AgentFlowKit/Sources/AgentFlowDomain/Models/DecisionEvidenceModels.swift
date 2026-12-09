@@ -3,25 +3,28 @@ import Foundation
 
 public enum DecisionEvidenceKind: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
     case fileLine = "file_line", commandOutput = "command_output", measuredValue = "measured_value", link = "link"
+    case conversationRef = "conversation_ref"
     public init?(wireValue: String?) { guard let wireValue else { return nil }; self.init(rawValue: wireValue) }
     public var chipLabelKo: String {
-        switch self { case .fileLine: return "파일"; case .commandOutput: return "명령"; case .measuredValue: return "실측"; case .link: return "링크" }
+        switch self { case .fileLine: return "파일"; case .commandOutput: return "명령"; case .measuredValue: return "실측"; case .link: return "링크"; case .conversationRef: return "대화" }
     }
 }
 
 public struct DecisionEvidenceItem: Codable, Sendable, Equatable, Hashable {
     public let kind: String
-    public let path, command, output, metric, value, url, title, note: String?
+    public let path, command, output, metric, value, url, title, note, messageId, quote: String?
     public let line, lineEnd: Int?
 
     public init(
         kind: String, path: String? = nil, line: Int? = nil, lineEnd: Int? = nil,
         command: String? = nil, output: String? = nil, metric: String? = nil, value: String? = nil,
-        url: String? = nil, title: String? = nil, note: String? = nil
+        url: String? = nil, title: String? = nil, note: String? = nil,
+        messageId: String? = nil, quote: String? = nil
     ) {
         self.kind = kind; self.path = path; self.line = line; self.lineEnd = lineEnd
         self.command = command; self.output = output; self.metric = metric; self.value = value
         self.url = url; self.title = title; self.note = note
+        self.messageId = messageId; self.quote = quote
     }
 
     public var knownKind: DecisionEvidenceKind? { DecisionEvidenceKind(wireValue: kind) }
@@ -45,9 +48,26 @@ public struct DecisionEvidenceItem: Codable, Sendable, Equatable, Hashable {
             return "\(DecisionEvidenceValidator.cleanText(metric ?? "", preserveNewlines: false)) = \(DecisionEvidenceValidator.cleanText(value ?? "", preserveNewlines: false))"
         case .link:
             return safeExternalURL?.absoluteString ?? ""
+        case .conversationRef:
+            return Self.conversationChipText(quote ?? "")
         case nil:
             return note.map { DecisionEvidenceValidator.cleanText($0, preserveNewlines: false) } ?? ""
         }
+    }
+
+    private static let maxConversationChipScalars = 80
+
+    static func cleanedConversationQuote(_ raw: String) -> String {
+        UnicodeWhiteSpace.trimmed(DecisionEvidenceValidator.cleanText(raw, preserveNewlines: false))
+    }
+
+    private static func conversationChipText(_ raw: String) -> String {
+        let quote = cleanedConversationQuote(raw)
+        let scalars = quote.unicodeScalars
+        guard scalars.count > maxConversationChipScalars else { return "“\(quote)”" }
+        var clipped = String.UnicodeScalarView()
+        clipped.append(contentsOf: scalars.prefix(maxConversationChipScalars - 1))
+        return "“\(String(clipped))…”"
     }
 
     public var formattedSecondaryText: String? {
@@ -107,6 +127,7 @@ public struct DecisionUnverifiedItem: Codable, Sendable, Equatable, Hashable {
         case "evidence_rejected": return DecisionCardCopy.evidenceRejectedCodeNote
         case "file_not_found": return DecisionCardCopy.fileNotFoundCodeNote
         case "line_out_of_range": return DecisionCardCopy.lineOutOfRangeCodeNote
+        case "quote_not_found": return DecisionCardCopy.quoteNotFoundCodeNote
         default: return nil
         }
     }
@@ -176,14 +197,20 @@ public struct DecisionCardTriangulation: Codable, Sendable, Equatable, Hashable 
         guard outcome == .split else { return [] }
         return Set(votes.map { DecisionEvidenceValidator.cleanText($0.optionId, preserveNewlines: false) }.filter { !$0.isEmpty })
     }
+    public static func displayEvidenceRef(_ raw: String) -> String {
+        let ref = DecisionEvidenceValidator.cleanText(raw, preserveNewlines: false)
+        if ref == "conv:purged" { return DecisionCardCopy.purgedQuoteRefLabel }
+        return ref.hasPrefix("conv:") ? DecisionCardCopy.conversationRefLabel : ref
+    }
+
     public var splitDifferingEvidenceRefs: [String] {
         guard outcome == .split, votes.count >= 2 else { return [] }
-        let sets = votes.map { Set($0.evidenceRefs.map { DecisionEvidenceValidator.cleanText($0, preserveNewlines: false) }.filter { !$0.isEmpty }) }
+        let sets = votes.map { Set($0.evidenceRefs.map(Self.displayEvidenceRef).filter { !$0.isEmpty }) }
         var seen: Set<String> = []
         var differing: [String] = []
         for vote in votes {
             for raw in vote.evidenceRefs {
-                let ref = DecisionEvidenceValidator.cleanText(raw, preserveNewlines: false)
+                let ref = Self.displayEvidenceRef(raw)
                 if !ref.isEmpty, seen.insert(ref).inserted, !sets.allSatisfy({ $0.contains(ref) }) { differing.append(ref) }
             }
         }
@@ -228,7 +255,7 @@ public enum RoomCardEvidenceState: String, Codable, Sendable, Equatable, Hashabl
 }
 
 public enum DecisionCardCopy {
-    public static let evidenceNotice = "에이전트 제시 근거 · 호스트는 형식만 확인"
+    public static let evidenceNotice = "에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인"
     public static let missingEvidenceNotice = "근거 미제시"
     public static let impactLabel = "영향 범위"
     public static let prosLabel = "장점"
@@ -242,6 +269,9 @@ public enum DecisionCardCopy {
     public static let evidenceRejectedCodeNote = "(근거 구조 오류로 전체 제외)"
     public static let fileNotFoundCodeNote = "(파일 없음)"
     public static let lineOutOfRangeCodeNote = "(줄 범위 밖)"
+    public static let quoteNotFoundCodeNote = "(대화에 없음)"
+    public static let conversationRefLabel = "대화 인용"
+    public static let purgedQuoteRefLabel = "삭제된 인용"
 
     public static func verifiedEvidenceCountLabel(_ count: Int) -> String { "근거 확인 \(count)건" }
     public static func failedEvidenceCountLabel(_ count: Int) -> String { "확인 실패 \(count)건" }
@@ -253,7 +283,8 @@ public enum DecisionCardCopy {
             evidenceNotice, missingEvidenceNotice, impactLabel, prosLabel, consLabel,
             recommendationBadge, unverifiedHeader, triangulationSectionLabel, splitHighlightLabel,
             invalidEvidenceCodeNote, optionMismatchCodeNote, evidenceRejectedCodeNote,
-            fileNotFoundCodeNote, lineOutOfRangeCodeNote,
+            fileNotFoundCodeNote, lineOutOfRangeCodeNote, quoteNotFoundCodeNote,
+            conversationRefLabel, purgedQuoteRefLabel,
             verifiedEvidenceCountLabel(1), failedEvidenceCountLabel(1), overflowLabel(1)
         ] + DecisionEvidenceKind.allCases.map(\.chipLabelKo)
           + DecisionTriangulationOutcome.allCases.map(\.labelKo)
@@ -356,6 +387,7 @@ public enum DecisionEvidenceValidator {
             return !cleanText(item.metric ?? "", preserveNewlines: false).isEmpty
                 && !cleanText(item.value ?? "", preserveNewlines: false).isEmpty
         case .link: return item.url.flatMap(safeWebURL) != nil
+        case .conversationRef: return !DecisionEvidenceItem.cleanedConversationQuote(item.quote ?? "").isEmpty
         case nil: return !cleanText(item.kind, preserveNewlines: false).isEmpty
         }
     }

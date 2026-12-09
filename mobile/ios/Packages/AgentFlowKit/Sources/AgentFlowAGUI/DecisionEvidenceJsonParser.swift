@@ -20,7 +20,8 @@ public enum DecisionEvidenceJsonParser {
             line: strictOptionalInt(map["line"], invalidSentinel: isFileLine ? -1 : nil),
             lineEnd: strictOptionalInt(map["lineEnd"], invalidSentinel: isFileLine ? -1 : nil),
             command: string(map["command"]), output: string(map["output"]), metric: string(map["metric"]),
-            value: string(map["value"]), url: string(map["url"]), title: string(map["title"]), note: string(map["note"])
+            value: string(map["value"]), url: string(map["url"]), title: string(map["title"]), note: string(map["note"]),
+            messageId: string(map["messageId"]), quote: string(map["quote"])
         )
     }
 

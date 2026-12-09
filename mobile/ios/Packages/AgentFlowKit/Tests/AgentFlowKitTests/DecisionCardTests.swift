@@ -46,7 +46,7 @@ final class DecisionCardTests: XCTestCase {
         XCTAssertEqual(block.options[0].claims.cons.count, 1)
         let pres = DecisionCardPresentation(block: block)
         XCTAssertFalse(pres.isEmpty)
-        XCTAssertEqual(pres.evidenceNotice, "에이전트 제시 근거 · 호스트는 형식만 확인")
+        XCTAssertEqual(pres.evidenceNotice, "에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인")
         let rec = try XCTUnwrap(pres.recommendation)
         XCTAssertEqual(rec.optionId, "opt-a"); XCTAssertEqual(rec.optionLabel, "점진 배포"); XCTAssertEqual(rec.reason, "변경 범위가 작음")
         XCTAssertEqual(rec.evidence.first?.formattedPrimaryText, "server-rs/crates/af-desk-server/src/agy_routing.rs:619")
@@ -556,5 +556,165 @@ final class DecisionCardTests: XCTestCase {
             MarkdownBlockParser.splitting(text, replacingA2UiFences: [0]),
             [.text("앞"), .fence(0), .text("중간\n```a2ui\n{}\n```\n뒤")]
         )
+    }
+
+    private func conversationRefFixture(_ name: String) throws -> [String: JsonValue] {
+        var url = URL(fileURLWithPath: #filePath)
+        for _ in 0..<7 { url.deleteLastPathComponent() }
+        url.appendPathComponent("design/fixtures/decision-cards/conversation-ref/\(name)")
+        return try JSONDecoder().decode([String: JsonValue].self, from: Data(contentsOf: url))
+    }
+
+    private func storedConversationBlock(claimText: String, evidence: [JsonValue], unverified: [JsonValue] = []) throws -> GenUiBlock {
+        let content: [String: JsonValue] = [
+            "blockId": .string("blk-conv"), "kind": .string("choice_list"), "title": .string("대화 근거"), "status": .string("open"),
+            "options": .array([
+                .object([
+                    "id": .string("a"), "title": .string("안 A"),
+                    "impact": .array([.object(["text": .string(claimText), "evidence": .array(evidence)])])
+                ]),
+                .object(["id": .string("b"), "title": .string("안 B")])
+            ]),
+            "unverified": .array(unverified)
+        ]
+        return try XCTUnwrap(GenUiActivityMapper.block(from: AgUiActivityItem(id: "genui:blk-conv", activityType: "genui", content: content, timestamp: 1), agentName: "봇"))
+    }
+
+    func testConversationRefFixtureChipsMatchExpectedStoredChips() throws {
+        let cases = try XCTUnwrap(conversationRefFixture("01-quote-verification.json")["cases"]?.arrayValue)
+        var checked = 0
+        for entry in cases {
+            guard let obj = entry.objectValue, let expected = obj["expected"]?.objectValue,
+                  let chips = expected["chips"]?.arrayValue?.compactMap(\.stringValue),
+                  let evidence = expected["evidence"]?.arrayValue else { continue }
+            let id = obj["id"]?.stringValue ?? "?"
+            let claimText = try XCTUnwrap(obj["card"]?.objectValue?["options"]?.arrayValue?.first?.objectValue?["impact"]?.arrayValue?.first?.objectValue?["text"]?.stringValue, id)
+            let unverified = expected["unverified"]?.arrayValue ?? []
+            let block = try storedConversationBlock(claimText: claimText, evidence: evidence, unverified: unverified)
+            let pres = DecisionCardPresentation(block: block)
+            let kept = try XCTUnwrap(pres.optionClaimsById["a"]?.impact.first, id)
+            XCTAssertEqual(kept.text, claimText, id)
+            XCTAssertEqual(kept.evidence.map { Array($0.formattedPrimaryText.unicodeScalars) }, chips.map { Array($0.unicodeScalars) }, id)
+            XCTAssertEqual(kept.evidence.map(\.chipLabelKo), Array(repeating: "대화", count: chips.count), id)
+            XCTAssertEqual(kept.evidence.map(\.messageId), evidence.map { $0.objectValue?["messageId"]?.stringValue }, id)
+            XCTAssertTrue(kept.evidence.allSatisfy { $0.quote?.isEmpty == false }, id)
+            checked += 1
+        }
+        XCTAssertEqual(checked, 14)
+    }
+
+    func testConversationRefStoredRulesAndChipFixture() throws {
+        let fixture = try conversationRefFixture("03-stored-evidence-chips.json")
+        let cases = try XCTUnwrap(fixture["cases"]?.arrayValue)
+        XCTAssertEqual(cases.count, 24)
+        for entry in cases {
+            let obj = try XCTUnwrap(entry.objectValue)
+            let id = obj["id"]?.stringValue ?? "?"
+            let evidence = try XCTUnwrap(obj["evidence"])
+            let expected = try XCTUnwrap(obj["expected"]?.objectValue)
+            let block = try storedConversationBlock(claimText: "사용자 제약을 지킨다", evidence: [evidence])
+            let pres = DecisionCardPresentation(block: block)
+            let kept = pres.optionClaimsById["a"]?.impact.first
+            if expected["valid"]?.boolValue == true {
+                let item = try XCTUnwrap(kept?.evidence.first, id)
+                let chip = try XCTUnwrap(expected["chip"]?.objectValue, id)
+                XCTAssertEqual(item.chipLabelKo, chip["label"]?.stringValue, id)
+                XCTAssertEqual(Array(item.formattedPrimaryText.unicodeScalars), Array((chip["primary"]?.stringValue ?? "").unicodeScalars), id)
+                XCTAssertEqual(item.formattedSecondaryText, chip["secondary"]?.stringValue, id)
+                XCTAssertTrue(pres.unverifiedItems.isEmpty, id)
+            } else {
+                XCTAssertNil(kept, id)
+                XCTAssertEqual(pres.unverifiedItems.map(\.codeNote), ["(근거 형식 오류)"], id)
+            }
+        }
+    }
+
+    func testConversationRefUnverifiedCodeSuffixFixture() throws {
+        let fixture = try conversationRefFixture("03-stored-evidence-chips.json")
+        let labels = try XCTUnwrap(fixture["unverifiedLabels"]?.objectValue)
+        XCTAssertEqual(labels["quote_not_found"]?.stringValue, DecisionCardCopy.quoteNotFoundCodeNote)
+        XCTAssertEqual(labels["invalid_evidence"]?.stringValue, DecisionCardCopy.invalidEvidenceCodeNote)
+        XCTAssertEqual(labels["file_not_found"]?.stringValue, DecisionCardCopy.fileNotFoundCodeNote)
+        XCTAssertEqual(labels["line_out_of_range"]?.stringValue, DecisionCardCopy.lineOutOfRangeCodeNote)
+        XCTAssertEqual(labels.count, 4)
+        XCTAssertTrue(DecisionCardCopy.allStaticLabels.contains(DecisionCardCopy.quoteNotFoundCodeNote))
+        let cases = try XCTUnwrap(fixture["unverifiedCases"]?.arrayValue)
+        XCTAssertEqual(cases.count, 4)
+        for entry in cases {
+            let obj = try XCTUnwrap(entry.objectValue)
+            let id = obj["id"]?.stringValue ?? "?"
+            let item = try XCTUnwrap(obj["item"])
+            let block = try storedConversationBlock(claimText: "근거 있는 주장", evidence: [.object(["kind": .string("conversation_ref"), "quote": .string("무중단")])], unverified: [item])
+            let shown = try XCTUnwrap(DecisionCardPresentation(block: block).unverifiedItems.first, id)
+            let composed = shown.text + (shown.codeNote.map { " " + $0 } ?? "")
+            XCTAssertEqual(composed, obj["expectedText"]?.stringValue, id)
+        }
+    }
+
+    func testConversationChipTruncatesByUnicodeScalarsNotGraphemes() {
+        let quote = String(repeating: "e\u{0301}", count: 50)
+        XCTAssertEqual(quote.count, 50)
+        XCTAssertEqual(quote.unicodeScalars.count, 100)
+        let chip = DecisionEvidenceItem(kind: "conversation_ref", quote: quote).formattedPrimaryText
+        XCTAssertEqual(Array(chip.unicodeScalars), Array(("“" + String(String.UnicodeScalarView(quote.unicodeScalars.prefix(79))) + "…”").unicodeScalars))
+    }
+
+    func testConversationChipSanitizesAndStoredRuleUsesUnicodeWhitespace() {
+        let messy = DecisionEvidenceItem(kind: "conversation_ref", quote: "\u{3000}앞\n뒤\u{202E}끝\u{3000}")
+        XCTAssertEqual(messy.formattedPrimaryText, "“앞뒤끝”")
+        XCTAssertFalse(DecisionEvidenceValidator.isValidStoredEvidenceItem(DecisionEvidenceItem(kind: "conversation_ref", quote: "\u{3000}\u{00A0}\u{2003}")))
+        XCTAssertTrue(DecisionEvidenceValidator.isValidStoredEvidenceItem(DecisionEvidenceItem(kind: "conversation_ref", quote: "네")))
+        for hidden in ["\u{200B}", "\u{FEFF}", "\u{7}", "\u{202E}"] {
+            XCTAssertFalse(DecisionEvidenceValidator.isValidStoredEvidenceItem(DecisionEvidenceItem(kind: "conversation_ref", quote: hidden)), hidden.debugDescription)
+        }
+        XCTAssertEqual(DecisionEvidenceItem(kind: "conversation_ref", quote: "a\u{202E}b").formattedPrimaryText, "“ab”")
+    }
+
+    func testRoomOwnerCardCarriesConversationRefEvidenceAndInvalidQuoteFallsToUnverified() throws {
+        let card = try decodeRoomCard(#"""
+        {"cardId":"c-conv","kind":"action_proposal","roomId":"room-1","reason":"대화 근거","status":"pending",
+         "optionsJson":"[{\"optionId\":\"o1\",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\",\"impact\":[{\"text\":\"제약 준수\",\"evidence\":[{\"kind\":\"conversation_ref\",\"messageId\":\"m1\",\"quote\":\"무중단으로 해 주세요\",\"note\":\"소유자 제약\"}]},{\"text\":\"빈 인용\",\"evidence\":[{\"kind\":\"conversation_ref\",\"quote\":\"  \"}]}]}]",
+         "evidenceJson":"{}"}
+        """#)
+        let impact = card.options[0].claims.impact
+        XCTAssertEqual(impact.map(\.text), ["제약 준수"])
+        let item = try XCTUnwrap(impact.first?.evidence.first)
+        XCTAssertEqual(item.messageId, "m1")
+        XCTAssertEqual(item.chipLabelKo, "대화")
+        XCTAssertEqual(item.formattedPrimaryText, "“무중단으로 해 주세요”")
+        XCTAssertEqual(item.formattedSecondaryText, "소유자 제약")
+        XCTAssertEqual(card.decisionEvidence.unverified.map(\.text), ["빈 인용"])
+        XCTAssertEqual(card.decisionEvidence.unverified.map(\.code), ["invalid_evidence"])
+    }
+
+    func testTriangulationVoteRefDisplayAndDedupFixture() throws {
+        let fixture = try conversationRefFixture("03-stored-evidence-chips.json")
+        let refCases = try XCTUnwrap(fixture["voteRefCases"]?.arrayValue, "fixture 03 lacks voteRefCases")
+        let dedupCases = try XCTUnwrap(fixture["voteRefDedupCases"]?.arrayValue, "fixture 03 lacks voteRefDedupCases")
+        XCTAssertFalse(refCases.isEmpty)
+        XCTAssertFalse(dedupCases.isEmpty)
+        for entry in refCases {
+            let obj = try XCTUnwrap(entry.objectValue)
+            let id = obj["id"]?.stringValue ?? "?"
+            XCTAssertEqual(DecisionCardTriangulation.displayEvidenceRef(try XCTUnwrap(obj["ref"]?.stringValue, id)), obj["display"]?.stringValue, id)
+        }
+        for entry in dedupCases {
+            let obj = try XCTUnwrap(entry.objectValue)
+            let id = obj["id"]?.stringValue ?? "?"
+            let refs = try XCTUnwrap(obj["refs"]?.arrayValue, id).compactMap(\.stringValue)
+            let tri = DecisionCardTriangulation(mode: .auto, independence: nil, votes: [
+                DecisionTriangulationVote(source: "proposer", optionId: "a", evidenceRefs: refs),
+                DecisionTriangulationVote(source: "paraphrase", optionId: "b", evidenceRefs: [])
+            ], outcome: .split, evidenceCheck: DecisionTriangulationEvidenceCheck())
+            XCTAssertEqual(tri.splitDifferingEvidenceRefs, try XCTUnwrap(obj["display"]?.arrayValue, id).compactMap(\.stringValue), id)
+        }
+    }
+
+    func testConversationRefsWithSameDisplayLabelAreNotFlaggedAsDiffering() {
+        let tri = DecisionCardTriangulation(mode: .auto, independence: nil, votes: [
+            DecisionTriangulationVote(source: "proposer", optionId: "a", evidenceRefs: ["conv:verified:a", "src/x.rs:1"]),
+            DecisionTriangulationVote(source: "paraphrase", optionId: "b", evidenceRefs: ["conv:verified:b"])
+        ], outcome: .split, evidenceCheck: DecisionTriangulationEvidenceCheck())
+        XCTAssertEqual(tri.splitDifferingEvidenceRefs, ["src/x.rs:1"])
     }
 }
