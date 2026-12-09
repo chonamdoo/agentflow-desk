@@ -1648,3 +1648,76 @@ done
         .expect("count mcp installs");
     assert_eq!(mcp_count, 1);
 }
+
+#[tokio::test]
+async fn dc3_session_inline_decision_block_is_grounded_and_stored_with_a2ui_surface() {
+    let fx = ChildServerFixture::start("dc3-genui", false);
+    let repo_dir = fx.root.join("repo");
+    fs::create_dir_all(repo_dir.join("src")).expect("mkdir src");
+    fs::write(repo_dir.join("src/lib.rs"), "fn a() {}\nfn b() {}\n").expect("write lib");
+
+    let block = json!({
+        "kind": "choice_list",
+        "title": "Pick",
+        "content": {
+            "options": [
+                {
+                    "id": "a",
+                    "title": "Option A",
+                    "impact": [{ "text": "real line", "evidence": [{ "kind": "file_line", "path": "src/lib.rs", "line": 2 }] }],
+                    "pros": [{ "text": "ghost file", "evidence": [{ "kind": "file_line", "path": "src/ghost.rs", "line": 1 }] }]
+                },
+                { "id": "b", "title": "Option B" }
+            ]
+        }
+    });
+    let reply = format!("Choose one:\n```a2ui\n{block}\n```");
+    let result_line = serde_json::to_string(&json!({
+        "type": "result",
+        "subtype": "success",
+        "session_id": "cl-dc3-1",
+        "result": reply
+    }))
+    .expect("result json");
+    let claude_log = fx.root.join("claude.log");
+    let claude_bin = write_fake_claude_script(
+        &fx.bin_dir,
+        &claude_log,
+        &format!("printf '%s\\n' '{result_line}'"),
+    );
+    fx.write_tools_lock(None, &[("claude", &claude_bin)]);
+
+    let (sess_st, sess_body) = http_req(
+        fx.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "cwd": repo_dir.display().to_string(),
+            "input": { "text": "render decision block" }
+        })),
+    )
+    .await;
+    assert_eq!(sess_st, StatusCode::CREATED, "{sess_body}");
+    let sid = sess_body["sessionId"].as_str().expect("sid").to_string();
+    let snap = wait_for_session_turns_idle(fx.port, &sid, 1).await;
+    let item = &snap["items"][1]["item"];
+    assert!(item["text"].as_str().expect("text").contains("```a2ui"));
+    let entry = &item["genuiBlocks"][0];
+    assert_eq!(entry["fenceIndex"], 0);
+    let item_id = item["id"].as_str().expect("item id");
+    assert_eq!(entry["blockId"], format!("{item_id}:0"));
+    assert_eq!(entry["a2ui"]["surfaceId"], entry["blockId"]);
+    assert_eq!(entry["a2ui"]["catalogId"], "agentflow.a2ui.v1");
+    let unverified = entry["block"]["content"]["unverified"]
+        .as_array()
+        .expect("unverified");
+    assert_eq!(unverified.len(), 1);
+    assert_eq!(unverified[0]["text"], "ghost file");
+    assert_eq!(unverified[0]["code"], "file_not_found");
+    assert_eq!(
+        entry["block"]["content"]["options"][0]["impact"][0]["text"],
+        "real line"
+    );
+    assert_eq!(entry["a2ui"]["dataModel"]["unverifiedText"], "ghost file");
+}

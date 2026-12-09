@@ -31,7 +31,7 @@ use crate::routes_batch3::qa_summary_turn::{
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::json_response_opts;
 use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
-use crate::workspace_isolation::ensure_bot_workspace_dir;
+use crate::workspace_isolation::{ensure_bot_workspace_dir, planned_bot_workspace_dir};
 
 const ONE_SHOT_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -108,6 +108,27 @@ pub async fn handle_bot_genui_route(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let lookup = bot_id.clone();
+            let data_dir_owned = ctx.data_dir.to_path_buf();
+            let block_project_id = crate::triangulation::runtime::genui_block_project_id(&body);
+            let (bot_id, root) = match run_db(ctx.db, move |db| {
+                let bot = db.get_bot(&lookup)?;
+                let canonical = bot["botId"].as_str().unwrap_or(&lookup).to_string();
+                let root = match block_project_id.as_deref() {
+                    Some(pid) => crate::triangulation::runtime::registered_repo_root(db, Some(pid)),
+                    None => db
+                        .resolve_bot_project_dir(&canonical)
+                        .ok()
+                        .flatten()
+                        .or_else(|| Some(planned_bot_workspace_dir(&data_dir_owned, &canonical))),
+                };
+                Ok((canonical, root))
+            })
+            .await
+            {
+                Ok(resolved) => resolved,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
             let block_id = body
                 .get("blockId")
                 .and_then(Value::as_str)
@@ -124,6 +145,7 @@ pub async fn handle_bot_genui_route(
                 &mut body,
                 &crate::agy_routing::redact_clean_text,
             );
+            crate::decision_grounding::ground_genui_block_in(root, &mut body).await;
             let bid = bot_id.clone();
             return Some(
                 match run_db(ctx.db, move |db| db.create_bot_genui_block(&bid, &body)).await {

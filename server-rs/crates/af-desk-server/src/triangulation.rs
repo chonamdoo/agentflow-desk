@@ -1,9 +1,7 @@
 use std::collections::HashSet;
-use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::future::Future;
-use std::io::{BufRead, BufReader, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 use af_desk_db::models::RateLimitWindowRecord;
@@ -15,10 +13,10 @@ use crate::agy_routing::{
     validate_triangulation_vote_args,
 };
 use crate::decision_evidence::{
-    CardEvidence, CardTriangulation, EvidenceClaim, EvidenceItem, MAX_EVIDENCE_LINE,
-    MAX_RECOMMENDATION_REASON_CHARS, OptionClaims, TriangulationEvidenceCheck, TriangulationVote,
-    UnverifiedItem, validate_file_line_path,
+    CardEvidence, CardTriangulation, EvidenceClaim, EvidenceItem, MAX_RECOMMENDATION_REASON_CHARS,
+    OptionClaims, TriangulationEvidenceCheck, TriangulationVote, UnverifiedItem,
 };
+use crate::file_line_check::check_single_file_line;
 use crate::oncall_repro_switch::{CLASS_B_OFF_ENV, is_class_b_off_value};
 use crate::providers::{BotRouting, SupportedProvider};
 
@@ -35,7 +33,6 @@ pub type RawSecondVote = TriangulationVoteCall;
 pub const AUTO_TRIANGULATION_ACTION_KINDS: [&str; 2] =
     ["start_coding_new_branch", "create_new_project"];
 pub const QUOTA_GUARD_THRESHOLD_PERCENT: f64 = 90.0;
-pub const MAX_EVIDENCE_CHECK_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_CMD_REF_CHARS: usize = 120;
 pub const TRIANGULATION_UNSHIP_MIN_CARDS: usize = 200;
 pub const TRIANGULATION_UNSHIP_SPLIT_RATE: f64 = 0.02;
@@ -401,26 +398,6 @@ pub fn extract_second_vote_from_turn_output(
     }
 }
 
-fn is_forbidden_relative_path(path: &Path) -> bool {
-    let bad_dir = path.components().any(|comp| match comp {
-        Component::Normal(os) => {
-            let low = os.to_string_lossy().to_ascii_lowercase();
-            matches!(low.as_str(), ".git" | ".agent-flow")
-        }
-        _ => true,
-    });
-    let bad_name = path.file_name().is_some_and(|n| {
-        let s = n.to_string_lossy().to_ascii_lowercase();
-        s == ".env"
-            || s.starts_with(".env.")
-            || s.ends_with(".pem")
-            || s.ends_with(".key")
-            || s.starts_with("credentials")
-            || s.ends_with(".p12")
-    });
-    bad_dir || bad_name
-}
-
 fn parse_file_ref_str(raw: &str) -> Option<(String, u32, Option<u32>)> {
     let (path, lines) = raw.trim().strip_prefix("file:")?.rsplit_once(':')?;
     if path.is_empty() || lines.is_empty() {
@@ -429,118 +406,6 @@ fn parse_file_ref_str(raw: &str) -> Option<(String, u32, Option<u32>)> {
     match lines.split_once('-') {
         Some((s, e)) => Some((path.into(), s.parse().ok()?, Some(e.parse().ok()?))),
         None => Some((path.into(), lines.parse().ok()?, None)),
-    }
-}
-
-fn check_single_file_line(
-    raw_path: &str,
-    line: u32,
-    line_end: Option<u32>,
-    canonical_root: Option<&Path>,
-) -> Result<(), &'static str> {
-    let t = raw_path.trim();
-    let b = t.as_bytes();
-    let has_drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
-    if t.starts_with(['/', '~', '\\']) || t.split(['/', '\\']).any(|s| s == "..") || has_drive {
-        return Err("path_escape");
-    }
-    if t.contains('\\') {
-        return Err("invalid_format");
-    }
-    let valid_path = validate_file_line_path(raw_path).ok_or("invalid_format")?;
-    let bad_line = line == 0
-        || line > MAX_EVIDENCE_LINE
-        || line_end.is_some_and(|e| e < line || e > MAX_EVIDENCE_LINE);
-    if bad_line {
-        return Err("invalid_format");
-    }
-    let mut segments: Vec<OsString> = Vec::new();
-    for comp in Path::new(&valid_path).components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(seg) => segments.push(seg.to_os_string()),
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err("path_escape");
-            }
-        }
-    }
-    if segments.is_empty() {
-        return Err("invalid_format");
-    }
-    let norm_rel: PathBuf = segments.iter().collect();
-    if is_forbidden_relative_path(&norm_rel) {
-        return Err("forbidden_path");
-    }
-    let root = canonical_root.ok_or("no_repo_root")?;
-    let mut cur = root.to_path_buf();
-    let last_idx = segments.len() - 1;
-    for (idx, seg) in segments.iter().enumerate() {
-        cur.push(seg);
-        let meta = fs::symlink_metadata(&cur).map_err(|_| "not_found")?;
-        if meta.file_type().is_symlink() {
-            return Err("path_escape");
-        }
-        if idx < last_idx {
-            if !meta.file_type().is_dir() {
-                return Err("not_found");
-            }
-        } else if !meta.file_type().is_file() {
-            return Err("not_found");
-        } else if meta.len() > MAX_EVIDENCE_CHECK_FILE_BYTES {
-            return Err("too_large");
-        }
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = opts.open(&cur).map_err(|err| {
-        #[cfg(unix)]
-        if err.raw_os_error() == Some(libc::ELOOP) {
-            return "path_escape";
-        }
-        let _ = err;
-        "not_found"
-    })?;
-    let meta = file.metadata().map_err(|_| "not_found")?;
-    if meta.file_type().is_symlink() {
-        return Err("path_escape");
-    }
-    if !meta.file_type().is_file() {
-        return Err("not_found");
-    }
-    if meta.len() > MAX_EVIDENCE_CHECK_FILE_BYTES {
-        return Err("too_large");
-    }
-    let mut reader = BufReader::new(file.take(MAX_EVIDENCE_CHECK_FILE_BYTES + 1));
-    let (mut actual, mut total, mut buf) = (0usize, 0u64, Vec::new());
-    loop {
-        buf.clear();
-        let n = reader
-            .read_until(b'\n', &mut buf)
-            .map_err(|_| "not_found")?;
-        if n == 0 {
-            break;
-        }
-        total = total.saturating_add(n as u64);
-        if total > MAX_EVIDENCE_CHECK_FILE_BYTES {
-            return Err("too_large");
-        }
-        actual = actual.saturating_add(1);
-    }
-    if (line as usize) <= actual && line_end.is_none_or(|e| (e as usize) <= actual) {
-        Ok(())
-    } else {
-        Err("line_out_of_range")
     }
 }
 
@@ -688,6 +553,7 @@ pub async fn run_triangulation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_line_check::MAX_EVIDENCE_CHECK_FILE_BYTES;
     use SupportedProvider as Prov;
     use TriangulationPlan as Plan;
     use std::sync::Mutex;
