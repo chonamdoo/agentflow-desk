@@ -1,0 +1,415 @@
+{
+  "schemaVersion": 1,
+  "id": "R02-decision-card-grounding",
+  "title": "결정 카드 근거 실재 회귀: 세션·룸 태그·1:1 봇 경로가 없는 파일·범위 밖 줄·경로 이탈·무근거를 같은 코드로 거른다",
+  "category": "regression",
+  "ciBucket": "ci2",
+  "tiers": [
+    "T0_fake"
+  ],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [
+      {
+        "name": "main",
+        "initialFiles": {
+          "README.md": "# r2\n",
+          "src/target.rs": "pub fn a() {}\npub fn b() {}\n"
+        }
+      }
+    ],
+    "localSites": [],
+    "fakeProviders": {
+      "claude": {
+        "mode": "ok"
+      },
+      "codex": {
+        "mode": "ok"
+      },
+      "agy": {
+        "mode": "ok"
+      }
+    },
+    "seedProfileDirs": [
+      "acc-c1"
+    ],
+    "fakeScript": []
+  },
+  "clients": [
+    "clientA"
+  ],
+  "steps": [
+    {
+      "id": "r2-create-project",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "근거 실재 검증용 프로젝트를 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects",
+        "expectStatus": 201,
+        "body": {
+          "name": "R2 Project",
+          "path": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "proj_id": "/project/id"
+      }
+    },
+    {
+      "id": "r2-install-script",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "프로젝트 id가 든 대본을 설치한다",
+      "fakeControl": {
+        "updateScript": [
+          {
+            "provider": "claude",
+            "promptContains": "R2_SES_OK",
+            "action": "ok",
+            "responseText": "Here are the options.\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"R2 Choice\",\"content\":{\"options\":[{\"id\":\"opt-1\",\"title\":\"Option 1\",\"pros\":[{\"text\":\"Real line\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/target.rs\",\"line\":2}]}],\"cons\":[{\"text\":\"Unbacked claim\"}]},{\"id\":\"opt-2\",\"title\":\"Option 2\"}]}}\n```"
+          },
+          {
+            "provider": "claude",
+            "promptContains": "R2_SES_MISSING",
+            "action": "ok",
+            "responseText": "Here are the options.\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"R2 Choice\",\"content\":{\"options\":[{\"id\":\"opt-1\",\"title\":\"Option 1\",\"pros\":[{\"text\":\"Ghost file\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/missing.rs\",\"line\":1}]}]},{\"id\":\"opt-2\",\"title\":\"Option 2\"}]}}\n```"
+          },
+          {
+            "provider": "claude",
+            "promptContains": "R2_SES_RANGE",
+            "action": "ok",
+            "responseText": "Here are the options.\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"R2 Choice\",\"content\":{\"options\":[{\"id\":\"opt-1\",\"title\":\"Option 1\",\"pros\":[{\"text\":\"Past the end\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/target.rs\",\"line\":99}]}]},{\"id\":\"opt-2\",\"title\":\"Option 2\"}]}}\n```"
+          },
+          {
+            "provider": "claude",
+            "promptContains": "R2_SES_ESCAPE",
+            "action": "ok",
+            "responseText": "Here are the options.\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"R2 Choice\",\"content\":{\"options\":[{\"id\":\"opt-1\",\"title\":\"Option 1\",\"pros\":[{\"text\":\"Outside root\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"../outside.rs\",\"line\":1}]}]},{\"id\":\"opt-2\",\"title\":\"Option 2\"}]}}\n```"
+          },
+          {
+            "provider": "claude",
+            "promptContains": "R2_ROOM_TAG",
+            "action": "ok",
+            "responseText": "Proposing.\n<action_proposal>{\"reason\":\"R2 proposal\",\"prompt\":\"Pick\",\"options\":[{\"optionId\":\"opt-1\",\"actionKind\":\"dismiss\",\"label\":\"Hold\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"},\"pros\":[{\"text\":\"Real line\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/target.rs\",\"line\":2}]},{\"text\":\"Ghost file\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/missing.rs\",\"line\":1}]}]},{\"optionId\":\"opt-2\",\"actionKind\":\"dismiss\",\"label\":\"Skip\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"}}]}</action_proposal>\n<room_control action=\"complete\"/>"
+          }
+        ]
+      }
+    },
+    {
+      "id": "r2-seed-sub-claude",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "구독(claude) 계정을 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/provider-accounts",
+        "expectStatus": 201,
+        "body": {
+          "id": "acc-c1",
+          "providerKind": "claude",
+          "label": "claude-sub",
+          "authMode": "subscription_cli",
+          "profileIsolation": "isolated_dir",
+          "profileDir": "profiles/acc-c1",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "r2-create-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "결정 카드 제안용 봇을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "r2-proposer",
+          "slug": "r2-proposer",
+          "displayName": "R2 Proposer",
+          "role": "architect",
+          "agentHarness": "claude",
+          "accountId": "acc-c1"
+        }
+      }
+    },
+    {
+      "id": "r2-create-room-tag",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "tag 경로 검증용 룸을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms",
+        "expectStatus": 201,
+        "body": {
+          "roomId": "r2-room-tag",
+          "name": "R2 tag Room",
+          "mode": "coordinator",
+          "coordinatorBotId": "r2-proposer",
+          "memberBotIds": [
+            "r2-proposer"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r2-ok-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2-01 실재하는 file_line 근거 유지와 무근거 주장 [미확인] 승격 턴을 보낸다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "text": "R2_SES_OK 선택지를 비교해 주세요",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "sid_ok": "/sessionId"
+      }
+    },
+    {
+      "id": "r2-ok-verify",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2-01 실재하는 file_line 근거 유지와 무근거 주장 [미확인] 승격 저장본을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_OK",
+        "expectStatus": 200,
+        "expectJson": {
+          "/items/1/item/kind": "assistant_message",
+          "/items/1/item/genuiBlocks/0/block/content/options/0/pros/0/evidence/0/kind": "file_line",
+          "/items/1/item/genuiBlocks/0/block/content/unverified/0/origin": "host",
+          "/items/1/item/genuiBlocks/0/block/content/unverified/0/code": "no_evidence",
+          "/items/1/item/genuiBlocks/0/block/content/options/0/pros/0/evidence/0/path": "src/target.rs",
+          "/items/1/item/genuiBlocks/0/block/content/options/0/pros/0/evidence/0/line": 2
+        },
+        "expectJsonAbsent": [
+          "/items/1/item/genuiBlocks/0/block/content/options/0/cons/0"
+        ]
+      }
+    },
+    {
+      "id": "r2-missing-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2-02 없는 파일 근거 턴을 보낸다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "text": "R2_SES_MISSING 선택지를 비교해 주세요",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "sid_missing": "/sessionId"
+      }
+    },
+    {
+      "id": "r2-missing-verify",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2-02 없는 파일 근거 저장본을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_MISSING",
+        "expectStatus": 200,
+        "expectJson": {
+          "/items/1/item/genuiBlocks/0/block/content/unverified/0/code": "file_not_found",
+          "/items/1/item/genuiBlocks/0/block/content/unverified/0/origin": "host"
+        },
+        "expectJsonAbsent": [
+          "/items/1/item/genuiBlocks/0/block/content/options/0/pros/0"
+        ]
+      }
+    },
+    {
+      "id": "r2-range-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2-03 범위를 벗어난 줄 근거 턴을 보낸다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "text": "R2_SES_RANGE 선택지를 비교해 주세요",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "sid_range": "/sessionId"
+      }
+    },
+    {
+      "id": "r2-range-verify",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2-03 범위를 벗어난 줄 근거 저장본을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_RANGE",
+        "expectStatus": 200,
+        "expectJson": {
+          "/items/1/item/genuiBlocks/0/block/content/unverified/0/code": "line_out_of_range",
+          "/items/1/item/genuiBlocks/0/block/content/unverified/0/origin": "host"
+        },
+        "expectJsonAbsent": [
+          "/items/1/item/genuiBlocks/0/block/content/options/0/pros/0"
+        ]
+      }
+    },
+    {
+      "id": "r2-escape-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2-04 상위 경로 이탈 근거 턴을 보낸다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "text": "R2_SES_ESCAPE 선택지를 비교해 주세요",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "sid_escape": "/sessionId"
+      }
+    },
+    {
+      "id": "r2-escape-verify",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2-04 상위 경로 이탈 근거 저장본을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_ESCAPE",
+        "expectStatus": 200,
+        "expectJson": {
+          "/items/1/item/genuiBlocks/0/block/content/unverified/0/code": "invalid_evidence",
+          "/items/1/item/genuiBlocks/0/block/content/unverified/0/origin": "host"
+        },
+        "expectJsonAbsent": [
+          "/items/1/item/genuiBlocks/0/block/content/options/0/pros/0"
+        ]
+      }
+    },
+    {
+      "id": "r2-room-tag-propose",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2-05 룸 tag 경로로 없는 파일 근거 제안을 보낸다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/r2-room-tag/messages",
+        "expectStatus": 200,
+        "waitTerminal": "room",
+        "body": {
+          "content": "R2_ROOM_TAG 다음 행동을 제안해 주세요"
+        }
+      }
+    },
+    {
+      "id": "r2-room-tag-verify",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2-05 룸 카드에 file_not_found가 기록됨을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/bots/rooms/r2-room-tag",
+        "expectStatus": 200,
+        "expectJsonContains": {
+          "/ownerCards/0/evidenceJson": [
+            "file_not_found"
+          ],
+          "/ownerCards/0/optionsJson": [
+            "src/target.rs"
+          ]
+        },
+        "expectJsonNotContains": {
+          "/ownerCards/0/optionsJson": [
+            "src/missing.rs"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r2-bot-genui",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2-06 1:1 봇 GenUI에서 없는 파일 근거는 file_not_found가 되고 실재 근거는 유지된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/r2-proposer/genui",
+        "expectStatus": 201,
+        "body": {
+          "blockId": "blk-r2-missing",
+          "kind": "choice_list",
+          "title": "R2 Choice",
+          "projectId": "$VAR_PROJ_ID",
+          "content": {
+            "options": [
+              {
+                "id": "opt-1",
+                "title": "Option 1",
+                "pros": [
+                  {
+                    "text": "Real line",
+                    "evidence": [
+                      {
+                        "kind": "file_line",
+                        "path": "src/target.rs",
+                        "line": 2
+                      }
+                    ]
+                  },
+                  {
+                    "text": "Ghost file",
+                    "evidence": [
+                      {
+                        "kind": "file_line",
+                        "path": "src/missing.rs",
+                        "line": 1
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "opt-2",
+                "title": "Option 2"
+              }
+            ]
+          }
+        },
+        "expectJson": {
+          "/content/unverified/0/code": "file_not_found",
+          "/content/unverified/0/origin": "host",
+          "/content/options/0/pros/0/evidence/0/kind": "file_line",
+          "/content/options/0/pros/0/evidence/0/path": "src/target.rs"
+        },
+        "expectJsonAbsent": [
+          "/content/options/0/pros/1"
+        ]
+      }
+    }
+  ]
+}
