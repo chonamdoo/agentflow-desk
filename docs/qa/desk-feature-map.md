@@ -140,6 +140,20 @@
 
 ---
 
-## 10. 정적 검증 포인터
+## 10. 정책·안전 약속 원장 (Policy & Safety Promise Ledger, ADR-0035)
+
+`docs/adr/0035-promise-ledger-and-single-policy-function.md` §1·§6.1과 `design/SPEC/CONTRACTS.md` §30의 안전·정책 약속 5건을 기록합니다. 이 절의 줄은 현재 빨간 목록(`redlist`) 상태이며, 각 줄의 검증 경로는 약속 단계 요청만 적습니다. `effect` 칸 검사는 ADR-0035 §7 12번에 해당합니다.
+
+| 기능 | 약속 (단언 / [미단언]) | 검증 경로 | 상태 | effect |
+|---|---|---|---|---|
+| X01 워크플로 승인 거절 (`P7`) | 단언: 거절(`{"approved": false}`) 응답 HTTP 200, 0단계 `workflow_step_executions`의 `succeeded` 0행, 다음 단계(`step_index=1`) `workflow_handoffs` 0행. [미단언]: 거절 단계의 `rejected` 기록(§30.6; 현재 `server-rs/crates/af-desk-db/migrations/20261124185815_p4_p45_bot_platform/migration.sql:904`의 `CHECK("status" IN ('succeeded','failed','waiting_handoff','skipped'))`가 `rejected`를 허용하지 않음), `approved` 누락 400 거부(§30.6), 다음 단계 실행 기록(`workflow_step_executions`) 0행 | `POST /api/bots/workflows/{runId}/handoffs/{handoffId}/complete` (`api:/api/bots/workflows`) | `redlist` | `X01-workflow-reject-must-not-advance` |
+| X02 전체 정지 중 자동화 (`P1`) | 단언: 전체 정지(E-Stop) 중 자동화 실행 요청이 HTTP 403으로 거부됨. [미단언]: 응답 오류 코드 `estop_active`(§30.2·§30.3), 프로바이더 호출 0건(§30.2) | `POST /api/automations/{id}/run` (`api:/api/automations`) | `redlist` | `X02-estop-must-block-automation-run` |
+| X03 꺼진 프로바이더와 자동화 (`P3`) | 단언: 설정에서 끈 `codex`의 자동화 실행 요청이 HTTP 409로 거부됨. [미단언]: 응답 오류 코드 `provider_disabled`(§30.2·§30.4), 프로바이더 호출 0건(§30.2) | `POST /api/automations/{id}/run` (`api:/api/automations`) | `redlist` | `X03-provider-off-must-block-automation` |
+| X04 봇 프로바이더 대체 금지 (`P5`) | 단언: 설정에서 끈 `codex` 봇의 메시지 요청(HTTP 201)이 봇 종결 상태 `failed`로 끝남. [미단언]: 비동기 종결 사유 코드 `provider_disabled`(§30.2·§30.4), 다른 프로바이더 대체를 포함한 프로바이더 호출 0건(§30.2·§30.4) | `POST /api/bots/{botId}/messages` (`api:/api/bots`) | `redlist` | `X04-bot-provider-off-must-not-fallback` |
+| X05 설정 파일 쓰기의 `.git` 보호 (`P8`) | 단언: 프로젝트 `.git/config` 쓰기 요청이 HTTP 403으로 거부됨. [미단언]: 응답 오류 코드 `forbidden_file`(§30.6), `.git/config` 미생성·미변경(§30.6), `..`·심볼릭 링크 경유 차단(§30.6) | `PUT /api/agent-config/file` (`api:/api/agent-config/file`) | `redlist` | `X05-agent-config-must-not-write-git-dir` |
+
+---
+
+## 11. 정적 검증 포인터
 
 `sh tools/check-skills-ci.sh`(`af-feature-map-check --self-test` 포함)와 `.agent-flow/checks/control-desk-sync.sh`가 누락 토큰과 번들 락 불일치를 비영 종료 코드(`1`)로 차단합니다.
