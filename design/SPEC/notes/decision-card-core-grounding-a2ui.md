@@ -124,7 +124,7 @@ C2는 요구(생성 시 실재 검증)를 충족할 수 없어 C1로 정한다.
 - 주장 라벨: `impact` → `영향 범위`, `pros` → `장점`, `cons` → `단점`. 주장 순서는 `impact`, `pros`, `cons`, 각 배열 인덱스 순서다.
 - 픽스처 비교에서 `blockId`·`surfaceId`는 항목 id에 따라 달라지므로 제외한다.
 - 근거 칩(파일·명령·실측·링크)은 surface에 넣지 않고 `block`에서 렌더한다. A2UI 카탈로그에 칩 컴포넌트가 없고, `LinkCard`·`Citation`은 금지 목록이다(`desk-protocol/src/a2ui.rs:45-47`).
-- 선택 확정 `choice.submit`은 기존 인라인 A2UI 답장 경로(`w7c_tier1_e2e.rs` G57)를 그대로 쓴다.
+- 선택 확정 `choice.submit`은 기존 세션 인라인 선택 경로를 그대로 쓴다: 고른 옵션의 `title`(비면 `id`)을 세션의 다음 사용자 메시지로 보낸다(`desk-gpui/src/thread_pane.rs:7887-7900` `A2UiThreadAction::SelectChoice`). 네 화면이 같은 문자열을 보낸다.
 
 ## 4. 계약 변경 (`CONTRACTS.md` §26)
 
