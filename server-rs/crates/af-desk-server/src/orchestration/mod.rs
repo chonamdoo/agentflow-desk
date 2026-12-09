@@ -6,6 +6,7 @@ pub mod fleet_projector;
 
 pub mod escalation;
 pub mod fleet_runtime;
+pub(crate) mod hold_gate_scalars;
 pub mod home_binding;
 pub mod pm_mcp;
 pub mod pm_runtime;
