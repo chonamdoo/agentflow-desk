@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -15,18 +16,20 @@ const UNRUN_TESTS_PENDING_REL: &str = "tools/ci-unrun-tests-pending.txt";
 const JOURNEYS_DIR_REL: &str = "tests/journeys";
 const REDLIST_DIR_REL: &str = "tests/journeys-redlist";
 const TEMPLATE_JOURNEY_FILE: &str = "TEMPLATE.journey.json";
+const NOT_RUN_LOG_PAYLOAD: &str = "status=not_run\nreason=build_server_and_runner_failed\n";
 const USAGE: &str = "Usage: af-desk-tools completion-report [--repo-root <dir>] [--base <git-ref>] [--out <file>] [--runner-bin <path>] [--server-bin <path>] [--strict]";
 
 pub const NORMALIZATION_RULES: &[&str] = &[
-    "hash_input=exit_code_plus_normalized_stdout_and_stderr",
+    "hash_input=exit_code_plus_signal_plus_normalized_stdout_and_stderr",
     "line_endings=crlf_and_cr_to_lf",
-    "strip_cargo_progress_lines_on_stderr",
-    "replace_ephemeral_result_sha256_json_field",
-    "replace_uuids_with_placeholder",
-    "replace_iso8601_timestamps_with_placeholder",
-    "replace_loopback_ports_with_placeholder",
-    "replace_temp_paths_with_placeholder",
+    "strip_cargo_progress_lines_on_cargo_stderr_only",
+    "replace_ephemeral_result_sha256_with_ordinal_placeholder_<ephemeral-sha256-N>",
+    "replace_uuids_with_ordinal_placeholder_<uuid-N>",
+    "replace_iso8601_timestamps_with_ordinal_placeholder_<ts-N>",
+    "replace_loopback_ports_with_ordinal_placeholder_<port-N>",
+    "replace_temp_paths_with_ordinal_placeholder_<tmp-path-N>",
     "trim_trailing_blank_lines",
+    "cross_machine_diff_exclude=environment",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,13 +62,39 @@ pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    pub is_cargo_command: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {
     pub exit_code: i32,
+    pub terminated_by_signal: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+}
+
+impl CommandOutput {
+    pub fn exited(exit_code: i32, stdout: impl Into<String>, stderr: impl Into<String>) -> Self {
+        Self {
+            exit_code,
+            terminated_by_signal: None,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    pub fn signaled(signal: i32, stdout: impl Into<String>, stderr: impl Into<String>) -> Self {
+        Self {
+            exit_code: 128 + signal,
+            terminated_by_signal: Some(signal),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    pub fn succeeded(&self) -> bool {
+        self.terminated_by_signal.is_none() && self.exit_code == 0
+    }
 }
 
 pub trait CommandRunner {
@@ -81,12 +110,42 @@ impl CommandRunner for ProcessCommandRunner {
             .current_dir(&spec.cwd)
             .output()
             .map_err(|err| format!("failed to execute {}: {err}", spec.display_command))?;
+        let (exit_code, terminated_by_signal) = decode_exit_status(output.status);
         Ok(CommandOutput {
-            exit_code: output.status.code().unwrap_or(1),
+            exit_code,
+            terminated_by_signal,
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
     }
+}
+
+#[cfg(unix)]
+fn decode_exit_status(status: std::process::ExitStatus) -> (i32, Option<i32>) {
+    use std::os::unix::process::ExitStatusExt;
+    match status.code() {
+        Some(code) => (code, None),
+        None => {
+            let signal = status.signal();
+            (signal.map(|sig| 128 + sig).unwrap_or(2), signal)
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn decode_exit_status(status: std::process::ExitStatus) -> (i32, Option<i32>) {
+    match status.code() {
+        Some(code) => (code, None),
+        None => (2, None),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentInfo {
+    pub os: String,
+    pub arch: String,
+    pub rustc_version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,7 +153,8 @@ impl CommandRunner for ProcessCommandRunner {
 pub struct CommandRecord {
     pub id: String,
     pub command: String,
-    pub exit_code: i32,
+    pub status: String,
+    pub exit_code: Option<i32>,
     pub log_sha256: String,
 }
 
@@ -103,7 +163,7 @@ pub struct CommandRecord {
 pub struct RedlistRecord {
     pub path: String,
     pub command: String,
-    pub exit_code: i32,
+    pub exit_code: Option<i32>,
     pub outcome: String,
     pub log_sha256: String,
 }
@@ -114,13 +174,16 @@ pub struct ReportSummary {
     pub commands_total: usize,
     pub commands_passed: usize,
     pub commands_failed: usize,
+    pub commands_not_run: usize,
     pub journeys_total: usize,
     pub journeys_passed: usize,
     pub journeys_failed: usize,
+    pub journeys_not_run: usize,
     pub redlist_count: usize,
     pub redlist_still_red: usize,
     pub redlist_unexpected_pass: usize,
     pub redlist_harness_error: usize,
+    pub redlist_not_run: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +193,10 @@ pub struct CompletionReport {
     pub commit_sha: String,
     pub tree_sha: String,
     pub base_ref: String,
+    pub base_sha: String,
+    pub environment: EnvironmentInfo,
+    pub runner_bin_override: Option<String>,
+    pub server_bin_override: Option<String>,
     pub ci_unrun_tests_pending_lines: usize,
     pub policy_model_output_sha256: String,
     pub redlist_count: usize,
@@ -201,19 +268,37 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
     };
 
     let mut runner = ProcessCommandRunner;
-    match generate_and_write_report(&options, &mut runner) {
+    run_cli_with_runner(&options, &mut runner, stdout, stderr)
+}
+
+pub fn run_cli_with_runner(
+    options: &ReportOptions,
+    runner: &mut dyn CommandRunner,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    match generate_and_write_report(options, runner) {
         Ok((report, out_path)) => {
             let _ = writeln!(
                 stdout,
-                "completion-report written: {} (commit={}, commands={}/{}, journeys={}/{}, redlist={})",
+                "completion-report written: {} (commit={}, base_sha={}, commands={}/{}, not_run={}, journeys={}/{}, redlist={})",
                 out_path.display(),
                 report.commit_sha,
+                report.base_sha,
                 report.summary.commands_passed,
                 report.summary.commands_total,
+                report.summary.commands_not_run,
                 report.summary.journeys_passed,
                 report.summary.journeys_total,
                 report.redlist_count,
             );
+            if build_failed(&report) {
+                let _ = writeln!(
+                    stderr,
+                    "ERROR: build_server_and_runner failed; journeys and redlist were recorded as not_run"
+                );
+                return 1;
+            }
             if options.strict && has_blocking_failure(&report) {
                 let _ = writeln!(
                     stderr,
@@ -230,14 +315,24 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
     }
 }
 
+pub fn build_failed(report: &CompletionReport) -> bool {
+    report
+        .commands
+        .iter()
+        .any(|cmd| cmd.id == "build_server_and_runner" && cmd.exit_code != Some(0))
+}
+
 pub fn has_blocking_failure(report: &CompletionReport) -> bool {
     let core_failed = report.commands.iter().any(|cmd| {
         matches!(
             cmd.id.as_str(),
             "lint" | "policy_model" | "check_model_drift" | "build_server_and_runner"
-        ) && cmd.exit_code != 0
+        ) && cmd.exit_code != Some(0)
     });
-    let redlist_failed = report.redlist.iter().any(|entry| entry.exit_code != 0);
+    let redlist_failed = report
+        .redlist
+        .iter()
+        .any(|entry| entry.exit_code != Some(0));
     core_failed || redlist_failed
 }
 
@@ -287,10 +382,21 @@ pub fn generate_report(
 
     let commit_sha = run_git_trimmed(&repo_root, &["rev-parse", "HEAD"])?;
     let tree_sha = run_git_trimmed(&repo_root, &["rev-parse", "HEAD^{tree}"])?;
+    let base_sha = run_git_trimmed(&repo_root, &["merge-base", &options.base_ref, "HEAD"])?;
+    let environment = collect_environment_info()?;
     let ci_unrun_tests_pending_lines = count_file_lines(&repo_root.join(UNRUN_TESTS_PENDING_REL))?;
 
     let journey_files = collect_journey_rel_paths(&repo_root, JOURNEYS_DIR_REL)?;
     let redlist_files = collect_journey_rel_paths(&repo_root, REDLIST_DIR_REL)?;
+
+    let runner_bin_override = options
+        .runner_bin
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let server_bin_override = options
+        .server_bin
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
 
     let server_target_dir = resolve_server_target_dir(&repo_root);
     let runner_bin = options.runner_bin.clone().unwrap_or_else(|| {
@@ -307,7 +413,7 @@ pub fn generate_report(
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let mut commands = Vec::new();
 
-    let diff_range = format!("{}..HEAD", options.base_ref);
+    let diff_range = format!("{base_sha}..HEAD");
     let lint_spec = CommandSpec {
         id: "lint".to_string(),
         display_command: format!("sh tools/lint-diff.sh --diff {diff_range}"),
@@ -318,6 +424,7 @@ pub fn generate_report(
             diff_range,
         ],
         cwd: repo_root.clone(),
+        is_cargo_command: false,
     };
     let lint_out = runner.run(&lint_spec)?;
     commands.push(record_command(&lint_spec, &lint_out));
@@ -338,6 +445,7 @@ pub fn generate_report(
             "policy_model".to_string(),
         ],
         cwd: repo_root.clone(),
+        is_cargo_command: true,
     };
     let policy_out = runner.run(&policy_spec)?;
     let policy_model_output_sha256 = hash_policy_model_output(&policy_out);
@@ -361,6 +469,7 @@ pub fn generate_report(
             "--strict".to_string(),
         ],
         cwd: repo_root.clone(),
+        is_cargo_command: true,
     };
     let drift_out = runner.run(&drift_spec)?;
     commands.push(record_command(&drift_spec, &drift_out));
@@ -381,16 +490,32 @@ pub fn generate_report(
             "af-journey-runner".to_string(),
         ],
         cwd: repo_root.clone(),
+        is_cargo_command: true,
     };
     let build_out = runner.run(&build_spec)?;
+    let build_ok = build_out.succeeded();
     commands.push(record_command(&build_spec, &build_out));
 
+    let not_run_sha256 = sha256_hex(NOT_RUN_LOG_PAYLOAD.as_bytes());
     let mut journeys_passed = 0usize;
     let mut journeys_failed = 0usize;
+    let mut journeys_not_run = 0usize;
     for rel_path in &journey_files {
+        let display_command = format_journey_display_command(
+            runner_bin_override.as_deref(),
+            server_bin_override.as_deref(),
+            false,
+            rel_path,
+        );
+        let id = format!("journey:{rel_path}");
+        if !build_ok {
+            journeys_not_run += 1;
+            commands.push(record_not_run_command(id, display_command, &not_run_sha256));
+            continue;
+        }
         let spec = CommandSpec {
-            id: format!("journey:{rel_path}"),
-            display_command: format!("af-journey-runner run --tier fake --only {rel_path}"),
+            id,
+            display_command,
             program: runner_bin.to_string_lossy().into_owned(),
             args: vec![
                 "run".to_string(),
@@ -402,9 +527,10 @@ pub fn generate_report(
                 rel_path.clone(),
             ],
             cwd: repo_root.clone(),
+            is_cargo_command: false,
         };
         let out = runner.run(&spec)?;
-        if out.exit_code == 0 {
+        if out.succeeded() {
             journeys_passed += 1;
         } else {
             journeys_failed += 1;
@@ -416,12 +542,30 @@ pub fn generate_report(
     let mut redlist_still_red = 0usize;
     let mut redlist_unexpected_pass = 0usize;
     let mut redlist_harness_error = 0usize;
+    let mut redlist_not_run = 0usize;
     for rel_path in &redlist_files {
+        let display_command = format_journey_display_command(
+            runner_bin_override.as_deref(),
+            server_bin_override.as_deref(),
+            true,
+            rel_path,
+        );
+        let id = format!("redlist:{rel_path}");
+        if !build_ok {
+            redlist_not_run += 1;
+            redlist.push(RedlistRecord {
+                path: rel_path.clone(),
+                command: display_command.clone(),
+                exit_code: None,
+                outcome: "not_run".to_string(),
+                log_sha256: not_run_sha256.clone(),
+            });
+            commands.push(record_not_run_command(id, display_command, &not_run_sha256));
+            continue;
+        }
         let spec = CommandSpec {
-            id: format!("redlist:{rel_path}"),
-            display_command: format!(
-                "af-journey-runner run --tier fake --expect-fail --only {rel_path}"
-            ),
+            id,
+            display_command,
             program: runner_bin.to_string_lossy().into_owned(),
             args: vec![
                 "run".to_string(),
@@ -434,13 +578,14 @@ pub fn generate_report(
                 rel_path.clone(),
             ],
             cwd: repo_root.clone(),
+            is_cargo_command: false,
         };
         let out = runner.run(&spec)?;
         let record = record_command(&spec, &out);
-        let outcome = classify_redlist_exit(out.exit_code);
-        match out.exit_code {
-            0 => redlist_still_red += 1,
-            1 => redlist_unexpected_pass += 1,
+        let outcome = classify_redlist_output(&out);
+        match outcome {
+            "still_red" => redlist_still_red += 1,
+            "unexpected_pass" => redlist_unexpected_pass += 1,
             _ => redlist_harness_error += 1,
         }
         redlist.push(RedlistRecord {
@@ -453,21 +598,34 @@ pub fn generate_report(
         commands.push(record);
     }
 
+    ensure_clean_working_tree(&repo_root)?;
+    let end_commit_sha = run_git_trimmed(&repo_root, &["rev-parse", "HEAD"])?;
+    let end_tree_sha = run_git_trimmed(&repo_root, &["rev-parse", "HEAD^{tree}"])?;
+    if end_commit_sha != commit_sha || end_tree_sha != tree_sha {
+        return Err(format!(
+            "repository HEAD or tree changed during completion report generation (start={commit_sha}/{tree_sha}, end={end_commit_sha}/{end_tree_sha})"
+        ));
+    }
+
     let commands_total = commands.len();
-    let commands_passed = commands.iter().filter(|c| c.exit_code == 0).count();
-    let commands_failed = commands_total - commands_passed;
+    let commands_not_run = commands.iter().filter(|c| c.status == "not_run").count();
+    let commands_passed = commands.iter().filter(|c| c.exit_code == Some(0)).count();
+    let commands_failed = commands_total - commands_passed - commands_not_run;
 
     let summary = ReportSummary {
         commands_total,
         commands_passed,
         commands_failed,
+        commands_not_run,
         journeys_total: journey_files.len(),
         journeys_passed,
         journeys_failed,
+        journeys_not_run,
         redlist_count: redlist.len(),
         redlist_still_red,
         redlist_unexpected_pass,
         redlist_harness_error,
+        redlist_not_run,
     };
 
     Ok(CompletionReport {
@@ -475,6 +633,10 @@ pub fn generate_report(
         commit_sha,
         tree_sha,
         base_ref: options.base_ref.clone(),
+        base_sha,
+        environment,
+        runner_bin_override,
+        server_bin_override,
         ci_unrun_tests_pending_lines,
         policy_model_output_sha256,
         redlist_count: redlist.len(),
@@ -488,51 +650,284 @@ pub fn generate_report(
     })
 }
 
-fn classify_redlist_exit(exit_code: i32) -> &'static str {
-    match exit_code {
+fn format_journey_display_command(
+    runner_override: Option<&str>,
+    server_override: Option<&str>,
+    expect_fail: bool,
+    rel_path: &str,
+) -> String {
+    let mut parts = vec![
+        runner_override.unwrap_or("af-journey-runner").to_string(),
+        "run".to_string(),
+        "--tier".to_string(),
+        "fake".to_string(),
+    ];
+    if let Some(srv) = server_override {
+        parts.push("--server-bin".to_string());
+        parts.push(srv.to_string());
+    }
+    if expect_fail {
+        parts.push("--expect-fail".to_string());
+    }
+    parts.push("--only".to_string());
+    parts.push(rel_path.to_string());
+    parts.join(" ")
+}
+
+fn classify_redlist_output(output: &CommandOutput) -> &'static str {
+    if output.terminated_by_signal.is_some() {
+        return "harness_error";
+    }
+    match output.exit_code {
         0 => "still_red",
         1 => "unexpected_pass",
-        2 => "harness_error",
-        _ => "unknown",
+        _ => "harness_error",
     }
 }
 
 fn record_command(spec: &CommandSpec, output: &CommandOutput) -> CommandRecord {
-    let normalized = normalize_command_log(output.exit_code, &output.stdout, &output.stderr);
+    let normalized = normalize_command_log(
+        output.exit_code,
+        output.terminated_by_signal,
+        &output.stdout,
+        &output.stderr,
+        spec.is_cargo_command,
+    );
     CommandRecord {
         id: spec.id.clone(),
         command: spec.display_command.clone(),
-        exit_code: output.exit_code,
+        status: "executed".to_string(),
+        exit_code: Some(output.exit_code),
         log_sha256: sha256_hex(normalized.as_bytes()),
+    }
+}
+
+fn record_not_run_command(
+    id: String,
+    display_command: String,
+    not_run_sha256: &str,
+) -> CommandRecord {
+    CommandRecord {
+        id,
+        command: display_command,
+        status: "not_run".to_string(),
+        exit_code: None,
+        log_sha256: not_run_sha256.to_string(),
     }
 }
 
 fn hash_policy_model_output(output: &CommandOutput) -> String {
     let normalized_stdout = normalize_line_endings(&output.stdout);
-    if output.exit_code == 0 {
+    if output.succeeded() {
         sha256_hex(normalized_stdout.as_bytes())
     } else {
-        let combined = normalize_command_log(output.exit_code, &output.stdout, &output.stderr);
+        let combined = normalize_command_log(
+            output.exit_code,
+            output.terminated_by_signal,
+            &output.stdout,
+            &output.stderr,
+            true,
+        );
         sha256_hex(combined.as_bytes())
     }
 }
 
-pub fn normalize_command_log(exit_code: i32, stdout: &str, stderr: &str) -> String {
-    let norm_stdout = normalize_stream(stdout, false);
-    let norm_stderr = normalize_stream(stderr, true);
-    format!("exit_code={exit_code}\n---stdout---\n{norm_stdout}\n---stderr---\n{norm_stderr}\n")
+#[derive(Default)]
+struct NormalizerState {
+    ephemeral_sha256s: BTreeMap<String, usize>,
+    uuids: BTreeMap<String, usize>,
+    timestamps: BTreeMap<String, usize>,
+    ports: BTreeMap<String, usize>,
+    temp_paths: BTreeMap<String, usize>,
+}
+
+impl NormalizerState {
+    fn ordinal(map: &mut BTreeMap<String, usize>, key: String) -> usize {
+        if let Some(&idx) = map.get(&key) {
+            return idx;
+        }
+        let next = map.len() + 1;
+        map.insert(key, next);
+        next
+    }
+
+    fn normalize_line(&mut self, line: &str) -> String {
+        let step1 = self.replace_ephemeral_result_sha256(line);
+        let step2 = self.replace_uuids(&step1);
+        let step3 = self.replace_iso8601_timestamps(&step2);
+        let step4 = self.replace_loopback_ports(&step3);
+        self.replace_temp_paths(&step4)
+    }
+
+    fn replace_ephemeral_result_sha256(&mut self, input: &str) -> String {
+        const MARKER: &str = "\"resultSha256\":\"";
+        let mut out = String::with_capacity(input.len());
+        let mut rest = input;
+        while let Some(pos) = rest.find(MARKER) {
+            out.push_str(&rest[..pos]);
+            out.push_str(MARKER);
+            let after = &rest[pos + MARKER.len()..];
+            let bytes = after.as_bytes();
+            if bytes.len() >= 65
+                && bytes[..64].iter().all(u8::is_ascii_hexdigit)
+                && bytes[64] == b'"'
+            {
+                let ord = Self::ordinal(
+                    &mut self.ephemeral_sha256s,
+                    after[..64].to_ascii_lowercase(),
+                );
+                out.push_str(&format!("<ephemeral-sha256-{ord}>\""));
+                rest = &after[65..];
+            } else {
+                rest = after;
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    fn replace_uuids(&mut self, input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if i + 36 <= bytes.len()
+                && is_uuid_slice(&bytes[i..i + 36])
+                && (i == 0 || !bytes[i - 1].is_ascii_hexdigit())
+                && (i + 36 == bytes.len() || !bytes[i + 36].is_ascii_hexdigit())
+            {
+                let ord = Self::ordinal(&mut self.uuids, input[i..i + 36].to_ascii_lowercase());
+                out.push_str(&format!("<uuid-{ord}>"));
+                i += 36;
+            } else {
+                let ch = input[i..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+
+    fn replace_iso8601_timestamps(&mut self, input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if let Some(len) = match_iso8601_timestamp(&bytes[i..])
+                && (i == 0 || !bytes[i - 1].is_ascii_digit())
+            {
+                let ord = Self::ordinal(&mut self.timestamps, input[i..i + len].to_string());
+                out.push_str(&format!("<ts-{ord}>"));
+                i += len;
+            } else {
+                let ch = input[i..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+
+    fn replace_loopback_ports(&mut self, input: &str) -> String {
+        const HOSTS: &[&str] = &["127.0.0.1:", "localhost:", "[::1]:"];
+        let bytes = input.as_bytes();
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let mut matched = None;
+            for host in HOSTS {
+                if input[i..].starts_with(host) {
+                    let digit_start = i + host.len();
+                    let mut end = digit_start;
+                    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                        end += 1;
+                    }
+                    if end > digit_start {
+                        matched = Some((*host, digit_start, end));
+                        break;
+                    }
+                }
+            }
+            if let Some((host, digit_start, end)) = matched {
+                let ord = Self::ordinal(&mut self.ports, input[digit_start..end].to_string());
+                out.push_str(host);
+                out.push_str(&format!("<port-{ord}>"));
+                i = end;
+            } else {
+                let ch = input[i..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+
+    fn replace_temp_paths(&mut self, input: &str) -> String {
+        const PREFIXES: &[&str] = &["/private/var/folders/", "/var/folders/", "/tmp/af-"];
+        let bytes = input.as_bytes();
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let mut matched_len = None;
+            for prefix in PREFIXES {
+                if input[i..].starts_with(prefix) {
+                    let mut end = i + prefix.len();
+                    while end < bytes.len() && !is_path_delimiter(bytes[end]) {
+                        end += 1;
+                    }
+                    if end > i + prefix.len() {
+                        matched_len = Some(end - i);
+                        break;
+                    }
+                }
+            }
+            if let Some(len) = matched_len {
+                let ord = Self::ordinal(&mut self.temp_paths, input[i..i + len].to_string());
+                out.push_str(&format!("<tmp-path-{ord}>"));
+                i += len;
+            } else {
+                let ch = input[i..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+}
+
+pub fn normalize_command_log(
+    exit_code: i32,
+    terminated_by_signal: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    strip_cargo_progress: bool,
+) -> String {
+    let mut state = NormalizerState::default();
+    let norm_stdout = normalize_stream(&mut state, stdout, false);
+    let norm_stderr = normalize_stream(&mut state, stderr, strip_cargo_progress);
+    let signal_line = match terminated_by_signal {
+        Some(sig) => format!("signal={sig}\n"),
+        None => String::new(),
+    };
+    format!(
+        "exit_code={exit_code}\n{signal_line}---stdout---\n{norm_stdout}\n---stderr---\n{norm_stderr}\n"
+    )
 }
 
 fn normalize_line_endings(input: &str) -> String {
     input.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-fn normalize_stream(input: &str, strip_cargo_progress: bool) -> String {
+fn normalize_stream(
+    state: &mut NormalizerState,
+    input: &str,
+    strip_cargo_progress: bool,
+) -> String {
     let normalized_nl = normalize_line_endings(input);
     let mut lines: Vec<String> = normalized_nl
         .split('\n')
         .filter(|line| !strip_cargo_progress || !is_cargo_progress_line(line))
-        .map(normalize_line)
+        .map(|line| state.normalize_line(line))
         .collect();
     while lines.last().is_some_and(|line| line.is_empty()) {
         lines.pop();
@@ -557,55 +952,6 @@ fn is_cargo_progress_line(line: &str) -> bool {
     PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix))
 }
 
-pub fn normalize_line(line: &str) -> String {
-    let step1 = replace_ephemeral_result_sha256(line);
-    let step2 = replace_uuids(&step1);
-    let step3 = replace_iso8601_timestamps(&step2);
-    let step4 = replace_loopback_ports(&step3);
-    replace_temp_paths(&step4)
-}
-
-fn replace_ephemeral_result_sha256(input: &str) -> String {
-    const MARKER: &str = "\"resultSha256\":\"";
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(MARKER) {
-        out.push_str(&rest[..pos]);
-        out.push_str(MARKER);
-        let after = &rest[pos + MARKER.len()..];
-        let bytes = after.as_bytes();
-        if bytes.len() >= 65 && bytes[..64].iter().all(u8::is_ascii_hexdigit) && bytes[64] == b'"' {
-            out.push_str("<EPHEMERAL_SHA256>\"");
-            rest = &after[65..];
-        } else {
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn replace_uuids(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if i + 36 <= bytes.len()
-            && is_uuid_slice(&bytes[i..i + 36])
-            && (i == 0 || !bytes[i - 1].is_ascii_hexdigit())
-            && (i + 36 == bytes.len() || !bytes[i + 36].is_ascii_hexdigit())
-        {
-            out.push_str("<UUID>");
-            i += 36;
-        } else {
-            let ch = input[i..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
 fn is_uuid_slice(slice: &[u8]) -> bool {
     if slice.len() != 36 {
         return false;
@@ -621,25 +967,6 @@ fn is_uuid_slice(slice: &[u8]) -> bool {
         }
     }
     true
-}
-
-fn replace_iso8601_timestamps(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if let Some(len) = match_iso8601_timestamp(&bytes[i..])
-            && (i == 0 || !bytes[i - 1].is_ascii_digit())
-        {
-            out.push_str("<TIMESTAMP>");
-            i += len;
-        } else {
-            let ch = input[i..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
 }
 
 fn match_iso8601_timestamp(bytes: &[u8]) -> Option<usize> {
@@ -689,70 +1016,6 @@ fn match_iso8601_timestamp(bytes: &[u8]) -> Option<usize> {
     }
 }
 
-fn replace_loopback_ports(input: &str) -> String {
-    const HOSTS: &[&str] = &["127.0.0.1:", "localhost:", "[::1]:"];
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let mut matched = None;
-        for host in HOSTS {
-            if input[i..].starts_with(host) {
-                let digit_start = i + host.len();
-                let mut end = digit_start;
-                while bytes.get(end).is_some_and(u8::is_ascii_digit) {
-                    end += 1;
-                }
-                if end > digit_start {
-                    matched = Some((*host, end));
-                    break;
-                }
-            }
-        }
-        if let Some((host, end)) = matched {
-            out.push_str(host);
-            out.push_str("<PORT>");
-            i = end;
-        } else {
-            let ch = input[i..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
-fn replace_temp_paths(input: &str) -> String {
-    const PREFIXES: &[&str] = &["/private/var/folders/", "/var/folders/", "/tmp/af-"];
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let mut matched_len = None;
-        for prefix in PREFIXES {
-            if input[i..].starts_with(prefix) {
-                let mut end = i + prefix.len();
-                while end < bytes.len() && !is_path_delimiter(bytes[end]) {
-                    end += 1;
-                }
-                if end > i + prefix.len() {
-                    matched_len = Some(end - i);
-                    break;
-                }
-            }
-        }
-        if let Some(len) = matched_len {
-            out.push_str("<TMP_PATH>");
-            i += len;
-        } else {
-            let ch = input[i..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
 fn is_path_delimiter(byte: u8) -> bool {
     byte.is_ascii_whitespace()
         || matches!(
@@ -769,6 +1032,30 @@ fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+fn collect_environment_info() -> Result<EnvironmentInfo, String> {
+    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let output = Command::new(&rustc)
+        .arg("--version")
+        .output()
+        .map_err(|err| format!("failed to invoke {rustc} --version: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{rustc} --version failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let rustc_version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if rustc_version.is_empty() {
+        return Err(format!("{rustc} --version returned empty output"));
+    }
+    Ok(EnvironmentInfo {
+        os: env::consts::OS.to_string(),
+        arch: env::consts::ARCH.to_string(),
+        rustc_version,
+    })
 }
 
 fn resolve_repo_root(override_root: Option<&Path>) -> Result<PathBuf, String> {
@@ -788,7 +1075,10 @@ fn resolve_server_target_dir(repo_root: &Path) -> PathBuf {
 }
 
 fn ensure_clean_working_tree(repo_root: &Path) -> Result<(), String> {
-    let status = run_git_raw(repo_root, &["status", "--porcelain=v1"])?;
+    let status = run_git_raw(
+        repo_root,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+    )?;
     if !status.trim().is_empty() {
         return Err(format!(
             "refusing to generate completion report on dirty working tree:\n{}",
@@ -866,7 +1156,6 @@ fn collect_journey_rel_paths(repo_root: &Path, rel_dir: &str) -> Result<Vec<Stri
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
@@ -912,6 +1201,10 @@ mod tests {
             assert!(out.status.success(), "git {args:?} failed: {out:?}");
         }
 
+        fn rev_parse(&self, rev: &str) -> String {
+            run_git_trimmed(&self.0, &["rev-parse", rev]).expect("rev-parse")
+        }
+
         fn write(&self, rel: &str, content: &str) {
             let path = self.0.join(rel);
             if let Some(parent) = path.parent() {
@@ -927,19 +1220,27 @@ mod tests {
         }
     }
 
+    type CommandHook = Box<dyn FnMut(&CommandSpec)>;
+
     struct FakeRunner {
         responses: BTreeMap<String, CommandOutput>,
+        seen_specs: Vec<CommandSpec>,
+        on_command: Option<CommandHook>,
     }
 
     impl FakeRunner {
         fn with_volatile_run(variant: u8) -> Self {
-            let (uuid_a, uuid_b, ts, sha, port, tmp, cargo_stderr) = if variant == 1 {
+            let (uuid_a, uuid_b, ts_a, ts_b, sha, port_a, port_b, tmp, cargo_stderr) = if variant
+                == 1
+            {
                 (
                     "5c9d55ce-3e4f-4717-8308-ca7b86797e1f",
                     "cb6ca0ed-3b57-4a1b-8d83-32e0c2be67a3",
                     "2026-12-09T16:47:44.851392+00:00",
+                    "2026-12-09T16:47:45.100000+00:00",
                     "2a8df567ec79650865bdf98204afbd518f7f6191fa0c2f498fae1b4e5424b8b2",
                     "54321",
+                    "54322",
                     "/var/folders/ab/cd123/T/af-journey-run-111",
                     "   Compiling af-design-model v0.1.0\n    Finished `release` profile in 1.62s\n",
                 )
@@ -948,89 +1249,79 @@ mod tests {
                     "0379c06e-8ba9-4ab7-9c2f-bd7567301442",
                     "b7d20c25-9dd9-4550-82f7-7dabfe7c1c1a",
                     "2026-12-09T16:48:19.446547+00:00",
+                    "2026-12-09T16:48:20.999999+00:00",
                     "86d4250fd22c4406f6eb2bc1a9efa77c2b8cb8a2c5ab7789acac0e7f2c739c28",
                     "61234",
+                    "61235",
                     "/private/var/folders/xy/zz999/T/af-journey-run-222",
                     "",
                 )
             };
 
             let mut responses = BTreeMap::new();
-            responses.insert(
-                "lint".to_string(),
-                CommandOutput {
-                    exit_code: 0,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                },
-            );
+            responses.insert("lint".to_string(), CommandOutput::exited(0, "", ""));
             responses.insert(
                 "policy_model".to_string(),
-                CommandOutput {
-                    exit_code: 0,
-                    stdout: "설계(effective_policy) 입력 75497522 반례 0\n결과: 기대대로\n"
-                        .to_string(),
-                    stderr: cargo_stderr.to_string(),
-                },
+                CommandOutput::exited(
+                    0,
+                    "설계(effective_policy) 입력 75497522 반례 0\n결과: 기대대로\n",
+                    cargo_stderr,
+                ),
             );
             responses.insert(
                 "check_model_drift".to_string(),
-                CommandOutput {
-                    exit_code: 0,
-                    stdout: "OK policy_model\n".to_string(),
-                    stderr: String::new(),
-                },
+                CommandOutput::exited(0, "OK policy_model\n", ""),
             );
             responses.insert(
                 "build_server_and_runner".to_string(),
-                CommandOutput {
-                    exit_code: 0,
-                    stdout: String::new(),
-                    stderr: cargo_stderr.to_string(),
-                },
+                CommandOutput::exited(0, "", cargo_stderr),
             );
             responses.insert(
                 "journey:tests/journeys/feature/j01.journey.json".to_string(),
-                CommandOutput {
-                    exit_code: 0,
-                    stdout: "{\"t0\":\"pass\"}\n".to_string(),
-                    stderr: String::new(),
-                },
+                CommandOutput::exited(0, "{\"t0\":\"pass\"}\n", ""),
             );
             responses.insert(
                 "journey:tests/journeys/smoke/s01.journey.json".to_string(),
-                CommandOutput {
-                    exit_code: 1,
-                    stdout: String::new(),
-                    stderr: format!(
-                        "ERROR: step1: http://127.0.0.1:{port} id={uuid_a} at {ts} dir={tmp}\n"
+                CommandOutput::exited(
+                    1,
+                    "",
+                    format!(
+                        "ERROR: step1: http://127.0.0.1:{port_a} peer=127.0.0.1:{port_b} again=127.0.0.1:{port_a} id={uuid_a} workKey=auto:{uuid_a} at {ts_a}..{ts_b} dir={tmp}\n"
                     ),
-                },
+                ),
             );
             responses.insert(
                 "redlist:tests/journeys-redlist/x01.journey.json".to_string(),
-                CommandOutput {
-                    exit_code: 0,
-                    stdout: format!(
-                        "x1: {{\"requestId\":\"{uuid_b}\",\"createdAt\":\"{ts}\",\"resultSha256\":\"{sha}\"}}\nstill red (expected): x01\n"
+                CommandOutput::exited(
+                    0,
+                    format!(
+                        "x1: {{\"requestId\":\"{uuid_b}\",\"createdAt\":\"{ts_a}\",\"updatedAt\":\"{ts_b}\",\"resultSha256\":\"{sha}\"}}\nstill red (expected): x01\n"
                     ),
-                    stderr: String::new(),
-                },
+                    "",
+                ),
             );
             responses.insert(
                 "redlist:tests/journeys-redlist/x02.journey.json".to_string(),
-                CommandOutput {
-                    exit_code: 0,
-                    stdout: "db expected <= 0, got 1\nstill red (expected): x02\n".to_string(),
-                    stderr: String::new(),
-                },
+                CommandOutput::exited(
+                    0,
+                    "db expected <= 0, got 1\nstill red (expected): x02\n",
+                    "",
+                ),
             );
-            Self { responses }
+            Self {
+                responses,
+                seen_specs: Vec::new(),
+                on_command: None,
+            }
         }
     }
 
     impl CommandRunner for FakeRunner {
         fn run(&mut self, spec: &CommandSpec) -> Result<CommandOutput, String> {
+            self.seen_specs.push(spec.clone());
+            if let Some(hook) = self.on_command.as_mut() {
+                hook(spec);
+            }
             self.responses
                 .get(&spec.id)
                 .cloned()
@@ -1039,7 +1330,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_dirty_working_tree_for_modified_staged_and_untracked_files() {
+    fn rejects_dirty_working_tree_for_modified_staged_and_nested_untracked_files() {
         let repo = TempGitRepo::new();
         let out_file = env::temp_dir().join(format!(
             "af-cr-dirty-{}.json",
@@ -1053,19 +1344,19 @@ mod tests {
             ..ReportOptions::default()
         };
 
-        repo.write("untracked.txt", "dirty\n");
+        repo.write("nested/dir/untracked.txt", "dirty\n");
         let mut runner = FakeRunner::with_volatile_run(1);
         let err = generate_and_write_report(&opts, &mut runner).expect_err("untracked dirty");
-        assert!(err.contains("dirty working tree"), "{err}");
+        assert!(err.contains("nested/dir/untracked.txt"), "{err}");
         assert!(!out_file.exists());
 
-        repo.git(&["add", "untracked.txt"]);
+        repo.git(&["add", "nested/dir/untracked.txt"]);
         let err_staged = generate_and_write_report(&opts, &mut runner).expect_err("staged dirty");
         assert!(err_staged.contains("dirty working tree"), "{err_staged}");
         assert!(!out_file.exists());
 
-        repo.git(&["reset", "-q", "HEAD", "untracked.txt"]);
-        fs::remove_file(repo.0.join("untracked.txt")).expect("remove untracked");
+        repo.git(&["reset", "-q", "HEAD", "nested/dir/untracked.txt"]);
+        fs::remove_dir_all(repo.0.join("nested")).expect("remove nested");
         repo.write(
             "tests/journeys/smoke/s01.journey.json",
             "{\"modified\":true}\n",
@@ -1076,8 +1367,14 @@ mod tests {
     }
 
     #[test]
-    fn identical_json_across_two_runs_with_different_uuids_timestamps_ports_and_paths() {
+    fn identical_json_across_two_runs_with_different_volatile_values_and_pinned_base_sha() {
         let repo = TempGitRepo::new();
+        let base_sha = repo.rev_parse("main");
+        repo.git(&["checkout", "-q", "-b", "feat"]);
+        repo.write("extra.txt", "feature\n");
+        repo.git(&["add", "extra.txt"]);
+        repo.git(&["commit", "-q", "-m", "feat commit"]);
+
         let out1 = env::temp_dir().join(format!(
             "af-cr-det-1-{}.json",
             NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
@@ -1106,13 +1403,24 @@ mod tests {
         let raw2 = fs::read_to_string(&out2).expect("read out2");
         assert_eq!(raw1, raw2);
         assert_eq!(rep1, rep2);
-        assert_eq!(rep1.commit_sha.len(), 40);
-        assert_eq!(rep1.tree_sha.len(), 40);
+        assert_eq!(rep1.base_sha, base_sha);
+        assert_eq!(
+            rep1.commands[0].command,
+            format!("sh tools/lint-diff.sh --diff {base_sha}..HEAD")
+        );
+        assert_eq!(
+            r1.seen_specs[0].args,
+            vec!["tools/lint-diff.sh", "--diff", &format!("{base_sha}..HEAD")]
+        );
+        assert_eq!(rep1.environment.os, env::consts::OS);
+        assert_eq!(rep1.environment.arch, env::consts::ARCH);
+        assert!(rep1.environment.rustc_version.starts_with("rustc "));
         assert_eq!(rep1.ci_unrun_tests_pending_lines, 3);
         assert_eq!(rep1.redlist_count, 2);
         assert_eq!(rep1.summary.journeys_total, 2);
         assert_eq!(rep1.summary.journeys_passed, 1);
         assert_eq!(rep1.summary.journeys_failed, 1);
+        assert_eq!(rep1.summary.journeys_not_run, 0);
         assert_eq!(rep1.summary.redlist_still_red, 2);
         assert!(!has_blocking_failure(&rep1));
 
@@ -1121,7 +1429,111 @@ mod tests {
     }
 
     #[test]
-    fn exit_code_change_produces_different_hash_and_blocking_classification() {
+    fn build_failure_marks_journeys_and_redlist_not_run_and_cli_exits_nonzero() {
+        let repo = TempGitRepo::new();
+        let out_file = env::temp_dir().join(format!(
+            "af-cr-build-fail-{}.json",
+            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let opts = ReportOptions {
+            repo_root: Some(repo.0.clone()),
+            base_ref: "main".to_string(),
+            out_path: Some(out_file.clone()),
+            runner_bin: Some(PathBuf::from("/custom/af-journey-runner")),
+            server_bin: Some(PathBuf::from("/custom/af-desk-server")),
+            strict: false,
+        };
+
+        let mut runner = FakeRunner::with_volatile_run(1);
+        runner.responses.insert(
+            "build_server_and_runner".to_string(),
+            CommandOutput::exited(101, "", "error[E0425]: build failed\n"),
+        );
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let rc = run_cli_with_runner(&opts, &mut runner, &mut stdout, &mut stderr);
+        assert_eq!(rc, 1);
+        assert!(
+            String::from_utf8_lossy(&stderr).contains("build_server_and_runner failed"),
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(runner.seen_specs.len(), 4);
+
+        let report: CompletionReport =
+            serde_json::from_str(&fs::read_to_string(&out_file).expect("read out"))
+                .expect("parse report");
+        assert_eq!(
+            report.runner_bin_override.as_deref(),
+            Some("/custom/af-journey-runner")
+        );
+        assert_eq!(
+            report.server_bin_override.as_deref(),
+            Some("/custom/af-desk-server")
+        );
+        assert_eq!(report.summary.journeys_not_run, 2);
+        assert_eq!(report.summary.redlist_not_run, 2);
+        assert_eq!(report.summary.commands_not_run, 4);
+        assert!(
+            report
+                .redlist
+                .iter()
+                .all(|r| r.outcome == "not_run" && r.exit_code.is_none())
+        );
+        assert!(report.commands[4].command.starts_with(
+            "/custom/af-journey-runner run --tier fake --server-bin /custom/af-desk-server --only "
+        ));
+        assert_eq!(report.commands[4].status, "not_run");
+        assert_eq!(report.commands[4].exit_code, None);
+
+        let _ = fs::remove_file(&out_file);
+    }
+
+    #[test]
+    fn exit_code_and_content_changes_and_ordinal_relations_change_hash() {
+        let same_id_log = normalize_command_log(
+            1,
+            None,
+            "",
+            "a=11111111-1111-1111-1111-111111111111 b=11111111-1111-1111-1111-111111111111 t=2026-12-09T01:02:03Z p=127.0.0.1:4000",
+            false,
+        );
+        let renamed_same_id_log = normalize_command_log(
+            1,
+            None,
+            "",
+            "a=22222222-2222-2222-2222-222222222222 b=22222222-2222-2222-2222-222222222222 t=2026-12-09T09:08:07Z p=127.0.0.1:5000",
+            false,
+        );
+        let distinct_id_log = normalize_command_log(
+            1,
+            None,
+            "",
+            "a=11111111-1111-1111-1111-111111111111 b=33333333-3333-3333-3333-333333333333 t=2026-12-09T01:02:03Z p=127.0.0.1:4000",
+            false,
+        );
+        assert_eq!(same_id_log, renamed_same_id_log);
+        assert!(same_id_log.contains("a=<uuid-1> b=<uuid-1> t=<ts-1> p=127.0.0.1:<port-1>"));
+        assert!(distinct_id_log.contains("a=<uuid-1> b=<uuid-2>"));
+        assert_ne!(
+            sha256_hex(same_id_log.as_bytes()),
+            sha256_hex(distinct_id_log.as_bytes())
+        );
+
+        let non_cargo_compiling =
+            normalize_command_log(0, None, "", "Compiling foo v1.0.0\n", false);
+        let cargo_compiling = normalize_command_log(0, None, "", "Compiling foo v1.0.0\n", true);
+        assert!(non_cargo_compiling.contains("Compiling foo v1.0.0"));
+        assert!(!cargo_compiling.contains("Compiling foo v1.0.0"));
+
+        let same_rc_a = normalize_command_log(1, None, "", "ERROR: alpha failed\n", false);
+        let same_rc_b = normalize_command_log(1, None, "", "ERROR: beta failed\n", false);
+        assert_ne!(
+            sha256_hex(same_rc_a.as_bytes()),
+            sha256_hex(same_rc_b.as_bytes())
+        );
+
         let repo = TempGitRepo::new();
         let opts = ReportOptions {
             repo_root: Some(repo.0.clone()),
@@ -1141,22 +1553,116 @@ mod tests {
         let changed_report = generate_report(&opts, &mut changed_runner).expect("changed");
 
         assert_ne!(base_report, changed_report);
-        let base_x02 = base_report
-            .redlist
-            .iter()
-            .find(|r| r.path.ends_with("x02.journey.json"))
-            .expect("base x02");
-        let changed_x02 = changed_report
-            .redlist
-            .iter()
-            .find(|r| r.path.ends_with("x02.journey.json"))
-            .expect("changed x02");
-        assert_eq!(base_x02.exit_code, 0);
+        let base_x02 = &base_report.redlist[1];
+        let changed_x02 = &changed_report.redlist[1];
+        assert_eq!(base_x02.exit_code, Some(0));
         assert_eq!(base_x02.outcome, "still_red");
-        assert_eq!(changed_x02.exit_code, 1);
+        assert_eq!(changed_x02.exit_code, Some(1));
         assert_eq!(changed_x02.outcome, "unexpected_pass");
         assert_ne!(base_x02.log_sha256, changed_x02.log_sha256);
         assert!(has_blocking_failure(&changed_report));
+    }
+
+    #[test]
+    fn signal_terminated_redlist_is_classified_as_harness_error() {
+        let repo = TempGitRepo::new();
+        let opts = ReportOptions {
+            repo_root: Some(repo.0.clone()),
+            base_ref: "main".to_string(),
+            ..ReportOptions::default()
+        };
+        let mut runner = FakeRunner::with_volatile_run(1);
+        runner.responses.insert(
+            "redlist:tests/journeys-redlist/x02.journey.json".to_string(),
+            CommandOutput::signaled(9, "", "killed\n"),
+        );
+
+        let report = generate_report(&opts, &mut runner).expect("signal report");
+        let x02 = &report.redlist[1];
+        assert_eq!(x02.exit_code, Some(137));
+        assert_eq!(x02.outcome, "harness_error");
+        assert_eq!(report.summary.redlist_harness_error, 1);
+        assert_eq!(report.summary.redlist_unexpected_pass, 0);
+        assert!(has_blocking_failure(&report));
+    }
+
+    #[test]
+    fn policy_model_output_sha256_matches_raw_stdout_and_tracks_changes() {
+        let repo = TempGitRepo::new();
+        let opts = ReportOptions {
+            repo_root: Some(repo.0.clone()),
+            base_ref: "main".to_string(),
+            ..ReportOptions::default()
+        };
+        let stdout_v1 = "설계(effective_policy) 입력 75497522 반례 0\n결과: 기대대로\n";
+        let stdout_v2 = "설계(effective_policy) 입력 75497522 반례 1\n결과: 실패\n";
+
+        let mut r1 = FakeRunner::with_volatile_run(1);
+        let rep1 = generate_report(&opts, &mut r1).expect("rep1");
+        assert_eq!(
+            rep1.policy_model_output_sha256,
+            sha256_hex(stdout_v1.as_bytes())
+        );
+
+        let mut r2 = FakeRunner::with_volatile_run(2);
+        let rep2 = generate_report(&opts, &mut r2).expect("rep2");
+        assert_eq!(
+            rep2.policy_model_output_sha256,
+            rep1.policy_model_output_sha256
+        );
+
+        let mut r3 = FakeRunner::with_volatile_run(1);
+        r3.responses.insert(
+            "policy_model".to_string(),
+            CommandOutput::exited(0, stdout_v2, ""),
+        );
+        let rep3 = generate_report(&opts, &mut r3).expect("rep3");
+        assert_eq!(
+            rep3.policy_model_output_sha256,
+            sha256_hex(stdout_v2.as_bytes())
+        );
+        assert_ne!(
+            rep3.policy_model_output_sha256,
+            rep1.policy_model_output_sha256
+        );
+    }
+
+    #[test]
+    fn fails_if_working_tree_or_head_mutates_during_execution() {
+        let repo = TempGitRepo::new();
+        let opts = ReportOptions {
+            repo_root: Some(repo.0.clone()),
+            base_ref: "main".to_string(),
+            ..ReportOptions::default()
+        };
+
+        let mut dirty_runner = FakeRunner::with_volatile_run(1);
+        let repo_path = repo.0.clone();
+        dirty_runner.on_command = Some(Box::new(move |spec| {
+            if spec.id == "lint" {
+                let p = repo_path.join("mutated-mid-run.txt");
+                fs::write(p, "boom\n").expect("mutate");
+            }
+        }));
+        let err = generate_report(&opts, &mut dirty_runner).expect_err("mid-run dirty");
+        assert!(err.contains("dirty working tree"), "{err}");
+        fs::remove_file(repo.0.join("mutated-mid-run.txt")).expect("cleanup");
+
+        let mut head_runner = FakeRunner::with_volatile_run(1);
+        let repo_path2 = repo.0.clone();
+        head_runner.on_command = Some(Box::new(move |spec| {
+            if spec.id == "lint" {
+                let out = Command::new("git")
+                    .arg("-C")
+                    .arg(&repo_path2)
+                    .args(["commit", "--allow-empty", "-q", "-m", "mid-run commit"])
+                    .output()
+                    .expect("git commit");
+                assert!(out.status.success());
+            }
+        }));
+        let err_head = generate_report(&opts, &mut head_runner).expect_err("mid-run head move");
+        assert!(err_head.contains("HEAD or tree changed"), "{err_head}");
     }
 
     #[test]
