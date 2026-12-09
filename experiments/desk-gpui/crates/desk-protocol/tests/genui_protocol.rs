@@ -1685,3 +1685,28 @@ fn id_only_option_title_uses_cleaned_id() {
     .expect("block");
     assert_eq!(block.options()[0].title, "ab");
 }
+
+fn room_card_with_evidence(evidence: serde_json::Value) -> desk_protocol::RoomOwnerCard {
+    serde_json::from_value(json!({
+        "cardId": "c",
+        "kind": "action_proposal",
+        "roomId": "r",
+        "reason": "x",
+        "status": "pending",
+        "optionsJson": r#"[{"optionId":"o","actionKind":"dismiss","label":"닫기"}]"#,
+        "evidenceJson": evidence
+    }))
+    .expect("card")
+}
+
+#[test]
+fn room_card_grounding_skipped_only_is_present_and_zero_is_missing_evidence() {
+    assert_eq!(
+        room_card_with_evidence(json!({"groundingSkipped": 3})).evidence_state(),
+        desk_protocol::RoomCardEvidenceState::Present
+    );
+    assert_eq!(
+        room_card_with_evidence(json!({"groundingSkipped": 0})).evidence_state(),
+        desk_protocol::RoomCardEvidenceState::MissingEvidence
+    );
+}

@@ -690,3 +690,13 @@ fn grounding_skipped_note_renders_only_when_positive() {
         Some("검사 생략 3건")
     );
 }
+
+#[test]
+fn room_card_context_keeps_grounding_skipped_count() {
+    let card: RoomOwnerCard = de(
+        r#"{"cardId":"c-gs","kind":"action_proposal","roomId":"r1","chainId":"ch1","reason":"g","optionsJson":"[]","evidenceJson":{"groundingSkipped":3}}"#,
+    );
+    let ctx = RoomDecisionEvidenceContext::from_card(&card, &[]);
+    assert_eq!(ctx.state, S::Present);
+    assert_eq!(ctx.evidence.grounding_skipped, 3);
+}

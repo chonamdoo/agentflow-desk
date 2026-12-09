@@ -164,7 +164,8 @@ impl RoomDecisionEvidenceContext {
                 .unverified
                 .iter()
                 .any(|item| format_unverified_row(item, &labels).is_some())
-                || evidence.unverified_overflow > 0;
+                || evidence.unverified_overflow > 0
+                || evidence.grounding_skipped > 0;
             let has_tri = build_triangulation_view(&evidence, &labels).is_some();
             if !has_claims && !has_rec && !has_unverified && !has_tri {
                 state = if has_valid_evidence_object(card) {

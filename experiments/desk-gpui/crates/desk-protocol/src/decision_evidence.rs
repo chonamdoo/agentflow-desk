@@ -407,6 +407,7 @@ impl CardEvidence {
         self.recommendation.is_none()
             && self.unverified.is_empty()
             && self.unverified_overflow == 0
+            && self.grounding_skipped == 0
             && !self.has_renderable_triangulation()
     }
 }
