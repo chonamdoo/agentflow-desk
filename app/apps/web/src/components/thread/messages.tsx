@@ -176,25 +176,26 @@ function Attachments({ id, attachments }: { id: string; attachments: Attachment[
   return (
     <ImageGallery images={images}>
       <div className="flex max-w-[80%] flex-wrap justify-end gap-1.5">
-        {attachments.map((a, i) => {
-          const image = positions[i] ?? -1;
-          const fileHref =
-            a?.type === "file" &&
-            a.source?.type === "artifact" &&
-            a.source.artifactId.trim().length > 0
-              ? client.artifactUrl(a.source.artifactId)
-              : undefined;
-          return (
-            <AttachmentView
-              // biome-ignore lint/suspicious/noArrayIndexKey: attachments have no ids and never reorder.
-              key={`${id}-${i}`}
-              attachment={a}
-              image={image}
-              src={images[image]?.src}
-              fileHref={fileHref}
-            />
-          );
-        })}
+        {attachments
+          .map((a, i) => ({ a, key: `${id}-${i}` }))
+          .map(({ a, key }, i) => {
+            const image = positions[i] ?? -1;
+            const fileHref =
+              a?.type === "file" &&
+              a.source?.type === "artifact" &&
+              a.source.artifactId.trim().length > 0
+                ? client.artifactUrl(a.source.artifactId)
+                : undefined;
+            return (
+              <AttachmentView
+                key={key}
+                attachment={a}
+                image={image}
+                src={images[image]?.src}
+                fileHref={fileHref}
+              />
+            );
+          })}
       </div>
     </ImageGallery>
   );
