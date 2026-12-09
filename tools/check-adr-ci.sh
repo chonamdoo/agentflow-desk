@@ -137,6 +137,7 @@ SERVER_LIB_TEST_FILTERS=(
   "file_line_check"
   "owner_input"
   "decision_metrics"
+  "conversation_grounding"
 )
 
 G1_SERVER_PKGS=(

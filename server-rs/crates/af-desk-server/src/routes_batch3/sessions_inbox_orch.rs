@@ -3466,4 +3466,107 @@ mod tests {
         assert!(db.session_owner_messages(&sid).expect("corpus").is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    fn seed_decision_card_session(db: &Arc<af_desk_db::DeskDb>, cwd: &Path) -> String {
+        let (session, _) = db
+            .create_session(&json!({ "provider": "claude", "cwd": cwd.to_string_lossy() }))
+            .expect("session");
+        let turn = db
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "propose" }),
+                TurnOrigin::Host,
+            )
+            .expect("turn");
+        let block = json!({
+            "kind": "choice_list",
+            "options": [{ "id": "a", "title": "Alpha" }, { "id": "b", "title": "Beta" }]
+        });
+        let done = db
+            .complete_session_turn_with_params(
+                af_desk_db::write_sessions::CompleteSessionTurnParams {
+                    session_id: &session.id,
+                    thread_id: turn["threadId"].as_str().expect("thread"),
+                    turn_id: turn["turnId"].as_str().expect("turn id"),
+                    assistant_text: "pick one",
+                    resume_token: None,
+                    file_evidence: None,
+                    genui_blocks: vec![json!({ "fenceIndex": 0, "blockId": "x", "block": block })],
+                    expected_provider: None,
+                    expected_account_id: None,
+                },
+            )
+            .expect("complete");
+        let item_id = done["itemId"].as_str().expect("item id");
+        let metrics = crate::decision_metrics::CardMetrics::from_block(
+            &block,
+            &Default::default(),
+            &Default::default(),
+        )
+        .expect("metrics");
+        assert!(crate::decision_metrics::record_card_created(
+            db,
+            true,
+            crate::decision_metrics::SURFACE_SESSION,
+            &session.id,
+            &format!("{item_id}:0"),
+            metrics,
+        ));
+        session.id
+    }
+
+    fn selected_cards(db: &Arc<af_desk_db::DeskDb>) -> i64 {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM decision_card_metrics WHERE selected_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("count")
+    }
+
+    #[tokio::test]
+    async fn t_met_select_only_owner_origin_text_counts_as_a_selection() {
+        let dir = std::env::temp_dir().join(format!("af-dc4-met-origin-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("dir");
+        let cli = dir.join("noop-cli.sh");
+        fs::write(&cli, "#!/bin/sh\nexit 0\n").expect("cli");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let db = Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("db"),
+        );
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        let realtime = Arc::new(crate::event_hub::Batch4State::default());
+
+        let host_sid = seed_decision_card_session(&db, &dir);
+        super::deliver_user_message_to_session(&db, &state, &realtime, &dir, &host_sid, "Alpha")
+            .await
+            .expect("host delivery");
+        assert_eq!(selected_cards(&db), 0, "host text is not a selection");
+
+        let owner_sid = seed_decision_card_session(&db, &dir);
+        let env = super::TurnDispatchEnv {
+            db: &db,
+            state: &state,
+            realtime: &realtime,
+            data_dir: &dir,
+        };
+        super::dispatch_session_turn_action_locked(
+            &env,
+            owner_sid.clone(),
+            "messages".to_string(),
+            json!({ "input": { "text": "Beta" } }),
+            (None, af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
+            Vec::new(),
+            (None, false, TurnOrigin::Owner),
+        )
+        .await
+        .expect("owner dispatch");
+        assert_eq!(selected_cards(&db), 1, "owner text selects");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

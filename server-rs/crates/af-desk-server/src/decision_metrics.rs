@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use af_desk_db::DeskDb;
 use af_desk_db::decision_metrics::DecisionCardMetricsRow;
+use af_desk_db::rusqlite::OptionalExtension;
 use af_desk_db::write::now_millis;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -9,13 +10,13 @@ use sha2::{Digest, Sha256};
 use crate::agy_routing::ActionProposalSpec;
 use crate::codex_code_mode::is_class_b_disabled;
 use crate::decision_evidence::{
-    EvidenceClaim, EvidenceNormalizationSummary, GENUI_CONTAINER_PATHS, RecommendationOutcome,
-    genui_block_kind, resolve_genui_options_key,
+    CardEvidence, EvidenceClaim, EvidenceNormalizationSummary, GENUI_CONTAINER_PATHS,
+    RecommendationOutcome, genui_block_kind, resolve_genui_options_key,
 };
 use crate::decision_grounding::GroundingSummary;
 use crate::session_genui::SessionGenuiBlocks;
 
-pub const UNSHIP_TRIGGER: &str = "Remove decision_metrics.rs, its export in lib.rs, the decision_card_metrics table, the /api/decision-metrics/summary route and every record call in the session, room and bot paths once the tool-output storage proposal has been decided; until then AFDESK_B_OFF=1 disables recording and the API.";
+pub const UNSHIP_TRIGGER: &str = "Remove, once the tool-output storage proposal has been decided: decision_metrics.rs and its export in lib.rs; features/read_api/decision_metrics.rs and its registration in features/read_api/mod.rs and routes_batch1/mod.rs; every record call in the session, room and bot paths; the summary extensions (EvidenceNormalizationSummary.claims_total and extra / SummaryExtra, GroundingSummary.moved_codes, SessionGenuiBlocks.stats); af-desk-db decision_metrics.rs with session_item_before and RoomBotTurnOutcome.created_card_ids if nothing else reads them; tests/dc4_decision_metrics_e2e.rs with its tools/check-adr-ci.sh registration; and add a migration that drops decision_card_metrics. After removal the behavior must equal AFDESK_B_OFF=1, which disables recording and the API until then.";
 
 pub const SURFACE_SESSION: &str = "session";
 pub const SURFACE_BOT: &str = "bot";
@@ -29,7 +30,6 @@ const KNOWN_EVIDENCE_KINDS: [&str; 5] = [
     "conversation_ref",
 ];
 const CLAIM_FIELDS: [&str; 3] = ["impact", "pros", "cons"];
-const MAX_PRECEDING_ITEM_WALK: usize = 4;
 
 pub fn is_enabled() -> bool {
     !is_class_b_disabled()
@@ -210,6 +210,14 @@ fn assemble(
     }
 }
 
+fn is_rejected_container(evidence: &CardEvidence) -> bool {
+    evidence.recommendation.is_none()
+        && evidence
+            .unverified
+            .iter()
+            .any(|item| item.origin == "host" && item.code.as_deref() == Some("evidence_rejected"))
+}
+
 impl CardMetrics {
     pub fn from_block(
         block: &Value,
@@ -239,11 +247,18 @@ impl CardMetrics {
                 }
             }
         }
-        assemble(
+        let mut metrics = assemble(
             &spec.evidence_summary,
             &spec.evidence_summary.extra.grounding,
             shape,
-        )
+        );
+        if spec.evidence.as_deref().is_some_and(is_rejected_container) {
+            metrics.unverified_count = 1;
+            metrics.unverified_overflow = 0;
+            metrics.recommendation_state = "none";
+            metrics.codes = BTreeMap::from([("evidence_rejected".to_string(), 1)]);
+        }
+        metrics
     }
 
     fn into_row(self, card_key: String, surface: &str, created_at: i64) -> DecisionCardMetricsRow {
@@ -349,6 +364,7 @@ fn record_selection(
     }
 }
 
+#[derive(Default)]
 struct OptionRef {
     id: String,
     name: String,
@@ -378,13 +394,15 @@ fn block_options(block: &Value) -> Vec<OptionRef> {
         };
         return options
             .iter()
-            .filter_map(Value::as_object)
-            .filter_map(|option| {
-                let id = trimmed_non_empty(option, "id")?;
+            .map(|option| {
+                let Some(option) = option.as_object() else {
+                    return OptionRef::default();
+                };
+                let id = trimmed_non_empty(option, "id").unwrap_or_default();
                 let name = trimmed_non_empty(option, "title")
                     .or_else(|| trimmed_non_empty(option, "label"))
                     .unwrap_or_else(|| id.clone());
-                Some(OptionRef { id, name })
+                OptionRef { id, name }
             })
             .collect();
     }
@@ -426,27 +444,45 @@ fn session_selection(preceding_item: &Value, text: &str) -> Option<(u64, Selecti
     entries.sort_by_key(|(fence_index, _)| *fence_index);
     entries.into_iter().find_map(|(fence_index, block)| {
         let options = block_options(block);
-        let index = options.iter().position(|option| option.name == text)?;
+        let index = options
+            .iter()
+            .position(|option| !option.name.is_empty() && option.name == text)?;
         let selection =
             selection_for_option(&options, Some(index), block_recommended_option_id(block));
         Some((fence_index, selection))
     })
 }
 
+struct PrecedingItem {
+    item_id: String,
+    item: Value,
+}
+
+const PRECEDING_ASSISTANT_ITEM_SQL: &str =
+    "SELECT id, CASE WHEN kind = 'assistant_message' THEN data END FROM items
+     WHERE session_id = ?1
+       AND position < (SELECT position FROM items WHERE session_id = ?1 AND id = ?2)
+     ORDER BY position DESC
+     LIMIT 1";
+
 fn preceding_session_item(
     db: &DeskDb,
     session_id: &str,
     new_item_id: &str,
-) -> Option<af_desk_db::conversation_quotes::PrecedingSessionItem> {
-    let mut cursor = i64::MAX;
-    for _ in 0..MAX_PRECEDING_ITEM_WALK {
-        let item = db.session_item_before(session_id, cursor).ok()??;
-        if item.item_id == new_item_id {
-            return db.session_item_before(session_id, item.position).ok()?;
-        }
-        cursor = item.position;
-    }
-    None
+) -> Option<PrecedingItem> {
+    let (item_id, raw) = db
+        .with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    PRECEDING_ASSISTANT_ITEM_SQL,
+                    af_desk_db::rusqlite::params![session_id, new_item_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?)
+        })
+        .ok()??;
+    let item = serde_json::from_str(&raw?).ok()?;
+    Some(PrecedingItem { item_id, item })
 }
 
 pub fn record_session_selection(
@@ -543,7 +579,11 @@ pub fn record_bot_selection(
         .into_iter()
         .flat_map(Map::values)
         .filter_map(Value::as_str)
-        .filter_map(|value| options.iter().position(|option| option.id == value))
+        .filter_map(|value| {
+            (!value.is_empty())
+                .then(|| options.iter().position(|option| option.id == value))
+                .flatten()
+        })
         .collect();
     let index = (matches.len() == 1).then(|| matches[0]);
     let selection = selection_for_option(&options, index, block_recommended_option_id(block));
@@ -818,6 +858,106 @@ mod tests {
         assert!(session_selection(&preceding, "something else").is_none());
         assert!(session_selection(&preceding, "   ").is_none());
         assert!(session_selection(&json!({ "id": "plain" }), "Shared").is_none());
+    }
+
+    #[test]
+    fn t_met_select_session_ignores_form_blocks_and_nameless_options() {
+        let preceding = json!({
+            "genuiBlocks": [
+                { "fenceIndex": 0, "block": { "kind": "form", "options": [{ "id": "x", "title": "Shared" }] } },
+                { "fenceIndex": 1, "block": { "kind": "choice_list", "options": [{}, { "id": "b" }] } }
+            ]
+        });
+        assert!(session_selection(&preceding, "Shared").is_none());
+        assert_eq!(
+            session_selection(&preceding, "b").map(|(fence, s)| (fence, s.index)),
+            Some((1, Some(1)))
+        );
+    }
+
+    fn room_spec_args() -> Value {
+        json!({
+            "reason": "Pick next",
+            "options": [{ "optionId": "opt-1", "actionKind": "dismiss", "label": "Save",
+                          "pros": [{ "text": "1" }, { "text": "2" }, { "text": "3" }, { "text": "4" }] }]
+        })
+    }
+
+    #[test]
+    fn t_met_record_room_shrunk_evidence_is_counted_as_evidence_rejected() {
+        let spec = crate::agy_routing::validate_action_proposal_with_mode(
+            &room_spec_args(),
+            crate::decision_evidence::EvidenceStrictness::ShrinkEvidence,
+        )
+        .expect("shrunk spec");
+        let metrics = CardMetrics::from_proposal(&spec);
+        assert_eq!(metrics.unverified_count, 1);
+        assert_eq!(metrics.codes.get("evidence_rejected"), Some(&1));
+        assert_eq!(metrics.codes.len(), 1);
+        assert_eq!(metrics.recommendation_state, "none");
+    }
+
+    #[test]
+    fn t_met_record_room_oversize_replacement_overrides_stale_grounding_counts() {
+        let mut spec = crate::agy_routing::validate_action_proposal_with_mode(
+            &json!({
+                "reason": "Pick next",
+                "options": [{ "optionId": "opt-1", "actionKind": "dismiss", "label": "Save",
+                              "pros": [{ "text": "Backed", "evidence": [{ "kind": "file_line", "path": "missing.rs", "line": 1 }] }] }]
+            }),
+            crate::decision_evidence::EvidenceStrictness::ShrinkEvidence,
+        )
+        .expect("spec");
+        let oversize = (0..24)
+            .map(|i| crate::decision_evidence::UnverifiedItem {
+                text: "x".repeat(1000 + i),
+                option_id: None,
+                field: None,
+                origin: "agent".to_string(),
+                code: None,
+            })
+            .collect();
+        spec.evidence = Some(Box::new(CardEvidence {
+            unverified: oversize,
+            ..CardEvidence::default()
+        }));
+        FileLineGrounder::new(None).ground_action_proposal(&mut spec);
+        assert!(spec.evidence.as_deref().is_some_and(is_rejected_container));
+        let metrics = CardMetrics::from_proposal(&spec);
+        assert_eq!(metrics.unverified_count, 1);
+        assert_eq!(
+            metrics.codes,
+            BTreeMap::from([("evidence_rejected".to_string(), 1)])
+        );
+        assert_eq!(metrics.recommendation_state, "none");
+        assert_eq!(metrics.unverified_overflow, 0);
+    }
+
+    #[test]
+    fn t_met_select_bot_index_counts_against_the_original_options_array() {
+        let db = open_db();
+        let block = json!({
+            "kind": "choice_list",
+            "options": [{ "title": "X" }, { "id": "b", "title": "B" }]
+        });
+        assert!(record_card_created(
+            &db,
+            true,
+            SURFACE_BOT,
+            "bot-1",
+            "blk-x",
+            sample_metrics(2)
+        ));
+        assert!(record_bot_selection(
+            &db,
+            true,
+            "bot-1",
+            "blk-x",
+            &block,
+            &json!({ "choice": "b" })
+        ));
+        let row = card_row(&db, &decision_card_key(SURFACE_BOT, "bot-1", "blk-x")).expect("row");
+        assert_eq!(row.1, Some(1));
     }
 
     #[test]

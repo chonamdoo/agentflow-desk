@@ -413,6 +413,40 @@ async fn t_met_wiring_room_card_is_recorded_and_commit_selects_but_dismiss_does_
 }
 
 #[tokio::test]
+async fn t_met_wiring_room_card_counts_normalization_and_grounding_codes() {
+    let proposal = json!({
+        "reason": "고르세요",
+        "options": [
+            {
+                "optionId": "doc",
+                "actionKind": "save_research_artifact",
+                "label": "Save doc",
+                "params": { "title": "Findings", "content": "body" },
+                "pros": [{ "text": "cited", "evidence": [
+                    { "kind": "file_line", "path": "src/missing_file.rs", "line": 3 }
+                ] }],
+                "cons": [{ "text": "slow" }]
+            },
+            { "optionId": "close", "actionKind": "dismiss", "label": "Close" }
+        ],
+        "recommendation": { "optionId": "ghost", "reason": "unknown option", "evidence": [link("rec")] }
+    });
+    let reply = format!("제안합니다\n<action_proposal>{proposal}</action_proposal>");
+    let fx = Fx::start(&codex_reply_lines(&reply)).await;
+    fx.create_bot("bot-dc4m-codes").await;
+    room_with_card(&fx, "room-dc4m-codes", "bot-dc4m-codes").await;
+    let summary = fx
+        .wait_summary("?surface=room", |s| s["cardCount"] == 1)
+        .await;
+    assert_eq!(
+        summary["codes"],
+        json!({ "file_not_found": 1, "no_evidence": 1, "option_mismatch": 1 }),
+        "{summary}"
+    );
+    assert_eq!(summary["unverifiedCount"], 3, "{summary}");
+}
+
+#[tokio::test]
 async fn t_met_wiring_bot_block_is_recorded_and_submit_selects_the_matching_option() {
     let fx = Fx::start(&[]).await;
     fx.create_bot("bot-dc4m-bot").await;
@@ -503,19 +537,22 @@ impl ChildServer {
         let token_path = root.join("token.txt");
         fs::write(&token_path, format!("{TOKEN}\n")).expect("token");
         fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let stub = root.join("stub-provider.sh");
+        fs::write(&stub, "#!/bin/sh\nexit 0\n").expect("stub");
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod stub");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
         cmd.env(
             "AFDESK_MIGRATIONS_DIR",
             af_desk_db::test_support::migrations_dir(),
         )
         .env("HOME", root.join("home"))
-        .env_remove("AFDESK_TEST_PROVIDER_BIN")
+        .env("AFDESK_TEST_PROVIDER_BIN", &stub)
         .env_remove("AF_B_OFF")
         .env_remove("AFDESK_B_OFF");
         if b_off {
             cmd.env("AFDESK_B_OFF", "1");
         }
-        let mut child = cmd
+        let spawned = cmd
             .args(["--host", "127.0.0.1", "--port", "0"])
             .args(["--token-file", token_path.to_str().expect("path")])
             .args(["--lock-home", root.join("lock").to_str().expect("path")])
@@ -523,17 +560,28 @@ impl ChildServer {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn");
-        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+            .spawn();
+        let child = match spawned {
+            Ok(child) => child,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&root);
+                panic!("spawn: {err}");
+            }
+        };
+        let mut server = Self {
+            child,
+            port: 0,
+            root,
+        };
+        let mut reader = BufReader::new(server.child.stdout.take().expect("stdout"));
         let mut line = String::new();
         assert!(reader.read_line(&mut line).expect("ready") > 0);
         let ready: Value = serde_json::from_str(line.trim()).expect("ready json");
-        let port = ready["port"].as_u64().expect("port") as u16;
+        server.port = ready["port"].as_u64().expect("port") as u16;
         std::thread::spawn(move || {
             let _ = std::io::Read::read_to_end(&mut reader, &mut Vec::new());
         });
-        Self { child, port, root }
+        server
     }
 
     async fn request(&self, method: Method, path: &str, body: Value) -> (StatusCode, Value) {

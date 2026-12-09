@@ -5527,7 +5527,6 @@ async fn complete_turn_and_notify(
     let committed = val["ok"] == true;
     let identity_matches = committed && val["identityMatches"].as_bool().unwrap_or(true);
     if committed {
-        sync_db_events_and_notify(db, realtime).await;
         if let Some(item_id) = val["itemId"].as_str().map(ToString::to_string)
             && !cards.is_empty()
         {
@@ -5544,6 +5543,7 @@ async fn complete_turn_and_notify(
             })
             .await;
         }
+        sync_db_events_and_notify(db, realtime).await;
     }
     (committed, identity_matches)
 }
