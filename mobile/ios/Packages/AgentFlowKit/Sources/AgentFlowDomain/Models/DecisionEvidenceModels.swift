@@ -197,14 +197,20 @@ public struct DecisionCardTriangulation: Codable, Sendable, Equatable, Hashable 
         guard outcome == .split else { return [] }
         return Set(votes.map { DecisionEvidenceValidator.cleanText($0.optionId, preserveNewlines: false) }.filter { !$0.isEmpty })
     }
+    public static func displayEvidenceRef(_ raw: String) -> String {
+        let ref = DecisionEvidenceValidator.cleanText(raw, preserveNewlines: false)
+        if ref == "conv:purged" { return DecisionCardCopy.purgedQuoteRefLabel }
+        return ref.hasPrefix("conv:") ? DecisionCardCopy.conversationRefLabel : ref
+    }
+
     public var splitDifferingEvidenceRefs: [String] {
         guard outcome == .split, votes.count >= 2 else { return [] }
-        let sets = votes.map { Set($0.evidenceRefs.map { DecisionEvidenceValidator.cleanText($0, preserveNewlines: false) }.filter { !$0.isEmpty }) }
+        let sets = votes.map { Set($0.evidenceRefs.map(Self.displayEvidenceRef).filter { !$0.isEmpty }) }
         var seen: Set<String> = []
         var differing: [String] = []
         for vote in votes {
             for raw in vote.evidenceRefs {
-                let ref = DecisionEvidenceValidator.cleanText(raw, preserveNewlines: false)
+                let ref = Self.displayEvidenceRef(raw)
                 if !ref.isEmpty, seen.insert(ref).inserted, !sets.allSatisfy({ $0.contains(ref) }) { differing.append(ref) }
             }
         }
@@ -264,6 +270,8 @@ public enum DecisionCardCopy {
     public static let fileNotFoundCodeNote = "(파일 없음)"
     public static let lineOutOfRangeCodeNote = "(줄 범위 밖)"
     public static let quoteNotFoundCodeNote = "(대화에 없음)"
+    public static let conversationRefLabel = "대화 인용"
+    public static let purgedQuoteRefLabel = "삭제된 인용"
 
     public static func verifiedEvidenceCountLabel(_ count: Int) -> String { "근거 확인 \(count)건" }
     public static func failedEvidenceCountLabel(_ count: Int) -> String { "확인 실패 \(count)건" }
@@ -276,6 +284,7 @@ public enum DecisionCardCopy {
             recommendationBadge, unverifiedHeader, triangulationSectionLabel, splitHighlightLabel,
             invalidEvidenceCodeNote, optionMismatchCodeNote, evidenceRejectedCodeNote,
             fileNotFoundCodeNote, lineOutOfRangeCodeNote, quoteNotFoundCodeNote,
+            conversationRefLabel, purgedQuoteRefLabel,
             verifiedEvidenceCountLabel(1), failedEvidenceCountLabel(1), overflowLabel(1)
         ] + DecisionEvidenceKind.allCases.map(\.chipLabelKo)
           + DecisionTriangulationOutcome.allCases.map(\.labelKo)

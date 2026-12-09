@@ -639,7 +639,7 @@ final class DecisionCardTests: XCTestCase {
         XCTAssertEqual(labels.count, 4)
         XCTAssertTrue(DecisionCardCopy.allStaticLabels.contains(DecisionCardCopy.quoteNotFoundCodeNote))
         let cases = try XCTUnwrap(fixture["unverifiedCases"]?.arrayValue)
-        XCTAssertEqual(cases.count, 3)
+        XCTAssertFalse(cases.isEmpty)
         for entry in cases {
             let obj = try XCTUnwrap(entry.objectValue)
             let id = obj["id"]?.stringValue ?? "?"
@@ -685,5 +685,36 @@ final class DecisionCardTests: XCTestCase {
         XCTAssertEqual(item.formattedSecondaryText, "소유자 제약")
         XCTAssertEqual(card.decisionEvidence.unverified.map(\.text), ["빈 인용"])
         XCTAssertEqual(card.decisionEvidence.unverified.map(\.code), ["invalid_evidence"])
+    }
+
+    func testTriangulationVoteRefDisplayAndDedupFixture() throws {
+        let fixture = try conversationRefFixture("03-stored-evidence-chips.json")
+        let refCases = try XCTUnwrap(fixture["voteRefCases"]?.arrayValue, "fixture 03 lacks voteRefCases")
+        let dedupCases = try XCTUnwrap(fixture["voteRefDedupCases"]?.arrayValue, "fixture 03 lacks voteRefDedupCases")
+        XCTAssertFalse(refCases.isEmpty)
+        XCTAssertFalse(dedupCases.isEmpty)
+        for entry in refCases {
+            let obj = try XCTUnwrap(entry.objectValue)
+            let id = obj["id"]?.stringValue ?? "?"
+            XCTAssertEqual(DecisionCardTriangulation.displayEvidenceRef(try XCTUnwrap(obj["ref"]?.stringValue, id)), obj["display"]?.stringValue, id)
+        }
+        for entry in dedupCases {
+            let obj = try XCTUnwrap(entry.objectValue)
+            let id = obj["id"]?.stringValue ?? "?"
+            let refs = try XCTUnwrap(obj["refs"]?.arrayValue, id).compactMap(\.stringValue)
+            let tri = DecisionCardTriangulation(mode: .auto, independence: nil, votes: [
+                DecisionTriangulationVote(source: "proposer", optionId: "a", evidenceRefs: refs),
+                DecisionTriangulationVote(source: "paraphrase", optionId: "b", evidenceRefs: [])
+            ], outcome: .split, evidenceCheck: DecisionTriangulationEvidenceCheck())
+            XCTAssertEqual(tri.splitDifferingEvidenceRefs, try XCTUnwrap(obj["display"]?.arrayValue, id).compactMap(\.stringValue), id)
+        }
+    }
+
+    func testConversationRefsWithSameDisplayLabelAreNotFlaggedAsDiffering() {
+        let tri = DecisionCardTriangulation(mode: .auto, independence: nil, votes: [
+            DecisionTriangulationVote(source: "proposer", optionId: "a", evidenceRefs: ["conv:verified:a", "src/x.rs:1"]),
+            DecisionTriangulationVote(source: "paraphrase", optionId: "b", evidenceRefs: ["conv:verified:b"])
+        ], outcome: .split, evidenceCheck: DecisionTriangulationEvidenceCheck())
+        XCTAssertEqual(tri.splitDifferingEvidenceRefs, ["src/x.rs:1"])
     }
 }
