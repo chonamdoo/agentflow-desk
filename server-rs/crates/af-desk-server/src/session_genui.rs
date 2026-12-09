@@ -345,20 +345,56 @@ fn strip_model_surface_keys(block: &mut Value, kind: DecisionKind) {
     }
 }
 
-fn drop_duplicate_option_ids(block: &mut Value) {
+fn canonical_option_id(raw: &str) -> String {
+    strip_untrusted_control_and_bidi_chars(raw, false)
+        .trim()
+        .to_string()
+}
+
+fn canonicalize_choice_option_ids(block: &mut Value) {
     for path in GENUI_CONTAINER_PATHS {
         let Some(container) = container_at(block, path) else {
             continue;
         };
         let mut seen: HashSet<String> = HashSet::new();
         for key in ["options", "items"] {
-            if let Some(Value::Array(options)) = container.get_mut(key) {
-                options.retain(|option| {
-                    option
-                        .get("id")
+            let Some(Value::Array(options)) = container.get_mut(key) else {
+                continue;
+            };
+            options.retain_mut(|option| {
+                let Some(obj) = option.as_object_mut() else {
+                    return false;
+                };
+                let id = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(canonical_option_id)
+                    .unwrap_or_default();
+                if id.is_empty() || !seen.insert(id.clone()) {
+                    return false;
+                }
+                let has_name = |field: &str| {
+                    obj.get(field)
                         .and_then(Value::as_str)
-                        .is_none_or(|id| seen.insert(id.to_string()))
-                });
+                        .is_some_and(|text| !canonical_option_id(text).is_empty())
+                };
+                if !has_name("title") && !has_name("label") {
+                    obj.insert("title".to_string(), Value::String(id.clone()));
+                }
+                obj.insert("id".to_string(), Value::String(id));
+                true
+            });
+        }
+        if let Some(Value::Object(rec)) = container.get_mut("recommendation")
+            && let Some(Value::String(option_id)) = rec.get_mut("optionId")
+        {
+            *option_id = canonical_option_id(option_id);
+        }
+        if let Some(Value::Array(unverified)) = container.get_mut("unverified") {
+            for item in unverified.iter_mut().filter_map(Value::as_object_mut) {
+                if let Some(Value::String(option_id)) = item.get_mut("optionId") {
+                    *option_id = canonical_option_id(option_id);
+                }
             }
         }
     }
@@ -397,10 +433,12 @@ pub fn build_session_genui_blocks(text: &str, grounder: &mut FileLineGrounder) -
         };
         strip_model_surface_keys(&mut block, kind);
         hoist_root_kind(&mut block, kind);
-        strip_option_name_controls(&mut block);
+        if kind == DecisionKind::ChoiceList {
+            strip_option_name_controls(&mut block);
+            canonicalize_choice_option_ids(&mut block);
+        }
         redact_block_strings(&mut block);
         normalize_genui_block_agent_input(&mut block, &redact_clean_text);
-        drop_duplicate_option_ids(&mut block);
         grounder.ground_genui_block(&mut block);
         let mut entry = Map::new();
         entry.insert("fenceIndex".to_string(), json!(fence.index));
@@ -792,6 +830,13 @@ mod tests {
         let titles: Vec<&str> = options.iter().filter_map(|o| o["title"].as_str()).collect();
         assert_eq!(titles, ["first", "B"]);
         assert!(blocks[0].get("a2ui").is_some());
+    }
+
+    #[test]
+    fn control_only_titles_fall_back_to_the_canonical_id_in_session_blocks() {
+        let text = "```a2ui\n{\"kind\":\"choice_list\",\"options\":[{\"id\":\"a\",\"title\":\"\\u202e\\u0007\",\"label\":\" \"}]}\n```";
+        let blocks = build(text);
+        assert_eq!(blocks[0]["block"]["options"][0]["title"], "a");
     }
 
     #[test]

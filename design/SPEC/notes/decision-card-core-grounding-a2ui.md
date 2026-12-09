@@ -147,7 +147,7 @@ C2는 요구(생성 시 실재 검증)를 충족할 수 없어 C1로 정한다.
 
 - 코어는 저장 전에 결정 블록의 루트 `kind`를 정식값(`choice_list` 또는 `form`, 소문자·공백 없음)으로 덮어쓴다. 판정은 루트·`content`·`payload` 순으로 `kind`를 찾아 trim·소문자 비교한다. 클라이언트는 루트 `kind`만 본다.
 - 코어는 옵션 이름·부제목에서 제어 문자와 양방향(bidi) 제어 문자를 지운 값을 저장한다. 클라이언트는 저장값을 trim만 해서 표시·전송한다.
-- 옵션 id는 코어가 공용 정규화(`normalize_genui_block_agent_input`)에서 표준형으로 저장한다: 제어·양방향 문자를 지우고 trim한 값이다. 비면 그 옵션을 `options`와 `items` 모두에서 빼고, 세션 블록에서는 같은 표준형 id가 다시 나오면 처음 것만 남기고 뒤의 것을 뺀다(봇 블록은 공용 적대 픽스처 `04-duplicate-option-ids`가 중복 id를 그대로 두는 계약이므로 중복을 유지한다). 객체가 아닌 옵션 원소도 뺀다. `title`·`label`이 모두 비어 있으면 표준형 id를 `title`로 저장한다. `recommendation.optionId`와 `unverified[].optionId`도 같은 표준형으로 바꾼다. 공용 정규화를 거치므로 세션 블록과 봇 GenUI 블록이 같고, 그래서 네 화면이 같은 표시·전송 문자열을 쓴다. 클라이언트는 정규화 전 옛 데이터를 위해 id에서 가져오는 표시 이름을 같은 방식(제어·양방향 문자 제거, trim)으로 다듬는다.
+- 옵션 id 표준화는 세션 `choice_list` 블록에만 코어가 적용한다(`session_genui.rs`). 제어·양방향 문자를 지우고 trim한 값을 저장하고, 비면 그 옵션을 `options`와 `items` 모두에서 빼며, 객체가 아닌 옵션 원소도 뺀다. 같은 표준형 id가 다시 나오면 처음 것만 남긴다. `title`·`label`이 모두 비거나 제어·양방향 문자뿐이면 표준형 id를 `title`로 저장한다. `recommendation.optionId`와 `unverified[].optionId`도 같은 표준형으로 바꾼다. 공용 정규화(`normalize_genui_block_agent_input`)는 옵션 id를 건드리지 않으므로 봇 블록(`progress_group` 항목 포함)은 `items`가 그대로 저장되고, 봇 경로의 id 정리는 네 화면이 id에서 표시 이름을 가져올 때 같은 방식(제어·양방향 문자 제거, trim)으로 한다.
 - `choice_list` 블록은 코어가 surface를 직접 만들므로, 모델이 넣은 루트 `a2ui`·`components`·`messages` 키를 저장 전에 지운다. `form` 블록은 타입이 틀린 키만 지운다(`a2ui`가 객체가 아니거나 `components`·`messages`가 배열이 아닌 경우). 올바른 타입이면 모델이 쓴 A2UI 폼의 기존 동작대로 둔다.
 - 룸 카드도 `groundingSkipped`를 `CardEvidence`에 싣는다(0이면 생략). 네 화면의 룸 카드가 `검사 생략 N건`을 표시한다.
 - 코어는 `block` 전체 문자열 값(옵션 `title`·`subtitle`·`label`·`detail`, 블록 `title`, `form` 필드 포함)에 `af_redact`의 비밀 가림을 적용한 뒤 surface를 만든다. 근거 필드만 가리던 기존 정규화를 넓힌다.
