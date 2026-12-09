@@ -53,12 +53,19 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.BoardFilter
+import com.agentflow.mobile.core.model.ConfirmHomeProjectRequestInput
 import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
+import com.agentflow.mobile.core.model.HomeProjectCandidate
+import com.agentflow.mobile.core.model.HomeProjectRequestInput
+import com.agentflow.mobile.core.model.HomeProjectRequestResult
+import com.agentflow.mobile.core.model.HomeProjectRequestUiState
 import com.agentflow.mobile.core.model.IncidentOverview
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.UsageSnapshot
+import com.agentflow.mobile.core.model.parseHomeProjectDirective
 import com.agentflow.mobile.domain.mvi.ActionButtonReducer
 import com.agentflow.mobile.domain.mvi.ActionButtonState
 import com.agentflow.mobile.domain.mvi.BriefingReducer
@@ -1997,15 +2004,115 @@ class BriefingViewModel internal constructor(
         mutableState.value = BriefingReducer.selectModel(mutableState.value, selection)
     }
 
+    fun selectProjectTarget(projectId: String?) {
+        mutableState.value = BriefingReducer.selectProjectTarget(mutableState.value, projectId)
+    }
+
+    fun syncAvailableProjects(projects: List<RegisteredProject>) {
+        val selected = mutableState.value.selectedProjectId ?: return
+        if (projects.none { it.projectId == selected }) {
+            mutableState.value = mutableState.value.copy(selectedProjectId = null)
+        }
+    }
+
+    fun dismissProjectRequestCard() {
+        mutableState.value = mutableState.value.copy(projectRequestState = HomeProjectRequestUiState.Idle)
+    }
+
     fun edit(text: String) {
         mutableState.value = BriefingReducer.edit(mutableState.value, text)
     }
 
-    fun send(sessionId: String?) {
+    fun send(sessionId: String?, projects: List<RegisteredProject> = emptyList()) {
         val current = mutableState.value
         val targetSessionId = current.sessionId ?: sessionId
         if (!BriefingReducer.canSend(current, targetSessionId)) return
-        val sentText = current.input.trim()
+        val trimmedInput = current.input.trim()
+        val explicitProjectId = current.selectedProjectId?.trim()?.takeIf { it.isNotEmpty() }
+        val directive = if (explicitProjectId == null) parseHomeProjectDirective(trimmedInput) else null
+        if (explicitProjectId != null || directive != null) {
+            val content = if (explicitProjectId != null) trimmedInput else directive!!.content
+            val matchedProject = explicitProjectId?.let { id -> projects.firstOrNull { it.projectId == id } }
+            val targetLabel = if (explicitProjectId != null) {
+                matchedProject?.name ?: explicitProjectId
+            } else {
+                directive!!.projectName
+            }
+            val projectIdLookup = projects.associate { it.projectId to it.name }
+            val request = if (explicitProjectId != null) {
+                HomeProjectRequestInput(
+                    content = content,
+                    targetProjectId = explicitProjectId,
+                    requestId = java.util.UUID.randomUUID().toString(),
+                )
+            } else {
+                HomeProjectRequestInput(
+                    content = content,
+                    projectName = directive!!.projectName,
+                    requestId = java.util.UUID.randomUUID().toString(),
+                )
+            }
+            val sendId = ++nextSendId
+            activeSendId = sendId
+            isConnected = true
+            mutableState.value = current.copy(
+                isSending = true,
+                resultMessage = null,
+                resultIsError = false,
+                projectRequestState = HomeProjectRequestUiState.Sending(
+                    targetLabel = targetLabel,
+                    content = content,
+                ),
+            )
+            viewModelScope.launch {
+                quickInstruction.sendHomeProjectRequest(request)
+                    .onSuccess { result ->
+                        val latest = mutableState.value
+                        if (activeSendId != sendId) return@onSuccess
+                        activeSendId = null
+                        val preservedInput = if (latest.input.trim() != trimmedInput) latest.input else ""
+                        val nextCard = when (result) {
+                            is HomeProjectRequestResult.Delivered -> HomeProjectRequestUiState.Delivered(
+                                bindingId = result.bindingId,
+                                projectId = result.projectId,
+                                projectName = directive?.projectName
+                                    ?: projectIdLookup[result.projectId]
+                                    ?: targetLabel,
+                                sessionId = result.sessionId,
+                                content = content,
+                            )
+                            is HomeProjectRequestResult.Ambiguous -> HomeProjectRequestUiState.Ambiguous(
+                                bindingId = result.bindingId,
+                                reason = result.reason,
+                                content = content,
+                                candidates = result.candidates,
+                            )
+                        }
+                        mutableState.value = latest.copy(
+                            input = preservedInput,
+                            isSending = false,
+                            resultMessage = null,
+                            resultIsError = false,
+                            projectRequestState = nextCard,
+                        )
+                    }
+                    .onFailure { error ->
+                        val latest = mutableState.value
+                        if (activeSendId != sendId) return@onFailure
+                        activeSendId = null
+                        mutableState.value = latest.copy(
+                            isSending = false,
+                            projectRequestState = HomeProjectRequestUiState.Error(
+                                targetLabel = targetLabel,
+                                content = content,
+                                message = error.message ?: "프로젝트 요청 전송 실패",
+                            ),
+                        )
+                    }
+            }
+            return
+        }
+        val sentText = trimmedInput
         val sendId = ++nextSendId
         activeSendId = sendId
         isConnected = true
@@ -2032,6 +2139,64 @@ class BriefingViewModel internal constructor(
                     if (activeSendId != sendId) return@onFailure
                     activeSendId = null
                     mutableState.value = BriefingReducer.failed(latest, error.message ?: "지시 전송 실패")
+                }
+        }
+    }
+
+    fun confirmProjectCandidate(candidate: HomeProjectCandidate) {
+        val current = mutableState.value.projectRequestState as? HomeProjectRequestUiState.Ambiguous ?: return
+        if (current.confirmingProjectId != null) return
+        val bindingId = current.bindingId
+        val content = current.content
+        mutableState.value = mutableState.value.copy(
+            projectRequestState = current.copy(
+                confirmingProjectId = candidate.projectId,
+                error = null,
+            ),
+        )
+        viewModelScope.launch {
+            quickInstruction.confirmHomeProjectRequest(
+                bindingId = bindingId,
+                input = ConfirmHomeProjectRequestInput(
+                    content = content,
+                    targetProjectId = candidate.projectId,
+                    targetEpoch = candidate.targetEpoch,
+                ),
+            )
+                .onSuccess { result ->
+                    val latestCard = mutableState.value.projectRequestState
+                    if (latestCard !is HomeProjectRequestUiState.Ambiguous || latestCard.bindingId != bindingId) {
+                        return@onSuccess
+                    }
+                    val nextCard = when (result) {
+                        is HomeProjectRequestResult.Delivered -> HomeProjectRequestUiState.Delivered(
+                            bindingId = result.bindingId,
+                            projectId = result.projectId,
+                            projectName = candidate.projectName,
+                            sessionId = result.sessionId,
+                            content = content,
+                        )
+                        is HomeProjectRequestResult.Ambiguous -> latestCard.copy(
+                            bindingId = result.bindingId,
+                            confirmingProjectId = null,
+                            candidates = result.candidates,
+                            reason = result.reason,
+                            error = null,
+                        )
+                    }
+                    mutableState.value = mutableState.value.copy(projectRequestState = nextCard)
+                }
+                .onFailure { error ->
+                    val latestCard = mutableState.value.projectRequestState
+                    if (latestCard !is HomeProjectRequestUiState.Ambiguous || latestCard.bindingId != bindingId) {
+                        return@onFailure
+                    }
+                    mutableState.value = mutableState.value.copy(
+                        projectRequestState = latestCard.copy(
+                            confirmingProjectId = null,
+                            error = error.message ?: "프로젝트 확정에 실패했습니다",
+                        ),
+                    )
                 }
         }
     }

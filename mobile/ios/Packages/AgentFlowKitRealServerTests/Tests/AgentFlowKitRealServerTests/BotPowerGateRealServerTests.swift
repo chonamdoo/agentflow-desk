@@ -603,5 +603,131 @@ final class BotPowerGateRealServerTests: XCTestCase {
         await server.stop()
         try? await profileStore.deleteProfile(id: profile.id)
     }
+
+    @MainActor
+    func testRealHomeProjectRequestAmbiguityAndConfirmFlow() async throws {
+        guard let rawServerBin = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawServerBin.isEmpty,
+              FileManager.default.isExecutableFile(atPath: rawServerBin) else {
+            return XCTFail("AFDESK_SERVER_BIN must point to an executable af-desk-server binary")
+        }
+
+        let migrationsDir = repoRootFromTestFile()
+            .appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: migrationsDir.path))
+
+        let server = try RealAfDeskServerHandle.start(
+            serverBinPath: rawServerBin,
+            migrationsDir: migrationsDir
+        )
+        let tokenStore = RealServerTokenStore()
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore)
+        let profile = RemoteHostProfile(
+            id: server.baseURL.absoluteString,
+            label: "RealHomeRouting",
+            baseURL: server.baseURL,
+            scope: .standard
+        )
+
+        var caughtError: Error?
+        do {
+            let repoRootA = server.homeDir.appendingPathComponent("repo-alpha-1", isDirectory: true)
+            let repoRootB = server.homeDir.appendingPathComponent("repo-alpha-2", isDirectory: true)
+            try FileManager.default.createDirectory(at: repoRootA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: repoRootB, withIntermediateDirectories: true)
+
+            try await profileStore.saveProfile(profile, bearerToken: server.token)
+            _ = try await profileStore.selectProfile(id: profile.id)
+
+            _ = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/setup/complete"),
+                token: server.token,
+                body: [:]
+            )
+            let p1 = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/projects"),
+                token: server.token,
+                body: ["name": "Alpha", "path": repoRootA.path]
+            )
+            let p2 = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/projects"),
+                token: server.token,
+                body: ["name": "Alpha", "path": repoRootB.path]
+            )
+            let id1 = try XCTUnwrap((p1["project"] as? [String: Any])?["id"] as? String)
+            let id2 = try XCTUnwrap((p2["project"] as? [String: Any])?["id"] as? String)
+            XCTAssertNotEqual(id1, id2)
+
+            let projectRepo = LiveAgentFlowRepository(
+                apiClient: AgentFlowAPIClient(),
+                profileStore: profileStore,
+                signer: RealServerStubSigner()
+            )
+
+            let directResult = try await projectRepo.sendHomeProjectRequest(
+                HomeProjectRequestInput(
+                    content: "/pm Other 직접 지정 우선",
+                    targetProjectId: id2,
+                    requestId: UUID().uuidString
+                )
+            )
+            if case let .delivered(_, _, deliveredPid, deliveredSid) = directResult {
+                XCTAssertEqual(deliveredPid, id2)
+                XCTAssertFalse(deliveredSid.isEmpty)
+            } else {
+                XCTFail("Expected delivered result for explicit targetProjectId, got \(directResult)")
+            }
+
+            let firstResult = try await projectRepo.sendHomeProjectRequest(
+                HomeProjectRequestInput(content: "상태 점검", projectName: "Alpha", requestId: UUID().uuidString)
+            )
+            if case let .ambiguous(bindingId, _, reason, candidates, _) = firstResult {
+                XCTAssertEqual(reason, "multiple_matches")
+                XCTAssertEqual(candidates.count, 2)
+
+                let chosen = try XCTUnwrap(candidates.first(where: { $0.projectId == id1 }))
+                let confirmResult = try await projectRepo.confirmHomeProjectRequest(
+                    bindingId: bindingId,
+                    input: ConfirmHomeProjectRequestInput(
+                        content: "상태 점검",
+                        targetProjectId: chosen.projectId,
+                        targetEpoch: chosen.targetEpoch
+                    )
+                )
+                if case let .delivered(_, _, deliveredProjectId, sessionId) = confirmResult {
+                    XCTAssertEqual(deliveredProjectId, chosen.projectId)
+                    XCTAssertFalse(sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } else {
+                    XCTFail("Expected delivered result after confirm, got \(confirmResult)")
+                }
+
+                do {
+                    _ = try await projectRepo.confirmHomeProjectRequest(
+                        bindingId: bindingId,
+                        input: ConfirmHomeProjectRequestInput(
+                            content: "상태 점검",
+                            targetProjectId: chosen.projectId,
+                            targetEpoch: chosen.targetEpoch
+                        )
+                    )
+                    XCTFail("Expected duplicate confirm to fail on real server")
+                } catch let DomainError.serverRefused(code, message) {
+                    let ko = UserFacingCopy.homeProjectRequestErrorKo(code: code, fallback: message)
+                    XCTAssertEqual(ko, "이미 처리된 요청이에요. 새 요청을 다시 보내 주세요.")
+                }
+            } else {
+                XCTFail("Expected ambiguous result from real server, got \(firstResult)")
+            }
+        } catch {
+            caughtError = error
+        }
+
+        await server.stop()
+        try? await profileStore.deleteProfile(id: profile.id)
+        if let caughtError {
+            throw caughtError
+        }
+    }
 }
 #endif

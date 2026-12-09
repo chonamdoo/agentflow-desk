@@ -7,9 +7,11 @@ import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.HomeProjectRequestUiState
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.parseHomeProjectDirective
 
 @Stable
 sealed interface Loadable<out T> {
@@ -103,6 +105,8 @@ data class BriefingUiState(
     val sessionId: String? = null,
     val currentModel: String? = null,
     val selectedModel: ChatModelOption? = null,
+    val selectedProjectId: String? = null,
+    val projectRequestState: HomeProjectRequestUiState = HomeProjectRequestUiState.Idle,
     val input: String = "",
     val isLoading: Boolean = false,
     val isSending: Boolean = false,
@@ -120,6 +124,9 @@ object BriefingReducer {
     fun selectModel(state: BriefingUiState, selection: ChatModelOption?) =
         state.copy(selectedModel = selection)
 
+    fun selectProjectTarget(state: BriefingUiState, projectId: String?) =
+        state.copy(selectedProjectId = projectId?.trim()?.takeIf { it.isNotEmpty() })
+
     fun sessionResolved(state: BriefingUiState, session: ProjectSessionSummary): BriefingUiState {
         val sessionChanged = state.sessionId != null && state.sessionId != session.sessionId
         return state.copy(
@@ -130,8 +137,13 @@ object BriefingReducer {
         )
     }
 
+    fun isProjectTargetedInput(state: BriefingUiState): Boolean =
+        state.selectedProjectId != null || parseHomeProjectDirective(state.input) != null
+
     fun canSend(state: BriefingUiState, sessionId: String? = state.sessionId): Boolean =
-        (sessionId ?: state.sessionId) != null && state.input.isNotBlank() && !state.isSending
+        !state.isSending &&
+            state.input.isNotBlank() &&
+            (isProjectTargetedInput(state) || (sessionId ?: state.sessionId) != null)
 
     fun sending(state: BriefingUiState) =
         state.copy(

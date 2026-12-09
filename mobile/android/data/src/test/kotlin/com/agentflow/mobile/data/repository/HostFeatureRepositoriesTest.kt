@@ -216,6 +216,100 @@ class HostFeatureRepositoriesTest {
     }
 
     @Test
+    fun homeProjectRequestAndConfirmDecodeDeliveredAmbiguousAndRejectTraversal() = runTest {
+        val json = NetworkModule.provideJson()
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"kind":"ambiguous_project_target","bindingId":"bind-1","homeMessageId":"hm-1","reason":"multiple_matches","candidates":[{"projectId":"p1","name":"Alpha","targetEpoch":"11"},{"projectId":"p2","projectName":"Alpha 2","targetEpoch":"12"}],"wakes":0}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"kind":"delivered","bindingId":"bind-1","homeMessageId":"hm-1","projectId":"p1","sessionId":"pm-1"}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(409).setBody("""{"error":{"code":"binding_already_consumed","message":"already consumed"}}"""),
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"kind":"direct_routed","bindingId":"bind-2","homeMessageId":"hm-2","projectId":"p1","sessionId":"pm-1"}""",
+                ),
+            )
+
+            val registry = ActiveHostRegistry().apply { update(server.url("/").toString().trimEnd('/'), "test-token") }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, json))
+            val repo = QuickInstructionRepositoryImpl(FakeHostRepository(), api)
+
+            val amb = repo.sendHomeProjectRequest(
+                com.agentflow.mobile.core.model.HomeProjectRequestInput(
+                    content = "Run CI",
+                    projectName = "Alpha",
+                ),
+            ).getOrThrow() as com.agentflow.mobile.core.model.HomeProjectRequestResult.Ambiguous
+            assertEquals("bind-1", amb.bindingId)
+            assertEquals("multiple_matches", amb.reason)
+            assertEquals(listOf("Alpha", "Alpha 2"), amb.candidates.map { it.projectName })
+
+            val confirmed = repo.confirmHomeProjectRequest(
+                "bind-1",
+                com.agentflow.mobile.core.model.ConfirmHomeProjectRequestInput(
+                    content = "Run CI",
+                    targetProjectId = "p1",
+                    targetEpoch = "11",
+                ),
+            ).getOrThrow() as com.agentflow.mobile.core.model.HomeProjectRequestResult.Delivered
+            assertEquals("pm-1", confirmed.sessionId)
+
+            val conflict = repo.confirmHomeProjectRequest(
+                "bind-1",
+                com.agentflow.mobile.core.model.ConfirmHomeProjectRequestInput(
+                    content = "Run CI",
+                    targetProjectId = "p1",
+                    targetEpoch = "11",
+                ),
+            )
+            assertTrue(conflict.isFailure)
+            assertTrue(conflict.exceptionOrNull()!!.message!!.contains("이미 처리된 요청이에요"))
+
+            val legacyKind = repo.sendHomeProjectRequest(
+                com.agentflow.mobile.core.model.HomeProjectRequestInput(
+                    content = "Check kind",
+                    targetProjectId = "p1",
+                ),
+            )
+            assertTrue(legacyKind.isFailure)
+
+            val traversal = repo.confirmHomeProjectRequest(
+                "../bad",
+                com.agentflow.mobile.core.model.ConfirmHomeProjectRequestInput(
+                    content = "Run CI",
+                    targetProjectId = "p1",
+                    targetEpoch = "11",
+                ),
+            )
+            assertTrue(traversal.isFailure)
+
+            val dotBinding = repo.confirmHomeProjectRequest(
+                ".",
+                com.agentflow.mobile.core.model.ConfirmHomeProjectRequestInput(
+                    content = "Run CI",
+                    targetProjectId = "p1",
+                    targetEpoch = "11",
+                ),
+            )
+            assertTrue(dotBinding.isFailure)
+
+            val firstReq = server.takeRequest()
+            assertEquals("/api/orchestration/home/project-request", firstReq.path)
+            val secondReq = server.takeRequest()
+            assertEquals("/api/orchestration/home/project-request/bind-1/confirm", secondReq.path)
+        }
+    }
+
+    @Test
     fun quickInstructionRefusesReadonlyMobileSessionWithoutCallingHost() = runTest {
         val readonlyHost = FakeHostRepository().apply {
             activeProfile.value = HostProfile(

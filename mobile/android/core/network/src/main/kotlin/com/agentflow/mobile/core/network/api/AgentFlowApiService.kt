@@ -32,12 +32,15 @@ import com.agentflow.mobile.core.network.dto.BudgetsDto
 import com.agentflow.mobile.core.network.dto.CommitRoomCardRequestDto
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffResponseDto
+import com.agentflow.mobile.core.network.dto.ConfirmHomeProjectRequestDto
 import com.agentflow.mobile.core.network.dto.ConnectorsResponseDto
 import com.agentflow.mobile.core.network.dto.CreateRoomRequestDto
 import com.agentflow.mobile.core.network.dto.DeleteBotResponseDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
 import com.agentflow.mobile.core.network.dto.DiffResultDto
 import com.agentflow.mobile.core.network.dto.HarnessRunProgressDto
+import com.agentflow.mobile.core.network.dto.HomeProjectRequestDto
+import com.agentflow.mobile.core.network.dto.HomeProjectRequestResponseDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.PatchBotRequestDto
 import com.agentflow.mobile.core.network.dto.PatchBotResponseDto
@@ -304,6 +307,17 @@ interface AgentFlowApiService {
     suspend fun sendOrchestratorMessage(
         @Body request: SendMessageRequestDto,
     ): Response<SendMessageResponseDto>
+
+    @POST("/api/orchestration/home/project-request")
+    suspend fun sendHomeProjectRequest(
+        @Body request: HomeProjectRequestDto,
+    ): Response<HomeProjectRequestResponseDto>
+
+    @POST("/api/orchestration/home/project-request/{bindingId}/confirm")
+    suspend fun confirmHomeProjectRequest(
+        @Path("bindingId") bindingId: String,
+        @Body request: ConfirmHomeProjectRequestDto,
+    ): Response<HomeProjectRequestResponseDto>
 
     @GET("/api/usage/report")
     suspend fun getUsageReport(

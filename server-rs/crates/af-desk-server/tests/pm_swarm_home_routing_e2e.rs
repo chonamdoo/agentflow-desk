@@ -981,3 +981,89 @@ async fn respond_drops_the_wake_parked_for_a_queued_role_turn() {
     h.wait_idle(&pm_sid, 3).await;
     h.finish().await;
 }
+
+#[tokio::test]
+async fn explicit_target_project_id_stays_direct_even_with_pm_directive_prefix_and_consumes_confirm_once()
+ {
+    let h = Harness::start("mobile-wire-precedence").await;
+    let (alpha1_id, _) = h.project("Alpha").await;
+    let (alpha2_id, _) = h.project("Alpha").await;
+
+    let (st, direct) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/home/project-request",
+            Some(json!({
+                "content": "/pm Other keep raw content on explicit target",
+                "targetProjectId": alpha2_id,
+                "requestId": "req-mobile-explicit-1"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{direct}");
+    assert_eq!(direct["kind"], "delivered");
+    assert_eq!(direct["projectId"], alpha2_id);
+    let direct_sid = direct["sessionId"].as_str().expect("sessionId");
+    assert!(!direct_sid.is_empty());
+
+    let (st, amb) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/home/project-request",
+            Some(json!({
+                "content": "모바일 1회 확정 검증",
+                "projectName": "Alpha",
+                "requestId": "req-mobile-ambig-1"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{amb}");
+    assert_eq!(amb["kind"], "ambiguous_project_target");
+    let binding_id = amb["bindingId"].as_str().expect("bindingId");
+    let cand1 = amb["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .find(|c| c["projectId"] == alpha1_id)
+        .expect("alpha1 candidate");
+    let target_epoch = cand1["targetEpoch"].as_str().expect("targetEpoch");
+
+    let (st, confirmed) = h
+        .req(
+            Method::POST,
+            &format!("/api/orchestration/home/project-request/{binding_id}/confirm"),
+            Some(json!({
+                "content": "모바일 1회 확정 검증",
+                "targetProjectId": alpha1_id,
+                "targetEpoch": target_epoch
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{confirmed}");
+    assert_eq!(confirmed["kind"], "delivered");
+    assert_eq!(confirmed["projectId"], alpha1_id);
+
+    let (st_dup, dup_err) = h
+        .req(
+            Method::POST,
+            &format!("/api/orchestration/home/project-request/{binding_id}/confirm"),
+            Some(json!({
+                "content": "모바일 1회 확정 검증",
+                "targetProjectId": alpha1_id,
+                "targetEpoch": target_epoch
+            })),
+        )
+        .await;
+    assert_eq!(st_dup, StatusCode::CONFLICT, "{dup_err}");
+    assert_eq!(dup_err["error"]["code"], "binding_not_pending");
+
+    h.wait_idle(direct_sid, 1).await;
+    h.wait_idle(
+        confirmed["sessionId"]
+            .as_str()
+            .expect("confirmed sessionId"),
+        1,
+    )
+    .await;
+    h.finish().await;
+}

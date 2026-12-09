@@ -563,7 +563,7 @@ public final class AppStores {
             }
         }
 
-        self.projects = ProjectsStore(initialState: ProjectsState(), reducer: ProjectsReducer()) { effect, dispatch in
+        let projectsStore = ProjectsStore(initialState: ProjectsState(), reducer: ProjectsReducer()) { effect, dispatch in
             Task {
                 switch effect {
                 case .fetchProjects:
@@ -583,6 +583,7 @@ public final class AppStores {
                 }
             }
         }
+        self.projects = projectsStore
 
         self.projectSession = Self.makeProjectSessionStore(
             projectRepo: projectRepo,
@@ -651,6 +652,63 @@ public final class AppStores {
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.sendFailed(message: Self.errorMessage(error), sentText: text, sendToken: sendToken))
+                    }
+                case .sendHomeProjectRequest(let input, let rawInput, let fallbackTargetName, let sendToken):
+                    do {
+                        let requestInput = HomeProjectRequestInput(
+                            content: input.content,
+                            targetProjectId: input.targetProjectId,
+                            projectName: input.projectName,
+                            targetEpoch: input.targetEpoch,
+                            homeMessageId: input.homeMessageId,
+                            requestId: input.requestId ?? UUID().uuidString,
+                            whenBusy: input.whenBusy
+                        )
+                        let result = try await projectRepo.sendHomeProjectRequest(requestInput)
+                        let resolvedName: String = switch result {
+                        case .delivered(_, _, let projectId, _):
+                            projectsStore.state.projects.first(where: { $0.id == projectId })?.name ?? fallbackTargetName
+                        case .ambiguous:
+                            fallbackTargetName
+                        }
+                        dispatch(
+                            .projectRequestResolved(
+                                result,
+                                content: input.content,
+                                fallbackTargetName: resolvedName,
+                                sendToken: sendToken
+                            )
+                        )
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(
+                            .projectRequestFailed(
+                                targetLabel: fallbackTargetName,
+                                rawInput: rawInput,
+                                content: input.content,
+                                message: Self.homeProjectRequestErrorMessage(error),
+                                sendToken: sendToken
+                            )
+                        )
+                    }
+                case .confirmHomeProjectRequest(let bindingId, let input, let chosenProjectName):
+                    do {
+                        let result = try await projectRepo.confirmHomeProjectRequest(bindingId: bindingId, input: input)
+                        dispatch(
+                            .projectCandidateConfirmed(
+                                result,
+                                chosenProjectName: chosenProjectName,
+                                bindingId: bindingId
+                            )
+                        )
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(
+                            .projectCandidateConfirmFailed(
+                                bindingId: bindingId,
+                                message: Self.homeProjectRequestErrorMessage(error)
+                            )
+                        )
                     }
                 }
             }
@@ -934,6 +992,18 @@ public final class AppStores {
     private static func errorMessage(_ error: Error) -> String {
         if let domainError = error as? DomainError {
             return domainError.userFacingMessageKo
+        }
+        return error.localizedDescription
+    }
+
+    private static func homeProjectRequestErrorMessage(_ error: Error) -> String {
+        if let domainError = error as? DomainError {
+            switch domainError {
+            case .serverRefused(let code, let message):
+                return UserFacingCopy.homeProjectRequestErrorKo(code: code, fallback: message)
+            default:
+                return domainError.userFacingMessageKo
+            }
         }
         return error.localizedDescription
     }

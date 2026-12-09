@@ -758,6 +758,44 @@ data class SendMessageResponseDto(
 )
 
 @Serializable
+data class HomeProjectRequestDto(
+    val content: String,
+    val targetProjectId: String? = null,
+    val projectName: String? = null,
+    val targetEpoch: String? = null,
+    val homeMessageId: String? = null,
+    val requestId: String? = null,
+    val whenBusy: String? = null,
+)
+
+@Serializable
+data class ConfirmHomeProjectRequestDto(
+    val content: String,
+    val targetProjectId: String,
+    val targetEpoch: String,
+)
+
+@Serializable
+data class HomeProjectCandidateDto(
+    val projectId: String = "",
+    val projectName: String? = null,
+    val name: String? = null,
+    val targetEpoch: String = "",
+)
+
+@Serializable
+data class HomeProjectRequestResponseDto(
+    val kind: String = "",
+    val bindingId: String = "",
+    val homeMessageId: String = "",
+    val projectId: String? = null,
+    val sessionId: String? = null,
+    val reason: String? = null,
+    val candidates: List<HomeProjectCandidateDto> = emptyList(),
+    val wakes: Int = 0,
+)
+
+@Serializable
 data class UsageTotalsDto(
     val costUsd: Double = 0.0,
     val estimatedCostUsd: Double = 0.0,

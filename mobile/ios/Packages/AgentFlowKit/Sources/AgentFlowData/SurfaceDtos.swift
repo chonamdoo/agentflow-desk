@@ -878,6 +878,64 @@ public struct OrchestratorMessageResponseDTO: Decodable, Sendable {
     public let status: String?
 }
 
+public struct HomeProjectRequestBodyDTO: Encodable, Sendable {
+    public let content: String
+    public let targetProjectId: String?
+    public let projectName: String?
+    public let targetEpoch: String?
+    public let homeMessageId: String?
+    public let requestId: String?
+    public let whenBusy: String?
+
+    public init(
+        content: String,
+        targetProjectId: String? = nil,
+        projectName: String? = nil,
+        targetEpoch: String? = nil,
+        homeMessageId: String? = nil,
+        requestId: String? = nil,
+        whenBusy: String? = nil
+    ) {
+        self.content = content
+        self.targetProjectId = targetProjectId
+        self.projectName = projectName
+        self.targetEpoch = targetEpoch
+        self.homeMessageId = homeMessageId
+        self.requestId = requestId
+        self.whenBusy = whenBusy
+    }
+}
+
+public struct ConfirmHomeProjectRequestBodyDTO: Encodable, Sendable {
+    public let content: String
+    public let targetProjectId: String
+    public let targetEpoch: String
+
+    public init(content: String, targetProjectId: String, targetEpoch: String) {
+        self.content = content
+        self.targetProjectId = targetProjectId
+        self.targetEpoch = targetEpoch
+    }
+}
+
+public struct HomeProjectCandidateDTO: Decodable, Sendable {
+    public let projectId: String?
+    public let projectName: String?
+    public let name: String?
+    public let targetEpoch: String?
+}
+
+public struct HomeProjectRequestResponseDTO: Decodable, Sendable {
+    public let kind: String?
+    public let bindingId: String?
+    public let homeMessageId: String?
+    public let projectId: String?
+    public let sessionId: String?
+    public let reason: String?
+    public let candidates: [HomeProjectCandidateDTO]?
+    public let wakes: Int?
+}
+
 // MARK: - Mapping
 
 enum SurfaceMapper {

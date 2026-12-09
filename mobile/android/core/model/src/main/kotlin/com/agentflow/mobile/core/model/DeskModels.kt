@@ -872,3 +872,162 @@ data class ProjectSessionDetail(
     val messages: ImmutableList<ProjectSessionMessage> = persistentListOf(),
     val hasResolvedCardState: Boolean = false,
 )
+
+@Immutable
+data class ParsedHomeProjectDirective(
+    val projectName: String,
+    val content: String,
+)
+
+private val HOME_PROJECT_DIRECTIVE_REGEX = Regex("^/(?:pm|project)\\s+([\\s\\S]+)$")
+
+fun parseHomeProjectDirective(text: String): ParsedHomeProjectDirective? {
+    val trimmed = text.trim()
+    val match = HOME_PROJECT_DIRECTIVE_REGEX.matchEntire(trimmed) ?: return null
+    val rest = match.groupValues.getOrNull(1)?.trim().orEmpty()
+    if (rest.isEmpty()) return null
+    val firstChar = rest.first()
+    if (firstChar == '"' || firstChar == '\'') {
+        val endQuote = rest.indexOf(firstChar, startIndex = 1)
+        if (endQuote <= 1) return null
+        val projectName = rest.substring(1, endQuote).trim()
+        val content = rest.substring(endQuote + 1).trim()
+        if (projectName.isEmpty() || content.isEmpty()) return null
+        return ParsedHomeProjectDirective(projectName = projectName, content = content)
+    }
+    val splitIdx = rest.indexOfFirst { it.isWhitespace() }
+    if (splitIdx <= 0) return null
+    val projectName = rest.substring(0, splitIdx).trim()
+    val content = rest.substring(splitIdx + 1).trim()
+    if (projectName.isEmpty() || content.isEmpty()) return null
+    return ParsedHomeProjectDirective(projectName = projectName, content = content)
+}
+
+fun homeProjectAmbiguityMessage(reason: String): String = when (reason) {
+    "multiple_matches" -> "같은 이름의 프로젝트가 여러 개 있어요. 요청을 전달할 프로젝트를 선택해 주세요."
+    "released_name" -> "이미 정리된 프로젝트 이름이에요. 활성 프로젝트 중에서 선택해 주세요."
+    else -> "일치하는 프로젝트를 찾지 못했어요. 요청을 전달할 프로젝트를 아래에서 선택해 주세요."
+}
+
+fun formatHomeProjectRequestErrorKo(
+    code: String?,
+    rawMessage: String?,
+    fallback: String,
+): String {
+    val cleanCode = code?.trim()?.lowercase().orEmpty()
+    val raw = rawMessage?.trim().orEmpty()
+    val lower = raw.lowercase()
+    return when {
+        cleanCode == "estop_active" || cleanCode == "e_estop" || lower.contains("estop_active") ->
+            "전체 정지가 켜져 있어 요청을 전달할 수 없어요. 정지를 해제한 뒤 다시 시도해 주세요."
+        cleanCode == "target_epoch_mismatch" || lower.contains("target_epoch_mismatch") ->
+            "프로젝트 상태가 바뀌어 요청을 전달하지 못했어요. 목록을 확인한 뒤 다시 시도해 주세요."
+        cleanCode in setOf(
+            "binding_already_consumed",
+            "binding_not_pending",
+            "request_id_reused",
+            "home_message_already_bound",
+        ) || lower.contains("binding_already_consumed") ||
+            lower.contains("binding_not_pending") ||
+            lower.contains("request_id_reused") ||
+            lower.contains("home_message_already_bound") ->
+            "이미 처리된 요청이에요. 새 요청을 다시 보내 주세요."
+        cleanCode == "binding_not_found" || lower.contains("binding_not_found") ->
+            "요청 정보를 찾지 못했어요. 새 요청을 다시 보내 주세요."
+        cleanCode == "raw_sha256_mismatch" || lower.contains("raw_sha256_mismatch") ->
+            "원래 요청 내용과 달라 확인하지 못했어요. 다시 요청해 주세요."
+        cleanCode == "target_not_candidate" || lower.contains("target_not_candidate") ->
+            "선택한 프로젝트가 후보 목록에 없어요. 후보 중에서 다시 선택해 주세요."
+        cleanCode == "target_required" || lower.contains("target_required") ->
+            "요청을 보낼 프로젝트를 선택하거나 이름을 입력해 주세요."
+        cleanCode == "turn_budget_exhausted" || lower.contains("turn_budget_exhausted") ->
+            "이 요청의 자동 전달 한도에 도달했어요. 프로젝트 PM 대화에서 이어서 진행해 주세요."
+        cleanCode == "project_not_found" || lower.contains("project_not_found") ->
+            "대상 프로젝트를 찾지 못했어요. 활성 프로젝트인지 확인해 주세요."
+        cleanCode in setOf("mobile_readonly", "mobile_scope_denied") ->
+            "보기 전용으로 연결된 기기에서는 요청을 보내거나 확정할 수 없어요."
+        raw.isNotEmpty() -> raw
+        else -> fallback
+    }
+}
+
+@Immutable
+data class HomeProjectCandidate(
+    val projectId: String,
+    val projectName: String,
+    val targetEpoch: String,
+)
+
+data class HomeProjectRequestInput(
+    val content: String,
+    val targetProjectId: String? = null,
+    val projectName: String? = null,
+    val targetEpoch: String? = null,
+    val homeMessageId: String? = null,
+    val requestId: String? = null,
+    val whenBusy: String? = null,
+)
+
+data class ConfirmHomeProjectRequestInput(
+    val content: String,
+    val targetProjectId: String,
+    val targetEpoch: String,
+)
+
+@Immutable
+sealed interface HomeProjectRequestResult {
+    @Immutable
+    data class Delivered(
+        val bindingId: String,
+        val homeMessageId: String,
+        val projectId: String,
+        val sessionId: String,
+    ) : HomeProjectRequestResult
+
+    @Immutable
+    data class Ambiguous(
+        val bindingId: String,
+        val homeMessageId: String,
+        val reason: String,
+        val candidates: List<HomeProjectCandidate>,
+        val wakes: Int,
+    ) : HomeProjectRequestResult
+}
+
+@Immutable
+sealed interface HomeProjectRequestUiState {
+    @Immutable
+    data object Idle : HomeProjectRequestUiState
+
+    @Immutable
+    data class Sending(
+        val targetLabel: String,
+        val content: String,
+    ) : HomeProjectRequestUiState
+
+    @Immutable
+    data class Ambiguous(
+        val bindingId: String,
+        val reason: String,
+        val content: String,
+        val candidates: List<HomeProjectCandidate>,
+        val confirmingProjectId: String? = null,
+        val error: String? = null,
+    ) : HomeProjectRequestUiState
+
+    @Immutable
+    data class Delivered(
+        val bindingId: String,
+        val projectId: String,
+        val projectName: String,
+        val sessionId: String,
+        val content: String,
+    ) : HomeProjectRequestUiState
+
+    @Immutable
+    data class Error(
+        val targetLabel: String,
+        val content: String,
+        val message: String,
+    ) : HomeProjectRequestUiState
+}

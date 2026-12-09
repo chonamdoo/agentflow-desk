@@ -1682,4 +1682,79 @@ extension LiveRepositoryContractTests {
         XCTAssertEqual(rich.envOnlyCount, 1)
         XCTAssertTrue(rich.publishSupported)
     }
+
+    func testHomeProjectRequestAndConfirmContracts() async throws {
+        let (repo, _) = try await makeRepository()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(url.path, "/api/orchestration/home/project-request")
+            let body = try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any]
+            XCTAssertEqual(body?["content"] as? String, "Fix CI")
+            XCTAssertEqual(body?["projectName"] as? String, "Alpha")
+            let json = #"{"kind":"ambiguous_project_target","bindingId":"bind-1","homeMessageId":"hm-1","reason":"multiple_matches","candidates":[{"projectId":"p1","name":"Alpha A","targetEpoch":"10"}],"wakes":0}"#
+            return (try self.response(url), Data(json.utf8))
+        }
+        let amb = try await repo.sendHomeProjectRequest(
+            HomeProjectRequestInput(content: "Fix CI", projectName: "Alpha")
+        )
+        XCTAssertEqual(
+            amb,
+            .ambiguous(
+                bindingId: "bind-1",
+                homeMessageId: "hm-1",
+                reason: "multiple_matches",
+                candidates: [HomeProjectCandidate(projectId: "p1", projectName: "Alpha A", targetEpoch: "10")],
+                wakes: 0
+            )
+        )
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(url.path, "/api/orchestration/home/project-request/bind-1/confirm")
+            let body = try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any]
+            XCTAssertEqual(body?["targetProjectId"] as? String, "p1")
+            XCTAssertEqual(body?["targetEpoch"] as? String, "10")
+            let json = #"{"kind":"delivered","bindingId":"bind-1","homeMessageId":"hm-1","projectId":"p1","sessionId":"pm-1"}"#
+            return (try self.response(url), Data(json.utf8))
+        }
+        let delivered = try await repo.confirmHomeProjectRequest(
+            bindingId: "bind-1",
+            input: ConfirmHomeProjectRequestInput(content: "Fix CI", targetProjectId: "p1", targetEpoch: "10")
+        )
+        XCTAssertEqual(delivered, .delivered(bindingId: "bind-1", homeMessageId: "hm-1", projectId: "p1", sessionId: "pm-1"))
+
+        do {
+            _ = try await repo.confirmHomeProjectRequest(
+                bindingId: "../escape",
+                input: ConfirmHomeProjectRequestInput(content: "Fix CI", targetProjectId: "p1", targetEpoch: "10")
+            )
+            XCTFail("Expected traversal rejection")
+        } catch let DomainError.invalidInput(msg) {
+            XCTAssertFalse(msg.isEmpty)
+        }
+
+        do {
+            _ = try await repo.confirmHomeProjectRequest(
+                bindingId: ".",
+                input: ConfirmHomeProjectRequestInput(content: "Fix CI", targetProjectId: "p1", targetEpoch: "10")
+            )
+            XCTFail("Expected single-dot rejection")
+        } catch let DomainError.invalidInput(msg) {
+            XCTAssertFalse(msg.isEmpty)
+        }
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let json = #"{"kind":"direct_routed","bindingId":"bind-1","homeMessageId":"hm-1","projectId":"p1","sessionId":"pm-1"}"#
+            return (try self.response(url), Data(json.utf8))
+        }
+        do {
+            _ = try await repo.sendHomeProjectRequest(HomeProjectRequestInput(content: "Fix CI", targetProjectId: "p1"))
+            XCTFail("Expected strict kind rejection")
+        } catch let DomainError.serverRefused(code, _) {
+            XCTAssertEqual(code, "invalid_response")
+        }
+    }
 }
