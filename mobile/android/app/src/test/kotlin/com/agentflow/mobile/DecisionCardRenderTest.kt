@@ -239,6 +239,35 @@ class DecisionCardRenderTest {
     }
 
     @Test
+    fun splitVoteConversationRefsRenderDisplayLabelsAndNeverRawConvPrefix() {
+        val result = GenUiGateResult.Allowed(
+            id = "gen-votes", botDisplayName = "설계 봇", kind = GenUiAllowedKind.SELECT_LIST, title = "교차 확인",
+            payload = GenUiPayload(
+                options = persistentListOf(GenUiSelectOption("a", "안 A"), GenUiSelectOption("b", "안 B")),
+                triangulation = DecisionTriangulation(
+                    mode = "auto", independence = "cross_provider", outcome = "split",
+                    votes = persistentListOf(
+                        TriangulationVote("proposer", "a", "A 선택", persistentListOf("conv:verified:u1", "conv:verified:u2")),
+                        TriangulationVote("paraphrase", "b", "B 선택", persistentListOf("conv:purged")),
+                    ),
+                ),
+            ),
+        )
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) { GenUiFrame(result) }
+            }
+        }
+
+        composeRule.onNodeWithText("대화 인용").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("삭제된 인용").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("대화 인용", useUnmergedTree = true).assertCountEquals(1)
+        composeRule.onAllNodesWithText("conv:", substring = true, useUnmergedTree = true).assertCountEquals(0)
+        composeRule.onAllNodesWithText("conv:", substring = true).assertCountEquals(0)
+    }
+
+    @Test
     fun conversationRefChipsRenderQuoteNoteTombstoneAndNotFoundSuffix() {
         val longQuote = "가".repeat(81)
         val result = GenUiGateResult.Allowed(

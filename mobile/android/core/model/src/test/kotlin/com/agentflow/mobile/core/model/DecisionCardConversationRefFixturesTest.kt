@@ -76,7 +76,8 @@ class DecisionCardConversationRefFixturesTest {
     fun stored03UnverifiedSuffixesMatchFixture() {
         val fx = loadFixture("03-stored-evidence-chips.json")
         val labels = fx["unverifiedLabels"]!!.jsonObject
-        assertTrue(labels.size >= 4)
+        assertEquals(4, labels.size)
+        assertEquals(4, fx["unverifiedCases"]!!.jsonArray.size)
         for ((code, label) in labels) {
             assertEquals(code, label.jsonPrimitive.content, DecisionUnverifiedItem("x", code = code).codeNoteKo)
         }
