@@ -13,6 +13,7 @@ import {
   fetchBotRoomDetail,
   normalizeRoomSummary,
 } from "@/components/bots/bots-api";
+import { voteRefLabel, voteRefLabels } from "@/components/ui/decision-card";
 import {
   type CardTriangulation,
   CommentPolicyCard,
@@ -1951,6 +1952,8 @@ interface StoredChipCase {
 interface StoredChipFixture {
   cases: StoredChipCase[];
   unverifiedLabels: Record<string, string>;
+  voteRefCases: { id: string; ref: string; display: string }[];
+  voteRefDedupCases: { id: string; refs: string[]; display: string[] }[];
   unverifiedCases: { id: string; item: { text: string; code: string }; expectedText: string }[];
 }
 interface QuoteVerificationFixture {
@@ -2037,6 +2040,50 @@ describe("conversation_ref evidence chips (dc4-web)", () => {
     );
     expect(container.textContent).toContain("대화“ab”");
     expect(container.textContent).not.toContain("(근거 형식 오류)");
+  });
+
+  it("maps vote evidenceRefs to display labels and dedups by label per the fixture", () => {
+    const fixture = loadConversationRefFixture<StoredChipFixture>("03-stored-evidence-chips.json");
+    expect(fixture.voteRefCases?.length).toBeGreaterThan(0);
+    expect(fixture.voteRefDedupCases?.length).toBeGreaterThan(0);
+    for (const tc of fixture.voteRefCases) expect(voteRefLabel(tc.ref), tc.id).toBe(tc.display);
+    for (const tc of fixture.voteRefDedupCases)
+      expect(voteRefLabels(tc.refs), tc.id).toEqual(tc.display);
+  });
+
+  it("renders conv refs as one display label per vote and does not flag them as split differences", () => {
+    const vote = (source: string, ref: string, extra: string[] = []) => ({
+      source,
+      optionId: "a",
+      reason: source,
+      evidenceRefs: [ref, ...extra],
+    });
+    const { container } = render(
+      <DecisionTriangulationSummary
+        triangulation={{
+          mode: "auto",
+          outcome: "split",
+          independence: "cross_provider",
+          votes: [
+            vote("proposer", "conv:verified:a", ["conv:verified:b", "src/a.rs:1"]),
+            vote("provider:x", "conv:verified:c", ["conv:purged", "src/a.rs:1"]),
+          ],
+          evidenceCheck: { verified: [], failed: [] },
+        }}
+        optionLabelsById={new Map()}
+      />,
+    );
+    const chips = [...container.querySelectorAll("[data-split-diff]")].map((el) => [
+      el.textContent,
+      el.getAttribute("data-split-diff"),
+    ]);
+    expect(chips).toEqual([
+      ["대화 인용", "false"],
+      ["src/a.rs:1", "false"],
+      ["대화 인용", "false"],
+      ["삭제된 인용", "true"],
+      ["src/a.rs:1", "false"],
+    ]);
   });
 
   it("keeps messageId and quote through the Zod wire schema", () => {

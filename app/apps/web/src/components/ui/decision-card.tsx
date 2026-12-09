@@ -790,12 +790,20 @@ export function uniqKeys(values: readonly string[]): string[] {
   });
 }
 
+export function voteRefLabel(raw: string): string {
+  const ref = cleanText(raw);
+  return ref === "conv:purged" ? "삭제된 인용" : ref.startsWith("conv:") ? "대화 인용" : ref;
+}
+
+export function voteRefLabels(refs: readonly string[]): string[] {
+  return [...new Set(refs.map(voteRefLabel).filter(Boolean))];
+}
+
 function diffRefsOf(votes: readonly TriangulationVote[]): ReadonlySet<string> {
-  if (votes.length < 2)
-    return new Set(votes.flatMap((v) => v.evidenceRefs.map((r) => cleanText(r))));
+  if (votes.length < 2) return new Set(votes.flatMap((v) => voteRefLabels(v.evidenceRefs)));
   const counts = new Map<string, number>();
   for (const v of votes) {
-    for (const r of new Set(v.evidenceRefs.map((x) => cleanText(x)).filter(Boolean))) {
+    for (const r of voteRefLabels(v.evidenceRefs)) {
       counts.set(r, (counts.get(r) ?? 0) + 1);
     }
   }
@@ -999,7 +1007,7 @@ export function DecisionTriangulationSummary(p: {
       {isSplit && tri.votes.length > 0 && (
         <ul className={LIST}>
           {tri.votes.map((v, idx) => {
-            const cleanRefs = v.evidenceRefs.map((r) => cleanText(r)).filter(Boolean);
+            const cleanRefs = voteRefLabels(v.evidenceRefs);
             const refKeys = uniqKeys(cleanRefs);
             const optId = cleanText(v.optionId);
             const chosen = cleanText(labels.get(optId) ?? optId);
