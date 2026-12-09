@@ -2940,10 +2940,12 @@ async fn handle_http_request(
     }
 
     if !is_ws_upgrade
+        && !is_bot_workflow_run_path(&parts.method, &auth_parts.decoded_path)
         && is_boot_hold_blocked(
             &state,
             &parts.method,
             &auth_parts.decoded_path,
+            &[],
             auth_parts.proxy_only,
         )
         && (parts.headers.contains_key(CONTENT_LENGTH) || body.is_end_stream())
@@ -3299,15 +3301,38 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         .with_live_browser(state.live_browser.as_deref())
 }
 
+fn is_bot_workflow_run_path(method: &Method, decoded_path: &str) -> bool {
+    if *method != Method::POST {
+        return false;
+    }
+    let Some(stripped) = decoded_path.strip_prefix("/api/") else {
+        return false;
+    };
+    let segments: Vec<&str> = stripped.trim_end_matches('/').split('/').collect();
+    matches!(segments.as_slice(), ["bots", _, "workflows", _, "run"])
+}
+
+fn is_bot_workflow_dry_run(method: &Method, decoded_path: &str, body_bytes: &[u8]) -> bool {
+    if !is_bot_workflow_run_path(method, decoded_path) {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(body_bytes)
+        .ok()
+        .and_then(|v| v.get("dryRun").and_then(serde_json::Value::as_bool))
+        == Some(true)
+}
+
 fn is_boot_hold_blocked(
     state: &ServerState,
     method: &Method,
     decoded_path: &str,
+    body_bytes: &[u8],
     proxy_only: bool,
 ) -> bool {
     !proxy_only
         && state.host_state.current_mode() == HostMode::BootHold
         && decoded_path.starts_with("/api/")
+        && !is_bot_workflow_dry_run(method, decoded_path, body_bytes)
         && is_boot_hold_blocked_start_path(method.as_str(), decoded_path)
 }
 
@@ -3343,7 +3368,7 @@ async fn dispatch_authenticated(
         IngressMode::Local | IngressMode::SshAttach { .. } => None,
     };
 
-    if is_boot_hold_blocked(state, &parts.method, &decoded_path, proxy_only) {
+    if is_boot_hold_blocked(state, &parts.method, &decoded_path, &body_bytes, proxy_only) {
         return Ok(boxed_response(attach_cookie(
             boot_hold_response(csp_host_ref, skip_csp),
             set_cookie,

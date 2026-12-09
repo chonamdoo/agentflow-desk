@@ -177,11 +177,11 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                 ))
             })
             .await;
-            if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(tri_stop) {
+            if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(tri_stop) {
                 return Err(format!(
                     "{}: {}",
-                    reason.as_str(),
-                    crate::policy_shadow::stop_deny_message(reason)
+                    stop_err.code("internal_error"),
+                    stop_err.message()
                 ));
             }
             let shadow_db = Arc::clone(&self.db);

@@ -3230,7 +3230,7 @@ impl BotCliTurn {
                 ))
             })
             .await;
-            if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(stop_res) {
+            if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_res) {
                 if let Some(session) = readonly_mcp_session {
                     session.server.close_and_record_evidence(&evidence_sink);
                 }
@@ -3238,10 +3238,7 @@ impl BotCliTurn {
                     *guard = None;
                 }
                 return Err((
-                    CliTurnError::new(
-                        reason.as_str(),
-                        crate::policy_shadow::stop_deny_message(reason),
-                    ),
+                    CliTurnError::new(stop_err.code("internal_error"), stop_err.message()),
                     snapshot_evidence(&evidence_sink),
                 ));
             }

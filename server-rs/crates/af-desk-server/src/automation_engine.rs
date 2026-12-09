@@ -1111,15 +1111,14 @@ pub async fn execute_manual_automation_run(
                 let settings = af_desk_db::read_settings_json(&wait_data_dir_for_db);
                 let global_paused =
                     crate::policy_shadow::read_automations_globally_paused(&settings);
-                let local_paused = db.is_automation_paused(&auto.id, None)?;
                 let project_paused = match eff.as_deref() {
-                    Some(pid) => db.is_automation_paused(&auto.id, Some(pid))?,
+                    Some(pid) => db.is_automation_project_paused(&auto.id, pid)?,
                     None => false,
                 };
                 if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
                     db,
                     wait_host_mode,
-                    global_paused || local_paused,
+                    global_paused,
                     project_paused,
                 ) {
                     return Ok(Err(reason));
@@ -1164,12 +1163,9 @@ pub async fn execute_manual_automation_run(
                 let settings = af_desk_db::read_settings_json(&wait_data_dir);
                 let global_paused =
                     crate::policy_shadow::read_automations_globally_paused(&settings);
-                let local_paused = wait_db
-                    .is_automation_paused(&shadow_auto_id, None)
-                    .unwrap_or(false);
                 let project_paused = shadow_eff_pid.as_deref().is_some_and(|pid| {
                     wait_db
-                        .is_automation_paused(&shadow_auto_id, Some(pid))
+                        .is_automation_project_paused(&shadow_auto_id, pid)
                         .unwrap_or(false)
                 });
                 let actual_autonomy = af_protocol::policy::AutonomyLevel::from_str_lossy(
@@ -1193,7 +1189,7 @@ pub async fn execute_manual_automation_run(
                             project_id: shadow_eff_pid,
                             reference_id: Some(shadow_auto_id),
                         },
-                        scope_paused: global_paused || local_paused,
+                        scope_paused: global_paused,
                         project_paused,
                         requested_provider: &shadow_provider,
                         requested_model: shadow_req_model.as_deref(),
@@ -1294,15 +1290,14 @@ async fn execute_automation_run_inner(
         let eff_pid = resolve_effective_project_id(&db, &auto, pid_opt.as_deref());
         let settings = af_desk_db::read_settings_json(&data_dir);
         let global_paused = crate::policy_shadow::read_automations_globally_paused(&settings);
-        let local_paused = db.is_automation_paused(&auto.id, None)?;
         let project_paused = match eff_pid.as_deref() {
-            Some(pid) => db.is_automation_paused(&auto.id, Some(pid))?,
+            Some(pid) => db.is_automation_project_paused(&auto.id, pid)?,
             None => false,
         };
         if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
             &db,
             host_mode,
-            global_paused || local_paused,
+            global_paused,
             project_paused,
         ) {
             return Err(AutomationExecuteError::PolicyDenied(reason));
@@ -1341,12 +1336,9 @@ async fn execute_automation_run_inner(
         crate::policy_shadow::spawn_shadow_task("automation_run", move || {
             let settings = af_desk_db::read_settings_json(&shadow_data_dir);
             let global_paused = crate::policy_shadow::read_automations_globally_paused(&settings);
-            let local_paused = shadow_db
-                .is_automation_paused(&shadow_auto_id, None)
-                .unwrap_or(false);
             let project_paused = shadow_eff_pid.as_deref().is_some_and(|pid| {
                 shadow_db
-                    .is_automation_paused(&shadow_auto_id, Some(pid))
+                    .is_automation_project_paused(&shadow_auto_id, pid)
                     .unwrap_or(false)
             });
             let grant = if shadow_approved_autonomy.is_some() {
@@ -1366,7 +1358,7 @@ async fn execute_automation_run_inner(
                         project_id: shadow_eff_pid,
                         reference_id: Some(shadow_auto_id),
                     },
-                    scope_paused: global_paused || local_paused,
+                    scope_paused: global_paused,
                     project_paused,
                     requested_provider: &shadow_provider,
                     requested_model: shadow_req_model.as_deref(),
@@ -1791,6 +1783,16 @@ pub async fn dispatch_automation_event(
         if let (Some(want), Some(actual)) = (target_pid, project_id)
             && want != actual
         {
+            continue;
+        }
+        let eff_ev_pid = project_id.or(target_pid).map(ToString::to_string);
+        let ev_auto_id = auto.id.clone();
+        let ev_paused = run_db_err(&runtime.db, move |db| {
+            db.is_automation_paused(&ev_auto_id, eff_ev_pid.as_deref())
+        })
+        .await
+        .unwrap_or(true);
+        if ev_paused {
             continue;
         }
         if let Ok(run) = execute_automation_run(

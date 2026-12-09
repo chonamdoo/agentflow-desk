@@ -703,13 +703,96 @@ pub fn enforce_stop_policy(
     })
 }
 
+#[derive(Debug)]
+pub enum StopEnforceError {
+    Denied(PolicyDenyReason),
+    StateUnavailable(DbError),
+}
+
+impl StopEnforceError {
+    pub fn http_response(self, csp_host: Option<&str>, skip_csp: bool) -> Response<Full<Bytes>> {
+        match self {
+            Self::Denied(reason) => stop_deny_http_response(reason, csp_host, skip_csp),
+            Self::StateUnavailable(err) => match err {
+                DbError::NotFound { code, message } => crate::routes_wave0::json_error_opts(
+                    StatusCode::NOT_FOUND,
+                    code,
+                    &message,
+                    csp_host,
+                    skip_csp,
+                ),
+                DbError::InvalidInput { code, message } => crate::routes_wave0::json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    code,
+                    &message,
+                    csp_host,
+                    skip_csp,
+                ),
+                DbError::Conflict { code, message } => crate::routes_wave0::json_error_opts(
+                    StatusCode::CONFLICT,
+                    code,
+                    &message,
+                    csp_host,
+                    skip_csp,
+                ),
+                DbError::Forbidden { code, message } => crate::routes_wave0::json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    code,
+                    &message,
+                    csp_host,
+                    skip_csp,
+                ),
+                DbError::Gone { code, message } => crate::routes_wave0::json_error_opts(
+                    StatusCode::GONE,
+                    code,
+                    &message,
+                    csp_host,
+                    skip_csp,
+                ),
+                DbError::InsufficientStorage { code, message } => {
+                    crate::routes_wave0::json_error_opts(
+                        StatusCode::INSUFFICIENT_STORAGE,
+                        code,
+                        &message,
+                        csp_host,
+                        skip_csp,
+                    )
+                }
+                other => crate::routes_wave0::json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "database_error",
+                    &other.to_string(),
+                    csp_host,
+                    skip_csp,
+                ),
+            },
+        }
+    }
+
+    pub fn code(&self, unavailable_code: &'static str) -> &'static str {
+        match self {
+            Self::Denied(reason) => reason.as_str(),
+            Self::StateUnavailable(_) => unavailable_code,
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::Denied(reason) => stop_deny_message(*reason).to_string(),
+            Self::StateUnavailable(err) => {
+                format!("Stop policy state unavailable: {err}")
+            }
+        }
+    }
+}
+
 pub fn enforce_stop_run_db_result(
     res: Result<Result<(), PolicyDenyReason>, DbError>,
-) -> Result<(), PolicyDenyReason> {
+) -> Result<(), StopEnforceError> {
     match res {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(reason)) => Err(reason),
-        Err(_) => Err(PolicyDenyReason::EstopActive),
+        Ok(Err(reason)) => Err(StopEnforceError::Denied(reason)),
+        Err(err) => Err(StopEnforceError::StateUnavailable(err)),
     }
 }
 
@@ -990,5 +1073,21 @@ mod tests {
             PolicyDecision::Deny(PolicyDenyReason::ProtectedPath)
         );
         assert_eq!(diff.mismatches, vec!["policy_deny_but_actual_start"]);
+    }
+
+    #[test]
+    fn enforce_stop_run_db_result_preserves_state_unavailable_without_misreporting_estop() {
+        let err = enforce_stop_run_db_result(Err(DbError::Io(std::io::Error::other(
+            "blocking pool panic",
+        ))))
+        .expect_err("must fail closed");
+        assert!(matches!(err, StopEnforceError::StateUnavailable(_)));
+        assert_eq!(
+            err.code("estop_state_unavailable"),
+            "estop_state_unavailable"
+        );
+        assert_ne!(err.code("internal_error"), "estop_active");
+        let resp = err.http_response(None, true);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

@@ -380,9 +380,9 @@ fn is_valid_guard_key(s: &str) -> bool {
     }
     let first_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
     first_ok
-        && bytes[1..]
-            .iter()
-            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b':' | b'_' | b'-'))
+        && bytes[1..].iter().all(|&b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b':' | b'_' | b'-')
+        })
 }
 
 fn is_high_risk_guard_key(guard: &str) -> bool {
@@ -444,7 +444,11 @@ fn validate_envelope(env: &ToolEnvelopeV1) -> bool {
     {
         return false;
     }
-    if env.credential_id.as_deref().is_some_and(|id| !is_valid_id(id)) {
+    if env
+        .credential_id
+        .as_deref()
+        .is_some_and(|id| !is_valid_id(id))
+    {
         return false;
     }
     if let Some(amt) = &env.amount
@@ -507,10 +511,18 @@ fn validate_snapshot(snap: &PolicySnapshot) -> bool {
         {
             return false;
         }
-        if tool.connector_id.as_deref().is_some_and(|c| !is_valid_id(c)) {
+        if tool
+            .connector_id
+            .as_deref()
+            .is_some_and(|c| !is_valid_id(c))
+        {
             return false;
         }
-        if tool.guard_key.as_deref().is_some_and(|k| !is_valid_guard_key(k)) {
+        if tool
+            .guard_key
+            .as_deref()
+            .is_some_and(|k| !is_valid_guard_key(k))
+        {
             return false;
         }
     }
@@ -712,10 +724,7 @@ pub fn is_computer_app_bundle_allowed(capabilities: &[BotCapability], bundle_id:
     check_computer_app_scope(bundle_id, capabilities) == WriteScopeResult::InScope
 }
 
-pub fn classify_computer_app_write(
-    capabilities: &[BotCapability],
-    bundle_id: &str,
-) -> ActionClass {
+pub fn classify_computer_app_write(capabilities: &[BotCapability], bundle_id: &str) -> ActionClass {
     if is_computer_app_bundle_allowed(capabilities, bundle_id) {
         ActionClass::WriteScoped
     } else {
@@ -795,7 +804,10 @@ fn classify_action(env: &ToolEnvelopeV1, snap: &PolicySnapshot) -> ToolClassific
         };
     }
 
-    if registered.route.is_some_and(|expected| env.route != expected) {
+    if registered
+        .route
+        .is_some_and(|expected| env.route != expected)
+    {
         return ToolClassification {
             effective_class: ActionClass::Destructive,
             guard_key: Some("destructive".to_string()),
@@ -1038,9 +1050,11 @@ fn evaluate_level_matrix(
         ActionClass::Send | ActionClass::BotContact => {
             PolicyDecision::allow("matrix_delegated_to_guard", eff)
         }
-        ActionClass::Financial => {
-            PolicyDecision::ask("matrix_financial_always_ask", eff, HIGH_RISK_APPROVAL_TTL_SEC)
-        }
+        ActionClass::Financial => PolicyDecision::ask(
+            "matrix_financial_always_ask",
+            eff,
+            HIGH_RISK_APPROVAL_TTL_SEC,
+        ),
         ActionClass::Destructive => PolicyDecision::ask(
             "matrix_destructive_always_ask",
             eff,
@@ -1187,12 +1201,21 @@ pub fn decide(envelope: &ToolEnvelopeV1, snapshot: &PolicySnapshot) -> PolicyDec
     let classified = classify_action(envelope, snapshot);
     let eff = classified.effective_class;
 
-    let estop_decision = if snapshot.estop || snapshot.bot_state == BotState::Estopped {
-        PolicyDecision::deny("estop_active", eff)
+    let estop_decision = if let Some(reason) =
+        af_protocol::policy::stop_decision(&af_protocol::policy::StopInput {
+            host_mode: af_protocol::HostMode::Normal,
+            estop: snapshot.estop || snapshot.bot_state == BotState::Estopped,
+            scope_paused: snapshot.bot_state == BotState::Paused,
+            project_paused: false,
+        }) {
+        match reason {
+            af_protocol::policy::PolicyDenyReason::EstopActive => {
+                PolicyDecision::deny("estop_active", eff)
+            }
+            _ => PolicyDecision::deny("bot_paused", eff),
+        }
     } else if snapshot.bot_state == BotState::Archived {
         PolicyDecision::deny("bot_archived", eff)
-    } else if snapshot.bot_state == BotState::Paused {
-        PolicyDecision::deny("bot_paused", eff)
     } else {
         PolicyDecision::allow("bot_active", eff)
     };

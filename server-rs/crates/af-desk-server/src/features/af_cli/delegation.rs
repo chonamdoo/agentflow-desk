@@ -819,13 +819,20 @@ pub async fn start_af_delegation(
 ) -> AfDelegationOutcome {
     let prefill = build_prefill_payload(&params);
 
-    let estop_active = run_db(db, |d| Ok(d.get_estop_state()?.0))
-        .await
-        .unwrap_or(false);
-    if estop_active {
+    let start_host_mode = realtime.current_host_mode();
+    let start_stop_check = run_db(db, move |d| {
+        Ok(crate::policy_shadow::enforce_stop_policy(
+            d,
+            start_host_mode,
+            false,
+            false,
+        ))
+    })
+    .await;
+    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(start_stop_check) {
         return AfDelegationOutcome::FallbackPrefill {
-            fallback_reason_code: "estop_active",
-            reason: "긴급 중지(E-STOP)가 활성화되어 코딩 위임을 시작할 수 없습니다.".to_string(),
+            fallback_reason_code: stop_err.code("estop_state_unavailable"),
+            reason: stop_err.message(),
             tainted: params.taint,
             prefill,
         };
@@ -1189,9 +1196,9 @@ async fn submit_persisted_delegation(
         ))
     })
     .await;
-    if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(deleg_stop_check) {
-        let code = not_called(reason.as_str());
-        let reason_text = not_called_reason(code, crate::policy_shadow::stop_deny_message(reason));
+    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(deleg_stop_check) {
+        let code = not_called(stop_err.code("estop_state_unavailable"));
+        let reason_text = not_called_reason(code, &stop_err.message());
         let upd = fail_pending(code, reason_text.clone());
         return fail_delegation(db, realtime, upd, code, reason_text, taint, prefill).await;
     }
@@ -1221,9 +1228,9 @@ async fn submit_persisted_delegation(
         ))
     })
     .await;
-    if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(deleg_stop_check) {
-        let code = not_called(reason.as_str());
-        let reason_text = not_called_reason(code, crate::policy_shadow::stop_deny_message(reason));
+    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(deleg_stop_check) {
+        let code = not_called(stop_err.code("estop_state_unavailable"));
+        let reason_text = not_called_reason(code, &stop_err.message());
         let upd = fail_pending(code, reason_text.clone());
         return fail_delegation(db, realtime, upd, code, reason_text, taint, prefill).await;
     }

@@ -33,7 +33,7 @@ use crate::orchestration::home_binding::{
 };
 use crate::orchestration::role_wake::{
     RoleTarget, RoleWakePort, TurnWake, WakeGrant, WakeOrigin, WakeProvenance, WakeRequest,
-    authorize_role_wake, authorize_session_turn, wake_role,
+    authorize_role_wake_with_host_mode, authorize_session_turn_with_host_mode, wake_role,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
@@ -406,6 +406,7 @@ async fn dispatch_session_turn_action_locked(
                 Some(grant) => (Some(grant.turn_guard()), Some(grant)),
                 None => ungranted_role_turn(
                     db,
+                    host_mode,
                     &current.role,
                     current.project_id.as_deref(),
                     mint_user_grant,
@@ -550,15 +551,25 @@ fn action_interrupts_queued_turns(action: &str, body: &Value) -> bool {
 
 fn ungranted_role_turn(
     db: &DeskDb,
+    host_mode: crate::config::HostMode,
     role: &str,
     project_id: Option<&str>,
     mint_user_grant: bool,
 ) -> Result<(Option<RoleTurnGuard>, Option<WakeGrant>), DbError> {
     if mint_user_grant && let Some(target) = RoleTarget::from_session(role, project_id) {
-        let grant = authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct)?;
+        let grant = authorize_role_wake_with_host_mode(
+            db,
+            host_mode,
+            target,
+            WakeProvenance::User,
+            WakeOrigin::Direct,
+        )?;
         return Ok((Some(grant.turn_guard()), Some(grant)));
     }
-    Ok((authorize_session_turn(db, role, project_id)?, None))
+    Ok((
+        authorize_session_turn_with_host_mode(db, host_mode, role, project_id)?,
+        None,
+    ))
 }
 
 fn find_last_user_prompt(
@@ -1067,7 +1078,7 @@ pub async fn handle(
                 return Err(agy_ro_conflict_err());
             }
             let initial_guard = if has_initial_turn {
-                authorize_session_turn(db, role, project_id)?
+                authorize_session_turn_with_host_mode(db, host_mode_create, role, project_id)?
             } else {
                 None
             };
@@ -1419,7 +1430,12 @@ pub async fn handle(
                     if session_violates_agy_read_only(db, &data_dir_for_rec, &current, None) {
                         return Err(agy_ro_conflict_err());
                     }
-                    authorize_session_turn(db, &current.role, current.project_id.as_deref())?;
+                    authorize_session_turn_with_host_mode(
+                        db,
+                        host_mode_rec,
+                        &current.role,
+                        current.project_id.as_deref(),
+                    )?;
                     let val = db.resume_session_recovery(&sid_c)?;
                     if has_live_runner {
                         return Ok((val, None));
@@ -1942,7 +1958,12 @@ async fn handle_session_switch_account(
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
             let current = db.get_session(&sid_db)?;
-            authorize_session_turn(db, &current.role, current.project_id.as_deref())?;
+            authorize_session_turn_with_host_mode(
+                db,
+                switch_host_mode,
+                &current.role,
+                current.project_id.as_deref(),
+            )?;
         }
         crate::account_failover::apply_manual_session_switch_on_db(db, &data_dir, &sid_db, input)
     })
@@ -2878,8 +2899,9 @@ mod tests {
 
     use super::{
         EnvRoleWakePort, RoleTarget, RoleWakePort, TurnOrigin, WakeOrigin, WakeProvenance,
-        authorize_role_wake, remove_session_worktree_safely, wake_turn_origin,
+        remove_session_worktree_safely, wake_turn_origin,
     };
+    use crate::orchestration::role_wake::authorize_role_wake;
 
     fn run_git_sync(dir: &Path, args: &[&str]) {
         let out = StdCommand::new("git")
@@ -3444,20 +3466,38 @@ mod tests {
             )
             .expect("project");
 
-        let (guard, minted) =
-            super::ungranted_role_turn(&db, "pm", Some(&project.id), true).expect("direct user");
+        let (guard, minted) = super::ungranted_role_turn(
+            &db,
+            crate::config::HostMode::Normal,
+            "pm",
+            Some(&project.id),
+            true,
+        )
+        .expect("direct user");
         let minted = minted.expect("direct user input mints a grant");
         assert_eq!(minted.provenance(), super::WakeProvenance::User);
         assert!(minted.may_start_sessions());
         assert!(guard.is_some());
 
-        let (guard, none) =
-            super::ungranted_role_turn(&db, "pm", Some(&project.id), false).expect("internal turn");
+        let (guard, none) = super::ungranted_role_turn(
+            &db,
+            crate::config::HostMode::Normal,
+            "pm",
+            Some(&project.id),
+            false,
+        )
+        .expect("internal turn");
         assert!(none.is_none(), "internal turns must not mint a grant");
         assert!(guard.is_some());
 
-        let (_, worker) =
-            super::ungranted_role_turn(&db, "agent", Some(&project.id), true).expect("worker");
+        let (_, worker) = super::ungranted_role_turn(
+            &db,
+            crate::config::HostMode::Normal,
+            "agent",
+            Some(&project.id),
+            true,
+        )
+        .expect("worker");
         assert!(worker.is_none());
     }
 

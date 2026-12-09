@@ -14,6 +14,16 @@ pub async fn bypass_discarded_gate() {
     let _ = run_turn(&cli, &transport, handles, |_| {}).await;
 }
 
+pub async fn bypass_discarded_named_underscore_gate() {
+    let _unused = crate::policy_shadow::enforce_stop_policy(db, host_mode, false, false);
+    let _ = run_turn(&cli, &transport, handles, |_| {}).await;
+}
+
+pub async fn bypass_discarded_ok_gate() {
+    crate::policy_shadow::enforce_stop_policy(db, host_mode, false, false).ok();
+    let _ = run_turn(&cli, &transport, handles, |_| {}).await;
+}
+
 pub async fn bypass_discarded_run_db_gate() {
     let _ = run_db(db, |d| {
         Ok(crate::policy_shadow::enforce_stop_policy(

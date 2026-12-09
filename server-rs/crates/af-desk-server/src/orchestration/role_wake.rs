@@ -134,10 +134,8 @@ impl WakeGrant {
     }
 }
 
-fn current_estop_epoch(db: &DeskDb) -> Result<i64, DbError> {
-    if let Err(reason) =
-        crate::policy_shadow::enforce_stop_policy(db, crate::config::HostMode::Normal, false, false)
-    {
+fn current_estop_epoch(db: &DeskDb, host_mode: crate::config::HostMode) -> Result<i64, DbError> {
+    if let Err(reason) = crate::policy_shadow::enforce_stop_policy(db, host_mode, false, false) {
         return Err(crate::policy_shadow::stop_deny_db_error(reason));
     }
     let (_, _, epoch) = db.get_estop_state()?;
@@ -150,8 +148,24 @@ pub fn authorize_role_wake(
     provenance: WakeProvenance,
     origin: WakeOrigin<'_>,
 ) -> Result<WakeGrant, DbError> {
+    authorize_role_wake_with_host_mode(
+        db,
+        crate::config::HostMode::Normal,
+        target,
+        provenance,
+        origin,
+    )
+}
+
+pub fn authorize_role_wake_with_host_mode(
+    db: &DeskDb,
+    host_mode: crate::config::HostMode,
+    target: RoleTarget,
+    provenance: WakeProvenance,
+    origin: WakeOrigin<'_>,
+) -> Result<WakeGrant, DbError> {
     let (estop_epoch, binding_id, pending_consume, turn_index) = match origin {
-        WakeOrigin::Direct => (current_estop_epoch(db)?, None, None, 1),
+        WakeOrigin::Direct => (current_estop_epoch(db, host_mode)?, None, None, 1),
         WakeOrigin::HomeBinding {
             binding_id,
             raw_sha256,
@@ -166,14 +180,14 @@ pub fn authorize_role_wake(
                 });
             }
             (
-                current_estop_epoch(db)?,
+                current_estop_epoch(db, host_mode)?,
                 Some(binding_id.to_string()),
                 Some(raw_sha256.to_string()),
                 1,
             )
         }
         WakeOrigin::SharedTurn { binding_id } => {
-            let epoch = current_estop_epoch(db)?;
+            let epoch = current_estop_epoch(db, host_mode)?;
             let turn = db.reserve_home_binding_turn(binding_id, MAX_TURNS_PER_USER_MESSAGE)?;
             (epoch, Some(binding_id.to_string()), None, turn)
         }
@@ -196,9 +210,24 @@ pub fn authorize_session_turn(
     role: &str,
     project_id: Option<&str>,
 ) -> Result<Option<RoleTurnGuard>, DbError> {
+    authorize_session_turn_with_host_mode(db, crate::config::HostMode::Normal, role, project_id)
+}
+
+pub fn authorize_session_turn_with_host_mode(
+    db: &DeskDb,
+    host_mode: crate::config::HostMode,
+    role: &str,
+    project_id: Option<&str>,
+) -> Result<Option<RoleTurnGuard>, DbError> {
     if let Some(target) = RoleTarget::from_session(role, project_id) {
-        return authorize_role_wake(db, target, WakeProvenance::User, WakeOrigin::Direct)
-            .map(|grant| Some(grant.turn_guard()));
+        return authorize_role_wake_with_host_mode(
+            db,
+            host_mode,
+            target,
+            WakeProvenance::User,
+            WakeOrigin::Direct,
+        )
+        .map(|grant| Some(grant.turn_guard()));
     }
     if !matches!(
         role.trim().to_ascii_lowercase().as_str(),
@@ -207,7 +236,7 @@ pub fn authorize_session_turn(
         return Ok(None);
     }
     Ok(Some(RoleTurnGuard {
-        estop_epoch: current_estop_epoch(db)?,
+        estop_epoch: current_estop_epoch(db, host_mode)?,
         binding: None,
     }))
 }
@@ -274,7 +303,7 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
             },
             _ => WakeOrigin::Direct,
         };
-        authorize_role_wake(db, target, provenance, origin)
+        authorize_role_wake_with_host_mode(db, wake_host_mode, target, provenance, origin)
     })
     .await?;
     let session_id = port.ensure_role_session(grant.target()).await?;

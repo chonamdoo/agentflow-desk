@@ -78,7 +78,13 @@ gate_tokens = (
 
 cfg_test_re = re.compile(r"#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b[^\]]*)\)\s*\]")
 fn_re = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
-discard_stmt_re = re.compile(r"(?:^|[;{}])\s*(?:let\s+_\s*=|drop\s*\()\s*[^;{}]*$")
+discard_stmt_re = re.compile(
+    r"(?:^|[;{}])\s*(?:let\s+_[A-Za-z0-9_]*\s*=|drop\s*\()\s*[^;{}]*$"
+)
+bare_path_prefix_re = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*::|[A-Za-z_][A-Za-z0-9_]*\.)*$")
+discard_suffix_re = re.compile(
+    r"^\s*(?:\.\s*await\b)?\s*(?:\.\s*(?:ok|err|is_ok|is_err)\s*\(\s*\))?\s*;"
+)
 
 
 def strip_code(text, keep_strings=False):
@@ -229,9 +235,38 @@ def find_all(code, token):
         pos = code.find(token, pos + 1)
 
 
+def match_paren(code, open_idx):
+    depth = 0
+    for k in range(open_idx, len(code)):
+        ch = code[k]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return k + 1
+    return len(code)
+
+
+def is_bare_stmt_discarded(code, call_start, open_paren_idx):
+    stmt_start = max(
+        code.rfind(";", 0, call_start),
+        code.rfind("{", 0, call_start),
+        code.rfind("}", 0, call_start),
+    )
+    stmt_prefix = code[stmt_start + 1 : call_start].strip()
+    if not bare_path_prefix_re.match(stmt_prefix):
+        return False
+    close_idx = match_paren(code, open_paren_idx)
+    return bool(discard_suffix_re.match(code[close_idx:]))
+
+
 def is_discarded_gate(body, rel_pos):
     prefix = body[:rel_pos]
     if discard_stmt_re.search(prefix):
+        return True
+    open_paren = body.find("(", rel_pos)
+    if open_paren >= 0 and is_bare_stmt_discarded(body, rel_pos, open_paren):
         return True
     idx = len(prefix) - 1
     brace_depth = 0
@@ -243,8 +278,16 @@ def is_discarded_gate(body, rel_pos):
         elif ch == "{":
             if brace_depth == 0:
                 before_brace = prefix[:idx]
-                if re.search(r"(?:^|[;{}])\s*let\s+_\s*=[^;{}]*\brun_db\s*\([^;{}]*$", before_brace):
+                if re.search(
+                    r"(?:^|[;{}])\s*(?:let\s+_[A-Za-z0-9_]*\s*=|drop\s*\()[^;{}]*\brun_db\s*\([^;{}]*$",
+                    before_brace,
+                ):
                     return True
+                m_run = re.search(r"\brun_db\s*\([^;{}]*$", before_brace)
+                if m_run:
+                    run_paren = before_brace.find("(", m_run.start())
+                    if run_paren >= 0 and is_bare_stmt_discarded(body, m_run.start(), run_paren):
+                        return True
                 break
             brace_depth -= 1
         elif ch == ")":
@@ -252,7 +295,13 @@ def is_discarded_gate(body, rel_pos):
         elif ch == "(":
             if paren_depth == 0:
                 before_paren = prefix[:idx]
-                if re.search(r"(?:^|[;{}])\s*let\s+_\s*=[^;{}]*\brun_db\s*$", before_paren):
+                if re.search(
+                    r"(?:^|[;{}])\s*(?:let\s+_[A-Za-z0-9_]*\s*=|drop\s*\()[^;{}]*\brun_db\s*$",
+                    before_paren,
+                ):
+                    return True
+                m_run = re.search(r"\brun_db\s*$", before_paren)
+                if m_run and is_bare_stmt_discarded(body, m_run.start(), idx):
                     return True
             else:
                 paren_depth -= 1

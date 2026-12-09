@@ -6388,7 +6388,6 @@ fn spawn_session_turn_shadow(args: SessionTurnShadowArgs<'_>) {
     });
 }
 
-/// Spawns a background provider CLI task for a session turn, racing completion against cancellation and timeout.
 struct GatedSessionAttemptCtx<'a> {
     db: &'a Arc<DeskDb>,
     state: &'a Batch3State,
@@ -6408,7 +6407,7 @@ struct GatedSessionAttemptCtx<'a> {
 enum GatedSessionAttemptOutcome {
     Finished(Box<Result<ProviderCliOutput, CliTurnError>>),
     Cancelled,
-    PolicyDenied(af_protocol::policy::PolicyDenyReason),
+    PolicyDenied(crate::policy_shadow::StopEnforceError),
 }
 
 async fn run_gated_session_turn_attempt(
@@ -6473,6 +6472,7 @@ async fn run_gated_session_turn_attempt(
     }
 }
 
+/// Spawns a background provider CLI task for a session turn, racing completion against cancellation and timeout.
 pub fn spawn_session_turn(mut params: SpawnTurnParams) {
     if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
         &params.db,
@@ -7231,7 +7231,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             tool_approval_ctx: &tool_approval_ctx,
             trace: &trace,
         };
-        let mut policy_stop_reason: Option<af_protocol::policy::PolicyDenyReason> = None;
+        let mut policy_stop_reason: Option<crate::policy_shadow::StopEnforceError> = None;
         let mut maybe_outcome = {
             let (cli_fut_cli, cli_fut_transport) = role_extras.exec_target(&cli, &active_transport);
             match run_gated_session_turn_attempt(
@@ -7767,15 +7767,17 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 last_usage.as_ref(),
             )
             .await;
-            if let Some(reason) = policy_stop_reason {
+            if let Some(stop_err) = policy_stop_reason {
                 let sid_stop = session.id.clone();
+                let stop_code = stop_err.code("internal_error");
+                let stop_msg = stop_err.message();
                 let _ = run_db(&db, move |d| {
                     d.append_session_turn_message(
                         &sid_stop,
                         "interrupt",
                         &json!({
-                            "reason": reason.as_str(),
-                            "message": crate::policy_shadow::stop_deny_message(reason),
+                            "reason": stop_code,
+                            "message": stop_msg,
                         }),
                         TurnOrigin::Host,
                     )

@@ -160,12 +160,8 @@ pub async fn handle_bot_workflows_subroute(
             ))
         })
         .await;
-        if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
-            return Some(crate::policy_shadow::stop_deny_http_response(
-                reason,
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
+        if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+            return Some(stop_err.http_response(ctx.csp_host, ctx.skip_csp));
         }
         let shadow_db = std::sync::Arc::clone(ctx.db);
         let shadow_bid = bid.clone();
@@ -294,8 +290,8 @@ pub async fn handle_workflow_handoff_complete(
         ))
     })
     .await;
-    if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
-        return crate::policy_shadow::stop_deny_http_response(reason, ctx.csp_host, ctx.skip_csp);
+    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+        return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
     }
     let shadow_db = std::sync::Arc::clone(ctx.db);
     let shadow_rid = rid.clone();

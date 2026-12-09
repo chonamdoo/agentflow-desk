@@ -27,6 +27,8 @@ struct StopFx {
     srv: Option<RunningServer>,
     root: PathBuf,
     repo: PathBuf,
+    home: PathBuf,
+    discovery_bin: PathBuf,
     invoke_log: PathBuf,
     pid_file: PathBuf,
 }
@@ -66,9 +68,10 @@ impl StopFx {
             host_mode,
             resume_cmd: None,
         };
-        let srv = spawn_server_with_isolated_discovery(cfg, home, discovery_bin, true)
-            .await
-            .expect("spawn server");
+        let srv =
+            spawn_server_with_isolated_discovery(cfg, home.clone(), discovery_bin.clone(), true)
+                .await
+                .expect("spawn server");
         let invoke_log = root.join("invocations.log");
         let pid_file = root.join("provider.pid");
         let cli = root.join("fake-provider.sh");
@@ -79,6 +82,8 @@ impl StopFx {
             srv: Some(srv),
             root,
             repo,
+            home,
+            discovery_bin,
             invoke_log,
             pid_file,
         }
@@ -625,6 +630,60 @@ async fn d1_d2_owner_decisions_delegate_boot_hold_disabled_automation_and_dry_ru
         .await;
     assert_eq!(st_room_del, StatusCode::CONFLICT, "{room_del}");
     assert_eq!(room_del["error"]["code"], "host_boot_hold");
+
+    let bh_db = bh.db();
+    let bh_bot = bh_db
+        .create_bot(&json!({
+            "name": "BootHold DryRun Bot",
+            "role": "ops",
+            "provider": "claude",
+            "permissionTier": "T1",
+            "domains": ["custom"],
+        }))
+        .expect("seed bh bot");
+    let bh_bot_id = bh_bot["bot"]["botId"]
+        .as_str()
+        .or_else(|| bh_bot["botId"].as_str())
+        .expect("bh botId")
+        .to_string();
+    let bh_wf = bh_db
+        .create_bot_workflow_definition(
+            &bh_bot_id,
+            &json!({
+                "name": "BootHold DryRun WF",
+                "steps": [{
+                    "kind": "check",
+                    "stepName": "check_ready",
+                    "predicate": { "stateKey": "ready", "op": "equals", "expected": true },
+                    "outputKey": "ready_ok"
+                }]
+            }),
+        )
+        .expect("seed bh wf");
+    let bh_wf_id = bh_wf["workflowId"].as_str().expect("bh wfId").to_string();
+
+    let (st_bh_dry, bh_dry) = bh
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bh_bot_id}/workflows/{bh_wf_id}/run"),
+            Some(json!({ "dryRun": true })),
+        )
+        .await;
+    assert_eq!(
+        st_bh_dry,
+        StatusCode::OK,
+        "dryRun must bypass boot-hold: {bh_dry}"
+    );
+
+    let (st_bh_real, bh_real) = bh
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bh_bot_id}/workflows/{bh_wf_id}/run"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st_bh_real, StatusCode::CONFLICT, "{bh_real}");
+    assert_eq!(bh_real["error"]["code"], "host_boot_hold");
     assert_eq!(bh.invocation_count(), 0);
     bh.shutdown().await;
 
@@ -726,6 +785,102 @@ async fn d1_d2_owner_decisions_delegate_boot_hold_disabled_automation_and_dry_ru
     }
     assert_eq!(fx.invocation_count(), 1);
 
+    let (st, paused_auto) = fx
+        .req(
+            Method::POST,
+            "/api/automations",
+            Some(json!({
+                "name": "Global Pause Auto D2",
+                "enabled": true,
+                "trigger": { "type": "cron", "cron": "* * * * *" },
+                "target": { "projectId": "proj-d2" },
+                "action": {
+                    "prompt": "D2_MANUAL_ALLOWED_ON_GLOBAL_PAUSE",
+                    "provider": "claude",
+                },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{paused_auto}");
+    let paused_auto_id = paused_auto["id"]
+        .as_str()
+        .expect("paused auto id")
+        .to_string();
+
+    let (st, pause_res) = fx
+        .req(
+            Method::POST,
+            &format!("/api/automations/{paused_auto_id}/pause"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{pause_res}");
+
+    let scheduled_after_pause =
+        run_automation_scheduler_tick(&rt, &power_gate, &mut sched_state, 1_760_000_360_000).await;
+    assert!(
+        scheduled_after_pause.is_empty(),
+        "scheduler must not start a globally paused automation: {scheduled_after_pause:?}"
+    );
+    assert_eq!(fx.invocation_count(), 1);
+
+    let (st, manual_paused_res) = fx
+        .req(
+            Method::POST,
+            &format!("/api/automations/{paused_auto_id}/run"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{manual_paused_res}");
+    assert_eq!(manual_paused_res["status"], "started");
+    let deadline_p1 = Instant::now() + POLL_TIMEOUT;
+    while fx.invocation_count() < 2 {
+        assert!(
+            Instant::now() < deadline_p1,
+            "timed out waiting for fake provider invocation on globally /pause'd manual run"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(fx.invocation_count(), 2);
+
+    let (st, manual_force_res) = fx
+        .req(
+            Method::POST,
+            &format!("/api/automations/{paused_auto_id}/run"),
+            Some(json!({ "force": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{manual_force_res}");
+    assert_eq!(manual_force_res["status"], "started");
+    let deadline_p2 = Instant::now() + POLL_TIMEOUT;
+    while fx.invocation_count() < 3 {
+        assert!(
+            Instant::now() < deadline_p2,
+            "timed out waiting for fake provider invocation on force:true manual run"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(fx.invocation_count(), 3);
+
+    let (st, proj_pause_res) = fx
+        .req(
+            Method::POST,
+            &format!("/api/automations/{paused_auto_id}/pause"),
+            Some(json!({ "projectId": "proj-d2" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{proj_pause_res}");
+    let (st, proj_paused_run) = fx
+        .req(
+            Method::POST,
+            &format!("/api/automations/{paused_auto_id}/run"),
+            Some(json!({ "projectId": "proj-d2" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{proj_paused_run}");
+    assert_eq!(proj_paused_run["error"]["code"], "project_paused");
+    assert_eq!(fx.invocation_count(), 3);
+
     let (st, bot_res) = fx
         .req(
             Method::POST,
@@ -793,6 +948,140 @@ async fn d1_d2_owner_decisions_delegate_boot_hold_disabled_automation_and_dry_ru
         .await;
     assert_eq!(st, StatusCode::CONFLICT, "{real_wf_res}");
     assert_eq!(real_wf_res["error"]["code"], "scope_paused");
+
+    let (st_del_paused, del_paused_res) = fx
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/delegate-af"),
+            Some(json!({ "task": "blocked while bot is paused" })),
+        )
+        .await;
+    assert_eq!(st_del_paused, StatusCode::CONFLICT, "{del_paused_res}");
+    assert_eq!(del_paused_res["error"]["code"], "scope_paused");
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn estop_sweep_terminates_running_codex_image_test_process_e2e() {
+    let fx = StopFx::start(HostMode::Normal, false).await;
+    let codex_pid_file = fx.root.join("codex-image.pid");
+    let codex_script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "app-server" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{{"jsonrpc":"2.0","id":1,"result":{{}}}}\n'
+        ;;
+      *'"method":"thread/start"'*)
+        printf '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"th-estop-img"}}}}}}\n'
+        ;;
+      *'"method":"turn/start"'*)
+        echo $$ > '{}'
+        /bin/sleep 30
+        exit 0
+        ;;
+    esac
+  done
+fi
+"#,
+        codex_pid_file.display()
+    );
+    let codex_bin = fx.discovery_bin.join("codex");
+    fs::write(&codex_bin, codex_script).expect("write fake codex");
+    fs::set_permissions(&codex_bin, fs::Permissions::from_mode(0o755)).expect("chmod codex");
+    fs::create_dir_all(fx.home.join(".codex")).expect("mkdir .codex");
+    let (st_sec, sec_body) = fx
+        .req(
+            Method::PUT,
+            "/api/secrets/openai.apiKey",
+            Some(json!({ "value": "sk-test-codex-estop" })),
+        )
+        .await;
+    assert_eq!(st_sec, StatusCode::OK, "{sec_body}");
+
+    let port = fx.srv.as_ref().expect("running server").port();
+    let img_task = tokio::spawn(async move {
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect image req");
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .expect("handshake image req");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let payload = serde_json::to_vec(&json!({
+            "engine": "codex",
+            "generate": true,
+            "prompt": "slow estop codex image"
+        }))
+        .expect("encode");
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/images/test")
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(payload)))
+            .expect("build image req");
+        let resp = sender.send_request(req).await.expect("send image req");
+        let status = resp.status();
+        let raw = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect image body")
+            .to_bytes();
+        let parsed = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+        (status, parsed)
+    });
+
+    let pid_deadline = Instant::now() + POLL_TIMEOUT;
+    let codex_pid = loop {
+        if let Ok(raw) = fs::read_to_string(&codex_pid_file)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+            && pid > 1
+        {
+            break pid;
+        }
+        assert!(
+            Instant::now() < pid_deadline,
+            "timed out waiting for codex app-server image test pid"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(
+        is_pid_alive(codex_pid),
+        "codex pid {codex_pid} should be alive before estop"
+    );
+
+    let (st_estop, estop_body) = fx
+        .req(
+            Method::POST,
+            "/api/bots/estop",
+            Some(json!({ "active": true })),
+        )
+        .await;
+    assert_eq!(st_estop, StatusCode::OK, "{estop_body}");
+
+    let exit_deadline = Instant::now() + POLL_TIMEOUT;
+    while is_pid_alive(codex_pid) {
+        assert!(
+            Instant::now() < exit_deadline,
+            "timed out waiting for estop to terminate codex app-server pid {codex_pid}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (img_st, img_body) = tokio::time::timeout(POLL_TIMEOUT, img_task)
+        .await
+        .expect("image request timeout")
+        .expect("image task join");
+    assert_eq!(img_st, StatusCode::FORBIDDEN, "{img_body}");
+    assert_eq!(img_body["error"]["code"], "estop_active");
 
     fx.shutdown().await;
 }

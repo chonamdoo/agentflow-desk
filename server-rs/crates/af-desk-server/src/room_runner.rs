@@ -2104,21 +2104,29 @@ async fn run_room_cli_pass(
             ))
         })
         .await;
-        if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(stop_res) {
+        if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_res) {
             if let Some(mcp_session) = readonly_mcp_session {
                 mcp_session.server.close();
             }
-            return match reason {
-                af_protocol::policy::PolicyDenyReason::EstopActive => {
+            return match stop_err {
+                crate::policy_shadow::StopEnforceError::Denied(
+                    af_protocol::policy::PolicyDenyReason::EstopActive,
+                ) => TurnExecutionResult::Stopped {
+                    trigger: StopTrigger::Estop,
+                    unsettled_tokens: 0,
+                },
+                crate::policy_shadow::StopEnforceError::Denied(other) => {
                     TurnExecutionResult::Stopped {
-                        trigger: StopTrigger::Estop,
+                        trigger: StopTrigger::Policy(other),
                         unsettled_tokens: 0,
                     }
                 }
-                other => TurnExecutionResult::Stopped {
-                    trigger: StopTrigger::Policy(other),
-                    unsettled_tokens: 0,
-                },
+                crate::policy_shadow::StopEnforceError::StateUnavailable(_) => {
+                    TurnExecutionResult::Stopped {
+                        trigger: StopTrigger::RoomInactive,
+                        unsettled_tokens: 0,
+                    }
+                }
             };
         }
     }
@@ -2226,21 +2234,30 @@ async fn run_room_cli_pass(
                     ))
                 })
                 .await;
-                if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(fb_stop_res) {
+                if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(fb_stop_res)
+                {
                     if let Some(mcp_session) = readonly_mcp_session {
                         mcp_session.server.close();
                     }
-                    return match reason {
-                        af_protocol::policy::PolicyDenyReason::EstopActive => {
+                    return match stop_err {
+                        crate::policy_shadow::StopEnforceError::Denied(
+                            af_protocol::policy::PolicyDenyReason::EstopActive,
+                        ) => TurnExecutionResult::Stopped {
+                            trigger: StopTrigger::Estop,
+                            unsettled_tokens: 0,
+                        },
+                        crate::policy_shadow::StopEnforceError::Denied(other) => {
                             TurnExecutionResult::Stopped {
-                                trigger: StopTrigger::Estop,
+                                trigger: StopTrigger::Policy(other),
                                 unsettled_tokens: 0,
                             }
                         }
-                        other => TurnExecutionResult::Stopped {
-                            trigger: StopTrigger::Policy(other),
-                            unsettled_tokens: 0,
-                        },
+                        crate::policy_shadow::StopEnforceError::StateUnavailable(_) => {
+                            TurnExecutionResult::Stopped {
+                                trigger: StopTrigger::RoomInactive,
+                                unsettled_tokens: 0,
+                            }
+                        }
                     };
                 }
                 let fb_db = Arc::clone(&params.runtime.db);

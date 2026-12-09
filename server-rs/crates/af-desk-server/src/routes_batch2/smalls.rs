@@ -509,8 +509,8 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         ))
     })
     .await;
-    if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(img_stop_check) {
-        return crate::policy_shadow::stop_deny_http_response(reason, ctx.csp_host, ctx.skip_csp);
+    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(img_stop_check) {
+        return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
     }
 
     let generated = match engine {
