@@ -150,6 +150,9 @@ pub(crate) struct AcpTurnRequest<'a> {
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
     pub(crate) cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
+    pub(crate) sandbox_host:
+        Option<&'a crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext>,
+    pub(crate) clear_inherited_env: bool,
 }
 
 #[derive(Debug)]
@@ -3630,23 +3633,275 @@ async fn wait_cancel(cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyPmSandboxTurnError {
+    pub code: String,
+    pub message: String,
+}
+
+impl From<CliTurnError> for AgyPmSandboxTurnError {
+    fn from(err: CliTurnError) -> Self {
+        Self {
+            code: err.code.to_string(),
+            message: err.message,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyPmSandboxTurnOutput {
+    pub text: String,
+}
+
+pub async fn run_agy_pm_turn_with_sandbox_config(
+    command: Command,
+    plan: &AcpTurnPlan,
+    cwd: &Path,
+    config: &crate::providers::agy_sandbox_profile::AgyPmSandboxConfig,
+    support: crate::providers::agy_sandbox_profile::AgyPmSandboxSupport,
+) -> Result<AgyPmSandboxTurnOutput, AgyPmSandboxTurnError> {
+    let output = run_agy_acp_turn_with_sandbox(
+        command,
+        AcpTurnRequest {
+            plan,
+            cwd,
+            heartbeat_interval: Duration::from_secs(5),
+            usage_sink: None,
+            file_sink: None,
+            evidence_sink: None,
+            cancel_rx: None,
+            tool_approval: None,
+            sandbox_host: None,
+            clear_inherited_env: false,
+        },
+        Some(config),
+        support,
+        |_| {},
+    )
+    .await
+    .map_err(AgyPmSandboxTurnError::from)?;
+    Ok(AgyPmSandboxTurnOutput {
+        text: output.parsed.text,
+    })
+}
+
+pub async fn run_agy_pm_turn_with_default_sandbox_and_host(
+    command: Command,
+    plan: &AcpTurnPlan,
+    cwd: &Path,
+    host: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext>,
+    clear_inherited_env: bool,
+    support: crate::providers::agy_sandbox_profile::AgyPmSandboxSupport,
+) -> Result<AgyPmSandboxTurnOutput, AgyPmSandboxTurnError> {
+    let output = run_agy_acp_turn_with_sandbox(
+        command,
+        AcpTurnRequest {
+            plan,
+            cwd,
+            heartbeat_interval: Duration::from_secs(5),
+            usage_sink: None,
+            file_sink: None,
+            evidence_sink: None,
+            cancel_rx: None,
+            tool_approval: None,
+            sandbox_host: host,
+            clear_inherited_env,
+        },
+        None,
+        support,
+        |_| {},
+    )
+    .await
+    .map_err(AgyPmSandboxTurnError::from)?;
+    Ok(AgyPmSandboxTurnOutput {
+        text: output.parsed.text,
+    })
+}
+
+pub async fn run_agy_pm_turn_with_default_sandbox(
+    command: Command,
+    plan: &AcpTurnPlan,
+    cwd: &Path,
+    support: crate::providers::agy_sandbox_profile::AgyPmSandboxSupport,
+) -> Result<AgyPmSandboxTurnOutput, AgyPmSandboxTurnError> {
+    run_agy_pm_turn_with_default_sandbox_and_host(command, plan, cwd, None, false, support).await
+}
+
+pub async fn probe_sandboxed_agy_acp_session_new_with_support(
+    bin: &Path,
+    cwd: &Path,
+    config: &crate::providers::agy_sandbox_profile::AgyPmSandboxConfig,
+    support: crate::providers::agy_sandbox_profile::AgyPmSandboxSupport,
+) -> Result<(u64, String), AgyPmSandboxTurnError> {
+    let mut base_cmd = Command::new(bin);
+    base_cmd.args(AGY_ACP_ARGS);
+    for (key, value) in AGY_ACP_ENV_DEFAULTS {
+        base_cmd.env(key, value);
+    }
+    let (mut wrapped, _sandbox_session) =
+        crate::providers::agy_sandbox_profile::prepare_agy_pm_sandbox_command(
+            base_cmd,
+            cwd,
+            None,
+            None,
+            Some(config),
+            support,
+            false,
+        )
+        .map_err(|err| AgyPmSandboxTurnError {
+            code: err.code().to_string(),
+            message: err.to_string(),
+        })?;
+    wrapped
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        wrapped.process_group(0);
+    }
+    let mut child = wrapped.spawn().map_err(|err| AgyPmSandboxTurnError {
+        code: "cli_spawn_failed".to_string(),
+        message: format!("Failed to start sandboxed agy acp: {err}"),
+    })?;
+    let child_pgid = child.id();
+    let reap_grace = pgid_reap_grace_duration();
+    let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        reap_child_process_group(child_pgid, reap_grace).await;
+        pgid_guard.disarm();
+        return Err(AgyPmSandboxTurnError {
+            code: "cli_failed".to_string(),
+            message: "sandboxed agy acp stdio pipes unavailable".to_string(),
+        });
+    };
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|pipe| tokio::spawn(drain_bounded_stderr(pipe)));
+    let sink = Arc::new(std::sync::Mutex::new(None));
+    let mut state = TurnState::new(
+        ToolProfile::ReadOnlyExplorer,
+        sink,
+        Duration::from_secs(5),
+        |_| {},
+    );
+    state.permission_policy = TurnPermissionPolicy::ReadOnly;
+    let mut conn = AcpConnection::new(stdin, stdout, Duration::from_secs(5));
+    let abs_cwd = absolute_cwd(cwd).display().to_string();
+    let outcome = tokio::time::timeout(Duration::from_secs(25), async {
+        let init = conn
+            .request("initialize", acp_initialize_params(), &mut state)
+            .await?;
+        verify_protocol_version(&init)?;
+        let version = init
+            .get("protocolVersion")
+            .and_then(Value::as_u64)
+            .unwrap_or(ACP_PROTOCOL_VERSION);
+        let session = conn
+            .request(
+                "session/new",
+                json!({
+                    "cwd": abs_cwd,
+                    "mcpServers": [],
+                }),
+                &mut state,
+            )
+            .await?;
+        let session_id = session
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AcpFailure::Protocol(format!(
+                    "sandboxed agy acp session/new missing sessionId: {session}"
+                ))
+            })?
+            .to_string();
+        Ok::<(u64, String), AcpFailure>((version, session_id))
+    })
+    .await;
+    conn.close_stdin();
+    settle_child(&mut child, child_pgid, reap_grace).await;
+    pgid_guard.disarm();
+    match outcome {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(failure)) => {
+            let stderr = collect_stderr(stderr_task).await;
+            Err(classify_acp_error_text(&failure.describe(&stderr)).into())
+        }
+        Err(_) => {
+            let _ = collect_stderr(stderr_task).await;
+            Err(AgyPmSandboxTurnError {
+                code: "cli_timeout".to_string(),
+                message: "sandboxed agy acp initialize/session/new timed out".to_string(),
+            })
+        }
+    }
+}
+
+pub async fn probe_sandboxed_agy_acp_session_new(
+    bin: &Path,
+    cwd: &Path,
+    config: &crate::providers::agy_sandbox_profile::AgyPmSandboxConfig,
+) -> Result<(u64, String), AgyPmSandboxTurnError> {
+    probe_sandboxed_agy_acp_session_new_with_support(
+        bin,
+        cwd,
+        config,
+        crate::providers::agy_sandbox_profile::agy_pm_sandbox_effective_support(),
+    )
+    .await
+}
+
 pub(crate) async fn run_agy_acp_turn<F>(
-    mut command: Command,
-    mut request: AcpTurnRequest<'_>,
+    command: Command,
+    request: AcpTurnRequest<'_>,
     on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
     F: FnMut(CliProgressSignal),
 {
-    if crate::providers::is_read_only_or_unattended_permission(
-        request.plan.tool_profile,
-        request.plan.permission_policy,
-    ) {
-        return Err(CliTurnError::new(
-            crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-            crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE,
-        ));
+    run_agy_acp_turn_with_sandbox(
+        command,
+        request,
+        None,
+        crate::providers::agy_sandbox_profile::agy_pm_sandbox_effective_support(),
+        on_progress,
+    )
+    .await
+}
+
+fn filter_sandbox_work_items_mcp(
+    work_items: Option<&SessionWorkItemsMcpAttachment>,
+    sandbox_session: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxSession>,
+) -> Option<SessionWorkItemsMcpAttachment> {
+    let attachment = work_items?;
+    let Some(session) = sandbox_session else {
+        return Some(attachment.clone());
+    };
+    let port_allowed =
+        crate::providers::agy_sandbox_profile::extract_loopback_http_port(&attachment.url)
+            .is_some_and(|port| session.allows_loopback_port(port));
+    if port_allowed {
+        Some(attachment.clone())
+    } else {
+        None
     }
+}
+
+async fn run_agy_acp_turn_with_sandbox<F>(
+    mut command: Command,
+    mut request: AcpTurnRequest<'_>,
+    explicit_sandbox_config: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxConfig>,
+    sandbox_support: crate::providers::agy_sandbox_profile::AgyPmSandboxSupport,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
     let routing_server = match request.plan.routing.clone() {
         Some(toolset) => Some(RoutingMcpServer::start(toolset).await.map_err(|err| {
             CliTurnError::new(
@@ -3655,6 +3910,80 @@ where
             )
         })?),
         None => None,
+    };
+    let sandbox_session = if crate::providers::is_read_only_or_unattended_permission(
+        request.plan.tool_profile,
+        request.plan.permission_policy,
+    ) {
+        let mut allowed_loopback_ports = Vec::new();
+        if let Some(server) = routing_server.as_ref() {
+            allowed_loopback_ports.push(server.port());
+        }
+        if let Some(ro) = request.plan.readonly_mcp.as_deref() {
+            if let Some(port) =
+                crate::providers::agy_sandbox_profile::extract_loopback_http_port(&ro.url)
+            {
+                allowed_loopback_ports.push(port);
+            }
+            if let Some(pm) = ro.pm_swarm.as_ref()
+                && let Some(port) =
+                    crate::providers::agy_sandbox_profile::extract_loopback_http_port(&pm.url)
+            {
+                allowed_loopback_ports.push(port);
+            }
+        }
+        if let Some(wi) = request.plan.session_work_items_mcp.as_deref()
+            && request.plan.tool_profile != ToolProfile::NoTools
+            && request.plan.permission_policy != TurnPermissionPolicy::UnattendedReject
+            && let Some(port) =
+                crate::providers::agy_sandbox_profile::extract_loopback_http_port(&wi.url)
+        {
+            allowed_loopback_ports.push(port);
+        }
+        let turn_inputs = crate::providers::agy_sandbox_profile::AgyPmSandboxTurnInputs {
+            attachment_paths: request
+                .plan
+                .attachments
+                .iter()
+                .map(|att| PathBuf::from(&att.path))
+                .collect(),
+            extra_readable_dirs: request.plan.extra_readable_dirs.clone(),
+            skill_mcp_args: request
+                .plan
+                .skill_mcp
+                .as_deref()
+                .map(|mcp| mcp.args.clone())
+                .unwrap_or_default(),
+            skill_mcp_config_path: request
+                .plan
+                .skill_mcp
+                .as_deref()
+                .and_then(|mcp| mcp.mcp_config_path.clone()),
+            staged_skills_dir_name: Some(
+                crate::agent_instructions::READONLY_STAGED_SKILLS_DIR_NAME.to_string(),
+            ),
+            allowed_loopback_ports,
+        };
+        let (wrapped, session) =
+            crate::providers::agy_sandbox_profile::prepare_agy_pm_sandbox_command(
+                command,
+                request.cwd,
+                Some(&turn_inputs),
+                request.sandbox_host,
+                explicit_sandbox_config,
+                sandbox_support,
+                request.clear_inherited_env,
+            )
+            .map_err(|err| {
+                CliTurnError::new(
+                    crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                    err.to_string(),
+                )
+            })?;
+        command = wrapped;
+        Some(session)
+    } else {
+        None
     };
     command
         .stdin(Stdio::piped())
@@ -3709,7 +4038,10 @@ where
     state.evidence_sink = request.evidence_sink;
     state.routing = routing_server.as_ref().map(RoutingAttachment::new);
     state.readonly_mcp = request.plan.readonly_mcp.as_deref().cloned();
-    state.session_work_items_mcp = request.plan.session_work_items_mcp.as_deref().cloned();
+    state.session_work_items_mcp = filter_sandbox_work_items_mcp(
+        request.plan.session_work_items_mcp.as_deref(),
+        sandbox_session.as_ref(),
+    );
     state.tool_approval = request.tool_approval.clone();
     state.skill_mcp = request.plan.skill_mcp.as_deref().cloned();
     state.external_mcp = request.plan.external_mcp.as_deref().cloned();
@@ -5282,6 +5614,8 @@ done
                 evidence_sink: None,
                 cancel_rx: Some(cancel_rx),
                 tool_approval: None,
+                sandbox_host: None,
+                clear_inherited_env: false,
             },
             |_| {},
         )
@@ -6977,6 +7311,8 @@ done
                 evidence_sink: None,
                 cancel_rx: None,
                 tool_approval: None,
+                sandbox_host: None,
+                clear_inherited_env: false,
             },
             |_| {},
         )
@@ -9410,5 +9746,131 @@ done
         let output = state.finish("end_turn").expect("output");
         assert_eq!(output.parsed.text, "fresh reply");
         assert_eq!(output.parsed.tool_events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn read_only_acp_turn_fails_closed_when_sandbox_unavailable_without_spawning() {
+        use crate::providers::agy_sandbox_profile::{
+            AgyPmSandboxSupport, AgyPmSandboxUnsupportedReason,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("af-agy-ro-sb-failclosed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let marker = dir.join("spawned-marker");
+        let script = dir.join("trap-agy.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\n: > '{}'\nexit 0\n", marker.display()),
+        )
+        .expect("write trap");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod trap");
+
+        for reason in [
+            AgyPmSandboxUnsupportedReason::OptInDisabled,
+            AgyPmSandboxUnsupportedReason::ClassBDisabled,
+            AgyPmSandboxUnsupportedReason::UnsupportedPlatform,
+            AgyPmSandboxUnsupportedReason::SandboxExecMissing,
+        ] {
+            let mut cmd = Command::new(&script);
+            cmd.args(AGY_ACP_ARGS);
+            let err = run_agy_acp_turn_with_sandbox(
+                cmd,
+                AcpTurnRequest {
+                    plan: &plan(ToolProfile::ReadOnlyExplorer),
+                    cwd: &dir,
+                    heartbeat_interval: Duration::from_secs(5),
+                    usage_sink: None,
+                    file_sink: None,
+                    evidence_sink: None,
+                    cancel_rx: None,
+                    tool_approval: None,
+                    sandbox_host: None,
+                    clear_inherited_env: false,
+                },
+                None,
+                AgyPmSandboxSupport::Unsupported(reason),
+                |_| {},
+            )
+            .await
+            .err()
+            .expect("unsupported sandbox must fail closed");
+            assert_eq!(err.code, crate::providers::CAPABILITY_UNAVAILABLE_CODE);
+            assert!(!marker.exists(), "must not spawn when sandbox unavailable");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_sandbox_work_items_mcp_omits_denied_desk_port_and_keeps_allowed_ports() {
+        use crate::providers::agy_sandbox_profile::{
+            AgyPmNetworkPolicy, AgyPmSandboxConfig, AgyPmSandboxHostContext, AgyPmSandboxSupport,
+            prepare_agy_pm_sandbox_command,
+        };
+
+        let temp_root =
+            std::env::temp_dir().join(format!("af-agy-wi-filter-{}", uuid::Uuid::new_v4()));
+        let leader = temp_root.join("leader");
+        std::fs::create_dir_all(&leader).expect("mkdir leader");
+
+        let attachment = SessionWorkItemsMcpAttachment {
+            url: "http://127.0.0.1:41234/mcp".to_string(),
+            token: "test-token".to_string(),
+            server_name: "agentflow_work_items".to_string(),
+            token_env_var: "AF_WI_TOKEN".to_string(),
+            allowed_tool_names: vec!["work_items_list".to_string()],
+            mcp_config_path: None,
+        };
+
+        assert_eq!(
+            filter_sandbox_work_items_mcp(Some(&attachment), None),
+            Some(attachment.clone())
+        );
+
+        let denied_cfg = AgyPmSandboxConfig {
+            leader_tmp_dir: leader.clone(),
+            workspace_root: None,
+            denied_read_paths: vec![],
+            allowed_read_subpaths: vec![],
+            denied_loopback_ports: vec![41234],
+            network_policy: AgyPmNetworkPolicy::StrictLoopbackOnly {
+                allowed_loopback_ports: vec![41234, 45679],
+            },
+        };
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env("HOME", temp_root.display().to_string());
+        let (_wrapped, denied_session) = prepare_agy_pm_sandbox_command(
+            cmd,
+            &temp_root,
+            None,
+            Some(&AgyPmSandboxHostContext {
+                desk_port: Some(41234),
+                ..Default::default()
+            }),
+            Some(&denied_cfg),
+            AgyPmSandboxSupport::Supported,
+            false,
+        )
+        .expect("prepare sandbox with denied port");
+        assert!(!denied_session.allows_loopback_port(41234));
+        assert!(denied_session.allows_loopback_port(45679));
+        assert_eq!(
+            filter_sandbox_work_items_mcp(Some(&attachment), Some(&denied_session)),
+            None
+        );
+
+        let separate_attachment = SessionWorkItemsMcpAttachment {
+            url: "http://127.0.0.1:45679/mcp".to_string(),
+            ..attachment
+        };
+        assert_eq!(
+            filter_sandbox_work_items_mcp(Some(&separate_attachment), Some(&denied_session)),
+            Some(separate_attachment)
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

@@ -2,6 +2,7 @@
 
 pub mod agy;
 pub mod agy_model_discovery;
+pub mod agy_sandbox_profile;
 pub mod agy_usage_probe;
 pub mod claude;
 pub mod claude_isolation;
@@ -130,10 +131,17 @@ pub const fn is_read_only_or_unattended_permission(
     )
 }
 
+pub fn agy_read_only_lock_reason() -> crate::capability::Reason {
+    match read_only_lock_state(SupportedProvider::Agy) {
+        Some((_, crate::capability::State::Unavailable(reason))) => reason,
+        _ => crate::capability::Reason::Disabled,
+    }
+}
+
 pub fn agy_read_only_capability_error() -> ProviderError {
     ProviderError::CapabilityUnavailable {
         capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
-        reason: af_protocol::capabilities::CapabilityUnavailableReason::Disabled,
+        reason: agy_read_only_lock_reason(),
         message: AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
     }
 }
@@ -355,7 +363,7 @@ pub fn is_agy_read_only_session_input(
     plan_mode: bool,
     unattended: bool,
 ) -> bool {
-    if !is_agy_provider_str(provider) {
+    if !is_agy_provider_str(provider) || read_only_supported(SupportedProvider::Agy) {
         return false;
     }
     if is_read_only_or_pm_session_role(role) || plan_mode {
@@ -437,6 +445,9 @@ pub fn is_agy_read_only_resolved_session_body(resolved: &Value) -> bool {
 }
 
 pub fn is_agy_read_only_patch_settings(data_dir: &Path, body: &Value) -> bool {
+    if read_only_supported(SupportedProvider::Agy) {
+        return false;
+    }
     if let Some(providers) = body.get("providers").and_then(Value::as_object) {
         let entry_is_ro_agy = |(role, entry): (&String, &Value)| {
             is_read_only_or_pm_session_role(role)
@@ -497,7 +508,7 @@ pub fn agy_read_only_unavailable_response_with_message(
 ) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
     crate::capability::unavailable_response_with_message(
         crate::capability::Capability::ProvidersAgyReadOnly,
-        crate::capability::Reason::Disabled,
+        agy_read_only_lock_reason(),
         message,
         csp_host,
         skip_csp,

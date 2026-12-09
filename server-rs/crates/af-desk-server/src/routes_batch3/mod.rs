@@ -78,6 +78,7 @@ pub struct Batch3State {
     pub test_provider_exec_env: Mutex<Option<crate::providers::drivers::TestProviderExecEnv>>,
     pub progress_heartbeat_interval: Mutex<Option<Duration>>,
     pub local_mcp_endpoint: Mutex<Option<String>>,
+    pub sandbox_host: Mutex<crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext>,
     pub model_discovery: Mutex<Option<Arc<crate::model_discovery::ModelDiscoveryCache>>>,
     pub af_attach: Mutex<Option<Arc<crate::features::af_cli::attach::AfAttachSupervisor>>>,
     pub factory_supervisor: Mutex<Option<Arc<crate::factory::loop_task::FactorySupervisor>>>,
@@ -296,6 +297,32 @@ impl Batch3State {
             .lock()
             .ok()
             .and_then(|guard| guard.clone())
+    }
+
+    pub fn set_sandbox_host(
+        &self,
+        host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext,
+    ) {
+        if let Ok(mut guard) = self.sandbox_host.lock() {
+            *guard = host;
+        }
+    }
+
+    pub fn set_sandbox_attach_port(&self, port: u16) {
+        if port == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.sandbox_host.lock() {
+            guard.attach_port = Some(port);
+        }
+    }
+
+    pub fn sandbox_host(&self) -> crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext {
+        self.sandbox_host
+            .lock()
+            .ok()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     pub fn set_model_discovery(
