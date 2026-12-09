@@ -661,7 +661,7 @@ final class DecisionCardTests: XCTestCase {
 
     func testConversationChipSanitizesAndStoredRuleUsesUnicodeWhitespace() {
         let messy = DecisionEvidenceItem(kind: "conversation_ref", quote: "\u{3000}앞\n뒤\u{202E}끝\u{3000}")
-        XCTAssertEqual(messy.formattedPrimaryText, "“앞 뒤끝”")
+        XCTAssertEqual(messy.formattedPrimaryText, "“앞뒤끝”")
         XCTAssertFalse(DecisionEvidenceValidator.isValidStoredEvidenceItem(DecisionEvidenceItem(kind: "conversation_ref", quote: "\u{3000}\u{00A0}\u{2003}")))
         XCTAssertTrue(DecisionEvidenceValidator.isValidStoredEvidenceItem(DecisionEvidenceItem(kind: "conversation_ref", quote: "네")))
         for hidden in ["\u{200B}", "\u{FEFF}", "\u{7}", "\u{202E}"] {

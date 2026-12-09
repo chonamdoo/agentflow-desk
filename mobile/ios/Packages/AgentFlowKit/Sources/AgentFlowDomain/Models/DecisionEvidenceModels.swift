@@ -58,8 +58,7 @@ public struct DecisionEvidenceItem: Codable, Sendable, Equatable, Hashable {
     private static let maxConversationChipScalars = 80
 
     static func cleanedConversationQuote(_ raw: String) -> String {
-        let spaced = String(String.UnicodeScalarView(raw.unicodeScalars.map { ["\n", "\r", "\t"].contains($0) ? " " : $0 }))
-        return UnicodeWhiteSpace.trimmed(DecisionEvidenceValidator.cleanText(spaced, preserveNewlines: false))
+        UnicodeWhiteSpace.trimmed(DecisionEvidenceValidator.cleanText(raw, preserveNewlines: false))
     }
 
     private static func conversationChipText(_ raw: String) -> String {
