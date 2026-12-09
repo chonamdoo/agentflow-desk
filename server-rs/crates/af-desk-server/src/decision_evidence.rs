@@ -63,9 +63,9 @@ const ALLOWED_EVIDENCE_KEYS: [&str; 13] = [
     "messageId",
     "quote",
 ];
-pub const MIN_CONVERSATION_QUOTE_CHARS: usize = 6;
-pub const MAX_CONVERSATION_QUOTE_CHARS: usize = 200;
-pub const MAX_CONVERSATION_MESSAGE_ID_CHARS: usize = 64;
+const MIN_CONVERSATION_QUOTE_CHARS: usize = 6;
+const MAX_CONVERSATION_QUOTE_CHARS: usize = 200;
+const MAX_CONVERSATION_MESSAGE_ID_CHARS: usize = 64;
 const ALLOWED_RECOMMENDATION_KEYS: [&str; 3] = ["optionId", "reason", "evidence"];
 const ALLOWED_UNVERIFIED_KEYS: [&str; 3] = ["text", "optionId", "field"];
 const ALLOWED_UNVERIFIED_FIELDS: [&str; 4] = ["impact", "pros", "cons", "recommendation"];

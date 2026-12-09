@@ -406,6 +406,26 @@ async fn t_ref_wiring_bot_genui_http_resolves_conversation_scope_and_fails_close
         assert_conversation_grounded(&created["content"], "bm-ref-1");
     }
 
+    let only_real = json!({
+        "kind": "choice_list",
+        "title": "Pick",
+        "conversationId": "conv-ref",
+        "content": { "options": [{
+            "id": "a",
+            "title": "Option A",
+            "pros": [{ "text": "owner said so", "evidence": [{ "kind": "conversation_ref", "quote": "월 5만원을 넘으면 안 돼요" }] }]
+        }] }
+    });
+    let (st, created) = fx
+        .request(Method::POST, "/api/bots/slug-ref-http/genui", only_real)
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    assert_eq!(
+        created["content"]["options"][0]["pros"][0]["evidence"][0]["messageId"],
+        "bm-ref-1"
+    );
+    assert!(created["content"].get("unverified").is_none(), "{created}");
+
     let unscoped = conversation_block(
         "월 5만원을 넘으면 안 돼요",
         "월 50만원까지 써도 돼요 라고 했습니다",

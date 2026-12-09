@@ -6481,6 +6481,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn conversation_room_data_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("af-room-conv-{}", std::process::id()))
+    }
+
     fn conversation_room_scope() -> crate::decision_grounding::RoomGroundingScope {
         let db = Arc::new(
             af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
@@ -6506,7 +6510,7 @@ mod tests {
         .expect("owner message");
         crate::decision_grounding::RoomGroundingScope::new(
             db,
-            std::env::temp_dir().join(format!("af-room-conv-{}", std::process::id())),
+            conversation_room_data_dir(),
             "room-conv".to_string(),
         )
     }
@@ -6535,6 +6539,7 @@ mod tests {
         let filled = &options[0]["pros"][0]["evidence"][0];
         assert_eq!(filled["messageId"], "owner-msg-1");
         assert_eq!(filled["quote"], "모바일 먼저 출시");
+        assert!(options[0].get("cons").is_none_or(|c| c == &json!([])));
         let evidence: Value =
             serde_json::from_str(insert.evidence_json.as_deref().expect("evidence json"))
                 .expect("evidence json");
@@ -6542,7 +6547,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn t_reg_r02_mcp_handler_ungrounded_routing_call_is_grounded_by_the_room_pipeline() {
+    async fn t_reg_r02_mcp_storage_ungrounded_conversation_ref_call_is_grounded_by_the_room_pipeline()
+     {
         let scope = conversation_room_scope();
         let spec = crate::agy_routing::validate_action_proposal(&conversation_proposal_args())
             .expect("proposal");
@@ -6566,5 +6572,57 @@ mod tests {
         let (parsed, insert) = parse_and_ground_room_response(&scope, "claude", &raw, None).await;
         assert_eq!(parsed.content, "본문");
         assert_conversation_insert(&insert.expect("insert"));
+    }
+
+    #[tokio::test]
+    async fn t_reg_r02_mcp_storage_ungrounded_file_line_call_is_grounded_by_the_room_pipeline() {
+        let scope = conversation_room_scope();
+        let data_dir = conversation_room_data_dir();
+        let workspace =
+            crate::workspace_isolation::planned_room_workspace_dir(&data_dir, Some("room-conv"));
+        std::fs::create_dir_all(workspace.join("src")).expect("workspace");
+        std::fs::write(
+            workspace.join("src/target.rs"),
+            "pub fn a() {}\npub fn b() {}\n",
+        )
+        .expect("target");
+        let spec = crate::agy_routing::validate_action_proposal(&json!({
+            "reason": "file grounding",
+            "options": [{
+                "optionId": "opt-1",
+                "actionKind": "dismiss",
+                "label": "Hold",
+                "pros": [{
+                    "text": "Real line",
+                    "evidence": [{ "kind": "file_line", "path": "src/target.rs", "line": 2 }]
+                }],
+                "cons": [{
+                    "text": "Ghost file",
+                    "evidence": [{ "kind": "file_line", "path": "src/missing.rs", "line": 1 }]
+                }]
+            }]
+        }))
+        .expect("proposal");
+        assert!(!spec.grounded);
+        let call = RoutingCall::Room(RoomRoute {
+            action: None,
+            summary: None,
+            action_proposal: Some(spec),
+        });
+        let (_, insert) = parse_and_ground_room_response(&scope, "agy", "", Some(call)).await;
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(workspace);
+        let mut sibling = data_dir.into_os_string();
+        sibling.push("-workspaces");
+        let _ = std::fs::remove_dir_all(std::path::PathBuf::from(sibling));
+        let insert = insert.expect("insert");
+        let options: Value = serde_json::from_str(&insert.options_json).expect("options json");
+        assert_eq!(options[0]["pros"][0]["text"], "Real line");
+        assert!(options[0].get("cons").is_none_or(|c| c == &json!([])));
+        let evidence: Value =
+            serde_json::from_str(insert.evidence_json.as_deref().expect("evidence json"))
+                .expect("evidence json");
+        assert_eq!(evidence["unverified"][0]["text"], "Ghost file");
+        assert_eq!(evidence["unverified"][0]["code"], "file_not_found");
     }
 }

@@ -977,7 +977,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn t_ref_order_secret_quote_is_invalid_evidence_and_title_secret_is_masked() {
+    async fn session_secret_quote_is_invalid_evidence_and_title_secret_is_masked() {
         let (db, sid, _) = conversation_session_db();
         let blocks = build_session_genui_blocks_in(
             &quote_fence(

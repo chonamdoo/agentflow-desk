@@ -1749,6 +1749,17 @@ impl RoutingShared {
                     Ok(proposal) => proposal,
                     Err(problem) => return Ok(tool_result(&problem, true)),
                 };
+                {
+                    let decision = self.decision.lock().expect("routing decision");
+                    match &*decision {
+                        DecisionSlot::Pending => return Ok(tool_result(TURN_NOT_STARTED, true)),
+                        DecisionSlot::Closed => return Ok(tool_result(TURN_ENDED, true)),
+                        DecisionSlot::Open(open) if open.proposal.is_some() => {
+                            return Ok(tool_result(PROPOSAL_ALREADY_RECORDED, true));
+                        }
+                        DecisionSlot::Open(_) => {}
+                    }
+                }
                 let grounding_line = match &self.toolset {
                     RoutingToolset::Room(RoomRouteSpec {
                         grounding: Some(scope),
@@ -2531,7 +2542,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_propose_next_actions_grounds_file_line_evidence_against_the_room_workspace() {
+    async fn t_reg_r02_mcp_handler_grounds_file_line_evidence_against_the_room_workspace() {
         struct TempBase(std::path::PathBuf);
         impl Drop for TempBase {
             fn drop(&mut self) {
@@ -2682,6 +2693,25 @@ mod tests {
         .await;
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         let call = server.close_and_take().expect("recorded");
+        match &call {
+            RoutingCall::Room(route) => {
+                let proposal = route.action_proposal.as_ref().expect("proposal");
+                assert!(
+                    proposal.grounded,
+                    "the MCP handler must ground the proposal"
+                );
+                assert_eq!(
+                    proposal.options[0].pros[0].evidence[0]
+                        .message_id
+                        .as_deref(),
+                    Some("owner-msg-1")
+                );
+                assert!(proposal.options[0].cons.is_empty());
+                let ev = proposal.evidence.as_ref().expect("unverified evidence");
+                assert_eq!(ev.unverified[0].code.as_deref(), Some("quote_not_found"));
+            }
+            other => panic!("unexpected call: {other:?}"),
+        }
         let (_, insert) =
             crate::room_runner::parse_and_ground_room_response(&scope, "agy", "", Some(call)).await;
         let insert = insert.expect("proposal insert");

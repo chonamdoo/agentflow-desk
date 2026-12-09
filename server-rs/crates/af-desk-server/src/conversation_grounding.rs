@@ -6,11 +6,11 @@ use af_desk_db::conversation_quotes::ConversationMessage;
 
 use crate::codex_code_mode::is_class_b_disabled;
 
-pub const UNSHIP_TRIGGER: &str = "Remove conversation_grounding.rs, its export in lib.rs, the conversation_ref branch of FileLineGrounder::check in decision_grounding.rs, and the conversation scope arguments of the session, bot and room grounding call sites when quote_not_found plus conversation_ref evidence stay under 1% of decision card evidence over three months of measurements.";
+pub const UNSHIP_TRIGGER: &str = "Remove conversation_grounding.rs and its export in lib.rs, the conversation_ref branch of FileLineGrounder::check and the conversation scope arguments of the session, bot and room grounding call sites in decision_grounding.rs, session_genui.rs, session_runner.rs, bot_genui_skills.rs and room_runner.rs, the conversation_ref normalization branch, the messageId and quote allowed keys, the quote helpers and the MCP schema entries in decision_evidence.rs, and the conv: branches in triangulation.rs, when quote_not_found plus conversation_ref evidence stay under 1% of decision card evidence over three months of measurements. After removal conversation_ref must behave as with Class B off: every conversation_ref evidence item is dropped as invalid_evidence, never kept unverified.";
 
-pub const CODE_QUOTE_NOT_FOUND: &str = "quote_not_found";
-pub const CODE_INVALID_EVIDENCE: &str = "invalid_evidence";
-pub const MAX_CONVERSATION_REF_CHECKS_PER_CALL: usize = 64;
+const CODE_QUOTE_NOT_FOUND: &str = "quote_not_found";
+pub(crate) const CODE_INVALID_EVIDENCE: &str = "invalid_evidence";
+const MAX_CONVERSATION_REF_CHECKS_PER_CALL: usize = 64;
 
 #[derive(Clone)]
 enum ScopeKind {
@@ -42,8 +42,7 @@ impl ConversationScope {
             kind: ScopeKind::Bot {
                 bot_id: bot_id.to_string(),
                 conversation_id: conversation_id
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
+                    .filter(|id| !id.trim().is_empty())
                     .map(ToString::to_string),
             },
         }
@@ -118,6 +117,9 @@ impl ConversationRefVerifier {
     pub fn verify(&mut self, message_id: Option<&str>, quote: &str) -> RefVerdict {
         if self.class_b_off {
             return RefVerdict::Rejected(CODE_INVALID_EVIDENCE);
+        }
+        if quote.is_empty() {
+            return RefVerdict::Rejected(CODE_QUOTE_NOT_FOUND);
         }
         let key = (message_id.map(ToString::to_string), quote.to_string());
         if let Some(known) = self.verdicts.get(&key) {
@@ -526,5 +528,35 @@ mod tests {
             }
         );
         assert!(!UNSHIP_TRIGGER.is_empty());
+    }
+
+    #[test]
+    fn empty_or_missing_quote_is_rejected_even_with_a_matching_corpus() {
+        let db = open_db();
+        insert_session_item(&db, "u1", 1, "user_message", "owner sentence here", true);
+        let mut verifier = ConversationRefVerifier::with_class_b(
+            Some(ConversationScope::session(Arc::clone(&db), "s1")),
+            false,
+        );
+        assert_eq!(
+            verifier.verify(None, ""),
+            RefVerdict::Rejected(CODE_QUOTE_NOT_FOUND)
+        );
+        let mut grounder =
+            FileLineGrounder::new(None).with_conversation(ConversationRefVerifier::with_class_b(
+                Some(ConversationScope::session(db, "s1")),
+                false,
+            ));
+        let mut block = json!({
+            "kind": "choice_list",
+            "options": [{
+                "id": "a",
+                "title": "A",
+                "pros": [{ "text": "claim", "evidence": [{ "kind": "conversation_ref" }] }]
+            }]
+        });
+        grounder.ground_genui_block(&mut block);
+        assert!(block["options"][0].get("pros").is_none(), "{block}");
+        assert_eq!(block["unverified"][0]["code"], "quote_not_found");
     }
 }

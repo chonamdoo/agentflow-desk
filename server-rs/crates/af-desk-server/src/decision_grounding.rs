@@ -5,7 +5,9 @@ use std::sync::Arc;
 use af_desk_db::DeskDb;
 use serde_json::{Map, Value};
 
-use crate::conversation_grounding::{ConversationRefVerifier, ConversationScope, RefVerdict};
+use crate::conversation_grounding::{
+    CODE_INVALID_EVIDENCE, ConversationRefVerifier, ConversationScope, RefVerdict,
+};
 
 use crate::agy_routing::ActionProposalSpec;
 use crate::decision_evidence::{
@@ -23,7 +25,6 @@ use crate::file_line_check::{
 
 pub const CODE_FILE_NOT_FOUND: &str = "file_not_found";
 pub const CODE_LINE_OUT_OF_RANGE: &str = "line_out_of_range";
-const CODE_INVALID_EVIDENCE: &str = "invalid_evidence";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GroundingSummary {
@@ -399,7 +400,7 @@ fn write_claims(map: &mut Map<String, Value>, claims: &OptionClaims) {
 
 pub async fn ground_in_blocking<T, F>(
     root: Option<PathBuf>,
-    conversation: Option<ConversationScope>,
+    conversation: ConversationScope,
     value: &mut T,
     apply: F,
 ) -> GroundingSummary
@@ -409,10 +410,8 @@ where
 {
     let mut owned = value.clone();
     let joined = tokio::task::spawn_blocking(move || {
-        let mut grounder = FileLineGrounder::new(root.as_deref());
-        if let Some(scope) = conversation {
-            grounder = grounder.with_conversation(ConversationRefVerifier::new(scope));
-        }
+        let mut grounder = FileLineGrounder::new(root.as_deref())
+            .with_conversation(ConversationRefVerifier::new(conversation));
         let summary = apply(&mut grounder, &mut owned);
         (owned, summary)
     })
@@ -428,7 +427,7 @@ where
 
 pub async fn ground_genui_block_in(
     root: Option<PathBuf>,
-    conversation: Option<ConversationScope>,
+    conversation: ConversationScope,
     block: &mut Value,
 ) -> GroundingSummary {
     ground_in_blocking(
