@@ -273,13 +273,13 @@
 | 룸 MCP | `agy_routing.rs:1747-1756` → `RoomGroundingScope::ground` | `room_id` |
 
 - 근거가 하나도 버려지지 않아도 호스트가 채운 `messageId`·정규화한 `quote`는 저장돼야 한다. `dc3`는 `dropped_evidence == 0`이면 컨테이너를 되쓰지 않고 돌아가므로(`decision_grounding.rs:297-299`) 판정기 요약에 `filled`(채운 id 수)를 더하고 `dropped_evidence == 0 && filled == 0`일 때만 돌아가도록 바꾼다. 룸은 `ground_action_proposal`이 항상 되쓴다(`:199-234`).
-- 1:1 봇 GenUI 블록에 `conversationId`가 없으면 대화 범위가 없으므로 그 블록의 `conversation_ref`는 모두 `quote_not_found`다. 최근 대화를 추측하지 않는다. `conversationId`는 에이전트가 써서 보낸 값이지만 `bot_id`와 함께 쓰므로 같은 봇의 다른 대화까지만 닿는다(같은 소유자). 다른 봇의 대화는 `bot_id` 조건에 막힌다.
+- 1:1 봇 GenUI 블록에 `conversationId`가 없으면 대화 범위가 없으므로 그 블록의 `conversation_ref`는 모두 `quote_not_found`다. 최근 대화를 추측하지 않는다. `conversationId`는 에이전트가 써서 보낸 값이지만 `bot_id`와 함께 쓰므로 같은 봇의 다른 대화까지만 닿는다(같은 소유자). 다른 봇의 대화는 `bot_id` 조건에 막힌다. 호스트는 본문 `conversationId`의 앞뒤 공백을 잘라 쓴다(`conversation_id`를 저장 형태와 맞춘다).
 - 대화 범위를 정하지 못하거나 DB 읽기가 실패하면 검사를 건너뛰지 않고 `quote_not_found`로 처리한다(fail-closed, `dc3` §3.1과 같은 원칙).
 - 코드: 새 `code`는 `quote_not_found`(메시지가 없음·사람이 쓴 메시지가 아님·`quote`가 없음·범위 밖·확인 쌍 상한 초과·범위 정하지 못함). 형식 위반은 기존 `invalid_evidence`다.
 - 근거가 버려져 주장의 유효 근거가 0개가 되면 기존 N4로 `unverified`에 옮기고 `code`는 마지막에 버린 사유다. 추천의 근거가 모두 버려지면 N5로 추천을 제거하고 `code: "invalid_evidence"`다(`CONTRACTS.md` §26.8 6항, `dc3` §3.2).
 - **Class B 끔**: `codex_code_mode::is_class_b_disabled()`(`AFDESK_B_OFF=1` 또는 `AF_B_OFF=1`, `codex_code_mode.rs:35-44`)가 참이면 `conversation_ref` 대화 대조를 하지 않는다. 대조 없이 근거로 남기면 위조가 통과하므로(fail-open) 끔 상태에서는 모든 `conversation_ref` 근거를 `invalid_evidence`로 버린다. 환경 변수는 `af-desk-server` 쪽에서만 읽는다. 시험은 환경 변수를 바꾸지 않고 순수 함수 `is_class_b_disabled_values(afdesk, legacy)`가 만드는 값을 판정기에 주입한다. `conversation_grounding.rs`는 Class B 경계를 이 한 파일에 두고 비어 있지 않은 `UNSHIP_TRIGGER` 상수를 선언한다(`w7b1_ratchets.rs:635-657`이 Class B 도입 파일마다 선언을 요구하고 한 PR에 한 파일로 격리하도록 강제한다). 다른 파일은 이 모듈의 함수만 호출하고 환경 변수를 직접 읽지 않는다. `af-desk-db`는 읽지 않는다(`w7b1_ratchets.rs:707-716`).
 - 이 변경은 `file_line` 실재와 달리 `groundingSkipped`가 없다. 인용은 건너뛴 근거를 그대로 두면 위조가 통과하기 때문이다(`dc3` §3.2의 건너뜀 규칙을 쓰지 않는다 `[판단]`). 확인 쌍 상한 초과도 건너뛰지 않고 닫는다.
-- 교차 확인(`dc2`)과의 관계: `format_evidence_ref`(`triangulation.rs:299-320`)는 모르는 종류를 `None`으로 버려 2차 판정자에게 인용 근거만 가진 주장이 근거 없음으로 보인다. `conversation_ref`는 `conv:verified:{messageId}` 참조 문자열로만 전달한다(IO 없음). 인용문 자체는 다른 프로바이더에 보내지 않는다: 고위험 행동이면 교차 확인이 자동 실행되고(`triangulation.rs:189-232`) 소유자가 쓴 문장 원문이 다른 회사의 모델로 넘어가는 것을 막기 위해서다. 대안(인용 앞 80자 전달)은 2차 판정자가 인용 내용을 평가할 수 있지만 원문 유출 경로와 퍼지 때 `votes[].evidenceRefs` 정리가 필요해 채택하지 않는다. `evidenceCheck`는 `file_line`만 확인하므로 인용은 확인 대상이 아니다. 이 변경은 `dc4-core-ref`의 `triangulation.rs` 범위다.
+- 교차 확인(`dc2`)과의 관계: `format_evidence_ref`(`triangulation.rs:299-320`)는 모르는 종류를 `None`으로 버려 2차 판정자에게 인용 근거만 가진 주장이 근거 없음으로 보인다. `conversation_ref`는 `conv:verified:{messageId}` 참조 문자열로만 전달한다(IO 없음). 인용문 자체는 다른 프로바이더에 보내지 않는다: 고위험 행동이면 교차 확인이 자동 실행되고(`triangulation.rs:189-232`) 소유자가 쓴 문장 원문이 다른 회사의 모델로 넘어가는 것을 막기 위해서다. 대안(인용 앞 80자 전달)은 2차 판정자가 인용 내용을 평가할 수 있지만 원문 유출 경로와 퍼지 때 `votes[].evidenceRefs` 정리가 필요해 채택하지 않는다. `evidenceCheck`는 `file_line`만 확인하므로 인용은 확인 대상이 아니다. 이 변경은 `dc4-core-ref`의 `triangulation.rs` 범위다. 2차 판정자가 낸 투표 참조는 카드 전체(모든 옵션의 `impact`·`pros`·`cons` 주장과 추천 근거)에서 `format_evidence_ref`로 만든 검증된 `conv:verified:*` 집합과 앞뒤 공백을 자른 문자열이 정확히 같을 때만 `conv:`를 유지한다. 그 밖의 참조는 ASCII가 아닌 문자와 ASCII 제어 문자를 모두 지우고 소문자로 바꾼 값이 `conv:`를 포함하거나, 앞뒤 공백을 자른 값이 표시 라벨 `대화 인용`·`삭제된 인용`과 같으면 버린다.
 
 ### 4.5 표시 (클라이언트)
 
@@ -468,7 +468,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 | `T-ref-origin` | `dc4-db` | §4.3.1 표의 12개 호출자별로 항목의 `input.origin`을 단언: 1~5는 `owner`(5는 `WakeProvenance::User`일 때만, 다른 출처는 표시 없음), 6~12는 표시 없음. 픽스처 `session_pm_delivered_message_excluded`는 7(PM `deliver_message`)이 만든 항목이 말뭉치에서 빠짐을 보인다 | 표시가 표와 일치. `TurnOrigin` 인자가 필수라 호출자를 빠뜨리면 컴파일 실패 |
 | `T-ref-purge` | `dc4-db` | 룸·봇 대화 퍼지 시작 뒤 해당 범위 카드·GenUI 블록의 `quote`와 `triangulation.votes[].evidenceRefs`의 `conv:` 항목. `enqueue_history_purge`와 `enqueue_bot_conversation_purge` 양쪽 | 원문 0건, 묘비 `[삭제된 인용]`(`note` 없음)·`conv:purged`, 다른 범위는 불변 |
 | `T-ref-purge-race` | `dc4-db` | 퍼지를 큐에 넣은 뒤(메시지는 아직 남은 상태) 그 범위에 대조 → `quote_not_found`. 1:1 봇 `POST`·갱신으로 블록이 저장되면 같은 트랜잭션에서 묘비 처리됨(룸 카드는 완료 시 재적용). `run_history_purge_batch` 완료 때 묘비 재적용 | 순서와 무관하게 원문 0건 |
-| `T-ref-triangulation` | `dc4-core-ref` | `format_evidence_ref`가 `conversation_ref`를 `conv:verified:{messageId}`로만 변환 | 2차 판정 입력에 인용문이 없고 근거가 있음은 보임 |
+| `T-ref-triangulation` | `dc4-core-ref` | `format_evidence_ref`가 `conversation_ref`를 `conv:verified:{messageId}`로만 변환. 비제안자 투표의 `conv:` 참조는 카드 전체의 검증된 `conv:verified:*` 집합과 정확히 같지 않으면 버리고, `conv:` 위장(보이지 않는 문자·소프트 하이픈·변형 선택자 삽입, 대소문자)과 표시 라벨 `대화 인용`·`삭제된 인용`도 버림 | 2차 판정 입력에 인용문이 없고 근거가 있음은 보이며, 위조·가짜 `conv:` 투표 참조는 남지 않음 |
 | `T-ref-chip-gpui` | `dc4-gpui` | `01`의 `expected.chips`와 `03`(저장 규칙·묘비·접미사 표), 새 안내 문구 | 라벨 `대화`, 주 줄 `“…”`(스칼라 80개 초과는 앞 79개 + `…`), `[삭제된 인용]` 저장본이 칩으로 표시됨, 빈 `quote`는 무효, `(대화에 없음)`·`(근거 형식 오류)` |
 | `T-ref-nonhost-gpui` | `dc4-gpui` | 봇·룸 대화의 직접 파싱 블록에 `conversation_ref`를 넣음 | 근거로 표시되지 않고 `[미확인]`, 안내 문구는 기존 "호스트는 형식만 확인", 호스트 저장 블록은 새 문구 |
 | `T-ref-protocol` | `dc4-gpui` | `desk-protocol`: `Stored`는 종류와 정리한 `quote`가 비어 있지 않으면 허용(`03`의 24건), `AgentInput`은 `conversation_ref`를 버림 | `02`는 서버 전용이라 쓰지 않는다. `03` 케이스 전부 일치 |
@@ -551,7 +551,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 - 4개 클라이언트가 보내는 한글 입력의 유니코드 정규화 형태(§4.3). 불일치는 `quote_not_found`로 닫힌다.
 - 세션 소유자 항목 읽기·직전 항목 읽기·`MAX(position)`·퍼지 묘비 쿼리의 계획은 `dc4-db`가 `EXPLAIN QUERY PLAN` 시험으로 고정했다(인덱스 사용, 전체 스캔·임시 정렬 없음). 실제 소요 시간은 측정하지 않았다 `[미확인]`.
 - 확인 쌍 64개 × 1 MiB 최악 입력의 소요 시간(§4.3). `T-ref-limits`가 통과만 확인한다.
-- 룸 MCP 경로의 `ActionProposalSpec.evidence_summary`가 판정 요약을 제안과 함께 `room_runner.rs`의 카드 저장까지 나르는지(§5.3). 구현 시 필드 배선을 확인한다.
+- 해소(`dc4-core-ref`): `ActionProposalSpec.evidence_summary`는 MCP 도구 응답 요약 줄에만 쓰이고 카드 저장(`proposal_spec_to_db_insert`)에는 실리지 않으며, 정규화가 옮긴 `unverified`와 판정 결과는 `spec.evidence`와 옵션 주장으로 저장에 전달되므로 카드 저장에는 추가 배선이 필요 없다. §5.3의 지표 요약 전달 배선은 `dc4-core-metrics`가 맡고 여기서는 확인하지 않았다.
 - 룸 태그 경로 안내와 세션 PM·오케스트레이터 안내가 녹화의 `instructions`/`prompt` 중 어디에 실리는지(§6.3). `dc4-guidance`가 실측한다.
 - 읽기 API가 클라이언트 표시 가림 규칙(`snapshot.capabilities`)의 대상인지(§5.5). 화면이 없어 아닐 것으로 본다.
 

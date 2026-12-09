@@ -316,6 +316,10 @@ pub fn format_evidence_ref(item: &EvidenceItem) -> Option<String> {
             let u = item.url.as_deref()?.trim();
             (!u.is_empty()).then(|| format!("link:{u}"))
         }
+        "conversation_ref" => {
+            let id = item.message_id.as_deref()?.trim();
+            (!id.is_empty()).then(|| format!("{CONV_VERIFIED_PREFIX}{id}"))
+        }
         _ => None,
     }
 }
@@ -453,6 +457,33 @@ pub fn run_evidence_check(
     TriangulationEvidenceCheck { verified, failed }
 }
 
+const CONV_REF_MARKER: &str = "conv:";
+const CONV_VERIFIED_PREFIX: &str = "conv:verified:";
+const CONV_DISPLAY_LABELS: [&str; 2] = ["대화 인용", "삭제된 인용"];
+
+fn without_unverified_conv_refs(
+    raw_refs: &[String],
+    allowed_conv: &HashSet<String>,
+) -> Vec<String> {
+    raw_refs
+        .iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if allowed_conv.contains(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            let ascii_projection: String = raw
+                .chars()
+                .filter(|ch| ch.is_ascii() && !ch.is_ascii_control())
+                .map(|ch| ch.to_ascii_lowercase())
+                .collect();
+            let forged = ascii_projection.contains(CONV_REF_MARKER)
+                || CONV_DISPLAY_LABELS.contains(&trimmed);
+            (!forged).then(|| raw.clone())
+        })
+        .collect()
+}
+
 fn sanitize_vote_refs(raw_refs: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     raw_refs
@@ -513,6 +544,16 @@ pub async fn run_triangulation(
         reason: rec_reason,
         evidence_refs: sanitize_vote_refs(&p_refs),
     };
+    let allowed_conv: HashSet<String> = card
+        .options
+        .iter()
+        .flat_map(|o| [&o.claims.impact, &o.claims.pros, &o.claims.cons])
+        .flatten()
+        .flat_map(|c| &c.evidence)
+        .chain(&rec.evidence)
+        .filter_map(format_evidence_ref)
+        .filter(|r| r.starts_with(CONV_VERIFIED_PREFIX))
+        .collect();
     let (mut votes, mut extra_refs) = (vec![proposer_vote.clone()], Vec::new());
     let outcome = match runner.request_vote(checker, &sanitized).await {
         Ok(raw) => {
@@ -521,7 +562,10 @@ pub async fn run_triangulation(
             let reason = bounded_trimmed_text(&clean, MAX_RECOMMENDATION_REASON_CHARS);
             if sanitized.allowed_option_ids.iter().any(|id| id == opt_id) && !reason.is_empty() {
                 let agrees = opt_id == proposer_vote.option_id;
-                let refs = sanitize_vote_refs(&raw.evidence_refs);
+                let refs = sanitize_vote_refs(&without_unverified_conv_refs(
+                    &raw.evidence_refs,
+                    &allowed_conv,
+                ));
                 extra_refs = refs.clone();
                 votes.push(TriangulationVote {
                     source: source.clone(),
@@ -1070,5 +1114,109 @@ mod tests {
                 "independence `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn conversation_ref_becomes_verified_id_ref_without_quote_text() {
+        let with_id = EvidenceItem {
+            kind: "conversation_ref".into(),
+            quote: Some("무중단으로 해 주세요".into()),
+            message_id: Some(" u2 ".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_evidence_ref(&with_id).as_deref(),
+            Some("conv:verified:u2")
+        );
+        let without_id = EvidenceItem {
+            message_id: None,
+            ..with_id
+        };
+        assert_eq!(format_evidence_ref(&without_id), None);
+    }
+
+    #[tokio::test]
+    async fn second_vote_conv_refs_are_limited_to_the_proposer_verified_set() {
+        let u = subs(&[("a1", "claude", 1), ("a2", "codex", 2)]);
+        let mut card = sample_card(true);
+        card.evidence
+            .recommendation
+            .as_mut()
+            .expect("rec")
+            .evidence
+            .push(EvidenceItem {
+                kind: "conversation_ref".into(),
+                quote: Some("무중단으로 해 주세요".into()),
+                message_id: Some("u2".into()),
+                ..Default::default()
+            });
+        let w = [win("codex", Some(30.0), false)];
+        let p = plan(&u, HI, &w, (true, false, false));
+        let runner = Fake::ok(
+            "opt-1",
+            "Matches",
+            &[
+                "conv:verified:u2",
+                "conv:verified:forged",
+                "\u{200b}conv:verified:u2",
+                "co\u{200b}nv:purged",
+                " conv:anything",
+                "file:src/ok.rs:2",
+            ],
+        );
+        let tri = run_triangulation(&card, &p, &runner).await.expect("tri");
+        let proposer = &tri.votes[0];
+        assert!(
+            proposer
+                .evidence_refs
+                .contains(&"conv:verified:u2".to_string())
+        );
+        assert_eq!(
+            tri.votes[1].evidence_refs,
+            vec![
+                "conv:verified:u2".to_string(),
+                "file:src/ok.rs:2".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn second_vote_may_cite_a_verified_ref_of_an_option_claim_and_not_forgeries() {
+        let u = subs(&[("a1", "claude", 1), ("a2", "codex", 2)]);
+        let mut card = sample_card(true);
+        card.options[1].claims.pros.push(EvidenceClaim {
+            text: "Owner asked for it".into(),
+            evidence: vec![EvidenceItem {
+                kind: "conversation_ref".into(),
+                quote: Some("무중단으로 해 주세요".into()),
+                message_id: Some("u7".into()),
+                ..Default::default()
+            }],
+        });
+        let w = [win("codex", Some(30.0), false)];
+        let p = plan(&u, HI, &w, (true, false, false));
+        let runner = Fake::ok(
+            "opt-2",
+            "Other option fits the owner",
+            &[
+                "conv:verified:u7",
+                "\u{2061}conv:verified:x",
+                "co\u{AD}nv:verified:x",
+                "\u{FE0F}conv:purged",
+                "CONV:verified:x",
+                "대화 인용",
+                " 삭제된 인용 ",
+                "file:src/ok.rs:2",
+            ],
+        );
+        let tri = run_triangulation(&card, &p, &runner).await.expect("tri");
+        assert_eq!(tri.outcome, "split");
+        assert_eq!(
+            tri.votes[1].evidence_refs,
+            vec![
+                "conv:verified:u7".to_string(),
+                "file:src/ok.rs:2".to_string()
+            ]
+        );
     }
 }

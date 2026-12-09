@@ -1,6 +1,9 @@
 use std::collections::HashSet;
 
-use af_redact::{is_bidi_or_invisible_control, strip_untrusted_control_and_bidi_chars};
+use af_redact::{
+    SecretVerdict, inspect_chat_markdown_for_persistence, is_bidi_or_invisible_control,
+    strip_untrusted_control_and_bidi_chars,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -45,10 +48,24 @@ pub const ROOM_RESPONSE_DECISION_EVIDENCE_SENTENCE: &str =
 
 const FORBIDDEN_TITLE_PHRASES: [&str; 2] = ["agentflow 검증 요약", "actiondescriptor"];
 const ALLOWED_CLAIM_KEYS: [&str; 2] = ["text", "evidence"];
-const ALLOWED_EVIDENCE_KEYS: [&str; 11] = [
-    "kind", "path", "line", "lineEnd", "command", "output", "metric", "value", "url", "title",
+const ALLOWED_EVIDENCE_KEYS: [&str; 13] = [
+    "kind",
+    "path",
+    "line",
+    "lineEnd",
+    "command",
+    "output",
+    "metric",
+    "value",
+    "url",
+    "title",
     "note",
+    "messageId",
+    "quote",
 ];
+const MIN_CONVERSATION_QUOTE_CHARS: usize = 6;
+const MAX_CONVERSATION_QUOTE_CHARS: usize = 200;
+const MAX_CONVERSATION_MESSAGE_ID_CHARS: usize = 64;
 const ALLOWED_RECOMMENDATION_KEYS: [&str; 3] = ["optionId", "reason", "evidence"];
 const ALLOWED_UNVERIFIED_KEYS: [&str; 3] = ["text", "optionId", "field"];
 const ALLOWED_UNVERIFIED_FIELDS: [&str; 4] = ["impact", "pros", "cons", "recommendation"];
@@ -92,6 +109,10 @@ pub struct EvidenceItem {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,8 +305,8 @@ pub fn evidence_item_schema() -> Value {
         "properties": {
             "kind": {
                 "type": "string",
-                "enum": ["file_line", "command_output", "measured_value", "link"],
-                "description": "file_line needs path+line; command_output needs command+output; measured_value needs metric+value; link needs url.",
+                "enum": ["file_line", "command_output", "measured_value", "link", "conversation_ref"],
+                "description": "file_line needs path+line; command_output needs command+output; measured_value needs metric+value; link needs url; conversation_ref needs quote (a sentence the owner wrote in this conversation).",
             },
             "path": {
                 "type": "string",
@@ -338,6 +359,17 @@ pub fn evidence_item_schema() -> Value {
                 "type": "string",
                 "maxLength": MAX_EVIDENCE_NOTE_CHARS,
                 "description": "Optional short note.",
+            },
+            "messageId": {
+                "type": "string",
+                "maxLength": MAX_CONVERSATION_MESSAGE_ID_CHARS,
+                "description": "conversation_ref: optional. Use only an id you saw in the conversation record; omit it when unsure, the host fills it.",
+            },
+            "quote": {
+                "type": "string",
+                "minLength": MIN_CONVERSATION_QUOTE_CHARS,
+                "maxLength": MAX_CONVERSATION_QUOTE_CHARS,
+                "description": "conversation_ref: exact sentence the owner wrote, 6 to 200 characters.",
             },
         },
         "required": ["kind"],
@@ -425,6 +457,52 @@ fn contains_forbidden_title_phrase(text: &str) -> bool {
 fn has_disallowed_control_or_hidden_char(raw: &str) -> bool {
     raw.chars()
         .any(|ch| ch.is_control() || is_bidi_or_invisible_control(ch))
+}
+
+pub(crate) fn normalize_conversation_quote(raw: &str) -> Result<String, &'static str> {
+    let folded = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if has_disallowed_control_or_hidden_char(&folded) {
+        return Err("control_or_invisible");
+    }
+    if folded.contains("[REDACTED") {
+        return Err("redaction_marker");
+    }
+    if inspect_chat_markdown_for_persistence(&folded) != SecretVerdict::Clean {
+        return Err("secret");
+    }
+    match folded.chars().count() {
+        n if n < MIN_CONVERSATION_QUOTE_CHARS => Err("too_short"),
+        n if n > MAX_CONVERSATION_QUOTE_CHARS => Err("too_long"),
+        _ => Ok(folded),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MessageIdState {
+    Absent,
+    Valid(String),
+    Invalid,
+}
+
+pub(crate) fn normalize_conversation_message_id(raw: &str) -> MessageIdState {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return MessageIdState::Absent;
+    }
+    if trimmed.chars().count() > MAX_CONVERSATION_MESSAGE_ID_CHARS
+        || has_disallowed_control_or_hidden_char(trimmed)
+    {
+        return MessageIdState::Invalid;
+    }
+    MessageIdState::Valid(trimmed.to_string())
+}
+
+pub(crate) fn clean_stored_conversation_quote(raw: &str) -> String {
+    let kept: String = raw
+        .chars()
+        .filter(|&ch| !ch.is_control() && !is_bidi_or_invisible_control(ch))
+        .collect();
+    kept.trim().to_string()
 }
 
 fn clean_evidence_text(
@@ -632,6 +710,29 @@ fn validate_evidence_item_raw(
                 ..Default::default()
             }))
         }
+        "conversation_ref" => {
+            let Ok(Some(quote_str)) = parse_optional_str_e_tier(map, "quote") else {
+                return Ok(None);
+            };
+            let Ok(raw_id) = parse_optional_str_e_tier(map, "messageId") else {
+                return Ok(None);
+            };
+            let Ok(quote) = normalize_conversation_quote(quote_str) else {
+                return Ok(None);
+            };
+            let message_id = match raw_id.map(normalize_conversation_message_id) {
+                None | Some(MessageIdState::Absent) => None,
+                Some(MessageIdState::Valid(id)) => Some(id),
+                Some(MessageIdState::Invalid) => return Ok(None),
+            };
+            Ok(Some(EvidenceItem {
+                kind: "conversation_ref".to_string(),
+                quote: Some(quote),
+                message_id,
+                note,
+                ..Default::default()
+            }))
+        }
         _ => Ok(None),
     }
 }
@@ -684,6 +785,10 @@ pub fn is_valid_stored_evidence_item(item: &EvidenceItem) -> bool {
             .url
             .as_deref()
             .is_some_and(|u| validate_readonly_web_url(u).is_ok()),
+        "conversation_ref" => item
+            .quote
+            .as_deref()
+            .is_some_and(|q| !clean_stored_conversation_quote(q).is_empty()),
         _ => true,
     }
 }
@@ -2594,5 +2699,105 @@ mod tests {
             "opt-a"
         );
         assert!(empty_opts_items["payload"].get("unverified").is_none());
+    }
+
+    fn conversation_ref_fixture(name: &str) -> Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../design/fixtures/decision-cards/conversation-ref")
+            .join(name);
+        serde_json::from_str(&std::fs::read_to_string(path).expect("read")).expect("parse")
+    }
+
+    #[test]
+    fn t_ref_norm_matches_shared_quote_and_message_id_fixture() {
+        let fixture = conversation_ref_fixture("02-quote-normalization.json");
+        let cases = fixture["cases"].as_array().expect("cases");
+        assert_eq!(cases.len(), 23);
+        for case in cases {
+            let id = case["id"].as_str().expect("id");
+            let expected = &case["expected"];
+            let actual = normalize_conversation_quote(case["input"].as_str().expect("input"));
+            match expected["invalidReason"].as_str() {
+                None => assert_eq!(
+                    actual.as_deref(),
+                    Ok(expected["normalized"].as_str().expect("normalized")),
+                    "{id}"
+                ),
+                Some(reason) => assert_eq!(actual, Err(reason), "{id}"),
+            }
+        }
+        let id_cases = fixture["messageIdCases"].as_array().expect("id cases");
+        assert_eq!(id_cases.len(), 8);
+        for case in id_cases {
+            let id = case["id"].as_str().expect("id");
+            let state =
+                match normalize_conversation_message_id(case["input"].as_str().expect("input")) {
+                    MessageIdState::Absent => "absent",
+                    MessageIdState::Valid(_) => "valid",
+                    MessageIdState::Invalid => "invalid",
+                };
+            assert_eq!(state, case["expected"]["state"], "{id}");
+        }
+        assert_eq!(
+            normalize_conversation_message_id(" u1 "),
+            MessageIdState::Valid("u1".to_string())
+        );
+    }
+
+    #[test]
+    fn conversation_ref_input_is_normalized_and_unused_fields_are_dropped() {
+        let item = validate_evidence_item_raw(
+            &json!({
+                "kind": "conversation_ref",
+                "quote": "  월 5만원을\r\n  넘으면 안 돼요 ",
+                "messageId": " m1 ",
+                "path": "src/a.rs",
+                "note": "소유자 제약"
+            }),
+            "ev",
+            &|text: &str| text.to_string(),
+        )
+        .expect("valid")
+        .expect("kept");
+        assert_eq!(
+            serde_json::to_value(&item).expect("json"),
+            json!({
+                "kind": "conversation_ref",
+                "quote": "월 5만원을 넘으면 안 돼요",
+                "messageId": "m1",
+                "note": "소유자 제약"
+            })
+        );
+        for bad in [
+            json!({ "kind": "conversation_ref" }),
+            json!({ "kind": "conversation_ref", "quote": 7 }),
+            json!({ "kind": "conversation_ref", "quote": "short" }),
+            json!({ "kind": "conversation_ref", "quote": "충분히 긴 인용 문장", "messageId": 5 }),
+            json!({ "kind": "conversation_ref", "quote": "충분히 긴 인용 문장", "messageId": "a\u{200b}b" }),
+        ] {
+            assert!(
+                validate_evidence_item_raw(&bad, "ev", &|text: &str| text.to_string())
+                    .expect("e-tier")
+                    .is_none(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn t_ref_stored_core_matches_shared_stored_rule_cases() {
+        let fixture = conversation_ref_fixture("03-stored-evidence-chips.json");
+        let cases = fixture["cases"].as_array().expect("cases");
+        assert_eq!(cases.len(), 24);
+        for case in cases {
+            let id = case["id"].as_str().expect("id");
+            let item: EvidenceItem =
+                serde_json::from_value(case["evidence"].clone()).expect("evidence item");
+            assert_eq!(
+                is_valid_stored_evidence_item(&item),
+                case["expected"]["valid"].as_bool().expect("valid"),
+                "{id}"
+            );
+        }
     }
 }

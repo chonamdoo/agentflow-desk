@@ -338,3 +338,249 @@ async fn t8_room_action_proposal_tag_is_grounded_before_card_is_stored() {
         .expect("options json");
     assert_grounded(&evidence["unverified"], &options[0]["impact"]);
 }
+
+fn conversation_block(quote: &str, forged: &str) -> Value {
+    json!({
+        "kind": "choice_list",
+        "title": "Pick",
+        "content": {
+            "options": [
+                {
+                    "id": "a",
+                    "title": "Option A",
+                    "pros": [{ "text": "owner said so", "evidence": [{ "kind": "conversation_ref", "quote": quote }] }],
+                    "cons": [{ "text": "forged owner words", "evidence": [{ "kind": "conversation_ref", "quote": forged }] }]
+                },
+                { "id": "b", "title": "Option B" }
+            ]
+        }
+    })
+}
+
+fn assert_conversation_grounded(content: &Value, message_id: &str) {
+    let ev = &content["options"][0]["pros"][0]["evidence"][0];
+    assert_eq!(ev["kind"], "conversation_ref", "{content}");
+    assert_eq!(ev["messageId"], message_id, "{content}");
+    assert!(content["options"][0].get("cons").is_none(), "{content}");
+    let list = content["unverified"].as_array().expect("unverified list");
+    assert_eq!(list.len(), 1, "{content}");
+    assert_eq!(list[0]["text"], "forged owner words");
+    assert_eq!(list[0]["code"], "quote_not_found");
+}
+
+#[tokio::test]
+async fn t_ref_wiring_bot_genui_http_resolves_conversation_scope_and_fails_closed_without_it() {
+    let fx = Fx::start(&[]).await;
+    fx.create_project_bound_bot("bot-ref-http", "slug-ref-http")
+        .await;
+    let db = af_desk_db::DeskDb::open(
+        &fx.root.join("data").join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at)
+             VALUES ('conv-ref', 'bot-ref-http', 'Ref', 1, 1)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, created_at)
+             VALUES ('bm-ref-1', 'conv-ref', 'bot-ref-http', 1, 'user', '이번 분기 예산은 월 5만원을 넘으면 안 돼요', 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed conversation");
+
+    for conversation_id in ["conv-ref", "  conv-ref  "] {
+        let mut block = conversation_block(
+            "월 5만원을 넘으면 안 돼요",
+            "월 50만원까지 써도 돼요 라고 했습니다",
+        );
+        block["conversationId"] = json!(conversation_id);
+        let (st, created) = fx
+            .request(Method::POST, "/api/bots/slug-ref-http/genui", block)
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        assert_conversation_grounded(&created["content"], "bm-ref-1");
+    }
+
+    let only_real = json!({
+        "kind": "choice_list",
+        "title": "Pick",
+        "conversationId": "conv-ref",
+        "content": { "options": [{
+            "id": "a",
+            "title": "Option A",
+            "pros": [{ "text": "owner said so", "evidence": [{ "kind": "conversation_ref", "quote": "월 5만원을 넘으면 안 돼요" }] }]
+        }] }
+    });
+    let (st, created) = fx
+        .request(Method::POST, "/api/bots/slug-ref-http/genui", only_real)
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    assert_eq!(
+        created["content"]["options"][0]["pros"][0]["evidence"][0]["messageId"],
+        "bm-ref-1"
+    );
+    assert!(created["content"].get("unverified").is_none(), "{created}");
+
+    let unscoped = conversation_block(
+        "월 5만원을 넘으면 안 돼요",
+        "월 50만원까지 써도 돼요 라고 했습니다",
+    );
+    let (st, created) = fx
+        .request(Method::POST, "/api/bots/slug-ref-http/genui", unscoped)
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    assert!(
+        created["content"]["options"][0].get("pros").is_none(),
+        "{created}"
+    );
+    assert_eq!(
+        created["content"]["unverified"][0]["code"],
+        "quote_not_found"
+    );
+}
+
+#[tokio::test]
+async fn t_ref_wiring_session_turn_fills_message_id_from_the_owner_message() {
+    let reply = format!(
+        "고르세요\n```a2ui\n{}\n```",
+        conversation_block(
+            "월 5만원을 넘으면 안 돼요",
+            "월 50만원까지 써도 돼요 라고 했습니다"
+        )
+    );
+    let fx = Fx::start(&codex_reply_lines(&reply)).await;
+    let project_id = fx
+        .create_project_bound_bot("bot-ref-sess", "ref-sess")
+        .await;
+    let (st, sess) = fx
+        .request(
+            Method::POST,
+            "/api/sessions",
+            json!({
+                "projectId": project_id,
+                "provider": "codex",
+                "cwd": fx.repo,
+                "input": { "text": "@ref-sess 이번 분기 예산은 월 5만원을 넘으면 안 돼요 선택지를 만들어 줘" }
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess}");
+    let sid = sess["sessionId"].as_str().expect("sid").to_string();
+    let deadline = Instant::now() + WAIT;
+    let snap = loop {
+        let (st, snap) = fx
+            .request(
+                Method::GET,
+                &format!("/api/sessions/{sid}/snapshot"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{snap}");
+        let settled = snap["turns"].as_array().is_some_and(|turns| {
+            !turns.is_empty()
+                && turns
+                    .iter()
+                    .all(|t| matches!(t["status"].as_str(), Some("completed" | "failed")))
+        });
+        if settled {
+            break snap;
+        }
+        assert!(Instant::now() < deadline, "session did not settle: {snap}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+    let items = snap["items"].as_array().expect("items");
+    let user_id = items
+        .iter()
+        .map(|i| &i["item"])
+        .find(|i| i["kind"] == "user_message")
+        .and_then(|i| i["id"].as_str())
+        .expect("user item id")
+        .to_string();
+    let entry = items
+        .iter()
+        .map(|i| &i["item"])
+        .find(|i| i["kind"] == "assistant_message")
+        .map(|i| &i["genuiBlocks"][0])
+        .unwrap_or_else(|| panic!("no assistant item: {snap}"));
+    assert_conversation_grounded(&entry["block"]["content"], &user_id);
+}
+
+#[tokio::test]
+async fn t_ref_wiring_room_tag_card_stores_filled_message_id_and_host_moved_forgery() {
+    let fx = Fx::start(&[]).await;
+    let project_id = fx
+        .create_project_bound_bot("bot-ref-room", "ref-room")
+        .await;
+    let proposal = json!({
+        "reason": "고르세요",
+        "options": [{
+            "optionId": "a",
+            "actionKind": "dismiss",
+            "label": "Option A",
+            "params": { "projectId": project_id },
+            "pros": [{ "text": "owner said so", "evidence": [{ "kind": "conversation_ref", "quote": "모바일 먼저 출시합니다" }] }],
+            "cons": [{ "text": "forged owner words", "evidence": [{ "kind": "conversation_ref", "quote": "웹은 다음 분기에 출시합니다" }] }]
+        }]
+    });
+    let reply = format!("제안합니다\n<action_proposal>{proposal}</action_proposal>");
+    fx.set_provider_lines(&codex_reply_lines(&reply));
+    let (st, created) = fx
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-ref",
+                "name": "Ref",
+                "mode": "coordinator",
+                "coordinatorBotId": "bot-ref-room",
+                "members": ["bot-ref-room"],
+                "autoRun": false
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let (st, sent) = fx
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-ref/messages",
+            json!({ "content": "모바일 먼저 출시합니다 선택지를 제안해 줘", "replyTarget": { "mode": "bot", "botId": "bot-ref-room" } }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let message_id = sent["message"]["messageId"]
+        .as_str()
+        .expect("message id")
+        .to_string();
+    let deadline = Instant::now() + WAIT;
+    let room = loop {
+        let (st, room) = fx
+            .request(Method::GET, "/api/bots/rooms/room-ref", Value::Null)
+            .await;
+        assert_eq!(st, StatusCode::OK, "{room}");
+        if room["state"] == "COMPLETED"
+            && room["ownerCards"]
+                .as_array()
+                .is_some_and(|cards| !cards.is_empty())
+        {
+            break room;
+        }
+        assert!(Instant::now() < deadline, "room did not complete: {room}");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    };
+    let card = &room["ownerCards"][0];
+    let evidence: Value =
+        serde_json::from_str(card["evidenceJson"].as_str().expect("evidenceJson"))
+            .expect("evidence json");
+    let options: Value = serde_json::from_str(card["optionsJson"].as_str().expect("optionsJson"))
+        .expect("options json");
+    assert_eq!(
+        options[0]["pros"][0]["evidence"][0]["messageId"],
+        message_id.as_str()
+    );
+    assert_eq!(evidence["unverified"][0]["code"], "quote_not_found");
+}

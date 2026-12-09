@@ -392,7 +392,7 @@ enum RoomControlAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedRoomResponse {
+pub(crate) struct ParsedRoomResponse {
     content: String,
     handoff_summary: Option<String>,
     handoff_to: Option<String>,
@@ -3680,11 +3680,13 @@ async fn execute_room_chain(
                 routing_call,
                 tokens_used,
             }) => {
-                let parsed = redact_parsed_room_response(parse_room_response_for_provider(
+                let (parsed, action_proposal) = parse_and_ground_room_response(
+                    &room_grounding_scope(runtime, &req.room_id),
                     &provider,
                     &raw_text,
                     routing_call,
-                ));
+                )
+                .await;
                 let safe_content = parsed.content.clone();
                 let safe_summary = parsed.handoff_summary.clone();
                 let brief_text = parsed
@@ -3693,15 +3695,6 @@ async fn execute_room_chain(
                     .or(safe_summary.as_deref())
                     .unwrap_or(&safe_content)
                     .to_string();
-                let grounded_proposal = ground_room_action_proposal(
-                    runtime,
-                    &req.room_id,
-                    parsed.action_proposal.clone(),
-                )
-                .await;
-                let action_proposal = grounded_proposal
-                    .as_ref()
-                    .and_then(proposal_spec_to_db_insert);
 
                 let transition_members = sequential_targets.as_deref().unwrap_or(&active_members);
                 let next = decide_next_transition(&TransitionContext {
@@ -4154,16 +4147,23 @@ fn room_grounding_scope(
     )
 }
 
-async fn ground_room_action_proposal(
-    runtime: &RoomRunnerRuntime,
-    room_id: &str,
-    proposal: Option<ActionProposalSpec>,
-) -> Option<ActionProposalSpec> {
-    let mut spec = proposal?;
-    room_grounding_scope(runtime, room_id)
-        .ground(&mut spec)
-        .await;
-    Some(spec)
+pub(crate) async fn parse_and_ground_room_response(
+    scope: &crate::decision_grounding::RoomGroundingScope,
+    provider: &str,
+    raw_text: &str,
+    routing_call: Option<RoutingCall>,
+) -> (ParsedRoomResponse, Option<RoomActionProposalInsert>) {
+    let parsed = redact_parsed_room_response(parse_room_response_for_provider(
+        provider,
+        raw_text,
+        routing_call,
+    ));
+    let mut proposal = parsed.action_proposal.clone();
+    if let Some(spec) = proposal.as_mut() {
+        scope.ground(spec).await;
+    }
+    let insert = proposal.as_ref().and_then(proposal_spec_to_db_insert);
+    (parsed, insert)
 }
 
 fn proposal_spec_to_db_insert(spec: &ActionProposalSpec) -> Option<RoomActionProposalInsert> {
@@ -6479,5 +6479,150 @@ mod tests {
         assert!(!blocked);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn conversation_room_data_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("af-room-conv-{}", std::process::id()))
+    }
+
+    fn conversation_room_scope() -> crate::decision_grounding::RoomGroundingScope {
+        let db = Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("db"),
+        );
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": "room-conv",
+            "name": "room-conv",
+            "mode": "coordinator",
+            "memberBotIds": ["bot-a"],
+            "starterPrompt": "go"
+        }))
+        .expect("room");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO p4_room_messages
+                    (msg_id, room_id, chain_id, origin_class, author_ref, taint, body_ref, body_text, body_sha256, envelope_xml, created_at, seq_order)
+                 VALUES ('owner-msg-1', 'room-conv', NULL, 'owner', 'a', 0, 'ref', '모바일 먼저 출시합니다', 'sha', NULL, 1, 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("owner message");
+        crate::decision_grounding::RoomGroundingScope::new(
+            db,
+            conversation_room_data_dir(),
+            "room-conv".to_string(),
+        )
+    }
+
+    fn conversation_proposal_args() -> Value {
+        json!({
+            "reason": "conversation grounding",
+            "options": [{
+                "optionId": "opt-1",
+                "actionKind": "dismiss",
+                "label": "Hold",
+                "pros": [{
+                    "text": "Owner said mobile first",
+                    "evidence": [{ "kind": "conversation_ref", "quote": "모바일 먼저 출시" }]
+                }],
+                "cons": [{
+                    "text": "Forged owner statement",
+                    "evidence": [{ "kind": "conversation_ref", "quote": "웹은 다음 분기에 출시합니다" }]
+                }]
+            }]
+        })
+    }
+
+    fn assert_conversation_insert(insert: &RoomActionProposalInsert) {
+        let options: Value = serde_json::from_str(&insert.options_json).expect("options json");
+        let filled = &options[0]["pros"][0]["evidence"][0];
+        assert_eq!(filled["messageId"], "owner-msg-1");
+        assert_eq!(filled["quote"], "모바일 먼저 출시");
+        assert!(options[0].get("cons").is_none_or(|c| c == &json!([])));
+        let evidence: Value =
+            serde_json::from_str(insert.evidence_json.as_deref().expect("evidence json"))
+                .expect("evidence json");
+        assert_eq!(evidence["unverified"][0]["code"], "quote_not_found");
+    }
+
+    #[tokio::test]
+    async fn t_reg_r02_mcp_storage_ungrounded_conversation_ref_call_is_grounded_by_the_room_pipeline()
+     {
+        let scope = conversation_room_scope();
+        let spec = crate::agy_routing::validate_action_proposal(&conversation_proposal_args())
+            .expect("proposal");
+        assert!(!spec.grounded);
+        let call = RoutingCall::Room(RoomRoute {
+            action: None,
+            summary: None,
+            action_proposal: Some(spec),
+        });
+        let (_, insert) = parse_and_ground_room_response(&scope, "agy", "", Some(call)).await;
+        assert_conversation_insert(&insert.expect("insert"));
+    }
+
+    #[tokio::test]
+    async fn t_ref_wiring_room_tag_path_grounds_conversation_refs_before_storage() {
+        let scope = conversation_room_scope();
+        let raw = format!(
+            "본문 <action_proposal>{}</action_proposal>",
+            conversation_proposal_args()
+        );
+        let (parsed, insert) = parse_and_ground_room_response(&scope, "claude", &raw, None).await;
+        assert_eq!(parsed.content, "본문");
+        assert_conversation_insert(&insert.expect("insert"));
+    }
+
+    #[tokio::test]
+    async fn t_reg_r02_mcp_storage_ungrounded_file_line_call_is_grounded_by_the_room_pipeline() {
+        let scope = conversation_room_scope();
+        let data_dir = conversation_room_data_dir();
+        let workspace =
+            crate::workspace_isolation::planned_room_workspace_dir(&data_dir, Some("room-conv"));
+        std::fs::create_dir_all(workspace.join("src")).expect("workspace");
+        std::fs::write(
+            workspace.join("src/target.rs"),
+            "pub fn a() {}\npub fn b() {}\n",
+        )
+        .expect("target");
+        let spec = crate::agy_routing::validate_action_proposal(&json!({
+            "reason": "file grounding",
+            "options": [{
+                "optionId": "opt-1",
+                "actionKind": "dismiss",
+                "label": "Hold",
+                "pros": [{
+                    "text": "Real line",
+                    "evidence": [{ "kind": "file_line", "path": "src/target.rs", "line": 2 }]
+                }],
+                "cons": [{
+                    "text": "Ghost file",
+                    "evidence": [{ "kind": "file_line", "path": "src/missing.rs", "line": 1 }]
+                }]
+            }]
+        }))
+        .expect("proposal");
+        assert!(!spec.grounded);
+        let call = RoutingCall::Room(RoomRoute {
+            action: None,
+            summary: None,
+            action_proposal: Some(spec),
+        });
+        let (_, insert) = parse_and_ground_room_response(&scope, "agy", "", Some(call)).await;
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(workspace);
+        let mut sibling = data_dir.into_os_string();
+        sibling.push("-workspaces");
+        let _ = std::fs::remove_dir_all(std::path::PathBuf::from(sibling));
+        let insert = insert.expect("insert");
+        let options: Value = serde_json::from_str(&insert.options_json).expect("options json");
+        assert_eq!(options[0]["pros"][0]["text"], "Real line");
+        assert!(options[0].get("cons").is_none_or(|c| c == &json!([])));
+        let evidence: Value =
+            serde_json::from_str(insert.evidence_json.as_deref().expect("evidence json"))
+                .expect("evidence json");
+        assert_eq!(evidence["unverified"][0]["text"], "Ghost file");
+        assert_eq!(evidence["unverified"][0]["code"], "file_not_found");
     }
 }
