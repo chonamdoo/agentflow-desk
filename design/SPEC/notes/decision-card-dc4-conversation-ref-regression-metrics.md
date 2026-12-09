@@ -558,7 +558,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 - 4개 클라이언트가 보내는 한글 입력의 유니코드 정규화 형태(§4.3). 불일치는 `quote_not_found`로 닫힌다.
 - 세션 소유자 항목 읽기·직전 항목 읽기·`MAX(position)`·퍼지 묘비 쿼리의 계획은 `dc4-db`가 `EXPLAIN QUERY PLAN` 시험으로 고정했다(인덱스 사용, 전체 스캔·임시 정렬 없음). 실제 소요 시간은 측정하지 않았다 `[미확인]`.
 - 확인 쌍 64개 × 1 MiB 최악 입력의 소요 시간(§4.3). `T-ref-limits`가 통과만 확인한다.
-- 해소(`dc4-core-ref`): `ActionProposalSpec.evidence_summary`는 MCP 도구 응답 요약 줄에만 쓰이고 카드 저장(`proposal_spec_to_db_insert`)에는 실리지 않으며, 정규화가 옮긴 `unverified`와 판정 결과는 `spec.evidence`와 옵션 주장으로 저장에 전달되므로 카드 저장에는 추가 배선이 필요 없다. §5.3의 지표 요약 전달 배선은 `dc4-core-metrics`가 맡고 여기서는 확인하지 않았다.
+- 해소(`dc4-core-ref`): `ActionProposalSpec.evidence_summary`는 MCP 도구 응답 요약 줄에만 쓰이고 카드 저장(`proposal_spec_to_db_insert`)에는 실리지 않으며, 정규화가 옮긴 `unverified`와 판정 결과는 `spec.evidence`와 옵션 주장으로 저장에 전달되므로 카드 저장에는 추가 배선이 필요 없다. 지표는 이 요약을 읽는다: `dc4-core-metrics`가 요약에 판정 결과(`extra.grounding`)와 옮긴 항목의 코드별 개수를 더해 `room_runner.rs`의 생성 기록(§5.3)에 쓴다.
 - 룸 태그 경로 안내와 세션 PM·오케스트레이터 안내가 녹화의 `instructions`/`prompt` 중 어디에 실리는지(§6.3). `dc4-guidance`가 실측한다.
 - 읽기 API가 클라이언트 표시 가림 규칙(`snapshot.capabilities`)의 대상인지(§5.5). 화면이 없어 아닐 것으로 본다.
 

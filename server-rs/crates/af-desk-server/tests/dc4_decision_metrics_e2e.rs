@@ -476,3 +476,148 @@ async fn t_met_api_route_rejects_invalid_queries_over_http() {
     assert_eq!(empty["cardCount"], 0);
     assert_eq!(empty["codes"], json!({}));
 }
+
+struct ChildServer {
+    child: std::process::Child,
+    port: u16,
+    root: PathBuf,
+}
+
+impl Drop for ChildServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl ChildServer {
+    async fn start(b_off: bool) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        let root =
+            std::env::temp_dir().join(format!("af-dc4-metrics-child-{}", uuid::Uuid::new_v4()));
+        for d in ["home", "lock", "data"] {
+            fs::create_dir_all(root.join(d)).expect("mkdir");
+        }
+        let token_path = root.join("token.txt");
+        fs::write(&token_path, format!("{TOKEN}\n")).expect("token");
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+        cmd.env(
+            "AFDESK_MIGRATIONS_DIR",
+            af_desk_db::test_support::migrations_dir(),
+        )
+        .env("HOME", root.join("home"))
+        .env_remove("AFDESK_TEST_PROVIDER_BIN")
+        .env_remove("AF_B_OFF")
+        .env_remove("AFDESK_B_OFF");
+        if b_off {
+            cmd.env("AFDESK_B_OFF", "1");
+        }
+        let mut child = cmd
+            .args(["--host", "127.0.0.1", "--port", "0"])
+            .args(["--token-file", token_path.to_str().expect("path")])
+            .args(["--lock-home", root.join("lock").to_str().expect("path")])
+            .args(["--data-dir", root.join("data").to_str().expect("path")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn");
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).expect("ready") > 0);
+        let ready: Value = serde_json::from_str(line.trim()).expect("ready json");
+        let port = ready["port"].as_u64().expect("port") as u16;
+        std::thread::spawn(move || {
+            let _ = std::io::Read::read_to_end(&mut reader, &mut Vec::new());
+        });
+        Self { child, port, root }
+    }
+
+    async fn request(&self, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
+        let socket = TcpStream::connect(("127.0.0.1", self.port))
+            .await
+            .expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+            .await
+            .expect("handshake");
+        tokio::spawn(conn);
+        let payload = if body.is_null() {
+            Bytes::new()
+        } else {
+            Bytes::from(body.to_string())
+        };
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{}", self.port))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(Full::new(payload))
+            .expect("request");
+        let resp = sender.send_request(req).await.expect("send");
+        let status = resp.status();
+        let raw = resp.into_body().collect().await.expect("body").to_bytes();
+        (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
+    }
+
+    async fn post_card(&self) {
+        let (st, bot) = self
+            .request(
+                Method::POST,
+                "/api/bots",
+                json!({ "botId": "bot-child", "slug": "bot-child", "displayName": "C", "role": "coding", "agentHarness": "codex" }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{bot}");
+        let mut block = decision_block();
+        block["blockId"] = json!("blk-child");
+        let (st, created) = self
+            .request(Method::POST, "/api/bots/bot-child/genui", block)
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+
+    fn metric_rows(&self) -> i64 {
+        let db = af_desk_db::DeskDb::open(
+            &self.root.join("data").join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db");
+        db.with_conn(|conn| {
+            Ok(
+                conn.query_row("SELECT COUNT(*) FROM decision_card_metrics", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .expect("count")
+    }
+}
+
+#[tokio::test]
+async fn t_met_off_child_process_with_class_b_off_writes_no_rows_and_api_is_404() {
+    let on = ChildServer::start(false).await;
+    on.post_card().await;
+    assert_eq!(
+        on.metric_rows(),
+        1,
+        "control: metrics are recorded when Class B is on"
+    );
+    let (st, summary) = on
+        .request(Method::GET, "/api/decision-metrics/summary", Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{summary}");
+    assert_eq!(summary["cardCount"], 1);
+
+    let off = ChildServer::start(true).await;
+    off.post_card().await;
+    assert_eq!(off.metric_rows(), 0);
+    let (st, body) = off
+        .request(Method::GET, "/api/decision-metrics/summary", Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "decision_metrics_disabled", "{body}");
+}
