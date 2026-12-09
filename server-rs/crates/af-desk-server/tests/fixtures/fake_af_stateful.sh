@@ -5,7 +5,7 @@ st="$(cd "$(dirname "$0")" && pwd)/fake-af-state"
 mkdir -p "$st/runs" "$st/wt"
 
 HOST_ID="0190a1b2-c3d4-7e5f-8a9b-00000000f00d"
-HEAD_SHA="0123456789abcdef0123456789abcdef01234567"
+HEAD_SHA="cb98b60d3e83165203ce66ab856d97a4c275c030"
 UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 
 record="CALL
@@ -215,7 +215,7 @@ case "$cmd" in
     fi
     if [ "$summary" -eq 1 ]; then
       if [ "$(read_file "$st/runs/$run/desired" live)" = done ]; then
-        printf '{"summary":{"sha":"%s","verify":[]}}\n' "$HEAD_SHA"
+        printf '{"summary":{"sha":"%s","base_oid":"%s","verify":[]}}\n' "$HEAD_SHA" "$HEAD_SHA"
       else
         printf '{"summary":null}\n'
       fi
