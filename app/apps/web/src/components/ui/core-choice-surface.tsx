@@ -104,7 +104,7 @@ export function hasChoiceOptions(block: Rec): boolean {
   const options = container
     ? [container.options, container.items].find(Array.isArray)?.filter(isRec)
     : undefined;
-  return (options?.length ?? 0) > 0;
+  return (options?.filter((option) => text(option.id) !== "").length ?? 0) > 0;
 }
 
 function claimLines(claims: OptionClaims): string[] {
@@ -236,7 +236,7 @@ export function CoreChoiceSurface({
           showProvenance={decision.container !== null}
         />
         {view.options.map((option) => {
-          const active = selected !== "" && option.id === selected;
+          const active = option.id === selected;
           const recommended = evidence.recommendation?.optionId === option.id;
           return (
             <div
