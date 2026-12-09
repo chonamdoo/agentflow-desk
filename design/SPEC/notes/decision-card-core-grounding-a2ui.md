@@ -102,9 +102,9 @@ C2는 요구(생성 시 실재 검증)를 충족할 수 없어 C1로 정한다.
 
 ### 3.4 A2UI 템플릿 (`choice_list`)
 
-카탈로그 컴포넌트만 쓴다(`a2ui.ts:26-36`). 컴포넌트 `id`와 구조는 고정이다.
+카탈로그 컴포넌트만 쓴다(`a2ui.ts:26-36`). 컴포넌트 `id`와 구조는 고정이다. 컴포넌트는 기존 와이어처럼 속성을 노드에 평평하게 싣는다(`props` 중첩 없음, `normalizeA2UiComponentNode` `a2ui.ts:468-480`). 익스프레션 인자는 기존 평가기의 이름 인자 형식이다(`a2ui-expressions.ts:47-58`, `desk-protocol/src/a2ui_expressions.rs`).
 
-| id | component | props |
+| id | component | 속성 |
 |---|---|---|
 | `root` | `Card` | `child: "col"` |
 | `col` | `Column` | `children: ["title", "list", "unv_head", "unv_list", "rec", "confirm"]` |
@@ -113,12 +113,12 @@ C2는 요구(생성 시 실재 검증)를 충족할 수 없어 C1로 정한다.
 | `<optionId>` | `Row` | `children: ["c_<optionId>", "pick_<optionId>"]` |
 | `c_<optionId>` | `Column` | `children`: `t_<optionId>`, (`s_<optionId>`), 주장 `cl_<optionId>_<field>_<n>` |
 | `t_<optionId>` / `s_<optionId>` | `Text` | 옵션 `title` / `subtitle` |
-| `cl_<optionId>_<field>_<n>` | `Text` | `text: {"@call": "formatString", "args": ["{0}: {1}", "<영향 범위·장점·단점>", "<주장 text>"]}` |
+| `cl_<optionId>_<field>_<n>` | `Text` | `text: "<영향 범위·장점·단점>: <주장 text>"` (정적 문자열) |
 | `pick_<optionId>` | `ChoicePicker` | `optionId: "<optionId>"`, `value: {"@path": "/selectedChoice"}` |
-| `unv_head` | `Text` | `text: {"@call": "if", "args": [{"@call": "gt", "args": [{"@call": "length", "args": [{"@path": "/unverified"}]}, 0]}, "[미확인]", ""]}` |
-| `unv_list` | `Text` | `text: {"@call": "formatString", "args": ["{0}", {"@path": "/unverifiedText"}]}` |
+| `unv_head` | `Text` | `text: {"@call": "if", "args": {"condition": {"@call": "length", "args": {"value": {"@path": "/unverified"}, "min": 1}}, "then": "[미확인]", "else": ""}}` |
+| `unv_list` | `Text` | `text: {"@call": "formatString", "args": {"value": "${/unverifiedText}"}}` |
 | `rec` | `Text` | `text: {"@path": "/recommendationText"}` (추천이 없으면 빈 문자열) |
-| `confirm` | `Button` | `label: "선택"`, `enabled: {"@call": "required", "args": [{"@path": "/selectedChoice"}]}`, `action: {"event": {"name": "choice.submit", "context": {"selected": {"@path": "/selectedChoice"}}}}` |
+| `confirm` | `Button` | `label: "선택"`, `enabled: {"@call": "required", "args": {"value": {"@path": "/selectedChoice"}}}`, `action: {"event": {"name": "choice.submit", "context": {"selected": {"@path": "/selectedChoice"}}}}` |
 
 - `dataModel`: `title`, `selectedChoice: ""`, `unverified`(배열), `unverifiedText`(항목 `text`를 `\n`으로 이은 문자열), `recommendationText`(`추천: <옵션 title> — <reason>`, 추천이 없으면 `""`).
 - 주장 라벨: `impact` → `영향 범위`, `pros` → `장점`, `cons` → `단점`. 주장 순서는 `impact`, `pros`, `cons`, 각 배열 인덱스 순서다.
