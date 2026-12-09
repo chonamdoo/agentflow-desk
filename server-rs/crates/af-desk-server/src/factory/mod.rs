@@ -1885,7 +1885,8 @@ async fn scan_git_log_reverts_from_head(
     max_commits: usize,
     timeout: Duration,
 ) -> FactoryRevertScan {
-    let since_arg = format!("--since=@{}", since_ts.max(1));
+    let effective_since_ts = since_ts.max(0);
+    let since_arg = format!("--since=@{effective_since_ts} +0000");
     let max_arg = format!("--max-count={}", max_commits.saturating_add(1));
     let log_out = match run_scorecard_git_ro(
         repo_path,
@@ -1912,7 +1913,7 @@ async fn scan_git_log_reverts_from_head(
     if scanned_commits > max_commits {
         return FactoryRevertScan::unavailable("git_log_truncated");
     }
-    FactoryRevertScan::ok_since(reverts, scanned_commits, since_ts)
+    FactoryRevertScan::ok_since(reverts, scanned_commits, effective_since_ts)
 }
 
 pub(crate) async fn scan_local_git_reverts_for_merges(
@@ -2056,18 +2057,20 @@ mod tests {
         dir
     }
 
-    fn run_git(dir: &Path, args: &[&str]) -> String {
+    fn run_git_with_env(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> String {
         let mut isolated = Vec::with_capacity(args.len() + 4);
         isolated.extend(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]);
         isolated.extend(args.iter().copied());
-        let out = StdCommand::new("git")
-            .args(&isolated)
+        let mut cmd = StdCommand::new("git");
+        cmd.args(&isolated)
             .current_dir(dir)
             .env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output()
-            .expect("spawn git");
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("spawn git");
         assert!(
             out.status.success(),
             "git {:?} failed: {}",
@@ -2075,6 +2078,10 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        run_git_with_env(dir, args, &[])
     }
 
     #[tokio::test]
@@ -2187,6 +2194,37 @@ mod tests {
             scan_local_git_reverts_since(&repo, Some("main"), 0, 2, Duration::from_secs(20)).await;
         assert!(!truncated.available);
         assert_eq!(truncated.reason, "git_log_truncated");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn scan_local_git_reverts_treats_small_since_ts_as_utc_epoch_not_day_of_month() {
+        let root = unique_temp_dir("since-utc-epoch");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.name", "Fixture Author"]);
+        run_git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+
+        let old_date = [
+            ("GIT_AUTHOR_DATE", "@1000000000 +0000"),
+            ("GIT_COMMITTER_DATE", "@1000000000 +0000"),
+        ];
+        fs::write(repo.join("f.txt"), "base\n").expect("write");
+        run_git(&repo, &["add", "f.txt"]);
+        run_git_with_env(&repo, &["commit", "-m", "feat: historical"], &old_date);
+        let merge_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+
+        run_git_with_env(&repo, &["revert", "--no-edit", &merge_sha], &old_date);
+
+        let scan =
+            scan_local_git_reverts_since(&repo, Some("main"), 1, 10, Duration::from_secs(20)).await;
+        assert!(scan.available, "reason={}", scan.reason);
+        assert_eq!(scan.scanned_commits, 2);
+        assert_eq!(scan.reverts.len(), 1);
+        assert_eq!(scan.reverts[0].reverted_sha, merge_sha);
+        assert_eq!(scan.scanned_since_ts, Some(1));
 
         let _ = fs::remove_dir_all(&root);
     }

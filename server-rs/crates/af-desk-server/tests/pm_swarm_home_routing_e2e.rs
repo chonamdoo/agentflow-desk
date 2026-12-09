@@ -978,6 +978,6 @@ async fn respond_drops_the_wake_parked_for_a_queued_role_turn() {
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    h.wait_idle(&pm_sid, 2).await;
+    h.wait_idle(&pm_sid, 3).await;
     h.finish().await;
 }
