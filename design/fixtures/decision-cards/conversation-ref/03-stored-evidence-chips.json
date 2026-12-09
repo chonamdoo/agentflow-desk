@@ -157,7 +157,7 @@
       "id": "stored_zwsp_only",
       "evidence": {
         "kind": "conversation_ref",
-        "quote": "​"
+        "quote": "\u200b"
       },
       "expected": {
         "valid": false
@@ -167,7 +167,7 @@
       "id": "stored_bom_only",
       "evidence": {
         "kind": "conversation_ref",
-        "quote": "﻿"
+        "quote": "\ufeff"
       },
       "expected": {
         "valid": false
@@ -187,7 +187,7 @@
       "id": "stored_rlo_only",
       "evidence": {
         "kind": "conversation_ref",
-        "quote": "‮"
+        "quote": "\u202e"
       },
       "expected": {
         "valid": false
@@ -197,7 +197,7 @@
       "id": "stored_embedded_controls_cleaned",
       "evidence": {
         "kind": "conversation_ref",
-        "quote": "월‮ 5만원\n이하\t유지"
+        "quote": "월\u202e 5만원\n이하\t유지"
       },
       "expected": {
         "valid": true,
