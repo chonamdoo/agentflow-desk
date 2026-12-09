@@ -2521,9 +2521,7 @@ fn kill_all15(s: &State15) -> State15 {
     t[22] = 0;
     t[23] = 0;
     for &b in &OWN15 {
-        for i in b..b + 7 {
-            t[i] = 0;
-        }
+        t[b..b + 7].fill(0);
     }
     t
 }
