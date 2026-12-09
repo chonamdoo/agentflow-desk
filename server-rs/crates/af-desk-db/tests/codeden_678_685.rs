@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use af_desk_db::write_sessions::TurnOrigin;
 use std::path::PathBuf;
 
 use af_desk_db::DeskDb;
@@ -218,7 +219,12 @@ fn runner_lifecycle_events_transition_orchestrator_and_project_sessions() {
     assert!(orch.project_id.is_none());
 
     let msg_res = db
-        .append_session_turn_message(&orch.id, "messages", &json!({ "text": "hello" }))
+        .append_session_turn_message(
+            &orch.id,
+            "messages",
+            &json!({ "text": "hello" }),
+            TurnOrigin::Host,
+        )
         .expect("start orchestrator turn");
     let turn_id = msg_res["turnId"].as_str().expect("turnId").to_string();
     assert_eq!(db.get_session(&orch.id).expect("get").status, "running");
@@ -240,7 +246,12 @@ fn runner_lifecycle_events_transition_orchestrator_and_project_sessions() {
     assert!(orch_turns[0].completed_at.is_some());
 
     let _ = db
-        .append_session_turn_message(&orch.id, "messages", &json!({ "text": "next turn" }))
+        .append_session_turn_message(
+            &orch.id,
+            "messages",
+            &json!({ "text": "next turn" }),
+            TurnOrigin::Host,
+        )
         .expect("second orchestrator turn");
     let (after_end, _) = db
         .apply_runner_session_lifecycle_event(

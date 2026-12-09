@@ -748,6 +748,18 @@ async fn session_manual_switch_account_validates_enables_dont_ask_again_and_retr
         fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
         vec![1, 1]
     );
+    let retry_items = DeskDb::open(&fx.sub("data").join("agentflow.db"), None)
+        .expect("db")
+        .list_items(&sid)
+        .expect("items");
+    let retry_item = retry_items
+        .iter()
+        .find(|it| it.item["input"]["text"].as_str() == Some("continue manually"))
+        .expect("retry prompt item");
+    assert!(
+        retry_item.item["input"].get("origin").is_none(),
+        "the provider switch retry prompt is host input, not owner input"
+    );
 
     let (_, settings) = fx.api(Method::GET, "/api/settings", None).await;
     assert_eq!(

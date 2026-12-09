@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::write::{AutomationRunSpec, now_millis};
-use af_desk_db::write_sessions::TurnEffortPatch;
+use af_desk_db::write_sessions::{TurnEffortPatch, TurnOrigin};
 use af_desk_db::{AutomationRecord, AutomationRunRecord, DbError, DeskDb};
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, watch};
@@ -1219,7 +1219,7 @@ async fn execute_automation_run_inner(
         let (session, _) = db.create_session(&session_input)?;
         let run = db.create_automation_run_with_details(run_spec(&auto.id, eff_pid.as_deref(), &trig, "running", Some(&session.id), None, rendered_wk.as_deref()))?;
         let prompt = build_automation_prompt(&auto, ctx_clone.as_ref());
-        let turn_val = db.append_session_turn_with_model(&session.id, "message", &json!({ "text": prompt, "clientMessageId": format!("auto-run-{}", run.id), "backgroundTrigger": trig != "manual" }), None, &TurnEffortPatch::default())?;
+        let turn_val = db.append_session_turn_with_model(&session.id, "message", &json!({ "text": prompt, "clientMessageId": format!("auto-run-{}", run.id), "backgroundTrigger": trig != "manual" }), None, &TurnEffortPatch::default(), TurnOrigin::Host)?;
         Ok(Ok(ReadyTurn {
             run,
             session: db.get_session(&session.id)?,
@@ -1344,6 +1344,7 @@ pub async fn cancel_automation_run_with_turn(
                 &json!({}),
                 None,
                 &TurnEffortPatch::default(),
+                TurnOrigin::Host,
             );
         }
         Ok(run)

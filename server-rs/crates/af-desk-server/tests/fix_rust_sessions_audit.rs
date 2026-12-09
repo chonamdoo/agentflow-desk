@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use af_desk_db::write_sessions::TurnOrigin;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -1024,7 +1025,12 @@ fn p0_4_context_full_classification_poisoning_and_compact_clears_resume() {
         .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
         .expect("create session");
     let t1 = db
-        .append_session_turn_message(&sess.id, "messages", &json!({ "text": "hello" }))
+        .append_session_turn_message(
+            &sess.id,
+            "messages",
+            &json!({ "text": "hello" }),
+            TurnOrigin::Host,
+        )
         .expect("t1");
     db.complete_session_turn(
         &sess.id,
@@ -1044,7 +1050,12 @@ fn p0_4_context_full_classification_poisoning_and_compact_clears_resume() {
     );
 
     let t2 = db
-        .append_session_turn_message(&sess.id, "messages", &json!({ "text": "too big" }))
+        .append_session_turn_message(
+            &sess.id,
+            "messages",
+            &json!({ "text": "too big" }),
+            TurnOrigin::Host,
+        )
         .expect("t2");
     db.fail_session_turn(
         &sess.id,
@@ -1063,7 +1074,12 @@ fn p0_4_context_full_classification_poisoning_and_compact_clears_resume() {
     );
 
     let t3 = db
-        .append_session_turn_message(&sess.id, "messages", &json!({ "text": "reseed" }))
+        .append_session_turn_message(
+            &sess.id,
+            "messages",
+            &json!({ "text": "reseed" }),
+            TurnOrigin::Host,
+        )
         .expect("t3");
     db.complete_session_turn(
         &sess.id,
@@ -1082,7 +1098,7 @@ fn p0_4_context_full_classification_poisoning_and_compact_clears_resume() {
         Some("tok-stuck-loop")
     );
 
-    db.append_session_turn_message(&sess.id, "compact", &json!({}))
+    db.append_session_turn_message(&sess.id, "compact", &json!({}), TurnOrigin::Host)
         .expect("compact");
     assert_eq!(
         db.get_session(&sess.id)
@@ -1290,6 +1306,7 @@ printf '{{"type":"result","subtype":"success","result":"ok-%s"}}\n' "$N"
             &sid,
             "messages",
             &json!({ "text": "PRIOR_USER_REQUIREMENT_ALPHA" }),
+            TurnOrigin::Host,
         )
         .expect("t1");
     db.complete_session_turn(
@@ -1311,6 +1328,7 @@ printf '{{"type":"result","subtype":"success","result":"ok-%s"}}\n' "$N"
             &sid,
             "messages",
             &json!({ "text": "LATEST_USER_REQUIREMENT_BETA" }),
+            TurnOrigin::Host,
         )
         .expect("t2");
     db.complete_session_turn(

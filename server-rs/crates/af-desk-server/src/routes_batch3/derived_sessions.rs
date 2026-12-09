@@ -9,6 +9,7 @@ use af_desk_db::DbError;
 use af_desk_db::derived_sessions::CheckpointRecord;
 use af_desk_db::models::{SessionRecord, TurnRecord};
 use af_desk_db::write::{new_uuid, now_iso};
+use af_desk_db::write_sessions::TurnOrigin;
 use af_desk_db::{DeskDb, is_provider_disabled, read_disabled_providers};
 use af_redact::{SecretVerdict, inspect_text_for_persistence, redact_sensitive_text_untruncated};
 use bytes::Bytes;
@@ -1144,6 +1145,7 @@ async fn run_handoff_or_review(
             &created.id,
             "messages",
             &json!({ "text": brief_clone, "from": "codeden" }),
+            TurnOrigin::Host,
         )?;
         Ok((created, turn_info))
     })

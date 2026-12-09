@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use af_desk_db::pm_swarm::{HomeTargetBinding, NewHomeTargetBinding, RoleTurnGuard};
 use af_desk_db::write::new_uuid;
-use af_desk_db::write_sessions::normalize_session_provider_id;
+use af_desk_db::write_sessions::{TurnOrigin, normalize_session_provider_id};
 use af_desk_db::{
     DbError, DeskDb, SessionRecord, is_provider_disabled, read_disabled_providers,
     resolve_session_body_with_enabled_provider,
@@ -160,8 +160,9 @@ async fn dispatch_session_turn_action(
     sid: String,
     action: String,
     raw_body: Value,
+    origin: TurnOrigin,
 ) -> Result<Value, SessionTurnDispatchError> {
-    dispatch_session_turn_action_inner(ctx, sid, action, raw_body, None, true).await
+    dispatch_session_turn_action_inner(ctx, sid, action, raw_body, None, true, origin).await
 }
 
 async fn dispatch_granted_role_turn(
@@ -169,6 +170,7 @@ async fn dispatch_granted_role_turn(
     sid: String,
     grant: &WakeGrant,
     body: Value,
+    origin: TurnOrigin,
 ) -> Result<Value, SessionTurnDispatchError> {
     let mut val = dispatch_session_turn_action_inner(
         ctx,
@@ -177,6 +179,7 @@ async fn dispatch_granted_role_turn(
         body,
         Some(grant),
         false,
+        origin,
     )
     .await?;
     if let Some(obj) = val.as_object_mut() {
@@ -192,6 +195,7 @@ async fn dispatch_session_turn_action_inner(
     raw_body: Value,
     grant: Option<&WakeGrant>,
     mint_user_grant: bool,
+    origin: TurnOrigin,
 ) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let selection = if action == "messages" {
@@ -266,7 +270,7 @@ async fn dispatch_session_turn_action_inner(
         body,
         (selection, effort_patch),
         saved_attachments,
-        (grant, mint_user_grant),
+        (grant, mint_user_grant, origin),
     )
     .await
 }
@@ -331,7 +335,7 @@ pub(crate) async fn deliver_user_message_to_session(
         json!({ "input": { "text": message } }),
         (None, af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
         Vec::new(),
-        (None, false),
+        (None, false, TurnOrigin::Host),
     )
     .await
     .map_err(dispatch_error_pair)
@@ -364,7 +368,7 @@ async fn dispatch_session_turn_action_locked(
         af_desk_db::write_sessions::TurnEffortPatch,
     ),
     saved_attachments: Vec<SavedChatAttachment>,
-    (grant, mint_user_grant): (Option<&WakeGrant>, bool),
+    (grant, mint_user_grant, origin): (Option<&WakeGrant>, bool, TurnOrigin),
 ) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let interrupts_queued = action_interrupts_queued_turns(&action, &body);
@@ -405,9 +409,9 @@ async fn dispatch_session_turn_action_locked(
             &sid_c,
             &act,
             &body,
-            selection.as_ref(),
-            &effort_patch,
+            (selection.as_ref(), &effort_patch),
             role_guard.as_ref(),
+            origin,
         )?;
         let is_duplicate = val.get("duplicate").and_then(Value::as_bool) == Some(true);
         if !is_duplicate && !saved_attachments.is_empty() {
@@ -622,7 +626,15 @@ impl RoleWakePort for RouteRoleWakePort<'_, '_> {
     ) -> impl Future<Output = Result<Value, Self::Error>> + Send {
         let ctx = self.ctx;
         let grant = grant.clone();
-        async move { dispatch_granted_role_turn(ctx, session_id, &grant, body).await }
+        let origin = wake_turn_origin(grant.provenance());
+        async move { dispatch_granted_role_turn(ctx, session_id, &grant, body, origin).await }
+    }
+}
+
+fn wake_turn_origin(provenance: WakeProvenance) -> TurnOrigin {
+    match provenance {
+        WakeProvenance::User => TurnOrigin::Owner,
+        WakeProvenance::TransitionNotice | WakeProvenance::Relay => TurnOrigin::Host,
     }
 }
 
@@ -700,7 +712,7 @@ impl RoleWakePort for EnvRoleWakePort {
                 body,
                 (None, af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
                 Vec::new(),
-                (Some(&grant), false),
+                (Some(&grant), false, TurnOrigin::Host),
             )
             .await?;
             if let Some(obj) = val.as_object_mut() {
@@ -1072,9 +1084,12 @@ pub async fn handle(
                     &sid_c,
                     "messages",
                     &sanitized_body,
-                    None,
-                    &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+                    (
+                        None,
+                        &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+                    ),
                     initial_guard.as_ref(),
+                    TurnOrigin::Owner,
                 )?;
                 if turn_val.get("duplicate").and_then(Value::as_bool) != Some(true)
                     && !saved_attachments.is_empty()
@@ -1431,7 +1446,15 @@ pub async fn handle(
                     Err(r) => return Some(*r),
                 };
                 return Some(
-                    match dispatch_session_turn_action(ctx, sid, action.to_string(), body).await {
+                    match dispatch_session_turn_action(
+                        ctx,
+                        sid,
+                        action.to_string(),
+                        body,
+                        TurnOrigin::Owner,
+                    )
+                    .await
+                    {
                         Ok(val) => {
                             json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
                         }
@@ -1870,6 +1893,7 @@ async fn handle_session_switch_account(
             sid,
             "messages".to_string(),
             json!({ "text": prompt }),
+            TurnOrigin::Host,
         )
         .await
         {
@@ -1999,6 +2023,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
                 &child_id,
                 "messages",
                 &json!({ "text": prompt_for_db }),
+                TurnOrigin::Owner,
             )?;
             let refreshed = db.get_session(&child_id)?;
             Ok((refreshed, turn_val))
@@ -2199,7 +2224,7 @@ async fn handle_queue(
             ingested_body,
             (None, effort_patch),
             saved_attachments,
-            (None, true),
+            (None, true, TurnOrigin::Owner),
         )
         .await
         {
@@ -2767,7 +2792,15 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command as StdCommand;
 
-    use super::remove_session_worktree_safely;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::{
+        EnvRoleWakePort, RoleTarget, RoleWakePort, TurnOrigin, WakeOrigin, WakeProvenance,
+        authorize_role_wake, remove_session_worktree_safely, wake_turn_origin,
+    };
 
     fn run_git_sync(dir: &Path, args: &[&str]) {
         let out = StdCommand::new("git")
@@ -2927,11 +2960,21 @@ mod tests {
             .create_session(&json!({ "provider": "claude", "cwd": "/tmp/ws" }))
             .expect("create session");
         let running = db
-            .append_session_turn_message(&session.id, "messages", &json!({ "text": "active" }))
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "active" }),
+                TurnOrigin::Host,
+            )
             .expect("append running turn");
         let running_id = running["turnId"].as_str().expect("running turnId");
         let queued = db
-            .append_session_turn_message(&session.id, "messages", &json!({ "text": "queued" }))
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "queued" }),
+                TurnOrigin::Host,
+            )
             .expect("append queued turn");
         let queued_id = queued["turnId"].as_str().expect("queued turnId");
 
@@ -3171,10 +3214,20 @@ mod tests {
             .create_session(&json!({ "provider": "claude", "cwd": "/tmp/ws" }))
             .expect("create parent session");
         let _ = db
-            .append_session_turn_message(&parent.id, "messages", &json!({ "text": "active" }))
+            .append_session_turn_message(
+                &parent.id,
+                "messages",
+                &json!({ "text": "active" }),
+                TurnOrigin::Host,
+            )
             .expect("append running turn");
         let _ = db
-            .append_session_turn_message(&parent.id, "messages", &json!({ "text": "queued" }))
+            .append_session_turn_message(
+                &parent.id,
+                "messages",
+                &json!({ "text": "queued" }),
+                TurnOrigin::Host,
+            )
             .expect("append queued turn");
 
         let model_discovery = ModelDiscoveryCache::new(None);
@@ -3327,5 +3380,74 @@ mod tests {
         let (_, worker) =
             super::ungranted_role_turn(&db, "agent", Some(&project.id), true).expect("worker");
         assert!(worker.is_none());
+    }
+
+    #[test]
+    fn only_user_provenance_wakes_are_owner_input() {
+        assert_eq!(wake_turn_origin(WakeProvenance::User), TurnOrigin::Owner);
+        assert_eq!(
+            wake_turn_origin(WakeProvenance::TransitionNotice),
+            TurnOrigin::Host
+        );
+        assert_eq!(wake_turn_origin(WakeProvenance::Relay), TurnOrigin::Host);
+    }
+
+    #[tokio::test]
+    async fn env_role_wake_port_never_marks_fleet_wakes_as_owner_input() {
+        let dir = std::env::temp_dir().join(format!("af-dc4-env-wake-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("dir");
+        let cli = dir.join("noop-cli.sh");
+        fs::write(&cli, "#!/bin/sh\nexit 0\n").expect("cli");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let db = Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("db"),
+        );
+        let (project, _) = db
+            .create_project(&json!({ "name": "env-wake", "path": dir.to_string_lossy() }))
+            .expect("project");
+        db.ensure_role_session_with_archived("pm", Some(&project.id), false, &json!({}))
+            .expect("pm session");
+        let sid = db
+            .active_role_session_id("pm", Some(&project.id))
+            .expect("lookup")
+            .expect("pm session id");
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        let port = EnvRoleWakePort {
+            db: Arc::clone(&db),
+            state,
+            realtime: Arc::new(crate::event_hub::Batch4State::default()),
+            data_dir: dir.clone(),
+        };
+        for (provenance, text) in [
+            (WakeProvenance::TransitionNotice, "[Worker transition] r-1"),
+            (WakeProvenance::User, "user provenance through the env port"),
+        ] {
+            let grant = authorize_role_wake(
+                &db,
+                RoleTarget::Pm(project.id.clone()),
+                provenance,
+                WakeOrigin::Direct,
+            )
+            .expect("grant");
+            port.deliver_wake(sid.clone(), &grant, json!({ "input": { "text": text } }))
+                .await
+                .expect("deliver");
+        }
+        let items = db.list_items(&sid).expect("items");
+        let user_items: Vec<_> = items
+            .iter()
+            .filter(|it| it.item["kind"] == "user_message")
+            .collect();
+        assert_eq!(user_items.len(), 2);
+        assert!(
+            user_items
+                .iter()
+                .all(|it| it.item["input"].get("origin").is_none()),
+            "fleet wakes are host input"
+        );
+        assert!(db.session_owner_messages(&sid).expect("corpus").is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

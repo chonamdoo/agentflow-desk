@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use af_desk_db::write_sessions::TurnOrigin;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -807,6 +808,7 @@ async fn g05_g59_manual_overlap_conflict_and_cancel_stops_session_turn_regressio
             &json!({ "text": "Do work", "clientMessageId": "seeded-1" }),
             None,
             &TurnEffortPatch::default(),
+            TurnOrigin::Host,
         )
         .expect("turn1");
     let turn1_id = turn_val["turnId"].as_str().expect("turn1_id").to_string();

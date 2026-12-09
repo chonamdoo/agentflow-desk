@@ -1150,6 +1150,29 @@ async fn g49_sessions_auto_retry_schedules_resume_after_near_future_usage_limit(
             .count(),
         2
     );
+    let db = af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), None).expect("db");
+    let origins: Vec<(String, Option<String>)> = db
+        .list_items(sid)
+        .expect("items")
+        .into_iter()
+        .filter(|it| it.item["kind"] == "user_message")
+        .map(|it| {
+            (
+                it.item["input"]["text"].as_str().unwrap_or("").to_string(),
+                it.item["input"]["origin"].as_str().map(ToString::to_string),
+            )
+        })
+        .collect();
+    let first = origins
+        .iter()
+        .find(|(t, _)| t == "run task")
+        .expect("first turn");
+    assert_eq!(first.1.as_deref(), Some("owner"));
+    let retry = origins
+        .iter()
+        .find(|(t, _)| t.contains("continue where you left off"))
+        .expect("auto retry item");
+    assert_eq!(retry.1, None, "the auto-retry prompt is host input");
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
