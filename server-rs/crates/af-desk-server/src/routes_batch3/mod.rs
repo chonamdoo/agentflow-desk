@@ -308,6 +308,15 @@ impl Batch3State {
         }
     }
 
+    pub fn set_sandbox_attach_port(&self, port: u16) {
+        if port == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.sandbox_host.lock() {
+            guard.attach_port = Some(port);
+        }
+    }
+
     pub fn sandbox_host(&self) -> crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext {
         self.sandbox_host
             .lock()

@@ -3884,10 +3884,44 @@ async fn run_agy_acp_turn_with_sandbox<F>(
 where
     F: FnMut(CliProgressSignal),
 {
+    let routing_server = match request.plan.routing.clone() {
+        Some(toolset) => Some(RoutingMcpServer::start(toolset).await.map_err(|err| {
+            CliTurnError::new(
+                "cli_failed",
+                format!("agy 위임·전달용 로컬 MCP 서버를 열 수 없습니다: {err}"),
+            )
+        })?),
+        None => None,
+    };
     let _sandbox_session = if crate::providers::is_read_only_or_unattended_permission(
         request.plan.tool_profile,
         request.plan.permission_policy,
     ) {
+        let mut allowed_loopback_ports = Vec::new();
+        if let Some(server) = routing_server.as_ref() {
+            allowed_loopback_ports.push(server.port());
+        }
+        if let Some(ro) = request.plan.readonly_mcp.as_deref() {
+            if let Some(port) =
+                crate::providers::agy_sandbox_profile::extract_loopback_http_port(&ro.url)
+            {
+                allowed_loopback_ports.push(port);
+            }
+            if let Some(pm) = ro.pm_swarm.as_ref()
+                && let Some(port) =
+                    crate::providers::agy_sandbox_profile::extract_loopback_http_port(&pm.url)
+            {
+                allowed_loopback_ports.push(port);
+            }
+        }
+        if let Some(wi) = request.plan.session_work_items_mcp.as_deref()
+            && request.plan.tool_profile != ToolProfile::NoTools
+            && request.plan.permission_policy != TurnPermissionPolicy::UnattendedReject
+            && let Some(port) =
+                crate::providers::agy_sandbox_profile::extract_loopback_http_port(&wi.url)
+        {
+            allowed_loopback_ports.push(port);
+        }
         let turn_inputs = crate::providers::agy_sandbox_profile::AgyPmSandboxTurnInputs {
             attachment_paths: request
                 .plan
@@ -3910,6 +3944,7 @@ where
             staged_skills_dir_name: Some(
                 crate::agent_instructions::READONLY_STAGED_SKILLS_DIR_NAME.to_string(),
             ),
+            allowed_loopback_ports,
         };
         let (wrapped, session) =
             crate::providers::agy_sandbox_profile::prepare_agy_pm_sandbox_command(
@@ -3921,20 +3956,16 @@ where
                 sandbox_support,
                 request.clear_inherited_env,
             )
-            .map_err(|err| CliTurnError::new(err.code(), err.to_string()))?;
+            .map_err(|err| {
+                CliTurnError::new(
+                    crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                    err.to_string(),
+                )
+            })?;
         command = wrapped;
         Some(session)
     } else {
         None
-    };
-    let routing_server = match request.plan.routing.clone() {
-        Some(toolset) => Some(RoutingMcpServer::start(toolset).await.map_err(|err| {
-            CliTurnError::new(
-                "cli_failed",
-                format!("agy 위임·전달용 로컬 MCP 서버를 열 수 없습니다: {err}"),
-            )
-        })?),
-        None => None,
     };
     command
         .stdin(Stdio::piped())
@@ -9699,7 +9730,7 @@ done
     #[tokio::test]
     async fn read_only_acp_turn_fails_closed_when_sandbox_unavailable_without_spawning() {
         use crate::providers::agy_sandbox_profile::{
-            AGY_PM_SANDBOX_UNAVAILABLE_CODE, AgyPmSandboxSupport, AgyPmSandboxUnsupportedReason,
+            AgyPmSandboxSupport, AgyPmSandboxUnsupportedReason,
         };
         use std::os::unix::fs::PermissionsExt;
 
@@ -9745,7 +9776,7 @@ done
             .await
             .err()
             .expect("unsupported sandbox must fail closed");
-            assert_eq!(err.code, AGY_PM_SANDBOX_UNAVAILABLE_CODE);
+            assert_eq!(err.code, crate::providers::CAPABILITY_UNAVAILABLE_CODE);
             assert!(!marker.exists(), "must not spawn when sandbox unavailable");
         }
 

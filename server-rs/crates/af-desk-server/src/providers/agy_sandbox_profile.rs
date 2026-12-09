@@ -93,6 +93,7 @@ pub struct AgyPmSandboxHostContext {
     pub lock_home: Option<PathBuf>,
     pub token_file: Option<PathBuf>,
     pub desk_port: Option<u16>,
+    pub attach_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -102,6 +103,7 @@ pub struct AgyPmSandboxTurnInputs {
     pub skill_mcp_args: Vec<String>,
     pub skill_mcp_config_path: Option<PathBuf>,
     pub staged_skills_dir_name: Option<String>,
+    pub allowed_loopback_ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,8 +166,13 @@ impl AgyPmSandboxSupport {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgyPmNetworkPolicy {
-    StrictLoopbackOnly { allowed_loopback_ports: Vec<u16> },
-    AgyModelApiAndLoopback { allow_keychain_auth: bool },
+    StrictLoopbackOnly {
+        allowed_loopback_ports: Vec<u16>,
+    },
+    AgyModelApiAndLoopback {
+        allowed_loopback_ports: Vec<u16>,
+        allow_keychain_auth: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -521,13 +528,33 @@ fn resolve_checked_path(
         }
         combined
     } else {
-        fs::canonicalize(normalized).map_err(|err| AgyPmSandboxError::InvalidPath {
-            field,
-            detail: format!(
-                "path failed canonicalization ({}): {err}",
-                normalized.display()
-            ),
-        })?
+        match fs::canonicalize(normalized) {
+            Ok(canon) => canon,
+            Err(err) if !reject_symlinks && err.kind() == std::io::ErrorKind::NotFound => {
+                if let (Some(parent), Some(name)) = (normalized.parent(), normalized.file_name()) {
+                    let canon_parent =
+                        fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                    canon_parent.join(name)
+                } else {
+                    return Err(AgyPmSandboxError::InvalidPath {
+                        field,
+                        detail: format!(
+                            "path failed canonicalization ({}): {err}",
+                            normalized.display()
+                        ),
+                    });
+                }
+            }
+            Err(err) => {
+                return Err(AgyPmSandboxError::InvalidPath {
+                    field,
+                    detail: format!(
+                        "path failed canonicalization ({}): {err}",
+                        normalized.display()
+                    ),
+                });
+            }
+        }
     };
 
     let Some(resolved_str) = resolved.to_str() else {
@@ -720,7 +747,8 @@ fn build_seatbelt_profile_with_leader(
     let allow_keychain = matches!(
         config.network_policy,
         AgyPmNetworkPolicy::AgyModelApiAndLoopback {
-            allow_keychain_auth: true
+            allow_keychain_auth: true,
+            ..
         }
     );
 
@@ -803,25 +831,25 @@ fn build_seatbelt_profile_with_leader(
     out.push_str(")\n");
     out.push_str("(allow network-bind (local ip \"localhost:*\"))\n");
     out.push_str("(allow network-inbound (local ip \"localhost:*\"))\n");
+    let mut denied_ports: Vec<u16> = config
+        .denied_loopback_ports
+        .iter()
+        .copied()
+        .filter(|port| *port != 0)
+        .collect();
+    denied_ports.sort_unstable();
+    denied_ports.dedup();
     match &config.network_policy {
         AgyPmNetworkPolicy::StrictLoopbackOnly {
             allowed_loopback_ports,
         } => {
-            let mut ports: Vec<u16> = allowed_loopback_ports
-                .iter()
-                .copied()
-                .filter(|port| *port != 0)
-                .collect();
-            ports.sort_unstable();
-            ports.dedup();
-            for port in ports {
-                out.push_str(&format!(
-                    "(allow network-outbound (remote tcp \"localhost:{port}\"))\n"
-                ));
-            }
+            emit_allowed_loopback_ports(&mut out, allowed_loopback_ports, &denied_ports);
         }
-        AgyPmNetworkPolicy::AgyModelApiAndLoopback { .. } => {
-            out.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
+        AgyPmNetworkPolicy::AgyModelApiAndLoopback {
+            allowed_loopback_ports,
+            ..
+        } => {
+            emit_allowed_loopback_ports(&mut out, allowed_loopback_ports, &denied_ports);
             out.push_str("(allow network-outbound (remote tcp \"*:443\"))\n");
             out.push_str("(allow network-outbound (remote udp \"*:53\"))\n");
             out.push_str(
@@ -832,14 +860,6 @@ fn build_seatbelt_profile_with_leader(
             );
         }
     }
-    let mut denied_ports: Vec<u16> = config
-        .denied_loopback_ports
-        .iter()
-        .copied()
-        .filter(|port| *port != 0)
-        .collect();
-    denied_ports.sort_unstable();
-    denied_ports.dedup();
     for port in denied_ports {
         out.push_str(&format!(
             "(deny network-outbound (remote ip \"localhost:{port}\"))\n"
@@ -850,6 +870,47 @@ fn build_seatbelt_profile_with_leader(
 
 pub fn build_seatbelt_profile(config: &AgyPmSandboxConfig) -> Result<String, AgyPmSandboxError> {
     build_seatbelt_profile_with_leader(config).map(|(profile, _)| profile)
+}
+
+fn emit_allowed_loopback_ports(out: &mut String, allowed: &[u16], denied: &[u16]) {
+    let mut ports: Vec<u16> = allowed
+        .iter()
+        .copied()
+        .filter(|port| *port != 0 && !denied.contains(port))
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    for port in ports {
+        out.push_str(&format!(
+            "(allow network-outbound (remote tcp \"localhost:{port}\"))\n"
+        ));
+    }
+}
+
+pub fn extract_loopback_http_port(raw_url: &str) -> Option<u16> {
+    let trimmed = raw_url.trim();
+    let after_scheme = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else {
+        return None;
+    };
+    let authority = after_scheme.split(['/', '?', '#']).next().map(str::trim)?;
+    let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
+        let end_bracket = rest.find(']')?;
+        let host = &rest[..end_bracket];
+        let port_part = rest[end_bracket + 1..].strip_prefix(':')?;
+        (host, port_part)
+    } else {
+        authority.rsplit_once(':')?
+    };
+    let is_loopback =
+        host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost");
+    if !is_loopback {
+        return None;
+    }
+    port_str.parse::<u16>().ok().filter(|port| *port != 0)
 }
 
 fn legacy_desk_prefix() -> Option<String> {
@@ -1030,7 +1091,8 @@ pub fn collect_default_read_policy_for(
             push_unique_path(&mut resolved_desk_dirs, resolved);
         }
         if let Some(tok_file) = host_ctx.token_file.as_deref() {
-            let resolved = validate_denied_read_path(tok_file, false)?;
+            let abs_tok = absolute_path(tok_file);
+            let resolved = validate_denied_read_path(&abs_tok, false)?;
             push_unique_path(&mut denied_read_paths, resolved);
         }
     }
@@ -1053,6 +1115,14 @@ pub fn collect_default_read_policy_for(
             let resolved = validate_denied_read_path(Path::new(value), false)?;
             push_unique_path(&mut resolved_desk_dirs, resolved);
         }
+    }
+
+    if home_dirs.is_empty() {
+        return Err(AgyPmSandboxError::InvalidPath {
+            field: "HOME",
+            detail: "HOME environment variable is required to derive user credential deny paths"
+                .to_string(),
+        });
     }
 
     let legacy_prefix = legacy_desk_prefix();
@@ -1228,10 +1298,23 @@ pub fn prepare_agy_pm_sandbox_command(
 
     let leader_guard = SandboxLeaderTmpGuard::create()?;
     let read_policy = collect_default_read_policy(cwd, turn_inputs, host, &command)?;
-    let denied_loopback_ports = host
-        .and_then(|h| h.desk_port)
-        .filter(|port| *port != 0)
-        .into_iter()
+    let mut denied_loopback_ports = Vec::new();
+    if let Some(host_ctx) = host {
+        if let Some(port) = host_ctx.desk_port.filter(|p| *p != 0) {
+            denied_loopback_ports.push(port);
+        }
+        if let Some(port) = host_ctx.attach_port.filter(|p| *p != 0)
+            && !denied_loopback_ports.contains(&port)
+        {
+            denied_loopback_ports.push(port);
+        }
+    }
+    let allowed_loopback_ports: Vec<u16> = turn_inputs
+        .map(|inputs| inputs.allowed_loopback_ports.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .copied()
+        .filter(|port| *port != 0 && !denied_loopback_ports.contains(port))
         .collect();
     let config = AgyPmSandboxConfig {
         leader_tmp_dir: leader_guard.path().to_path_buf(),
@@ -1240,6 +1323,7 @@ pub fn prepare_agy_pm_sandbox_command(
         allowed_read_subpaths: read_policy.allowed_read_subpaths,
         denied_loopback_ports,
         network_policy: AgyPmNetworkPolicy::AgyModelApiAndLoopback {
+            allowed_loopback_ports,
             allow_keychain_auth: read_policy.allow_keychain_auth,
         },
     };
@@ -1424,6 +1508,7 @@ pub fn wrap_std_command_with_support(
     for key in STRIPPED_DESK_SECRET_ENV_KEYS {
         cmd.env_remove(key);
     }
+    crate::vault::scrub_std_command_env(&mut cmd);
     cmd.env("TMPDIR", canon_leader_tmp);
     Ok((cmd, guard))
 }
@@ -1625,6 +1710,7 @@ mod tests {
             allowed_read_subpaths: vec![],
             denied_loopback_ports: vec![39999],
             network_policy: AgyPmNetworkPolicy::AgyModelApiAndLoopback {
+                allowed_loopback_ports: vec![39999, 41234, 41234],
                 allow_keychain_auth: false,
             },
         })
@@ -1632,13 +1718,21 @@ mod tests {
         assert!(!api_keychain_off.contains("com.apple.SecurityServer"));
         assert!(!api_keychain_off.contains("com.apple.nsurlsessiond"));
         assert!(api_keychain_off.contains("(deny process-exec (literal \"/usr/bin/security\"))\n"));
-        let allow_lo_idx = api_keychain_off
-            .find("(allow network-outbound (remote ip \"localhost:*\"))")
-            .expect("allow localhost");
-        let deny_desk_idx = api_keychain_off
-            .find("(deny network-outbound (remote ip \"localhost:39999\"))")
-            .expect("deny desk port");
-        assert!(allow_lo_idx < deny_desk_idx);
+        assert!(
+            !api_keychain_off.contains("(allow network-outbound (remote ip \"localhost:*\"))"),
+            "must never emit wildcard localhost:* outbound"
+        );
+        assert!(
+            api_keychain_off
+                .contains("(allow network-outbound (remote tcp \"localhost:41234\"))\n")
+        );
+        assert!(
+            !api_keychain_off
+                .contains("(allow network-outbound (remote tcp \"localhost:39999\"))\n")
+        );
+        assert!(
+            api_keychain_off.contains("(deny network-outbound (remote ip \"localhost:39999\"))\n")
+        );
 
         let api_keychain_on = build_seatbelt_profile(&AgyPmSandboxConfig {
             leader_tmp_dir: leader,
@@ -1647,6 +1741,7 @@ mod tests {
             allowed_read_subpaths: vec![],
             denied_loopback_ports: vec![],
             network_policy: AgyPmNetworkPolicy::AgyModelApiAndLoopback {
+                allowed_loopback_ports: vec![],
                 allow_keychain_auth: true,
             },
         })
@@ -1654,6 +1749,25 @@ mod tests {
         assert!(api_keychain_on.contains("com.apple.SecurityServer"));
         assert!(!api_keychain_on.contains("com.apple.nsurlsessiond"));
         assert!(!api_keychain_on.contains("(deny process-exec (literal \"/usr/bin/security\"))"));
+        assert!(!api_keychain_on.contains("(allow network-outbound (remote ip \"localhost:*\"))"));
+
+        assert_eq!(
+            extract_loopback_http_port("http://127.0.0.1:45678/mcp"),
+            Some(45678)
+        );
+        assert_eq!(
+            extract_loopback_http_port("HTTPS://LocalHost:8443/path?x=1"),
+            Some(8443)
+        );
+        assert_eq!(
+            extract_loopback_http_port("http://[::1]:9000/mcp"),
+            Some(9000)
+        );
+        assert_eq!(
+            extract_loopback_http_port("http://example.com:8080/mcp"),
+            None
+        );
+        assert_eq!(extract_loopback_http_port("http://127.0.0.1:0/mcp"), None);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1720,6 +1834,11 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    fn create_dangling_link_fixture(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).expect("dangling link fixture");
+    }
+
     #[test]
     fn default_read_policy_uses_host_context_fails_closed_on_bad_deny_and_scopes_attachments() {
         let temp_root = make_temp_dir("policy");
@@ -1749,6 +1868,11 @@ mod tests {
         fs::write(&token_file, "secret-token").expect("write token");
         let manifest_path = my_skill_mcp.join("manifest.json");
         fs::write(&manifest_path, "{}").expect("manifest");
+        #[cfg(unix)]
+        create_dangling_link_fixture(
+            &temp_root.join("missing-kube-target"),
+            &fake_home.join(".kube"),
+        );
 
         let turn_inputs = AgyPmSandboxTurnInputs {
             attachment_paths: Vec::new(),
@@ -1769,6 +1893,7 @@ mod tests {
             ],
             skill_mcp_config_path: None,
             staged_skills_dir_name: Some("skills-readonly".to_string()),
+            allowed_loopback_ports: vec![45679],
         };
 
         let host = AgyPmSandboxHostContext {
@@ -1776,6 +1901,7 @@ mod tests {
             lock_home: Some(lock_dir.clone()),
             token_file: Some(token_file.clone()),
             desk_port: Some(41234),
+            attach_port: Some(41235),
         };
         let env_entries = vec![("HOME".to_string(), fake_home.display().to_string())];
 
@@ -1829,6 +1955,12 @@ mod tests {
                 .denied_read_paths
                 .iter()
                 .any(|p| path_eq_ci(p, &canon_home.join("Library/Keychains")))
+        );
+        assert!(
+            policy
+                .denied_read_paths
+                .iter()
+                .any(|p| path_eq_ci(p, &canon_home.join(".kube")))
         );
         assert!(!policy.allow_keychain_auth);
 
@@ -1913,6 +2045,7 @@ mod tests {
             lock_home: None,
             token_file: None,
             desk_port: None,
+            attach_port: None,
         };
         let err = collect_default_read_policy_for(
             &clone_ws,
@@ -1924,6 +2057,34 @@ mod tests {
         )
         .expect_err("invalid data_dir must fail closed instead of dropping deny");
         assert_eq!(err.code(), AGY_PM_SANDBOX_UNAVAILABLE_CODE);
+
+        let no_home_err =
+            collect_default_read_policy_for(&clone_ws, None, Some(&host), &[], None, false)
+                .expect_err("missing HOME must fail closed instead of skipping credential denies");
+        assert_eq!(no_home_err.code(), AGY_PM_SANDBOX_UNAVAILABLE_CODE);
+
+        let rel_tok_host = AgyPmSandboxHostContext {
+            data_dir: None,
+            lock_home: None,
+            token_file: Some(PathBuf::from("relative-install-token")),
+            desk_port: None,
+            attach_port: None,
+        };
+        let rel_tok_policy = collect_default_read_policy_for(
+            &clone_ws,
+            None,
+            Some(&rel_tok_host),
+            &env_entries,
+            None,
+            false,
+        )
+        .expect("relative token_file should resolve against cwd");
+        assert!(
+            rel_tok_policy
+                .denied_read_paths
+                .iter()
+                .any(|p| p.ends_with("relative-install-token"))
+        );
 
         let parsed = parse_token_file_arg_from(["--port", "3000", "--token-file", "/tmp/tok"]);
         assert_eq!(parsed, Some(PathBuf::from("/tmp/tok")));

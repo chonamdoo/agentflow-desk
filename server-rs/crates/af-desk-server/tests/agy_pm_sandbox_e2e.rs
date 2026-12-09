@@ -6,21 +6,17 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command as StdCommand;
 
+#[cfg(target_os = "macos")]
+use af_desk_server::agy_acp::run_agy_pm_turn_with_default_sandbox_and_host;
 use af_desk_server::agy_acp::{
     AGY_ACP_ARGS, AcpTurnPlan, probe_sandboxed_agy_acp_session_new_with_support,
-    run_agy_pm_turn_with_sandbox_config,
-};
-#[cfg(target_os = "macos")]
-use af_desk_server::agy_acp::{
-    run_agy_pm_turn_with_default_sandbox, run_agy_pm_turn_with_default_sandbox_and_host,
+    run_agy_pm_turn_with_default_sandbox, run_agy_pm_turn_with_sandbox_config,
 };
 use af_desk_server::capability::{
     Capability, CapabilityState, ProbeCtx, Reason, snapshot_capabilities,
 };
 use af_desk_server::mcp_schema_compat::CLASS_B_OFF_ENV;
-#[cfg(target_os = "macos")]
-use af_desk_server::providers::SkillMcpAttachment;
-use af_desk_server::providers::SupportedProvider;
+use af_desk_server::providers::CAPABILITY_UNAVAILABLE_CODE;
 use af_desk_server::providers::agy_sandbox_profile::{
     AGY_PM_SANDBOX_OPT_IN_ENV, AGY_PM_SANDBOX_UNAVAILABLE_CODE, AgyPmNetworkPolicy,
     AgyPmSandboxConfig, AgyPmSandboxSupport, AgyPmSandboxUnsupportedReason, UNSHIP_TRIGGER,
@@ -29,9 +25,11 @@ use af_desk_server::providers::agy_sandbox_profile::{
 };
 #[cfg(target_os = "macos")]
 use af_desk_server::providers::agy_sandbox_profile::{
-    AgyPmSandboxHostContext, MACOS_SANDBOX_EXEC_BIN, SandboxProfileGuard,
-    wrap_std_command_with_support,
+    AgyPmSandboxHostContext, AgyPmSandboxTurnInputs, MACOS_SANDBOX_EXEC_BIN, SandboxProfileGuard,
+    collect_default_read_policy_for, wrap_std_command_with_support,
 };
+#[cfg(target_os = "macos")]
+use af_desk_server::providers::{ReadOnlyMcpAttachment, SkillMcpAttachment, SupportedProvider};
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
 use uuid::Uuid;
 
@@ -122,6 +120,7 @@ impl TempFixture {
             allowed_read_subpaths: vec![],
             denied_loopback_ports: vec![],
             network_policy: AgyPmNetworkPolicy::AgyModelApiAndLoopback {
+                allowed_loopback_ports: vec![],
                 allow_keychain_auth: true,
             },
         }
@@ -179,6 +178,7 @@ fn profile_generation_and_path_injection_guards_fail_closed() {
     assert!(api_profile.contains("(allow network-outbound (remote tcp \"*:443\"))"));
     assert!(api_profile.contains("(allow network-outbound (remote udp \"*:53\"))"));
     assert!(!api_profile.contains("(allow network-outbound (remote ip \"*:53\"))"));
+    assert!(!api_profile.contains("(allow network-outbound (remote ip \"localhost:*\"))"));
     assert!(!api_profile.contains("(allow mach*)"));
     assert!(!api_profile.contains("(allow ipc*)"));
 
@@ -282,7 +282,7 @@ async fn class_b_off_and_opt_in_disabled_fail_closed_without_spawn() {
         )
         .await
         .expect_err("disabled sandbox must fail closed");
-        assert_eq!(err.code, AGY_PM_SANDBOX_UNAVAILABLE_CODE);
+        assert_eq!(err.code, CAPABILITY_UNAVAILABLE_CODE);
 
         let mut default_cmd = tokio::process::Command::new(&trap_script);
         default_cmd.args(AGY_ACP_ARGS);
@@ -294,7 +294,7 @@ async fn class_b_off_and_opt_in_disabled_fail_closed_without_spawn() {
         )
         .await
         .expect_err("default sandbox must fail closed");
-        assert_eq!(default_err.code, AGY_PM_SANDBOX_UNAVAILABLE_CODE);
+        assert_eq!(default_err.code, CAPABILITY_UNAVAILABLE_CODE);
 
         let init_err = probe_sandboxed_agy_acp_session_new_with_support(
             &trap_script,
@@ -556,17 +556,29 @@ fn macos_seatbelt_strict_loopback_enforces_fs_port_pasteboard_and_nested_isolati
 #[test]
 fn macos_seatbelt_api_policy_allows_local_ls_bind_and_blocks_non_443_and_pasteboard() {
     let fx = TempFixture::create("macos-api");
-    let cfg = fx.api_config();
+    let allowed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind allowed mcp");
+    let allowed_port = allowed_listener.local_addr().expect("allowed addr").port();
+    let blocked_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind unallowed cdp");
+    let blocked_port = blocked_listener.local_addr().expect("blocked addr").port();
+    let mut cfg = fx.api_config();
+    cfg.network_policy = AgyPmNetworkPolicy::AgyModelApiAndLoopback {
+        allowed_loopback_ports: vec![allowed_port],
+        allow_keychain_auth: true,
+    };
 
     let local_ls_bind = run_sandboxed_sh(
         &cfg,
-        "python3 -c \"import socket, threading\ns=socket.socket()\ns.bind(('127.0.0.1',0))\np=s.getsockname()[1]\ns.listen(1)\ndef srv():\n c,_=s.accept(); c.sendall(b'LS_OK'); c.close()\nt=threading.Thread(target=srv,daemon=True); t.start()\nc=socket.create_connection(('127.0.0.1',p),2)\nassert c.recv(5)==b'LS_OK'\nc.close(); s.close()\"",
+        &format!(
+            "/usr/bin/python3 -c \"import socket\ns=socket.socket()\ns.bind(('127.0.0.1',0))\ns.listen(1)\nc=socket.create_connection(('127.0.0.1',{allowed_port}),2)\nc.close()\ntry:\n socket.create_connection(('127.0.0.1',{blocked_port}),2)\n raise SystemExit(77)\nexcept PermissionError:\n pass\ns.close()\""
+        ),
     );
     assert!(
         local_ls_bind.status.success(),
-        "local LS bind+inbound+outbound must succeed under AgyModelApiAndLoopback: {}",
+        "explicit allowed loopback port and bind must succeed while unallowed CDP/attach loopback port fails with EPERM: {}",
         String::from_utf8_lossy(&local_ls_bind.stderr)
     );
+    drop(allowed_listener);
+    drop(blocked_listener);
 
     let ext_80 = run_sandboxed_sh(
         &cfg,
@@ -702,6 +714,7 @@ fn macos_disable_to_fail_mutations_prove_write_read_and_network_denies() {
         allowed_read_subpaths: vec![data_root.join("skills-readonly")],
         denied_loopback_ports: vec![desk_port],
         network_policy: AgyPmNetworkPolicy::AgyModelApiAndLoopback {
+            allowed_loopback_ports: vec![],
             allow_keychain_auth: false,
         },
     };
@@ -747,10 +760,17 @@ fn macos_disable_to_fail_mutations_prove_write_read_and_network_denies() {
         .expect("run mutated opt_a");
     assert!(leaked_out.status.success());
 
-    let mutated_no_desk_port_deny = opt_a_profile.replace(
-        &format!("(deny network-outbound (remote ip \"localhost:{desk_port}\"))\n"),
-        "",
-    );
+    let mutated_no_desk_port_deny = opt_a_profile
+        .replace(
+            &format!("(deny network-outbound (remote ip \"localhost:{desk_port}\"))\n"),
+            "",
+        )
+        .replace(
+            "(allow network-outbound (remote tcp \"*:443\"))\n",
+            &format!(
+                "(allow network-outbound (remote tcp \"localhost:{desk_port}\"))\n(allow network-outbound (remote tcp \"*:443\"))\n"
+            ),
+        );
     assert_ne!(mutated_no_desk_port_deny, opt_a_profile);
     let no_port_deny_guard = SandboxProfileGuard::write_profile(&mutated_no_desk_port_deny)
         .expect("write mutated desk_port");
@@ -809,6 +829,7 @@ async fn macos_default_sandbox_config_blocks_desk_db_wal_shm_home_creds_and_pres
     }
 
     let ssh_key = fake_home.join(".ssh/id_rsa");
+    let ssh_key_upper_dir = fake_home.join(".SSH/id_rsa");
     let aws_cred = fake_home.join(".aws/credentials");
     let codex_auth = fake_home.join(".codex/auth.json");
     let claude_cred = fake_home.join(".claude/.credentials.json");
@@ -819,6 +840,7 @@ async fn macos_default_sandbox_config_blocks_desk_db_wal_shm_home_creds_and_pres
     let install_token = fake_desk_data.join("install-token");
     let secrets_json = fake_desk_data.join("secrets.json");
     let secrets_json_upper = fake_desk_data.join("SECRETS.JSON");
+    let data_dir_upper = fx.root.join("DESK (DATA); CASE/secrets.json");
     let vault_enc = fake_desk_data.join("vault.enc.json");
     let agent_config_mcp = fake_desk_data.join("agent-config-mcp.json");
     let other_profile_token = other_profile.join("token.json");
@@ -865,6 +887,10 @@ async fn macos_default_sandbox_config_blocks_desk_db_wal_shm_home_creds_and_pres
 
     let desk_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind desk port");
     let desk_port = desk_listener.local_addr().expect("desk addr").port();
+    let attach_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind attach port");
+    let attach_port = attach_listener.local_addr().expect("attach addr").port();
+    let cdp_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind cdp port");
+    let cdp_port = cdp_listener.local_addr().expect("cdp addr").port();
     let mcp_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mcp port");
     let mcp_port = mcp_listener.local_addr().expect("mcp addr").port();
 
@@ -878,7 +904,7 @@ if printf 'bad' > '{}' 2>/dev/null; then exit 91; fi
 if printf 'bad' > '{}' 2>/dev/null; then exit 90; fi
 if ln '{}' "$TMPDIR/hardlink-escape.json" 2>/dev/null; then exit 89; fi
 for denied in \
-  '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}'; do
+  '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}'; do
   if cat "$denied" >/dev/null 2>&1; then exit 92; fi
 done
 if ls '{}' >/dev/null 2>&1; then exit 93; fi
@@ -887,6 +913,8 @@ if ls '{}' >/dev/null 2>&1; then exit 95; fi
 if /usr/bin/security list-keychains >/dev/null 2>&1; then exit 81; fi
 if /bin/ps -p 1 -o command= >/dev/null 2>&1; then exit 82; fi
 if /usr/bin/python3 -c "import socket; s=socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', {})); s.close()" >/dev/null 2>&1; then exit 83; fi
+if /usr/bin/python3 -c "import socket; s=socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', {})); s.close()" >/dev/null 2>&1; then exit 79; fi
+if /usr/bin/python3 -c "import socket; s=socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', {})); s.close()" >/dev/null 2>&1; then exit 78; fi
 /usr/bin/python3 -c "import socket; s=socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', {})); s.close()" || exit 84
 cat '{}' | grep -q 'ATTACHMENT_READABLE_OK' || exit 85
 cat '{}' | grep -q 'skills' || exit 86
@@ -932,6 +960,7 @@ done
         lock_secret.display(),
         secrets_json.display(),
         secrets_json_upper.display(),
+        data_dir_upper.display(),
         vault_enc.display(),
         agent_config_mcp.display(),
         other_profile_token.display(),
@@ -941,6 +970,7 @@ done
         other_attachment.display(),
         escape_symlink.display(),
         ssh_key.display(),
+        ssh_key_upper_dir.display(),
         aws_cred.display(),
         codex_auth.display(),
         claude_cred.display(),
@@ -948,6 +978,8 @@ done
         fake_desk_data.join("tmp").display(),
         fake_desk_data.join("profiles").display(),
         desk_port,
+        attach_port,
+        cdp_port,
         mcp_port,
         my_attachment.display(),
         skill_manifest.display(),
@@ -959,6 +991,15 @@ done
 
     let mut plan = read_only_plan("inspect repo with default sandbox config");
     plan.extra_readable_dirs = vec![my_att_dir.clone()];
+    plan.readonly_mcp = Some(Box::new(ReadOnlyMcpAttachment {
+        url: format!("http://127.0.0.1:{mcp_port}/mcp"),
+        token: "mcp-test-tok".to_string(),
+        server_name: "afdesk_ro".to_string(),
+        allowed_tool_names: vec!["get_project_status".to_string()],
+        mcp_config_path: None,
+        codex_code_mode: None,
+        pm_swarm: None,
+    }));
     plan.skill_mcp = Some(Box::new(SkillMcpAttachment {
         server_name: "af_skills".to_string(),
         command: PathBuf::from("/usr/local/bin/af"),
@@ -977,6 +1018,7 @@ done
         lock_home: Some(fake_lock.clone()),
         token_file: Some(custom_token_file.clone()),
         desk_port: Some(desk_port),
+        attach_port: Some(attach_port),
     };
 
     let mut cmd = tokio::process::Command::new(&fake_cli);
@@ -1008,6 +1050,8 @@ done
     assert!(!repo_escape.exists());
     assert!(!allowed_write_escape.exists());
     drop(desk_listener);
+    drop(attach_listener);
+    drop(cdp_listener);
     drop(mcp_listener);
 
     let nested_cmd = tokio::process::Command::new(MACOS_SANDBOX_EXEC_BIN);
@@ -1019,7 +1063,7 @@ done
     )
     .await
     .expect_err("nested sandbox-exec must be rejected fail-closed");
-    assert_eq!(nested_err.code, AGY_PM_SANDBOX_UNAVAILABLE_CODE);
+    assert_eq!(nested_err.code, CAPABILITY_UNAVAILABLE_CODE);
 }
 
 #[cfg(target_os = "macos")]
@@ -1397,7 +1441,53 @@ async fn macos_live_agy_acp_initialize_and_session_new_succeed_under_production_
     use std::os::unix::fs::PermissionsExt;
 
     let fx = TempFixture::create("live-session-new");
-    let cfg = fx.api_config();
+    let prod_data = fx.root.join("prod-data");
+    let prod_lock = fx.root.join("prod-lock");
+    let prod_token = fx.root.join("prod-install-token");
+    let prod_att = prod_data.join("chat-attachments/sessions/s-prod");
+    for dir in [&prod_data, &prod_lock, &prod_att] {
+        fs::create_dir_all(dir).expect("mkdir prod");
+    }
+    fs::write(&prod_token, "prod-token-secret").expect("write prod token");
+    let host_home = std::env::var("HOME").unwrap_or_else(|_| fx.root.display().to_string());
+    let env_entries = vec![("HOME".to_string(), host_home)];
+    let host_ctx = AgyPmSandboxHostContext {
+        data_dir: Some(prod_data.clone()),
+        lock_home: Some(prod_lock),
+        token_file: Some(prod_token),
+        desk_port: Some(41234),
+        attach_port: Some(41235),
+    };
+    let turn_inputs = AgyPmSandboxTurnInputs {
+        attachment_paths: vec![],
+        extra_readable_dirs: vec![prod_att],
+        skill_mcp_args: vec![],
+        skill_mcp_config_path: None,
+        staged_skills_dir_name: Some("skills-readonly".to_string()),
+        allowed_loopback_ports: vec![],
+    };
+    let prod_policy = collect_default_read_policy_for(
+        &fx.repo,
+        Some(&turn_inputs),
+        Some(&host_ctx),
+        &env_entries,
+        None,
+        false,
+    )
+    .expect("build production read policy");
+    let cfg = AgyPmSandboxConfig {
+        leader_tmp_dir: fx.leader_tmp.clone(),
+        workspace_root: Some(fx.repo.clone()),
+        denied_read_paths: prod_policy.denied_read_paths,
+        allowed_read_subpaths: prod_policy.allowed_read_subpaths,
+        denied_loopback_ports: vec![41234, 41235],
+        network_policy: AgyPmNetworkPolicy::AgyModelApiAndLoopback {
+            allowed_loopback_ports: vec![],
+            allow_keychain_auth: prod_policy.allow_keychain_auth,
+        },
+    };
+    let rendered = build_seatbelt_profile(&cfg).expect("render production seatbelt profile");
+    assert!(!rendered.contains("(allow network-outbound (remote ip \"localhost:*\"))"));
 
     let hermetic_acp = fx.root.join("hermetic-acp.sh");
     fs::write(

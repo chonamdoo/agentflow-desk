@@ -556,6 +556,7 @@ impl ServerState {
                 token_file:
                     crate::providers::agy_sandbox_profile::parse_token_file_from_process_args(),
                 desk_port: (bound_port > 0).then_some(bound_port),
+                attach_port: None,
             },
         );
         if config.legacy_upstream.is_none() && db.is_some() && bound_port > 0 {
@@ -824,6 +825,7 @@ impl ServerState {
         let attach_port = state.config.effective_attach_port();
         let listener = TcpListener::bind(("127.0.0.1", attach_port)).await?;
         let bound_port = listener.local_addr()?.port();
+        state.batch3_state.set_sandbox_attach_port(bound_port);
         if let Some(manager) = &state.qa_browser {
             manager.protect_port(bound_port);
         }
