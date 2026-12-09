@@ -925,3 +925,59 @@ async fn estop_set_and_release_over_http_and_mcp_drive_the_pm_admission_hold() {
 
     h.finish().await;
 }
+
+#[tokio::test]
+async fn respond_drops_the_wake_parked_for_a_queued_role_turn() {
+    let h = Harness::start("respond-drain").await;
+    let (alpha, _) = h.project("Alpha").await;
+    let pm_sid = pm_session(&h, &alpha).await;
+    let (st, first) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{pm_sid}/messages"),
+            Some(json!({ "text": "SLOW_TURN first" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{first}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while h.call_count() < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "first turn never launched"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (st, queued) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{pm_sid}/messages"),
+            Some(json!({ "text": "queued behind slow turn" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{queued}");
+    assert_eq!(parked_wakes(&h, &pm_sid), 1);
+
+    let (st, responded) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{pm_sid}/respond"),
+            Some(json!({ "input": { "text": "manual response" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{responded}");
+    assert_eq!(
+        parked_wakes(&h, &pm_sid),
+        0,
+        "respond must drop wakes parked for queued turns"
+    );
+    let (st, _) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{pm_sid}/interrupt"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    h.wait_idle(&pm_sid, 3).await;
+    h.finish().await;
+}
