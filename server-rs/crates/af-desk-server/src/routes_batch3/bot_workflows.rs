@@ -147,21 +147,13 @@ pub async fn handle_bot_workflows_subroute(
         };
         let bid_stop = bid.clone();
         let stop_check = run_db(ctx.db, move |db| {
-            let bot_paused = db
-                .get_bot(&bid_stop)
-                .ok()
-                .and_then(|v| {
-                    v.get("state")
-                        .and_then(Value::as_str)
-                        .map(|s| s.eq_ignore_ascii_case("paused"))
-                })
-                .unwrap_or(false);
+            let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bid_stop);
             Ok(crate::policy_shadow::enforce_stop_policy(
                 db, host_mode, bot_paused, false,
             ))
         })
         .await;
-        if let Ok(Err(reason)) = stop_check {
+        if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
             return Some(crate::policy_shadow::stop_deny_http_response(
                 reason,
                 ctx.csp_host,
@@ -293,13 +285,7 @@ pub async fn handle_workflow_handoff_complete(
             .get_workflow_run_bot_id(&rid_stop)
             .ok()
             .flatten()
-            .and_then(|bid| db.get_bot(&bid).ok())
-            .and_then(|v| {
-                v.get("state")
-                    .and_then(Value::as_str)
-                    .map(|s| s.eq_ignore_ascii_case("paused"))
-            })
-            .unwrap_or(false);
+            .is_some_and(|bid| crate::policy_shadow::is_bot_scope_paused(db, &bid));
         Ok(crate::policy_shadow::enforce_stop_policy(
             db,
             host_mode_adv,
@@ -308,7 +294,7 @@ pub async fn handle_workflow_handoff_complete(
         ))
     })
     .await;
-    if let Ok(Err(reason)) = stop_check {
+    if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
         return crate::policy_shadow::stop_deny_http_response(reason, ctx.csp_host, ctx.skip_csp);
     }
     let shadow_db = std::sync::Arc::clone(ctx.db);

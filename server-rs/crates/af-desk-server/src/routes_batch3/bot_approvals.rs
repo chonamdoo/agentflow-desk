@@ -12,7 +12,6 @@ use crate::auth::try_decode_uri_component;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
-use crate::routes_batch3::connectors_runtime::require_connector_gate_open;
 use crate::routes_wave0::json_response_opts;
 
 fn parse_question_options(body: &Value) -> Vec<String> {
@@ -321,9 +320,6 @@ async fn handle_answer_approval(
     if let Some(err_resp) = reject_readonly_actor(ctx) {
         return err_resp;
     }
-    if let Err(resp) = require_connector_gate_open(ctx).await {
-        return resp;
-    }
     let b1 = ctx.as_batch1();
     let body = match ctx.parse_json() {
         Ok(v) => v,
@@ -352,7 +348,16 @@ async fn handle_answer_approval(
         .and_then(Value::as_i64);
     let actor = actor_or_default(ctx);
 
+    let host_mode = ctx.host_state.current_mode();
     let res = run_db(ctx.db, move |db| {
+        if !selected_option.eq_ignore_ascii_case("cancel") {
+            let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bot_id);
+            if let Err(reason) =
+                crate::policy_shadow::enforce_stop_policy(db, host_mode, bot_paused, false)
+            {
+                return Err(crate::policy_shadow::stop_deny_db_error(reason));
+            }
+        }
         let resolved_run_id = if let Some(rid) = body_run_id {
             rid
         } else if let Some(stripped) = approval_id.strip_prefix("needs_you:") {

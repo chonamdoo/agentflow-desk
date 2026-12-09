@@ -1013,6 +1013,17 @@ pub async fn handle(
         if let Err(att_err) = validate_chat_attachments(&body) {
             return Some(ctx.err(att_err.status, att_err.code, &att_err.message));
         }
+        if body
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(is_af_inbox_id)
+        {
+            return Some(ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_session_id",
+                "Session id cannot use reserved af: prefix.",
+            ));
+        }
         let data_dir = ctx.data_dir.to_path_buf();
         let body_create = body.clone();
         let has_initial_attachments = body
@@ -1922,8 +1933,14 @@ async fn handle_session_switch_account(
     let data_dir = ctx.data_dir.to_path_buf();
     let sid_db = sid.clone();
     let gate_retry = retry_prompt.is_some();
+    let switch_host_mode = ctx.host_state.current_mode();
     let outcome = match run_db(ctx.db, move |db| {
         if gate_retry {
+            if let Err(reason) =
+                crate::policy_shadow::enforce_stop_policy(db, switch_host_mode, false, false)
+            {
+                return Err(crate::policy_shadow::stop_deny_db_error(reason));
+            }
             let current = db.get_session(&sid_db)?;
             authorize_session_turn(db, &current.role, current.project_id.as_deref())?;
         }

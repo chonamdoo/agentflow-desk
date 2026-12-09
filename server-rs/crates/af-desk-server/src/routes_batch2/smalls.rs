@@ -495,6 +495,10 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         );
     }
 
+    let estop_rx = ctx
+        .server_state
+        .as_ref()
+        .map(|s| s.batch3_state.subscribe_estop_sweep());
     let img_host_mode = ctx.host_state.current_mode();
     let img_stop_check = run_db(ctx.db, move |db| {
         Ok(crate::policy_shadow::enforce_stop_policy(
@@ -505,7 +509,7 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         ))
     })
     .await;
-    if let Ok(Err(reason)) = img_stop_check {
+    if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(img_stop_check) {
         return crate::policy_shadow::stop_deny_http_response(reason, ctx.csp_host, ctx.skip_csp);
     }
 
@@ -556,7 +560,7 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
                     },
                 );
             });
-            generate_codex_test_image(&probe_env, &req.prompt).await
+            generate_codex_test_image(&probe_env, &req.prompt, estop_rx).await
         }
     };
 
@@ -589,6 +593,11 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
                 ),
             }
         }
+        Err((code, _)) if code == "estop_active" => crate::policy_shadow::stop_deny_http_response(
+            af_protocol::policy::PolicyDenyReason::EstopActive,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
         Err((code, msg)) => b2_ok(
             ctx,
             &json!({
@@ -845,6 +854,7 @@ async fn generate_gemini_test_image(
 async fn generate_codex_test_image(
     probe_env: &SetupProbeEnv,
     prompt: &str,
+    mut estop_rx: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> Result<(Vec<u8>, String, String), (String, String)> {
     let bin = find_executable(SupportedProvider::Codex.id(), probe_env).ok_or_else(|| {
         (
@@ -860,12 +870,17 @@ async fn generate_codex_test_image(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|e| {
         (
             "codex_spawn_failed".to_string(),
             format!("Failed to spawn codex: {e}"),
         )
     })?;
+    let child_pgid = child.id();
+    let mut pg_guard =
+        crate::providers::drivers::ProcessGroupGuard::new(child_pgid, Duration::from_millis(600));
     let mut stdin = child.stdin.take().ok_or_else(|| {
         (
             "codex_io_failed".to_string(),
@@ -880,7 +895,15 @@ async fn generate_codex_test_image(
     })?;
     let mut lines = BufReader::new(stdout).lines();
 
-    let outcome = tokio::time::timeout(CODEX_RPC_TIMEOUT, async {
+    let estop_wait = async {
+        match estop_rx.as_mut() {
+            Some(rx) => {
+                let _ = rx.changed().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let rpc_fut = tokio::time::timeout(CODEX_RPC_TIMEOUT, async {
         initialize_codex_metadata(&mut stdin, &mut lines, false)
             .await
             .map_err(|e| ("codex_init_failed".to_string(), e))?;
@@ -954,7 +977,10 @@ async fn generate_codex_test_image(
             if method == "item/completed" {
                 let item = &msg["params"]["item"];
                 if let Some(arr) = item.get("generatedImages").and_then(Value::as_array)
-                    && let Some(first_path) = arr.first().and_then(|g| g.get("path")).and_then(Value::as_str)
+                    && let Some(first_path) = arr
+                        .first()
+                        .and_then(|g| g.get("path"))
+                        .and_then(Value::as_str)
                 {
                     image_path = Some(PathBuf::from(first_path));
                 }
@@ -979,7 +1005,10 @@ async fn generate_codex_test_image(
                 format!("Generated image unreadable: {e}"),
             )
         })?;
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() as usize > MAX_GENERATED_IMAGE_BYTES {
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.len() as usize > MAX_GENERATED_IMAGE_BYTES
+        {
             return Err((
                 "invalid_image_data".to_string(),
                 "Generated Codex image file is invalid or too large".to_string(),
@@ -991,11 +1020,38 @@ async fn generate_codex_test_image(
         } else {
             "image/png"
         };
-        Ok((bytes, mime.to_string(), ImageEngineKind::Codex.default_model().to_string()))
-    })
-    .await;
+        Ok((
+            bytes,
+            mime.to_string(),
+            ImageEngineKind::Codex.default_model().to_string(),
+        ))
+    });
+
+    let outcome = tokio::select! {
+        biased;
+        _ = estop_wait => {
+            let _ = child.kill().await;
+            crate::providers::drivers::reap_child_process_group(
+                child_pgid,
+                Duration::from_millis(600),
+            )
+            .await;
+            pg_guard.disarm();
+            return Err((
+                "estop_active".to_string(),
+                crate::policy_shadow::stop_deny_message(
+                    af_protocol::policy::PolicyDenyReason::EstopActive,
+                )
+                .to_string(),
+            ));
+        }
+        res = rpc_fut => res,
+    };
 
     let _ = child.kill().await;
+    crate::providers::drivers::reap_child_process_group(child_pgid, Duration::from_millis(600))
+        .await;
+    pg_guard.disarm();
     match outcome {
         Ok(res) => res,
         Err(_) => Err((

@@ -352,7 +352,7 @@ pub async fn handle(
                 ))
             })
             .await;
-            if let Ok(Err(reason)) = stop_check {
+            if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
                 return Some(crate::policy_shadow::stop_deny_http_response(
                     reason,
                     ctx.csp_host,
@@ -415,23 +415,6 @@ pub async fn handle(
             || body.get("human").and_then(Value::as_bool).unwrap_or(false);
         let force_cleanup = body.get("forceCleanup").and_then(Value::as_bool);
         if op == "start" || op == "pm-start" {
-            let start_host_mode = ctx.host_state.current_mode();
-            let stop_check = run_db(ctx.db, move |db| {
-                Ok(crate::policy_shadow::enforce_stop_policy(
-                    db,
-                    start_host_mode,
-                    false,
-                    false,
-                ))
-            })
-            .await;
-            if let Ok(Err(reason)) = stop_check {
-                return Some(crate::policy_shadow::stop_deny_http_response(
-                    reason,
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
             let shadow_db = Arc::clone(ctx.db);
             let shadow_data_dir = ctx.data_dir.to_path_buf();
             let shadow_host_mode = ctx.host_state.current_mode();

@@ -20,10 +20,28 @@ exempt_files = {
     src_rel + "/policy_shadow.rs",
 }
 
+exempt_provider_cmd_files = exempt_files | {
+    src_rel + "/providers/codex.rs",
+    src_rel + "/providers/claude.rs",
+    src_rel + "/providers/agy.rs",
+    src_rel + "/providers/agy_sandbox_profile.rs",
+    src_rel + "/routes_batch2/smalls_history.rs",
+    src_rel + "/routes_batch2/providers_secrets.rs",
+    src_rel + "/setup_status.rs",
+    src_rel + "/config.rs",
+}
+
+exempt_wrapper_fns = {
+    (src_rel + "/bot_chat_runner.rs", "run_legacy_readonly_subagent_one_shot"),
+    (src_rel + "/routes_batch2/smalls.rs", "generate_codex_test_image"),
+}
+
 direct_launch_tokens = (
     "run_turn(",
     "run_turn_with_evidence(",
     "run_turn_with_evidence_and_approval(",
+    "run_one_shot(",
+    "execute_managed_one_shot(",
     "run_legacy_readonly_subagent_one_shot(",
     "generate_codex_test_image(",
     "generate_openai_test_image(",
@@ -32,6 +50,8 @@ direct_launch_tokens = (
     "start_bot_workflow_run(",
     "complete_workflow_handoff_and_advance(",
     "create_automation_run_with_details(",
+    "create_automation_run(",
+    "create_bot_run(",
 )
 
 af_invoke_token = "invoke_af_with_options("
@@ -42,6 +62,14 @@ af_start_indicators = (
     "with_exec_args(",
 )
 
+provider_cmd_literal_re = re.compile(
+    r'Command::new\s*\(\s*"(?:claude|codex|gemini|agy)"\s*\)'
+)
+provider_cmd_fn_indicators = (
+    "SupportedProvider::",
+    "\"app-server\"",
+)
+
 gate_tokens = (
     "enforce_stop_policy(",
     "enforce_stop_with_input(",
@@ -50,6 +78,7 @@ gate_tokens = (
 
 cfg_test_re = re.compile(r"#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b[^\]]*)\)\s*\]")
 fn_re = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
+discard_stmt_re = re.compile(r"(?:^|[;{}])\s*(?:let\s+_\s*=|drop\s*\()\s*[^;{}]*$")
 
 
 def strip_code(text, keep_strings=False):
@@ -200,6 +229,52 @@ def find_all(code, token):
         pos = code.find(token, pos + 1)
 
 
+def is_discarded_gate(body, rel_pos):
+    prefix = body[:rel_pos]
+    if discard_stmt_re.search(prefix):
+        return True
+    idx = len(prefix) - 1
+    brace_depth = 0
+    paren_depth = 0
+    while idx >= 0:
+        ch = prefix[idx]
+        if ch == "}":
+            brace_depth += 1
+        elif ch == "{":
+            if brace_depth == 0:
+                before_brace = prefix[:idx]
+                if re.search(r"(?:^|[;{}])\s*let\s+_\s*=[^;{}]*\brun_db\s*\([^;{}]*$", before_brace):
+                    return True
+                break
+            brace_depth -= 1
+        elif ch == ")":
+            paren_depth += 1
+        elif ch == "(":
+            if paren_depth == 0:
+                before_paren = prefix[:idx]
+                if re.search(r"(?:^|[;{}])\s*let\s+_\s*=[^;{}]*\brun_db\s*$", before_paren):
+                    return True
+            else:
+                paren_depth -= 1
+        idx -= 1
+    return False
+
+
+def collect_gates(body, fn_start):
+    valid = []
+    discarded = []
+    for gt in gate_tokens:
+        for rel_pos in find_all(body, gt):
+            abs_pos = fn_start + rel_pos
+            if is_discarded_gate(body, rel_pos):
+                discarded.append(abs_pos)
+            else:
+                valid.append(abs_pos)
+    valid.sort()
+    discarded.sort()
+    return valid, discarded
+
+
 violations = []
 base = os.path.join(root, src_rel)
 if os.path.isdir(base):
@@ -226,15 +301,25 @@ if os.path.isdir(base):
 
             fns = [f for f in fn_spans(code) if live(f[0])]
             by_fn = {}
+
+            def add_call(pos, token):
+                if not live(pos):
+                    return
+                inner = [f for f in fns if f[0] <= pos < f[1]]
+                if not inner:
+                    return
+                f = min(inner, key=lambda s: s[1] - s[0])
+                if (rel, f[2]) in exempt_wrapper_fns:
+                    return
+                by_fn.setdefault(f, []).append((pos, token))
+
             for token in direct_launch_tokens:
                 for pos in find_all(code, token):
-                    if not live(pos):
-                        continue
-                    inner = [f for f in fns if f[0] <= pos < f[1]]
-                    if not inner:
-                        continue
-                    f = min(inner, key=lambda s: s[1] - s[0])
-                    by_fn.setdefault(f, []).append((pos, token))
+                    if token == "create_automation_run_with_details(":
+                        call_snippet = code_with_str[pos:min(len(code_with_str), pos + 260)]
+                        if "\"skipped\"" in call_snippet:
+                            continue
+                    add_call(pos, token)
 
             for pos in find_all(code, af_invoke_token):
                 if not live(pos):
@@ -243,41 +328,85 @@ if os.path.isdir(base):
                 if not inner:
                     continue
                 f = min(inner, key=lambda s: s[1] - s[0])
+                call_block = code_with_str[pos:min(f[1], pos + 450)]
+                if "AfCallKind::Read" in call_block:
+                    continue
+                prior_ctx = code_with_str[max(f[0], pos - 1200):pos]
+                if "op == \"project-remove\"" in prior_ctx:
+                    continue
                 body_str = code_with_str[f[0]:f[1]]
                 if any(ind in body_str for ind in af_start_indicators):
-                    by_fn.setdefault(f, []).append((pos, af_invoke_token))
+                    add_call(pos, af_invoke_token)
 
-            if rel == src_rel + "/schedule.rs":
-                for pos in find_all(code, "create_bot_run("):
+            if rel not in exempt_provider_cmd_files:
+                for pos in find_all(code, "Command::new("):
                     if not live(pos):
                         continue
                     inner = [f for f in fns if f[0] <= pos < f[1]]
                     if not inner:
                         continue
                     f = min(inner, key=lambda s: s[1] - s[0])
-                    by_fn.setdefault(f, []).append((pos, "create_bot_run("))
+                    snippet_str = code_with_str[pos:min(f[1], pos + 80)]
+                    body_str = code_with_str[f[0]:f[1]]
+                    if provider_cmd_literal_re.match(snippet_str) or any(
+                        ind in body_str for ind in provider_cmd_fn_indicators
+                    ):
+                        add_call(pos, "Command::new(")
 
             if rel == src_rel + "/orchestration/role_wake.rs":
                 for pos in find_all(code, "deliver_wake("):
-                    if not live(pos):
-                        continue
-                    inner = [f for f in fns if f[0] <= pos < f[1]]
-                    if not inner:
-                        continue
-                    f = min(inner, key=lambda s: s[1] - s[0])
-                    by_fn.setdefault(f, []).append((pos, "deliver_wake("))
+                    add_call(pos, "deliver_wake(")
 
             for f, calls in by_fn.items():
                 body = code[f[0]:f[1]]
-                has_gate = any(gt in body for gt in gate_tokens)
-                if not has_gate:
-                    first_pos, tok = min(calls, key=lambda item: item[0])
-                    violations.append((
-                        rel,
-                        line_of(first_pos),
-                        "fn:" + f[2],
-                        "execution site " + f[2] + " invokes " + tok + " without enforcing policy gate (enforce_stop_policy / effective_policy)",
-                    ))
+                valid_gates, discarded_gates = collect_gates(body, f[0])
+                calls.sort(key=lambda item: item[0])
+                last_by_token = {}
+                for lpos, tok in calls:
+                    prev_same = last_by_token.get(tok)
+                    last_by_token[tok] = lpos
+                    if prev_same is None:
+                        has_preceding = any(g < lpos for g in valid_gates)
+                        if not has_preceding:
+                            if any(g < lpos for g in discarded_gates):
+                                msg = (
+                                    "execution site "
+                                    + f[2]
+                                    + " discards policy gate result before invoking "
+                                    + tok
+                                )
+                                key = "fn:" + f[2] + ":discard:" + str(line_of(lpos))
+                            elif any(g > lpos for g in valid_gates):
+                                msg = (
+                                    "execution site "
+                                    + f[2]
+                                    + " invokes "
+                                    + tok
+                                    + " before policy gate (gate must precede launch)"
+                                )
+                                key = "fn:" + f[2] + ":order:" + str(line_of(lpos))
+                            else:
+                                msg = (
+                                    "execution site "
+                                    + f[2]
+                                    + " invokes "
+                                    + tok
+                                    + " without enforcing policy gate (enforce_stop_policy / effective_policy)"
+                                )
+                                key = "fn:" + f[2] + ":missing:" + str(line_of(lpos))
+                            violations.append((rel, line_of(lpos), key, msg))
+                    else:
+                        has_between = any(prev_same < g < lpos for g in valid_gates)
+                        if not has_between:
+                            msg = (
+                                "execution site "
+                                + f[2]
+                                + " re-invokes "
+                                + tok
+                                + " without re-enforcing policy gate before retry/fallback"
+                            )
+                            key = "fn:" + f[2] + ":reinvoke:" + str(line_of(lpos))
+                            violations.append((rel, line_of(lpos), key, msg))
 
 violations.sort()
 items = [

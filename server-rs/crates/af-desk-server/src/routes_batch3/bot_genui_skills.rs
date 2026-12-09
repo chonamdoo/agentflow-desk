@@ -512,15 +512,8 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
                 true,
             );
             let shadow_host_mode = self.state.current_host_mode();
-            let bot_paused = db
-                .get_bot(&self.bot_id)
-                .ok()
-                .and_then(|v| {
-                    v.get("state")
-                        .and_then(Value::as_str)
-                        .map(|s| s.eq_ignore_ascii_case("paused"))
-                })
-                .unwrap_or(false);
+            let mut estop_rx = self.state.subscribe_estop_sweep();
+            let bot_paused = crate::policy_shadow::is_bot_scope_paused(&db, &self.bot_id);
             if let Err(reason) =
                 crate::policy_shadow::enforce_stop_policy(&db, shadow_host_mode, bot_paused, false)
             {
@@ -593,7 +586,6 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
                 .map_err(|_| "capability_unavailable")?;
 
             let (acp_cancel_tx, acp_cancel_rx) = tokio::sync::oneshot::channel::<()>();
-            let mut estop_rx = self.state.subscribe_estop_sweep();
             let handles = TurnHandles {
                 provider_label: &pid,
                 heartbeat_interval,
@@ -607,6 +599,7 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
                 biased;
                 _ = estop_rx.changed() => {
                     let _ = acp_cancel_tx.send(());
+                    let _ = tokio::time::timeout(Duration::from_millis(600), &mut turn_fut).await;
                     return Err("estop_active");
                 }
                 res = tokio::time::timeout(ONE_SHOT_TIMEOUT, &mut turn_fut) => {

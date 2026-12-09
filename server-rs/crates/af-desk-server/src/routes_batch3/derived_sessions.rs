@@ -24,7 +24,6 @@ use tokio::process::Command;
 
 use crate::auth::{IngressMode, try_decode_uri_component};
 use crate::event_hub::sync_db_events_and_notify;
-use crate::features::af_cli::attach_inbox::is_af_inbox_id;
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, classify_project_add_refusal, invoke_af_with_options,
     parse_project_add_registration, project_add_invoke_error_payload,
@@ -135,15 +134,7 @@ pub fn checkpoint_ref(session_id: &str, index: i64) -> String {
 }
 
 pub(crate) fn is_af_run_session(session: &SessionRecord) -> bool {
-    session
-        .af_run
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-        || session
-            .af_run_compat
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-        || is_af_inbox_id(&session.id)
+    session.is_af_bound()
 }
 
 fn configure_isolated_git_cmd(cmd: &mut Command, workdir: &Path) {

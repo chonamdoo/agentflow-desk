@@ -641,19 +641,22 @@ pub fn extract_explicit_worker_model(argv: &[String]) -> Option<String> {
     (!cleaned.is_empty()).then(|| cleaned.to_string())
 }
 
-pub fn bot_requested_harness_and_model(
-    db: &DeskDb,
-    bot_id: &str,
-) -> (Option<String>, Option<String>, Option<String>, bool) {
-    let bot_paused = db
-        .get_bot(bot_id)
+pub fn is_bot_scope_paused(db: &DeskDb, bot_id: &str) -> bool {
+    db.get_bot(bot_id)
         .ok()
         .and_then(|v| {
             v.get("state")
                 .and_then(Value::as_str)
-                .map(|s| !s.eq_ignore_ascii_case("active"))
+                .map(|s| s.eq_ignore_ascii_case("paused"))
         })
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
+
+pub fn bot_requested_harness_and_model(
+    db: &DeskDb,
+    bot_id: &str,
+) -> (Option<String>, Option<String>, Option<String>, bool) {
+    let bot_paused = is_bot_scope_paused(db, bot_id);
     match db.get_bot_provider_preference(bot_id) {
         Ok(Some(pref)) => (pref.harness, pref.model, pref.account_id, bot_paused),
         _ => (None, None, None, bot_paused),
@@ -698,6 +701,16 @@ pub fn enforce_stop_policy(
         scope_paused,
         project_paused,
     })
+}
+
+pub fn enforce_stop_run_db_result(
+    res: Result<Result<(), PolicyDenyReason>, DbError>,
+) -> Result<(), PolicyDenyReason> {
+    match res {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(reason)) => Err(reason),
+        Err(_) => Err(PolicyDenyReason::EstopActive),
+    }
 }
 
 pub const fn stop_deny_message(reason: PolicyDenyReason) -> &'static str {
@@ -751,17 +764,19 @@ pub async fn activate_estop_and_sweep(
     state: &crate::routes_batch3::Batch3State,
     realtime: &Arc<crate::event_hub::Batch4State>,
 ) -> Result<Value, DbError> {
-    let res = crate::routes_batch1::run_db(db, |d| d.set_estop(true)).await?;
-    crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
-        db,
-        &state.orchestration().fleet,
-    )
-    .await;
+    let set_res = crate::routes_batch1::run_db(db, |d| d.set_estop(true)).await;
     state.notify_estop_sweep();
     let cancelled_session_ids = crate::session_runner::cancel_non_af_active_turns_on_estop(state);
     crate::bot_chat_runner::cancel_all_active_bot_turns(state);
     crate::room_runner::cancel_all_active_room_runs(state);
     realtime.computer_use.terminate_all_helpers().await;
+
+    let res = set_res?;
+    crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
+        db,
+        &state.orchestration().fleet,
+    )
+    .await;
 
     let sweep_result = crate::routes_batch1::run_db(db, move |d| {
         let mut first_err = None;

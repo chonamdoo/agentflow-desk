@@ -4552,7 +4552,17 @@ async fn handle_bot_subroute(
             {
                 return Some(resp);
             }
-            let res = run_db(ctx.db, move |db| db.create_bot_run(&bot_id, &body)).await;
+            let run_host_mode = ctx.host_state.current_mode();
+            let res = run_db(ctx.db, move |db| {
+                let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bot_id);
+                if let Err(reason) =
+                    crate::policy_shadow::enforce_stop_policy(db, run_host_mode, bot_paused, false)
+                {
+                    return Err(crate::policy_shadow::stop_deny_db_error(reason));
+                }
+                db.create_bot_run(&bot_id, &body)
+            })
+            .await;
             return Some(match res {
                 Ok(v) => json_response_opts(
                     StatusCode::CREATED,

@@ -2793,9 +2793,14 @@ async fn drain_next_queued_turn(
 /// Cancels and removes any active turn handle registered for `session_id`.
 pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
     state.bump_session_limit_retry_epoch(session_id);
-    if let Ok(mut guard) = state.active_turns.lock()
-        && let Some(handle) = guard.remove(session_id)
-    {
+    let handle = {
+        let mut guard = state
+            .active_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(session_id)
+    };
+    if let Some(handle) = handle {
         let _ = handle.cancel_tx.send(());
     }
 }
@@ -2804,7 +2809,11 @@ pub fn cancel_non_af_active_turns_on_estop(state: &Batch3State) -> Vec<String> {
     let mut cancelled_ids = Vec::new();
     let mut af_bound_ids = std::collections::HashSet::new();
     let mut senders = Vec::new();
-    if let Ok(mut guard) = state.active_turns.lock() {
+    {
+        let mut guard = state
+            .active_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let keys: Vec<(String, bool)> = guard
             .iter()
             .map(|(sid, h)| (sid.clone(), h.af_bound))
@@ -6380,6 +6389,90 @@ fn spawn_session_turn_shadow(args: SessionTurnShadowArgs<'_>) {
 }
 
 /// Spawns a background provider CLI task for a session turn, racing completion against cancellation and timeout.
+struct GatedSessionAttemptCtx<'a> {
+    db: &'a Arc<DeskDb>,
+    state: &'a Batch3State,
+    realtime: &'a Arc<Batch4State>,
+    session_id: &'a str,
+    turn_id: &'a str,
+    provider_label: &'a str,
+    heartbeat_interval: Duration,
+    cancel_timeout: Duration,
+    usage_sink: &'a UsageSnapshotSink,
+    file_sink: &'a FileEvidenceSink,
+    activity_sink: &'a crate::providers::drivers::ActivityLabelSink,
+    tool_approval_ctx: &'a Option<crate::tool_approvals::TurnToolApprovalContext>,
+    trace: &'a InvocationTrace,
+}
+
+enum GatedSessionAttemptOutcome {
+    Finished(Box<Result<ProviderCliOutput, CliTurnError>>),
+    Cancelled,
+    PolicyDenied(af_protocol::policy::PolicyDenyReason),
+}
+
+async fn run_gated_session_turn_attempt(
+    ctx: &GatedSessionAttemptCtx<'_>,
+    cli: &ProviderCli,
+    transport: &TurnTransport,
+    evidence_sink: &TurnExecutionEvidenceSink,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> GatedSessionAttemptOutcome {
+    let host_mode = ctx.state.current_host_mode();
+    let stop_check = run_db(ctx.db, move |d| {
+        Ok(crate::policy_shadow::enforce_stop_policy(
+            d, host_mode, false, false,
+        ))
+    })
+    .await;
+    if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+        return GatedSessionAttemptOutcome::PolicyDenied(reason);
+    }
+    let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
+    let mut acp_cancel_tx = Some(acp_cancel_tx);
+    let handles = TurnHandles {
+        provider_label: ctx.provider_label,
+        heartbeat_interval: ctx.heartbeat_interval,
+        usage_sink: Some(Arc::clone(ctx.usage_sink)),
+        file_sink: Some(Arc::clone(ctx.file_sink)),
+        activity_sink: Some(Arc::clone(ctx.activity_sink)),
+        cancel_rx: Some(acp_cancel_rx),
+    };
+    let activity_for_progress = Arc::clone(ctx.activity_sink);
+    let mut cli_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
+        cli,
+        transport,
+        handles,
+        Some(Arc::clone(evidence_sink)),
+        ctx.tool_approval_ctx.clone(),
+        |signal| {
+            let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
+            emit_turn_progress(
+                ctx.realtime,
+                ctx.session_id,
+                ctx.turn_id,
+                active_label
+                    .as_deref()
+                    .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
+                Some("running"),
+                signal,
+                Some(ctx.trace),
+            );
+        }
+    ));
+    tokio::select! {
+        biased;
+        _ = cancel_rx => {
+            if let Some(tx) = acp_cancel_tx.take() {
+                let _ = tx.send(());
+            }
+            let _ = tokio::time::timeout(ctx.cancel_timeout, &mut cli_fut).await;
+            GatedSessionAttemptOutcome::Cancelled
+        }
+        result = &mut cli_fut => GatedSessionAttemptOutcome::Finished(Box::new(result)),
+    }
+}
+
 pub fn spawn_session_turn(mut params: SpawnTurnParams) {
     if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
         &params.db,
@@ -6413,19 +6506,24 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             .is_session_turn_queued(&params.session.id, &params.turn_id)
             .unwrap_or(false)
     {
-        if let Ok(active_guard) = params.state.active_turns.lock()
-            && let Some(active) = active_guard.get(&params.session.id)
         {
-            if active.turn_id != params.turn_id
-                && let Some(wake) = params.turn_wake.take()
-            {
-                params.state.park_queued_turn_wake(
-                    &params.session.id,
-                    params.turn_id.clone(),
-                    wake,
-                );
+            let active_guard = params
+                .state
+                .active_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(active) = active_guard.get(&params.session.id) {
+                if active.turn_id != params.turn_id
+                    && let Some(wake) = params.turn_wake.take()
+                {
+                    params.state.park_queued_turn_wake(
+                        &params.session.id,
+                        params.turn_id.clone(),
+                        wake,
+                    );
+                }
+                return;
             }
-            return;
         }
         if let Ok(Some((thread_id, turn_id, prompt, raw_attachments))) = params
             .db
@@ -6455,7 +6553,12 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
     }
 
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-    if let Ok(mut guard) = params.state.active_turns.lock() {
+    {
+        let mut guard = params
+            .state
+            .active_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(prev) = guard.remove(&params.session.id) {
             let _ = prev.cancel_tx.send(());
         }
@@ -7046,8 +7149,6 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let mut evidence_sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
             TurnExecutionEvidence::for_turn(session.resume_token.is_some()),
         ));
-        let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
-        let mut acp_cancel_tx = Some(acp_cancel_tx);
         let cancel_timeout = cancel_timeout_duration();
         let mut turn_started_at_ms = chrono::Utc::now().timestamp_millis();
         let _write_lease = if permission.is_workspace_writable() {
@@ -7103,32 +7204,6 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         } else {
             None
         };
-        let host_mode = state.current_host_mode();
-        let stop_before_launch = run_db(&db, move |d| {
-            Ok(crate::policy_shadow::enforce_stop_policy(
-                d, host_mode, false, false,
-            ))
-        })
-        .await;
-        if let Ok(Err(reason)) = stop_before_launch {
-            drop(slot_guard);
-            let sid_stop = session.id.clone();
-            let _ = run_db(&db, move |d| {
-                d.append_session_turn_message(
-                    &sid_stop,
-                    "interrupt",
-                    &json!({
-                        "reason": reason.as_str(),
-                        "message": crate::policy_shadow::stop_deny_message(reason),
-                    }),
-                    TurnOrigin::Host,
-                )
-            })
-            .await;
-            state.clear_queued_turn_wakes(&session.id);
-            sync_db_events_and_notify(&db, &realtime).await;
-            return;
-        }
         let tool_approval_ctx =
             (permission.policy() == TurnPermissionPolicy::Supervised).then(|| {
                 crate::tool_approvals::TurnToolApprovalContext {
@@ -7141,48 +7216,39 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     cwd: Some(cli.cwd.clone()),
                 }
             });
+        let attempt_ctx = GatedSessionAttemptCtx {
+            db: &db,
+            state: &state,
+            realtime: &realtime,
+            session_id: &session.id,
+            turn_id: &turn_id,
+            provider_label: provider.id(),
+            heartbeat_interval,
+            cancel_timeout,
+            usage_sink: &usage_sink,
+            file_sink: &file_sink,
+            activity_sink: &activity_sink,
+            tool_approval_ctx: &tool_approval_ctx,
+            trace: &trace,
+        };
+        let mut policy_stop_reason: Option<af_protocol::policy::PolicyDenyReason> = None;
         let mut maybe_outcome = {
-            let handles = TurnHandles {
-                provider_label: provider.id(),
-                heartbeat_interval,
-                usage_sink: Some(Arc::clone(&usage_sink)),
-                file_sink: Some(Arc::clone(&file_sink)),
-                activity_sink: Some(Arc::clone(&activity_sink)),
-                cancel_rx: Some(acp_cancel_rx),
-            };
-            let activity_for_progress = Arc::clone(&activity_sink);
             let (cli_fut_cli, cli_fut_transport) = role_extras.exec_target(&cli, &active_transport);
-            let mut cli_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
+            match run_gated_session_turn_attempt(
+                &attempt_ctx,
                 &cli_fut_cli,
                 &cli_fut_transport,
-                handles,
-                Some(Arc::clone(&evidence_sink)),
-                tool_approval_ctx.clone(),
-                |signal| {
-                    let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
-                    emit_turn_progress(
-                        &realtime,
-                        &session.id,
-                        &turn_id,
-                        active_label
-                            .as_deref()
-                            .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
-                        Some("running"),
-                        signal,
-                        Some(&trace),
-                    );
-                }
-            ));
-            tokio::select! {
-                biased;
-                _ = &mut cancel_rx => {
-                    if let Some(tx) = acp_cancel_tx.take() {
-                        let _ = tx.send(());
-                    }
-                    let _ = tokio::time::timeout(cancel_timeout, &mut cli_fut).await;
+                &evidence_sink,
+                &mut cancel_rx,
+            )
+            .await
+            {
+                GatedSessionAttemptOutcome::Finished(result) => Some(*result),
+                GatedSessionAttemptOutcome::Cancelled => None,
+                GatedSessionAttemptOutcome::PolicyDenied(reason) => {
+                    policy_stop_reason = Some(reason);
                     None
                 }
-                result = &mut cli_fut => Some(result),
             }
         };
         let zero_side_effects = evidence_sink
@@ -7261,50 +7327,23 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 );
             active_transport = retry_transport;
             active_claude_auto_fallback = retry_claude_fallback;
-            let (retry_acp_cancel_tx, retry_acp_cancel_rx) = oneshot::channel::<()>();
-            let mut retry_acp_cancel_tx = Some(retry_acp_cancel_tx);
-            let retry_handles = TurnHandles {
-                provider_label: provider.id(),
-                heartbeat_interval,
-                usage_sink: Some(Arc::clone(&usage_sink)),
-                file_sink: Some(Arc::clone(&file_sink)),
-                activity_sink: Some(Arc::clone(&activity_sink)),
-                cancel_rx: Some(retry_acp_cancel_rx),
-            };
-            let activity_for_retry = Arc::clone(&activity_sink);
             let (retry_fut_cli, retry_fut_transport) =
                 role_extras.exec_target(&cli, &active_transport);
-            let mut retry_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
+            maybe_outcome = match run_gated_session_turn_attempt(
+                &attempt_ctx,
                 &retry_fut_cli,
                 &retry_fut_transport,
-                retry_handles,
-                Some(Arc::clone(&evidence_sink)),
-                tool_approval_ctx.clone(),
-                |signal| {
-                    let active_label = activity_for_retry.lock().ok().and_then(|g| g.clone());
-                    emit_turn_progress(
-                        &realtime,
-                        &session.id,
-                        &turn_id,
-                        active_label
-                            .as_deref()
-                            .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
-                        Some("running"),
-                        signal,
-                        Some(&trace),
-                    );
-                }
-            ));
-            maybe_outcome = tokio::select! {
-                biased;
-                _ = &mut cancel_rx => {
-                    if let Some(tx) = retry_acp_cancel_tx.take() {
-                        let _ = tx.send(());
-                    }
-                    let _ = tokio::time::timeout(cancel_timeout, &mut retry_fut).await;
+                &evidence_sink,
+                &mut cancel_rx,
+            )
+            .await
+            {
+                GatedSessionAttemptOutcome::Finished(result) => Some(*result),
+                GatedSessionAttemptOutcome::Cancelled => None,
+                GatedSessionAttemptOutcome::PolicyDenied(reason) => {
+                    policy_stop_reason = Some(reason);
                     None
                 }
-                result = &mut retry_fut => Some(result),
             };
         }
         let codex_fallback_zero_side_effects = evidence_sink
@@ -7380,49 +7419,22 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             }
             let fallback_launched = fallback_base.with_trace(&trace);
             active_transport = fallback_launched;
-            let (fb_acp_cancel_tx, fb_acp_cancel_rx) = oneshot::channel::<()>();
-            let mut fb_acp_cancel_tx = Some(fb_acp_cancel_tx);
-            let fb_handles = TurnHandles {
-                provider_label: provider.id(),
-                heartbeat_interval,
-                usage_sink: Some(Arc::clone(&usage_sink)),
-                file_sink: Some(Arc::clone(&file_sink)),
-                activity_sink: Some(Arc::clone(&activity_sink)),
-                cancel_rx: Some(fb_acp_cancel_rx),
-            };
-            let activity_for_fb = Arc::clone(&activity_sink);
             let (fb_fut_cli, fb_fut_transport) = role_extras.exec_target(&cli, &active_transport);
-            let mut fb_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
+            maybe_outcome = match run_gated_session_turn_attempt(
+                &attempt_ctx,
                 &fb_fut_cli,
                 &fb_fut_transport,
-                fb_handles,
-                Some(Arc::clone(&evidence_sink)),
-                tool_approval_ctx.clone(),
-                |signal| {
-                    let active_label = activity_for_fb.lock().ok().and_then(|g| g.clone());
-                    emit_turn_progress(
-                        &realtime,
-                        &session.id,
-                        &turn_id,
-                        active_label
-                            .as_deref()
-                            .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
-                        Some("running"),
-                        signal,
-                        Some(&trace),
-                    );
-                }
-            ));
-            maybe_outcome = tokio::select! {
-                biased;
-                _ = &mut cancel_rx => {
-                    if let Some(tx) = fb_acp_cancel_tx.take() {
-                        let _ = tx.send(());
-                    }
-                    let _ = tokio::time::timeout(cancel_timeout, &mut fb_fut).await;
+                &evidence_sink,
+                &mut cancel_rx,
+            )
+            .await
+            {
+                GatedSessionAttemptOutcome::Finished(result) => Some(*result),
+                GatedSessionAttemptOutcome::Cancelled => None,
+                GatedSessionAttemptOutcome::PolicyDenied(reason) => {
+                    policy_stop_reason = Some(reason);
                     None
                 }
-                result = &mut fb_fut => Some(result),
             };
         }
         if let Some(ref fallback_session) = active_claude_auto_fallback {
@@ -7456,51 +7468,23 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                             will_start: true,
                             deny_reason: None,
                         });
-                        let (fallback_cancel_tx, fallback_cancel_rx) = oneshot::channel::<()>();
-                        let mut fallback_cancel_tx = Some(fallback_cancel_tx);
-                        let fallback_handles = TurnHandles {
-                            provider_label: provider.id(),
-                            heartbeat_interval,
-                            usage_sink: Some(Arc::clone(&usage_sink)),
-                            file_sink: Some(Arc::clone(&file_sink)),
-                            activity_sink: Some(Arc::clone(&activity_sink)),
-                            cancel_rx: Some(fallback_cancel_rx),
-                        };
-                        let activity_for_fallback = Arc::clone(&activity_sink);
                         let (fallback_fut_cli, fallback_fut_transport) =
                             role_extras.exec_target(&cli, &fallback_transport);
-                        let mut fallback_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
+                        maybe_outcome = match run_gated_session_turn_attempt(
+                            &attempt_ctx,
                             &fallback_fut_cli,
                             &fallback_fut_transport,
-                            fallback_handles,
-                            Some(Arc::clone(&evidence_sink)),
-                            tool_approval_ctx.clone(),
-                            |signal| {
-                                let active_label =
-                                    activity_for_fallback.lock().ok().and_then(|g| g.clone());
-                                emit_turn_progress(
-                                    &realtime,
-                                    &session.id,
-                                    &turn_id,
-                                    active_label
-                                        .as_deref()
-                                        .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
-                                    Some("running"),
-                                    signal,
-                                    Some(&trace),
-                                );
-                            }
-                        ));
-                        maybe_outcome = tokio::select! {
-                            biased;
-                            _ = &mut cancel_rx => {
-                                if let Some(tx) = fallback_cancel_tx.take() {
-                                    let _ = tx.send(());
-                                }
-                                let _ = tokio::time::timeout(cancel_timeout, &mut fallback_fut).await;
+                            &evidence_sink,
+                            &mut cancel_rx,
+                        )
+                        .await
+                        {
+                            GatedSessionAttemptOutcome::Finished(result) => Some(*result),
+                            GatedSessionAttemptOutcome::Cancelled => None,
+                            GatedSessionAttemptOutcome::PolicyDenied(reason) => {
+                                policy_stop_reason = Some(reason);
                                 None
                             }
-                            result = &mut fallback_fut => Some(result),
                         };
                     }
                 }
@@ -7516,9 +7500,19 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 cancel_rx.try_recv(),
                 Ok(()) | Err(oneshot::error::TryRecvError::Closed)
             );
-            let estop_active = run_db(&db, |d| Ok(d.get_estop_state()?.0))
-                .await
-                .unwrap_or(true);
+            let reseed_host_mode = state.current_host_mode();
+            let stop_active = crate::policy_shadow::enforce_stop_run_db_result(
+                run_db(&db, move |d| {
+                    Ok(crate::policy_shadow::enforce_stop_policy(
+                        d,
+                        reseed_host_mode,
+                        false,
+                        false,
+                    ))
+                })
+                .await,
+            )
+            .is_err();
             let ev_snapshot = evidence_sink
                 .lock()
                 .ok()
@@ -7529,7 +7523,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 err.code,
                 session.resume_token.is_some(),
                 cancelled,
-                estop_active,
+                stop_active,
                 0,
             ) {
                 let sid_clear = session.id.clone();
@@ -7625,51 +7619,23 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     evidence_sink = Arc::new(std::sync::Mutex::new(
                         TurnExecutionEvidence::for_turn(false),
                     ));
-                    let (reseed_acp_cancel_tx, reseed_acp_cancel_rx) = oneshot::channel::<()>();
-                    let mut reseed_acp_cancel_tx = Some(reseed_acp_cancel_tx);
-                    let reseed_handles = TurnHandles {
-                        provider_label: provider.id(),
-                        heartbeat_interval,
-                        usage_sink: Some(Arc::clone(&usage_sink)),
-                        file_sink: Some(Arc::clone(&file_sink)),
-                        activity_sink: Some(Arc::clone(&activity_sink)),
-                        cancel_rx: Some(reseed_acp_cancel_rx),
-                    };
-                    let activity_for_reseed = Arc::clone(&activity_sink);
                     let (reseed_fut_cli, reseed_fut_transport) =
                         role_extras.exec_target(&cli, &active_transport);
-                    let mut reseed_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
+                    maybe_outcome = match run_gated_session_turn_attempt(
+                        &attempt_ctx,
                         &reseed_fut_cli,
                         &reseed_fut_transport,
-                        reseed_handles,
-                        Some(Arc::clone(&evidence_sink)),
-                        tool_approval_ctx.clone(),
-                        |signal| {
-                            let active_label =
-                                activity_for_reseed.lock().ok().and_then(|g| g.clone());
-                            emit_turn_progress(
-                                &realtime,
-                                &session.id,
-                                &turn_id,
-                                active_label
-                                    .as_deref()
-                                    .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
-                                Some("running"),
-                                signal,
-                                Some(&trace),
-                            );
-                        }
-                    ));
-                    maybe_outcome = tokio::select! {
-                        biased;
-                        _ = &mut cancel_rx => {
-                            if let Some(tx) = reseed_acp_cancel_tx.take() {
-                                let _ = tx.send(());
-                            }
-                            let _ = tokio::time::timeout(cancel_timeout, &mut reseed_fut).await;
+                        &evidence_sink,
+                        &mut cancel_rx,
+                    )
+                    .await
+                    {
+                        GatedSessionAttemptOutcome::Finished(result) => Some(*result),
+                        GatedSessionAttemptOutcome::Cancelled => None,
+                        GatedSessionAttemptOutcome::PolicyDenied(reason) => {
+                            policy_stop_reason = Some(reason);
                             None
                         }
-                        result = &mut reseed_fut => Some(result),
                     };
                 }
             }
@@ -7746,50 +7712,23 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     break;
                 };
                 active_transport = retry_base.with_trace(&trace);
-                let (tr_cancel_tx, tr_cancel_rx) = oneshot::channel::<()>();
-                let mut tr_cancel_tx = Some(tr_cancel_tx);
-                let tr_handles = TurnHandles {
-                    provider_label: provider.id(),
-                    heartbeat_interval,
-                    usage_sink: Some(Arc::clone(&usage_sink)),
-                    file_sink: Some(Arc::clone(&file_sink)),
-                    activity_sink: Some(Arc::clone(&activity_sink)),
-                    cancel_rx: Some(tr_cancel_rx),
-                };
-                let activity_for_tr = Arc::clone(&activity_sink);
                 let (tr_fut_cli, tr_fut_transport) =
                     role_extras.exec_target(&cli, &active_transport);
-                let mut tr_fut = std::pin::pin!(run_turn_with_evidence_and_approval(
+                maybe_outcome = match run_gated_session_turn_attempt(
+                    &attempt_ctx,
                     &tr_fut_cli,
                     &tr_fut_transport,
-                    tr_handles,
-                    Some(Arc::clone(&evidence_sink)),
-                    tool_approval_ctx.clone(),
-                    |signal| {
-                        let active_label = activity_for_tr.lock().ok().and_then(|g| g.clone());
-                        emit_turn_progress(
-                            &realtime,
-                            &session.id,
-                            &turn_id,
-                            active_label
-                                .as_deref()
-                                .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
-                            Some("running"),
-                            signal,
-                            Some(&trace),
-                        );
-                    }
-                ));
-                maybe_outcome = tokio::select! {
-                    biased;
-                    _ = &mut cancel_rx => {
-                        if let Some(tx) = tr_cancel_tx.take() {
-                            let _ = tx.send(());
-                        }
-                        let _ = tokio::time::timeout(cancel_timeout, &mut tr_fut).await;
+                    &evidence_sink,
+                    &mut cancel_rx,
+                )
+                .await
+                {
+                    GatedSessionAttemptOutcome::Finished(result) => Some(*result),
+                    GatedSessionAttemptOutcome::Cancelled => None,
+                    GatedSessionAttemptOutcome::PolicyDenied(reason) => {
+                        policy_stop_reason = Some(reason);
                         None
                     }
-                    result = &mut tr_fut => Some(result),
                 };
             }
         }
@@ -7828,6 +7767,23 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 last_usage.as_ref(),
             )
             .await;
+            if let Some(reason) = policy_stop_reason {
+                let sid_stop = session.id.clone();
+                let _ = run_db(&db, move |d| {
+                    d.append_session_turn_message(
+                        &sid_stop,
+                        "interrupt",
+                        &json!({
+                            "reason": reason.as_str(),
+                            "message": crate::policy_shadow::stop_deny_message(reason),
+                        }),
+                        TurnOrigin::Host,
+                    )
+                })
+                .await;
+                state.clear_queued_turn_wakes(&session.id);
+                sync_db_events_and_notify(&db, &realtime).await;
+            }
             return;
         };
         let mut failover_origin: Option<(

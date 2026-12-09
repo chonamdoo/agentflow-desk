@@ -166,6 +166,7 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                 env: res.env,
                 env_remove: res.env_remove,
             };
+            let mut estop_rx = self.state.subscribe_estop_sweep();
             let tri_host_mode = self.state.current_host_mode();
             let tri_stop = crate::routes_batch1::run_db(&self.db, move |db| {
                 Ok(crate::policy_shadow::enforce_stop_policy(
@@ -176,7 +177,7 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                 ))
             })
             .await;
-            if let Ok(Err(reason)) = tri_stop {
+            if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(tri_stop) {
                 return Err(format!(
                     "{}: {}",
                     reason.as_str(),
@@ -227,7 +228,6 @@ impl SecondVoteRunner for HostSecondVoteRunner {
             let transport = build_second_vote_transport(checker, input, &acc_env, &cli.cwd)
                 .map_err(|err| format!("{}: {}", err.code(), err.message()))?;
             let (acp_cancel_tx, acp_cancel_rx) = tokio::sync::oneshot::channel::<()>();
-            let mut estop_rx = self.state.subscribe_estop_sweep();
             let handles = TurnHandles {
                 provider_label: pid,
                 heartbeat_interval: self.state.progress_heartbeat_interval(),
@@ -241,6 +241,7 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                 biased;
                 _ = estop_rx.changed() => {
                     let _ = acp_cancel_tx.send(());
+                    let _ = tokio::time::timeout(Duration::from_millis(600), &mut turn_fut).await;
                     return Err("estop_active: Desk emergency stop is active.".to_string());
                 }
                 res = tokio::time::timeout(self.timeout, &mut turn_fut) => {

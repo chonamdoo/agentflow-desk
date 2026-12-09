@@ -1460,14 +1460,27 @@ async fn execute_automation_run_inner(
                 Ok(Ok(ev)) if ev.session_id.as_deref() == Some(watch_sid.as_str()) => {
                     let terminal = match ev.event_type.as_str() {
                         "agent.turn.completed" | "turn.completed" => {
-                            if ev.payload.get("interrupted").and_then(Value::as_bool) == Some(true)
-                            {
-                                let err_val = ev.payload.get("error").cloned().or_else(|| {
-                                    ev.payload
-                                        .get("reason")
-                                        .and_then(Value::as_str)
-                                        .map(|code| json!({ "code": code }))
+                            let stop_reason = ev
+                                .payload
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .filter(|r| {
+                                    matches!(
+                                        *r,
+                                        "estop_active"
+                                            | "host_boot_hold"
+                                            | "scope_paused"
+                                            | "project_paused"
+                                    )
                                 });
+                            if ev.payload.get("interrupted").and_then(Value::as_bool) == Some(true)
+                                && let Some(code) = stop_reason
+                            {
+                                let err_val = ev
+                                    .payload
+                                    .get("error")
+                                    .cloned()
+                                    .or_else(|| Some(json!({ "code": code })));
                                 Some(("cancelled", err_val))
                             } else {
                                 Some(("completed", None))

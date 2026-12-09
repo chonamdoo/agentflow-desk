@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use af_desk_db::pm_swarm::RoleTurnGuard;
-use af_desk_db::write_sessions::TurnOrigin;
 use af_desk_db::{DbError, DeskDb};
 use serde_json::{Value, json};
 
@@ -135,18 +134,13 @@ impl WakeGrant {
     }
 }
 
-fn estop_refusal() -> DbError {
-    DbError::Conflict {
-        code: ESTOP_ACTIVE_CODE,
-        message: "E-STOP is active; role sessions are not woken until it is released.".to_string(),
-    }
-}
-
 fn current_estop_epoch(db: &DeskDb) -> Result<i64, DbError> {
-    let (estop, _, epoch) = db.get_estop_state()?;
-    if estop {
-        return Err(estop_refusal());
+    if let Err(reason) =
+        crate::policy_shadow::enforce_stop_policy(db, crate::config::HostMode::Normal, false, false)
+    {
+        return Err(crate::policy_shadow::stop_deny_db_error(reason));
     }
+    let (_, _, epoch) = db.get_estop_state()?;
     Ok(epoch)
 }
 
@@ -340,49 +334,6 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
     })
 }
 
-pub async fn halt_role_turns(
-    db: &Arc<DeskDb>,
-    state: &crate::routes_batch3::Batch3State,
-    realtime: &Arc<crate::event_hub::Batch4State>,
-) -> Result<usize, DbError> {
-    let ids = run_db(db, |db| db.list_role_session_ids()).await?;
-    for id in &ids {
-        crate::session_runner::cancel_active_turn(state, id);
-        state.clear_queued_turn_wakes(id);
-    }
-    let result = run_db(db, |db| {
-        let mut interrupted = 0;
-        let mut first_err = None;
-        let mut touched_ids = Vec::new();
-        for id in db.list_role_sessions_with_open_turns()? {
-            touched_ids.push(id.clone());
-            match db.append_session_turn_message(&id, "interrupt", &json!({}), TurnOrigin::Host) {
-                Ok(_) => interrupted += 1,
-                Err(DbError::Conflict {
-                    code: "role_session_archived" | "session_archived",
-                    ..
-                }) => {}
-                Err(err) => {
-                    first_err.get_or_insert(err);
-                }
-            }
-        }
-        first_err.map_or(Ok((interrupted, touched_ids)), Err)
-    })
-    .await;
-    for id in &ids {
-        state.clear_queued_turn_wakes(id);
-    }
-    let result = result.map(|(interrupted, touched_ids)| {
-        for id in &touched_ids {
-            state.clear_queued_turn_wakes(id);
-        }
-        interrupted
-    });
-    crate::event_hub::sync_db_events_and_notify(db, realtime).await;
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +359,13 @@ mod tests {
         }
     }
 
+    fn forbidden_code(err: DbError) -> &'static str {
+        match err {
+            DbError::Forbidden { code, .. } => code,
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
     #[test]
     fn direct_wake_is_refused_while_estop_is_active_and_captures_epoch_after_release() {
         let db = db();
@@ -419,7 +377,7 @@ mod tests {
             WakeOrigin::Direct,
         )
         .expect_err("refused");
-        assert_eq!(conflict_code(err), ESTOP_ACTIVE_CODE);
+        assert_eq!(forbidden_code(err), ESTOP_ACTIVE_CODE);
         db.set_estop(false).expect("estop off");
         let (_, _, epoch) = db.get_estop_state().expect("state");
         let grant = authorize_role_wake(
@@ -565,7 +523,7 @@ mod tests {
         );
         db.set_estop(true).expect("estop on");
         let err = authorize_session_turn(&db, " PM ", None).expect_err("refused");
-        assert_eq!(conflict_code(err), ESTOP_ACTIVE_CODE);
+        assert_eq!(forbidden_code(err), ESTOP_ACTIVE_CODE);
         db.set_estop(false).expect("estop off");
         let (_, _, epoch) = db.get_estop_state().expect("state");
         let guard = authorize_session_turn(&db, "pm", None)

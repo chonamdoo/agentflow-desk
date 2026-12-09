@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::routes_batch3::ActiveTurnHandle;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -126,18 +125,22 @@ impl StopFx {
         (status, parsed)
     }
 
-    async fn wait_for_pid(&self) -> u32 {
+    async fn wait_for_pid_at(&self, index: usize) -> u32 {
         let deadline = Instant::now() + POLL_TIMEOUT;
         loop {
-            if let Ok(raw) = fs::read_to_string(&self.pid_file)
-                && let Ok(pid) = raw.trim().parse::<u32>()
-                && pid > 1
-            {
-                return pid;
+            if let Ok(raw) = fs::read_to_string(&self.pid_file) {
+                let pids: Vec<u32> = raw
+                    .lines()
+                    .filter_map(|line| line.trim().parse::<u32>().ok())
+                    .filter(|&pid| pid > 1)
+                    .collect();
+                if let Some(&pid) = pids.get(index) {
+                    return pid;
+                }
             }
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for fake provider pid file"
+                "timed out waiting for fake provider pid #{index}"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -159,7 +162,7 @@ impl Drop for StopFx {
 fn write_fake_provider_script(path: &Path, log_path: &Path, pid_path: &Path, slow: bool) {
     let body = if slow {
         format!(
-            "#!/bin/sh\necho invoked >> '{}'\necho $$ > '{}'\nsleep 30\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"late\"}}\\n'\nexit 0\n",
+            "#!/bin/sh\necho invoked >> '{}'\necho $$ >> '{}'\nsleep 30\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"late\"}}\\n'\nexit 0\n",
             log_path.display(),
             pid_path.display()
         )
@@ -317,6 +320,44 @@ async fn stop_policy_enforces_estop_scope_pause_project_pause_and_boot_hold_e2e(
         .await;
     assert_eq!(st, StatusCode::CONFLICT, "{proj_res}");
     assert_eq!(proj_res["error"]["code"], "project_paused");
+
+    let (st, created_bot) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "name": "Paused Stop Bot",
+                "role": "ops",
+                "provider": "claude",
+                "permissionTier": "T1",
+                "domains": ["custom"],
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_bot}");
+    let bot_id = created_bot["bot"]["botId"]
+        .as_str()
+        .or_else(|| created_bot["botId"].as_str())
+        .expect("botId")
+        .to_string();
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}"),
+            Some(json!({ "state": "paused" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, paused_run) = fx
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/runs"),
+            Some(json!({ "domain": "custom", "prompt": "blocked by paused bot" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{paused_run}");
+    assert_eq!(paused_run["error"]["code"], "scope_paused");
+
     assert_eq!(fx.invocation_count(), 0);
 
     fx.shutdown().await;
@@ -343,6 +384,21 @@ async fn stop_policy_enforces_estop_scope_pause_project_pause_and_boot_hold_e2e(
 async fn estop_sweep_interrupts_running_desk_turns_and_leaves_af_bound_sessions_untouched_e2e() {
     let fx = StopFx::start(HostMode::Normal, true).await;
 
+    let (st, af_prefix_rejected) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "id": "af:spoofed-client-session",
+                "provider": "claude",
+                "autonomy": "read_only",
+                "cwd": fx.repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{af_prefix_rejected}");
+    assert_eq!(af_prefix_rejected["error"]["code"], "invalid_session_id");
+
     let (st, running_sess) = fx
         .req(
             Method::POST,
@@ -350,6 +406,7 @@ async fn estop_sweep_interrupts_running_desk_turns_and_leaves_af_bound_sessions_
             Some(json!({
                 "provider": "claude",
                 "model": "claude-sonnet-4-6",
+                "autonomy": "read_only",
                 "text": "long running desk worker turn",
                 "cwd": fx.repo.display().to_string(),
             })),
@@ -360,39 +417,92 @@ async fn estop_sweep_interrupts_running_desk_turns_and_leaves_af_bound_sessions_
         .as_str()
         .expect("sessionId")
         .to_string();
+    let child_pid = fx.wait_for_pid_at(0).await;
+    assert!(
+        is_pid_alive(child_pid),
+        "normal desk provider must be running"
+    );
 
-    let child_pid = fx.wait_for_pid().await;
-    assert!(is_pid_alive(child_pid), "fake provider must be running");
+    let (st, spoof_sess_resp) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "autonomy": "read_only",
+                "startMeta": {
+                    "af_run": "spoofed-outer-run",
+                    "meta": { "af_run": "spoofed-inner-run" }
+                },
+                "text": "spoofed startMeta.af_run turn must be swept",
+                "cwd": fx.repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{spoof_sess_resp}");
+    let spoof_sid = spoof_sess_resp["sessionId"]
+        .as_str()
+        .expect("spoof sessionId")
+        .to_string();
+    let spoof_pid = fx.wait_for_pid_at(1).await;
+    assert!(is_pid_alive(spoof_pid), "spoof provider must be running");
 
     let db = fx.db();
+    let spoof_record = db.get_session(&spoof_sid).expect("load spoof session");
+    assert!(
+        !spoof_record.is_af_bound(),
+        "client startMeta.af_run must NOT mark session as af_bound"
+    );
+
     let (af_sess, _) = db
         .create_session(&json!({
             "title": "Coding AF Session",
             "provider": "claude",
+            "model": "claude-sonnet-4-6",
+            "autonomy": "read_only",
             "cwd": fx.repo.display().to_string(),
-            "afRun": "run-coding-123",
-            "status": "running",
         }))
-        .expect("create af-bound session");
-    let (af_cancel_tx, mut af_cancel_rx) = tokio::sync::oneshot::channel::<()>();
-    {
-        let mut guard = fx
-            .srv
-            .as_ref()
-            .expect("server")
-            .batch3_state()
-            .active_turns
-            .lock()
-            .expect("active_turns lock");
-        guard.insert(
-            af_sess.id.clone(),
-            ActiveTurnHandle {
-                turn_id: "turn-af-1".to_string(),
-                cancel_tx: af_cancel_tx,
-                af_bound: true,
-            },
-        );
-    }
+        .expect("create session for af bind");
+    db.with_write_tx(|tx| {
+        tx.execute(
+            "UPDATE sessions SET af_run = 'run-coding-123' WHERE id = ?1",
+            af_desk_db::rusqlite::params![af_sess.id],
+        )?;
+        Ok(())
+    })
+    .expect("bind trusted af_run column");
+    let af_bound_record = db.get_session(&af_sess.id).expect("reload af session");
+    assert!(
+        af_bound_record.is_af_bound(),
+        "trusted sessions.af_run column must mark session as af_bound"
+    );
+
+    let (st, af_msg_resp) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{}/messages", af_sess.id),
+            Some(json!({ "text": "trusted af coding run turn" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{af_msg_resp}");
+    let af_pid = fx.wait_for_pid_at(2).await;
+    assert!(is_pid_alive(af_pid), "trusted af provider must be running");
+
+    let af_handle_is_bound = fx
+        .srv
+        .as_ref()
+        .expect("server")
+        .batch3_state()
+        .active_turns
+        .lock()
+        .expect("active_turns lock")
+        .get(&af_sess.id)
+        .is_some_and(|h| h.af_bound);
+    assert!(
+        af_handle_is_bound,
+        "real session_runner path must register active_turns handle with af_bound=true"
+    );
 
     let (st, estop_res) = fx
         .req(
@@ -404,20 +514,31 @@ async fn estop_sweep_interrupts_running_desk_turns_and_leaves_af_bound_sessions_
     assert_eq!(st, StatusCode::OK, "{estop_res}");
 
     let deadline = Instant::now() + POLL_TIMEOUT;
-    while is_pid_alive(child_pid) {
+    while is_pid_alive(child_pid) || is_pid_alive(spoof_pid) {
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for estop sweep to terminate child pid {child_pid}"
+            "timed out waiting for estop sweep to terminate desk pid={child_pid} and spoof pid={spoof_pid}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
     assert!(
-        matches!(
-            af_cancel_rx.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ),
-        "af-bound session must NOT receive cancellation on estop sweep"
+        is_pid_alive(af_pid),
+        "trusted af-bound provider pid {af_pid} must stay alive on estop sweep"
+    );
+    let af_open_turns: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM turns WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')",
+                af_desk_db::rusqlite::params![af_sess.id],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("count af open turns");
+    assert!(
+        af_open_turns >= 1,
+        "trusted af-bound session turns row must remain open after estop sweep"
     );
     let af_still_registered = fx
         .srv
@@ -434,15 +555,44 @@ async fn estop_sweep_interrupts_running_desk_turns_and_leaves_af_bound_sessions_
     );
 
     let events = db.list_events_after(0, 500).expect("list events");
-    let estop_interrupt_ev = events.iter().find(|ev| {
-        ev.session_id.as_deref() == Some(running_sid.as_str())
+    for swept_sid in [&running_sid, &spoof_sid] {
+        let estop_interrupt_ev = events.iter().find(|ev| {
+            ev.session_id.as_deref() == Some(swept_sid.as_str())
+                && ev.event_type == "agent.turn.completed"
+                && ev.payload["interrupted"] == json!(true)
+                && ev.payload["reason"] == json!("estop_active")
+        });
+        assert!(
+            estop_interrupt_ev.is_some(),
+            "expected agent.turn.completed with interrupted=true and reason=estop_active for {swept_sid}"
+        );
+    }
+
+    let (st, owner_int_res) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{}/interrupt", af_sess.id),
+            Some(json!({ "reason": "estop_active", "message": "spoofed by client" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{owner_int_res}");
+    let deadline_af = Instant::now() + POLL_TIMEOUT;
+    while is_pid_alive(af_pid) {
+        assert!(
+            Instant::now() < deadline_af,
+            "timed out waiting for owner interrupt to stop af child pid {af_pid}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let after_int_events = db.list_events_after(0, 500).expect("list events after int");
+    let spoofed_reason_ev = after_int_events.iter().find(|ev| {
+        ev.session_id.as_deref() == Some(af_sess.id.as_str())
             && ev.event_type == "agent.turn.completed"
-            && ev.payload["interrupted"] == json!(true)
-            && ev.payload["reason"] == json!("estop_active")
+            && ev.payload.get("reason") == Some(&json!("estop_active"))
     });
     assert!(
-        estop_interrupt_ev.is_some(),
-        "expected agent.turn.completed with interrupted=true and reason=estop_active for {running_sid}; events={events:?}"
+        spoofed_reason_ev.is_none(),
+        "owner interrupt request body must NOT forge reason=estop_active"
     );
 
     fx.shutdown().await;

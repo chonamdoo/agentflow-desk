@@ -1448,7 +1448,31 @@ pub fn build_room_role_prompt(params: &RoomRolePromptParams<'_>) -> String {
 
 enum StopTrigger {
     Estop,
+    Policy(af_protocol::policy::PolicyDenyReason),
     RoomInactive,
+}
+
+async fn record_room_policy_stop(
+    runtime: &RoomRunnerRuntime,
+    room_id: &str,
+    chain_id: Option<&str>,
+    reason: af_protocol::policy::PolicyDenyReason,
+) {
+    let payload = json!({
+        "roomId": room_id,
+        "chainId": chain_id,
+        "reason": reason.as_str(),
+        "message": crate::policy_shadow::stop_deny_message(reason),
+    });
+    let payload_db = payload.clone();
+    let _ = run_db(&runtime.db, move |db| {
+        db.append_event(None, "room.policy_stopped", &payload_db)
+    })
+    .await;
+    runtime
+        .realtime
+        .publish_ephemeral_event("room.policy_stopped", None, None, payload);
+    sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
 }
 
 async fn check_room_run_allowed(
@@ -1474,7 +1498,7 @@ async fn check_room_run_allowed(
         {
             return Ok(Some(match reason {
                 af_protocol::policy::PolicyDenyReason::EstopActive => StopTrigger::Estop,
-                _ => StopTrigger::RoomInactive,
+                other => StopTrigger::Policy(other),
             }));
         }
         let bot = db.get_bot(&bot_id)?;
@@ -2071,15 +2095,7 @@ async fn run_room_cli_pass(
         let stop_host_mode = params.runtime.state.current_host_mode();
         let stop_bot_id = params.bot_id.to_string();
         let stop_res = run_db(&stop_db, move |db| {
-            let bot_paused = db
-                .get_bot(&stop_bot_id)
-                .ok()
-                .and_then(|v| {
-                    v.get("state")
-                        .and_then(Value::as_str)
-                        .map(|s| s.eq_ignore_ascii_case("paused"))
-                })
-                .unwrap_or(false);
+            let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &stop_bot_id);
             Ok(crate::policy_shadow::enforce_stop_policy(
                 db,
                 stop_host_mode,
@@ -2088,7 +2104,7 @@ async fn run_room_cli_pass(
             ))
         })
         .await;
-        if let Ok(Err(reason)) = stop_res {
+        if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(stop_res) {
             if let Some(mcp_session) = readonly_mcp_session {
                 mcp_session.server.close();
             }
@@ -2099,8 +2115,8 @@ async fn run_room_cli_pass(
                         unsettled_tokens: 0,
                     }
                 }
-                _ => TurnExecutionResult::Stopped {
-                    trigger: StopTrigger::RoomInactive,
+                other => TurnExecutionResult::Stopped {
+                    trigger: StopTrigger::Policy(other),
                     unsettled_tokens: 0,
                 },
             };
@@ -2201,15 +2217,7 @@ async fn run_room_cli_pass(
                 let fb_stop_host_mode = params.runtime.state.current_host_mode();
                 let fb_stop_bot_id = params.bot_id.to_string();
                 let fb_stop_res = run_db(&params.runtime.db, move |db| {
-                    let bot_paused = db
-                        .get_bot(&fb_stop_bot_id)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("state")
-                                .and_then(Value::as_str)
-                                .map(|s| s.eq_ignore_ascii_case("paused"))
-                        })
-                        .unwrap_or(false);
+                    let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &fb_stop_bot_id);
                     Ok(crate::policy_shadow::enforce_stop_policy(
                         db,
                         fb_stop_host_mode,
@@ -2218,7 +2226,7 @@ async fn run_room_cli_pass(
                     ))
                 })
                 .await;
-                if let Ok(Err(reason)) = fb_stop_res {
+                if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(fb_stop_res) {
                     if let Some(mcp_session) = readonly_mcp_session {
                         mcp_session.server.close();
                     }
@@ -2229,8 +2237,8 @@ async fn run_room_cli_pass(
                                 unsettled_tokens: 0,
                             }
                         }
-                        _ => TurnExecutionResult::Stopped {
-                            trigger: StopTrigger::RoomInactive,
+                        other => TurnExecutionResult::Stopped {
+                            trigger: StopTrigger::Policy(other),
                             unsettled_tokens: 0,
                         },
                     };
@@ -3352,25 +3360,37 @@ async fn execute_room_chain(
     activity_tx: &tokio::sync::watch::Sender<u64>,
 ) {
     let room_id = req.room_id.clone();
+    let init_host_mode = runtime.state.current_host_mode();
     let initial_check = run_db(&runtime.db, move |db| {
-        let (estop, _, estop_epoch) = db.get_estop_state()?;
+        let stop_res = crate::policy_shadow::enforce_stop_policy(db, init_host_mode, false, false);
+        let (_, _, estop_epoch) = db.get_estop_state()?;
         let snapshot = db.load_p4_room_execution_snapshot(&room_id)?;
-        Ok((estop, estop_epoch, snapshot))
+        Ok((stop_res, estop_epoch, snapshot))
     })
     .await;
 
-    let (estop_active, estop_epoch, initial_snapshot) = match initial_check {
+    let (stop_res, estop_epoch, initial_snapshot) = match initial_check {
         Ok(tuple) => tuple,
         Err(_) => return,
     };
 
-    if estop_active {
-        halt_room_with_guard(
-            runtime,
-            &req.room_id,
-            json!({ "state": "ESTOPPED", "reason": "estop_active" }),
-        )
-        .await;
+    if let Err(reason) = stop_res {
+        if reason == af_protocol::policy::PolicyDenyReason::EstopActive {
+            halt_room_with_guard(
+                runtime,
+                &req.room_id,
+                json!({ "state": "ESTOPPED", "reason": "estop_active" }),
+            )
+            .await;
+        } else {
+            record_room_policy_stop(
+                runtime,
+                &req.room_id,
+                initial_snapshot.active_chain_id.as_deref(),
+                reason,
+            )
+            .await;
+        }
         return;
     }
 
@@ -3598,6 +3618,17 @@ async fn execute_room_chain(
                     runtime,
                     &req.room_id,
                     json!({ "state": "ESTOPPED", "reason": "estop_active" }),
+                )
+                .await;
+                return;
+            }
+            DeepDrillEntryOutcome::Stopped(StopTrigger::Policy(reason)) => {
+                entry_pass_guard.settle_now(0).await;
+                record_room_policy_stop(
+                    runtime,
+                    &req.room_id,
+                    expected_chain_id.as_deref(),
+                    reason,
                 )
                 .await;
                 return;
@@ -3843,6 +3874,27 @@ async fn execute_room_chain(
                     runtime,
                     &req.room_id,
                     json!({ "state": "ESTOPPED", "reason": "estop_active" }),
+                )
+                .await;
+                return;
+            }
+            TurnExecutionResult::Stopped {
+                trigger: StopTrigger::Policy(reason),
+                unsettled_tokens,
+            } => {
+                settle_or_accumulate_pass_tokens(
+                    &runtime.db,
+                    &mut pass_guard,
+                    &req.room_id,
+                    expected_chain_id.as_deref(),
+                    unsettled_tokens,
+                )
+                .await;
+                record_room_policy_stop(
+                    runtime,
+                    &req.room_id,
+                    expected_chain_id.as_deref(),
+                    reason,
                 )
                 .await;
                 return;

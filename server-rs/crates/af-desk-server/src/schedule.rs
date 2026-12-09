@@ -1659,10 +1659,17 @@ pub async fn handle_parse_schedule_route(
 }
 
 /// Tracks per-routine dispatch cursors across background scheduler ticks.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RoutineSchedulerState {
     pub last_tick_ms: i64,
     pub last_dispatched_slot_ms: HashMap<(String, String), i64>,
+    pub host_mode: crate::config::HostMode,
+}
+
+impl Default for RoutineSchedulerState {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl RoutineSchedulerState {
@@ -1671,6 +1678,7 @@ impl RoutineSchedulerState {
         Self {
             last_tick_ms: now_ms,
             last_dispatched_slot_ms: HashMap::new(),
+            host_mode: crate::config::HostMode::Normal,
         }
     }
 }
@@ -1920,9 +1928,7 @@ pub fn run_scheduler_tick_sync(
     state: &mut RoutineSchedulerState,
     now_ms: i64,
 ) -> Result<usize, DbError> {
-    if crate::policy_shadow::enforce_stop_policy(db, crate::config::HostMode::Normal, false, false)
-        .is_err()
-    {
+    if crate::policy_shadow::enforce_stop_policy(db, state.host_mode, false, false).is_err() {
         state.last_tick_ms = now_ms;
         return Ok(0);
     }
@@ -2643,10 +2649,7 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                 .and_then(Value::as_str)
                 .unwrap_or(&bid_req)
                 .to_string();
-            let bot_paused = bot
-                .get("state")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.eq_ignore_ascii_case("active"));
+            let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bid);
             let routine = find_owned_bot_routine(db, &bid, &rid_req)?;
             let resolved_rid = routine["routineId"]
                 .as_str()
@@ -3032,7 +3035,13 @@ async fn execute_dispatched_routine_run(spec: DispatchedRoutineRun) {
         })
         .flatten();
 
-    let outcome = execute_bot_turn_with_gate(&runtime, &turn, None, gate.as_ref()).await;
+    let (_cancel_guard, mut cancel_rx) = crate::bot_chat_runner::register_active_bot_turn(
+        &runtime.state,
+        turn.conversation_id.clone(),
+    );
+    let outcome =
+        execute_bot_turn_with_gate(&runtime, &turn, Some(&mut cancel_rx), gate.as_ref()).await;
+    drop(_cancel_guard);
     drop(_manual_awake_guard);
     drop(gate);
     let (terminal_state, error_summary) = match outcome {
@@ -3065,6 +3074,7 @@ pub async fn run_routine_scheduler_tick(
         return;
     }
     routine_queue_notify().notify_waiters();
+    scheduler_state.host_mode = runtime.state.current_host_mode();
     let initial_epoch = power.current_epoch();
     let prev_state = scheduler_state.clone();
     let tick_db = Arc::clone(&runtime.db);

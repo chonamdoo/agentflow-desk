@@ -822,22 +822,6 @@ impl DeskDb {
         })
     }
 
-    pub fn list_role_sessions_with_open_turns(&self) -> Result<Vec<String>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT DISTINCT s.id FROM sessions s JOIN turns t ON t.session_id = s.id \
-                 WHERE lower(trim(s.role)) IN ('pm', 'orchestrator') AND s.archived_at IS NULL \
-                 AND t.status IN ('running', 'starting', 'queued') ORDER BY s.id ASC",
-            )?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            let mut ids = Vec::new();
-            for row in rows {
-                ids.push(row?);
-            }
-            Ok(ids)
-        })
-    }
-
     pub fn reserve_home_binding_turn(
         &self,
         binding_id: &str,
@@ -1062,8 +1046,19 @@ impl DeskDb {
 
     pub fn recheck_estop_epoch(&self, expected: i64) -> Result<(), DbError> {
         self.with_conn(|conn| {
-            if is_estop_on_conn(conn)? {
-                return Err(conflict("estop_active", "Desk emergency stop is active"));
+            let estop = is_estop_on_conn(conn)?;
+            if let Some(reason) =
+                af_protocol::policy::stop_decision(&af_protocol::policy::StopInput {
+                    host_mode: af_protocol::HostMode::Normal,
+                    estop,
+                    scope_paused: false,
+                    project_paused: false,
+                })
+            {
+                return Err(DbError::Forbidden {
+                    code: reason.as_str(),
+                    message: "Desk emergency stop is active".to_string(),
+                });
             }
             if estop_epoch_on_conn(conn)? != expected {
                 return Err(conflict(

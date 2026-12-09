@@ -2038,11 +2038,14 @@ impl DeskDb {
                 )?;
 
                 if matches!(act.as_str(), "interrupt" | "stop") {
-                    let interrupt_reason = body
-                        .get("reason")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
+                    let interrupt_reason = (origin == TurnOrigin::Host)
+                        .then(|| {
+                            body.get("reason")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .flatten();
                     let interrupt_error = interrupt_reason.map(|code| {
                         let msg = body
                             .get("message")
