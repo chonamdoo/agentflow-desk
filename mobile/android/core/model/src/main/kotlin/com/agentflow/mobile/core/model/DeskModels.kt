@@ -877,7 +877,10 @@ data class ProjectSessionMessage(
 data class InlineA2UiFence(val index: Int, val json: String, val firstLine: Int, val lastLine: Int)
 
 object InlineA2UiFences {
-    private val lineBreak = Regex("\r\n|\n|\r")
+    private fun isRustWhitespace(c: Char): Boolean = when (c) {
+        in '\u0009'..'\u000D', ' ', '\u0085', '\u00A0', '\u1680', in '\u2000'..'\u200A', '\u2028', '\u2029', '\u202F', '\u205F', '\u3000' -> true
+        else -> false
+    }
 
     private class Open(val char: Char, val length: Int, val isTarget: Boolean)
 
@@ -898,7 +901,7 @@ object InlineA2UiFences {
     }
 
     private fun splitLines(text: String): List<String> {
-        val lines = text.split(lineBreak)
+        val lines = text.split('\n').map { it.removeSuffix("\r") }
         return if (lines.size > 1 && lines.last().isEmpty()) lines.dropLast(1) else lines
     }
 
@@ -908,7 +911,7 @@ object InlineA2UiFences {
         var openLine = 0
         val code = mutableListOf<String>()
         lines.forEachIndexed { number, line ->
-            val trimmed = line.trimStart()
+            val trimmed = line.dropWhile(::isRustWhitespace)
             val current = open
             if (current == null) {
                 parseOpen(trimmed)?.let {
