@@ -69,6 +69,41 @@ macro_rules! approved_delegation_body {
     }};
 }
 
+fn init_git_repo_with_fixed_commit(dir: &Path) {
+    let run = |args: &[&str]| {
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00+0000")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00+0000")
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run(&["init", "-q"]);
+    run(&[
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "base",
+    ]);
+}
+
 const TOKEN: &str = "phase2a-e2e-token-0123456789abcdef";
 
 struct TestFixture {
@@ -168,12 +203,7 @@ impl TestFixture {
     fn create_git_repo(&self, name: &str) -> PathBuf {
         let repo_dir = self.root.join(name);
         fs::create_dir_all(&repo_dir).expect("create repo dir");
-        let status = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo_dir)
-            .status()
-            .expect("git init");
-        assert!(status.success(), "git init failed");
+        init_git_repo_with_fixed_commit(&repo_dir);
         repo_dir
     }
 
@@ -266,7 +296,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
     fs::set_permissions(script_path, fs::Permissions::from_mode(0o755)).expect("chmod provider");
 }
 
-const FAKE_HEAD_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const FAKE_HEAD_SHA: &str = "cb98b60d3e83165203ce66ab856d97a4c275c030";
 
 fn fake_events_line(name: &str, run_id: &str, seq: u64) -> String {
     format!(
@@ -297,7 +327,7 @@ for a in "$@"; do
 done
 case "$mode" in
   summary)
-    printf '%s\n' '{{"summary":{{"sha":"{FAKE_HEAD_SHA}","verify":[]}}}}'
+    printf '%s\n' '{{"summary":{{"sha":"{FAKE_HEAD_SHA}","base_oid":"{FAKE_HEAD_SHA}","verify":[]}}}}'
     ;;
   watch)
     printf '%s\n' '{run_created}'
@@ -1118,12 +1148,7 @@ async fn boot_reconciles_orphaned_rooms_and_resumes_active_af_delegation_poller(
     fs::create_dir_all(&lock_home).expect("create lock dir");
     fs::create_dir_all(&data_dir).expect("create data dir");
     fs::create_dir_all(&repo_dir).expect("create repo dir");
-    let git_ok = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&repo_dir)
-        .status()
-        .expect("git init");
-    assert!(git_ok.success());
+    init_git_repo_with_fixed_commit(&repo_dir);
 
     let migrations_dir = af_desk_db::test_support::migrations_dir();
     let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir)).expect("open db");
@@ -1629,8 +1654,7 @@ async fn settle_finished_run_delegation(
     }
 }
 
-const FINISHED_RUN_SUMMARY: &str =
-    r#"{"summary":{"sha":"0123456789abcdef0123456789abcdef01234567","verify":[]}}"#;
+const FINISHED_RUN_SUMMARY: &str = r#"{"summary":{"sha":"cb98b60d3e83165203ce66ab856d97a4c275c030","base_oid":"cb98b60d3e83165203ce66ab856d97a4c275c030","verify":[]}}"#;
 
 fn finished_run_lines(run_id: &str, with_done: bool) -> Vec<String> {
     let mut lines = vec![fake_run_created_line(run_id)];
@@ -1645,7 +1669,7 @@ async fn finished_run_without_summary_verify_array_fails_closed_not_done_verifie
     let rec = settle_finished_run_delegation(
         "noverify",
         "af-run-noverify-1",
-        r#"{"summary":{"sha":"0123456789abcdef0123456789abcdef01234567"}}"#,
+        r#"{"summary":{"sha":"cb98b60d3e83165203ce66ab856d97a4c275c030","base_oid":"cb98b60d3e83165203ce66ab856d97a4c275c030"}}"#,
         &finished_run_lines("af-run-noverify-1", true),
     )
     .await;
@@ -1970,10 +1994,10 @@ case "$cmd" in
             exit 1
           fi
           if [ -f "{root}/summary-malformed" ]; then
-            printf '%s\n' '{{"summary":{{"sha":"0123456789abcdef0123456789abcdef01234567"}}}}'
+            printf '%s\n' '{{"summary":{{"sha":"cb98b60d3e83165203ce66ab856d97a4c275c030","base_oid":"cb98b60d3e83165203ce66ab856d97a4c275c030"}}}}'
             exit 0
           fi
-          printf '%s\n' '{{"summary":{{"sha":"0123456789abcdef0123456789abcdef01234567","verify":[]}}}}'
+          printf '%s\n' '{{"summary":{{"sha":"cb98b60d3e83165203ce66ab856d97a4c275c030","base_oid":"cb98b60d3e83165203ce66ab856d97a4c275c030","verify":[]}}}}'
           ;;
         watch)
           if [ -f "{root}/watch-mode" ]; then
@@ -2085,12 +2109,7 @@ impl SubmitRig {
         let repo_dir = root.join("repo");
         fs::create_dir_all(&data_dir).expect("create data dir");
         fs::create_dir_all(&repo_dir).expect("create repo dir");
-        let git_ok = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo_dir)
-            .status()
-            .expect("git init");
-        assert!(git_ok.success());
+        init_git_repo_with_fixed_commit(&repo_dir);
         let db = Arc::new(
             DeskDb::open(
                 &data_dir.join("agentflow.db"),

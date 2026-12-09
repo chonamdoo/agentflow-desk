@@ -155,8 +155,21 @@ impl GardenerFixture {
             .expect("git add");
         assert!(add_st.success(), "git add failed");
         let commit_st = Command::new("git")
-            .args(["commit", "-q", "-m", "initial"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-q",
+                "-m",
+                "initial",
+            ])
             .current_dir(&repo_dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00+0000")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00+0000")
             .status()
             .expect("git commit");
         assert!(commit_st.success(), "git commit failed");
@@ -292,7 +305,7 @@ case "$cmd" in
     done
     case "$mode" in
       summary)
-        printf '%s\n' '{{"summary":{{"sha":"11223344556677889900aabbccddeeff00112233","verify":[]}}}}'
+        printf '%s\n' '{{"summary":{{"sha":"59d65a479674753040f4e442cbfbf1966504e85f","base_oid":"59d65a479674753040f4e442cbfbf1966504e85f","verify":[]}}}}'
         ;;
       watch)
         printf '%s\n' '{run_done}'

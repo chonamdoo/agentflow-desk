@@ -1,15 +1,11 @@
 use std::collections::BTreeSet;
 
-use af_desk_db::project_brief_read::{
-    ProjectQaReadAccess, resolve_bot_project_readable_ids,
-};
+use af_desk_db::project_brief_read::{ProjectQaReadAccess, resolve_bot_project_readable_ids};
 use af_desk_db::qa_summary_read::{
     ScopedQaQueryStats, parse_project_scope, resolve_bot_capability_readable_project_ids,
 };
 use af_desk_db::{DbError, DeskDb};
-use af_skill_bundle::qa_summary::{
-    QaAttemptState, QaOverallVerdict, QaPlatform, QaVerdict,
-};
+use af_skill_bundle::qa_summary::{QaAttemptState, QaOverallVerdict, QaPlatform, QaVerdict};
 use rusqlite::params;
 use serde_json::json;
 
@@ -214,7 +210,10 @@ fn fixed_fixture_android_pass_ios_cancelled_never_passes_all_required() {
         .expect("all pass outcome");
     let all_pass_brief = all_pass.brief.expect("all pass brief");
     assert!(all_pass_brief.qa_all_required_pass);
-    assert_eq!(all_pass_brief.summary.overall.verdict, QaOverallVerdict::Pass);
+    assert_eq!(
+        all_pass_brief.summary.overall.verdict,
+        QaOverallVerdict::Pass
+    );
     assert!(!all_pass_brief.summary.is_af_run_done);
 }
 
@@ -344,12 +343,8 @@ fn cross_project_p2_denied_for_project_and_inbox_reads() {
         .expect("allowed");
     assert_eq!(clamped_max.len(), 20);
 
-    db.upsert_bot_capability(
-        "bot-pm",
-        "project.read",
-        &json!({ "allRegistered": true }),
-    )
-    .expect("grant allRegistered");
+    db.upsert_bot_capability("bot-pm", "project.read", &json!({ "allRegistered": true }))
+        .expect("grant allRegistered");
     assert!(
         db.check_bot_project_readable("bot-pm", "proj-archived")
             .expect("archived check")
@@ -616,7 +611,11 @@ fn list_sealed_af_run_receipts_distinguishes_sealed_from_unsealed_and_handles_mi
     assert_eq!(r1.af_run_id, "af-run-sealed-1");
     assert_eq!(r1.sealed_sha256, sealed_sha_1);
     assert_eq!(r1.artifact_sha256.as_deref(), Some(artifact_sha_1.as_str()));
-    assert!(r1.sealed_at.as_deref().is_some_and(|ts| ts.contains("2026-11-26")));
+    assert!(
+        r1.sealed_at
+            .as_deref()
+            .is_some_and(|ts| ts.contains("2026-11-26"))
+    );
 
     let r2 = receipts
         .get("af-run-sealed-json")
@@ -816,4 +815,127 @@ fn scope_helpers_parse_and_resolve_capabilities_cleanly() {
         .with_conn(|conn| resolve_bot_capability_readable_project_ids(conn, "bot-pm", "qa.read"))
         .expect("resolve qa.read");
     assert!(resolved_generic.is_empty());
+}
+
+#[test]
+fn list_sealed_af_run_receipts_reads_coding_delegation_seals_from_af_run_seals() {
+    let db = open_db();
+    seed_projects_and_bot(&db);
+    let delegation = db
+        .create_af_delegation(&af_desk_db::CreateAfDelegationInput {
+            delegation_id: Some("del-seal-read".to_string()),
+            request_id: "88888888-8888-4888-8888-888888888888".to_string(),
+            bot_id: "bot-pm".to_string(),
+            run_id: "room:r1:c1".to_string(),
+            step_id: "af_delegate:read".to_string(),
+            repo_id: "proj-p1".to_string(),
+            task: "seal read".to_string(),
+            taint: false,
+            af_run_id: Some("af-run-seal-read".to_string()),
+            status: af_desk_db::AF_DELEGATION_STATUS_RUNNING.to_string(),
+            receipt_json: None,
+        })
+        .expect("delegation");
+    let artifact = "9".repeat(64);
+    let seal = af_desk_db::AfRunSeal {
+        step_id: "af_delegate:read".to_string(),
+        af_run_id: "af-run-seal-read".to_string(),
+        repo_id: "proj-p1".to_string(),
+        head_commit_sha: "1".repeat(40),
+        run_done_event_sha256: "2".repeat(64),
+        tamper_verdict_sha256: "3".repeat(64),
+        scope_exec_output_sha256: "4".repeat(64),
+        composite_artifact_sha256: "5".repeat(64),
+        artifact_sha256: artifact.clone(),
+    };
+    let queried = vec!["af-run-seal-read".to_string()];
+    assert!(
+        db.list_sealed_af_run_receipts("proj-p1", &queried)
+            .expect("before seal")
+            .is_empty()
+    );
+    db.complete_af_delegation_verified(&af_desk_db::AfDelegationCompletion {
+        delegation_id: delegation.delegation_id,
+        receipt_json: json!({}),
+        seal,
+    })
+    .expect("complete");
+    let found = db
+        .list_sealed_af_run_receipts("proj-p1", &queried)
+        .expect("after seal");
+    let receipt = found.get("af-run-seal-read").expect("sealed receipt");
+    assert_eq!(receipt.artifact_sha256.as_deref(), Some(artifact.as_str()));
+    assert_eq!(receipt.sealed_sha256, artifact);
+    assert!(
+        db.list_sealed_af_run_receipts("proj-p2", &queried)
+            .expect("other project")
+            .is_empty()
+    );
+}
+
+fn seal_one_delegation(db: &DeskDb, suffix: &str) -> String {
+    let af_run_id = format!("af-run-{suffix}");
+    let delegation = db
+        .create_af_delegation(&af_desk_db::CreateAfDelegationInput {
+            delegation_id: Some(format!("del-{suffix}")),
+            request_id: format!("00000000-0000-4000-8000-{:012}", suffix.len()),
+            bot_id: "bot-pm".to_string(),
+            run_id: format!("room:r1:{suffix}"),
+            step_id: format!("af_delegate:{suffix}"),
+            repo_id: "proj-p1".to_string(),
+            task: format!("task {suffix}"),
+            taint: false,
+            af_run_id: Some(af_run_id.clone()),
+            status: af_desk_db::AF_DELEGATION_STATUS_RUNNING.to_string(),
+            receipt_json: None,
+        })
+        .expect("delegation");
+    db.complete_af_delegation_verified(&af_desk_db::AfDelegationCompletion {
+        delegation_id: delegation.delegation_id,
+        receipt_json: json!({}),
+        seal: af_desk_db::AfRunSeal {
+            step_id: format!("af_delegate:{suffix}"),
+            af_run_id: af_run_id.clone(),
+            repo_id: "proj-p1".to_string(),
+            head_commit_sha: "1".repeat(40),
+            run_done_event_sha256: "2".repeat(64),
+            tamper_verdict_sha256: "3".repeat(64),
+            scope_exec_output_sha256: "4".repeat(64),
+            composite_artifact_sha256: "5".repeat(64),
+            artifact_sha256: "9".repeat(64),
+        },
+    })
+    .expect("complete");
+    af_run_id
+}
+
+#[test]
+fn list_sealed_af_run_receipts_tolerates_a_database_without_af_run_seals() {
+    let db = open_db();
+    seed_projects_and_bot(&db);
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TABLE af_run_seals;")?;
+        Ok(())
+    })
+    .expect("drop af_run_seals");
+    let found = db
+        .list_sealed_af_run_receipts("proj-p1", &["af-run-none".to_string()])
+        .expect("pre-WP-13 database must not error");
+    assert!(found.is_empty());
+}
+
+#[test]
+fn list_sealed_af_run_receipts_reads_seals_even_when_bot_deliverables_is_absent() {
+    let db = open_db();
+    seed_projects_and_bot(&db);
+    let af_run_id = seal_one_delegation(&db, "nodeliv");
+    db.with_conn(|conn| {
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE bot_deliverables;")?;
+        Ok(())
+    })
+    .expect("drop bot_deliverables");
+    let found = db
+        .list_sealed_af_run_receipts("proj-p1", std::slice::from_ref(&af_run_id))
+        .expect("read");
+    assert!(found.contains_key(&af_run_id));
 }

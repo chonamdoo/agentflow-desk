@@ -192,7 +192,7 @@ pub struct OpenInboxItem {
     pub updated_at: String,
 }
 
-/// Sealed `af_run` deliverable receipt metadata from `bot_deliverables`.
+/// Sealed `af_run` receipt metadata from `bot_deliverables` or, for coding delegations, `af_run_seals`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SealedAfRunReceipt {
