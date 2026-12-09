@@ -872,7 +872,7 @@ data class ProjectSessionMessage(
 }
 
 object InlineA2UiFences {
-    private val fence = Regex("```(?:a2ui|genui)[ \\t]*\\r?\\n[\\s\\S]*?```", RegexOption.IGNORE_CASE)
+    private val fence = Regex("```(?:a2ui|genui)[ \\t]*\\r?\\n[\\s\\S]*?```(?:\\r?\\n)?", RegexOption.IGNORE_CASE)
 
     fun strip(text: String, indices: List<Int>): String {
         if (indices.isEmpty()) return text
