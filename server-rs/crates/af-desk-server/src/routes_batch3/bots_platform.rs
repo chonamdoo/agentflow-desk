@@ -3673,6 +3673,22 @@ async fn handle_room_card_commit(
 
     match settled {
         Ok(settlement) => {
+            let metrics_enabled = crate::decision_metrics::is_enabled();
+            if metrics_enabled && next_status == "committed" {
+                let (rid, card_owned, option_owned) =
+                    (room_id.to_string(), card.clone(), option_id.clone());
+                let _ = run_db(ctx.db, move |db| {
+                    crate::decision_metrics::record_room_selection(
+                        db,
+                        metrics_enabled,
+                        &rid,
+                        &card_owned,
+                        option_owned.as_deref(),
+                    );
+                    Ok(())
+                })
+                .await;
+            }
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             json_response_opts(
                 StatusCode::OK,

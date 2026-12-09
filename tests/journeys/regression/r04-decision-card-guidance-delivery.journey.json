@@ -1,0 +1,253 @@
+{
+  "schemaVersion": 1,
+  "id": "R04-decision-card-guidance-delivery",
+  "title": "결정 카드 근거 안내 문구(1:1 봇·룸 태그·PM·오케스트레이터)가 대안 지시 문장으로 전달되고 옛 부정형 문장은 없다",
+  "category": "regression",
+  "ciBucket": "ci2",
+  "tiers": [
+    "T0_fake"
+  ],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [
+      {
+        "name": "main",
+        "initialFiles": {
+          "README.md": "# r4\n"
+        }
+      }
+    ],
+    "localSites": [],
+    "fakeProviders": {
+      "claude": {
+        "mode": "ok"
+      },
+      "codex": {
+        "mode": "ok"
+      },
+      "agy": {
+        "mode": "ok"
+      }
+    },
+    "seedProfileDirs": [
+      "acc-c1"
+    ]
+  },
+  "clients": [
+    "clientA"
+  ],
+  "steps": [
+    {
+      "id": "r4-create-project",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "프로젝트를 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects",
+        "expectStatus": 201,
+        "body": {
+          "name": "R4 Project",
+          "path": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "proj_id": "/project/id"
+      }
+    },
+    {
+      "id": "r4-seed-sub-claude",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "claude 구독 계정을 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/provider-accounts",
+        "expectStatus": 201,
+        "body": {
+          "id": "acc-c1",
+          "providerKind": "claude",
+          "label": "claude-sub",
+          "authMode": "subscription_cli",
+          "profileIsolation": "isolated_dir",
+          "profileDir": "profiles/acc-c1",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "r4-create-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "1:1·룸 봇을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "r4-bot",
+          "slug": "r4-bot",
+          "displayName": "R4 Bot",
+          "role": "architect",
+          "agentHarness": "claude",
+          "accountId": "acc-c1"
+        }
+      }
+    },
+    {
+      "id": "r4-create-room",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "룸을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms",
+        "expectStatus": 201,
+        "body": {
+          "roomId": "r4-room",
+          "name": "R4 room",
+          "mode": "coordinator",
+          "coordinatorBotId": "r4-bot",
+          "memberBotIds": [
+            "r4-bot"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r4-bot-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "1:1 봇 첫 턴에 새 안내 문구가 전달되고 옛 부정형 문장은 없다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/r4-bot/messages",
+        "expectStatus": 201,
+        "body": {
+          "content": "R4_BOT_TURN"
+        },
+        "waitTerminal": "bot"
+      },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 1,
+          "provider": "claude",
+          "instructionsContains": [
+            "Write only claims you can attach evidence to, and put the rest under the [미확인] heading."
+          ],
+          "instructionsNotContains": [
+            "Do not infer",
+            "conversation_ref"
+          ],
+          "promptNotContains": [
+            "Do not infer"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r4-room-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "룸 태그 경로 안내에 새 문구가 전달되고 옛 부정형 문장은 없다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/r4-room/messages",
+        "expectStatus": 200,
+        "body": {
+          "content": "R4_ROOM_TURN"
+        },
+        "waitTerminal": "room"
+      },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 2,
+          "provider": "claude",
+          "instructionsContains": [
+            "Attach evidence to each claim; the host moves a claim without evidence to [미확인].",
+            "{\"kind\":\"conversation_ref\",\"quote\":\"...\"}"
+          ],
+          "instructionsNotContains": [
+            "Do not infer"
+          ],
+          "promptNotContains": [
+            "Do not infer"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r4-pm-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "PM 세션에 새 안내 문구가 전달되고 옛 부정형 문장은 없다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "body": {
+          "projectId": "$VAR_PROJ_ID",
+          "role": "pm",
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "effort": "low",
+          "text": "R4_PM_TURN",
+          "cwd": "$REPO_MAIN"
+        },
+        "waitTerminal": "session"
+      },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 3,
+          "provider": "claude",
+          "instructionsContains": [
+            "Write only claims you can attach evidence to, and put the rest under the [미확인] heading.",
+            "the user's exact words"
+          ],
+          "instructionsNotContains": [
+            "Do not infer"
+          ],
+          "promptNotContains": [
+            "Do not infer"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r4-orch-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "오케스트레이터 세션에 새 안내 문구가 전달되고 옛 부정형 문장은 없다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "body": {
+          "role": "orchestrator",
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "effort": "low",
+          "text": "R4_ORCH_TURN",
+          "cwd": "$REPO_MAIN"
+        },
+        "waitTerminal": "session"
+      },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 4,
+          "provider": "claude",
+          "instructionsContains": [
+            "Write only claims you can attach evidence to, and put the rest under the [미확인] heading.",
+            "the user's exact words"
+          ],
+          "instructionsNotContains": [
+            "Do not infer"
+          ],
+          "promptNotContains": [
+            "Do not infer"
+          ]
+        }
+      }
+    }
+  ]
+}

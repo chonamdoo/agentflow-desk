@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use af_redact::{
     SecretVerdict, inspect_chat_markdown_for_persistence, is_bidi_or_invisible_control,
@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::agy_routing::{bounded_trimmed_text, reject_unknown_keys, validate_readonly_web_url};
+use crate::decision_grounding::GroundingSummary;
 
 pub const MAX_CLAIMS_PER_LIST: usize = 3;
 pub const MAX_EVIDENCE_PER_CLAIM: usize = 2;
@@ -35,13 +36,23 @@ pub const EVIDENCE_OUTPUT_DISPLAY_LINES: usize = 6;
 
 pub const EVIDENCE_REJECTED_TEXT: &str = "제시된 근거의 구조가 규칙과 맞지 않아 제외했습니다";
 
-pub const DECISION_EVIDENCE_GUIDANCE: &str = "Decision cards: when you offer the owner a choice, give every option `impact` (what it touches), `pros`, and `cons` as short claims, and attach `evidence` to each claim. Evidence is exactly one of: `file_line` (repo-relative `path` + `line`), `command_output` (`command` + its actual `output`), `measured_value` (`metric` + measured `value`), `link` (public https `url`). Do not infer. A claim you could not back with evidence belongs in the card-level `unverified` list, not in `impact`/`pros`/`cons`; the host moves any claim without valid evidence there and shows it as [미확인]. Add one card-level `recommendation` {optionId, reason, evidence} only when you have evidence for it; otherwise omit it. Never write `origin`, `code`, or `triangulation`.";
+pub const DECISION_EVIDENCE_GUIDANCE: &str = "Decision cards: when you offer the owner a choice, give every option `impact` (what it touches), `pros`, and `cons` as short claims, and attach `evidence` to each claim. Evidence is exactly one of: `file_line` (repo-relative `path` + `line`), `command_output` (`command` + its actual `output`), `measured_value` (`metric` + measured `value`), `link` (public https `url`), `conversation_ref` (`quote`: the owner's exact words from this conversation; add `messageId` only if you saw it in the conversation record, otherwise omit it). Write only claims you can attach evidence to; list everything else under card-level `unverified`. A claim you could not back with evidence belongs in the card-level `unverified` list, not in `impact`/`pros`/`cons`; the host moves any claim without valid evidence there and shows it as [미확인]. Add one card-level `recommendation` {optionId, reason, evidence} only when you have evidence for it; otherwise omit it. Leave `origin`, `code`, and `triangulation` to the host: the host sets `origin` and `code` while it normalizes your card, and sets `triangulation` only when it runs a cross-check.";
 
-pub const DECISION_EVIDENCE_PROSE_GUIDANCE: &str = "When you ask the user to choose between options, structure the message per option as: 영향 범위, 장점, 단점. End every claim with its evidence in backticks: `path:line`, `$ command -> output`, a measured value, or a URL. Put claims you could not verify under a separate [미확인] heading. Finish with one 추천 line naming the option, the reason, and its evidence; omit it if you have no evidence. If you emit an inline `choice_list` JSON block, attach `impact`, `pros`, `cons` (each with `evidence[]`), card-level `recommendation`, and `unverified` in the same schema; the host moves unsupported claims to [미확인]. Do not infer.";
+macro_rules! prose_guidance {
+    ($evidence_tail:literal) => {
+        concat!("When you ask the user to choose between options, structure the message per option as: 영향 범위, 장점, 단점. End every claim with its evidence in backticks: `path:line`, `$ command -> output`, a measured value, ", $evidence_tail, " Put claims you could not verify under a separate [미확인] heading. Finish with one 추천 line naming the option, the reason, and its evidence; omit it if you have no evidence. If you emit an inline `choice_list` JSON block, attach `impact`, `pros`, `cons` (each with `evidence[]`), card-level `recommendation`, and `unverified` in the same schema; the host moves unsupported claims to [미확인]. Write only claims you can attach evidence to, and put the rest under the [미확인] heading.")
+    };
+}
+
+pub const DECISION_EVIDENCE_PROSE_GUIDANCE: &str = prose_guidance!("or a URL.");
+
+pub const SESSION_DECISION_EVIDENCE_PROSE_GUIDANCE: &str = prose_guidance!(
+    "a URL, or the user's exact words from this conversation as a quote (`conversation_ref` with `quote` in a `choice_list` block; add `messageId` only if you saw it in the conversation record)."
+);
 
 pub const ROOM_MCP_PROPOSAL_EVIDENCE_GUIDANCE: &str = "Every option in `propose_next_actions` should carry evidence-backed `impact`, `pros`, and `cons`; put anything you could not verify in `unverified`.";
 
-pub const ROOM_TAG_PROPOSAL_EVIDENCE_GUIDANCE: &str = "Each option may also carry \"impact\", \"pros\", and \"cons\" arrays of {\"text\":\"...\",\"evidence\":[...]}, and the proposal may carry \"recommendation\":{\"optionId\":\"opt-1\",\"reason\":\"...\",\"evidence\":[...]} and \"unverified\":[{\"text\":\"...\"}]. Evidence items are one of {\"kind\":\"file_line\",\"path\":\"...\",\"line\":1}, {\"kind\":\"command_output\",\"command\":\"...\",\"output\":\"...\"}, {\"kind\":\"measured_value\",\"metric\":\"...\",\"value\":\"...\"}, {\"kind\":\"link\",\"url\":\"https://...\"}. Do not infer: a claim without evidence is moved to [미확인] by the host. Options without \"optionId\" are opt-1, opt-2, ... in order. Unknown keys or oversize evidence arrays strip the evidence fields to [미확인] (unknown top-level keys still reject the proposal).";
+pub const ROOM_TAG_PROPOSAL_EVIDENCE_GUIDANCE: &str = "Each option may also carry \"impact\", \"pros\", and \"cons\" arrays of {\"text\":\"...\",\"evidence\":[...]}, and the proposal may carry \"recommendation\":{\"optionId\":\"opt-1\",\"reason\":\"...\",\"evidence\":[...]} and \"unverified\":[{\"text\":\"...\"}]. Evidence items are one of {\"kind\":\"file_line\",\"path\":\"...\",\"line\":1}, {\"kind\":\"command_output\",\"command\":\"...\",\"output\":\"...\"}, {\"kind\":\"measured_value\",\"metric\":\"...\",\"value\":\"...\"}, {\"kind\":\"link\",\"url\":\"https://...\"}, {\"kind\":\"conversation_ref\",\"quote\":\"...\"} (the owner's exact words from this conversation; add \"messageId\" only if you saw it in the conversation record). Attach evidence to each claim; the host moves a claim without evidence to [미확인]. Options without \"optionId\" are opt-1, opt-2, ... in order. Unknown keys or oversize evidence arrays strip the evidence fields to [미확인] (unknown top-level keys still reject the proposal).";
 
 pub const ROOM_RESPONSE_DECISION_EVIDENCE_SENTENCE: &str =
     "When you present choices to the owner, follow the decision-card evidence rules.";
@@ -261,6 +272,14 @@ pub struct EvidenceNormalizationSummary {
     pub dropped_evidence: usize,
     pub dropped_claims: usize,
     pub recommendation: RecommendationOutcome,
+    pub claims_total: usize,
+    pub extra: Box<SummaryExtra>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SummaryExtra {
+    pub moved_codes: BTreeMap<&'static str, usize>,
+    pub grounding: GroundingSummary,
 }
 
 impl EvidenceNormalizationSummary {
@@ -272,6 +291,30 @@ impl EvidenceNormalizationSummary {
             self.dropped_claims,
             self.recommendation.as_str()
         )
+    }
+
+    pub(crate) fn note_moved(&mut self, code: &'static str) {
+        self.moved += 1;
+        *self.extra.moved_codes.entry(code).or_insert(0) += 1;
+    }
+
+    fn absorb(&mut self, other: Self) {
+        self.moved += other.moved;
+        self.dropped_evidence += other.dropped_evidence;
+        self.dropped_claims += other.dropped_claims;
+        self.claims_total += other.claims_total;
+        if other.recommendation != RecommendationOutcome::None {
+            self.recommendation = other.recommendation;
+        }
+        for (code, count) in other.extra.moved_codes {
+            *self.extra.moved_codes.entry(code).or_insert(0) += count;
+        }
+    }
+
+    fn rejected() -> Self {
+        let mut summary = Self::default();
+        summary.note_moved("evidence_rejected");
+        summary
     }
 }
 
@@ -306,7 +349,7 @@ pub fn evidence_item_schema() -> Value {
             "kind": {
                 "type": "string",
                 "enum": ["file_line", "command_output", "measured_value", "link", "conversation_ref"],
-                "description": "file_line needs path+line; command_output needs command+output; measured_value needs metric+value; link needs url; conversation_ref needs quote (a sentence the owner wrote in this conversation).",
+                "description": "file_line needs path+line; command_output needs command+output; measured_value needs metric+value; link needs url; conversation_ref needs quote (the owner's exact words from this conversation; add messageId only if you saw it in the conversation record, otherwise omit it).",
             },
             "path": {
                 "type": "string",
@@ -369,7 +412,7 @@ pub fn evidence_item_schema() -> Value {
                 "type": "string",
                 "minLength": MIN_CONVERSATION_QUOTE_CHARS,
                 "maxLength": MAX_CONVERSATION_QUOTE_CHARS,
-                "description": "conversation_ref: exact sentence the owner wrote, 6 to 200 characters.",
+                "description": "conversation_ref: exact words the owner wrote, 6 to 200 characters.",
             },
         },
         "required": ["kind"],
@@ -865,7 +908,7 @@ fn normalize_claim_list_raw(
                 origin: "host".to_string(),
                 code: Some(code.to_string()),
             });
-            acc.summary.moved += 1;
+            acc.summary.note_moved(code);
         } else {
             kept.push(EvidenceClaim {
                 text: cleaned_text,
@@ -980,7 +1023,7 @@ fn normalize_recommendation_raw(
             origin: "host".to_string(),
             code: Some("option_mismatch".to_string()),
         });
-        summary.moved += 1;
+        summary.note_moved("option_mismatch");
         summary.recommendation = RecommendationOutcome::RemovedOptionMismatch;
         return Ok(None);
     }
@@ -992,7 +1035,7 @@ fn normalize_recommendation_raw(
             origin: "host".to_string(),
             code: Some("no_evidence".to_string()),
         });
-        summary.moved += 1;
+        summary.note_moved("no_evidence");
         summary.recommendation = RecommendationOutcome::RemovedNoEvidence;
         return Ok(None);
     }
@@ -1099,6 +1142,7 @@ pub fn normalize_room_evidence_agent_input(
         &mut rec_moved,
         &mut summary,
     )?;
+    summary.claims_total = total_claims.saturating_sub(summary.dropped_claims);
     let evidence =
         synthesize_card_evidence(recommendation, agent_unverified, claim_moved, rec_moved);
     if let Some(ev) = &evidence {
@@ -1349,6 +1393,7 @@ fn try_normalize_genui_container_agent_input(
         &mut rec_moved,
         &mut summary,
     )?;
+    summary.claims_total = total_claims.saturating_sub(summary.dropped_claims);
     let evidence =
         synthesize_card_evidence(recommendation, agent_unverified, claim_moved, rec_moved);
 
@@ -1469,21 +1514,29 @@ fn normalize_genui_container_in_place_with_options(
     container: &mut Map<String, Value>,
     allow_options: bool,
     clean_text: &impl Fn(&str) -> String,
-) {
+) -> EvidenceNormalizationSummary {
     if !container_has_any_evidence_field(container, allow_options) {
-        return;
+        return EvidenceNormalizationSummary::default();
     }
     match try_normalize_genui_container_agent_input(container, allow_options, clean_text) {
         Ok(normalized) => {
-            apply_normalized_to_genui_container(container, &normalized, allow_options)
+            apply_normalized_to_genui_container(container, &normalized, allow_options);
+            normalized.summary
         }
-        Err(_) => strip_genui_container_evidence(container, allow_options, true),
+        Err(_) => {
+            strip_genui_container_evidence(container, allow_options, true);
+            EvidenceNormalizationSummary::rejected()
+        }
     }
 }
 
-pub fn normalize_genui_block_agent_input(block: &mut Value, clean_text: &impl Fn(&str) -> String) {
+pub fn normalize_genui_block_agent_input(
+    block: &mut Value,
+    clean_text: &impl Fn(&str) -> String,
+) -> EvidenceNormalizationSummary {
+    let mut total = EvidenceNormalizationSummary::default();
     let Some(root) = block.as_object_mut() else {
-        return;
+        return total;
     };
     let allow_options = !is_optionless_genui_block(root);
     let mut normalized_nested = false;
@@ -1491,29 +1544,42 @@ pub fn normalize_genui_block_agent_input(block: &mut Value, clean_text: &impl Fn
         if let Some(Value::Object(nested_payload)) = content.get_mut("payload")
             && container_has_any_evidence_field(nested_payload, allow_options)
         {
-            normalize_genui_container_in_place_with_options(
+            total.absorb(normalize_genui_container_in_place_with_options(
                 nested_payload,
                 allow_options,
                 clean_text,
-            );
+            ));
             normalized_nested = true;
         }
         if container_has_any_evidence_field(content, allow_options) {
-            normalize_genui_container_in_place_with_options(content, allow_options, clean_text);
+            total.absorb(normalize_genui_container_in_place_with_options(
+                content,
+                allow_options,
+                clean_text,
+            ));
             normalized_nested = true;
         }
     }
     if let Some(Value::Object(payload)) = root.get_mut("payload")
         && container_has_any_evidence_field(payload, allow_options)
     {
-        normalize_genui_container_in_place_with_options(payload, allow_options, clean_text);
+        total.absorb(normalize_genui_container_in_place_with_options(
+            payload,
+            allow_options,
+            clean_text,
+        ));
         normalized_nested = true;
     }
     if normalized_nested {
         strip_genui_container_evidence(root, allow_options, false);
     } else if container_has_any_evidence_field(root, allow_options) {
-        normalize_genui_container_in_place_with_options(root, allow_options, clean_text);
+        total.absorb(normalize_genui_container_in_place_with_options(
+            root,
+            allow_options,
+            clean_text,
+        ));
     }
+    total
 }
 
 pub fn normalize_stored_decision(

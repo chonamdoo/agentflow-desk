@@ -364,8 +364,8 @@ mod tests {
             ConversationRefVerifier::with_class_b(conversation, class_b_off),
         );
         let mut block = case["card"].clone();
-        normalize_genui_block_agent_input(&mut block, &redact_clean_text);
-        grounder.ground_genui_block(&mut block);
+        let normalization = normalize_genui_block_agent_input(&mut block, &redact_clean_text);
+        let grounding = grounder.ground_genui_block(&mut block);
 
         let expected = &case["expected"];
         if let Some(evidence) = expected.get("evidence") {
@@ -392,6 +392,22 @@ mod tests {
                 "{id}: recommendation removed"
             );
         }
+        let metrics =
+            crate::decision_metrics::CardMetrics::from_block(&block, &normalization, &grounding)
+                .expect("decision block metrics");
+        assert_eq!(
+            json!({
+                "claimsTotal": metrics.claims_total,
+                "claimsGrounded": metrics.claims_grounded,
+                "unverifiedCount": metrics.unverified_count,
+                "codes": metrics.codes,
+                "evidenceDropped": metrics.evidence_dropped,
+                "kinds": metrics.kinds,
+                "recommendationState": metrics.recommendation_state,
+            }),
+            expected["metrics"],
+            "{id}: metrics"
+        );
     }
 
     #[test]

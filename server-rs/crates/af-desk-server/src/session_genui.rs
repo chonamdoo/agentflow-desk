@@ -9,10 +9,10 @@ use af_redact::strip_untrusted_control_and_bidi_chars;
 use crate::agy_routing::redact_clean_text;
 use crate::conversation_grounding::{ConversationRefVerifier, ConversationScope};
 use crate::decision_evidence::{
-    GENUI_CONTAINER_PATHS, genui_block_kind, non_empty_str_field,
+    EvidenceNormalizationSummary, GENUI_CONTAINER_PATHS, genui_block_kind, non_empty_str_field,
     normalize_genui_block_agent_input, resolve_genui_options_key,
 };
-use crate::decision_grounding::{FileLineGrounder, container_at};
+use crate::decision_grounding::{FileLineGrounder, GroundingSummary, container_at};
 use crate::decision_grounding_scalars::{admit_genui_block, fence_closes};
 
 pub const A2UI_CATALOG_ID: &str = "agentflow.a2ui.v1";
@@ -422,8 +422,23 @@ fn strip_option_name_controls(block: &mut Value) {
     }
 }
 
-pub fn build_session_genui_blocks(text: &str, grounder: &mut FileLineGrounder) -> Vec<Value> {
-    let mut blocks = Vec::new();
+#[derive(Debug, Clone, Default)]
+pub struct SessionGenuiBlocks {
+    pub entries: Vec<Value>,
+    pub stats: Vec<SessionBlockStats>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionBlockStats {
+    pub normalization: EvidenceNormalizationSummary,
+    pub grounding: GroundingSummary,
+}
+
+pub fn build_session_genui_blocks(
+    text: &str,
+    grounder: &mut FileLineGrounder,
+) -> SessionGenuiBlocks {
+    let mut blocks = SessionGenuiBlocks::default();
     let mut bytes_kept = 0u64;
     for fence in extract_a2ui_fences(text) {
         let Ok(mut block) = serde_json::from_str::<Value>(fence.json.trim()) else {
@@ -438,8 +453,8 @@ pub fn build_session_genui_blocks(text: &str, grounder: &mut FileLineGrounder) -
             strip_option_name_controls(&mut block);
             canonicalize_choice_option_ids(&mut block);
         }
-        normalize_genui_block_agent_input(&mut block, &redact_clean_text);
-        grounder.ground_genui_block(&mut block);
+        let normalization = normalize_genui_block_agent_input(&mut block, &redact_clean_text);
+        let grounding = grounder.ground_genui_block(&mut block);
         redact_block_strings(&mut block);
         let mut entry = Map::new();
         entry.insert("fenceIndex".to_string(), json!(fence.index));
@@ -451,11 +466,15 @@ pub fn build_session_genui_blocks(text: &str, grounder: &mut FileLineGrounder) -
         entry.insert("block".to_string(), block);
         let entry = Value::Object(entry);
         let entry_bytes = serde_json::to_vec(&entry).map_or(u64::MAX, |b| b.len() as u64);
-        if !admit_genui_block(blocks.len() as u64, bytes_kept, entry_bytes) {
+        if !admit_genui_block(blocks.entries.len() as u64, bytes_kept, entry_bytes) {
             break;
         }
         bytes_kept += entry_bytes;
-        blocks.push(entry);
+        blocks.entries.push(entry);
+        blocks.stats.push(SessionBlockStats {
+            normalization,
+            grounding,
+        });
     }
     blocks
 }
@@ -470,9 +489,9 @@ pub async fn build_session_genui_blocks_in(
     text: &str,
     root: Option<PathBuf>,
     conversation: ConversationScope,
-) -> Vec<Value> {
+) -> SessionGenuiBlocks {
     if !has_target_fence_open(text) {
-        return Vec::new();
+        return SessionGenuiBlocks::default();
     }
     let text = text.to_string();
     let fallback_text = text.clone();
@@ -526,10 +545,13 @@ mod tests {
                 fs::write(file, content.as_str().expect("content")).expect("write");
             }
             let mut grounder = FileLineGrounder::new(Some(&root));
-            let mut actual = Value::Array(build_session_genui_blocks(
-                fixture["assistantText"].as_str().expect("assistantText"),
-                &mut grounder,
-            ));
+            let mut actual = Value::Array(
+                build_session_genui_blocks(
+                    fixture["assistantText"].as_str().expect("assistantText"),
+                    &mut grounder,
+                )
+                .entries,
+            );
             let _ = fs::remove_dir_all(&root);
             strip_ids(&mut actual);
             let mut expected = fixture["expected"]["genuiBlocks"].clone();
@@ -596,7 +618,7 @@ mod tests {
     }
 
     fn build(text: &str) -> Vec<Value> {
-        build_session_genui_blocks(text, &mut FileLineGrounder::new(None))
+        build_session_genui_blocks(text, &mut FileLineGrounder::new(None)).entries
     }
 
     fn claim_options(
@@ -736,7 +758,8 @@ mod tests {
             "```a2ui\n{}\n```",
             json!({ "kind": "choice_list", "title": "t", "content": content })
         );
-        let blocks = build_session_genui_blocks(&text, &mut FileLineGrounder::new(Some(&root)));
+        let blocks =
+            build_session_genui_blocks(&text, &mut FileLineGrounder::new(Some(&root))).entries;
         let _ = fs::remove_dir_all(&root);
         assert_eq!(blocks[0]["block"]["content"]["groundingSkipped"], 4);
     }
@@ -744,9 +767,9 @@ mod tests {
     #[test]
     fn non_decision_blocks_and_option_id_collisions_get_no_surface() {
         let plain = "```a2ui\n{\"a2ui\":{\"components\":[]}}\n```";
-        assert!(build_session_genui_blocks(plain, &mut FileLineGrounder::new(None)).is_empty());
+        assert!(build(plain).is_empty());
         let collide = "```a2ui\n{\"kind\":\"choice_list\",\"content\":{\"options\":[{\"id\":\"title\",\"title\":\"x\"}]}}\n```";
-        let blocks = build_session_genui_blocks(collide, &mut FileLineGrounder::new(None));
+        let blocks = build(collide);
         assert_eq!(blocks.len(), 1);
         assert!(blocks[0].get("a2ui").is_none());
         assert_eq!(blocks[0]["fenceIndex"], 0);
@@ -755,7 +778,7 @@ mod tests {
     #[test]
     fn optionless_form_is_normalized_without_surface() {
         let form = "```a2ui\n{\"kind\":\"form\",\"title\":\"f\",\"fields\":[],\"options\":[{\"id\":\"a\"}],\"recommendation\":{\"optionId\":\"a\",\"reason\":\"r\"}}\n```";
-        let blocks = build_session_genui_blocks(form, &mut FileLineGrounder::new(None));
+        let blocks = build(form);
         assert_eq!(blocks.len(), 1);
         assert!(blocks[0].get("a2ui").is_none());
         assert!(blocks[0]["block"].get("options").is_none());
@@ -771,16 +794,16 @@ mod tests {
             json!({ "payload": { "componentType": "CHOICE_LIST ", "options": option } }),
         ] {
             let text = format!("```a2ui\n{block}\n```");
-            let blocks = build_session_genui_blocks(&text, &mut FileLineGrounder::new(None));
+            let blocks = build(&text);
             assert_eq!(blocks.len(), 1, "{block}");
             assert_eq!(blocks[0]["block"]["kind"], "choice_list", "{block}");
         }
         let form = "```a2ui\n{\"payload\":{\"kind\":\" Form \"},\"title\":\"f\"}\n```";
-        let blocks = build_session_genui_blocks(form, &mut FileLineGrounder::new(None));
+        let blocks = build(form);
         assert_eq!(blocks[0]["block"]["kind"], "form");
         assert!(blocks[0].get("a2ui").is_none());
         let other = "```a2ui\n{\"kind\":\"chart\",\"payload\":{\"kind\":\"choice_list\"}}\n```";
-        assert!(build_session_genui_blocks(other, &mut FileLineGrounder::new(None)).is_empty());
+        assert!(build(other).is_empty());
     }
 
     #[test]
@@ -875,7 +898,7 @@ mod tests {
     #[test]
     fn option_names_lose_control_and_bidi_characters() {
         let text = "```a2ui\n{\"kind\":\"choice_list\",\"options\":[{\"id\":\"a\",\"title\":\"A\\u202e\\u0007B\",\"subtitle\":\"s\\u2066x\"}]}\n```";
-        let blocks = build_session_genui_blocks(text, &mut FileLineGrounder::new(None));
+        let blocks = build(text);
         let option = &blocks[0]["block"]["options"][0];
         assert_eq!(option["title"], "AB");
         assert_eq!(option["subtitle"], "sx");
@@ -954,7 +977,8 @@ mod tests {
             None,
             ConversationScope::session(db, &sid),
         )
-        .await;
+        .await
+        .entries;
         let ev = &blocks[0]["block"]["content"]["options"][0]["pros"][0]["evidence"][0];
         assert_eq!(ev["messageId"], item_id.as_str());
         assert_eq!(ev["quote"], "월 5만원을 넘으면 안 돼요");
@@ -969,7 +993,8 @@ mod tests {
             None,
             ConversationScope::session(db, &sid),
         )
-        .await;
+        .await
+        .entries;
         let content = &blocks[0]["block"]["content"];
         assert!(content["options"][0].get("pros").is_none());
         assert_eq!(content["unverified"][0]["code"], "quote_not_found");
@@ -987,7 +1012,8 @@ mod tests {
             None,
             ConversationScope::session(db, &sid),
         )
-        .await;
+        .await
+        .entries;
         let content = &blocks[0]["block"]["content"];
         assert_eq!(content["unverified"][0]["code"], "invalid_evidence");
         let stored = serde_json::to_string(&blocks).expect("json");

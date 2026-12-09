@@ -410,6 +410,179 @@
           "/content/options/0/pros/1"
         ]
       }
+    },
+    {
+      "id": "r2-metrics-session",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2 세션 표면 지표: 카드 4장과 거절 코드 4종, 유지된 근거 file_line 1건",
+      "api": {
+        "method": "GET",
+        "path": "/api/decision-metrics/summary?surface=session",
+        "expectStatus": 200,
+        "expectJson": {
+          "/cardCount": 4,
+          "/claimsTotal": 5,
+          "/claimsGrounded": 1,
+          "/unverifiedCount": 4,
+          "/evidenceDropped": 3,
+          "/codes": {
+            "file_not_found": 1,
+            "invalid_evidence": 1,
+            "line_out_of_range": 1,
+            "no_evidence": 1
+          },
+          "/kinds": {
+            "file_line": 1
+          },
+          "/selectedCount": 0,
+          "/recommendedSelectedCount": 0,
+          "/recommendedMatchCount": 0
+        },
+        "waitPollMs": 5000
+      }
+    },
+    {
+      "id": "r2-metrics-room",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2 룸 표면 지표: 카드 1장, file_not_found 1건",
+      "api": {
+        "method": "GET",
+        "path": "/api/decision-metrics/summary?surface=room",
+        "expectStatus": 200,
+        "expectJson": {
+          "/cardCount": 1,
+          "/claimsTotal": 2,
+          "/claimsGrounded": 1,
+          "/unverifiedCount": 1,
+          "/evidenceDropped": 1,
+          "/codes": {
+            "file_not_found": 1
+          },
+          "/kinds": {
+            "file_line": 1
+          },
+          "/selectedCount": 0,
+          "/recommendedSelectedCount": 0,
+          "/recommendedMatchCount": 0
+        },
+        "waitPollMs": 5000
+      }
+    },
+    {
+      "id": "r2-metrics-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2 1:1 봇 표면 지표: 카드 1장, file_not_found 1건",
+      "api": {
+        "method": "GET",
+        "path": "/api/decision-metrics/summary?surface=bot",
+        "expectStatus": 200,
+        "expectJson": {
+          "/cardCount": 1,
+          "/claimsTotal": 2,
+          "/claimsGrounded": 1,
+          "/unverifiedCount": 1,
+          "/evidenceDropped": 1,
+          "/codes": {
+            "file_not_found": 1
+          },
+          "/kinds": {
+            "file_line": 1
+          },
+          "/selectedCount": 0,
+          "/recommendedSelectedCount": 0,
+          "/recommendedMatchCount": 0
+        },
+        "waitPollMs": 5000
+      }
+    },
+    {
+      "id": "r2-metrics-all",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2 전체 지표: 세 표면 합계",
+      "api": {
+        "method": "GET",
+        "path": "/api/decision-metrics/summary",
+        "expectStatus": 200,
+        "expectJson": {
+          "/cardCount": 6,
+          "/claimsTotal": 9,
+          "/claimsGrounded": 3,
+          "/unverifiedCount": 6,
+          "/evidenceDropped": 5,
+          "/codes": {
+            "file_not_found": 3,
+            "invalid_evidence": 1,
+            "line_out_of_range": 1,
+            "no_evidence": 1
+          },
+          "/kinds": {
+            "file_line": 3
+          },
+          "/selectedCount": 0,
+          "/recommendedSelectedCount": 0,
+          "/recommendedMatchCount": 0
+        },
+        "waitPollMs": 5000
+      }
+    },
+    {
+      "id": "r2-metrics-future",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2 since가 미래면 카드 0장",
+      "api": {
+        "method": "GET",
+        "path": "/api/decision-metrics/summary?since=99999999999999",
+        "expectStatus": 200,
+        "expectJson": {
+          "/cardCount": 0,
+          "/claimsTotal": 0,
+          "/claimsGrounded": 0,
+          "/unverifiedCount": 0,
+          "/evidenceDropped": 0,
+          "/codes": {},
+          "/kinds": {},
+          "/selectedCount": 0,
+          "/recommendedSelectedCount": 0,
+          "/recommendedMatchCount": 0
+        },
+        "waitPollMs": 5000
+      }
+    },
+    {
+      "id": "r2-metrics-since-epoch",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2 since에 밀리초 타임스탬프(1e11)를 주어도 전체 합계가 같음을 검증한다(초 단위 회귀 차단)",
+      "api": {
+        "method": "GET",
+        "path": "/api/decision-metrics/summary?since=100000000000",
+        "expectStatus": 200,
+        "expectJson": {
+          "/cardCount": 6,
+          "/claimsTotal": 9,
+          "/claimsGrounded": 3,
+          "/unverifiedCount": 6,
+          "/evidenceDropped": 5,
+          "/codes": {
+            "file_not_found": 3,
+            "invalid_evidence": 1,
+            "line_out_of_range": 1,
+            "no_evidence": 1
+          },
+          "/kinds": {
+            "file_line": 3
+          },
+          "/selectedCount": 0,
+          "/recommendedSelectedCount": 0,
+          "/recommendedMatchCount": 0
+        },
+        "waitPollMs": 5000
+      }
     }
   ]
 }

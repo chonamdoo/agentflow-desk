@@ -541,7 +541,7 @@ fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
          {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
          {AGENTFLOW_NAMING_INSTRUCTION} \
          {}",
-        crate::decision_evidence::DECISION_EVIDENCE_PROSE_GUIDANCE
+        crate::decision_evidence::SESSION_DECISION_EVIDENCE_PROSE_GUIDANCE
     )
 }
 
@@ -560,7 +560,7 @@ fn build_orchestrator_role_prompt(clean_cwd: &str) -> String {
          {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
          {AGENTFLOW_NAMING_INSTRUCTION} \
          {}",
-        crate::decision_evidence::DECISION_EVIDENCE_PROSE_GUIDANCE
+        crate::decision_evidence::SESSION_DECISION_EVIDENCE_PROSE_GUIDANCE
     )
 }
 
@@ -5457,9 +5457,9 @@ async fn build_session_turn_genui_blocks(
     data_dir: &Path,
     session: &SessionRecord,
     text: &str,
-) -> Vec<Value> {
+) -> crate::session_genui::SessionGenuiBlocks {
     if !crate::session_genui::has_target_fence_open(text) {
-        return Vec::new();
+        return crate::session_genui::SessionGenuiBlocks::default();
     }
     let root = resolve_session_read_workspace_dir(db, data_dir, session)
         .await
@@ -5480,8 +5480,15 @@ async fn complete_turn_and_notify(
     text: String,
     resume_token: Option<String>,
     file_evidence: Option<Value>,
-    genui_blocks: Vec<Value>,
+    genui: crate::session_genui::SessionGenuiBlocks,
 ) -> (bool, bool) {
+    let metrics_enabled = crate::decision_metrics::is_enabled();
+    let cards = if metrics_enabled {
+        crate::decision_metrics::session_card_metrics(&genui)
+    } else {
+        Vec::new()
+    };
+    let genui_blocks = genui.entries;
     let sid = turn.session.id.clone();
     let tid = turn.thread_id.to_string();
     let trid = turn.turn_id.to_string();
@@ -5520,6 +5527,22 @@ async fn complete_turn_and_notify(
     let committed = val["ok"] == true;
     let identity_matches = committed && val["identityMatches"].as_bool().unwrap_or(true);
     if committed {
+        if let Some(item_id) = val["itemId"].as_str().map(ToString::to_string)
+            && !cards.is_empty()
+        {
+            let session_id = turn.session.id.clone();
+            let _ = run_db(db, move |d| {
+                crate::decision_metrics::record_session_cards(
+                    d,
+                    metrics_enabled,
+                    &session_id,
+                    &item_id,
+                    cards,
+                );
+                Ok(())
+            })
+            .await;
+        }
         sync_db_events_and_notify(db, realtime).await;
     }
     (committed, identity_matches)
@@ -5760,7 +5783,7 @@ async fn route_session_bot_mention(
             build_session_turn_genui_blocks(&runtime.db, &runtime.data_dir, turn.session, text)
                 .await
         }
-        Err(_) => Vec::new(),
+        Err(_) => crate::session_genui::SessionGenuiBlocks::default(),
     };
     let session_lock = runtime.state.session_lock(&turn.session.id);
     let _session_guard = session_lock.lock().await;
@@ -7708,7 +7731,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             Ok(output) => {
                 build_session_turn_genui_blocks(&db, &data_dir, &session, &output.parsed.text).await
             }
-            Err(_) => Vec::new(),
+            Err(_) => crate::session_genui::SessionGenuiBlocks::default(),
         };
         let session_lock = state.session_lock(&session.id);
         let _session_guard = session_lock.lock().await;
@@ -14576,8 +14599,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
     fn s25_pm_and_orchestrator_prompts_include_decision_evidence_prose_guidance() {
         let pm = super::build_pm_role_prompt(Some("Desk"), "/tmp/project");
         let orch = super::build_orchestrator_role_prompt("/tmp/home");
-        assert!(pm.contains(crate::decision_evidence::DECISION_EVIDENCE_PROSE_GUIDANCE));
-        assert!(orch.contains(crate::decision_evidence::DECISION_EVIDENCE_PROSE_GUIDANCE));
+        assert!(pm.contains(crate::decision_evidence::SESSION_DECISION_EVIDENCE_PROSE_GUIDANCE));
+        assert!(orch.contains(crate::decision_evidence::SESSION_DECISION_EVIDENCE_PROSE_GUIDANCE));
     }
 
     #[tokio::test]
@@ -14726,7 +14749,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "done".to_string(),
             Some("tok-c1".to_string()),
             None,
-            Vec::new(),
+            crate::session_genui::SessionGenuiBlocks::default(),
         )
         .await;
         assert!(committed);
@@ -14761,7 +14784,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "late".to_string(),
             Some("tok-c2".to_string()),
             None,
-            Vec::new(),
+            crate::session_genui::SessionGenuiBlocks::default(),
         )
         .await;
         assert!(!committed2);

@@ -1,3 +1,4 @@
+pub use crate::features::read_api::decision_metrics;
 pub use crate::features::read_api::inbox_search;
 pub use crate::features::read_api::projects;
 pub use crate::features::read_api::sessions;
@@ -76,6 +77,9 @@ pub async fn try_handle_batch1(
     }
     if trimmed.starts_with("/usage/") {
         return usage::handle(trimmed, ctx).await;
+    }
+    if trimmed == "/decision-metrics/summary" {
+        return decision_metrics::handle(trimmed, ctx).await;
     }
     system_fs::handle(trimmed, ctx).await
 }
