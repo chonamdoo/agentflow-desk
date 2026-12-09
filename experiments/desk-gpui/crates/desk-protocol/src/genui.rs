@@ -1300,6 +1300,7 @@ impl GenUiBlock {
             })
             .or_else(|| extract_vec_field(Some(&self.payload), "items"))
             .unwrap_or_default();
+        opts.retain(|opt| !opt.id.trim().is_empty());
         for opt in &mut opts {
             opt.impact = filter_stored_claims_only(&opt.impact);
             opt.pros = filter_stored_claims_only(&opt.pros);
