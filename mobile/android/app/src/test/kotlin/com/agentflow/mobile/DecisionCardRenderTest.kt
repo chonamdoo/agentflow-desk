@@ -26,9 +26,16 @@ import com.agentflow.mobile.core.designsystem.components.DecisionEvidenceChip
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.*
+import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
+import com.agentflow.mobile.core.network.dto.SessionItemDto
+import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.ui.screens.RoomOwnerCardView
+import com.agentflow.mobile.ui.screens.SessionMessageRow
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -301,6 +308,98 @@ class DecisionCardRenderTest {
         composeRule.onNodeWithText("사용자 제약을 지킨다 (대화에 없음)").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText(DecisionCardCopy.EVIDENCE_HEADER_NOTICE).performScrollTo().assertIsDisplayed()
         assertNoForbiddenWording()
+    }
+
+    @Test
+    fun sessionDetailDtoConversationRefMapsAndRendersInDarkAndLight() {
+        var darkTheme by mutableStateOf(true)
+        val blocksJson = """[{"fenceIndex":0,"block":{"kind":"choice_list","title":"예산 준수 방안","content":{
+            "options":[
+                {"id":"opt-a","title":"월 5만원 상한 유지","pros":[{"text":"소유자 예산 제약 준수","evidence":[{"kind":"conversation_ref","messageId":"u-owner-1","quote":"월 5만원을 넘으면 안 돼요","note":"소유자 입력"}]}]},
+                {"id":"opt-b","title":"예산 상향"}
+            ],
+            "unverified":[{"text":"월 50만원까지 확대 가능","optionId":"opt-b","field":"pros","origin":"host","code":"quote_not_found"}]
+        }}}]"""
+        val item = JsonObject(
+            mapOf(
+                "id" to JsonPrimitive("a-1"),
+                "kind" to JsonPrimitive("assistant_message"),
+                "text" to JsonPrimitive("예산 기준안을 선택하세요.\n```a2ui\n{}\n```"),
+                "genuiBlocks" to Json.parseToJsonElement(blocksJson),
+            ),
+        )
+        val dto = SessionDetailResponseDto(
+            items = listOf(SessionItemDto(sessionId = "s-dc4", turnId = "t-1", position = 2, item = item)),
+        )
+        val mapped = DeskMappers.mapSessionDetail(dto, "s-dc4").messages.single()
+        val submitted = mutableListOf<String>()
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
+                    SessionMessageRow(mapped, onChoiceSubmit = { submitted += it })
+                }
+            }
+        }
+
+        for (isDark in listOf(true, false)) {
+            darkTheme = isDark
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText(DecisionCardCopy.EVIDENCE_HEADER_NOTICE).performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("대화", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("“월 5만원을 넘으면 안 돼요”").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("소유자 입력").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("월 50만원까지 확대 가능 (대화에 없음)").performScrollTo().assertIsDisplayed()
+            composeRule.onAllNodesWithText("u-owner-1", substring = true, useUnmergedTree = true).assertCountEquals(0)
+            assertNoForbiddenWording()
+        }
+        composeRule.onNode(hasText("월 5만원 상한 유지") and hasClickAction()).performScrollTo().performClick()
+        composeRule.onNodeWithText("선택").performScrollTo().performClick()
+        assertEquals(listOf("월 5만원 상한 유지"), submitted)
+    }
+
+    @Test
+    fun roomSplitVoteConversationRefsRenderDisplayLabelsInDarkAndLight() {
+        var darkTheme by mutableStateOf(true)
+        val opt1 = RoomOwnerCardOption("opt-1", RoomCardActionKind.START_CODING_NEW_BRANCH, "새 브랜치")
+        val opt2 = RoomOwnerCardOption("opt-2", RoomCardActionKind.SAVE_RESEARCH_ARTIFACT, "문서 저장")
+        val card = RoomOwnerCard(
+            cardId = "c-conv-split",
+            kind = RoomOwnerCardKind.ACTION_PROPOSAL,
+            status = RoomOwnerCardStatus.PENDING,
+            options = persistentListOf(opt1, opt2),
+            evidence = DecisionCardEvidence(
+                triangulation = DecisionTriangulation(
+                    mode = "auto",
+                    independence = "cross_provider",
+                    outcome = "split",
+                    votes = persistentListOf(
+                        TriangulationVote("proposer", "opt-1", "A 선택", persistentListOf("conv:verified:u1", "conv:verified:u2")),
+                        TriangulationVote("paraphrase", "opt-2", "B 선택", persistentListOf("conv:purged")),
+                    ),
+                ),
+            ),
+        )
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
+                    RoomOwnerCardView(card, "설계 봇", card.effectiveStatus(1_000L), true, true, false, false, false, {}, {}, {})
+                }
+            }
+        }
+
+        for (isDark in listOf(true, false)) {
+            darkTheme = isDark
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("대화 인용").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("삭제된 인용").performScrollTo().assertIsDisplayed()
+            composeRule.onAllNodesWithText("대화 인용", useUnmergedTree = true).assertCountEquals(1)
+            composeRule.onAllNodesWithText("conv:", substring = true, useUnmergedTree = true).assertCountEquals(0)
+            composeRule.onAllNodesWithText("u1", substring = true, useUnmergedTree = true).assertCountEquals(0)
+            composeRule.onAllNodesWithText("u2", substring = true, useUnmergedTree = true).assertCountEquals(0)
+            assertNoForbiddenWording()
+        }
     }
 
     @Test
