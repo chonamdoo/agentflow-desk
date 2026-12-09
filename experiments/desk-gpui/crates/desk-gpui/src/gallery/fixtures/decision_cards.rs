@@ -12,9 +12,9 @@ use gpui::{
 };
 
 use crate::evidence_decision_card::{
-    EVIDENCE_PROVENANCE_NOTICE_HOST_KO, EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO,
-    ROOM_MISSING_EVIDENCE_NOTICE_KO, SECTION_CONS_KO, SECTION_IMPACT_KO, SECTION_PROS_KO,
-    TRIANGULATION_CHECK_FAILED_CHIP_KO, TRIANGULATION_DIFF_CHIP_KO,
+    BlockProvenance, EVIDENCE_PROVENANCE_NOTICE_HOST_KO, EVIDENCE_PROVENANCE_NOTICE_KO,
+    RECOMMENDATION_BADGE_KO, ROOM_MISSING_EVIDENCE_NOTICE_KO, SECTION_CONS_KO, SECTION_IMPACT_KO,
+    SECTION_PROS_KO, TRIANGULATION_CHECK_FAILED_CHIP_KO, TRIANGULATION_DIFF_CHIP_KO,
     TRIANGULATION_SOURCE_PARAPHRASE_KO, TRIANGULATION_SOURCE_PROPOSER_KO,
     TRIANGULATION_SPLIT_BADGE_KO, UNVERIFIED_HEADING_KO,
 };
@@ -70,12 +70,13 @@ pub const ROOM_ENTRIES: &[GalleryEntry] = entries!(DecisionCardRoom;
 );
 
 pub const CHOICE_ENTRIES: &[GalleryEntry] = entries!(DecisionCardChoice;
-    "legacy-empty", Empty, |fx| genui_v(fx, true, "g-c-leg", serde_json::from_str(CHOICE_LEGACY).expect("cl")), || sv(&["배포 시점 선택", "지금 배포"]);
-    "typical", Typical, |fx| genui_v(fx, true, "g-c-typ", serde_json::from_str(CHOICE_TYPICAL).expect("ct")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, SECTION_CONS_KO, UNVERIFIED_HEADING_KO]);
-    "form-evidence", Dense, |fx| genui_v(fx, true, "g-f-ev", serde_json::from_str(FORM_EVIDENCE).expect("fe")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, UNVERIFIED_HEADING_KO]);
+    "legacy-empty", Empty, |fx| genui_host_v(fx, "g-c-leg", serde_json::from_str(CHOICE_LEGACY).expect("cl")), || sv(&["배포 시점 선택", "지금 배포"]);
+    "typical", Typical, |fx| genui_host_v(fx, "g-c-typ", serde_json::from_str(CHOICE_TYPICAL).expect("ct")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, SECTION_CONS_KO, UNVERIFIED_HEADING_KO]);
+    "form-evidence", Dense, |fx| genui_host_v(fx, "g-f-ev", serde_json::from_str(FORM_EVIDENCE).expect("fe")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, UNVERIFIED_HEADING_KO]);
     "long-text", LongText, choice_long, || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, "파일", "명령", "링크", UNVERIFIED_HEADING_KO]);
-    "blocked", Blocked, |fx| genui_v(fx, false, "g-c-blk", parse_inline_a2ui_block("blk-cb", CHOICE_BLOCKED).expect("cb")), || vec![EVIDENCE_PROVENANCE_NOTICE_KO.into(), UNVERIFIED_HEADING_KO.into(), format!("{EVIDENCE_REJECTED_TEXT} (근거 구조 오류로 전체 제외)")];
-    "tri-split-choice", Typical, |fx| genui_v(fx, true, "g-c-tri-sp", serde_json::from_str(CHOICE_TRI_SPLIT).expect("cts")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, "갈림", "다른 프로바이더 교차 확인", TRIANGULATION_SPLIT_BADGE_KO, TRIANGULATION_SOURCE_PROPOSER_KO, "claude 확인", TRIANGULATION_DIFF_CHIP_KO]);
+    "blocked", Blocked, |fx| genui_v(fx, "g-c-blk", parse_inline_a2ui_block("blk-cb", CHOICE_BLOCKED).expect("cb")), || vec![EVIDENCE_PROVENANCE_NOTICE_KO.into(), UNVERIFIED_HEADING_KO.into(), format!("{EVIDENCE_REJECTED_TEXT} (근거 구조 오류로 전체 제외)")];
+    "conversation-quote", Dense, conversation_quote_choice, || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, SECTION_IMPACT_KO, "대화", UNVERIFIED_HEADING_KO, "대화에 없는 주장 (대화에 없음)"]);
+    "tri-split-choice", Typical, |fx| genui_host_v(fx, "g-c-tri-sp", serde_json::from_str(CHOICE_TRI_SPLIT).expect("cts")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, "갈림", "다른 프로바이더 교차 확인", TRIANGULATION_SPLIT_BADGE_KO, TRIANGULATION_SOURCE_PROPOSER_KO, "claude 확인", TRIANGULATION_DIFF_CHIP_KO]);
     "tri-manual-btn", Busy, |fx| genui_tri_v(fx, "g-c-tri-btn", serde_json::from_str(CHOICE_TYPICAL).expect("ctb")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, TRIANGULATION_BUTTON_LABEL]);
 );
 
@@ -123,17 +124,21 @@ fn room_v(fx: &mut FixtureCx, id: &'static str, c: RoomOwnerCard, in_flight: boo
     })
 }
 
-fn genui_v(
-    fx: &mut FixtureCx,
-    host_verified: bool,
-    id: &'static str,
-    block: GenUiBlock,
-) -> GalleryView {
+fn genui_v(fx: &mut FixtureCx, id: &'static str, block: GenUiBlock) -> GalleryView {
+    let palette = ThemePalette::for_mode(fx.theme);
+    Box::new(move || {
+        let cb = GenUiCallbacks::default();
+        let ctx = GenUiRenderContext::new("설계 봇", palette, &cb);
+        wrap(id, render_genui_block(&block, &ctx))
+    })
+}
+
+fn genui_host_v(fx: &mut FixtureCx, id: &'static str, block: GenUiBlock) -> GalleryView {
     let palette = ThemePalette::for_mode(fx.theme);
     Box::new(move || {
         let cb = GenUiCallbacks::default();
         let mut ctx = GenUiRenderContext::new("설계 봇", palette, &cb);
-        ctx.host_verified = host_verified;
+        ctx.provenance = BlockProvenance::HostStored;
         wrap(id, render_genui_block(&block, &ctx))
     })
 }
@@ -163,7 +168,7 @@ fn genui_tri_v(fx: &mut FixtureCx, id: &'static str, block: GenUiBlock) -> Galle
     Box::new(move || {
         let cb = GenUiCallbacks::default();
         let mut ctx = GenUiRenderContext::new("설계 봇", palette, &cb);
-        ctx.host_verified = true;
+        ctx.provenance = BlockProvenance::HostStored;
         ctx.on_triangulate = Some(Arc::new(|_: String| {}));
         wrap(id, render_genui_block(&block, &ctx))
     })
@@ -283,6 +288,14 @@ fn room_long(fx: &mut FixtureCx) -> GalleryView {
     )
 }
 
+fn conversation_quote_choice(fx: &mut FixtureCx) -> GalleryView {
+    let (q80, q81, note) = (jstr(&long_ko(80)), jstr(&long_ko(81)), jstr("소유자 제약"));
+    let raw = format!(
+        r#"{{"blockId":"blk-cq","kind":"choice_list","title":"대화 인용 근거 선택","content":{{"options":[{{"id":"opt-a","title":"안 A","impact":[{{"text":"사용자가 말한 제약을 지킵니다.","evidence":[{{"kind":"conversation_ref","messageId":"m1","quote":{q80}}}]}},{{"text":"긴 인용은 앞 79자만 보입니다.","evidence":[{{"kind":"conversation_ref","quote":{q81},"note":{note}}}]}},{{"text":"삭제된 인용도 칩으로 보입니다.","evidence":[{{"kind":"conversation_ref","quote":"[삭제된 인용]"}}]}}]}},{{"id":"opt-b","title":"안 B"}}],"unverified":[{{"text":"대화에 없는 주장","optionId":"opt-a","field":"impact","origin":"host","code":"quote_not_found"}}]}}}}"#
+    );
+    genui_host_v(fx, "g-c-cq", serde_json::from_str(&raw).expect("cq"))
+}
+
 fn choice_long(fx: &mut FixtureCx) -> GalleryView {
     let p = long_path();
     let (jt, jo, js, jp, rr, uc) = (
@@ -297,10 +310,5 @@ fn choice_long(fx: &mut FixtureCx) -> GalleryView {
     let raw = format!(
         r#"{{"blockId":"blk-clong","kind":"choice_list","title":{jt},"content":{{"options":[{{"id":"opt-long","title":{jo},"subtitle":{js},{cf}}}],"recommendation":{{"optionId":"opt-long","reason":{rr},"evidence":[{{"kind":"file_line","path":{jp},"line":42}}]}},"unverified":[{{"text":{uc},"optionId":"opt-long","field":"pros","origin":"agent"}}]}}}}"#
     );
-    genui_v(
-        fx,
-        true,
-        "g-c-long",
-        serde_json::from_str(&raw).expect("clong"),
-    )
+    genui_host_v(fx, "g-c-long", serde_json::from_str(&raw).expect("clong"))
 }

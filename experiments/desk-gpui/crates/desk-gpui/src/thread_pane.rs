@@ -7928,7 +7928,7 @@ fn render_assistant_message(
                         let ResolvedInlineA2UiBlock {
                             block: a2ui_block,
                             choice_surface,
-                            host_verified,
+                            provenance,
                         } = resolved;
                         let a2ui_block = a2ui_block.as_ref();
                         let on_toggle = if a2ui_ctx.can_toggle {
@@ -7986,7 +7986,7 @@ fn render_assistant_message(
                         let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
                         ctx.scope_key = Some(&a2ui_ctx.scope_key);
                         ctx.core_choice_surface = choice_surface;
-                        ctx.host_verified = host_verified;
+                        ctx.provenance = provenance;
                         ctx.confirm_choice = true;
                         ctx.banner_override = Some(match a2ui_block.kind {
                             GenUiKind::Form => {

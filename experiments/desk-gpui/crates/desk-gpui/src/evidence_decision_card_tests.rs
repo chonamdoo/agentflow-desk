@@ -110,6 +110,9 @@ fn q3_legacy_vs_empty_object_unverified_and_forbidden_wording() {
 
     let mut copy: Vec<String> = [
         EVIDENCE_PROVENANCE_NOTICE_KO,
+        EVIDENCE_PROVENANCE_NOTICE_HOST_KO,
+        "대화",
+        "사용자 제약을 지킨다 (대화에 없음)",
         ROOM_MISSING_EVIDENCE_NOTICE_KO,
         SECTION_IMPACT_KO,
         SECTION_PROS_KO,
@@ -207,7 +210,16 @@ fn inline_a2ui_normalization_and_genui_choice_form_evidence_render() {
             render_unverified_section_with_heading(&ee, &el, pal, UNVERIFIED_HEADING_KO, 0)
                 .is_none()
         );
-        assert!(render_genui_evidence_header(&ee, false, false, &el, pal).is_none());
+        assert!(
+            render_genui_evidence_header(
+                &ee,
+                false,
+                EvidenceNotice::new(BlockProvenance::ClientParsed),
+                &el,
+                pal
+            )
+            .is_none()
+        );
     }
 }
 
@@ -726,9 +738,10 @@ fn conversation_ref_chips_match_shared_fixtures() {
             checked += 1;
         }
     }
-    assert!(checked >= 5, "fixture chips checked: {checked}");
+    assert_eq!(checked, 14, "fixture chip cases");
 
     let stored = conversation_ref_fixture("03-stored-evidence-chips.json");
+    assert_eq!(stored["unverifiedCases"].as_array().unwrap().len(), 3);
     for case in stored["cases"].as_array().expect("cases") {
         let item: EvidenceItem = serde_json::from_value(case["evidence"].clone()).expect("item");
         let expected = &case["expected"];
@@ -795,11 +808,11 @@ fn conversation_ref_in_client_parsed_block_is_unverified_not_evidence() {
 #[test]
 fn provenance_notice_depends_on_host_verification() {
     assert_eq!(
-        evidence_provenance_notice_ko(true),
+        evidence_provenance_notice_ko(BlockProvenance::HostStored),
         "에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인"
     );
     assert_eq!(
-        evidence_provenance_notice_ko(false),
+        evidence_provenance_notice_ko(BlockProvenance::ClientParsed),
         "에이전트 제시 근거 · 호스트는 형식만 확인"
     );
 }
@@ -810,5 +823,43 @@ fn client_parsed_inline_blocks_are_not_host_verified() {
 
     let toggle = r#"{"kind":"toggle_group","toggles":[{"id":"t","label":"T","enabled":true}]}"#;
     let parsed = resolve_inline_a2ui_block("item:a2ui:0", toggle, &[], 0).expect("parsed");
-    assert!(!parsed.host_verified);
+    assert_eq!(parsed.provenance, BlockProvenance::ClientParsed);
+    let callbacks = GenUiCallbacks::default();
+    let ctx = GenUiRenderContext::new("AgentFlow", &DARK_PALETTE, &callbacks);
+    assert_eq!(ctx.provenance, BlockProvenance::ClientParsed);
+}
+
+#[test]
+fn conversation_ref_quote_is_cleaned_before_validity_and_display() {
+    for raw in ["\u{200B}", "\u{FEFF}", "\u{7}", "\u{202E}", " \t "] {
+        let item = EvidenceItem {
+            kind: "conversation_ref".into(),
+            quote: Some(raw.into()),
+            ..Default::default()
+        };
+        assert!(format_evidence_item(&item).is_none(), "{raw:?}");
+        assert!(
+            !desk_protocol::decision_evidence::is_valid_stored_evidence_item(&item),
+            "{raw:?}"
+        );
+    }
+    let item = EvidenceItem {
+        kind: "conversation_ref".into(),
+        quote: Some("a\u{202E}b".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        format_evidence_item(&item).expect("chip").primary_line,
+        "“ab”"
+    );
+    assert!(desk_protocol::decision_evidence::is_valid_stored_evidence_item(&item));
+    let embedded = EvidenceItem {
+        kind: "conversation_ref".into(),
+        quote: Some("월\u{202e} 5만원\n이하\t유지".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        format_evidence_item(&embedded).expect("chip").primary_line,
+        "“월 5만원이하유지”"
+    );
 }

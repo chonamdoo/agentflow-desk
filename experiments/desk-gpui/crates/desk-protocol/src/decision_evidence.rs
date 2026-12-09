@@ -1004,7 +1004,11 @@ pub fn is_valid_stored_evidence_item(item: &EvidenceItem) -> bool {
             .url
             .as_deref()
             .is_some_and(|u| validate_readonly_web_url(u).is_ok()),
-        "conversation_ref" => item.quote.as_deref().is_some_and(|q| !q.trim().is_empty()),
+        "conversation_ref" => item.quote.as_deref().is_some_and(|q| {
+            !strip_untrusted_control_and_bidi_chars(q, false)
+                .trim()
+                .is_empty()
+        }),
         _ => true,
     }
 }
@@ -3358,5 +3362,20 @@ mod tests {
         assert_eq!(unverified.len(), 1, "{block}");
         assert_eq!(unverified[0]["code"], "invalid_evidence");
         assert_eq!(unverified[0]["text"], "사용자 제약을 지킨다");
+    }
+
+    #[test]
+    fn conversation_ref_stored_rule_uses_cleaned_quote() {
+        let stored = |quote: &str| {
+            is_valid_stored_evidence_item(&EvidenceItem {
+                kind: "conversation_ref".into(),
+                quote: Some(quote.into()),
+                ..Default::default()
+            })
+        };
+        for raw in ["\u{200B}", "\u{FEFF}", "\u{7}", "\u{202E}", " \t "] {
+            assert!(!stored(raw), "{raw:?}");
+        }
+        assert!(stored("a\u{202E}b"));
     }
 }

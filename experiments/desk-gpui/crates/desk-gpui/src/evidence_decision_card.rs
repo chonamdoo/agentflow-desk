@@ -50,6 +50,7 @@ const MAX_VOTE_PROVIDER_CHARS: usize = 12;
 pub struct EvidenceChipView {
     pub kind_label: String,
     pub primary_line: String,
+    pub wrap_primary: bool,
     pub title_line: Option<String>,
     pub output_lines: Vec<String>,
     pub note_line: Option<String>,
@@ -225,6 +226,14 @@ fn clean_chars(raw: &str, nl_space: bool) -> String {
         .collect()
 }
 
+fn clean_conversation_quote(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && !is_hidden(c))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 pub fn sanitize_single_line_text(raw: &str) -> String {
     clean_chars(raw, true).trim().to_string()
 }
@@ -271,11 +280,49 @@ fn label_for(labels: &HashMap<String, String>, id: String) -> String {
     opt_clean(labels.get(&id)).unwrap_or(id)
 }
 
-pub fn evidence_provenance_notice_ko(host_verified: bool) -> &'static str {
-    if host_verified {
-        EVIDENCE_PROVENANCE_NOTICE_HOST_KO
-    } else {
-        EVIDENCE_PROVENANCE_NOTICE_KO
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BlockProvenance {
+    HostStored,
+    #[default]
+    ClientParsed,
+}
+
+pub fn evidence_provenance_notice_ko(provenance: BlockProvenance) -> &'static str {
+    match provenance {
+        BlockProvenance::HostStored => EVIDENCE_PROVENANCE_NOTICE_HOST_KO,
+        BlockProvenance::ClientParsed => EVIDENCE_PROVENANCE_NOTICE_KO,
+    }
+}
+
+pub fn evidence_notice_probe_key(block_id: &str, provenance: BlockProvenance) -> String {
+    format!(
+        "genui-evidence-notice:{block_id}:{}",
+        evidence_provenance_notice_ko(provenance)
+    )
+}
+
+pub struct EvidenceNotice {
+    pub provenance: BlockProvenance,
+    pub probe: Option<(GenUiLayoutProbe, String)>,
+}
+
+impl EvidenceNotice {
+    pub fn new(provenance: BlockProvenance) -> Self {
+        Self {
+            provenance,
+            probe: None,
+        }
+    }
+
+    pub fn probed(
+        provenance: BlockProvenance,
+        probe: Option<GenUiLayoutProbe>,
+        block_id: &str,
+    ) -> Self {
+        Self {
+            provenance,
+            probe: probe.map(|p| (p, block_id.to_string())),
+        }
     }
 }
 
@@ -287,6 +334,7 @@ pub fn format_evidence_item(item: &EvidenceItem) -> Option<EvidenceChipView> {
     let mut c = EvidenceChipView {
         kind_label: String::new(),
         primary_line: String::new(),
+        wrap_primary: false,
         title_line: None,
         output_lines: Vec::new(),
         note_line: opt_clean(item.note.as_ref()),
@@ -326,9 +374,10 @@ pub fn format_evidence_item(item: &EvidenceItem) -> Option<EvidenceChipView> {
             let quote = item
                 .quote
                 .as_deref()
-                .map(sanitize_single_line_text)
+                .map(clean_conversation_quote)
                 .filter(|q| !q.is_empty())?;
             c.kind_label = "대화".into();
+            c.wrap_primary = true;
             c.primary_line = format!("“{}”", trunc(&quote, MAX_CONVERSATION_QUOTE_CHIP_CHARS));
         }
         "link" => {
@@ -960,7 +1009,15 @@ fn render_evidence_chip(chip: &EvidenceChipView, p: &ThemePalette, indented: boo
             body = body.child(clamp1(tbox(t.clone(), Tone::Xs2, p.fg3).w_full()));
         }
         if !chip.primary_line.is_empty() {
-            body = body.child(mono(chip.primary_line.clone(), p.fg2));
+            body = body.child(if chip.wrap_primary {
+                tbox(chip.primary_line.clone(), Tone::Xs2, p.fg2)
+                    .w_full()
+                    .overflow_hidden()
+                    .line_clamp(2)
+                    .text_ellipsis()
+            } else {
+                mono(chip.primary_line.clone(), p.fg2)
+            });
         }
         if !chip.output_lines.is_empty() {
             let out = div()
@@ -1035,41 +1092,56 @@ pub fn render_room_evidence_header(
         RoomCardEvidenceState::MissingEvidence => Some(well_sm(p).child(clamp1(
             tbox(ROOM_MISSING_EVIDENCE_NOTICE_KO.into(), Tone::Xs2, p.fg3).w_full(),
         ))),
-        RoomCardEvidenceState::Present => {
-            render_genui_evidence_header(evidence, true, true, labels, p)
-        }
+        RoomCardEvidenceState::Present => render_genui_evidence_header(
+            evidence,
+            true,
+            EvidenceNotice::new(BlockProvenance::HostStored),
+            labels,
+            p,
+        ),
     }
 }
 
 pub fn render_genui_evidence_header(
     evidence: &CardEvidence,
     has_evidence: bool,
-    host_verified: bool,
+    notice: EvidenceNotice,
     labels: &HashMap<String, String>,
     p: &ThemePalette,
 ) -> Option<Div> {
-    render_evidence_header(evidence, has_evidence, true, host_verified, labels, p)
+    render_evidence_header(evidence, has_evidence, true, notice, labels, p)
 }
 
 pub fn render_evidence_header(
     evidence: &CardEvidence,
     has_evidence: bool,
     include_recommendation: bool,
-    host_verified: bool,
+    notice_spec: EvidenceNotice,
     labels: &HashMap<String, String>,
     p: &ThemePalette,
 ) -> Option<Div> {
     if !has_evidence {
         return None;
     }
+    let EvidenceNotice { provenance, probe } = notice_spec;
     let notice = tbox(
-        evidence_provenance_notice_ko(host_verified).into(),
+        evidence_provenance_notice_ko(provenance).into(),
         Tone::Xs3,
         p.fg3,
     )
     .w_full()
     .mb(px(space::S1U));
     let mut header = div().w_full().flex().flex_col().child(notice);
+    if let Some((probe, block_id)) = probe {
+        let key = evidence_notice_probe_key(&block_id, provenance);
+        header = header.on_children_prepainted(move |children, _, _| {
+            if let Some(bounds) = children.first().copied()
+                && let Ok(mut map) = probe.lock()
+            {
+                map.insert(key.clone(), bounds);
+            }
+        });
+    }
     if include_recommendation
         && let Some(rec) = evidence
             .recommendation

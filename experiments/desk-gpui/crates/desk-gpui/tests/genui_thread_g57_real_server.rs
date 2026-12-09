@@ -147,7 +147,6 @@ use tokio::time::timeout;
 use crate::genui_view::{
     CoreInlineBlock, GenUiCallbacks, GenUiClickProbe, GenUiLayoutProbe, GenUiRenderContext,
     clear_form_draft_values, get_form_draft_values, parse_inline_a2ui_block, render_genui_block,
-    resolve_inline_a2ui_block,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::thread_pane::{
@@ -1326,18 +1325,6 @@ fn main() {
                         .any(|t| t.contains("고스트 근거 주장") && t.ends_with("(파일 없음)")),
                     "unverified row must render the missing file claim: {rows:?}"
                 );
-                let core_blocks = vec![CoreInlineBlock::resolve(&asst_id, stored)];
-                let resolved =
-                    resolve_inline_a2ui_block(&block_id, "", &core_blocks, stored.fence_index)
-                        .expect("host-stored decision block resolves from core");
-                assert!(
-                    resolved.host_verified,
-                    "host-stored decision block must render as host verified"
-                );
-                assert_eq!(
-                    evidence_decision_card::evidence_provenance_notice_ko(resolved.host_verified),
-                    "에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인"
-                );
 
                 let _ = thread_pane.update(cx, |pane, cx| {
                     pane.begin_session_load(&session_id);
@@ -1361,6 +1348,31 @@ fn main() {
                     heading_bounds.size.width > px(0.0) && heading_bounds.size.height > px(0.0),
                     "[미확인] heading must have a rendered size: {heading_bounds:?}"
                 );
+                let host_notice_key = evidence_decision_card::evidence_notice_probe_key(
+                    &block_id,
+                    evidence_decision_card::BlockProvenance::HostStored,
+                );
+                let old_notice_key = evidence_decision_card::evidence_notice_probe_key(
+                    &block_id,
+                    evidence_decision_card::BlockProvenance::ClientParsed,
+                );
+                {
+                    let probe = a2ui_probe.lock().expect("lp");
+                    let notice_bounds = probe.get(&host_notice_key).unwrap_or_else(|| {
+                        panic!(
+                            "host provenance notice must be laid out: {host_notice_key} in {:?}",
+                            probe.keys().collect::<Vec<_>>()
+                        )
+                    });
+                    assert!(
+                        notice_bounds.size.width > px(0.0) && notice_bounds.size.height > px(0.0),
+                        "host provenance notice must have a rendered size: {notice_bounds:?}"
+                    );
+                    assert!(
+                        !probe.contains_key(&old_notice_key),
+                        "host-stored block must not render the client-parsed notice"
+                    );
+                }
                 let pick_key = format!("genui-choice-pick:{block_id}:{pick_id}");
                 let confirm_key = format!("genui-choice-confirm:{block_id}");
                 assert!(

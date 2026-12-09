@@ -6,9 +6,10 @@ mod evidence_decision_card;
 mod theme;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use desk_protocol::decision_evidence::{
     MAX_CLAIM_TEXT_CHARS, MAX_EVIDENCE_PATH_CHARS, MAX_EVIDENCE_URL_CHARS,
@@ -167,6 +168,10 @@ fn layout_checks(win: &mut Window, cx: &mut App) -> Vec<String> {
     let claims: OptionClaims = de(&format!(
         r#"{{"impact":[{{"text":{t},"evidence":[{{"kind":"file_line","path":{jp},"line":12,"lineEnd":88,"note":{n90}}}]}}],"pros":[{{"text":{t},"evidence":[{{"kind":"command_output","command":{jcmd},"output":{jout}}},{{"kind":"measured_value","metric":"metric_long_token","value":"16 KiB"}}]}}],"cons":[{{"text":{t},"evidence":[{{"kind":"link","url":{ju},"title":{n80}}}]}}]}}"#
     ));
+    let quote80 = jstr(&ko(80));
+    let quote_claims: OptionClaims = de(&format!(
+        r#"{{"impact":[{{"text":{t},"evidence":[{{"kind":"conversation_ref","messageId":"m1","quote":{quote80},"note":{n90}}}]}}]}}"#
+    ));
     let ev: CardEvidence = de(&format!(
         r#"{{"recommendation":{{"optionId":"opt-1","reason":{rr},"evidence":[{{"kind":"file_line","path":{jp},"line":42}}]}},"unverified":[{{"text":{t},"optionId":"opt-1","field":"impact","origin":"agent"}},{{"text":"형식 오류","optionId":"opt-1","field":"pros","origin":"host","code":"invalid_evidence"}},{{"text":"없는 옵션","field":"recommendation","origin":"host","code":"option_mismatch"}}],"unverifiedOverflow":5}}"#
     ));
@@ -279,8 +284,47 @@ fn layout_checks(win: &mut Window, cx: &mut App) -> Vec<String> {
                 want_b,
             );
             chk.run(&format!("{tag}/hdr"), w, hdr(S::Present, &ev).expect("h"));
-            let g = render_genui_evidence_header(&ev, true, true, &labels, p).expect("g");
+            let g = render_genui_evidence_header(
+                &ev,
+                true,
+                EvidenceNotice::new(BlockProvenance::HostStored),
+                &labels,
+                p,
+            )
+            .expect("g");
             chk.run(&format!("{tag}/ghdr"), w, g);
+            for (prov, other) in [
+                (BlockProvenance::HostStored, BlockProvenance::ClientParsed),
+                (BlockProvenance::ClientParsed, BlockProvenance::HostStored),
+            ] {
+                let probe: GenUiLayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
+                let probed = render_genui_evidence_header(
+                    &ev,
+                    true,
+                    EvidenceNotice::probed(prov, Some(Arc::clone(&probe)), "blk-n"),
+                    &labels,
+                    p,
+                )
+                .expect("probed");
+                chk.run(
+                    &format!("{tag}/notice-{prov:?}"),
+                    w,
+                    div().w_full().child(probed),
+                );
+                let map = probe.lock().expect("probe");
+                let own = map.get(&evidence_notice_probe_key("blk-n", prov));
+                if !own.is_some_and(|b| {
+                    f32::from(b.size.width) > 0.0 && f32::from(b.size.height) > 0.0
+                }) || map.contains_key(&evidence_notice_probe_key("blk-n", other))
+                {
+                    chk.out.push(format!(
+                        "{tag}/notice-{prov:?}: probe keys {:?}",
+                        map.keys()
+                    ));
+                }
+            }
+            let qc = render_option_claims_section(&quote_claims, p).expect("qc");
+            chk.run_k(&format!("{tag}/quote-claims"), w, qc, 1);
             let c = render_option_claims_section(&claims, p).expect("c");
             chk.run_k(&format!("{tag}/claims"), w, c, 3);
             let u =

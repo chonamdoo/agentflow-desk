@@ -26,14 +26,14 @@ use gpui::{
 
 use crate::composer::{ComposerBuffer, build_composer_text_runs};
 use crate::evidence_decision_card::{
-    EvidenceChipView, GenUiDecisionEvidenceRef, RoomDecisionEvidenceContext, UNVERIFIED_HEADING_KO,
-    build_genui_option_labels, can_trigger_manual_triangulation, genui_choice_has_evidence,
-    genui_form_has_evidence, recommendation_evidence_chips, render_evidence_header,
-    render_genui_evidence_header, render_option_claims_section, render_option_decision_badges,
-    render_recommendation_badge, render_recommendation_chip_views, render_room_evidence_header,
-    render_triangulation_action_row, render_unverified_section_probed,
-    render_unverified_section_with_heading, sanitize_single_line_text, valid_recommended_option_id,
-    valid_split_option_ids,
+    BlockProvenance, EvidenceChipView, EvidenceNotice, GenUiDecisionEvidenceRef,
+    RoomDecisionEvidenceContext, UNVERIFIED_HEADING_KO, build_genui_option_labels,
+    can_trigger_manual_triangulation, genui_choice_has_evidence, genui_form_has_evidence,
+    recommendation_evidence_chips, render_evidence_header, render_genui_evidence_header,
+    render_option_claims_section, render_option_decision_badges, render_recommendation_badge,
+    render_recommendation_chip_views, render_room_evidence_header, render_triangulation_action_row,
+    render_unverified_section_probed, render_unverified_section_with_heading,
+    sanitize_single_line_text, valid_recommended_option_id, valid_split_option_ids,
 };
 
 use crate::theme::{
@@ -116,7 +116,7 @@ pub struct GenUiRenderContext<'a> {
     pub banner_override: Option<&'a str>,
     pub layout_probe: Option<GenUiLayoutProbe>,
     pub click_probe: Option<GenUiClickProbe>,
-    pub host_verified: bool,
+    pub provenance: BlockProvenance,
 }
 
 impl<'a> GenUiRenderContext<'a> {
@@ -146,8 +146,12 @@ impl<'a> GenUiRenderContext<'a> {
             banner_override: None,
             layout_probe: None,
             click_probe: None,
-            host_verified: false,
+            provenance: BlockProvenance::default(),
         }
+    }
+
+    fn evidence_notice(&self, block_id: &str) -> EvidenceNotice {
+        EvidenceNotice::probed(self.provenance, self.layout_probe.clone(), block_id)
     }
 }
 
@@ -1361,7 +1365,7 @@ pub fn inline_a2ui_block_id(item_id: &str, fence_index: usize) -> String {
 pub struct ResolvedInlineA2UiBlock<'a> {
     pub block: Cow<'a, GenUiBlock>,
     pub choice_surface: Option<&'a CoreChoiceSurface>,
-    pub host_verified: bool,
+    pub provenance: BlockProvenance,
 }
 
 fn is_decision_fence(raw_json: &str) -> bool {
@@ -1406,13 +1410,13 @@ pub fn resolve_inline_a2ui_block<'a>(
         Some(entry) => Some(ResolvedInlineA2UiBlock {
             block: Cow::Borrowed(entry.block.as_ref()?),
             choice_surface: entry.choice_surface.as_ref(),
-            host_verified: true,
+            provenance: BlockProvenance::HostStored,
         }),
         None if is_decision_fence(raw_json) => None,
         None => parse_inline_a2ui_block(block_id, raw_json).map(|block| ResolvedInlineA2UiBlock {
             block: Cow::Owned(block),
             choice_surface: None,
-            host_verified: false,
+            provenance: BlockProvenance::ClientParsed,
         }),
     }
 }
@@ -2123,7 +2127,7 @@ fn render_form_body(
         if let Some(header) = render_genui_evidence_header(
             evidence.evidence,
             true,
-            ctx.host_verified,
+            ctx.evidence_notice(block_id),
             &empty_labels,
             palette,
         ) {
@@ -2412,7 +2416,7 @@ fn render_choice_list_body(
         && let Some(header) = render_genui_evidence_header(
             evidence.evidence,
             true,
-            ctx.host_verified,
+            ctx.evidence_notice(block_id),
             &option_labels,
             palette,
         )
@@ -2748,7 +2752,7 @@ impl CoreChoiceWalk<'_> {
                         self.evidence.evidence,
                         true,
                         false,
-                        self.ctx.host_verified,
+                        self.ctx.evidence_notice(self.spec.block_id),
                         &self.option_labels,
                         palette,
                     )
@@ -6275,10 +6279,11 @@ mod tests {
         let nested = r#"{"content":{"kind":" CHOICE_LIST ","options":[{"id":"a","title":"A"}]}}"#;
         let toggle = r#"{"kind":"toggle_group","toggles":[{"id":"t","label":"T","enabled":true}]}"#;
         assert!(resolve_inline_a2ui_block("item:a2ui:0", choice, &core, 0).is_some());
-        assert!(
+        assert_eq!(
             resolve_inline_a2ui_block("item:a2ui:0", choice, &core, 0)
                 .expect("core")
-                .host_verified
+                .provenance,
+            BlockProvenance::HostStored
         );
         assert!(resolve_inline_a2ui_block("item:a2ui:1", choice, &core, 1).is_none());
         assert!(resolve_inline_a2ui_block("item:a2ui:1", form, &core, 1).is_none());
