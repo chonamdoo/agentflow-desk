@@ -156,13 +156,15 @@ fn open_regular_file(root: &Path, segments: &[OsString]) -> Result<File, &'stati
             return Err("not_found");
         }
     }
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&cur)
-        .map_err(|_| "not_found")?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(&cur).map_err(|_| "not_found")?;
     let meta = file.metadata().map_err(|_| "not_found")?;
     if !meta.file_type().is_file() {
         return Err("not_found");

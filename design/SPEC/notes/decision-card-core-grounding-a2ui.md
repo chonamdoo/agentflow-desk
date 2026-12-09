@@ -83,7 +83,7 @@ C2는 요구(생성 시 실재 검증)를 충족할 수 없어 C1로 정한다.
 - 근거가 버려져 주장의 유효 근거가 0개가 되면 기존 N4 규칙대로 `unverified`로 옮긴다. 이때 `code`는 그 주장에서 마지막으로 버린 사유(`file_not_found` 또는 `line_out_of_range`)다.
 - 추천의 근거가 모두 버려지면 기존 N5 규칙대로 추천을 제거하고 `code: "invalid_evidence"`로 옮긴다.
 - 파일 내용은 저장·전송하지 않는다. 줄 수만 쓴다.
-- 잔여 위험(중간 경로 TOCTOU): 검사기는 `O_NOFOLLOW`로 경로를 마디별로 열고 열린 fd와 디스크의 `dev`/`ino`를 다시 대조하지만, 마디 열기와 재대조 사이에 같은 사용자가 중간 디렉터리를 바꿔치기하는 경쟁은 완전히 닫지 못한다. `openat` 연쇄는 `unsafe` 금지와 `rustix` 미채택(매니페스트 변경 불가)으로 쓰지 않았다. 노출은 줄 수 하나(파일 내용 비전송)이고 공격자는 같은 사용자 권한이어야 한다. 삭제·승급 조건(Unship Trigger): `rustix`(또는 안전한 `openat2`/`RESOLVE_BENEATH` 래퍼)가 허용되면 `open_regular_file`을 fd 기준 `openat` 연쇄로 교체하고 재대조 단계를 지운다.
+- 잔여 위험(중간 경로 TOCTOU): 검사기는 `O_NOFOLLOW`로 경로를 마디별로 열고 열린 fd와 디스크의 `dev`/`ino`를 다시 대조하지만, 마디 열기와 재대조 사이에 같은 사용자가 중간 디렉터리를 바꿔치기하는 경쟁은 완전히 닫지 못한다. `openat` 연쇄는 `unsafe` 금지와 `rustix` 미채택(매니페스트 변경 불가)으로 쓰지 않았다. 노출은 줄 수 하나(파일 내용 비전송)이고 공격자는 같은 사용자 권한이어야 한다. Windows 경로(`cfg(not(unix))`)는 `symlink_metadata`로 마디를 확인하고 마지막 파일을 `FILE_FLAG_OPEN_REPARSE_POINT`로 열 뿐이어서 중간 디렉터리의 정션(마운트 포인트)을 다시 대조하지 못한다(`is_symlink`가 정션을 심볼릭 링크로 보지 않는다). 비-Windows 비-unix 대상은 플래그 없이 같은 마디 확인만 한다. 삭제·승급 조건(Unship Trigger): `rustix`(또는 안전한 `openat2`/`RESOLVE_BENEATH` 래퍼)가 허용되면 `open_regular_file`을 fd 기준 `openat` 연쇄로 교체하고 재대조 단계를 지운다.
 
 ### 3.3 세션 인라인 블록 저장
 

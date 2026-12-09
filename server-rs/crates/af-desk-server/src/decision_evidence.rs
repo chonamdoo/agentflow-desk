@@ -175,6 +175,8 @@ pub struct CardEvidence {
     pub unverified: Vec<UnverifiedItem>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unverified_overflow: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub grounding_skipped: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triangulation: Option<CardTriangulation>,
 }
@@ -184,6 +186,7 @@ impl CardEvidence {
         self.recommendation.is_none()
             && self.unverified.is_empty()
             && self.unverified_overflow == 0
+            && self.grounding_skipped == 0
             && self.triangulation.is_none()
     }
 }
@@ -270,6 +273,7 @@ pub fn evidence_rejected_card() -> CardEvidence {
             code: Some("evidence_rejected".to_string()),
         }],
         unverified_overflow: 0,
+        grounding_skipped: 0,
         triangulation: None,
     }
 }
@@ -925,6 +929,7 @@ fn synthesize_card_evidence(
         recommendation,
         unverified: agent_unverified,
         unverified_overflow: overflow,
+        grounding_skipped: 0,
         triangulation: None,
     };
     if card.is_empty() { None } else { Some(card) }
@@ -1496,6 +1501,7 @@ pub fn normalize_stored_decision(
         recommendation,
         unverified,
         unverified_overflow: overflow,
+        grounding_skipped: 0,
         triangulation: raw_evidence.triangulation,
     };
 

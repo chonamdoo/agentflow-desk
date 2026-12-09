@@ -322,7 +322,10 @@ fn hoist_root_kind(block: &mut Value, kind: DecisionKind) {
 
 const MODEL_SUPPLIED_SURFACE_KEYS: [&str; 3] = ["a2ui", "components", "messages"];
 
-fn strip_model_surface_keys(block: &mut Value) {
+fn strip_model_surface_keys(block: &mut Value, kind: DecisionKind) {
+    if kind != DecisionKind::ChoiceList {
+        return;
+    }
     if let Some(root) = block.as_object_mut() {
         for key in MODEL_SUPPLIED_SURFACE_KEYS {
             root.remove(key);
@@ -330,20 +333,46 @@ fn strip_model_surface_keys(block: &mut Value) {
     }
 }
 
-fn drop_options_without_id(block: &mut Value) {
+fn canonical_option_id(raw: &str) -> String {
+    strip_untrusted_control_and_bidi_chars(raw, false)
+        .trim()
+        .to_string()
+}
+
+fn canonicalize_option_ids(block: &mut Value) {
     for path in GENUI_CONTAINER_PATHS {
         let Some(container) = container_at(block, path) else {
             continue;
         };
-        let Some(key) = resolve_genui_options_key(container, true) else {
-            continue;
-        };
-        if let Some(Value::Array(options)) = container.get_mut(key) {
-            options.retain(|option| {
-                option
-                    .as_object()
-                    .is_some_and(|obj| non_empty_str_field(obj, "id").is_some())
+        for key in ["options", "items"] {
+            let Some(Value::Array(options)) = container.get_mut(key) else {
+                continue;
+            };
+            options.retain_mut(|option| {
+                let Some(obj) = option.as_object_mut() else {
+                    return false;
+                };
+                let id = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(canonical_option_id)
+                    .unwrap_or_default();
+                if id.is_empty() {
+                    return false;
+                }
+                if non_empty_str_field(obj, "title").is_none()
+                    && non_empty_str_field(obj, "label").is_none()
+                {
+                    obj.insert("title".to_string(), Value::String(id.clone()));
+                }
+                obj.insert("id".to_string(), Value::String(id));
+                true
             });
+        }
+        if let Some(Value::Object(rec)) = container.get_mut("recommendation")
+            && let Some(Value::String(option_id)) = rec.get_mut("optionId")
+        {
+            *option_id = canonical_option_id(option_id);
         }
     }
 }
@@ -379,9 +408,9 @@ pub fn build_session_genui_blocks(text: &str, grounder: &mut FileLineGrounder) -
         let Some(kind) = decision_kind(&block) else {
             continue;
         };
-        strip_model_surface_keys(&mut block);
+        strip_model_surface_keys(&mut block, kind);
         hoist_root_kind(&mut block, kind);
-        drop_options_without_id(&mut block);
+        canonicalize_option_ids(&mut block);
         strip_option_name_controls(&mut block);
         redact_block_strings(&mut block);
         normalize_genui_block_agent_input(&mut block, &redact_clean_text);
@@ -693,7 +722,7 @@ mod tests {
 
     #[test]
     fn optionless_form_is_normalized_without_surface() {
-        let form = "```a2ui\n{\"kind\":\"form\",\"title\":\"f\",\"fields\":[],\"options\":[{\"id\":\"a\"}],\"recommendation\":{\"optionId\":\"a\",\"reason\":\"r\"}}\n```";
+        let form = "```a2ui\n{\"kind\":\"form\",\"title\":\"f\",\"fields\":[],\"options\":[{\"id\":\"a\"}],\"recommendation\":{\"optionId\":\"a\",\"reason\":\"r\",\"evidence\":[{\"kind\":\"measured_value\",\"metric\":\"m\",\"value\":\"1\"}]}}\n```";
         let blocks = build_session_genui_blocks(form, &mut FileLineGrounder::new(None));
         assert_eq!(blocks.len(), 1);
         assert!(blocks[0].get("a2ui").is_none());
@@ -741,6 +770,31 @@ mod tests {
         assert_eq!(options.len(), 1);
         assert_eq!(options[0]["id"], "a");
         assert!(blocks[0].get("a2ui").is_some());
+    }
+
+    #[test]
+    fn option_ids_are_canonicalized_and_dropped_when_empty_in_options_and_items() {
+        let text = "```a2ui\n{\"kind\":\"choice_list\",\"options\":[{\"id\":\"\\u202e\\u0007 \",\"title\":\"hidden\"},{\"id\":\" a\\u202e \"}],\"recommendation\":{\"optionId\":\"\\u202ea \",\"reason\":\"r\",\"evidence\":[{\"kind\":\"measured_value\",\"metric\":\"m\",\"value\":\"1\"}]}}\n```";
+        let blocks = build(text);
+        let options = blocks[0]["block"]["options"].as_array().expect("options");
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0]["id"], "a");
+        assert_eq!(options[0]["title"], "a");
+        assert_eq!(blocks[0]["block"]["recommendation"]["optionId"], "a");
+        let items = "```a2ui\n{\"kind\":\"choice_list\",\"options\":[{\"id\":\"b\",\"title\":\"B\"}],\"items\":[{\"id\":\"\\u202e\"},{\"id\":\"c\",\"label\":\"C\"}]}\n```";
+        let blocks = build(items);
+        let items = blocks[0]["block"]["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "c");
+    }
+
+    #[test]
+    fn form_blocks_keep_model_supplied_components() {
+        let text = "```a2ui\n{\"kind\":\"form\",\"title\":\"f\",\"components\":[{\"id\":\"x\"}],\"messages\":[1],\"fields\":[]}\n```";
+        let blocks = build(text);
+        let block = blocks[0]["block"].as_object().expect("block");
+        assert!(block.contains_key("components"));
+        assert!(block.contains_key("messages"));
     }
 
     #[test]
