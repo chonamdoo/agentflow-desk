@@ -17461,7 +17461,6 @@ fn render_assistant_markdown_blocks_with_params(
                             Some("봇이 제안한 선택 카드 · 누르면 대화 메시지로 전송됩니다");
                         ctx.toggle_overrides = params.toggle_overrides.get(&block_id);
                         ctx.layout_probe = params.genui_probe.clone();
-                        ctx.provenance = BlockProvenance::ClientParsed;
                         container = container.child(render_genui_block(&a2ui_block, &ctx));
                         continue;
                     }

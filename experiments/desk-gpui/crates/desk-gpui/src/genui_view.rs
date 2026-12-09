@@ -1154,7 +1154,6 @@ pub fn render_genui_block(block: &GenUiBlock, ctx: &GenUiRenderContext<'_>) -> D
     let is_open = is_open_choice_block(&block.status);
     let a2ui_title_expr = effective.a2ui_title_expr();
     let a2ui_data_model = effective.a2ui_data_model();
-    let block_key = format!("genui-block:{}", block.block_id);
     render_resolved_genui_view(
         &block.block_id,
         scope_key,
@@ -1166,7 +1165,8 @@ pub fn render_genui_block(block: &GenUiBlock, ctx: &GenUiRenderContext<'_>) -> D
         effective.grounding_skipped(),
         ctx,
     )
-    .when_some(ctx.layout_probe.clone(), move |el, probe| {
+    .when_some(ctx.layout_probe.clone(), |el, probe| {
+        let block_key = format!("genui-block:{}", block.block_id);
         el.on_children_prepainted(move |children, _, _| {
             if let Some(bounds) = children.iter().copied().reduce(|a, b| a.union(&b))
                 && let Ok(mut map) = probe.lock()

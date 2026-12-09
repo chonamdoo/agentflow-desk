@@ -219,6 +219,7 @@ struct Dc4Conversation {
     bot_id: String,
     conversation_id: Option<String>,
     messages: Vec<desk_protocol::BotChatMessage>,
+    genui_blocks: Vec<desk_protocol::GenUiBlock>,
 }
 
 async fn dc4_bot_conversation(
@@ -261,12 +262,17 @@ async fn dc4_bot_conversation(
     })
     .await
     .unwrap_or_else(|_| panic!("wait assistant reply for {marker}"));
+    let genui_blocks = client
+        .list_bot_genui(&created.bot_id)
+        .await
+        .expect("list_bot_genui");
     Dc4Conversation {
         marker,
         expect,
         bot_id: created.bot_id,
         conversation_id: page.conversation_id,
         messages: page.messages,
+        genui_blocks,
     }
 }
 
@@ -786,7 +792,7 @@ fn main() {
                 &conv.bot_id,
                 conv.conversation_id.clone(),
                 views,
-                Vec::new(),
+                conv.genui_blocks.clone(),
             );
             let key_names: Vec<&str> = keys.iter().map(|(k, _)| k.as_str()).collect();
             assert!(
