@@ -241,17 +241,10 @@ async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
         .as_ref()
         .expect("skill_mcp session must attach when fake af supports --pin-manifest");
     assert_eq!(active.attachment.server_name, SKILL_MCP_SERVER_NAME);
-    assert_eq!(
-        SKILL_MCP_TOOLS,
-        ["skills_list", "skills_get", "search_skills"]
-    );
+    assert_eq!(SKILL_MCP_TOOLS, ["skills_list", "skills_get"]);
     assert_eq!(
         active.attachment.allowed_tool_names,
-        vec![
-            "skills_list".to_string(),
-            "skills_get".to_string(),
-            "search_skills".to_string(),
-        ]
+        vec!["skills_list".to_string(), "skills_get".to_string()]
     );
     assert!(
         !active
@@ -841,11 +834,7 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
     let agy_sm = agy_sess.skill_mcp.as_ref().expect("agy skill_mcp");
     assert_eq!(
         agy_sm.allowed_tool_names,
-        vec![
-            "skills_list".to_string(),
-            "skills_get".to_string(),
-            "search_skills".to_string(),
-        ]
+        vec!["skills_list".to_string(), "skills_get".to_string()]
     );
     assert!(
         !agy_sm

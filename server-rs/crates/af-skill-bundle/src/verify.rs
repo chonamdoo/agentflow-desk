@@ -14,7 +14,7 @@ use crate::auto_resolve::{
 use crate::fs_no_follow::read_regular_file_no_follow;
 use crate::registry::reviewed_releases;
 
-/// Check ID for lint and type suppression directives (`comment-authoring-discipline`).
+/// Check ID for lint and type suppression directives (`coding-and-review-principles`, `comment-authoring-discipline`).
 pub const CHECK_NO_LINT_SUPPRESSION: &str = "no_lint_suppression_directives";
 /// Check ID for unsafe Kotlin coroutine scope/blocking patterns (`GlobalScope`, `runBlocking`).
 pub const CHECK_KOTLIN_CONCURRENCY: &str = "kotlin_no_global_scope_or_run_blocking";
