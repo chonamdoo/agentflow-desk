@@ -194,3 +194,91 @@ where
         .map(InlineGenUiBlock::list_from_value)
         .unwrap_or_default())
 }
+
+/// A `a2ui` or `genui` fenced block found in message text, counted from zero among target fences.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetFence {
+    pub index: usize,
+    pub json: String,
+}
+
+/// Parses an opening code-fence line (already left-trimmed) into its marker, length, and info string.
+pub fn parse_fence_open(trimmed: &str) -> Option<(char, usize, &str)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == first as u8).count();
+    if len < 3 {
+        return None;
+    }
+    let rest = &trimmed[len..];
+    if first == '`' && rest.contains('`') {
+        return None;
+    }
+    Some((first, len, rest))
+}
+
+/// Returns whether a left-trimmed line closes a fence opened with `fence_char` repeated `min_len` times.
+pub fn is_fence_close(trimmed: &str, fence_char: char, min_len: usize) -> bool {
+    let len = trimmed
+        .bytes()
+        .take_while(|&b| b == fence_char as u8)
+        .count();
+    len >= min_len && trimmed[len..].trim().is_empty()
+}
+
+/// Returns whether a fence info string names an inline decision fence (`a2ui` or `genui`, case-insensitive).
+pub fn is_target_fence_info(info: &str) -> bool {
+    let info = info.trim();
+    info.eq_ignore_ascii_case("a2ui") || info.eq_ignore_ascii_case("genui")
+}
+
+/// Splits `text` into its target fences and the remaining lines, following the core fence algorithm.
+pub fn extract_target_fences(text: &str) -> (Vec<TargetFence>, String) {
+    let mut fences = Vec::new();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut open: Option<(char, usize, bool)> = None;
+    let mut body: Vec<&str> = Vec::new();
+    for raw in text.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let trimmed = line.trim_start();
+        match open {
+            None => match parse_fence_open(trimmed) {
+                Some((fence_char, len, info)) => {
+                    let target = is_target_fence_info(info);
+                    open = Some((fence_char, len, target));
+                    if !target {
+                        kept.push(line);
+                    }
+                }
+                None => kept.push(line),
+            },
+            Some((fence_char, len, target)) => {
+                if is_fence_close(trimmed, fence_char, len) {
+                    open = None;
+                    if target {
+                        fences.push(TargetFence {
+                            index: fences.len(),
+                            json: body.join("\n"),
+                        });
+                        body.clear();
+                    } else {
+                        kept.push(line);
+                    }
+                } else if target {
+                    body.push(line);
+                } else {
+                    kept.push(line);
+                }
+            }
+        }
+    }
+    if matches!(open, Some((_, _, true))) {
+        fences.push(TargetFence {
+            index: fences.len(),
+            json: body.join("\n"),
+        });
+    }
+    (fences, kept.join("\n"))
+}

@@ -28,10 +28,11 @@ use crate::composer::{ComposerBuffer, build_composer_text_runs};
 use crate::evidence_decision_card::{
     GenUiDecisionEvidenceRef, RoomDecisionEvidenceContext, build_genui_option_labels,
     can_trigger_manual_triangulation, genui_choice_has_evidence, genui_form_has_evidence,
-    render_genui_evidence_header, render_option_claims_section, render_option_decision_badges,
-    render_recommendation_badge, render_room_evidence_header, render_triangulation_action_row,
-    render_unverified_section, render_unverified_section_with_heading, sanitize_single_line_text,
-    valid_recommended_option_id, valid_split_option_ids,
+    render_evidence_header, render_genui_evidence_header, render_option_claims_section,
+    render_option_decision_badges, render_recommendation_badge, render_room_evidence_header,
+    render_triangulation_action_row, render_unverified_section,
+    render_unverified_section_with_heading, sanitize_single_line_text, valid_recommended_option_id,
+    valid_split_option_ids,
 };
 
 use crate::theme::{
@@ -1152,6 +1153,7 @@ pub fn render_genui_block(block: &GenUiBlock, ctx: &GenUiRenderContext<'_>) -> D
         a2ui_title_expr,
         a2ui_data_model,
         evidence_ref,
+        effective.grounding_skipped(),
         ctx,
     )
 }
@@ -1188,6 +1190,7 @@ fn render_resolved_genui_view(
     a2ui_title_expr: Option<&serde_json::Value>,
     a2ui_data_model: Option<&serde_json::Value>,
     evidence: GenUiDecisionEvidenceRef<'_>,
+    grounding_skipped: u32,
     ctx: &GenUiRenderContext<'_>,
 ) -> Div {
     if matches!(resolved, GenUiResolvedView::Suppressed { .. }) {
@@ -1232,6 +1235,7 @@ fn render_resolved_genui_view(
                     scope_key,
                     surface,
                     options: &options,
+                    grounding_skipped,
                 },
                 evidence,
                 ctx,
@@ -1309,34 +1313,71 @@ fn render_resolved_genui_view(
     }
 }
 
+/// Core `genuiBlocks` entry validated once when the item is built, so rendering never re-validates it.
+#[derive(Debug, Clone)]
+pub struct CoreInlineBlock {
+    source: InlineGenUiBlock,
+    block: GenUiBlock,
+    choice_surface: Option<CoreChoiceSurface>,
+}
+
+impl PartialEq for CoreInlineBlock {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
+}
+
+impl Eq for CoreInlineBlock {}
+
+impl CoreInlineBlock {
+    /// Binds `source` to the item-scoped block id; returns `None` when the core block is not renderable.
+    pub fn resolve(item_id: &str, source: &InlineGenUiBlock) -> Option<Self> {
+        let block_id = inline_a2ui_block_id(item_id, source.fence_index);
+        let block = source.to_genui_block(&block_id)?;
+        let choice_surface = source.choice_surface(&block_id);
+        Some(Self {
+            source: source.clone(),
+            block,
+            choice_surface,
+        })
+    }
+
+    pub fn fence_index(&self) -> usize {
+        self.source.fence_index
+    }
+}
+
+/// Stable id of the inline decision block at `fence_index` of an item.
+pub fn inline_a2ui_block_id(item_id: &str, fence_index: usize) -> String {
+    format!("{item_id}:a2ui:{fence_index}")
+}
+
 /// Inline decision block resolved either from core `genuiBlocks` or from legacy fence parsing.
-pub struct ResolvedInlineA2UiBlock {
-    pub block: GenUiBlock,
-    pub choice_surface: Option<CoreChoiceSurface>,
+pub struct ResolvedInlineA2UiBlock<'a> {
+    pub block: Cow<'a, GenUiBlock>,
+    pub choice_surface: Option<&'a CoreChoiceSurface>,
 }
 
 /// Prefers the core-normalized block whose `fenceIndex` matches and falls back to parsing the raw fence.
-pub fn resolve_inline_a2ui_block(
+pub fn resolve_inline_a2ui_block<'a>(
     block_id: &str,
     raw_json: &str,
-    core_blocks: &[InlineGenUiBlock],
-    fence_index: Option<usize>,
-) -> Option<ResolvedInlineA2UiBlock> {
-    let core = fence_index
-        .and_then(|index| core_blocks.iter().find(|entry| entry.fence_index == index))
-        .and_then(|entry| {
-            let block = entry.to_genui_block(block_id)?;
-            Some(ResolvedInlineA2UiBlock {
-                block,
-                choice_surface: entry.choice_surface(block_id),
-            })
-        });
-    core.or_else(|| {
-        parse_inline_a2ui_block(block_id, raw_json).map(|block| ResolvedInlineA2UiBlock {
-            block,
-            choice_surface: None,
+    core_blocks: &'a [CoreInlineBlock],
+    fence_index: usize,
+) -> Option<ResolvedInlineA2UiBlock<'a>> {
+    core_blocks
+        .iter()
+        .find(|entry| entry.fence_index() == fence_index)
+        .map(|entry| ResolvedInlineA2UiBlock {
+            block: Cow::Borrowed(&entry.block),
+            choice_surface: entry.choice_surface.as_ref(),
         })
-    })
+        .or_else(|| {
+            parse_inline_a2ui_block(block_id, raw_json).map(|block| ResolvedInlineA2UiBlock {
+                block: Cow::Owned(block),
+                choice_surface: None,
+            })
+        })
 }
 
 pub fn parse_inline_a2ui_block(block_id: &str, raw_json: &str) -> Option<GenUiBlock> {
@@ -2447,6 +2488,7 @@ struct CoreChoiceBodySpec<'a> {
     scope_key: &'a str,
     surface: &'a CoreChoiceSurface,
     options: &'a [GenUiOption],
+    grounding_skipped: u32,
 }
 
 struct CoreChoiceWalk<'a> {
@@ -2557,6 +2599,7 @@ impl CoreChoiceWalk<'_> {
                     &self.option_labels,
                     palette,
                     &heading,
+                    self.spec.grounding_skipped,
                 ) {
                     Some(section) if self.has_evidence => container.child(section),
                     _ => container,
@@ -2564,7 +2607,7 @@ impl CoreChoiceWalk<'_> {
             }
             "rec" => {
                 let mut container = container;
-                if !text.trim().is_empty() {
+                if self.recommended_option_id.is_none() && !text.trim().is_empty() {
                     container = container.child(
                         div()
                             .text_size(px(type_scale::legacy::T12))
@@ -2573,9 +2616,10 @@ impl CoreChoiceWalk<'_> {
                     );
                 }
                 if self.has_evidence
-                    && let Some(header) = render_genui_evidence_header(
+                    && let Some(header) = render_evidence_header(
                         self.evidence.evidence,
                         true,
+                        false,
                         &self.option_labels,
                         palette,
                     )
@@ -2738,10 +2782,7 @@ impl CoreChoiceWalk<'_> {
         let surface = self.spec.surface;
         let label = surface.text(node, &self.data_model);
         let submits = surface.button_action(node) == Some(CHOICE_SUBMIT_ACTION);
-        let enabled = self.interactive
-            && submits
-            && self.selected.is_some()
-            && surface.button_enabled(node, &self.data_model);
+        let enabled = self.interactive && submits && surface.button_enabled(node, &self.data_model);
         let (btn_bg, btn_fg) = primary_action_style(palette, enabled);
         let mut button = div()
             .px(px(space::S3U))

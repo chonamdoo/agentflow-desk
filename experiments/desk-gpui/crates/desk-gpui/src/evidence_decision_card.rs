@@ -409,6 +409,10 @@ pub fn format_unverified_overflow(overflow: u32) -> Option<String> {
     (overflow > 0).then(|| format!("외 {overflow}건"))
 }
 
+pub fn format_grounding_skipped(skipped: u32) -> Option<String> {
+    (skipped > 0).then(|| format!("검사 생략 {skipped}건"))
+}
+
 pub fn format_triangulation_source_label(raw: &str) -> String {
     match canonical_triangulation_source(raw) {
         Some("proposer") => TRIANGULATION_SOURCE_PROPOSER_KO.into(),
@@ -1002,6 +1006,16 @@ pub fn render_genui_evidence_header(
     labels: &HashMap<String, String>,
     p: &ThemePalette,
 ) -> Option<Div> {
+    render_evidence_header(evidence, has_evidence, true, labels, p)
+}
+
+pub fn render_evidence_header(
+    evidence: &CardEvidence,
+    has_evidence: bool,
+    include_recommendation: bool,
+    labels: &HashMap<String, String>,
+    p: &ThemePalette,
+) -> Option<Div> {
     if !has_evidence {
         return None;
     }
@@ -1009,10 +1023,11 @@ pub fn render_genui_evidence_header(
         .w_full()
         .mb(px(space::S1U));
     let mut header = div().w_full().flex().flex_col().child(notice);
-    if let Some(rec) = evidence
-        .recommendation
-        .as_ref()
-        .and_then(|r| build_recommendation_view(r, labels))
+    if include_recommendation
+        && let Some(rec) = evidence
+            .recommendation
+            .as_ref()
+            .and_then(|r| build_recommendation_view(r, labels))
     {
         header = header.child(render_recommendation_block(&rec, p));
     }
@@ -1079,7 +1094,7 @@ pub fn render_unverified_section(
     labels: &HashMap<String, String>,
     p: &ThemePalette,
 ) -> Option<Div> {
-    render_unverified_section_with_heading(evidence, labels, p, UNVERIFIED_HEADING_KO)
+    render_unverified_section_with_heading(evidence, labels, p, UNVERIFIED_HEADING_KO, 0)
 }
 
 pub fn render_unverified_section_with_heading(
@@ -1087,25 +1102,29 @@ pub fn render_unverified_section_with_heading(
     labels: &HashMap<String, String>,
     p: &ThemePalette,
     heading: &str,
+    grounding_skipped: u32,
 ) -> Option<Div> {
-    let heading = match heading.trim() {
-        "" => UNVERIFIED_HEADING_KO,
-        trimmed => trimmed,
-    };
+    let heading = heading.trim();
+    let skipped = format_grounding_skipped(grounding_skipped);
     let rows: Vec<_> = evidence
         .unverified
         .iter()
         .filter_map(|i| format_unverified_row(i, labels))
         .collect();
     let overflow = format_unverified_overflow(evidence.unverified_overflow);
-    if rows.is_empty() && overflow.is_none() {
+    if heading.is_empty() && skipped.is_none() {
         return None;
     }
-    let head = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .child(dashed_unfilled_pill(p, "?", heading.to_string()));
+    if rows.is_empty() && overflow.is_none() && skipped.is_none() {
+        return None;
+    }
+    let mut head = wrap_row(space::S1_5U).w_full().items_center();
+    if !heading.is_empty() {
+        head = head.child(dashed_unfilled_pill(p, "?", heading.to_string()));
+    }
+    if let Some(note) = skipped {
+        head = head.child(tbox(note, Tone::Xs2, p.fg3));
+    }
     let mut sec = col(space::S1_5U)
         .mt(px(space::S3U))
         .pt(px(space::S2_5U))

@@ -678,3 +678,12 @@ fn core_choice_surface_confirm_follows_selection_in_render() {
     assert!(after.contains(&format!("genui-choice-confirm:{block_id}")));
     clear_form_draft_values(scope, block_id);
 }
+
+#[test]
+fn grounding_skipped_note_renders_only_when_positive() {
+    assert_eq!(format_grounding_skipped(0), None);
+    assert_eq!(
+        format_grounding_skipped(3).as_deref(),
+        Some("검사 생략 3건")
+    );
+}

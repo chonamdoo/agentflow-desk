@@ -1450,3 +1450,67 @@ fn genui_submit_response_accepts_numeric_epoch_ms_expires_at() {
     .expect("decode numeric expiresAt");
     assert_eq!(parsed.expires_at.as_deref(), Some("1796659549939"));
 }
+
+#[test]
+fn fence_extraction_matches_shared_fixture() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../design/fixtures/decision-cards/core-a2ui/02-fence-extraction.json");
+    let raw = std::fs::read_to_string(&path).expect("read fence fixture");
+    let fixture: serde_json::Value = serde_json::from_str(&raw).expect("parse fence fixture");
+    let cases = fixture["cases"].as_array().expect("cases");
+    assert!(!cases.is_empty());
+    for case in cases {
+        let id = case["id"].as_str().expect("case id");
+        let text = case["text"].as_str().expect("case text");
+        let (fences, remaining) = desk_protocol::extract_target_fences(text);
+        let expected = &case["expected"];
+        let expected_fences = expected["fences"].as_array().expect("fences");
+        assert_eq!(fences.len(), expected_fences.len(), "{id}: fence count");
+        for (actual, want) in fences.iter().zip(expected_fences) {
+            assert_eq!(
+                actual.index as u64,
+                want["index"].as_u64().unwrap(),
+                "{id}: index"
+            );
+            assert_eq!(actual.json, want["json"].as_str().unwrap(), "{id}: json");
+        }
+        assert_eq!(
+            remaining,
+            expected["textWithoutTargetFences"].as_str().unwrap(),
+            "{id}: remaining text"
+        );
+    }
+}
+
+#[test]
+fn option_name_rule_prefers_title_then_label_then_id() {
+    let block: desk_protocol::GenUiBlock = serde_json::from_value(serde_json::json!({
+        "blockId": "b",
+        "botId": "",
+        "status": "open",
+        "content": {
+            "kind": "choice_list",
+            "options": [
+                {"id": "both", "title": "제목", "label": "라벨", "subtitle": "부제", "detail": "상세"},
+                {"id": "label-only", "label": "라벨만", "detail": "상세만"},
+                {"id": "blank-title", "title": "  ", "label": "라벨"},
+                {"id": "id-only"}
+            ]
+        }
+    }))
+    .expect("block");
+    let options = block.options();
+    let names: Vec<(&str, &str)> = options
+        .iter()
+        .map(|o| (o.title.as_str(), o.subtitle.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("제목", "부제"),
+            ("라벨만", "상세만"),
+            ("라벨", ""),
+            ("id-only", ""),
+        ]
+    );
+}

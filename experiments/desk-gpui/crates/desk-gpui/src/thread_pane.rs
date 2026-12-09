@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use desk_protocol::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, GenUiField, GenUiKind,
     McpPreviewServer, ResumableSessionEntry, SendMessageModelSelection, SessionTranscriptExport,
-    SessionWorkItem, SlashCommand, StartSessionRequest,
+    SessionWorkItem, SlashCommand, StartSessionRequest, is_fence_close, is_target_fence_info,
+    parse_fence_open,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
@@ -39,9 +40,9 @@ use crate::composer::{
     render_attachment_chips, visual_vertical_move_utf8,
 };
 use crate::genui_view::{
-    GenUiCallbacks, GenUiChoiceHandler, GenUiClickProbe, GenUiFormSubmitHandler, GenUiLayoutProbe,
-    GenUiRenderContext, GenUiToggleHandler, ResolvedInlineA2UiBlock, clear_form_draft_values,
-    render_genui_block, resolve_inline_a2ui_block,
+    CoreInlineBlock, GenUiCallbacks, GenUiChoiceHandler, GenUiClickProbe, GenUiFormSubmitHandler,
+    GenUiLayoutProbe, GenUiRenderContext, GenUiToggleHandler, ResolvedInlineA2UiBlock,
+    clear_form_draft_values, inline_a2ui_block_id, render_genui_block, resolve_inline_a2ui_block,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::inbox_pane::{ApproveHandler, InboxItemView};
@@ -161,7 +162,7 @@ pub struct ThreadItemView {
     pub meta: Option<String>,
     pub error_summary: Option<String>,
     pub file_evidence: Option<Arc<desk_protocol::file_evidence::FileEvidence>>,
-    pub genui_blocks: Option<Arc<Vec<desk_protocol::InlineGenUiBlock>>>,
+    pub genui_blocks: Option<Arc<Vec<CoreInlineBlock>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5283,30 +5284,6 @@ impl gpui::Element for ComposerInputHook {
     }
 }
 
-fn parse_fence_open(trimmed: &str) -> Option<(char, usize, &str)> {
-    let first = trimmed.chars().next()?;
-    if first != '`' && first != '~' {
-        return None;
-    }
-    let len = trimmed.bytes().take_while(|&b| b == first as u8).count();
-    if len < 3 {
-        return None;
-    }
-    let rest = &trimmed[len..];
-    if first == '`' && rest.contains('`') {
-        return None;
-    }
-    Some((first, len, rest))
-}
-
-fn is_fence_close(trimmed: &str, fence_char: char, min_len: usize) -> bool {
-    let len = trimmed
-        .bytes()
-        .take_while(|&b| b == fence_char as u8)
-        .count();
-    len >= min_len && trimmed[len..].trim().is_empty()
-}
-
 fn split_table_row_cells(line: &str) -> Option<Vec<String>> {
     let trimmed = line.trim();
     if trimmed.is_empty() || !trimmed.contains('|') {
@@ -6313,6 +6290,7 @@ impl Render for ThreadPane {
                                 a2ui_layout_probe,
                                 a2ui_click_probe,
                                 has_later_user_message,
+                                is_latest_assistant,
                                 show_unread,
                                 mention_candidates,
                                 on_open_image_preview,
@@ -6331,6 +6309,13 @@ impl Render for ThreadPane {
                                     pane.items.get(orig_ix + 1..).is_some_and(|rest| {
                                         rest.iter().any(|it| it.role_kind == ThreadRoleKind::User)
                                     })
+                                });
+                                let is_latest_assistant = item.as_ref().is_some_and(|it| {
+                                    it.role_kind == ThreadRoleKind::Assistant
+                                        && !pane.items.get(orig_ix + 1..).is_some_and(|rest| {
+                                            rest.iter()
+                                                .any(|n| n.role_kind == ThreadRoleKind::Assistant)
+                                        })
                                 });
                                 let show_unread = !pane.is_search_filtering()
                                     && item.as_ref().is_some_and(|item| {
@@ -6362,6 +6347,7 @@ impl Render for ThreadPane {
                                     pane.a2ui_layout_probe.clone(),
                                     pane.a2ui_click_probe.clone(),
                                     has_later_user_message,
+                                    is_latest_assistant,
                                     show_unread,
                                     pane.mention_candidates.clone(),
                                     pane.on_open_image_preview.clone(),
@@ -6388,6 +6374,7 @@ impl Render for ThreadPane {
                                 can_submit: can_submit_a2ui,
                                 can_toggle: can_toggle_a2ui,
                                 has_later_user_message,
+                                is_latest_assistant,
                                 layout_probe: a2ui_layout_probe,
                                 click_probe: a2ui_click_probe,
                             };
@@ -7446,8 +7433,15 @@ struct ThreadA2UiCtx {
     can_submit: bool,
     can_toggle: bool,
     has_later_user_message: bool,
+    is_latest_assistant: bool,
     layout_probe: Option<GenUiLayoutProbe>,
     click_probe: Option<GenUiClickProbe>,
+}
+
+impl ThreadA2UiCtx {
+    fn can_answer(&self) -> bool {
+        self.can_submit && self.is_latest_assistant && !self.has_later_user_message
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7717,7 +7711,7 @@ fn render_assistant_message(
         on_click_link: Some(on_click_link.clone()),
     };
 
-    let core_genui_blocks: &[desk_protocol::InlineGenUiBlock] = item
+    let core_genui_blocks: &[CoreInlineBlock] = item
         .genui_blocks
         .as_deref()
         .map(Vec::as_slice)
@@ -7789,15 +7783,11 @@ fn render_assistant_message(
                 content: code,
                 closed,
             } => {
-                let is_inline_fence = lang.as_deref().is_some_and(|l| {
-                    l.eq_ignore_ascii_case("a2ui") || l.eq_ignore_ascii_case("genui")
-                });
-                let fence_index = is_inline_fence.then(|| {
-                    a2ui_fence_seen += 1;
-                    a2ui_fence_seen - 1
-                });
+                let is_inline_fence = lang.as_deref().is_some_and(is_target_fence_info);
                 if is_inline_fence {
-                    let block_id = format!("{}:a2ui:{}", item.id, b_ix);
+                    let fence_index = a2ui_fence_seen;
+                    a2ui_fence_seen += 1;
+                    let block_id = inline_a2ui_block_id(&item.id, fence_index);
                     if is_streaming_item && !closed {
                         content = content.child(
                             div()
@@ -7868,6 +7858,7 @@ fn render_assistant_message(
                             block: a2ui_block,
                             choice_surface,
                         } = resolved;
+                        let a2ui_block = a2ui_block.as_ref();
                         let on_toggle = if a2ui_ctx.can_toggle {
                             let toggle_tx = a2ui_ctx.tx.clone();
                             let toggle_session_id = a2ui_ctx.session_id.clone();
@@ -7884,7 +7875,7 @@ fn render_assistant_message(
                         } else {
                             None
                         };
-                        let (on_submit_form, on_select_choice) = if a2ui_ctx.can_submit {
+                        let (on_submit_form, on_select_choice) = if a2ui_ctx.can_answer() {
                             let form_tx = a2ui_ctx.tx.clone();
                             let form_session_id = a2ui_ctx.session_id.clone();
                             let form_title = a2ui_block.title.clone();
@@ -7901,14 +7892,17 @@ fn render_assistant_message(
                                 });
                             let choice_tx = a2ui_ctx.tx.clone();
                             let choice_session_id = a2ui_ctx.session_id.clone();
-                            let block_for_choice = a2ui_block.clone();
+                            let choice_titles: Vec<(String, String)> = a2ui_block
+                                .options()
+                                .into_iter()
+                                .map(|opt| (opt.id, opt.title))
+                                .collect();
                             let on_select_choice: GenUiChoiceHandler =
                                 Arc::new(move |bid: String, option_id: String| {
-                                    let label = block_for_choice
-                                        .options()
-                                        .into_iter()
-                                        .find(|opt| opt.id == option_id)
-                                        .map(|opt| opt.title.trim().to_string())
+                                    let label = choice_titles
+                                        .iter()
+                                        .find(|(id, _)| *id == option_id)
+                                        .map(|(_, title)| title.trim().to_string())
                                         .filter(|t| !t.is_empty())
                                         .unwrap_or(option_id);
                                     let _ = choice_tx.try_send(A2UiThreadAction::SelectChoice {
@@ -7928,7 +7922,7 @@ fn render_assistant_message(
                         };
                         let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
                         ctx.scope_key = Some(&a2ui_ctx.scope_key);
-                        ctx.core_choice_surface = choice_surface.as_ref();
+                        ctx.core_choice_surface = choice_surface;
                         ctx.banner_override = Some(match a2ui_block.kind {
                             GenUiKind::Form => {
                                 "모델이 제안한 입력 카드 · 보내면 대화 메시지로 전송됩니다"
@@ -7939,7 +7933,7 @@ fn render_assistant_message(
                             _ => "모델이 제안한 선택 카드 · 누르면 대화 메시지로 전송됩니다",
                         });
                         ctx.toggle_overrides = a2ui_ctx.toggle_overrides.get(&block_id);
-                        if a2ui_ctx.can_submit {
+                        if a2ui_ctx.can_answer() {
                             let err_tx = a2ui_ctx.tx.clone();
                             let err_session_id = a2ui_ctx.session_id.clone();
                             ctx.on_form_validation_error =
@@ -7952,7 +7946,7 @@ fn render_assistant_message(
                         }
                         ctx.layout_probe = a2ui_ctx.layout_probe.clone();
                         ctx.click_probe = a2ui_ctx.click_probe.clone();
-                        content = content.child(render_genui_block(&a2ui_block, &ctx));
+                        content = content.child(render_genui_block(a2ui_block, &ctx));
                         continue;
                     }
                     if is_streaming_item {
@@ -9496,6 +9490,36 @@ fn thread_now_epoch_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::genui_view::parse_inline_a2ui_block;
+
+    #[test]
+    fn message_blocks_agree_with_shared_fence_fixture() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../design/fixtures/decision-cards/core-a2ui/02-fence-extraction.json");
+        let fixture: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("json");
+        for case in fixture["cases"].as_array().expect("cases") {
+            let id = case["id"].as_str().expect("id");
+            let blocks = parse_message_blocks(case["text"].as_str().expect("text"));
+            let found: Vec<String> = blocks
+                .into_iter()
+                .filter_map(|b| match b {
+                    MessageBlock::Code {
+                        lang: Some(lang),
+                        content,
+                        ..
+                    } if desk_protocol::is_target_fence_info(&lang) => Some(content),
+                    _ => None,
+                })
+                .collect();
+            let expected: Vec<&str> = case["expected"]["fences"]
+                .as_array()
+                .expect("fences")
+                .iter()
+                .map(|f| f["json"].as_str().expect("json"))
+                .collect();
+            assert_eq!(found, expected, "{id}");
+        }
+    }
 
     #[test]
     fn parses_fenced_code_blocks_and_prose_paragraphs() {

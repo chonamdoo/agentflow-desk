@@ -213,6 +213,7 @@ pub use inbox::{
 };
 pub use inline_genui::{
     CHOICE_SELECTED_POINTER, CHOICE_SUBMIT_ACTION, CoreChoiceSurface, InlineGenUiBlock,
+    TargetFence, extract_target_fences, is_fence_close, is_target_fence_info, parse_fence_open,
 };
 pub use liveness::{
     BotWorkloadScope, BrokenStreamKind, NON_CODING_MAX_RECOVERY_ATTEMPTS, PROBE_INTERVAL_MS,

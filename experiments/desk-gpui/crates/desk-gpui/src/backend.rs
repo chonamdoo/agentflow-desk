@@ -10099,6 +10099,17 @@ fn format_failed_hook_item(
     }
 }
 
+fn core_inline_blocks(
+    item_id: &str,
+    blocks: &[desk_protocol::InlineGenUiBlock],
+) -> Option<Arc<Vec<crate::genui_view::CoreInlineBlock>>> {
+    let resolved: Vec<_> = blocks
+        .iter()
+        .filter_map(|entry| crate::genui_view::CoreInlineBlock::resolve(item_id, entry))
+        .collect();
+    (!resolved.is_empty()).then(|| Arc::new(resolved))
+}
+
 fn item_to_view(
     rec: &desk_protocol::ItemRecord,
     turn: Option<&desk_protocol::Turn>,
@@ -10154,6 +10165,7 @@ fn item_to_view(
             } else {
                 thread_timestamp(&rec.created_at, None)
             };
+            let genui_blocks = core_inline_blocks(&id, &a.genui_blocks);
             Some(ThreadItemView {
                 id,
                 badge: "에이전트".to_string(),
@@ -10162,8 +10174,7 @@ fn item_to_view(
                 meta,
                 error_summary: None,
                 file_evidence,
-                genui_blocks: (!a.genui_blocks.is_empty())
-                    .then(|| Arc::new(a.genui_blocks.clone())),
+                genui_blocks,
             })
         }
         Item::Reasoning(r) => {

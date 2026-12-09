@@ -145,8 +145,8 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::genui_view::{
-    GenUiCallbacks, GenUiClickProbe, GenUiLayoutProbe, GenUiRenderContext, clear_form_draft_values,
-    get_form_draft_values, parse_inline_a2ui_block, render_genui_block,
+    CoreInlineBlock, GenUiCallbacks, GenUiClickProbe, GenUiLayoutProbe, GenUiRenderContext,
+    clear_form_draft_values, get_form_draft_values, parse_inline_a2ui_block, render_genui_block,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::thread_pane::{
@@ -304,6 +304,9 @@ fn build_fake_claude_script(root: &Path) -> String {
         "\n```\n\n",
         "```a2ui\n",
         r#"{"kind":"toggle_group","title":"실행 옵션","toggles":[{"id":"dry_run","label":"미리보기 실행","enabled":false},{"id":"verbose","label":"상세 로그","enabled":true}]}"#,
+        "\n```\n\n",
+        "```a2ui\n",
+        r#"{"kind":"choice_list","title":"배포 방식 선택","options":[{"id":"a","title":"점진 배포","impact":[{"text":"영향 범위가 작습니다"}]},{"id":"b","label":"일괄 배포"}]}"#,
         "\n```"
     );
     let result_json = serde_json::to_string(&json!({
@@ -549,6 +552,17 @@ fn read_call_log(root: &Path, call_index: usize) -> String {
     fs::read_to_string(&path).expect("read fake-claude call log")
 }
 
+fn core_blocks_for(
+    item_id: &str,
+    blocks: &[desk_protocol::InlineGenUiBlock],
+) -> Option<Arc<Vec<CoreInlineBlock>>> {
+    let resolved: Vec<_> = blocks
+        .iter()
+        .filter_map(|entry| CoreInlineBlock::resolve(item_id, entry))
+        .collect();
+    (!resolved.is_empty()).then(|| Arc::new(resolved))
+}
+
 fn snapshot_to_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
     let mut views = Vec::new();
     for (idx, rec) in snap.items.iter().enumerate() {
@@ -569,14 +583,14 @@ fn snapshot_to_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
                 genui_blocks: None,
             }),
             Item::AssistantMessage(msg) => views.push(ThreadItemView {
-                id,
+                id: id.clone(),
                 badge: "에이전트".to_string(),
                 role_kind: ThreadRoleKind::Assistant,
                 body: msg.text.clone(),
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
-                genui_blocks: None,
+                genui_blocks: core_blocks_for(&id, &msg.genui_blocks),
             }),
             _ => {}
         }
@@ -715,6 +729,25 @@ fn main() {
         let snap = wait_for_completed_turn(&client, &sid, 1).await;
         (url, guard, client, sid, snap)
     });
+
+    let stored_blocks: Vec<&desk_protocol::InlineGenUiBlock> = initial_snap
+        .items
+        .iter()
+        .filter_map(|rec| match &rec.item {
+            Item::AssistantMessage(msg) => Some(msg.genui_blocks.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let stored_choice = stored_blocks
+        .iter()
+        .find(|entry| entry.fence_index == 2)
+        .expect("server must store the decision fence as genuiBlocks[fenceIndex=2]");
+    assert_eq!(stored_choice.block["kind"], "choice_list");
+    assert!(
+        stored_choice.a2ui.is_some(),
+        "choice_list genuiBlocks entry must carry the core a2ui surface"
+    );
 
     let server_guard_exit = Arc::new(Mutex::new(Some(server_guard_1)));
     let tmp_guard_exit = Arc::new(Mutex::new(Some(tmp_guard)));
@@ -954,8 +987,31 @@ fn main() {
                 .expect("assistant message")
                 .id
                 .clone();
-            let form_block_id = format!("{asst_id}:a2ui:1");
-            let toggle_block_id = format!("{asst_id}:a2ui:2");
+            let form_block_id = format!("{asst_id}:a2ui:0");
+            let toggle_block_id = format!("{asst_id}:a2ui:1");
+            let choice_block_id = format!("{asst_id}:a2ui:2");
+            let choice_pick_key = format!("genui-choice-pick:{choice_block_id}:a");
+            let choice_confirm_key = format!("genui-choice-confirm:{choice_block_id}");
+            assert!(
+                initial_items
+                    .iter()
+                    .any(|it| it.genui_blocks.as_ref().is_some_and(|b| !b.is_empty())),
+                "server genuiBlocks must reach the thread item"
+            );
+            assert!(
+                a2ui_click_probe
+                    .lock()
+                    .expect("cp")
+                    .contains_key(&choice_pick_key),
+                "core choice surface must render a pickable option"
+            );
+            assert!(
+                !a2ui_click_probe
+                    .lock()
+                    .expect("cp")
+                    .contains_key(&choice_confirm_key),
+                "confirm must stay disabled before a selection"
+            );
             let repo_key = format!("genui-form-field:{form_block_id}:repo");
             let count_key = format!("genui-form-field:{form_block_id}:count");
             let submit_key = format!("genui-form-submit:{form_block_id}");

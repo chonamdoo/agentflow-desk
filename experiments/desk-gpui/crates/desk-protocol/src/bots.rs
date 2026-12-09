@@ -1294,12 +1294,6 @@ pub struct BotChatMessage {
     pub tool_output_blob_id: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub truncated: bool,
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "crate::inline_genui::deserialize_lenient_blocks"
-    )]
-    pub genui_blocks: Vec<crate::inline_genui::InlineGenUiBlock>,
 }
 
 #[derive(Debug, Default, Deserialize)]
