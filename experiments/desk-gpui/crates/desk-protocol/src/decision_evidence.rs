@@ -41,9 +41,20 @@ pub const MAX_TRIANGULATION_PROVIDER_ID_CHARS: usize = 64;
 pub const MAX_TRIANGULATION_OPTION_ID_CHARS: usize = 128;
 
 const ALLOWED_CLAIM_KEYS: [&str; 2] = ["text", "evidence"];
-const ALLOWED_EVIDENCE_KEYS: [&str; 11] = [
-    "kind", "path", "line", "lineEnd", "command", "output", "metric", "value", "url", "title",
+const ALLOWED_EVIDENCE_KEYS: [&str; 13] = [
+    "kind",
+    "path",
+    "line",
+    "lineEnd",
+    "command",
+    "output",
+    "metric",
+    "value",
+    "url",
+    "title",
     "note",
+    "messageId",
+    "quote",
 ];
 const ALLOWED_RECOMMENDATION_KEYS: [&str; 3] = ["optionId", "reason", "evidence"];
 const ALLOWED_UNVERIFIED_KEYS: [&str; 3] = ["text", "optionId", "field"];
@@ -88,6 +99,10 @@ pub struct EvidenceItem {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -941,6 +956,12 @@ fn validate_evidence_item_raw(raw: &Value, context: &str) -> Result<Option<Evide
     }
 }
 
+pub fn cleaned_conversation_quote(raw: &str) -> String {
+    strip_untrusted_control_and_bidi_chars(raw, false)
+        .trim()
+        .to_string()
+}
+
 pub fn is_valid_stored_evidence_item(item: &EvidenceItem) -> bool {
     let kind = item.kind.trim();
     if kind.is_empty() {
@@ -989,6 +1010,10 @@ pub fn is_valid_stored_evidence_item(item: &EvidenceItem) -> bool {
             .url
             .as_deref()
             .is_some_and(|u| validate_readonly_web_url(u).is_ok()),
+        "conversation_ref" => item
+            .quote
+            .as_deref()
+            .is_some_and(|q| !cleaned_conversation_quote(q).is_empty()),
         _ => true,
     }
 }
@@ -3287,5 +3312,75 @@ mod tests {
             "opt-a"
         );
         assert!(empty_opts_items["payload"].get("unverified").is_none());
+    }
+
+    const CONVERSATION_REF_CHIPS_JSON: &str = include_str!(
+        "../../../../../design/fixtures/decision-cards/conversation-ref/03-stored-evidence-chips.json"
+    );
+
+    #[test]
+    fn conversation_ref_stored_rule_matches_shared_fixture() {
+        let fx: serde_json::Value = serde_json::from_str(CONVERSATION_REF_CHIPS_JSON).unwrap();
+        let cases = fx["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let id = case["id"].as_str().unwrap();
+            let item: EvidenceItem = serde_json::from_value(case["evidence"].clone()).unwrap();
+            let expected = case["expected"]["valid"].as_bool().unwrap();
+            assert_eq!(is_valid_stored_evidence_item(&item), expected, "{id}");
+            let kept = filter_stored_claims_only(&[EvidenceClaim {
+                text: "주장".into(),
+                evidence: vec![item],
+            }]);
+            assert_eq!(kept.len(), usize::from(expected), "{id} claim filter");
+        }
+    }
+
+    #[test]
+    fn conversation_ref_agent_input_is_dropped_as_invalid_evidence() {
+        let mut block = json!({
+            "payload": {
+                "options": [{
+                    "id": "a",
+                    "title": "안 A",
+                    "impact": [{
+                        "text": "사용자 제약을 지킨다",
+                        "evidence": [{
+                            "kind": "conversation_ref",
+                            "messageId": "u2",
+                            "quote": "무중단으로 해 주세요"
+                        }]
+                    }]
+                }, { "id": "b", "title": "안 B" }]
+            }
+        });
+        normalize_genui_block_agent_input(&mut block);
+        let impact = block["payload"]["options"][0]
+            .get("impact")
+            .and_then(|v| v.as_array())
+            .map(Vec::len)
+            .unwrap_or(0);
+        assert_eq!(impact, 0, "{block}");
+        let unverified = block["payload"]["unverified"]
+            .as_array()
+            .expect("unverified");
+        assert_eq!(unverified.len(), 1, "{block}");
+        assert_eq!(unverified[0]["code"], "invalid_evidence");
+        assert_eq!(unverified[0]["text"], "사용자 제약을 지킨다");
+    }
+
+    #[test]
+    fn conversation_ref_stored_rule_uses_cleaned_quote() {
+        let stored = |quote: &str| {
+            is_valid_stored_evidence_item(&EvidenceItem {
+                kind: "conversation_ref".into(),
+                quote: Some(quote.into()),
+                ..Default::default()
+            })
+        };
+        for raw in ["\u{200B}", "\u{FEFF}", "\u{7}", "\u{202E}", " \t "] {
+            assert!(!stored(raw), "{raw:?}");
+        }
+        assert!(stored("a\u{202E}b"));
     }
 }

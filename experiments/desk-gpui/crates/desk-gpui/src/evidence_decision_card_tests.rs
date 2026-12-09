@@ -110,6 +110,7 @@ fn q3_legacy_vs_empty_object_unverified_and_forbidden_wording() {
 
     let mut copy: Vec<String> = [
         EVIDENCE_PROVENANCE_NOTICE_KO,
+        EVIDENCE_PROVENANCE_NOTICE_HOST_KO,
         ROOM_MISSING_EVIDENCE_NOTICE_KO,
         SECTION_IMPACT_KO,
         SECTION_PROS_KO,
@@ -121,6 +122,19 @@ fn q3_legacy_vs_empty_object_unverified_and_forbidden_wording() {
     .map(str::to_string)
     .collect();
     copy.push(format_unverified_overflow(5).expect("ov"));
+    let quote_chip = format_evidence_item(&EvidenceItem {
+        kind: "conversation_ref".into(),
+        quote: Some("무중단으로 해 주세요".into()),
+        ..Default::default()
+    })
+    .expect("quote chip");
+    copy.push(quote_chip.kind_label);
+    let quote_row = format_unverified_row(
+        &de(r#"{"text":"사용자 제약을 지킨다","origin":"host","code":"quote_not_found"}"#),
+        &labels,
+    )
+    .expect("quote row");
+    copy.push(quote_row.text);
     assert_eq!(format_unverified_overflow(0), None);
     let unv_items: Vec<UnverifiedItem> = de(r#"[
         {"text":"항목","optionId":"opt-1","field":"pros","origin":"host","code":"invalid_evidence"},
@@ -207,7 +221,16 @@ fn inline_a2ui_normalization_and_genui_choice_form_evidence_render() {
             render_unverified_section_with_heading(&ee, &el, pal, UNVERIFIED_HEADING_KO, 0)
                 .is_none()
         );
-        assert!(render_genui_evidence_header(&ee, false, &el, pal).is_none());
+        assert!(
+            render_genui_evidence_header(
+                &ee,
+                false,
+                EvidenceNotice::new(BlockProvenance::ClientParsed),
+                &el,
+                pal
+            )
+            .is_none()
+        );
     }
 }
 
@@ -699,4 +722,202 @@ fn room_card_context_keeps_grounding_skipped_count() {
     let ctx = RoomDecisionEvidenceContext::from_card(&card, &[]);
     assert_eq!(ctx.state, S::Present);
     assert_eq!(ctx.evidence.grounding_skipped, 3);
+}
+
+fn conversation_ref_fixture(name: &str) -> serde_json::Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../design/fixtures/decision-cards/conversation-ref")
+        .join(name);
+    serde_json::from_str(&std::fs::read_to_string(&path).expect("fixture")).expect("fixture json")
+}
+
+#[test]
+fn conversation_ref_chips_match_shared_fixtures() {
+    let verification = conversation_ref_fixture("01-quote-verification.json");
+    let mut checked = 0;
+    for case in verification["cases"].as_array().expect("cases") {
+        let Some(chips) = case["expected"]["chips"].as_array() else {
+            continue;
+        };
+        let stored: Vec<EvidenceItem> =
+            serde_json::from_value(case["expected"]["evidence"].clone()).expect("evidence");
+        assert_eq!(stored.len(), chips.len(), "{}", case["id"]);
+        for (item, chip) in stored.iter().zip(chips) {
+            let view = format_evidence_item(item).expect("chip");
+            assert_eq!(view.kind_label, "대화", "{}", case["id"]);
+            assert_eq!(view.primary_line, chip.as_str().expect("chip str"));
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 14, "fixture chip cases");
+
+    let stored = conversation_ref_fixture("03-stored-evidence-chips.json");
+    assert_eq!(stored["unverifiedCases"].as_array().unwrap().len(), 4);
+    for case in stored["cases"].as_array().expect("cases") {
+        let item: EvidenceItem = serde_json::from_value(case["evidence"].clone()).expect("item");
+        let expected = &case["expected"];
+        match format_evidence_item(&item) {
+            Some(view) => {
+                assert!(expected["valid"].as_bool().unwrap(), "{}", case["id"]);
+                assert_eq!(view.kind_label, expected["chip"]["label"].as_str().unwrap());
+                assert_eq!(
+                    view.primary_line,
+                    expected["chip"]["primary"].as_str().unwrap()
+                );
+                assert_eq!(
+                    view.note_line.as_deref(),
+                    expected["chip"]["secondary"].as_str(),
+                    "{}",
+                    case["id"]
+                );
+                assert!(view.title_line.is_none() && view.output_lines.is_empty());
+            }
+            None => assert!(!expected["valid"].as_bool().unwrap(), "{}", case["id"]),
+        }
+    }
+
+    let labels = HashMap::new();
+    for case in stored["unverifiedCases"].as_array().expect("cases") {
+        let item: UnverifiedItem = serde_json::from_value(case["item"].clone()).expect("item");
+        let row = format_unverified_row(&item, &labels).expect("row");
+        assert_eq!(row.text, case["expectedText"].as_str().unwrap());
+    }
+}
+
+#[test]
+fn conversation_ref_in_stored_block_renders_as_evidence_chip() {
+    let block: GenUiBlock = de(
+        r#"{"blockId":"blk-cr","kind":"choice_list","title":"안 선택","content":{"options":[{"id":"a","title":"안 A","impact":[
+            {"text":"사용자 제약을 지킨다","evidence":[{"kind":"conversation_ref","messageId":"u2","quote":"무중단으로 해 주세요"}]},
+            {"text":"삭제된 인용","evidence":[{"kind":"conversation_ref","quote":"[삭제된 인용]"}]},
+            {"text":"빈 인용","evidence":[{"kind":"conversation_ref","quote":"  "}]}
+        ]}]}}"#,
+    );
+    let impact = &block.options()[0].impact;
+    assert_eq!(impact.len(), 2);
+    let chips = format_claims(impact);
+    assert_eq!(chips[0].evidence[0].primary_line, "“무중단으로 해 주세요”");
+    assert_eq!(chips[1].evidence[0].primary_line, "“[삭제된 인용]”");
+    assert_eq!(
+        block.decision_evidence().unverified[0].code.as_deref(),
+        Some("invalid_evidence")
+    );
+}
+
+#[test]
+fn conversation_ref_in_client_parsed_block_is_unverified_not_evidence() {
+    let fence = r#"{"kind":"choice_list","title":"안 선택","options":[{"id":"a","title":"안 A","impact":[{"text":"사용자가 요구함","evidence":[{"kind":"conversation_ref","messageId":"u1","quote":"무중단으로 해 주세요"}]}]}]}"#;
+    let parsed = parse_inline_a2ui_block("blk-nh", fence).expect("parsed");
+    assert!(parsed.options()[0].impact.is_empty());
+    let unverified = parsed.decision_evidence().unverified;
+    assert_eq!(unverified.len(), 1);
+    assert_eq!(unverified[0].code.as_deref(), Some("invalid_evidence"));
+    let row = format_unverified_row(&unverified[0], &HashMap::new()).expect("row");
+    assert!(row.text.ends_with("(근거 형식 오류)"), "{}", row.text);
+}
+
+#[test]
+fn provenance_notice_depends_on_host_verification() {
+    assert_eq!(
+        evidence_provenance_notice_ko(BlockProvenance::HostStored),
+        "에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인"
+    );
+    assert_eq!(
+        evidence_provenance_notice_ko(BlockProvenance::ClientParsed),
+        "에이전트 제시 근거 · 호스트는 형식만 확인"
+    );
+}
+
+#[test]
+fn client_parsed_inline_blocks_are_not_host_verified() {
+    use crate::genui_view::resolve_inline_a2ui_block;
+
+    let toggle = r#"{"kind":"toggle_group","toggles":[{"id":"t","label":"T","enabled":true}]}"#;
+    let parsed = resolve_inline_a2ui_block("item:a2ui:0", toggle, &[], 0).expect("parsed");
+    assert_eq!(parsed.provenance, BlockProvenance::ClientParsed);
+    let callbacks = GenUiCallbacks::default();
+    let ctx = GenUiRenderContext::new("AgentFlow", &DARK_PALETTE, &callbacks);
+    assert_eq!(ctx.provenance, BlockProvenance::ClientParsed);
+}
+
+#[test]
+fn conversation_ref_quote_is_cleaned_before_validity_and_display() {
+    for raw in ["\u{200B}", "\u{FEFF}", "\u{7}", "\u{202E}", " \t "] {
+        let item = EvidenceItem {
+            kind: "conversation_ref".into(),
+            quote: Some(raw.into()),
+            ..Default::default()
+        };
+        assert!(format_evidence_item(&item).is_none(), "{raw:?}");
+        assert!(
+            !desk_protocol::decision_evidence::is_valid_stored_evidence_item(&item),
+            "{raw:?}"
+        );
+    }
+    let item = EvidenceItem {
+        kind: "conversation_ref".into(),
+        quote: Some("a\u{202E}b".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        format_evidence_item(&item).expect("chip").primary_line,
+        "“ab”"
+    );
+    assert!(desk_protocol::decision_evidence::is_valid_stored_evidence_item(&item));
+    let embedded = EvidenceItem {
+        kind: "conversation_ref".into(),
+        quote: Some("월\u{202e} 5만원\n이하\t유지".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        format_evidence_item(&embedded).expect("chip").primary_line,
+        "“월 5만원이하유지”"
+    );
+}
+
+#[test]
+fn vote_refs_use_display_labels_for_conversation_refs() {
+    let fx = conversation_ref_fixture("03-stored-evidence-chips.json");
+    let cases = fx["voteRefCases"].as_array().expect("voteRefCases");
+    assert!(!cases.is_empty());
+    for case in cases {
+        assert_eq!(
+            format_vote_ref(case["ref"].as_str().unwrap()),
+            case["display"].as_str().unwrap(),
+            "{}",
+            case["id"]
+        );
+    }
+    let dedup = fx["voteRefDedupCases"]
+        .as_array()
+        .expect("voteRefDedupCases");
+    assert!(!dedup.is_empty());
+    for case in dedup {
+        let refs: Vec<String> = serde_json::from_value(case["refs"].clone()).unwrap();
+        let want: Vec<String> = serde_json::from_value(case["display"].clone()).unwrap();
+        assert_eq!(dedup_vote_refs(&refs, 16), want, "{}", case["id"]);
+    }
+}
+
+#[test]
+fn split_votes_with_different_conversation_refs_are_not_flagged_as_differing() {
+    let labels = HashMap::from([
+        ("a".to_string(), "안 A".to_string()),
+        ("b".to_string(), "안 B".to_string()),
+    ]);
+    let ev: CardEvidence = de(
+        r#"{"recommendation":{"optionId":"a","reason":"r","evidence":[{"kind":"file_line","path":"src/a.rs","line":1}]},"triangulation":{"mode":"manual","independence":"same_provider","outcome":"split","votes":[{"source":"proposer","optionId":"a","reason":"x","evidenceRefs":["conv:verified:m1","file:src/a.rs:1"]},{"source":"provider:codex","optionId":"b","reason":"y","evidenceRefs":["conv:verified:m2","file:src/b.rs:2"]}]}}"#,
+    );
+    let view = build_triangulation_view(&ev, &labels).expect("view");
+    let flagged: Vec<(&str, bool)> = view
+        .votes
+        .iter()
+        .flat_map(|v| v.evidence_refs.iter().map(|r| (r.text.as_str(), r.is_diff)))
+        .collect();
+    assert!(flagged.contains(&("대화 인용", false)), "{flagged:?}");
+    assert!(flagged.contains(&("file:src/a.rs:1", true)), "{flagged:?}");
+    assert!(
+        !flagged.iter().any(|(t, _)| t.starts_with("conv:")),
+        "{flagged:?}"
+    );
 }

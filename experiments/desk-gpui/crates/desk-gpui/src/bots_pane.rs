@@ -52,6 +52,7 @@ use crate::composer::{
     render_attachment_chips, visual_vertical_move_utf8,
 };
 use crate::connections_pane::connector_kind_label;
+use crate::evidence_decision_card::BlockProvenance;
 use crate::features::qa::state::{
     OverallQaVerdict, QaSessionCapability, attempt_reason_code, blocked_reason_info,
     can_approve_qa_request, can_discard_qa, compute_qa_overall_verdict,
@@ -10411,6 +10412,7 @@ impl BotsPane {
             genui_ctx.scope_key = Some(&bot.bot_id);
             genui_ctx.on_submit_typed = on_submit_typed;
             genui_ctx.accent_hex = accent_hex;
+            genui_ctx.provenance = BlockProvenance::HostStored;
 
             for block in &visible_genui {
                 let block_el = render_genui_block(block, &genui_ctx);

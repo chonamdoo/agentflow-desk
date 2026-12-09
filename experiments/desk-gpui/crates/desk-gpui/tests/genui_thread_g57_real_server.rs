@@ -1348,6 +1348,31 @@ fn main() {
                     heading_bounds.size.width > px(0.0) && heading_bounds.size.height > px(0.0),
                     "[미확인] heading must have a rendered size: {heading_bounds:?}"
                 );
+                let host_notice_key = evidence_decision_card::evidence_notice_probe_key(
+                    &block_id,
+                    evidence_decision_card::BlockProvenance::HostStored,
+                );
+                let old_notice_key = evidence_decision_card::evidence_notice_probe_key(
+                    &block_id,
+                    evidence_decision_card::BlockProvenance::ClientParsed,
+                );
+                {
+                    let probe = a2ui_probe.lock().expect("lp");
+                    let notice_bounds = probe.get(&host_notice_key).unwrap_or_else(|| {
+                        panic!(
+                            "host provenance notice must be laid out: {host_notice_key} in {:?}",
+                            probe.keys().collect::<Vec<_>>()
+                        )
+                    });
+                    assert!(
+                        notice_bounds.size.width > px(0.0) && notice_bounds.size.height > px(0.0),
+                        "host provenance notice must have a rendered size: {notice_bounds:?}"
+                    );
+                    assert!(
+                        !probe.contains_key(&old_notice_key),
+                        "host-stored block must not render the client-parsed notice"
+                    );
+                }
                 let pick_key = format!("genui-choice-pick:{block_id}:{pick_id}");
                 let confirm_key = format!("genui-choice-confirm:{block_id}");
                 assert!(
