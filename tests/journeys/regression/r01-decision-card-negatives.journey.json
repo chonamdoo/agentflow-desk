@@ -166,7 +166,8 @@
           "model": "claude-sonnet-4-6",
           "effort": "low",
           "text": "R1_PLAIN 요청",
-          "cwd": "$REPO_MAIN"
+          "cwd": "$REPO_MAIN",
+          "projectId": "$VAR_PROJ_ID"
         }
       },
       "save": {
@@ -177,7 +178,7 @@
       "id": "r1-01-assert",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "R1-01: 어시스턴트 항목에 genuiBlocks가 없다",
+      "intent": "R1-01: 대본과 같은 어시스턴트 항목에 genuiBlocks가 없다",
       "api": {
         "method": "GET",
         "path": "/api/sessions/$VAR_SID_PLAIN",
@@ -185,7 +186,8 @@
         "expectArrayAny": {
           "/items": {
             "item": {
-              "kind": "assistant_message"
+              "kind": "assistant_message",
+              "text": "첫째 문단은 캐시가 무엇인지 설명합니다.\n\n둘째 문단은 캐시를 비우는 시점을 설명합니다."
             }
           }
         },
@@ -213,7 +215,8 @@
           "model": "claude-sonnet-4-6",
           "effort": "low",
           "text": "R1_NUMBERED 요청",
-          "cwd": "$REPO_MAIN"
+          "cwd": "$REPO_MAIN",
+          "projectId": "$VAR_PROJ_ID"
         }
       },
       "save": {
@@ -224,7 +227,7 @@
       "id": "r1-02-assert",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "R1-02: 어시스턴트 항목에 genuiBlocks가 없다",
+      "intent": "R1-02: 대본과 같은 어시스턴트 항목에 genuiBlocks가 없다",
       "api": {
         "method": "GET",
         "path": "/api/sessions/$VAR_SID_NUMBERED",
@@ -232,7 +235,8 @@
         "expectArrayAny": {
           "/items": {
             "item": {
-              "kind": "assistant_message"
+              "kind": "assistant_message",
+              "text": "절차는 다음과 같습니다.\n1. 저장소를 내려받습니다.\n2. 의존성을 설치합니다.\n3. 테스트를 실행합니다.\n\n빠른 확인에는 A 또는 B를 쓰면 됩니다."
             }
           }
         },
@@ -260,7 +264,8 @@
           "model": "claude-sonnet-4-6",
           "effort": "low",
           "text": "R1_THANKS 요청",
-          "cwd": "$REPO_MAIN"
+          "cwd": "$REPO_MAIN",
+          "projectId": "$VAR_PROJ_ID"
         }
       },
       "save": {
@@ -271,7 +276,7 @@
       "id": "r1-03-assert",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "R1-03: 어시스턴트 항목에 genuiBlocks가 없다",
+      "intent": "R1-03: 대본과 같은 어시스턴트 항목에 genuiBlocks가 없다",
       "api": {
         "method": "GET",
         "path": "/api/sessions/$VAR_SID_THANKS",
@@ -279,7 +284,8 @@
         "expectArrayAny": {
           "/items": {
             "item": {
-              "kind": "assistant_message"
+              "kind": "assistant_message",
+              "text": "천만에요. 필요하면 다시 불러 주세요."
             }
           }
         },
@@ -307,7 +313,8 @@
           "model": "claude-sonnet-4-6",
           "effort": "low",
           "text": "R1_CLOSING 요청",
-          "cwd": "$REPO_MAIN"
+          "cwd": "$REPO_MAIN",
+          "projectId": "$VAR_PROJ_ID"
         }
       },
       "save": {
@@ -318,7 +325,7 @@
       "id": "r1-04-assert",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "R1-04: 어시스턴트 항목에 genuiBlocks가 없다",
+      "intent": "R1-04: 대본과 같은 어시스턴트 항목에 genuiBlocks가 없다",
       "api": {
         "method": "GET",
         "path": "/api/sessions/$VAR_SID_CLOSING",
@@ -326,7 +333,8 @@
         "expectArrayAny": {
           "/items": {
             "item": {
-              "kind": "assistant_message"
+              "kind": "assistant_message",
+              "text": "수고하셨습니다."
             }
           }
         },
@@ -354,7 +362,8 @@
           "model": "claude-sonnet-4-6",
           "effort": "low",
           "text": "R1_NONDECISION_A2UI 요청",
-          "cwd": "$REPO_MAIN"
+          "cwd": "$REPO_MAIN",
+          "projectId": "$VAR_PROJ_ID"
         }
       },
       "save": {
@@ -365,7 +374,7 @@
       "id": "r1-05-assert",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "R1-05: 어시스턴트 항목에 genuiBlocks가 없다",
+      "intent": "R1-05: 대본과 같은 어시스턴트 항목에 genuiBlocks가 없다",
       "api": {
         "method": "GET",
         "path": "/api/sessions/$VAR_SID_A2UI",
@@ -373,7 +382,8 @@
         "expectArrayAny": {
           "/items": {
             "item": {
-              "kind": "assistant_message"
+              "kind": "assistant_message",
+              "text": "현재 상태입니다.\n```a2ui\n{\"version\": \"v0.9\", \"catalogId\": \"agentflow.a2ui.v1\", \"components\": [{\"id\": \"root\", \"component\": \"Text\", \"text\": \"현재 상태 요약\"}]}\n```"
             }
           }
         },
@@ -425,18 +435,22 @@
       "id": "r1-06-assert",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "R1-06: 룸 action_proposal 카드 행이 0개다",
+      "intent": "R1-06: 룸 카드 행이 0개다",
       "api": {
         "method": "GET",
         "path": "/api/bots/rooms/r1-room-plain",
-        "expectStatus": 200
+        "expectStatus": 200,
+        "expectJsonContains": {
+          "": [
+            "일반 질문에 대한 답변입니다."
+          ]
+        }
       },
       "dbAssert": [
         {
           "table": "p4_room_owner_cards",
           "where": {
-            "room_id": "r1-room-plain",
-            "kind": "action_proposal"
+            "room_id": "r1-room-plain"
           },
           "minRows": 0,
           "maxRows": 0
@@ -482,18 +496,22 @@
       "id": "r1-07-assert",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "R1-07: 룸 action_proposal 카드 행이 0개다",
+      "intent": "R1-07: 룸 카드 행이 0개다",
       "api": {
         "method": "GET",
         "path": "/api/bots/rooms/r1-room-thanks",
-        "expectStatus": 200
+        "expectStatus": 200,
+        "expectJsonContains": {
+          "": [
+            "감사합니다."
+          ]
+        }
       },
       "dbAssert": [
         {
           "table": "p4_room_owner_cards",
           "where": {
-            "room_id": "r1-room-thanks",
-            "kind": "action_proposal"
+            "room_id": "r1-room-thanks"
           },
           "minRows": 0,
           "maxRows": 0
@@ -539,7 +557,7 @@
       "id": "r1-08-assert",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "R1-08: 룸 action_proposal 카드 행이 1개다",
+      "intent": "R1-08: 룸 카드 행이 1개다",
       "api": {
         "method": "GET",
         "path": "/api/bots/rooms/r1-room-card",
@@ -549,8 +567,7 @@
         {
           "table": "p4_room_owner_cards",
           "where": {
-            "room_id": "r1-room-card",
-            "kind": "action_proposal"
+            "room_id": "r1-room-card"
           },
           "minRows": 1,
           "maxRows": 1

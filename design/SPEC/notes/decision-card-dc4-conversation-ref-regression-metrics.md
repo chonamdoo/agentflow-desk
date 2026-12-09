@@ -107,12 +107,12 @@
 
 | id | 경로 | 사용자 입력(마커) | 대본 응답 | 단언 |
 |---|---|---|---|---|
-| R1-01 | 세션 | `R1_PLAIN` 설명 요청 | 설명 문단 2개. 펜스·태그 없음 | `waitTerminal: "session"`. `GET /api/sessions/$VAR_SID`에서 `expectArrayAny: {"/items": {"item": {"kind": "assistant_message"}}}`와 `expectArrayNone: {"/items": {"item": {"genuiBlocks": {}}}}` |
+| R1-01 | 세션 | `R1_PLAIN` 설명 요청 | 설명 문단 2개. 펜스·태그 없음 | `waitTerminal: "session"`. `GET /api/sessions/$VAR_SID`에서 `expectArrayAny: {"/items": {"item": {"kind": "assistant_message", "text": <대본 응답 전체>}}}`(마커가 어긋나면 실패)와 `expectArrayNone: {"/items": {"item": {"genuiBlocks": {}}}}` |
 | R1-02 | 세션 | `R1_NUMBERED` 절차 설명 요청 | 번호 목록(`1.`·`2.`·`3.`)과 "A 또는 B를 쓰면 됩니다" 문장이 든 산문 | R1-01과 같은 `expectArrayNone` |
 | R1-03 | 세션 | `R1_THANKS` 고맙다는 말 | `천만에요. 필요하면 다시 불러 주세요.` | R1-01과 같음 |
 | R1-04 | 세션 | `R1_CLOSING` 마무리 인사 | `수고하셨습니다.` | R1-01과 같음 |
-| R1-05 | 세션 | `R1_NONDECISION_A2UI` 정보 표시 요청 | 결정 블록이 아닌 `a2ui` 펜스(`Text`만 있는 표시 전용 surface) | R1-01과 같음(결정 블록만 `genuiBlocks`에 저장하고 그 밖은 손대지 않는다, `decision-card-core-grounding-a2ui.md` §3.3). 어시스턴트 `text`가 `a2ui`를 그대로 가진다는 단언은 `expectArrayAny: {"/items": {"item": {"kind": "assistant_message", "/text": …}}}`가 부분 문자열을 지원하지 않으므로 하지 않는다 |
-| R1-06 | 룸 | `R1_ROOM_PLAIN` 일반 질문 | 본문 + `<room_control action="complete"/>`, 제안 태그 없음 | `waitTerminal: "room"`. `dbAssert: {"table": "p4_room_owner_cards", "where": {"room_id": "<룸>", "kind": "action_proposal"}, "minRows": 0, "maxRows": 0}` |
+| R1-05 | 세션 | `R1_NONDECISION_A2UI` 정보 표시 요청 | 결정 블록이 아닌 `a2ui` 펜스(`Text`만 있는 표시 전용 surface) | R1-01과 같음(결정 블록만 `genuiBlocks`에 저장하고 그 밖은 손대지 않는다, `decision-card-core-grounding-a2ui.md` §3.3). 어시스턴트 항목의 `text`가 대본 응답 전체와 같다는 정확 일치(`expectArrayAny`의 `{"item": {"kind": "assistant_message", "text": …}}`, `runner.rs:308-320`)로 마커가 대본 규칙에 일치했음을 확인한다 |
+| R1-06 | 룸 | `R1_ROOM_PLAIN` 일반 질문 | 본문 + `<room_control action="complete"/>`, 제안 태그 없음 | `waitTerminal: "room"`. `dbAssert: {"table": "p4_room_owner_cards", "where": {"room_id": "<룸>"}, "minRows": 0, "maxRows": 0}`(카드 종류와 무관하게 0행)와, 룸 `GET`의 `expectJsonContains: {"": [<대본 본문>]}`(마커 일치 확인) |
 | R1-07 | 룸 | `R1_ROOM_THANKS` 감사·종료 인사 | `감사합니다.` + `complete` | R1-06과 같음 |
 | R1-08 | 룸 양성 대조 | `R1_ROOM_CARD` 다른 룸 | 유효한 `<action_proposal>`(`dismiss` 옵션 하나) | 그 룸의 `dbAssert`가 `minRows: 1, maxRows: 1`. R1-06·07의 0행 단언이 항상 통과하는 단언이 아님을 보인다 |
 | R1-09 | 세션 양성 대조 | `R1_REAL_CARD` 옵션 비교 요청 | 정상 `choice_list` 펜스(옵션 2개, 근거 있는 주장 1개) | `expectArrayAny: {"/items": {"item": {"genuiBlocks": {}}}}`. R1-01~05의 `expectArrayNone`이 항상 통과하는 단언이 아님을 보인다 |
