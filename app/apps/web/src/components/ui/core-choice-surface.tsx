@@ -11,12 +11,14 @@ import {
   type CardEvidence,
   claimsEvidenceOf,
   DecisionCardHeader,
+  DecisionGroundingSkipped,
   DecisionRecommendationBadge,
   DecisionUnverifiedSection,
   EMPTY_OPTION_CLAIMS,
   type EvidenceItem,
   EvidenceList,
   findGenUiDecisionContainer,
+  groundingSkippedOf,
   type OptionClaims,
   resolveGenUiChoiceDecision,
 } from "@/components/ui/decision-card";
@@ -88,13 +90,12 @@ function readDecision(block: Rec): Decision {
     claimsById.set(id, resolved.claimsByItemIndex[index] ?? EMPTY_OPTION_CLAIMS);
     labelsById.set(id, optionDisplayName(option));
   });
-  const skipped = container?.groundingSkipped;
   return {
     container,
     evidence: resolved.evidence,
     claimsById,
     labelsById,
-    skipped: typeof skipped === "number" && Number.isInteger(skipped) && skipped > 0 ? skipped : 0,
+    skipped: groundingSkippedOf(container),
   };
 }
 
@@ -120,17 +121,19 @@ function viewFromBlock(block: Rec, decision: Decision, selected: string): Choice
     : [];
   return {
     title: text(block.title) || text(decision.container?.title),
-    options: options.map((option) => {
-      const id = text(option.id);
-      const claims = decision.claimsById.get(id) ?? EMPTY_OPTION_CLAIMS;
-      return {
-        id,
-        title: optionDisplayName(option),
-        subtitle: optionSubtitle(option),
-        lines: claimLines(claims),
-        chips: claimsEvidenceOf(claims),
-      };
-    }),
+    options: options
+      .filter((option) => text(option.id) !== "")
+      .map((option) => {
+        const id = text(option.id);
+        const claims = decision.claimsById.get(id) ?? EMPTY_OPTION_CLAIMS;
+        return {
+          id,
+          title: optionDisplayName(option),
+          subtitle: optionSubtitle(option),
+          lines: claimLines(claims),
+          chips: claimsEvidenceOf(claims),
+        };
+      }),
     heading: decision.evidence.unverified.length > 0 ? "[미확인]" : "",
     recommendation: "",
     unverifiedFallback: "",
@@ -233,7 +236,7 @@ export function CoreChoiceSurface({
           showProvenance={decision.container !== null}
         />
         {view.options.map((option) => {
-          const active = option.id === selected;
+          const active = selected !== "" && option.id === selected;
           const recommended = evidence.recommendation?.optionId === option.id;
           return (
             <div
@@ -301,11 +304,7 @@ export function CoreChoiceSurface({
               )}
             </div>
           ))}
-        {decision.skipped > 0 && (
-          <p data-slot="decision-grounding-skipped" className="m-0 t-3xs text-fg3">
-            검사 생략 {decision.skipped}건
-          </p>
-        )}
+        <DecisionGroundingSkipped count={decision.skipped} />
         {view.options.length > 0 && (
           <div className="flex min-w-0 flex-wrap items-center gap-2 pt-1">
             <Button

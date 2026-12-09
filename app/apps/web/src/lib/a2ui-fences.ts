@@ -43,9 +43,12 @@ function isTargetInfo(info: string): boolean {
 }
 
 function splitTextLines(text: string): string[] {
-  const lines = text.split(/\r?\n/);
-  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-  return lines;
+  const lines = text.split("\n");
+  const last = lines.length - 1;
+  if (lines[last] === "") lines.pop();
+  return lines.map((line, index) =>
+    index < last && line.endsWith("\r") ? line.slice(0, -1) : line,
+  );
 }
 
 function scanA2UiFences(lines: readonly string[]): A2UiFence[] {
