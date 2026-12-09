@@ -129,7 +129,7 @@
 | R2-04 | 세션 | `file_line` `path: "../outside.rs"` | `C/unverified/0/code` = `invalid_evidence`: `validate_file_line_path`가 `..` 세그먼트를 순수 정규화 단계에서 거른다(`decision_evidence.rs:480-503`). 실재 검증의 `path_escape` → `file_not_found` 변환은 `dc3` T1의 심볼릭 링크 시험이 맡는다 |
 | R2-05 | 룸 태그 | `<action_proposal>` 옵션에 `src/missing.rs` | `GET /api/bots/rooms/<룸>`의 `/ownerCards/0/evidenceJson`에 `file_not_found` 포함(`expectJsonContains`, `j07`의 `/ownerCards/0/evidenceJson` 선례) |
 | R2-06 | 1:1 봇 GenUI | `POST /api/bots/<봇>/genui` 본문의 `file_line` `src/missing.rs` | 응답 `expectJson: {"/content/unverified/0/code": "file_not_found"}`(`j07`의 `j7-dc1-genui-hostile-and-4kinds` 형태) |
-| R2-07 | 룸 MCP | 가짜 대본의 `mcpCalls`에 `propose_next_actions` 호출, `src/missing.rs` 근거(`schema.rs`의 `FakeMcpCall`, `fake_cli.rs:39-43`) | R2-05와 같은 `evidenceJson` 단언. 룸 MCP 경로(`agy_routing.rs:1747-1756`)가 태그 경로와 같은 코드를 냄 |
+| R2-07 | 룸 MCP | 가짜 대본의 `mcpCalls`에 `propose_next_actions` 호출, `src/missing.rs` 근거(`schema.rs`의 `FakeMcpCall`, `fake_cli.rs:39-43`) | R2-05와 같은 `evidenceJson` 단언. 룸 MCP 경로(`agy_routing.rs:1747-1756`)가 태그 경로와 같은 코드를 냄 | 이 여정에는 넣지 않는다: 룸 MCP 경로는 agy 전용이고 `AFDESK_AGY_PM_SANDBOX`가 필요한데 러너의 정제된 서버 환경이 이를 전달하지 못한다(`sandbox.rs:33`, `:158`). 같은 단언을 서버 시험 `agy_routing::tests::mcp_propose_next_actions_grounds_file_line_evidence_against_the_room_workspace`가 맡는다.
 
 세 경로가 같은 입력에 같은 `code`를 내는 것(`dc3` T3)은 R2-02·R2-05·R2-06·R2-07이 같은 `file_not_found`를 단언하는 것으로 본다.
 
@@ -150,7 +150,7 @@
 | R3-09 비밀 인용 | 첫 턴에 `헤더는 Bearer test_only_credential 로 보내요`를 넣고 그 문자열을 `quote`에 포함(`sk-ant-…` 형태 리터럴은 커밋하지 않는다: 푸시 보호가 걸릴 수 있다, `01-quote-verification.json`의 `quote_with_secret`과 같은 값) | `unverified[0].code = invalid_evidence`, `expectJsonNotContains`를 어시스턴트 항목의 `genuiBlocks` 포인터에 건다(`["Bearer test_only_credential"]`). 응답 전체에는 걸지 않는다 |
 | R3-10 파생 브리프 제외 | `POST /api/sessions/:id/handoff`(`derived_sessions.rs:1939`)로 만든 파생 세션의 첫 사용자 항목 문장을 인용. 가짜 프로바이더가 파생 세션 생성을 지원하는지는 구현 시 `r03` 작성자가 먼저 실행해 확인한다 `[미확인]` | `quote_not_found`. 같은 항목에 `input.origin`이 없음을 `expectJsonAbsent`로 확인 |
 | R3-11 룸 태그 | 룸 `POST …/messages`로 사용자 메시지 `R3_ROOM_GOAL …`을 보낸 뒤 다음 메시지로 `<action_proposal>`의 옵션 주장에 `quote`만 담은 인용 | 옵션 주장의 근거는 카드 행의 `optionsJson`에 저장되므로 `/ownerCards/0/optionsJson`에 `conversation_ref`와 채워진 `messageId`가 든다(`evidenceJson`은 카드 단위 추천·`unverified`만 가진다, `rooms.rs:756-757`). 사용자 메시지 id는 `POST` 응답의 `/message/messageId`(`rooms.rs:3413`)로 `save`한다. 위조 인용의 `quote_not_found`는 `/ownerCards/0/evidenceJson`에서 단언한다 |
-| R3-12 룸 MCP | 같은 룸에서 대본의 `mcpCalls`로 `propose_next_actions`에 인용을 실음 | R3-11과 같은 위치(`optionsJson` 정상, `evidenceJson` 위조)에서 단언. 룸 MCP 경로가 대화 대조를 건너뛰지 않음(§4.4 `grounded` 순서) |
+| R3-12 룸 MCP | 같은 룸에서 대본의 `mcpCalls`로 `propose_next_actions`에 인용을 실음 | R3-11과 같은 위치(`optionsJson` 정상, `evidenceJson` 위조)에서 단언. 룸 MCP 경로가 대화 대조를 건너뛰지 않음(§4.4 `grounded` 순서) | `r03` 여정에는 넣지 않는다(R2-07과 같은 이유): `dc4-reg-ref`는 같은 위치의 단언을 `RoutingMcpServer`를 직접 띄우는 서버 시험(`agy_routing.rs` 시험 모듈)으로 쓴다.
 | R3-13 룸 게스트 제외 | `POST …/messages` 본문에 `originClass: "guest"`(`rooms.rs:3069-3100`)로 심은 메시지의 문장을 인용 | `quote_not_found` |
 | R3-14 1:1 봇 | 봇 대화 첫 턴 후 `POST /api/bots/<봇>/genui` 본문에 `conversationId`와 `conversation_ref`(`quote`) | 응답 `/content/options/0/pros/0/evidence/0/messageId`가 채워짐. `conversationId`를 생략한 같은 본문은 `quote_not_found`(§4.4) |
 
