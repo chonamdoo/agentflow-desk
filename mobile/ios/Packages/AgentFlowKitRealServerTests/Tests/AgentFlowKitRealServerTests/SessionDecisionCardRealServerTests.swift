@@ -192,6 +192,7 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
             XCTAssertEqual(kept.text, "README 첫 줄")
             XCTAssertEqual(kept.evidence.first?.formattedPrimaryText, "README.md:1")
             XCTAssertTrue(optionA.claims.pros.isEmpty)
+            XCTAssertEqual(DecisionCardPresentation(block: block).evidenceNotice, "에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인")
 
             let store = AppStores.makeProjectSessionStore(projectRepo: repo)
             store.send(.open(sessionId: sessionId, projectName: "dc3-project", cachedSession: nil))
