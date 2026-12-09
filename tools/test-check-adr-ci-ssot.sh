@@ -642,4 +642,4 @@ assert_fails "neg_stage_11_g3" "$MUT_BOX" "11_g3" "11" "" "[stage 11/11]" --base
 assert_fails "neg_stage_11_g5" "$MUT_BOX" "11_g5" "11" "" "[stage 11/11]" --base main
 assert_fails "neg_stage_11_e2e" "$MUT_BOX" "11_e2e" "11" "" "[stage 11/11]" --base main
 
-echo "check-adr-ci-ssot-test PASS: parity=11/11 positive=ok negative_controls=${NEG_COUNT}/49"
+echo "check-adr-ci-ssot-test PASS: parity=11/11 positive=ok negative_controls=${NEG_COUNT}/50"

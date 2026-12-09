@@ -278,6 +278,8 @@ pub struct ProviderCli {
     pub binary: PathBuf,
     pub path: String,
     pub cwd: PathBuf,
+    pub(crate) sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext,
+    pub(crate) clear_inherited_env: bool,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) test_exec_env: Option<TestProviderExecEnv>,
 }
@@ -333,10 +335,20 @@ impl ProviderCli {
         let path = isolated_bin_dir_from_env()
             .map(|d| d.display().to_string())
             .unwrap_or_else(|| build_enriched_path(Some(&home_dir), env_path.as_deref()));
+        let mut sandbox_host = state.sandbox_host();
+        if sandbox_host.data_dir.is_none() {
+            sandbox_host.data_dir = Some(data_dir.to_path_buf());
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        let clear_inherited_env = test_exec_env.is_some() || isolated_bin_dir_from_env().is_some();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let clear_inherited_env = isolated_bin_dir_from_env().is_some();
         Ok(Self {
             binary,
             path,
             cwd: if cwd.is_dir() { cwd } else { data_dir }.to_path_buf(),
+            sandbox_host,
+            clear_inherited_env,
             #[cfg(any(test, feature = "test-support"))]
             test_exec_env,
         })
@@ -533,6 +545,8 @@ where
                     evidence_sink,
                     cancel_rx: handles.cancel_rx,
                     tool_approval,
+                    sandbox_host: Some(&cli.sandbox_host),
+                    clear_inherited_env: cli.clear_inherited_env,
                 },
                 on_progress,
             )
@@ -3145,6 +3159,8 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
             binary: bin,
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
@@ -3376,6 +3392,8 @@ done
             binary: bin,
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
@@ -3689,6 +3707,8 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             binary: script,
             path: "/bin:/usr/bin".to_string(),
             cwd: dir.clone(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: true,
             test_exec_env: Some(TestProviderExecEnv {
                 bin_dir: dir.clone(),
                 home_dir: dir.clone(),

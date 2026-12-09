@@ -1927,6 +1927,8 @@ mod tests {
             binary: bin,
             path: "/usr/bin:/bin".to_string(),
             cwd: root.clone(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
             test_exec_env: None,
         };
         let env_spec = AccountRuntimeEnv::default();

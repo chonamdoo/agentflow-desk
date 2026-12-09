@@ -5281,6 +5281,8 @@ mod file_stream_tests {
             binary: "/bin/sh".into(),
             path: "/bin".into(),
             cwd: std::env::temp_dir(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
             test_exec_env: None,
         };
         for (record, exit, expected) in [
@@ -10077,6 +10079,8 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             binary: script,
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -10166,6 +10170,8 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             binary: script,
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -10302,6 +10308,8 @@ done
             binary: script,
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
             test_exec_env: None,
         };
         let mut account_env = crate::providers::AccountRuntimeEnv::default();
@@ -10428,6 +10436,8 @@ done
             binary: script,
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -11345,6 +11355,8 @@ exit 0\n",
             binary: leader_exit_script,
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
             test_exec_env: None,
         };
         let empty_instructions = crate::providers::TurnInstructions::empty();
@@ -14520,6 +14532,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             binary: std::path::PathBuf::from("claude"),
             path: "/usr/bin:/bin".to_string(),
             cwd: dir.clone(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
             test_exec_env: None,
         };
         let trace = InvocationTrace::root();
@@ -15259,6 +15273,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             binary: cli,
             path: "/usr/bin:/bin".to_string(),
             cwd: dir.clone(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
             test_exec_env: None,
         };
         let trace = InvocationTrace::root();

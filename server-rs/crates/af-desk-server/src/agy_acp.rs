@@ -150,6 +150,9 @@ pub(crate) struct AcpTurnRequest<'a> {
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
     pub(crate) cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
+    pub(crate) sandbox_host:
+        Option<&'a crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext>,
+    pub(crate) clear_inherited_env: bool,
 }
 
 #[derive(Debug)]
@@ -3630,417 +3633,6 @@ async fn wait_cancel(cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>) {
     }
 }
 
-struct AgyPmSandboxSession {
-    _profile_guard: crate::providers::agy_sandbox_profile::SandboxProfileGuard,
-    _leader_tmp_guard: Option<crate::providers::agy_sandbox_profile::SandboxLeaderTmpGuard>,
-}
-
-const HOME_SENSITIVE_CREDENTIAL_SUBPATHS: [&str; 10] = [
-    ".ssh",
-    ".aws",
-    ".gnupg",
-    ".config/gh",
-    ".kube",
-    ".docker",
-    ".netrc",
-    ".npmrc",
-    ".pypirc",
-    ".git-credentials",
-];
-
-const DESK_RESERVED_WORKSPACE_DENY_PREFIXES: [&str; 5] = [
-    "profiles",
-    "live-browser-profiles",
-    "backups",
-    "tmp",
-    "vault",
-];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DefaultAgyReadPolicy {
-    pub denied_read_paths: Vec<PathBuf>,
-    pub allowed_read_subpaths: Vec<PathBuf>,
-}
-
-fn push_unique_resolved_denied_path(out: &mut Vec<PathBuf>, candidate: &Path) {
-    if let Some(resolved) =
-        crate::providers::agy_sandbox_profile::resolve_default_denied_read_path(candidate)
-        && !out.iter().any(|existing| existing == &resolved)
-    {
-        out.push(resolved);
-    }
-}
-
-fn push_unique_resolved_allowed_subpath(
-    out: &mut Vec<PathBuf>,
-    candidate: &Path,
-    denied_paths: &[PathBuf],
-) {
-    let Some(resolved) =
-        crate::providers::agy_sandbox_profile::resolve_default_allowed_read_subpath(candidate)
-    else {
-        return;
-    };
-    let strictly_inside_denied = denied_paths
-        .iter()
-        .any(|denied| resolved.starts_with(denied) && resolved != *denied);
-    if !strictly_inside_denied {
-        return;
-    }
-    if denied_paths
-        .iter()
-        .any(|denied| denied.starts_with(&resolved))
-    {
-        return;
-    }
-    if !out.iter().any(|existing| existing == &resolved) {
-        out.push(resolved);
-    }
-}
-
-fn legacy_desk_prefix() -> Option<String> {
-    let prefix = crate::config::CODEDEN_HOME_ENV_VAR
-        .split('_')
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    Some(prefix.to_ascii_lowercase())
-}
-
-fn extract_skill_mcp_session_dirs(
-    skill_mcp: &crate::providers::SkillMcpAttachment,
-) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut idx = 0usize;
-    while idx < skill_mcp.args.len() {
-        let arg = &skill_mcp.args[idx];
-        let manifest_path = if arg == "--manifest" {
-            idx += 1;
-            skill_mcp.args.get(idx).map(PathBuf::from)
-        } else {
-            arg.strip_prefix("--manifest=").map(PathBuf::from)
-        };
-        if let Some(path) = manifest_path
-            && let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && !dirs.iter().any(|existing| existing == parent)
-        {
-            dirs.push(parent.to_path_buf());
-        }
-        idx += 1;
-    }
-    if let Some(config_path) = skill_mcp.mcp_config_path.as_deref()
-        && let Some(parent) = config_path.parent()
-        && !parent.as_os_str().is_empty()
-        && !dirs.iter().any(|existing| existing == parent)
-    {
-        dirs.push(parent.to_path_buf());
-    }
-    dirs
-}
-
-fn is_direct_child_with_prefix(candidate: &Path, parent_dir: &Path, prefix: &str) -> bool {
-    let Some(parent) = candidate.parent() else {
-        return false;
-    };
-    if parent != parent_dir {
-        return false;
-    }
-    candidate
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with(prefix) && name.len() > prefix.len())
-}
-
-fn is_direct_profile_leaf(candidate: &Path, desk_dir: &Path) -> bool {
-    let profiles_dir = desk_dir.join("profiles");
-    let Some(parent) = candidate.parent() else {
-        return false;
-    };
-    parent == profiles_dir
-        && candidate
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| !name.is_empty())
-}
-
-fn is_allowed_desk_readable_dir(candidate: &Path, desk_dir: &Path) -> bool {
-    let attachments_root = desk_dir.join("chat-attachments");
-    let skills_root = desk_dir.join(crate::agent_instructions::READONLY_STAGED_SKILLS_DIR_NAME);
-    candidate.starts_with(&attachments_root) || candidate.starts_with(&skills_root)
-}
-
-fn is_safe_workspace_under_desk_dir(candidate: &Path, desk_dir: &Path) -> bool {
-    if !candidate.starts_with(desk_dir) || candidate == desk_dir {
-        return false;
-    }
-    let Ok(rel) = candidate.strip_prefix(desk_dir) else {
-        return false;
-    };
-    let Some(first) = rel.components().next() else {
-        return false;
-    };
-    let first_lower = first.as_os_str().to_string_lossy().to_ascii_lowercase();
-    !DESK_RESERVED_WORKSPACE_DENY_PREFIXES
-        .iter()
-        .any(|reserved| first_lower == *reserved)
-}
-
-pub fn collect_default_read_policy_for(
-    cwd: &Path,
-    plan: Option<&AcpTurnPlan>,
-    env_entries: &[(String, String)],
-    command_agy_home: Option<&Path>,
-) -> DefaultAgyReadPolicy {
-    let data_dir_env_keys: [&str; 8] = [
-        crate::config::DATA_DIR_ENV_VAR,
-        crate::config::AFDESK_HOME_ENV_VAR,
-        crate::config::LOCK_HOME_ENV_VAR,
-        crate::config::LEGACY_HOME_ENV_VAR,
-        crate::config::CODEDEN_HOME_ENV_VAR,
-        "AGENTFLOW_DATA_DIR",
-        "AF_DESK_DATA_DIR",
-        "AF_DATA_DIR",
-    ];
-    let abs_cwd = absolute_cwd(cwd);
-    let mut denied_read_paths = Vec::new();
-    let mut resolved_desk_dirs: Vec<PathBuf> = Vec::new();
-    let mut home_dirs: Vec<PathBuf> = Vec::new();
-
-    for (key, value) in env_entries {
-        if value.trim().is_empty() {
-            continue;
-        }
-        if key.eq_ignore_ascii_case("HOME") {
-            let p = PathBuf::from(value);
-            if !home_dirs.iter().any(|existing| existing == &p) {
-                home_dirs.push(p);
-            }
-            continue;
-        }
-        if data_dir_env_keys
-            .iter()
-            .any(|wanted| wanted.eq_ignore_ascii_case(key))
-        {
-            push_unique_resolved_denied_path(&mut resolved_desk_dirs, Path::new(value));
-        }
-    }
-
-    let legacy_prefix = legacy_desk_prefix();
-    for home in &home_dirs {
-        push_unique_resolved_denied_path(&mut resolved_desk_dirs, &home.join(".agentflow-desk"));
-        if let Some(prefix) = legacy_prefix.as_deref() {
-            push_unique_resolved_denied_path(
-                &mut resolved_desk_dirs,
-                &home.join(format!(".{prefix}")),
-            );
-        }
-    }
-
-    for desk_dir in &resolved_desk_dirs {
-        if !denied_read_paths
-            .iter()
-            .any(|existing| existing == desk_dir)
-        {
-            denied_read_paths.push(desk_dir.clone());
-        }
-    }
-
-    for home in &home_dirs {
-        for subpath in HOME_SENSITIVE_CREDENTIAL_SUBPATHS {
-            push_unique_resolved_denied_path(&mut denied_read_paths, &home.join(subpath));
-        }
-    }
-
-    let mut allowed_read_subpaths = Vec::new();
-
-    for desk_dir in &resolved_desk_dirs {
-        let skills_readonly =
-            desk_dir.join(crate::agent_instructions::READONLY_STAGED_SKILLS_DIR_NAME);
-        push_unique_resolved_allowed_subpath(
-            &mut allowed_read_subpaths,
-            &skills_readonly,
-            &denied_read_paths,
-        );
-    }
-
-    if let Some(turn_plan) = plan {
-        let mut readable_candidates = collect_attachment_parent_dirs(&turn_plan.attachments);
-        for extra in &turn_plan.extra_readable_dirs {
-            if !extra.as_os_str().is_empty() && !readable_candidates.iter().any(|d| d == extra) {
-                readable_candidates.push(extra.clone());
-            }
-        }
-        for candidate in &readable_candidates {
-            if let Some(resolved) =
-                crate::providers::agy_sandbox_profile::resolve_default_allowed_read_subpath(
-                    candidate,
-                )
-                && resolved_desk_dirs
-                    .iter()
-                    .any(|desk_dir| is_allowed_desk_readable_dir(&resolved, desk_dir))
-            {
-                push_unique_resolved_allowed_subpath(
-                    &mut allowed_read_subpaths,
-                    &resolved,
-                    &denied_read_paths,
-                );
-            }
-        }
-        if let Some(skill_mcp) = turn_plan.skill_mcp.as_deref() {
-            for candidate in extract_skill_mcp_session_dirs(skill_mcp) {
-                if let Some(resolved) =
-                    crate::providers::agy_sandbox_profile::resolve_default_allowed_read_subpath(
-                        &candidate,
-                    )
-                    && resolved_desk_dirs.iter().any(|desk_dir| {
-                        is_direct_child_with_prefix(
-                            &resolved,
-                            &desk_dir.join("tmp"),
-                            "af-skill-mcp-",
-                        )
-                    })
-                {
-                    push_unique_resolved_allowed_subpath(
-                        &mut allowed_read_subpaths,
-                        &resolved,
-                        &denied_read_paths,
-                    );
-                }
-            }
-        }
-    }
-
-    if let Some(agy_home) = command_agy_home
-        && let Some(resolved) =
-            crate::providers::agy_sandbox_profile::resolve_default_allowed_read_subpath(agy_home)
-        && resolved_desk_dirs
-            .iter()
-            .any(|desk_dir| is_direct_profile_leaf(&resolved, desk_dir))
-    {
-        push_unique_resolved_allowed_subpath(
-            &mut allowed_read_subpaths,
-            &resolved,
-            &denied_read_paths,
-        );
-    }
-
-    if let Some(resolved_cwd) =
-        crate::providers::agy_sandbox_profile::resolve_default_allowed_read_subpath(&abs_cwd)
-        && resolved_desk_dirs
-            .iter()
-            .any(|desk_dir| is_safe_workspace_under_desk_dir(&resolved_cwd, desk_dir))
-    {
-        push_unique_resolved_allowed_subpath(
-            &mut allowed_read_subpaths,
-            &resolved_cwd,
-            &denied_read_paths,
-        );
-    }
-
-    DefaultAgyReadPolicy {
-        denied_read_paths,
-        allowed_read_subpaths,
-    }
-}
-
-fn collect_default_read_policy(
-    cwd: &Path,
-    plan: Option<&AcpTurnPlan>,
-    command: &Command,
-) -> DefaultAgyReadPolicy {
-    let mut env_entries: Vec<(String, String)> = Vec::new();
-    let mut command_agy_home: Option<PathBuf> = None;
-    for (key, value) in command.as_std().get_envs() {
-        if let (Some(k), Some(v)) = (key.to_str(), value.and_then(|val| val.to_str())) {
-            if k == "AGY_HOME" && !v.trim().is_empty() {
-                command_agy_home = Some(PathBuf::from(v));
-            }
-            env_entries.push((k.to_string(), v.to_string()));
-        }
-    }
-    for (key, value) in std::env::vars_os() {
-        if let (Some(k), Some(v)) = (key.to_str(), value.to_str()) {
-            env_entries.push((k.to_string(), v.to_string()));
-        }
-    }
-    collect_default_read_policy_for(cwd, plan, &env_entries, command_agy_home.as_deref())
-}
-
-fn command_uses_isolated_cleared_env(command: &Command) -> bool {
-    if crate::providers::drivers::isolated_bin_dir_from_env().is_some() {
-        return true;
-    }
-    let mut has_home = false;
-    let mut has_path = false;
-    for (key, value) in command.as_std().get_envs() {
-        if value.is_some() {
-            if key == "HOME" {
-                has_home = true;
-            } else if key == "PATH" {
-                has_path = true;
-            }
-        }
-    }
-    has_home && has_path
-}
-
-fn prepare_agy_pm_sandbox_command(
-    command: Command,
-    cwd: &Path,
-    plan: Option<&AcpTurnPlan>,
-    explicit_config: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxConfig>,
-    support: crate::providers::agy_sandbox_profile::AgyPmSandboxSupport,
-) -> Result<(Command, AgyPmSandboxSession), CliTurnError> {
-    use crate::providers::agy_sandbox_profile::{
-        AGY_PM_SANDBOX_UNAVAILABLE_CODE, AgyPmNetworkPolicy, AgyPmSandboxConfig,
-        SandboxLeaderTmpGuard, wrap_tokio_command_with_options,
-    };
-
-    if !support.is_supported() {
-        return Err(CliTurnError::new(
-            AGY_PM_SANDBOX_UNAVAILABLE_CODE,
-            support.diagnostic_message(),
-        ));
-    }
-
-    let clear_inherited_env = command_uses_isolated_cleared_env(&command);
-
-    if let Some(config) = explicit_config {
-        let (wrapped, profile_guard) =
-            wrap_tokio_command_with_options(command, config, support, clear_inherited_env)
-                .map_err(|err| CliTurnError::new(err.code(), err.to_string()))?;
-        return Ok((
-            wrapped,
-            AgyPmSandboxSession {
-                _profile_guard: profile_guard,
-                _leader_tmp_guard: None,
-            },
-        ));
-    }
-
-    let leader_guard = SandboxLeaderTmpGuard::create()
-        .map_err(|err| CliTurnError::new(err.code(), err.to_string()))?;
-    let read_policy = collect_default_read_policy(cwd, plan, &command);
-    let config = AgyPmSandboxConfig {
-        leader_tmp_dir: leader_guard.path().to_path_buf(),
-        workspace_root: Some(absolute_cwd(cwd)),
-        denied_read_paths: read_policy.denied_read_paths,
-        allowed_read_subpaths: read_policy.allowed_read_subpaths,
-        network_policy: AgyPmNetworkPolicy::AgyModelApiAndLoopback,
-    };
-    let (wrapped, profile_guard) =
-        wrap_tokio_command_with_options(command, &config, support, clear_inherited_env)
-            .map_err(|err| CliTurnError::new(err.code(), err.to_string()))?;
-    Ok((
-        wrapped,
-        AgyPmSandboxSession {
-            _profile_guard: profile_guard,
-            _leader_tmp_guard: Some(leader_guard),
-        },
-    ))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyPmSandboxTurnError {
     pub code: String,
@@ -4079,8 +3671,43 @@ pub async fn run_agy_pm_turn_with_sandbox_config(
             evidence_sink: None,
             cancel_rx: None,
             tool_approval: None,
+            sandbox_host: None,
+            clear_inherited_env: false,
         },
         Some(config),
+        support,
+        |_| {},
+    )
+    .await
+    .map_err(AgyPmSandboxTurnError::from)?;
+    Ok(AgyPmSandboxTurnOutput {
+        text: output.parsed.text,
+    })
+}
+
+pub async fn run_agy_pm_turn_with_default_sandbox_and_host(
+    command: Command,
+    plan: &AcpTurnPlan,
+    cwd: &Path,
+    host: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext>,
+    clear_inherited_env: bool,
+    support: crate::providers::agy_sandbox_profile::AgyPmSandboxSupport,
+) -> Result<AgyPmSandboxTurnOutput, AgyPmSandboxTurnError> {
+    let output = run_agy_acp_turn_with_sandbox(
+        command,
+        AcpTurnRequest {
+            plan,
+            cwd,
+            heartbeat_interval: Duration::from_secs(5),
+            usage_sink: None,
+            file_sink: None,
+            evidence_sink: None,
+            cancel_rx: None,
+            tool_approval: None,
+            sandbox_host: host,
+            clear_inherited_env,
+        },
+        None,
         support,
         |_| {},
     )
@@ -4097,27 +3724,7 @@ pub async fn run_agy_pm_turn_with_default_sandbox(
     cwd: &Path,
     support: crate::providers::agy_sandbox_profile::AgyPmSandboxSupport,
 ) -> Result<AgyPmSandboxTurnOutput, AgyPmSandboxTurnError> {
-    let output = run_agy_acp_turn_with_sandbox(
-        command,
-        AcpTurnRequest {
-            plan,
-            cwd,
-            heartbeat_interval: Duration::from_secs(5),
-            usage_sink: None,
-            file_sink: None,
-            evidence_sink: None,
-            cancel_rx: None,
-            tool_approval: None,
-        },
-        None,
-        support,
-        |_| {},
-    )
-    .await
-    .map_err(AgyPmSandboxTurnError::from)?;
-    Ok(AgyPmSandboxTurnOutput {
-        text: output.parsed.text,
-    })
+    run_agy_pm_turn_with_default_sandbox_and_host(command, plan, cwd, None, false, support).await
 }
 
 pub async fn probe_sandboxed_agy_acp_session_new_with_support(
@@ -4132,8 +3739,19 @@ pub async fn probe_sandboxed_agy_acp_session_new_with_support(
         base_cmd.env(key, value);
     }
     let (mut wrapped, _sandbox_session) =
-        prepare_agy_pm_sandbox_command(base_cmd, cwd, None, Some(config), support)
-            .map_err(AgyPmSandboxTurnError::from)?;
+        crate::providers::agy_sandbox_profile::prepare_agy_pm_sandbox_command(
+            base_cmd,
+            cwd,
+            None,
+            None,
+            Some(config),
+            support,
+            false,
+        )
+        .map_err(|err| AgyPmSandboxTurnError {
+            code: err.code().to_string(),
+            message: err.to_string(),
+        })?;
     wrapped
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -4233,7 +3851,7 @@ pub async fn probe_sandboxed_agy_acp_session_new(
         bin,
         cwd,
         config,
-        crate::providers::agy_sandbox_profile::probe_agy_pm_sandbox_support(),
+        crate::providers::agy_sandbox_profile::agy_pm_sandbox_effective_support(),
     )
     .await
 }
@@ -4270,13 +3888,40 @@ where
         request.plan.tool_profile,
         request.plan.permission_policy,
     ) {
-        let (wrapped, session) = prepare_agy_pm_sandbox_command(
-            command,
-            request.cwd,
-            Some(request.plan),
-            explicit_sandbox_config,
-            sandbox_support,
-        )?;
+        let turn_inputs = crate::providers::agy_sandbox_profile::AgyPmSandboxTurnInputs {
+            attachment_paths: request
+                .plan
+                .attachments
+                .iter()
+                .map(|att| PathBuf::from(&att.path))
+                .collect(),
+            extra_readable_dirs: request.plan.extra_readable_dirs.clone(),
+            skill_mcp_args: request
+                .plan
+                .skill_mcp
+                .as_deref()
+                .map(|mcp| mcp.args.clone())
+                .unwrap_or_default(),
+            skill_mcp_config_path: request
+                .plan
+                .skill_mcp
+                .as_deref()
+                .and_then(|mcp| mcp.mcp_config_path.clone()),
+            staged_skills_dir_name: Some(
+                crate::agent_instructions::READONLY_STAGED_SKILLS_DIR_NAME.to_string(),
+            ),
+        };
+        let (wrapped, session) =
+            crate::providers::agy_sandbox_profile::prepare_agy_pm_sandbox_command(
+                command,
+                request.cwd,
+                Some(&turn_inputs),
+                request.sandbox_host,
+                explicit_sandbox_config,
+                sandbox_support,
+                request.clear_inherited_env,
+            )
+            .map_err(|err| CliTurnError::new(err.code(), err.to_string()))?;
         command = wrapped;
         Some(session)
     } else {
@@ -5917,6 +5562,8 @@ done
                 evidence_sink: None,
                 cancel_rx: Some(cancel_rx),
                 tool_approval: None,
+                sandbox_host: None,
+                clear_inherited_env: false,
             },
             |_| {},
         )
@@ -7612,6 +7259,8 @@ done
                 evidence_sink: None,
                 cancel_rx: None,
                 tool_approval: None,
+                sandbox_host: None,
+                clear_inherited_env: false,
             },
             |_| {},
         )
@@ -10086,6 +9735,8 @@ done
                     evidence_sink: None,
                     cancel_rx: None,
                     tool_approval: None,
+                    sandbox_host: None,
+                    clear_inherited_env: false,
                 },
                 None,
                 AgyPmSandboxSupport::Unsupported(reason),
@@ -10099,165 +9750,5 @@ done
         }
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn collect_default_read_policy_denies_entire_data_dir_and_allows_only_narrow_subpaths() {
-        let root =
-            std::env::temp_dir().join(format!("af-agy-default-policy-{}", uuid::Uuid::new_v4()));
-        let data_dir = root.join("desk-data");
-        let lock_dir = root.join("desk-lock");
-        let fake_home = root.join("home");
-        let cwd_under_data = data_dir.join("workspace-sub");
-        let my_att_dir = data_dir.join("chat-attachments/sessions/s-mine");
-        let my_skill_mcp_dir = data_dir.join("tmp/af-skill-mcp-abc123");
-        let my_agy_profile = data_dir.join("profiles/acc-agy-mine");
-        let other_profile = data_dir.join("profiles/acc-other");
-        for dir in [
-            &data_dir,
-            &lock_dir,
-            &fake_home,
-            &cwd_under_data,
-            &my_att_dir,
-            &my_skill_mcp_dir,
-            &my_agy_profile,
-            &other_profile,
-        ] {
-            std::fs::create_dir_all(dir).expect("mkdir");
-        }
-        let manifest_path = my_skill_mcp_dir.join("manifest.json");
-        std::fs::write(&manifest_path, "{}").expect("write manifest");
-
-        let mut turn_plan = plan(ToolProfile::ReadOnlyExplorer);
-        turn_plan.extra_readable_dirs = vec![
-            my_att_dir.clone(),
-            data_dir.join("profiles"),
-            data_dir.join("tmp"),
-        ];
-        turn_plan.skill_mcp = Some(Box::new(crate::providers::SkillMcpAttachment {
-            server_name: "af_skills".to_string(),
-            command: PathBuf::from("/usr/local/bin/af"),
-            args: vec![
-                "skill".to_string(),
-                "mcp".to_string(),
-                "--manifest".to_string(),
-                manifest_path.display().to_string(),
-            ],
-            allowed_tool_names: vec!["skill_get".to_string()],
-            mcp_config_path: None,
-        }));
-
-        let env_entries = vec![
-            (
-                crate::config::DATA_DIR_ENV_VAR.to_string(),
-                data_dir.display().to_string(),
-            ),
-            (
-                crate::config::LOCK_HOME_ENV_VAR.to_string(),
-                lock_dir.display().to_string(),
-            ),
-            ("HOME".to_string(), fake_home.display().to_string()),
-        ];
-
-        let policy = collect_default_read_policy_for(
-            &cwd_under_data,
-            Some(&turn_plan),
-            &env_entries,
-            Some(&my_agy_profile),
-        );
-        let canon_data = std::fs::canonicalize(&data_dir).expect("canon data");
-        let canon_lock = std::fs::canonicalize(&lock_dir).expect("canon lock");
-        let canon_home = std::fs::canonicalize(&fake_home).expect("canon home");
-
-        assert!(
-            policy.denied_read_paths.contains(&canon_data),
-            "must blanket-deny data_dir root so all current and future secret files stay blocked"
-        );
-        assert!(policy.denied_read_paths.contains(&canon_lock));
-        assert!(
-            policy
-                .denied_read_paths
-                .contains(&canon_home.join(".agentflow-desk"))
-        );
-        assert!(policy.denied_read_paths.contains(&canon_home.join(".ssh")));
-        assert!(policy.denied_read_paths.contains(&canon_home.join(".aws")));
-        assert!(
-            policy
-                .denied_read_paths
-                .contains(&canon_home.join(".gnupg"))
-        );
-        assert!(
-            policy
-                .denied_read_paths
-                .contains(&canon_home.join(".config/gh"))
-        );
-        assert!(policy.denied_read_paths.contains(&canon_home.join(".kube")));
-
-        assert!(
-            policy
-                .allowed_read_subpaths
-                .contains(&canon_data.join("skills-readonly"))
-        );
-        assert!(
-            policy
-                .allowed_read_subpaths
-                .contains(&std::fs::canonicalize(&my_att_dir).expect("canon att"))
-        );
-        assert!(
-            policy
-                .allowed_read_subpaths
-                .contains(&std::fs::canonicalize(&my_skill_mcp_dir).expect("canon skill mcp"))
-        );
-        assert!(
-            policy
-                .allowed_read_subpaths
-                .contains(&std::fs::canonicalize(&my_agy_profile).expect("canon agy profile"))
-        );
-        assert!(
-            policy
-                .allowed_read_subpaths
-                .contains(&std::fs::canonicalize(&cwd_under_data).expect("canon cwd"))
-        );
-        assert!(
-            !policy.allowed_read_subpaths.contains(&canon_data),
-            "must never punch allow hole for data_dir root"
-        );
-        assert!(
-            !policy
-                .allowed_read_subpaths
-                .contains(&canon_data.join("tmp")),
-            "must never open data_dir/tmp where other sessions' MCP bearer token configs live"
-        );
-        assert!(
-            !policy
-                .allowed_read_subpaths
-                .contains(&canon_data.join("profiles")),
-            "must never open data_dir/profiles root"
-        );
-        assert!(
-            !policy
-                .allowed_read_subpaths
-                .contains(&std::fs::canonicalize(&other_profile).expect("canon other profile")),
-            "must never open another account's profile"
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn command_uses_isolated_cleared_env_detects_test_exec_env_shape() {
-        let mut isolated = Command::new("/usr/bin/true");
-        isolated
-            .env_clear()
-            .env("HOME", "/tmp/fake-home")
-            .env("PATH", "/usr/bin:/bin");
-        assert!(command_uses_isolated_cleared_env(&isolated));
-
-        let mut plain = Command::new("/usr/bin/true");
-        plain.env("PATH", "/usr/bin:/bin");
-        assert_eq!(
-            command_uses_isolated_cleared_env(&plain),
-            crate::providers::drivers::isolated_bin_dir_from_env().is_some()
-        );
     }
 }

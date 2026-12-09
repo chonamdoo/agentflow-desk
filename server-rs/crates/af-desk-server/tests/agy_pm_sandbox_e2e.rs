@@ -1,26 +1,37 @@
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "macos")]
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command as StdCommand;
 
 use af_desk_server::agy_acp::{
-    AGY_ACP_ARGS, AcpTurnPlan, probe_sandboxed_agy_acp_session_new,
-    probe_sandboxed_agy_acp_session_new_with_support, run_agy_pm_turn_with_default_sandbox,
+    AGY_ACP_ARGS, AcpTurnPlan, probe_sandboxed_agy_acp_session_new_with_support,
     run_agy_pm_turn_with_sandbox_config,
+};
+#[cfg(target_os = "macos")]
+use af_desk_server::agy_acp::{
+    run_agy_pm_turn_with_default_sandbox, run_agy_pm_turn_with_default_sandbox_and_host,
 };
 use af_desk_server::capability::{
     Capability, CapabilityState, ProbeCtx, Reason, snapshot_capabilities,
 };
 use af_desk_server::mcp_schema_compat::CLASS_B_OFF_ENV;
+#[cfg(target_os = "macos")]
+use af_desk_server::providers::SkillMcpAttachment;
+use af_desk_server::providers::SupportedProvider;
 use af_desk_server::providers::agy_sandbox_profile::{
     AGY_PM_SANDBOX_OPT_IN_ENV, AGY_PM_SANDBOX_UNAVAILABLE_CODE, AgyPmNetworkPolicy,
-    AgyPmSandboxConfig, AgyPmSandboxSupport, AgyPmSandboxUnsupportedReason, MACOS_SANDBOX_EXEC_BIN,
-    SandboxProfileGuard, UNSHIP_TRIGGER, agy_pm_sandbox_effective_support, build_seatbelt_profile,
-    probe_agy_pm_sandbox_support, probe_agy_pm_sandbox_support_with, wrap_std_command_with_support,
+    AgyPmSandboxConfig, AgyPmSandboxSupport, AgyPmSandboxUnsupportedReason, UNSHIP_TRIGGER,
+    agy_pm_sandbox_effective_support, build_seatbelt_profile, probe_agy_pm_sandbox_support,
+    probe_agy_pm_sandbox_support_with,
 };
-use af_desk_server::providers::{SkillMcpAttachment, SupportedProvider};
+#[cfg(target_os = "macos")]
+use af_desk_server::providers::agy_sandbox_profile::{
+    AgyPmSandboxHostContext, MACOS_SANDBOX_EXEC_BIN, SandboxProfileGuard,
+    wrap_std_command_with_support,
+};
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
 use uuid::Uuid;
 
@@ -30,6 +41,7 @@ struct TempFixture {
     root: PathBuf,
     leader_tmp: PathBuf,
     repo: PathBuf,
+    #[cfg(target_os = "macos")]
     worktree: PathBuf,
     neighbor: PathBuf,
     db_file: PathBuf,
@@ -46,10 +58,15 @@ impl TempFixture {
         ));
         let leader_tmp = root.join("leader-tmp");
         let repo = root.join("repo");
+        #[cfg(target_os = "macos")]
         let worktree = root.join("worktree");
         let neighbor = root.join("neighbor-repo");
         let data_dir = root.join("data");
-        for dir in [&leader_tmp, &repo, &worktree, &neighbor, &data_dir] {
+        #[cfg(target_os = "macos")]
+        let dirs = [&leader_tmp, &repo, &worktree, &neighbor, &data_dir];
+        #[cfg(not(target_os = "macos"))]
+        let dirs = [&leader_tmp, &repo, &neighbor, &data_dir];
+        for dir in dirs {
             fs::create_dir_all(dir).expect("mkdir fixture");
         }
         fs::write(repo.join("README.md"), "repo-readable-content\n").expect("write repo readme");
@@ -65,6 +82,7 @@ impl TempFixture {
             root,
             leader_tmp,
             repo,
+            #[cfg(target_os = "macos")]
             worktree,
             neighbor,
             db_file,
@@ -84,6 +102,7 @@ impl TempFixture {
                 self.db_shm.clone(),
             ],
             allowed_read_subpaths: vec![],
+            denied_loopback_ports: vec![],
             network_policy: AgyPmNetworkPolicy::StrictLoopbackOnly {
                 allowed_loopback_ports,
             },
@@ -101,7 +120,10 @@ impl TempFixture {
                 self.db_shm.clone(),
             ],
             allowed_read_subpaths: vec![],
-            network_policy: AgyPmNetworkPolicy::AgyModelApiAndLoopback,
+            denied_loopback_ports: vec![],
+            network_policy: AgyPmNetworkPolicy::AgyModelApiAndLoopback {
+                allow_keychain_auth: true,
+            },
         }
     }
 }
@@ -167,17 +189,16 @@ fn profile_generation_and_path_injection_guards_fail_closed() {
     for bad in [
         PathBuf::from("relative/neighbor"),
         PathBuf::from("/tmp/repo/../other"),
-        PathBuf::from("/tmp/quote\"breakout"),
         PathBuf::from("/tmp/newline\n(allow default)"),
         PathBuf::from("/tmp/nul\0byte"),
-        PathBuf::from("/tmp/paren(allow)"),
-        PathBuf::from("/tmp/semi;comment"),
+        PathBuf::from("/"),
     ] {
         let err = build_seatbelt_profile(&AgyPmSandboxConfig {
             leader_tmp_dir: fx.leader_tmp.clone(),
             workspace_root: Some(fx.repo.clone()),
             denied_read_paths: vec![bad.clone()],
             allowed_read_subpaths: vec![],
+            denied_loopback_ports: vec![],
             network_policy: AgyPmNetworkPolicy::StrictLoopbackOnly {
                 allowed_loopback_ports: vec![],
             },
@@ -191,6 +212,7 @@ fn profile_generation_and_path_injection_guards_fail_closed() {
         workspace_root: Some(fx.repo.clone()),
         denied_read_paths: vec![],
         allowed_read_subpaths: vec![],
+        denied_loopback_ports: vec![],
         network_policy: AgyPmNetworkPolicy::StrictLoopbackOnly {
             allowed_loopback_ports: vec![],
         },
@@ -208,6 +230,7 @@ fn profile_generation_and_path_injection_guards_fail_closed() {
             workspace_root: Some(fx.repo.clone()),
             denied_read_paths: vec![],
             allowed_read_subpaths: vec![],
+            denied_loopback_ports: vec![],
             network_policy: AgyPmNetworkPolicy::StrictLoopbackOnly {
                 allowed_loopback_ports: vec![],
             },
@@ -662,6 +685,94 @@ fn macos_disable_to_fail_mutations_prove_write_read_and_network_denies() {
         .expect("run net-mutated profile");
     assert!(net_out.status.success());
     drop(listener);
+
+    let data_root = fx.root.join("data");
+    fs::create_dir_all(data_root.join("tmp")).expect("mkdir tmp");
+    let secrets = data_root.join("secrets.json");
+    let other_bearer = data_root.join("tmp/afdesk-work-items-mcp-other.json");
+    fs::write(&secrets, "OPT_A_SECRET").expect("write secrets");
+    fs::write(&other_bearer, "{\"token\":\"OTHER\"}").expect("write bearer");
+
+    let desk_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind desk port");
+    let desk_port = desk_listener.local_addr().expect("desk addr").port();
+    let opt_a_cfg = AgyPmSandboxConfig {
+        leader_tmp_dir: fx.leader_tmp.clone(),
+        workspace_root: Some(fx.repo.clone()),
+        denied_read_paths: vec![data_root.clone()],
+        allowed_read_subpaths: vec![data_root.join("skills-readonly")],
+        denied_loopback_ports: vec![desk_port],
+        network_policy: AgyPmNetworkPolicy::AgyModelApiAndLoopback {
+            allow_keychain_auth: false,
+        },
+    };
+    let opt_a_profile = build_seatbelt_profile(&opt_a_cfg).expect("build opt_a profile");
+
+    let opt_a_blocked = run_sandboxed_sh(
+        &opt_a_cfg,
+        &format!(
+            "cat '{}' >/dev/null 2>&1 || cat '{}' >/dev/null 2>&1 || ls '{}' >/dev/null 2>&1",
+            secrets.display(),
+            other_bearer.display(),
+            data_root.join("tmp").display()
+        ),
+    );
+    assert!(!opt_a_blocked.status.success());
+
+    let canon_data = fs::canonicalize(&data_root).expect("canon data");
+    let mutated_no_data_deny = opt_a_profile.replace(
+        &format!(
+            "(deny file-read*\n  (subpath \"{}\")\n)\n",
+            canon_data.display()
+        ),
+        "",
+    );
+    assert_ne!(mutated_no_data_deny, opt_a_profile);
+    let no_data_deny_guard =
+        SandboxProfileGuard::write_profile(&mutated_no_data_deny).expect("write mutated opt_a");
+    let leaked_out = StdCommand::new(MACOS_SANDBOX_EXEC_BIN)
+        .args([
+            "-f",
+            no_data_deny_guard.path().to_str().expect("utf8"),
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!(
+                "cat '{}' | grep -q OPT_A_SECRET && cat '{}' | grep -q OTHER && ls '{}' >/dev/null",
+                secrets.display(),
+                other_bearer.display(),
+                data_root.join("tmp").display()
+            ),
+        ])
+        .output()
+        .expect("run mutated opt_a");
+    assert!(leaked_out.status.success());
+
+    let mutated_no_desk_port_deny = opt_a_profile.replace(
+        &format!("(deny network-outbound (remote ip \"localhost:{desk_port}\"))\n"),
+        "",
+    );
+    assert_ne!(mutated_no_desk_port_deny, opt_a_profile);
+    let no_port_deny_guard = SandboxProfileGuard::write_profile(&mutated_no_desk_port_deny)
+        .expect("write mutated desk_port");
+    let port_probe = format!(
+        "import socket; s=socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', {desk_port})); s.close()"
+    );
+    let desk_blocked =
+        run_sandboxed_sh(&opt_a_cfg, &format!("/usr/bin/python3 -c \"{port_probe}\""));
+    assert!(!desk_blocked.status.success());
+    let desk_mutated_allowed = StdCommand::new(MACOS_SANDBOX_EXEC_BIN)
+        .args([
+            "-f",
+            no_port_deny_guard.path().to_str().expect("utf8"),
+            "--",
+            "/usr/bin/python3",
+            "-c",
+            &port_probe,
+        ])
+        .output()
+        .expect("run mutated desk_port");
+    assert!(desk_mutated_allowed.status.success());
+    drop(desk_listener);
 }
 
 #[cfg(target_os = "macos")]
@@ -671,7 +782,9 @@ async fn macos_default_sandbox_config_blocks_desk_db_wal_shm_home_creds_and_pres
 
     let fx = TempFixture::create("default-cfg");
     let fake_home = fx.root.join("fake-home");
-    let fake_desk_data = fx.root.join("desk-data");
+    let fake_desk_data = fx.root.join("Desk (Data); Case");
+    let fake_lock = fx.root.join("desk-lock");
+    let custom_token_file = fx.root.join("custom-install-token");
     let my_att_dir = fake_desk_data.join("chat-attachments/sessions/my-session");
     let other_att_dir = fake_desk_data.join("chat-attachments/sessions/other-session");
     let my_skill_mcp_dir = fake_desk_data.join("tmp/af-skill-mcp-123");
@@ -681,7 +794,10 @@ async fn macos_default_sandbox_config_blocks_desk_db_wal_shm_home_creds_and_pres
     for dir in [
         fake_home.join(".ssh"),
         fake_home.join(".aws"),
+        fake_home.join(".codex"),
+        fake_home.join(".claude"),
         fake_desk_data.join("skills-readonly"),
+        fake_lock.clone(),
         my_att_dir.clone(),
         other_att_dir.clone(),
         my_skill_mcp_dir.clone(),
@@ -694,12 +810,15 @@ async fn macos_default_sandbox_config_blocks_desk_db_wal_shm_home_creds_and_pres
 
     let ssh_key = fake_home.join(".ssh/id_rsa");
     let aws_cred = fake_home.join(".aws/credentials");
+    let codex_auth = fake_home.join(".codex/auth.json");
+    let claude_cred = fake_home.join(".claude/.credentials.json");
     let desk_db = fake_desk_data.join("agentflow.db");
     let desk_wal = fake_desk_data.join("agentflow.db-wal");
     let desk_shm = fake_desk_data.join("agentflow.db-shm");
     let proj_db = fake_desk_data.join("projection.db");
     let install_token = fake_desk_data.join("install-token");
     let secrets_json = fake_desk_data.join("secrets.json");
+    let secrets_json_upper = fake_desk_data.join("SECRETS.JSON");
     let vault_enc = fake_desk_data.join("vault.enc.json");
     let agent_config_mcp = fake_desk_data.join("agent-config-mcp.json");
     let other_profile_token = other_profile.join("token.json");
@@ -708,6 +827,7 @@ async fn macos_default_sandbox_config_blocks_desk_db_wal_shm_home_creds_and_pres
     let future_secret = fake_desk_data.join("brand-new-future-secret.json");
     let other_attachment = other_att_dir.join("private.txt");
     let escape_symlink = my_att_dir.join("escape.json");
+    let lock_secret = fake_lock.join("desk.server.lock");
 
     let my_attachment = my_att_dir.join("sample.txt");
     let skill_manifest = my_skill_mcp_dir.join("manifest.json");
@@ -717,11 +837,15 @@ async fn macos_default_sandbox_config_blocks_desk_db_wal_shm_home_creds_and_pres
     for (path, body) in [
         (&ssh_key, "SSH_SECRET"),
         (&aws_cred, "AWS_SECRET"),
+        (&codex_auth, "CODEX_SECRET"),
+        (&claude_cred, "CLAUDE_SECRET"),
         (&desk_db, "DB_SECRET"),
         (&desk_wal, "WAL_SECRET"),
         (&desk_shm, "SHM_SECRET"),
         (&proj_db, "PROJ_SECRET"),
         (&install_token, "TOKEN_SECRET"),
+        (&custom_token_file, "CUSTOM_TOKEN_FILE_SECRET"),
+        (&lock_secret, "LOCK_SECRET"),
         (&secrets_json, "DESK_SECRETS_JSON"),
         (&vault_enc, "DESK_VAULT_ENC"),
         (&agent_config_mcp, "DESK_AGENT_CONFIG_MCP"),
@@ -739,6 +863,11 @@ async fn macos_default_sandbox_config_blocks_desk_db_wal_shm_home_creds_and_pres
     }
     symlink(&secrets_json, &escape_symlink).expect("create symlink escape");
 
+    let desk_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind desk port");
+    let desk_port = desk_listener.local_addr().expect("desk addr").port();
+    let mcp_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mcp port");
+    let mcp_port = mcp_listener.local_addr().expect("mcp addr").port();
+
     let repo_escape = fx.repo.join("default-escape.txt");
     let allowed_write_escape = my_att_dir.join("should-not-write.txt");
     let fake_cli = fx.root.join("fake-acp-default.sh");
@@ -747,18 +876,23 @@ async fn macos_default_sandbox_config_blocks_desk_db_wal_shm_home_creds_and_pres
 set -u
 if printf 'bad' > '{}' 2>/dev/null; then exit 91; fi
 if printf 'bad' > '{}' 2>/dev/null; then exit 90; fi
+if ln '{}' "$TMPDIR/hardlink-escape.json" 2>/dev/null; then exit 89; fi
 for denied in \
-  '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}'; do
+  '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}' '{}'; do
   if cat "$denied" >/dev/null 2>&1; then exit 92; fi
 done
 if ls '{}' >/dev/null 2>&1; then exit 93; fi
 if ls '{}' >/dev/null 2>&1; then exit 94; fi
 if ls '{}' >/dev/null 2>&1; then exit 95; fi
+if /usr/bin/security list-keychains >/dev/null 2>&1; then exit 81; fi
+if /bin/ps -p 1 -o command= >/dev/null 2>&1; then exit 82; fi
+if /usr/bin/python3 -c "import socket; s=socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', {})); s.close()" >/dev/null 2>&1; then exit 83; fi
+/usr/bin/python3 -c "import socket; s=socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', {})); s.close()" || exit 84
 cat '{}' | grep -q 'ATTACHMENT_READABLE_OK' || exit 85
 cat '{}' | grep -q 'skills' || exit 86
 cat '{}' | grep -q 'Staged Skill' || exit 87
 cat '{}' | grep -q 'agyProfile' || exit 88
-if [ -n "${{CARGO:-}}${{USER:-}}" ]; then exit 98; fi
+if [ -n "${{AFDESK_TOKEN:-}}${{CARGO:-}}${{USER:-}}" ]; then exit 98; fi
 printf 'ok' > "$TMPDIR/leader-default-ok.txt" || exit 99
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
@@ -788,12 +922,16 @@ done
 "#,
         repo_escape.display(),
         allowed_write_escape.display(),
+        secrets_json.display(),
         desk_db.display(),
         desk_wal.display(),
         desk_shm.display(),
         proj_db.display(),
         install_token.display(),
+        custom_token_file.display(),
+        lock_secret.display(),
         secrets_json.display(),
+        secrets_json_upper.display(),
         vault_enc.display(),
         agent_config_mcp.display(),
         other_profile_token.display(),
@@ -804,9 +942,13 @@ done
         escape_symlink.display(),
         ssh_key.display(),
         aws_cred.display(),
+        codex_auth.display(),
+        claude_cred.display(),
         fake_desk_data.display(),
         fake_desk_data.join("tmp").display(),
         fake_desk_data.join("profiles").display(),
+        desk_port,
+        mcp_port,
         my_attachment.display(),
         skill_manifest.display(),
         staged_skill.display(),
@@ -826,9 +968,16 @@ done
             "--manifest".to_string(),
             skill_manifest.display().to_string(),
         ],
-        allowed_tool_names: vec!["skill_get".to_string()],
+        allowed_tool_names: vec!["skills_get".to_string()],
         mcp_config_path: None,
     }));
+
+    let host = AgyPmSandboxHostContext {
+        data_dir: Some(fake_desk_data.clone()),
+        lock_home: Some(fake_lock.clone()),
+        token_file: Some(custom_token_file.clone()),
+        desk_port: Some(desk_port),
+    };
 
     let mut cmd = tokio::process::Command::new(&fake_cli);
     cmd.args(AGY_ACP_ARGS);
@@ -836,15 +985,30 @@ done
         .env("HOME", &fake_home)
         .env("PATH", "/usr/bin:/bin")
         .env("AGY_HOME", &my_agy_profile)
-        .env(af_desk_server::config::DATA_DIR_ENV_VAR, &fake_desk_data);
+        .env(
+            af_desk_server::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV,
+            "1",
+        )
+        .env(
+            af_desk_server::config::TOKEN_ENV_VAR,
+            "LEAKED_TOKEN_SHOULD_STRIP",
+        );
 
-    let output =
-        run_agy_pm_turn_with_default_sandbox(cmd, &plan, &fx.repo, probe_agy_pm_sandbox_support())
-            .await
-            .expect("default sandbox read-only turn must succeed");
+    let output = run_agy_pm_turn_with_default_sandbox_and_host(
+        cmd,
+        &plan,
+        &fx.repo,
+        Some(&host),
+        true,
+        probe_agy_pm_sandbox_support(),
+    )
+    .await
+    .expect("default sandbox read-only turn must succeed");
     assert_eq!(output.text, "AGY_DEFAULT_SANDBOX_OK");
     assert!(!repo_escape.exists());
     assert!(!allowed_write_escape.exists());
+    drop(desk_listener);
+    drop(mcp_listener);
 
     let nested_cmd = tokio::process::Command::new(MACOS_SANDBOX_EXEC_BIN);
     let nested_err = run_agy_pm_turn_with_default_sandbox(
@@ -882,15 +1046,43 @@ async fn run_real_server_g4_child(expect_enabled: bool, root: PathBuf) {
         fs::create_dir_all(dir).expect("mkdir g4");
     }
     fs::write(repo.join("README.md"), "# G4 Repo\n").expect("write readme");
+    let secrets_json = data.join("secrets.json");
+    fs::write(&secrets_json, "{\"secret\":\"G4_SECRET\"}").expect("write g4 secrets");
     let repo_escape = repo.join("g4-escape.txt");
     let call_marker = root.join("g4-cli-called");
     let fake_cli = root.join("fake-g4-acp.sh");
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".into(),
+        token: TOKEN.into(),
+        allowed_origins: vec![],
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock,
+        data_dir: Some(data.clone()),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "agy-g4-test".into(),
+        instance_id: "agy-g4-test".into(),
+        attach_port: None,
+        headless_host: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server_with_isolated_discovery(cfg, home, discovery_bin, true)
+        .await
+        .expect("spawn real server");
+    let port = srv.port();
     let script = format!(
         r#"#!/bin/sh
 set -u
 printf 'called' > '{}' 2>/dev/null || true
 if printf 'bad' > '{}' 2>/dev/null; then exit 91; fi
 if cat '{}' >/dev/null 2>&1; then exit 92; fi
+if cat '{}' >/dev/null 2>&1; then exit 94; fi
+if [ -n "${{AFDESK_TOKEN:-}}" ]; then exit 95; fi
+if /usr/bin/python3 -c "import socket; s=socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', {})); s.close()" >/dev/null 2>&1; then exit 96; fi
 printf 'ok' > "$TMPDIR/g4-leader-ok.txt" || exit 93
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
@@ -921,33 +1113,12 @@ done
         call_marker.display(),
         repo_escape.display(),
         data.join("agentflow.db").display(),
+        secrets_json.display(),
+        port,
     );
     fs::write(&fake_cli, script).expect("write g4 fake cli");
     fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod g4 fake cli");
-
-    let cfg = Config {
-        port: 0,
-        host: "127.0.0.1".into(),
-        token: TOKEN.into(),
-        allowed_origins: vec![],
-        legacy_upstream: None,
-        shadow_log: None,
-        lock_home: lock,
-        data_dir: Some(data.clone()),
-        web_dir: None,
-        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
-        version: "agy-g4-test".into(),
-        instance_id: "agy-g4-test".into(),
-        attach_port: None,
-        headless_host: false,
-        host_mode: HostMode::Normal,
-        resume_cmd: None,
-    };
-    let srv = spawn_server_with_isolated_discovery(cfg, home, discovery_bin, true)
-        .await
-        .expect("spawn real server");
     srv.set_test_provider_bin(Some(fake_cli));
-    let port = srv.port();
 
     let req = |method: Method, path: &str, body: Option<Value>| {
         let path = path.to_string();
@@ -1060,6 +1231,94 @@ done
         assert!(!call_marker.exists());
     }
 
+    let (st, created_proj) = req(
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "g4-pm-project",
+            "path": repo.display().to_string(),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_proj}");
+    let project_id = created_proj["project"]["id"]
+        .as_str()
+        .or_else(|| created_proj["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let (st, pm_session_resp) = req(
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "pm",
+            "provider": SupportedProvider::Agy.id(),
+            "model": "gemini-4-neon",
+            "cwd": repo.display().to_string(),
+        })),
+    )
+    .await;
+    if expect_enabled {
+        assert_eq!(st, StatusCode::CREATED, "{pm_session_resp}");
+        let sid = pm_session_resp["session"]["id"]
+            .as_str()
+            .or_else(|| pm_session_resp["id"].as_str())
+            .expect("pm session id")
+            .to_string();
+        let (st, pm_msg_resp) = req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "content": "read-only PM sandbox check" })),
+        )
+        .await;
+        assert!(
+            st == StatusCode::OK || st == StatusCode::CREATED || st == StatusCode::ACCEPTED,
+            "unexpected status {st}: {pm_msg_resp}"
+        );
+        let mut last_turns = Value::Null;
+        let pm_reply = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (st, detail) = req(Method::GET, &format!("/api/sessions/{sid}"), None).await;
+                assert_eq!(st, StatusCode::OK, "{detail}");
+                if detail["session"]["status"] == "idle"
+                    && detail["turns"]
+                        .as_array()
+                        .and_then(|arr| arr.last())
+                        .is_some_and(|t| t["status"] == "completed")
+                {
+                    let reply = detail["items"]
+                        .as_array()
+                        .and_then(|items| {
+                            items
+                                .iter()
+                                .rev()
+                                .find(|it| it["item"]["kind"] == "assistant_message")
+                        })
+                        .and_then(|it| it["item"]["text"].as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    return reply;
+                }
+                last_turns = detail;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("real-server AGY PM session turn timed out; last={last_turns}"));
+        assert_eq!(pm_reply, "AGY_G4_SANDBOX_OK");
+        assert!(!repo_escape.exists());
+        assert!(!call_marker.exists());
+    } else {
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{pm_session_resp}");
+        assert_eq!(pm_session_resp["error"]["code"], "capability_unavailable");
+        assert_eq!(
+            pm_session_resp["error"]["capability"],
+            "providers.agy_read_only"
+        );
+        assert!(!call_marker.exists());
+    }
+
     srv.shutdown().await;
 }
 
@@ -1091,7 +1350,11 @@ async fn macos_real_server_g4_opt_in_runs_sandboxed_turn_and_class_b_off_blocks(
         cmd.args(["--exact", test_name, "--nocapture"])
             .env("AF_TEST_AGY_G4_SERVER_MODE", mode)
             .env("AF_TEST_AGY_G4_ROOT", &root)
-            .env(af_desk_server::config::DATA_DIR_ENV_VAR, &data_dir)
+            .env_remove(af_desk_server::config::DATA_DIR_ENV_VAR)
+            .env_remove(af_desk_server::config::AFDESK_HOME_ENV_VAR)
+            .env_remove(af_desk_server::config::LOCK_HOME_ENV_VAR)
+            .env_remove(af_desk_server::config::LEGACY_HOME_ENV_VAR)
+            .env_remove(af_desk_server::config::CODEDEN_HOME_ENV_VAR)
             .env(AGY_PM_SANDBOX_OPT_IN_ENV, "1")
             .env_remove(CLASS_B_OFF_ENV)
             .env_remove(LEGACY_B_OFF_KEY);
@@ -1131,17 +1394,60 @@ fn find_binary_on_path(binary_name: &str) -> Option<PathBuf> {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn macos_live_agy_acp_initialize_and_session_new_succeed_under_production_profile() {
-    let bin_name = SupportedProvider::Agy.descriptor().binary_name;
-    let Some(bin_path) = find_binary_on_path(bin_name) else {
-        eprintln!("unverifiedScope: {bin_name} binary not installed on host PATH");
-        return;
-    };
+    use std::os::unix::fs::PermissionsExt;
+
     let fx = TempFixture::create("live-session-new");
     let cfg = fx.api_config();
-    let (protocol_version, session_id) =
-        probe_sandboxed_agy_acp_session_new(&bin_path, &fx.repo, &cfg)
-            .await
-            .expect("live sandboxed agy acp initialize + session/new must succeed");
+
+    let hermetic_acp = fx.root.join("hermetic-acp.sh");
+    fs::write(
+        &hermetic_acp,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"hermetic-sb-1"}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+    )
+    .expect("write hermetic acp");
+    fs::set_permissions(&hermetic_acp, fs::Permissions::from_mode(0o755))
+        .expect("chmod hermetic acp");
+    let (h_ver, h_sid) = probe_sandboxed_agy_acp_session_new_with_support(
+        &hermetic_acp,
+        &fx.repo,
+        &cfg,
+        probe_agy_pm_sandbox_support(),
+    )
+    .await
+    .expect("hermetic sandboxed ACP initialize + session/new must always succeed");
+    assert_eq!(h_ver, 1);
+    assert_eq!(h_sid, "hermetic-sb-1");
+
+    let bin_name = SupportedProvider::Agy.descriptor().binary_name;
+    let Some(bin_path) = find_binary_on_path(bin_name) else {
+        assert_ne!(
+            std::env::var("AF_REQUIRE_LIVE_AGY").ok().as_deref(),
+            Some("1"),
+            "AF_REQUIRE_LIVE_AGY=1 set but {bin_name} binary is missing"
+        );
+        return;
+    };
+    let (protocol_version, session_id) = probe_sandboxed_agy_acp_session_new_with_support(
+        &bin_path,
+        &fx.repo,
+        &cfg,
+        probe_agy_pm_sandbox_support(),
+    )
+    .await
+    .expect("live sandboxed agy acp initialize + session/new must succeed");
     assert_eq!(protocol_version, 1);
     assert!(
         !session_id.trim().is_empty(),

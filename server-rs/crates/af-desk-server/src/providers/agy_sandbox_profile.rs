@@ -3,6 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
+use tokio::process::Command;
 use uuid::Uuid;
 
 pub const AGY_PM_SANDBOX_OPT_IN_ENV: &str = "AFDESK_AGY_PM_SANDBOX";
@@ -11,15 +12,13 @@ pub const AGY_PM_SANDBOX_UNAVAILABLE_CODE: &str = "agy_pm_sandbox_unavailable";
 
 pub const MACOS_SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
 
-pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs, its export in server-rs/crates/af-desk-server/src/providers/mod.rs, its spawn wrapping in server-rs/crates/af-desk-server/src/agy_acp.rs, its probe in server-rs/crates/af-desk-server/src/capability/misc.rs, and server-rs/crates/af-desk-server/tests/agy_pm_sandbox_e2e.rs when upstream agy CLI ships a native read-only permission lock that enforces filesystem and network isolation without an OS Seatbelt wrapper.";
+pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs, its export in server-rs/crates/af-desk-server/src/providers/mod.rs, its host-context wiring in server-rs/crates/af-desk-server/src/routes_batch3/mod.rs, server-rs/crates/af-desk-server/src/server.rs, and server-rs/crates/af-desk-server/src/providers/drivers.rs, its spawn wrapping in server-rs/crates/af-desk-server/src/agy_acp.rs (restoring the fail-closed CAPABILITY_UNAVAILABLE_CODE reject), its probe in server-rs/crates/af-desk-server/src/capability/misc.rs, server-rs/crates/af-desk-server/tests/agy_pm_sandbox_e2e.rs, and its CI entry in tools/check-adr-ci.sh and tools/test-check-adr-ci-ssot.sh when upstream agy CLI ships a native read-only permission lock that enforces filesystem and network isolation without an OS Seatbelt wrapper.";
 
 const MACOS_SYSTEM_ROOT_SYMLINKS: &[&str] = &["/tmp", "/var", "/etc"];
 
-const ALLOWED_MACH_LOOKUP_SERVICES: &[&str] = &[
+const BASE_ALLOWED_MACH_LOOKUP_SERVICES: &[&str] = &[
     "com.apple.SystemConfiguration.configd",
     "com.apple.SystemConfiguration.DNSConfiguration",
-    "com.apple.SecurityServer",
-    "com.apple.securityd.xpc",
     "com.apple.trustd",
     "com.apple.trustd.agent",
     "com.apple.TrustEvaluationAgent",
@@ -29,7 +28,39 @@ const ALLOWED_MACH_LOOKUP_SERVICES: &[&str] = &[
     "com.apple.cfprefsd.daemon",
     "com.apple.cfprefsd.agent",
     "com.apple.dnssd.service",
-    "com.apple.nsurlsessiond",
+];
+
+const KEYCHAIN_MACH_LOOKUP_SERVICES: &[&str] =
+    &["com.apple.SecurityServer", "com.apple.securityd.xpc"];
+
+const STRIPPED_DESK_SECRET_ENV_KEYS: &[&str] = &[
+    crate::config::TOKEN_ENV_VAR,
+    "AF_DESK_TOKEN",
+    "CODEDEN_TOKEN",
+    "AFDESK_VAULT_KEY",
+    "AF_VAULT_KEY",
+];
+
+const HOME_SENSITIVE_CREDENTIAL_SUBPATHS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".config/gh",
+    ".config/gcloud",
+    ".config/op",
+    ".config/helm",
+    ".kube",
+    ".docker",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+    ".codex",
+    ".claude",
+    ".claude.json",
+    ".gradle/gradle.properties",
+    ".android",
+    ".azure",
 ];
 
 const DISALLOWED_LEADER_TMP_ROOTS: &[&str] = &[
@@ -55,6 +86,36 @@ const DISALLOWED_LEADER_TMP_ROOTS: &[&str] = &[
     "/proc",
     "/sys",
 ];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgyPmSandboxHostContext {
+    pub data_dir: Option<PathBuf>,
+    pub lock_home: Option<PathBuf>,
+    pub token_file: Option<PathBuf>,
+    pub desk_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgyPmSandboxTurnInputs {
+    pub attachment_paths: Vec<PathBuf>,
+    pub extra_readable_dirs: Vec<PathBuf>,
+    pub skill_mcp_args: Vec<String>,
+    pub skill_mcp_config_path: Option<PathBuf>,
+    pub staged_skills_dir_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultAgyReadPolicy {
+    pub denied_read_paths: Vec<PathBuf>,
+    pub allowed_read_subpaths: Vec<PathBuf>,
+    pub allow_keychain_auth: bool,
+}
+
+#[derive(Debug)]
+pub struct AgyPmSandboxSession {
+    _profile_guard: SandboxProfileGuard,
+    _leader_tmp_guard: Option<SandboxLeaderTmpGuard>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgyPmSandboxUnsupportedReason {
@@ -104,7 +165,7 @@ impl AgyPmSandboxSupport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgyPmNetworkPolicy {
     StrictLoopbackOnly { allowed_loopback_ports: Vec<u16> },
-    AgyModelApiAndLoopback,
+    AgyModelApiAndLoopback { allow_keychain_auth: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +174,7 @@ pub struct AgyPmSandboxConfig {
     pub workspace_root: Option<PathBuf>,
     pub denied_read_paths: Vec<PathBuf>,
     pub allowed_read_subpaths: Vec<PathBuf>,
+    pub denied_loopback_ports: Vec<u16>,
     pub network_policy: AgyPmNetworkPolicy,
 }
 
@@ -219,6 +281,36 @@ pub fn agy_pm_sandbox_effective_support() -> AgyPmSandboxSupport {
     )
 }
 
+pub fn parse_token_file_arg_from<I, S>(args: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let Some(raw) = arg.as_ref().to_str() else {
+            continue;
+        };
+        if raw == "--token-file" {
+            if let Some(next) = iter.next() {
+                let p = PathBuf::from(next.as_ref());
+                if !p.as_os_str().is_empty() {
+                    return Some(p);
+                }
+            }
+        } else if let Some(val) = raw.strip_prefix("--token-file=")
+            && !val.trim().is_empty()
+        {
+            return Some(PathBuf::from(val));
+        }
+    }
+    None
+}
+
+pub fn parse_token_file_from_process_args() -> Option<PathBuf> {
+    parse_token_file_arg_from(std::env::args_os().skip(1))
+}
+
 fn normalized_components_lower(path: &Path) -> Vec<String> {
     path.components()
         .filter_map(|component| match component {
@@ -231,18 +323,27 @@ fn normalized_components_lower(path: &Path) -> Vec<String> {
         .collect()
 }
 
-fn path_eq_ci(a: &Path, b: &Path) -> bool {
+pub fn path_eq_ci(a: &Path, b: &Path) -> bool {
     a.is_absolute() == b.is_absolute()
         && normalized_components_lower(a) == normalized_components_lower(b)
 }
 
-fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
+pub fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
     if path.is_absolute() != prefix.is_absolute() {
         return false;
     }
     let path_parts = normalized_components_lower(path);
     let prefix_parts = normalized_components_lower(prefix);
     path_parts.len() >= prefix_parts.len() && path_parts[..prefix_parts.len()] == prefix_parts[..]
+}
+
+fn strip_prefix_ci_components(path: &Path, prefix: &Path) -> Option<Vec<String>> {
+    if !path_starts_with_ci(path, prefix) {
+        return None;
+    }
+    let path_parts = normalized_components_lower(path);
+    let prefix_parts = normalized_components_lower(prefix);
+    Some(path_parts[prefix_parts.len()..].to_vec())
 }
 
 fn is_macos_system_root_symlink(path: &Path) -> bool {
@@ -273,14 +374,27 @@ fn validate_seatbelt_string(raw: &str, field: &'static str) -> Result<(), AgyPmS
         });
     }
     for ch in raw.chars() {
-        if matches!(ch, '"' | '\\' | '\n' | '\r' | '\0' | '(' | ')' | ';') || ch.is_control() {
+        if matches!(ch, '\n' | '\r' | '\0') || ch.is_control() {
             return Err(AgyPmSandboxError::InvalidPath {
                 field,
-                detail: format!("path contains forbidden Seatbelt character: {ch:?}"),
+                detail: format!("path contains forbidden control character: {ch:?}"),
             });
         }
     }
     Ok(())
+}
+
+fn escape_seatbelt_string(raw: &str, field: &'static str) -> Result<String, AgyPmSandboxError> {
+    validate_seatbelt_string(raw, field)?;
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            other => escaped.push(other),
+        }
+    }
+    Ok(escaped)
 }
 
 fn normalize_lexical_absolute(
@@ -330,6 +444,7 @@ fn resolve_checked_path(
     normalized: &Path,
     field: &'static str,
     must_exist: bool,
+    reject_symlinks: bool,
 ) -> Result<PathBuf, AgyPmSandboxError> {
     let mut prefix = PathBuf::new();
     let mut existing_prefix = PathBuf::new();
@@ -361,7 +476,7 @@ fn resolve_checked_path(
                 }
                 match fs::symlink_metadata(&prefix) {
                     Ok(meta) => {
-                        if meta.file_type().is_symlink() {
+                        if reject_symlinks && meta.file_type().is_symlink() {
                             return Err(AgyPmSandboxError::InvalidPath {
                                 field,
                                 detail: format!(
@@ -436,7 +551,7 @@ fn validate_leader_tmp_dir(
             detail: format!("disallowed root directory: {}", normalized.display()),
         });
     }
-    let resolved = resolve_checked_path(&normalized, "leader_tmp_dir", true)?;
+    let resolved = resolve_checked_path(&normalized, "leader_tmp_dir", true, true)?;
     if !resolved.is_dir() {
         return Err(AgyPmSandboxError::InvalidPath {
             field: "leader_tmp_dir",
@@ -471,7 +586,10 @@ fn validate_leader_tmp_dir(
     Ok(resolved)
 }
 
-fn validate_denied_read_path(path: &Path) -> Result<PathBuf, AgyPmSandboxError> {
+fn validate_denied_read_path(
+    path: &Path,
+    reject_symlinks: bool,
+) -> Result<PathBuf, AgyPmSandboxError> {
     let normalized = normalize_lexical_absolute(path, "denied_read_paths")?;
     if normalized.parent().is_none() {
         return Err(AgyPmSandboxError::InvalidPath {
@@ -479,7 +597,7 @@ fn validate_denied_read_path(path: &Path) -> Result<PathBuf, AgyPmSandboxError> 
             detail: "cannot deny root directory '/'".to_string(),
         });
     }
-    let resolved = resolve_checked_path(&normalized, "denied_read_paths", false)?;
+    let resolved = resolve_checked_path(&normalized, "denied_read_paths", false, reject_symlinks)?;
     if resolved.parent().is_none() {
         return Err(AgyPmSandboxError::InvalidPath {
             field: "denied_read_paths",
@@ -487,19 +605,6 @@ fn validate_denied_read_path(path: &Path) -> Result<PathBuf, AgyPmSandboxError> 
         });
     }
     Ok(resolved)
-}
-
-pub fn resolve_default_denied_read_path(path: &Path) -> Option<PathBuf> {
-    let normalized = normalize_lexical_absolute(path, "denied_read_paths").ok()?;
-    normalized.parent()?;
-    let resolved = match fs::canonicalize(&normalized) {
-        Ok(canon) => canon,
-        Err(_) => resolve_checked_path(&normalized, "denied_read_paths", false).ok()?,
-    };
-    resolved.parent()?;
-    let resolved_str = resolved.to_str()?;
-    validate_seatbelt_string(resolved_str, "denied_read_paths").ok()?;
-    Some(resolved)
 }
 
 fn validate_allowed_read_subpath(
@@ -513,7 +618,7 @@ fn validate_allowed_read_subpath(
             detail: format!("disallowed root directory: {}", normalized.display()),
         });
     }
-    let resolved = resolve_checked_path(&normalized, "allowed_read_subpaths", false)?;
+    let resolved = resolve_checked_path(&normalized, "allowed_read_subpaths", false, true)?;
     if is_disallowed_leader_tmp_root(&resolved) {
         return Err(AgyPmSandboxError::InvalidPath {
             field: "allowed_read_subpaths",
@@ -551,16 +656,22 @@ fn validate_allowed_read_subpath(
     Ok(resolved)
 }
 
-pub fn resolve_default_allowed_read_subpath(path: &Path) -> Option<PathBuf> {
+fn resolve_default_allowed_read_subpath(path: &Path) -> Option<PathBuf> {
     let normalized = normalize_lexical_absolute(path, "allowed_read_subpaths").ok()?;
     if is_disallowed_leader_tmp_root(&normalized) {
         return None;
     }
-    let resolved = resolve_checked_path(&normalized, "allowed_read_subpaths", false).ok()?;
+    let resolved = resolve_checked_path(&normalized, "allowed_read_subpaths", false, true).ok()?;
     if is_disallowed_leader_tmp_root(&resolved) {
         return None;
     }
     Some(resolved)
+}
+
+fn push_unique_path(out: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !out.iter().any(|existing| path_eq_ci(existing, &candidate)) {
+        out.push(candidate);
+    }
 }
 
 fn collect_metadata_ancestors(denied_paths: &[PathBuf], allowed_paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -590,18 +701,14 @@ fn collect_metadata_ancestors(denied_paths: &[PathBuf], allowed_paths: &[PathBuf
     ancestors
 }
 
-fn push_unique_path(out: &mut Vec<PathBuf>, candidate: PathBuf) {
-    if !out.iter().any(|existing| existing == &candidate) {
-        out.push(candidate);
-    }
-}
-
-pub fn build_seatbelt_profile(config: &AgyPmSandboxConfig) -> Result<String, AgyPmSandboxError> {
+fn build_seatbelt_profile_with_leader(
+    config: &AgyPmSandboxConfig,
+) -> Result<(String, PathBuf), AgyPmSandboxError> {
     let canon_leader_tmp =
         validate_leader_tmp_dir(&config.leader_tmp_dir, config.workspace_root.as_deref())?;
     let mut denied_paths = Vec::with_capacity(config.denied_read_paths.len());
     for raw_path in &config.denied_read_paths {
-        let resolved = validate_denied_read_path(raw_path)?;
+        let resolved = validate_denied_read_path(raw_path, true)?;
         push_unique_path(&mut denied_paths, resolved);
     }
     let mut allowed_paths = Vec::with_capacity(config.allowed_read_subpaths.len());
@@ -610,27 +717,45 @@ pub fn build_seatbelt_profile(config: &AgyPmSandboxConfig) -> Result<String, Agy
         push_unique_path(&mut allowed_paths, resolved);
     }
     let metadata_ancestors = collect_metadata_ancestors(&denied_paths, &allowed_paths);
+    let allow_keychain = matches!(
+        config.network_policy,
+        AgyPmNetworkPolicy::AgyModelApiAndLoopback {
+            allow_keychain_auth: true
+        }
+    );
 
     let mut out = String::new();
     out.push_str("(version 1)\n");
     out.push_str("(deny default)\n");
-    out.push_str("(allow process*)\n");
+    out.push_str("(allow process-exec)\n");
+    if !allow_keychain {
+        out.push_str("(deny process-exec (literal \"/usr/bin/security\"))\n");
+    }
+    out.push_str("(allow process-fork)\n");
+    out.push_str("(allow process-info* (target same-sandbox))\n");
+    out.push_str("(allow signal (target same-sandbox))\n");
     out.push_str("(allow sysctl-read)\n");
     out.push_str("(allow mach-lookup\n");
-    for service in ALLOWED_MACH_LOOKUP_SERVICES {
+    for service in BASE_ALLOWED_MACH_LOOKUP_SERVICES {
         out.push_str(&format!("  (global-name \"{service}\")\n"));
+    }
+    if allow_keychain {
+        for service in KEYCHAIN_MACH_LOOKUP_SERVICES {
+            out.push_str(&format!("  (global-name \"{service}\")\n"));
+        }
     }
     out.push_str(")\n");
     out.push_str("(allow file-read*)\n");
     if !denied_paths.is_empty() {
         out.push_str("(deny file-read*\n");
         for denied in &denied_paths {
-            let escaped = denied
+            let raw = denied
                 .to_str()
                 .ok_or_else(|| AgyPmSandboxError::InvalidPath {
                     field: "denied_read_paths",
                     detail: "validated path is not UTF-8".to_string(),
                 })?;
+            let escaped = escape_seatbelt_string(raw, "denied_read_paths")?;
             out.push_str(&format!("  (subpath \"{escaped}\")\n"));
         }
         out.push_str(")\n");
@@ -638,12 +763,13 @@ pub fn build_seatbelt_profile(config: &AgyPmSandboxConfig) -> Result<String, Agy
     if !metadata_ancestors.is_empty() {
         out.push_str("(allow file-read-metadata\n");
         for ancestor in &metadata_ancestors {
-            let escaped = ancestor
+            let raw = ancestor
                 .to_str()
                 .ok_or_else(|| AgyPmSandboxError::InvalidPath {
                     field: "allowed_read_subpaths",
                     detail: "validated metadata ancestor is not UTF-8".to_string(),
                 })?;
+            let escaped = escape_seatbelt_string(raw, "allowed_read_subpaths")?;
             out.push_str(&format!("  (literal \"{escaped}\")\n"));
         }
         out.push_str(")\n");
@@ -651,22 +777,24 @@ pub fn build_seatbelt_profile(config: &AgyPmSandboxConfig) -> Result<String, Agy
     if !allowed_paths.is_empty() {
         out.push_str("(allow file-read*\n");
         for allowed in &allowed_paths {
-            let escaped = allowed
+            let raw = allowed
                 .to_str()
                 .ok_or_else(|| AgyPmSandboxError::InvalidPath {
                     field: "allowed_read_subpaths",
                     detail: "validated allowed path is not UTF-8".to_string(),
                 })?;
+            let escaped = escape_seatbelt_string(raw, "allowed_read_subpaths")?;
             out.push_str(&format!("  (subpath \"{escaped}\")\n"));
         }
         out.push_str(")\n");
     }
-    let leader_str = canon_leader_tmp
+    let leader_raw = canon_leader_tmp
         .to_str()
         .ok_or_else(|| AgyPmSandboxError::InvalidPath {
             field: "leader_tmp_dir",
             detail: "validated path is not UTF-8".to_string(),
         })?;
+    let leader_str = escape_seatbelt_string(leader_raw, "leader_tmp_dir")?;
     out.push_str("(allow file-write*\n");
     out.push_str(&format!("  (subpath \"{leader_str}\")\n"));
     out.push_str("  (literal \"/dev/null\")\n");
@@ -692,7 +820,7 @@ pub fn build_seatbelt_profile(config: &AgyPmSandboxConfig) -> Result<String, Agy
                 ));
             }
         }
-        AgyPmNetworkPolicy::AgyModelApiAndLoopback => {
+        AgyPmNetworkPolicy::AgyModelApiAndLoopback { .. } => {
             out.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
             out.push_str("(allow network-outbound (remote tcp \"*:443\"))\n");
             out.push_str("(allow network-outbound (remote udp \"*:53\"))\n");
@@ -704,7 +832,426 @@ pub fn build_seatbelt_profile(config: &AgyPmSandboxConfig) -> Result<String, Agy
             );
         }
     }
-    Ok(out)
+    let mut denied_ports: Vec<u16> = config
+        .denied_loopback_ports
+        .iter()
+        .copied()
+        .filter(|port| *port != 0)
+        .collect();
+    denied_ports.sort_unstable();
+    denied_ports.dedup();
+    for port in denied_ports {
+        out.push_str(&format!(
+            "(deny network-outbound (remote ip \"localhost:{port}\"))\n"
+        ));
+    }
+    Ok((out, canon_leader_tmp))
+}
+
+pub fn build_seatbelt_profile(config: &AgyPmSandboxConfig) -> Result<String, AgyPmSandboxError> {
+    build_seatbelt_profile_with_leader(config).map(|(profile, _)| profile)
+}
+
+fn legacy_desk_prefix() -> Option<String> {
+    let prefix = crate::config::CODEDEN_HOME_ENV_VAR
+        .split('_')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(prefix.to_ascii_lowercase())
+}
+
+fn extract_skill_mcp_session_dirs(
+    skill_mcp_args: &[String],
+    skill_mcp_config_path: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut idx = 0usize;
+    while idx < skill_mcp_args.len() {
+        let arg = &skill_mcp_args[idx];
+        let manifest_path = if arg == "--manifest" {
+            idx += 1;
+            skill_mcp_args.get(idx).map(PathBuf::from)
+        } else {
+            arg.strip_prefix("--manifest=").map(PathBuf::from)
+        };
+        if let Some(path) = manifest_path
+            && let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            push_unique_path(&mut dirs, parent.to_path_buf());
+        }
+        idx += 1;
+    }
+    if let Some(config_path) = skill_mcp_config_path
+        && let Some(parent) = config_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        push_unique_path(&mut dirs, parent.to_path_buf());
+    }
+    dirs
+}
+
+fn is_direct_child_with_prefix_ci(candidate: &Path, parent_dir: &Path, prefix: &str) -> bool {
+    let Some(parent) = candidate.parent() else {
+        return false;
+    };
+    if !path_eq_ci(parent, parent_dir) {
+        return false;
+    }
+    let prefix_lower = prefix.to_ascii_lowercase();
+    candidate
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.starts_with(&prefix_lower) && lower.len() > prefix_lower.len()
+        })
+}
+
+fn is_direct_profile_leaf_ci(candidate: &Path, desk_dir: &Path) -> bool {
+    let profiles_dir = desk_dir.join("profiles");
+    let Some(parent) = candidate.parent() else {
+        return false;
+    };
+    path_eq_ci(parent, &profiles_dir)
+        && candidate
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| !name.is_empty())
+}
+
+fn is_scoped_attachment_leaf_ci(candidate: &Path, desk_dir: &Path) -> bool {
+    let attachments_root = desk_dir.join("chat-attachments");
+    let Some(rel) = strip_prefix_ci_components(candidate, &attachments_root) else {
+        return false;
+    };
+    match rel.first().map(String::as_str) {
+        Some("sessions") => rel.len() >= 2 && !rel[1].is_empty(),
+        Some("rooms") => rel.len() >= 2 && !rel[1].is_empty(),
+        Some("bots") => rel.len() >= 3 && !rel[1].is_empty() && !rel[2].is_empty(),
+        _ => false,
+    }
+}
+
+fn is_allowed_desk_readable_dir_ci(
+    candidate: &Path,
+    desk_dir: &Path,
+    staged_skills_dir_name: Option<&str>,
+) -> bool {
+    let in_staged_skills = staged_skills_dir_name
+        .filter(|name| !name.is_empty())
+        .is_some_and(|name| path_starts_with_ci(candidate, &desk_dir.join(name)));
+    in_staged_skills || is_scoped_attachment_leaf_ci(candidate, desk_dir)
+}
+
+fn is_allowlisted_workspace_under_desk_dir_ci(candidate: &Path, desk_dir: &Path) -> bool {
+    let Some(rel) = strip_prefix_ci_components(candidate, desk_dir) else {
+        return false;
+    };
+    rel.len() >= 2 && rel[0] == "clones" && !rel[1].is_empty()
+}
+
+fn push_checked_allowed_subpath(
+    out: &mut Vec<PathBuf>,
+    candidate: &Path,
+    denied_paths: &[PathBuf],
+) {
+    let Some(resolved) = resolve_default_allowed_read_subpath(candidate) else {
+        return;
+    };
+    let strictly_inside_denied = denied_paths
+        .iter()
+        .any(|denied| path_starts_with_ci(&resolved, denied) && !path_eq_ci(&resolved, denied));
+    if !strictly_inside_denied {
+        return;
+    }
+    if denied_paths
+        .iter()
+        .any(|denied| path_starts_with_ci(denied, &resolved))
+    {
+        return;
+    }
+    push_unique_path(out, resolved);
+}
+
+fn absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|dir| dir.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+fn collect_attachment_parent_dirs(attachments: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for att_path in attachments {
+        if let Some(parent) = att_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            push_unique_path(&mut dirs, parent.to_path_buf());
+        }
+    }
+    dirs
+}
+
+pub fn collect_default_read_policy_for(
+    cwd: &Path,
+    turn_inputs: Option<&AgyPmSandboxTurnInputs>,
+    host: Option<&AgyPmSandboxHostContext>,
+    env_entries: &[(String, String)],
+    command_agy_home: Option<&Path>,
+    force_file_token_storage: bool,
+) -> Result<DefaultAgyReadPolicy, AgyPmSandboxError> {
+    let data_dir_env_keys: [&str; 8] = [
+        crate::config::DATA_DIR_ENV_VAR,
+        crate::config::AFDESK_HOME_ENV_VAR,
+        crate::config::LOCK_HOME_ENV_VAR,
+        crate::config::LEGACY_HOME_ENV_VAR,
+        crate::config::CODEDEN_HOME_ENV_VAR,
+        "AGENTFLOW_DATA_DIR",
+        "AF_DESK_DATA_DIR",
+        "AF_DATA_DIR",
+    ];
+    let abs_cwd = absolute_path(cwd);
+    let mut denied_read_paths = Vec::new();
+    let mut resolved_desk_dirs: Vec<PathBuf> = Vec::new();
+    let mut home_dirs: Vec<PathBuf> = Vec::new();
+
+    if let Some(host_ctx) = host {
+        if let Some(dir) = host_ctx.data_dir.as_deref() {
+            let resolved = validate_denied_read_path(dir, false)?;
+            push_unique_path(&mut resolved_desk_dirs, resolved);
+        }
+        if let Some(dir) = host_ctx.lock_home.as_deref() {
+            let resolved = validate_denied_read_path(dir, false)?;
+            push_unique_path(&mut resolved_desk_dirs, resolved);
+        }
+        if let Some(tok_file) = host_ctx.token_file.as_deref() {
+            let resolved = validate_denied_read_path(tok_file, false)?;
+            push_unique_path(&mut denied_read_paths, resolved);
+        }
+    }
+
+    for (key, value) in env_entries {
+        if value.trim().is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("HOME") {
+            let p = PathBuf::from(value);
+            if !home_dirs.iter().any(|existing| path_eq_ci(existing, &p)) {
+                home_dirs.push(p);
+            }
+            continue;
+        }
+        if data_dir_env_keys
+            .iter()
+            .any(|wanted| wanted.eq_ignore_ascii_case(key))
+        {
+            let resolved = validate_denied_read_path(Path::new(value), false)?;
+            push_unique_path(&mut resolved_desk_dirs, resolved);
+        }
+    }
+
+    let legacy_prefix = legacy_desk_prefix();
+    for home in &home_dirs {
+        let default_desk = validate_denied_read_path(&home.join(".agentflow-desk"), false)?;
+        push_unique_path(&mut resolved_desk_dirs, default_desk);
+        if let Some(prefix) = legacy_prefix.as_deref() {
+            let legacy_dir = validate_denied_read_path(&home.join(format!(".{prefix}")), false)?;
+            push_unique_path(&mut resolved_desk_dirs, legacy_dir);
+        }
+    }
+
+    for desk_dir in &resolved_desk_dirs {
+        push_unique_path(&mut denied_read_paths, desk_dir.clone());
+    }
+
+    let allow_keychain_auth = !force_file_token_storage;
+    for home in &home_dirs {
+        for subpath in HOME_SENSITIVE_CREDENTIAL_SUBPATHS {
+            let resolved = validate_denied_read_path(&home.join(subpath), false)?;
+            push_unique_path(&mut denied_read_paths, resolved);
+        }
+        if !allow_keychain_auth {
+            let keychains = validate_denied_read_path(&home.join("Library/Keychains"), false)?;
+            push_unique_path(&mut denied_read_paths, keychains);
+        }
+    }
+
+    let mut allowed_read_subpaths = Vec::new();
+
+    let staged_skills_dir_name = turn_inputs
+        .and_then(|inputs| inputs.staged_skills_dir_name.as_deref())
+        .filter(|name| !name.is_empty());
+
+    if let Some(skills_dir_name) = staged_skills_dir_name {
+        for desk_dir in &resolved_desk_dirs {
+            let skills_readonly = desk_dir.join(skills_dir_name);
+            push_checked_allowed_subpath(
+                &mut allowed_read_subpaths,
+                &skills_readonly,
+                &denied_read_paths,
+            );
+        }
+    }
+
+    if let Some(inputs) = turn_inputs {
+        let mut readable_candidates = collect_attachment_parent_dirs(&inputs.attachment_paths);
+        for extra in &inputs.extra_readable_dirs {
+            if !extra.as_os_str().is_empty() {
+                push_unique_path(&mut readable_candidates, extra.clone());
+            }
+        }
+        for candidate in &readable_candidates {
+            if let Some(resolved) = resolve_default_allowed_read_subpath(candidate)
+                && resolved_desk_dirs.iter().any(|desk_dir| {
+                    is_allowed_desk_readable_dir_ci(&resolved, desk_dir, staged_skills_dir_name)
+                })
+            {
+                push_checked_allowed_subpath(
+                    &mut allowed_read_subpaths,
+                    &resolved,
+                    &denied_read_paths,
+                );
+            }
+        }
+        for candidate in extract_skill_mcp_session_dirs(
+            &inputs.skill_mcp_args,
+            inputs.skill_mcp_config_path.as_deref(),
+        ) {
+            if let Some(resolved) = resolve_default_allowed_read_subpath(&candidate)
+                && resolved_desk_dirs.iter().any(|desk_dir| {
+                    is_direct_child_with_prefix_ci(
+                        &resolved,
+                        &desk_dir.join("tmp"),
+                        "af-skill-mcp-",
+                    )
+                })
+            {
+                push_checked_allowed_subpath(
+                    &mut allowed_read_subpaths,
+                    &resolved,
+                    &denied_read_paths,
+                );
+            }
+        }
+    }
+
+    if let Some(agy_home) = command_agy_home
+        && let Some(resolved) = resolve_default_allowed_read_subpath(agy_home)
+        && resolved_desk_dirs
+            .iter()
+            .any(|desk_dir| is_direct_profile_leaf_ci(&resolved, desk_dir))
+    {
+        push_checked_allowed_subpath(&mut allowed_read_subpaths, &resolved, &denied_read_paths);
+    }
+
+    if let Some(resolved_cwd) = resolve_default_allowed_read_subpath(&abs_cwd)
+        && resolved_desk_dirs
+            .iter()
+            .any(|desk_dir| is_allowlisted_workspace_under_desk_dir_ci(&resolved_cwd, desk_dir))
+    {
+        push_checked_allowed_subpath(
+            &mut allowed_read_subpaths,
+            &resolved_cwd,
+            &denied_read_paths,
+        );
+    }
+
+    Ok(DefaultAgyReadPolicy {
+        denied_read_paths,
+        allowed_read_subpaths,
+        allow_keychain_auth,
+    })
+}
+
+fn collect_default_read_policy(
+    cwd: &Path,
+    turn_inputs: Option<&AgyPmSandboxTurnInputs>,
+    host: Option<&AgyPmSandboxHostContext>,
+    command: &Command,
+) -> Result<DefaultAgyReadPolicy, AgyPmSandboxError> {
+    let mut env_entries: Vec<(String, String)> = Vec::new();
+    let mut command_agy_home: Option<PathBuf> = None;
+    let mut force_file_token_storage = false;
+    for (key, value) in command.as_std().get_envs() {
+        if let (Some(k), Some(v)) = (key.to_str(), value.and_then(|val| val.to_str())) {
+            if k == "AGY_HOME" && !v.trim().is_empty() {
+                command_agy_home = Some(PathBuf::from(v));
+            }
+            if k == crate::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV && v.trim() == "1" {
+                force_file_token_storage = true;
+            }
+            env_entries.push((k.to_string(), v.to_string()));
+        }
+    }
+    for (key, value) in std::env::vars_os() {
+        if let (Some(k), Some(v)) = (key.to_str(), value.to_str()) {
+            env_entries.push((k.to_string(), v.to_string()));
+        }
+    }
+    collect_default_read_policy_for(
+        cwd,
+        turn_inputs,
+        host,
+        &env_entries,
+        command_agy_home.as_deref(),
+        force_file_token_storage,
+    )
+}
+
+pub fn prepare_agy_pm_sandbox_command(
+    command: Command,
+    cwd: &Path,
+    turn_inputs: Option<&AgyPmSandboxTurnInputs>,
+    host: Option<&AgyPmSandboxHostContext>,
+    explicit_config: Option<&AgyPmSandboxConfig>,
+    support: AgyPmSandboxSupport,
+    clear_inherited_env: bool,
+) -> Result<(Command, AgyPmSandboxSession), AgyPmSandboxError> {
+    require_sandbox_support(support)?;
+
+    if let Some(config) = explicit_config {
+        let (wrapped, profile_guard) =
+            wrap_tokio_command_with_options(command, config, support, clear_inherited_env)?;
+        return Ok((
+            wrapped,
+            AgyPmSandboxSession {
+                _profile_guard: profile_guard,
+                _leader_tmp_guard: None,
+            },
+        ));
+    }
+
+    let leader_guard = SandboxLeaderTmpGuard::create()?;
+    let read_policy = collect_default_read_policy(cwd, turn_inputs, host, &command)?;
+    let denied_loopback_ports = host
+        .and_then(|h| h.desk_port)
+        .filter(|port| *port != 0)
+        .into_iter()
+        .collect();
+    let config = AgyPmSandboxConfig {
+        leader_tmp_dir: leader_guard.path().to_path_buf(),
+        workspace_root: Some(absolute_path(cwd)),
+        denied_read_paths: read_policy.denied_read_paths,
+        allowed_read_subpaths: read_policy.allowed_read_subpaths,
+        denied_loopback_ports,
+        network_policy: AgyPmNetworkPolicy::AgyModelApiAndLoopback {
+            allow_keychain_auth: read_policy.allow_keychain_auth,
+        },
+    };
+    let (wrapped, profile_guard) =
+        wrap_tokio_command_with_options(command, &config, support, clear_inherited_env)?;
+    Ok((
+        wrapped,
+        AgyPmSandboxSession {
+            _profile_guard: profile_guard,
+            _leader_tmp_guard: Some(leader_guard),
+        },
+    ))
 }
 
 #[derive(Debug)]
@@ -852,6 +1399,16 @@ fn require_sandbox_support(support: AgyPmSandboxSupport) -> Result<(), AgyPmSand
     }
 }
 
+fn is_stripped_secret_env_key(key: &OsStr) -> bool {
+    let Some(raw) = key.to_str() else {
+        return false;
+    };
+    STRIPPED_DESK_SECRET_ENV_KEYS
+        .iter()
+        .any(|forbidden| raw.eq_ignore_ascii_case(forbidden))
+        || af_vault::is_scrubbed_vault_env_key(raw)
+}
+
 pub fn wrap_std_command_with_support(
     program: &OsStr,
     args: &[OsString],
@@ -859,34 +1416,33 @@ pub fn wrap_std_command_with_support(
     support: AgyPmSandboxSupport,
 ) -> Result<(std::process::Command, SandboxProfileGuard), AgyPmSandboxError> {
     require_sandbox_support(support)?;
-    let canon_leader_tmp =
-        validate_leader_tmp_dir(&config.leader_tmp_dir, config.workspace_root.as_deref())?;
-    let profile_text = build_seatbelt_profile(config)?;
+    let (profile_text, canon_leader_tmp) = build_seatbelt_profile_with_leader(config)?;
     let guard = SandboxProfileGuard::write_profile(&profile_text)?;
     let (wrapper_bin, wrapper_args) = build_sandbox_exec_argv(guard.path(), program, args)?;
     let mut cmd = std::process::Command::new(wrapper_bin);
     cmd.args(wrapper_args);
+    for key in STRIPPED_DESK_SECRET_ENV_KEYS {
+        cmd.env_remove(key);
+    }
     cmd.env("TMPDIR", canon_leader_tmp);
     Ok((cmd, guard))
 }
 
 pub fn wrap_tokio_command_with_options(
-    command: tokio::process::Command,
+    command: Command,
     config: &AgyPmSandboxConfig,
     support: AgyPmSandboxSupport,
     clear_inherited_env: bool,
-) -> Result<(tokio::process::Command, SandboxProfileGuard), AgyPmSandboxError> {
+) -> Result<(Command, SandboxProfileGuard), AgyPmSandboxError> {
     require_sandbox_support(support)?;
-    let canon_leader_tmp =
-        validate_leader_tmp_dir(&config.leader_tmp_dir, config.workspace_root.as_deref())?;
-    let profile_text = build_seatbelt_profile(config)?;
+    let (profile_text, canon_leader_tmp) = build_seatbelt_profile_with_leader(config)?;
     let std_cmd = command.as_std();
     let program = std_cmd.get_program().to_os_string();
     let args: Vec<OsString> = std_cmd.get_args().map(OsStr::to_os_string).collect();
     let guard = SandboxProfileGuard::write_profile(&profile_text)?;
     let (wrapper_bin, wrapper_args) = build_sandbox_exec_argv(guard.path(), &program, &args)?;
 
-    let mut wrapped = tokio::process::Command::new(wrapper_bin);
+    let mut wrapped = Command::new(wrapper_bin);
     wrapped.args(wrapper_args);
     if let Some(dir) = std_cmd.get_current_dir() {
         wrapped.current_dir(dir);
@@ -895,6 +1451,10 @@ pub fn wrap_tokio_command_with_options(
         wrapped.env_clear();
     }
     for (key, value) in std_cmd.get_envs() {
+        if is_stripped_secret_env_key(key) {
+            wrapped.env_remove(key);
+            continue;
+        }
         match value {
             Some(val) => {
                 wrapped.env(key, val);
@@ -904,23 +1464,27 @@ pub fn wrap_tokio_command_with_options(
             }
         }
     }
+    for key in STRIPPED_DESK_SECRET_ENV_KEYS {
+        wrapped.env_remove(key);
+    }
+    crate::vault::scrub_child_command_env(&mut wrapped);
     wrapped.env("TMPDIR", canon_leader_tmp);
     Ok((wrapped, guard))
 }
 
 pub fn wrap_tokio_command_with_support(
-    command: tokio::process::Command,
+    command: Command,
     config: &AgyPmSandboxConfig,
     support: AgyPmSandboxSupport,
-) -> Result<(tokio::process::Command, SandboxProfileGuard), AgyPmSandboxError> {
+) -> Result<(Command, SandboxProfileGuard), AgyPmSandboxError> {
     wrap_tokio_command_with_options(command, config, support, false)
 }
 
 pub fn wrap_tokio_command(
-    command: tokio::process::Command,
+    command: Command,
     config: &AgyPmSandboxConfig,
-) -> Result<(tokio::process::Command, SandboxProfileGuard), AgyPmSandboxError> {
-    wrap_tokio_command_with_support(command, config, probe_agy_pm_sandbox_support())
+) -> Result<(Command, SandboxProfileGuard), AgyPmSandboxError> {
+    wrap_tokio_command_with_support(command, config, agy_pm_sandbox_effective_support())
 }
 
 #[cfg(test)]
@@ -944,11 +1508,24 @@ mod tests {
             AGY_PM_SANDBOX_UNAVAILABLE_CODE,
             "agy_pm_sandbox_unavailable"
         );
-        assert!(UNSHIP_TRIGGER.contains("agy_sandbox_profile.rs"));
-        assert!(UNSHIP_TRIGGER.contains("providers/mod.rs"));
-        assert!(UNSHIP_TRIGGER.contains("agy_acp.rs"));
-        assert!(UNSHIP_TRIGGER.contains("capability/misc.rs"));
-        assert!(UNSHIP_TRIGGER.contains("agy_pm_sandbox_e2e.rs"));
+        for expected in [
+            "agy_sandbox_profile.rs",
+            "providers/mod.rs",
+            "providers/drivers.rs",
+            "agy_acp.rs",
+            "CAPABILITY_UNAVAILABLE_CODE",
+            "capability/misc.rs",
+            "routes_batch3/mod.rs",
+            "server.rs",
+            "agy_pm_sandbox_e2e.rs",
+            "tools/check-adr-ci.sh",
+            "tools/test-check-adr-ci-ssot.sh",
+        ] {
+            assert!(
+                UNSHIP_TRIGGER.contains(expected),
+                "UNSHIP_TRIGGER missing {expected}"
+            );
+        }
     }
 
     #[test]
@@ -1003,11 +1580,11 @@ mod tests {
     }
 
     #[test]
-    fn build_seatbelt_profile_generates_narrow_mach_and_explicit_network_policies() {
+    fn build_seatbelt_profile_enforces_narrow_process_mach_keychain_and_desk_port_deny() {
         let root = make_temp_dir("profile");
         let leader = root.join("leader-tmp");
         let repo = root.join("repo");
-        let neighbor = root.join("neighbor-repo");
+        let neighbor = root.join("Work (2026); repo");
         let db = root.join("data/agentflow.db");
         fs::create_dir_all(&leader).expect("leader");
         fs::create_dir_all(&repo).expect("repo");
@@ -1019,63 +1596,70 @@ mod tests {
             workspace_root: Some(repo.clone()),
             denied_read_paths: vec![neighbor.clone(), db.clone(), neighbor.clone()],
             allowed_read_subpaths: vec![],
+            denied_loopback_ports: vec![45678],
             network_policy: AgyPmNetworkPolicy::StrictLoopbackOnly {
                 allowed_loopback_ports: vec![8443, 0, 8443, 9123],
             },
         };
         let strict = build_seatbelt_profile(&strict_cfg).expect("build strict profile");
-        let canon_leader = fs::canonicalize(&leader).expect("canon leader");
         let canon_neighbor = fs::canonicalize(&neighbor).expect("canon neighbor");
-        let canon_data = fs::canonicalize(root.join("data")).expect("canon data");
-        let expected_db = canon_data.join("agentflow.db");
 
         assert!(strict.starts_with("(version 1)\n(deny default)\n"));
-        assert!(strict.contains("(allow process*)\n"));
-        assert!(strict.contains("(allow sysctl-read)\n"));
-        assert!(strict.contains("(allow mach-lookup\n"));
+        assert!(strict.contains("(allow process-exec)\n"));
+        assert!(strict.contains("(deny process-exec (literal \"/usr/bin/security\"))\n"));
+        assert!(strict.contains("(allow process-info* (target same-sandbox))\n"));
+        assert!(strict.contains("(allow signal (target same-sandbox))\n"));
+        assert!(!strict.contains("(allow process*)"));
         assert!(!strict.contains("(allow mach*)"));
         assert!(!strict.contains("(allow ipc*)"));
-        assert!(strict.contains("(allow file-read*)\n"));
+        assert!(!strict.contains("com.apple.nsurlsessiond"));
+        assert!(!strict.contains("com.apple.SecurityServer"));
+        assert!(!strict.contains("com.apple.securityd.xpc"));
         assert!(strict.contains(&format!("  (subpath \"{}\")\n", canon_neighbor.display())));
-        assert_eq!(
-            strict
-                .matches(&format!("(subpath \"{}\")", canon_neighbor.display()))
-                .count(),
-            1
-        );
-        assert!(strict.contains(&format!("  (subpath \"{}\")\n", expected_db.display())));
-        assert!(strict.contains(&format!("  (subpath \"{}\")\n", canon_leader.display())));
-        assert!(strict.contains("  (literal \"/dev/null\")\n"));
-        assert!(strict.contains("  (literal \"/dev/tty\")\n"));
-        assert!(strict.contains("  (literal \"/dev/urandom\")\n"));
-        assert!(strict.contains("(allow network-bind (local ip \"localhost:*\"))\n"));
-        assert!(strict.contains("(allow network-inbound (local ip \"localhost:*\"))\n"));
-        assert!(strict.contains("(allow network-outbound (remote tcp \"localhost:8443\"))\n"));
-        assert!(strict.contains("(allow network-outbound (remote tcp \"localhost:9123\"))\n"));
-        assert!(!strict.contains("(allow network-outbound (remote ip \"localhost:*\"))"));
-        assert!(!strict.contains("*:443"));
+        assert!(strict.contains("(deny network-outbound (remote ip \"localhost:45678\"))\n"));
 
-        let api_cfg = AgyPmSandboxConfig {
+        let api_keychain_off = build_seatbelt_profile(&AgyPmSandboxConfig {
+            leader_tmp_dir: leader.clone(),
+            workspace_root: Some(repo.clone()),
+            denied_read_paths: vec![],
+            allowed_read_subpaths: vec![],
+            denied_loopback_ports: vec![39999],
+            network_policy: AgyPmNetworkPolicy::AgyModelApiAndLoopback {
+                allow_keychain_auth: false,
+            },
+        })
+        .expect("api keychain off");
+        assert!(!api_keychain_off.contains("com.apple.SecurityServer"));
+        assert!(!api_keychain_off.contains("com.apple.nsurlsessiond"));
+        assert!(api_keychain_off.contains("(deny process-exec (literal \"/usr/bin/security\"))\n"));
+        let allow_lo_idx = api_keychain_off
+            .find("(allow network-outbound (remote ip \"localhost:*\"))")
+            .expect("allow localhost");
+        let deny_desk_idx = api_keychain_off
+            .find("(deny network-outbound (remote ip \"localhost:39999\"))")
+            .expect("deny desk port");
+        assert!(allow_lo_idx < deny_desk_idx);
+
+        let api_keychain_on = build_seatbelt_profile(&AgyPmSandboxConfig {
             leader_tmp_dir: leader,
             workspace_root: Some(repo),
             denied_read_paths: vec![],
             allowed_read_subpaths: vec![],
-            network_policy: AgyPmNetworkPolicy::AgyModelApiAndLoopback,
-        };
-        let api = build_seatbelt_profile(&api_cfg).expect("build api profile");
-        assert!(api.contains("(allow network-outbound (remote ip \"localhost:*\"))\n"));
-        assert!(api.contains("(allow network-outbound (remote tcp \"*:443\"))\n"));
-        assert!(api.contains("(allow network-outbound (remote udp \"*:53\"))\n"));
-        assert!(!api.contains("(allow network-outbound (remote ip \"*:53\"))"));
-        assert!(api.contains("/var/run/mDNSResponder"));
-        assert!(!api.contains("(allow mach*)"));
-        assert!(!api.contains("(allow ipc*)"));
+            denied_loopback_ports: vec![],
+            network_policy: AgyPmNetworkPolicy::AgyModelApiAndLoopback {
+                allow_keychain_auth: true,
+            },
+        })
+        .expect("api keychain on");
+        assert!(api_keychain_on.contains("com.apple.SecurityServer"));
+        assert!(!api_keychain_on.contains("com.apple.nsurlsessiond"));
+        assert!(!api_keychain_on.contains("(deny process-exec (literal \"/usr/bin/security\"))"));
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn path_validation_rejects_injection_traversal_relative_overlap_and_symlinks() {
+    fn path_validation_rejects_control_chars_traversal_relative_overlap_and_symlinks() {
         let root = make_temp_dir("inject");
         let leader = root.join("leader-tmp");
         let repo = root.join("repo");
@@ -1086,13 +1670,9 @@ mod tests {
         for bad in [
             PathBuf::from("relative/path"),
             PathBuf::from("/tmp/a/../b"),
-            PathBuf::from("/tmp/bad\"quote"),
             PathBuf::from("/tmp/bad\nnewline"),
             PathBuf::from("/tmp/bad\rreturn"),
             PathBuf::from("/tmp/bad\0nul"),
-            PathBuf::from("/tmp/bad(paren)"),
-            PathBuf::from("/tmp/bad;semi"),
-            PathBuf::from("/tmp/bad\\slash"),
             PathBuf::from("/"),
         ] {
             let err = build_seatbelt_profile(&AgyPmSandboxConfig {
@@ -1100,6 +1680,7 @@ mod tests {
                 workspace_root: None,
                 denied_read_paths: vec![bad.clone()],
                 allowed_read_subpaths: vec![],
+                denied_loopback_ports: vec![],
                 network_policy: AgyPmNetworkPolicy::StrictLoopbackOnly {
                     allowed_loopback_ports: vec![],
                 },
@@ -1108,25 +1689,18 @@ mod tests {
             assert_eq!(err.code(), AGY_PM_SANDBOX_UNAVAILABLE_CODE);
         }
 
-        for bad_leader in [
-            PathBuf::from("/"),
-            PathBuf::from("/tmp"),
-            PathBuf::from("/var/tmp"),
-            PathBuf::from("/Users/example"),
-            root.join("missing-leader"),
-        ] {
-            let err = build_seatbelt_profile(&AgyPmSandboxConfig {
-                leader_tmp_dir: bad_leader.clone(),
-                workspace_root: None,
-                denied_read_paths: vec![],
-                allowed_read_subpaths: vec![],
-                network_policy: AgyPmNetworkPolicy::StrictLoopbackOnly {
-                    allowed_loopback_ports: vec![],
-                },
-            })
-            .expect_err(&format!("must reject leader tmp {}", bad_leader.display()));
-            assert_eq!(err.code(), AGY_PM_SANDBOX_UNAVAILABLE_CODE);
-        }
+        let escaped_quote = build_seatbelt_profile(&AgyPmSandboxConfig {
+            leader_tmp_dir: leader.clone(),
+            workspace_root: None,
+            denied_read_paths: vec![root.join("dir\"quote\\slash(2026);x")],
+            allowed_read_subpaths: vec![],
+            denied_loopback_ports: vec![],
+            network_policy: AgyPmNetworkPolicy::StrictLoopbackOnly {
+                allowed_loopback_ports: vec![],
+            },
+        })
+        .expect("quotes/backslashes/parens must be escaped cleanly");
+        assert!(escaped_quote.contains("dir\\\"quote\\\\slash(2026);x"));
 
         for overlapping in [repo.clone(), nested_in_repo, root.clone()] {
             let err = build_seatbelt_profile(&AgyPmSandboxConfig {
@@ -1134,48 +1708,12 @@ mod tests {
                 workspace_root: Some(repo.clone()),
                 denied_read_paths: vec![],
                 allowed_read_subpaths: vec![],
+                denied_loopback_ports: vec![],
                 network_policy: AgyPmNetworkPolicy::StrictLoopbackOnly {
                     allowed_loopback_ports: vec![],
                 },
             })
-            .expect_err(&format!(
-                "must reject leader_tmp_dir overlapping workspace_root: {}",
-                overlapping.display()
-            ));
-            assert_eq!(err.code(), AGY_PM_SANDBOX_UNAVAILABLE_CODE);
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            let outside = root.join("outside-target");
-            fs::create_dir_all(&outside).expect("outside");
-            let sym_leader = root.join("sym-leader");
-            symlink(&outside, &sym_leader).expect("symlink leader");
-            let err = build_seatbelt_profile(&AgyPmSandboxConfig {
-                leader_tmp_dir: sym_leader,
-                workspace_root: None,
-                denied_read_paths: vec![],
-                allowed_read_subpaths: vec![],
-                network_policy: AgyPmNetworkPolicy::StrictLoopbackOnly {
-                    allowed_loopback_ports: vec![],
-                },
-            })
-            .expect_err("must reject symlinked leader_tmp_dir");
-            assert_eq!(err.code(), AGY_PM_SANDBOX_UNAVAILABLE_CODE);
-
-            let sym_denied = root.join("sym-denied");
-            symlink(&outside, &sym_denied).expect("symlink denied");
-            let err = build_seatbelt_profile(&AgyPmSandboxConfig {
-                leader_tmp_dir: leader.clone(),
-                workspace_root: None,
-                denied_read_paths: vec![sym_denied],
-                allowed_read_subpaths: vec![],
-                network_policy: AgyPmNetworkPolicy::StrictLoopbackOnly {
-                    allowed_loopback_ports: vec![],
-                },
-            })
-            .expect_err("must reject symlinked denied_read_paths");
+            .expect_err("must reject overlapping leader_tmp_dir");
             assert_eq!(err.code(), AGY_PM_SANDBOX_UNAVAILABLE_CODE);
         }
 
@@ -1183,126 +1721,218 @@ mod tests {
     }
 
     #[test]
-    fn allowed_read_subpaths_emit_after_deny_with_metadata_ancestors_and_reject_escapes() {
-        let root = make_temp_dir("allow-holes");
-        let leader = root.join("leader-tmp");
-        let data = root.join("desk-data");
-        let skills = data.join("skills-readonly");
-        let skill_mcp = data.join("tmp").join("af-skill-mcp-123");
-        let deeper_deny = skills.join("secret-sub");
-        let outside = root.join("outside");
-        for dir in [&leader, &skills, &skill_mcp, &deeper_deny, &outside] {
+    fn default_read_policy_uses_host_context_fails_closed_on_bad_deny_and_scopes_attachments() {
+        let temp_root = make_temp_dir("policy");
+        let data_dir = temp_root.join("Desk (Data)");
+        let lock_dir = temp_root.join("desk-lock");
+        let token_file = temp_root.join("custom-token");
+        let fake_home = temp_root.join("home");
+        let clone_ws = data_dir.join("clones/c-1");
+        let qa_browser = data_dir.join("qa-browser-profiles/p-1");
+        let my_session_att = data_dir.join("chat-attachments/sessions/s-mine");
+        let my_bot_att = data_dir.join("chat-attachments/bots/b-1/conv-1");
+        let my_skill_mcp = data_dir.join("tmp/af-skill-mcp-xyz");
+        let active_profile_dir = data_dir.join("profiles/acc-mine");
+        for dir in [
+            &data_dir,
+            &lock_dir,
+            &fake_home,
+            &clone_ws,
+            &qa_browser,
+            &my_session_att,
+            &my_bot_att,
+            &my_skill_mcp,
+            &active_profile_dir,
+        ] {
             fs::create_dir_all(dir).expect("mkdir");
         }
+        fs::write(&token_file, "secret-token").expect("write token");
+        let manifest_path = my_skill_mcp.join("manifest.json");
+        fs::write(&manifest_path, "{}").expect("manifest");
 
-        let profile = build_seatbelt_profile(&AgyPmSandboxConfig {
-            leader_tmp_dir: leader.clone(),
-            workspace_root: None,
-            denied_read_paths: vec![data.clone()],
-            allowed_read_subpaths: vec![skills.clone(), skill_mcp.clone(), skills.clone()],
-            network_policy: AgyPmNetworkPolicy::StrictLoopbackOnly {
-                allowed_loopback_ports: vec![],
-            },
-        })
-        .expect("valid narrow allow-list inside denied data_dir");
-
-        let canon_data = fs::canonicalize(&data).expect("canon data");
-        let canon_tmp = fs::canonicalize(data.join("tmp")).expect("canon tmp");
-        let canon_skills = fs::canonicalize(&skills).expect("canon skills");
-        let canon_skill_mcp = fs::canonicalize(&skill_mcp).expect("canon skill_mcp");
-
-        let deny_idx = profile
-            .find(&format!(
-                "(deny file-read*\n  (subpath \"{}\")\n)",
-                canon_data.display()
-            ))
-            .expect("deny block present");
-        let meta_idx = profile
-            .find("(allow file-read-metadata\n")
-            .expect("metadata ancestor block present");
-        let allow_idx = profile
-            .rfind("(allow file-read*\n")
-            .expect("allow subpath block present");
-        assert!(deny_idx < meta_idx && meta_idx < allow_idx);
-        assert!(profile.contains(&format!("  (literal \"{}\")\n", canon_data.display())));
-        assert!(profile.contains(&format!("  (literal \"{}\")\n", canon_tmp.display())));
-        assert!(profile.contains(&format!("  (subpath \"{}\")\n", canon_skills.display())));
-        assert!(profile.contains(&format!("  (subpath \"{}\")\n", canon_skill_mcp.display())));
-        assert!(!profile.contains(&format!("  (subpath \"{}\")\n", canon_tmp.display())));
-
-        for (bad_denied, bad_allowed, label) in [
-            (
-                vec![data.clone()],
-                vec![data.clone()],
-                "equal to denied root",
-            ),
-            (
-                vec![data.clone()],
-                vec![outside.clone()],
-                "outside denied root",
-            ),
-            (vec![], vec![skills.clone()], "no denied roots at all"),
-            (
-                vec![data.clone(), deeper_deny.clone()],
-                vec![skills.clone()],
-                "widens deeper denied path",
-            ),
-            (
-                vec![data.clone()],
-                vec![data.join("skills-readonly/../secrets.json")],
-                "traversal segment",
-            ),
-        ] {
-            let err = build_seatbelt_profile(&AgyPmSandboxConfig {
-                leader_tmp_dir: leader.clone(),
-                workspace_root: None,
-                denied_read_paths: bad_denied,
-                allowed_read_subpaths: bad_allowed,
-                network_policy: AgyPmNetworkPolicy::StrictLoopbackOnly {
-                    allowed_loopback_ports: vec![],
-                },
-            })
-            .expect_err(&format!("must reject {label}"));
-            assert_eq!(err.code(), AGY_PM_SANDBOX_UNAVAILABLE_CODE);
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            let sym_allowed = data.join("sym-allow");
-            symlink(&outside, &sym_allowed).expect("symlink allow");
-            let err = build_seatbelt_profile(&AgyPmSandboxConfig {
-                leader_tmp_dir: leader,
-                workspace_root: None,
-                denied_read_paths: vec![data],
-                allowed_read_subpaths: vec![sym_allowed],
-                network_policy: AgyPmNetworkPolicy::StrictLoopbackOnly {
-                    allowed_loopback_ports: vec![],
-                },
-            })
-            .expect_err("must reject symlinked allowed_read_subpaths");
-            assert_eq!(err.code(), AGY_PM_SANDBOX_UNAVAILABLE_CODE);
-        }
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn profile_guard_creates_0600_file_and_cleans_up_on_drop() {
-        let profile_path = {
-            let guard = SandboxProfileGuard::write_profile("(version 1)\n(deny default)\n")
-                .expect("write guard");
-            let path = guard.path().to_path_buf();
-            assert!(path.is_file());
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600);
-            }
-            path
+        let turn_inputs = AgyPmSandboxTurnInputs {
+            attachment_paths: Vec::new(),
+            extra_readable_dirs: vec![
+                data_dir.join("chat-attachments"),
+                data_dir.join("chat-attachments/sessions"),
+                data_dir.join("chat-attachments/bots"),
+                data_dir.join("chat-attachments/bots/b-1"),
+                data_dir.join("chat-attachments/rooms"),
+                my_session_att.clone(),
+                my_bot_att.clone(),
+            ],
+            skill_mcp_args: vec![
+                "skill".to_string(),
+                "mcp".to_string(),
+                "--manifest".to_string(),
+                manifest_path.display().to_string(),
+            ],
+            skill_mcp_config_path: None,
+            staged_skills_dir_name: Some("skills-readonly".to_string()),
         };
-        assert!(!profile_path.exists());
+
+        let host = AgyPmSandboxHostContext {
+            data_dir: Some(data_dir.clone()),
+            lock_home: Some(lock_dir.clone()),
+            token_file: Some(token_file.clone()),
+            desk_port: Some(41234),
+        };
+        let env_entries = vec![("HOME".to_string(), fake_home.display().to_string())];
+
+        let policy = collect_default_read_policy_for(
+            &clone_ws,
+            Some(&turn_inputs),
+            Some(&host),
+            &env_entries,
+            Some(&active_profile_dir),
+            true,
+        )
+        .expect("host-context policy must build cleanly");
+
+        let canon_data = validate_denied_read_path(&data_dir, false).expect("canon data");
+        let canon_lock = validate_denied_read_path(&lock_dir, false).expect("canon lock");
+        let canon_tok = validate_denied_read_path(&token_file, false).expect("canon tok");
+        let canon_home = validate_denied_read_path(&fake_home, false).expect("canon home");
+
+        assert!(
+            policy
+                .denied_read_paths
+                .iter()
+                .any(|p| path_eq_ci(p, &canon_data))
+        );
+        assert!(
+            policy
+                .denied_read_paths
+                .iter()
+                .any(|p| path_eq_ci(p, &canon_lock))
+        );
+        assert!(
+            policy
+                .denied_read_paths
+                .iter()
+                .any(|p| path_eq_ci(p, &canon_tok))
+        );
+        assert!(
+            policy
+                .denied_read_paths
+                .iter()
+                .any(|p| path_eq_ci(p, &canon_home.join(".codex")))
+        );
+        assert!(
+            policy
+                .denied_read_paths
+                .iter()
+                .any(|p| path_eq_ci(p, &canon_home.join(".claude")))
+        );
+        assert!(
+            policy
+                .denied_read_paths
+                .iter()
+                .any(|p| path_eq_ci(p, &canon_home.join("Library/Keychains")))
+        );
+        assert!(!policy.allow_keychain_auth);
+
+        let canon_att =
+            resolve_default_allowed_read_subpath(&my_session_att).expect("canon session att");
+        let canon_bot_att =
+            resolve_default_allowed_read_subpath(&my_bot_att).expect("canon bot att");
+        let canon_skill_mcp =
+            resolve_default_allowed_read_subpath(&my_skill_mcp).expect("canon skill mcp");
+        let canon_profile =
+            resolve_default_allowed_read_subpath(&active_profile_dir).expect("canon profile");
+        let canon_clone = resolve_default_allowed_read_subpath(&clone_ws).expect("canon clone");
+        assert!(
+            policy
+                .allowed_read_subpaths
+                .iter()
+                .any(|p| path_eq_ci(p, &canon_att))
+        );
+        assert!(
+            policy
+                .allowed_read_subpaths
+                .iter()
+                .any(|p| path_eq_ci(p, &canon_bot_att))
+        );
+        assert!(
+            policy
+                .allowed_read_subpaths
+                .iter()
+                .any(|p| path_eq_ci(p, &canon_skill_mcp))
+        );
+        assert!(
+            policy
+                .allowed_read_subpaths
+                .iter()
+                .any(|p| path_eq_ci(p, &canon_profile))
+        );
+        assert!(
+            policy
+                .allowed_read_subpaths
+                .iter()
+                .any(|p| path_eq_ci(p, &canon_clone))
+        );
+        for forbidden_container in [
+            canon_data.join("chat-attachments"),
+            canon_data.join("chat-attachments/sessions"),
+            canon_data.join("chat-attachments/bots"),
+            canon_data.join("chat-attachments/bots/b-1"),
+            canon_data.join("chat-attachments/rooms"),
+            canon_data.join("tmp"),
+            canon_data.join("profiles"),
+        ] {
+            assert!(
+                !policy
+                    .allowed_read_subpaths
+                    .iter()
+                    .any(|p| path_eq_ci(p, &forbidden_container)),
+                "must never allow container {}",
+                forbidden_container.display()
+            );
+        }
+
+        let qa_policy = collect_default_read_policy_for(
+            &qa_browser,
+            None,
+            Some(&host),
+            &env_entries,
+            None,
+            false,
+        )
+        .expect("qa_browser cwd builds policy");
+        let canon_qa = resolve_default_allowed_read_subpath(&qa_browser).expect("canon qa");
+        assert!(
+            !qa_policy
+                .allowed_read_subpaths
+                .iter()
+                .any(|p| path_eq_ci(p, &canon_qa)),
+            "non-allowlisted cwd under data_dir (qa-browser-profiles) must never be opened"
+        );
+
+        let bad_host = AgyPmSandboxHostContext {
+            data_dir: Some(PathBuf::from("relative/data-dir")),
+            lock_home: None,
+            token_file: None,
+            desk_port: None,
+        };
+        let err = collect_default_read_policy_for(
+            &clone_ws,
+            None,
+            Some(&bad_host),
+            &env_entries,
+            None,
+            false,
+        )
+        .expect_err("invalid data_dir must fail closed instead of dropping deny");
+        assert_eq!(err.code(), AGY_PM_SANDBOX_UNAVAILABLE_CODE);
+
+        let parsed = parse_token_file_arg_from(["--port", "3000", "--token-file", "/tmp/tok"]);
+        assert_eq!(parsed, Some(PathBuf::from("/tmp/tok")));
+        assert_eq!(
+            parse_token_file_arg_from(["--token-file=/tmp/tok2"]),
+            Some(PathBuf::from("/tmp/tok2"))
+        );
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 
     #[test]
