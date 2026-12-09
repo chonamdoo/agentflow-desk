@@ -94,6 +94,7 @@
 | `tests/journeys/regression/r01-decision-card-negatives.journey.json` | 없음(`dc3` 병합됨) | 통과 | 통과 출력 + 변이 증명(R1-08·R1-09 양성 대조군이 있어 "항상 통과" 상태가 아님을 보인다) |
 | `tests/journeys/regression/r02-decision-card-grounding.journey.json` | 없음(`dc3` 병합됨) | 통과 | 통과 출력 + 변이 증명 |
 | `tests/journeys/regression/r03-decision-card-conversation-ref.journey.json` | `dc4-core-ref` | 실패(근거 종류 없음, `quote_not_found` 코드 없음) | 구현 전 실패 출력 + 구현 후 통과 출력 + 변이 증명 |
+| `tests/journeys/regression/r04-decision-card-guidance-delivery.journey.json` | `dc4-guidance` | 실패(새 문구 없음) | 구현 후 통과 출력 + 상수 되돌리기 변이 증명. 1:1 봇은 새 문구만(`conversation_ref` 없음), PM·오케스트레이터는 세션 전용 문구 포함, 룸 태그는 새 문구, 옛 `Do not infer` 없음 |
 
 - 공통 머리: `schemaVersion: 1`, `category: "regression"`(`tests/journeys/schema/journey.v1.schema.json:8`), `ciBucket: "ci2"`, `tiers: ["T0_fake"]`, `maxLiveTurns: 0`, `clients: ["clientA"]`, `fixtures.gitRepos`에 `src/target.rs`(2줄)를 둔 `main`. `j07`의 픽스처 모양이다(`tests/journeys/feature/j07-decision-cards.journey.json:1-22`).
 - `fakeScript`는 첫 일치가 적용되므로(관측 1) 시나리오마다 고유 마커 `R1_*`·`R2_*`·`R3_*`를 사용자 입력에 넣고 규칙의 `promptContains`로 건다. 한 마커가 다른 마커의 부분 문자열이면 안 되고, 세션은 이전 대화가 프롬프트에 실리므로(`session_runner.rs:868-897`) 앞 턴 마커가 뒤 턴 규칙에 일치하지 않게 마커를 서로 겹치지 않게 쓴다.
@@ -434,6 +435,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 
 - `origin`·`code`는 저장 뒤가 아니라 호스트가 정규화하는 동안 채우고, `triangulation`은 교차 확인이 실행될 때만 채워진다(`evidence-decision-cards.md` §4.7). 대체 문장이 이 사실에 맞게 쓴다.
 - 같은 문장 안에서 근거 종류 나열에 `conversation_ref`(`{"kind":"conversation_ref","quote":"..."}`: 사용자가 이 대화에서 한 말을 그대로 옮긴 인용, `messageId`는 대화 기록에서 직접 본 경우에만 쓰고 모르면 생략)를 더하고, MCP 도구 설명(`agy_routing.rs:380`)과 `evidence_item_schema`(`decision_evidence.rs:277`)의 설명도 같은 문장으로 맞춘다.
+- 1:1 봇과 룸 심층 탐색의 산문 안내(`DECISION_EVIDENCE_PROSE_GUIDANCE`)에는 `conversation_ref` 안내를 넣지 않는다. 이 경로의 블록은 호스트 검증 대상이 아니어서 `conversation_ref`가 `[미확인]`으로 표시된다(§4.5, `CONTRACTS.md` §26.8 11번). 안내는 세션 전용 상수 `SESSION_DECISION_EVIDENCE_PROSE_GUIDANCE`만 담는다.
 - 세 상수를 참조하는 시험은 상수 값을 사용한다(관측 21). 문구 문자열 자체를 고정한 소스 시험은 `server-rs`에 없다(`Do not infer`·`Never write` 직접 검색에서 `decision_evidence.rs` 상수 정의 3줄만 일치). 문서 사본에는 있으므로 `dc4-guidance`가 `evidence-decision-cards.md`의 사본(`:760`·`:863`·`:879` 근방)도 함께 고친다.
 
 ### 6.2 결정과 대안
@@ -451,7 +453,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 
 - 보호한다: 에이전트가 `origin`·`code`·`triangulation`을 직접 쓰면 입력 단계에서 거부·정리된다(`evidence-decision-cards.md` §4.7). 근거 없는 주장이 `[미확인]`으로 옮겨진다. 문구가 바뀌어도 이 호스트 강제가 같은 결과를 내야 한다. 이는 `r01`~`r03`과 기존 호스트 시험의 몫이다.
 - 보호하지 못한다: 모델이 새 문구를 따르는지. 가짜 프로바이더는 대본을 그대로 재생한다.
-- 안내 문구 전달 확인: 1:1 봇은 `fakeAssert.recording.instructionsContains`/`promptContains`와 `…NotContains`로 새 문구가 전달되고 옛 부정형 문장이 없음을 확인한다(`schema.rs:104-123`, 선례 `j01-bots.journey.json:13`·`:15`). MCP 도구 설명(`agy_routing.rs:380`)은 프롬프트가 아닌 도구 스키마에 실려 녹화에 남지 않으므로 기존 단위 시험(`agy_routing.rs:2566`)이 맡는다. 룸 태그 경로 안내(`room_runner.rs:1342`)와 세션 PM·오케스트레이터 안내(`session_runner.rs:544`, `:563`)가 녹화의 `instructions`와 `prompt` 중 어느 쪽에 실리는지는 구현 시 `dc4-guidance`가 실측해 시험에 반영한다 `[미확인]`.
+- 안내 문구 전달 확인: 1:1 봇은 `fakeAssert.recording.instructionsContains`/`promptContains`와 `…NotContains`로 새 문구가 전달되고 옛 부정형 문장이 없음을 확인한다(`schema.rs:104-123`, 선례 `j01-bots.journey.json:13`·`:15`). MCP 도구 설명(`agy_routing.rs:380`)은 프롬프트가 아닌 도구 스키마에 실려 녹화에 남지 않으므로 기존 단위 시험(`agy_routing.rs:2566`)이 맡는다. 룸 태그 경로 안내(`room_runner.rs:1342`)와 세션 PM·오케스트레이터 안내(`session_runner.rs:544`, `:563`)는 모두 녹화의 `instructions`에 실린다(`dc4-guidance` 실측, `prompt`에는 없다). `tests/journeys/regression/r04-decision-card-guidance-delivery.journey.json`이 1:1 봇·룸 태그·PM·오케스트레이터의 `instructionsContains`와 `instructionsNotContains`로 이를 고정한다.
 - 모델 행동 효과: 변경 뒤 쌓이는 `decision_card_metrics`의 `codes_json`(`no_evidence` 비율)·`kinds_json`으로 본다. 변경 전 기준선은 0건이라 전후 비교는 하지 않는다(G-a 확정).
 
 ## 7. 시험 표
@@ -500,8 +502,8 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 | `T-met-api` | `dc4-core-metrics` | `GET /api/decision-metrics/summary` 집계 값, 잘못된 `since`·`surface` | 심은 행의 합계와 일치, 잘못된 입력은 `400` |
 | `T-met-off` | `dc4-core-metrics` | `is_class_b_disabled_values` 주입값이 켜짐이면 행이 생기지 않고 `GET /api/decision-metrics/summary`가 `404 decision_metrics_disabled`, 꺼짐이면 생김 | 둘 다 확인 |
 | `T-met-journey` | `dc4-reg-metrics` | `r02`·`r03` 뒤 `GET /api/decision-metrics/summary`로 카드 수와 코드별 합계 | 심은 시나리오 개수와 일치 |
-| `T-guid-delivery` | `dc4-guidance` | 1:1 봇 녹화의 `instructionsContains` 새 문구, `…NotContains` 옛 문구. MCP·룸·세션 상수 단위 시험 | 통과 |
-| `T-guid-regress` | `dc4-guidance` | 문구 변경 뒤 `r01`~`r03` 재실행 | 변경 전과 같은 통과 |
+| `T-guid-delivery` | `dc4-guidance` | `r04`: 1:1 봇·룸 태그·PM·오케스트레이터 녹화의 `instructionsContains` 새 문구, `…NotContains` 옛 문구(1:1 봇은 `conversation_ref`도 없음), `promptNotContains` 옛 문구. MCP 도구 설명 단위 시험 | 통과 |
+| `T-guid-regress` | `dc4-guidance` | 문구 변경 뒤 `r01`~`r03` 재실행(`r04` 포함 디렉터리 실행) | 변경 전과 같은 통과 |
 | `T-wire` (ADR-0029) | `dc4-core-ref`·`dc4-core-metrics` | `g1_wiring_gate`, `gen-ts-contracts --check`, `af-feature-map-check`, `bash tools/check-adr-ci.sh` 2·7·9·11단계(명령은 `decision-card-core-grounding-a2ui.md` §6 참조) | 통과 |
 
 각 시험은 구현 패키지가 PR에 명령과 출력을 붙인다(`REVIEW.md` §8). 시험 이름과 정확한 `cargo test` 필터는 구현 시 정한다 `[미확인]`.
@@ -527,7 +529,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 | `dc4-e2e-web` | `app/apps/web/e2e/session-decision-card.spec.ts` | `dc4-web`, `dc4-db`, `dc4-core-ref` | `T-ref-e2e-web` |
 | `dc4-e2e-ios` | `mobile/ios/Packages/AgentFlowKitRealServerTests/**/SessionDecisionCardRealServerTests.swift` | `dc4-ios`, `dc4-db`, `dc4-core-ref` | `T-ref-e2e-ios` |
 | `dc4-e2e-android` | 수동 에뮬레이터 E2E 증거(PR 본문), 보조 `DecisionCardRenderTest.kt` | `dc4-android`, `dc4-db`, `dc4-core-ref` | `T-ref-e2e-android` |
-| `dc4-guidance` | `server-rs/crates/af-desk-server/src/decision_evidence.rs`(상수 문장), `agy_routing.rs`(도구 설명), `design/SPEC/notes/evidence-decision-cards.md`(문구 사본) | `dc4-core-ref`·`dc4-core-metrics`(같은 파일), `dc4-reg-neg`·`dc4-reg-ground`·`dc4-reg-ref` 통과 | `T-guid-*` |
+| `dc4-guidance` | `server-rs/crates/af-desk-server/src/decision_evidence.rs`(상수 문장), `agy_routing.rs`(도구 설명), `session_runner.rs`(PM·오케스트레이터가 세션 전용 상수 사용), `tests/journeys/regression/r04-decision-card-guidance-delivery.journey.json`, `design/SPEC/notes/evidence-decision-cards.md`(문구 사본) | `dc4-core-ref`·`dc4-core-metrics`(같은 파일), `dc4-reg-neg`·`dc4-reg-ground`·`dc4-reg-ref` 통과 | `T-guid-*` |
 
 **불변식: 모든 패키지 PR은 병합된 상태에서 워크스페이스가 컴파일돼야 한다.** 시그니처를 바꾸는 패키지는 그 시그니처의 모든 호출자를 같은 PR에서 바꾼다(shim·옛 시그니처 유지 금지). 이 규칙 때문에 `TurnOrigin`과 그 서버 호출자가 `dc4-db`에 함께 있다.
 
@@ -559,11 +561,11 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 - 세션 소유자 항목 읽기·직전 항목 읽기·`MAX(position)`·퍼지 묘비 쿼리의 계획은 `dc4-db`가 `EXPLAIN QUERY PLAN` 시험으로 고정했다(인덱스 사용, 전체 스캔·임시 정렬 없음). 실제 소요 시간은 측정하지 않았다 `[미확인]`.
 - 확인 쌍 64개 × 1 MiB 최악 입력의 소요 시간(§4.3). `T-ref-limits`가 통과만 확인한다.
 - 해소(`dc4-core-ref`): `ActionProposalSpec.evidence_summary`는 MCP 도구 응답 요약 줄에만 쓰이고 카드 저장(`proposal_spec_to_db_insert`)에는 실리지 않으며, 정규화가 옮긴 `unverified`와 판정 결과는 `spec.evidence`와 옵션 주장으로 저장에 전달되므로 카드 저장에는 추가 배선이 필요 없다. 지표는 이 요약을 읽는다: `dc4-core-metrics`가 요약에 판정 결과(`extra.grounding`)와 옮긴 항목의 코드별 개수를 더해 `room_runner.rs`의 생성 기록(§5.3)에 쓴다.
-- 룸 태그 경로 안내와 세션 PM·오케스트레이터 안내가 녹화의 `instructions`/`prompt` 중 어디에 실리는지(§6.3). `dc4-guidance`가 실측한다.
+- 해소(`dc4-guidance`): 룸 태그 경로 안내와 세션 PM·오케스트레이터 안내는 녹화의 `instructions`에 실린다(§6.3, `r04`).
 - 읽기 API가 클라이언트 표시 가림 규칙(`snapshot.capabilities`)의 대상인지(§5.5). 화면이 없어 아닐 것으로 본다.
 
 ## 11. Unship (`ADR-0002` §2.3)
 
 - `conversation_ref` 대조(`conversation_grounding.rs`, `UNSHIP_TRIGGER` 상수 선언)는 Class B다. 3개월 실측에서 `quote_not_found`와 `conversation_ref` 근거가 결정 카드 근거의 1% 미만이면 판정기의 대화 분기와 허용 키를 지우고 클라이언트 칩 분기를 제거한다. 순수 정규화와 강등 규칙, 소유자 표시(`input.origin`)는 영구 코어(Class A) 쪽에 남는다.
 - `decision_card_metrics`와 지표 기록(`decision_metrics.rs`, `UNSHIP_TRIGGER` 상수 선언)은 Class B다. 도구 출력 저장안(보류)에 대한 판단이 끝나면 테이블·API·기록 호출을 모두 지운다. 판단 전에도 `AFDESK_B_OFF`로 끌 수 있다.
-- 회귀 세트 `tests/journeys/regression/r0*`는 지우지 않는다. 호스트 강제 규칙이 남는 한 필요하다.
+- 회귀 세트 `tests/journeys/regression/r0*`는 지우지 않는다. 호스트 강제 규칙이 남는 한 필요하다. 예외로 `r04`는 안내 상수 문구를 고정하므로 안내 상수를 지울 때 함께 지운다.

@@ -541,7 +541,7 @@ fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
          {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
          {AGENTFLOW_NAMING_INSTRUCTION} \
          {}",
-        crate::decision_evidence::DECISION_EVIDENCE_PROSE_GUIDANCE
+        crate::decision_evidence::SESSION_DECISION_EVIDENCE_PROSE_GUIDANCE
     )
 }
 
@@ -560,7 +560,7 @@ fn build_orchestrator_role_prompt(clean_cwd: &str) -> String {
          {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
          {AGENTFLOW_NAMING_INSTRUCTION} \
          {}",
-        crate::decision_evidence::DECISION_EVIDENCE_PROSE_GUIDANCE
+        crate::decision_evidence::SESSION_DECISION_EVIDENCE_PROSE_GUIDANCE
     )
 }
 
@@ -14599,8 +14599,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
     fn s25_pm_and_orchestrator_prompts_include_decision_evidence_prose_guidance() {
         let pm = super::build_pm_role_prompt(Some("Desk"), "/tmp/project");
         let orch = super::build_orchestrator_role_prompt("/tmp/home");
-        assert!(pm.contains(crate::decision_evidence::DECISION_EVIDENCE_PROSE_GUIDANCE));
-        assert!(orch.contains(crate::decision_evidence::DECISION_EVIDENCE_PROSE_GUIDANCE));
+        assert!(pm.contains(crate::decision_evidence::SESSION_DECISION_EVIDENCE_PROSE_GUIDANCE));
+        assert!(orch.contains(crate::decision_evidence::SESSION_DECISION_EVIDENCE_PROSE_GUIDANCE));
     }
 
     #[tokio::test]
