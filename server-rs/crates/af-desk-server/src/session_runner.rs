@@ -5452,6 +5452,22 @@ async fn fail_turn_and_notify_extra(
     sync_db_events_and_notify(db, realtime).await;
 }
 
+async fn build_session_turn_genui_blocks(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+    text: &str,
+) -> Vec<Value> {
+    if !text.contains("```") && !text.contains("~~~") {
+        return Vec::new();
+    }
+    let root = resolve_session_read_workspace_dir(db, data_dir, session)
+        .await
+        .ok()
+        .map(PathBuf::from);
+    crate::session_genui::build_session_genui_blocks_in(text, root).await
+}
+
 async fn complete_turn_and_notify(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
@@ -5459,10 +5475,8 @@ async fn complete_turn_and_notify(
     text: String,
     resume_token: Option<String>,
     file_evidence: Option<Value>,
-    ground_root: Option<&Path>,
+    genui_blocks: Vec<Value>,
 ) -> (bool, bool) {
-    let genui_blocks =
-        crate::session_genui::build_session_genui_blocks_in(&text, ground_root).await;
     let sid = turn.session.id.clone();
     let tid = turn.thread_id.to_string();
     let trid = turn.turn_id.to_string();
@@ -5736,6 +5750,13 @@ async fn route_session_bot_mention(
             "봇 목록을 읽을 수 없습니다.",
         )),
     };
+    let handoff_blocks = match &result {
+        Ok((text, _)) => {
+            build_session_turn_genui_blocks(&runtime.db, &runtime.data_dir, turn.session, text)
+                .await
+        }
+        Err(_) => Vec::new(),
+    };
     let session_lock = runtime.state.session_lock(&turn.session.id);
     let _session_guard = session_lock.lock().await;
     if finish_active_turn_handle(&runtime.state, &turn.session.id, turn.turn_id, cancel) {
@@ -5750,7 +5771,7 @@ async fn route_session_bot_mention(
                 text,
                 None,
                 files,
-                None,
+                handoff_blocks,
             )
             .await;
         }
@@ -7677,6 +7698,12 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             invocation_id: &trace.invocation_id,
             emit_native_provider_limit: true,
         };
+        let genui_blocks = match &outcome {
+            Ok(output) => {
+                build_session_turn_genui_blocks(&db, &data_dir, &session, &output.parsed.text).await
+            }
+            Err(_) => Vec::new(),
+        };
         let session_lock = state.session_lock(&session.id);
         let _session_guard = session_lock.lock().await;
         if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
@@ -7883,7 +7910,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                         output.parsed.text,
                         output.parsed.resume_token,
                         files,
-                        Some(Path::new(&preferred_cwd)),
+                        genui_blocks,
                     )
                     .await;
                     if committed && identity_matches {
@@ -14646,7 +14673,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "done".to_string(),
             Some("tok-c1".to_string()),
             None,
-            None,
+            Vec::new(),
         )
         .await;
         assert!(committed);
@@ -14676,7 +14703,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "late".to_string(),
             Some("tok-c2".to_string()),
             None,
-            None,
+            Vec::new(),
         )
         .await;
         assert!(!committed2);

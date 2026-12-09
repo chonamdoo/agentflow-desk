@@ -355,7 +355,18 @@ fn candidate_project_id(card: &Value) -> Option<String> {
     found
 }
 
-fn registered_repo_root(db: &DeskDb, project_id: Option<&str>) -> Option<PathBuf> {
+pub(crate) fn genui_block_project_id(block: &Value) -> Option<String> {
+    [
+        "/projectId",
+        "/content/projectId",
+        "/content/payload/projectId",
+        "/payload/projectId",
+    ]
+    .into_iter()
+    .find_map(|p| non_empty(block.pointer(p)))
+}
+
+pub(crate) fn registered_repo_root(db: &DeskDb, project_id: Option<&str>) -> Option<PathBuf> {
     let pid = project_id.map(str::trim).filter(|s| !s.is_empty())?;
     db.list_projects(false)
         .ok()?
@@ -677,14 +688,7 @@ pub async fn handle_bot_genui_triangulate(
         Err(err) => return db_error_response(err, &b1),
     };
     let bid_db = bot_id.to_string();
-    let pid = [
-        "/projectId",
-        "/content/projectId",
-        "/content/payload/projectId",
-        "/payload/projectId",
-    ]
-    .into_iter()
-    .find_map(|p| non_empty(snapshot.pointer(p)));
+    let pid = genui_block_project_id(&snapshot);
     let explicit =
         non_empty(snapshot.get("provider")).and_then(|p| SupportedProvider::from_id(&p).ok());
     let loaded = run_db(ctx.db, move |d| {

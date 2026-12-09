@@ -92,6 +92,7 @@ server-rs/crates/af-desk-server/tests/codeden_679_provider_disable.rs
 server-rs/crates/af-desk-server/tests/codeden_684_project_config_http.rs
 server-rs/crates/af-desk-server/tests/combo_e2e_matrix.rs
 server-rs/crates/af-desk-server/tests/dark_factory_integration.rs
+server-rs/crates/af-desk-server/tests/dc3_grounding_wiring_e2e.rs
 server-rs/crates/af-desk-server/tests/decision_card_hostile_fixtures.rs
 server-rs/crates/af-desk-server/tests/decision_evidence_e2e.rs
 server-rs/crates/af-desk-server/tests/deep_drill_bot_e2e.rs

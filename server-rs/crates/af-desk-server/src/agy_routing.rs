@@ -99,6 +99,7 @@ pub struct RoomRouteSpec {
     pub allow_summary: bool,
     pub allow_readonly_lookup: bool,
     pub allow_action_proposal: bool,
+    pub grounding: Option<crate::decision_grounding::RoomGroundingScope>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +128,7 @@ pub(crate) struct ActionProposalSpec {
     pub(crate) ttl_seconds: i64,
     pub(crate) evidence: Option<Box<CardEvidence>>,
     pub(crate) evidence_summary: EvidenceNormalizationSummary,
+    pub(crate) grounded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -584,6 +586,7 @@ pub fn routing_mcp_catalog_entry() -> Value {
             allow_summary: true,
             allow_readonly_lookup: true,
             allow_action_proposal: true,
+            grounding: None,
         })
         .tool_definitions(),
     );
@@ -960,6 +963,7 @@ pub(crate) fn validate_action_proposal_with_mode(
         ttl_seconds,
         evidence,
         evidence_summary,
+        grounded: false,
     })
 }
 
@@ -1741,9 +1745,16 @@ impl RoutingShared {
                 }
             }
             PROPOSE_NEXT_ACTIONS_TOOL => {
-                let proposal = match validate_action_proposal(arguments) {
+                let mut proposal = match validate_action_proposal(arguments) {
                     Ok(proposal) => proposal,
                     Err(problem) => return Ok(tool_result(&problem, true)),
+                };
+                let grounding_line = match &self.toolset {
+                    RoutingToolset::Room(RoomRouteSpec {
+                        grounding: Some(scope),
+                        ..
+                    }) => Some(scope.ground(&mut proposal).await.format_mcp_summary()),
+                    _ => None,
                 };
                 let mut decision = self.decision.lock().expect("routing decision");
                 match &mut *decision {
@@ -1754,7 +1765,11 @@ impl RoutingShared {
                     }
                     DecisionSlot::Open(open) => {
                         let count = proposal.options.len();
-                        let summary_line = proposal.evidence_summary.format_mcp_summary();
+                        let mut summary_line = proposal.evidence_summary.format_mcp_summary();
+                        if let Some(line) = grounding_line {
+                            summary_line.push('\n');
+                            summary_line.push_str(&line);
+                        }
                         open.proposal = Some(proposal);
                         Ok(tool_result(
                             &format!(
@@ -1853,6 +1868,7 @@ mod tests {
             allow_summary: pipeline,
             allow_readonly_lookup: false,
             allow_action_proposal: false,
+            grounding: None,
         })
     }
 
@@ -1864,6 +1880,7 @@ mod tests {
             allow_summary: true,
             allow_readonly_lookup: true,
             allow_action_proposal: true,
+            grounding: None,
         })
     }
 
@@ -2442,6 +2459,7 @@ mod tests {
             allow_summary: true,
             allow_readonly_lookup: false,
             allow_action_proposal: true,
+            grounding: None,
         });
         let server = RoutingMcpServer::start(spec).await.expect("start");
         server.decision_gate().open();
@@ -2612,6 +2630,7 @@ mod tests {
             allow_summary: true,
             allow_readonly_lookup: false,
             allow_action_proposal: false,
+            grounding: None,
         })
         .tool_definitions();
         let to_prop = &room_defs[0]["inputSchema"]["properties"]["to"];

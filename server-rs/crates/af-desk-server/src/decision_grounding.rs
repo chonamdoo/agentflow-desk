@@ -1,19 +1,22 @@
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use af_desk_db::DeskDb;
 use serde_json::{Map, Value};
 
 use crate::agy_routing::ActionProposalSpec;
 use crate::decision_evidence::{
-    CardEvidence, EvidenceClaim, EvidenceItem, GENUI_CONTAINER_PATHS, MAX_UNVERIFIED_ITEMS,
-    OptionClaims, Recommendation, UnverifiedItem, container_has_any_evidence_field,
-    genui_block_allows_options, resolve_genui_options_key,
+    CardEvidence, EvidenceClaim, EvidenceItem, GENUI_CONTAINER_PATHS, MAX_EVIDENCE_JSON_BYTES,
+    MAX_UNVERIFIED_ITEMS, OptionClaims, Recommendation, UnverifiedItem,
+    container_has_any_evidence_field, evidence_rejected_card, genui_block_allows_options,
+    resolve_genui_options_key,
 };
+use crate::decision_grounding_scalars::{
+    FILE_ADMIT_SKIP, GROUNDING_LINE_OUT_OF_RANGE, admit_grounding_file, classify_line_range,
+};
+use crate::file_line_check::{count_file_lines, file_line_numbers_valid, normalize_file_line_path};
 
-pub const MAX_GROUNDING_FILE_BYTES: u64 = 4 * 1024 * 1024;
-pub const MAX_GROUNDING_FILES_PER_TURN: usize = 32;
 pub const CODE_FILE_NOT_FOUND: &str = "file_not_found";
 pub const CODE_LINE_OUT_OF_RANGE: &str = "line_out_of_range";
 const CODE_INVALID_EVIDENCE: &str = "invalid_evidence";
@@ -33,6 +36,13 @@ impl GroundingSummary {
         self.recommendation_removed |= other.recommendation_removed;
         self.grounding_skipped += other.grounding_skipped;
     }
+
+    pub fn format_mcp_summary(&self) -> String {
+        format!(
+            "file_line_grounding dropped_evidence={} moved={} recommendation_removed={} skipped={}",
+            self.dropped_evidence, self.moved, self.recommendation_removed, self.grounding_skipped
+        )
+    }
 }
 
 type LineCount = Result<usize, &'static str>;
@@ -42,33 +52,21 @@ pub struct FileLineGrounder {
     lines: HashMap<String, LineCount>,
 }
 
-fn count_lines(canonical_root: &Path, rel: &str) -> LineCount {
-    let canonical = fs::canonicalize(canonical_root.join(rel)).map_err(|_| CODE_FILE_NOT_FOUND)?;
-    if !canonical.starts_with(canonical_root) {
-        return Err(CODE_FILE_NOT_FOUND);
-    }
-    let meta = fs::metadata(&canonical).map_err(|_| CODE_FILE_NOT_FOUND)?;
-    if !meta.is_file() || meta.len() > MAX_GROUNDING_FILE_BYTES {
-        return Err(CODE_FILE_NOT_FOUND);
-    }
-    let mut buf = Vec::new();
-    File::open(&canonical)
-        .and_then(|f| f.take(MAX_GROUNDING_FILE_BYTES + 1).read_to_end(&mut buf))
-        .map_err(|_| CODE_FILE_NOT_FOUND)?;
-    if buf.len() as u64 > MAX_GROUNDING_FILE_BYTES {
-        return Err(CODE_FILE_NOT_FOUND);
-    }
-    let newlines = buf.iter().filter(|b| **b == b'\n').count();
-    let unterminated = buf.last().is_some_and(|b| *b != b'\n');
-    Ok(newlines + usize::from(unterminated))
-}
-
 impl FileLineGrounder {
-    pub fn new(root: &Path) -> Self {
+    pub fn new(root: Option<&Path>) -> Self {
         Self {
-            root: fs::canonicalize(root).ok(),
+            root: root.and_then(|r| std::fs::canonicalize(r).ok()),
             lines: HashMap::new(),
         }
+    }
+
+    fn count_for(&mut self, path: &str) -> LineCount {
+        let root = self.root.as_deref();
+        *self.lines.entry(path.to_string()).or_insert_with(|| {
+            normalize_file_line_path(path)
+                .and_then(|valid| count_file_lines(&valid, root))
+                .map_err(|_| CODE_FILE_NOT_FOUND)
+        })
     }
 
     fn check(
@@ -79,25 +77,28 @@ impl FileLineGrounder {
         if item.kind != "file_line" {
             return None;
         }
-        let path = item.path.as_deref()?;
-        if !self.lines.contains_key(path) {
-            if self.lines.len() >= MAX_GROUNDING_FILES_PER_TURN {
-                summary.grounding_skipped += 1;
-                return None;
-            }
-            let counted = match &self.root {
-                Some(root) => count_lines(root, path),
-                None => Err(CODE_FILE_NOT_FOUND),
-            };
-            self.lines.insert(path.to_string(), counted);
+        let path = item.path.as_deref().unwrap_or_default();
+        let admission =
+            admit_grounding_file(self.lines.len() as u64, self.lines.contains_key(path));
+        if admission == FILE_ADMIT_SKIP {
+            summary.grounding_skipped += 1;
+            return None;
         }
-        match self.lines.get(path)? {
-            Err(code) => Some(code),
-            Ok(count) => {
-                let beyond = |n: Option<u32>| n.is_some_and(|n| n as usize > *count);
-                (beyond(item.line) || beyond(item.line_end)).then_some(CODE_LINE_OUT_OF_RANGE)
-            }
+        let count = match self.count_for(path) {
+            Ok(count) => count,
+            Err(code) => return Some(code),
+        };
+        let line = item.line.unwrap_or(0);
+        if !file_line_numbers_valid(line, item.line_end) {
+            return Some(CODE_FILE_NOT_FOUND);
         }
+        let verdict = classify_line_range(
+            u64::from(line),
+            u64::from(item.line_end.unwrap_or(0)),
+            item.line_end.is_some(),
+            count as u64,
+        );
+        (verdict == GROUNDING_LINE_OUT_OF_RANGE).then_some(CODE_LINE_OUT_OF_RANGE)
     }
 
     fn ground_claims(
@@ -212,7 +213,14 @@ impl FileLineGrounder {
             opt.pros = claims.pros;
             opt.cons = claims.cons;
         }
-        spec.evidence = (!evidence.is_empty()).then(|| Box::new(evidence));
+        let oversize = serde_json::to_vec(&evidence)
+            .map_or(true, |bytes| bytes.len() > MAX_EVIDENCE_JSON_BYTES);
+        spec.evidence = if oversize {
+            Some(Box::new(evidence_rejected_card()))
+        } else {
+            (!evidence.is_empty()).then(|| Box::new(evidence))
+        };
+        spec.grounded = true;
         summary
     }
 
@@ -267,6 +275,12 @@ impl FileLineGrounder {
             triangulation: None,
         };
         let summary = self.ground_card(&mut options, &mut block_claims, &mut evidence);
+        if summary.grounding_skipped > 0 {
+            container.insert(
+                "groundingSkipped".to_string(),
+                Value::Number(summary.grounding_skipped.into()),
+            );
+        }
         if summary.dropped_evidence == 0 {
             return summary;
         }
@@ -343,15 +357,118 @@ fn write_claims(map: &mut Map<String, Value>, claims: &OptionClaims) {
     }
 }
 
-pub async fn ground_genui_block_blocking(root: PathBuf, block: &mut Value) {
-    let mut owned = block.clone();
-    let done = tokio::task::spawn_blocking(move || {
-        FileLineGrounder::new(&root).ground_genui_block(&mut owned);
-        owned
+pub async fn ground_in_blocking<T, F>(
+    root: Option<PathBuf>,
+    value: &mut T,
+    apply: F,
+) -> GroundingSummary
+where
+    T: Clone + Send + 'static,
+    F: Fn(&mut FileLineGrounder, &mut T) -> GroundingSummary + Copy + Send + 'static,
+{
+    let mut owned = value.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let summary = apply(&mut FileLineGrounder::new(root.as_deref()), &mut owned);
+        (owned, summary)
     })
     .await;
-    if let Ok(grounded) = done {
-        *block = grounded;
+    match joined {
+        Ok((grounded, summary)) => {
+            *value = grounded;
+            summary
+        }
+        Err(_) => apply(&mut FileLineGrounder::new(None), value),
+    }
+}
+
+pub async fn ground_genui_block_in(root: Option<PathBuf>, block: &mut Value) -> GroundingSummary {
+    ground_in_blocking(root, block, FileLineGrounder::ground_genui_block).await
+}
+
+pub(crate) fn proposal_project_id(spec: &ActionProposalSpec) -> Option<String> {
+    let mut found: Option<&str> = None;
+    for opt in &spec.options {
+        let pid = opt
+            .params
+            .as_ref()
+            .and_then(|p| p.get("projectId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(pid) = pid {
+            match found {
+                None => found = Some(pid),
+                Some(prev) if prev == pid => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    found.map(ToString::to_string)
+}
+
+#[derive(Clone)]
+pub struct RoomGroundingScope {
+    db: Arc<DeskDb>,
+    data_dir: PathBuf,
+    room_id: String,
+}
+
+impl std::fmt::Debug for RoomGroundingScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoomGroundingScope")
+            .field("room_id", &self.room_id)
+            .finish()
+    }
+}
+
+impl PartialEq for RoomGroundingScope {
+    fn eq(&self, other: &Self) -> bool {
+        self.room_id == other.room_id && self.data_dir == other.data_dir
+    }
+}
+
+impl Eq for RoomGroundingScope {}
+
+impl RoomGroundingScope {
+    pub fn new(db: Arc<DeskDb>, data_dir: PathBuf, room_id: String) -> Self {
+        Self {
+            db,
+            data_dir,
+            room_id,
+        }
+    }
+
+    fn resolve_root(&self, project_id: Option<&str>) -> PathBuf {
+        crate::triangulation::runtime::registered_repo_root(&self.db, project_id).unwrap_or_else(
+            || {
+                crate::workspace_isolation::planned_room_workspace_dir(
+                    &self.data_dir,
+                    Some(&self.room_id),
+                )
+            },
+        )
+    }
+
+    pub(crate) async fn ground(&self, spec: &mut ActionProposalSpec) -> GroundingSummary {
+        if spec.grounded {
+            return GroundingSummary::default();
+        }
+        let project_id = proposal_project_id(spec);
+        let scope = self.clone();
+        let mut owned = spec.clone();
+        let joined = tokio::task::spawn_blocking(move || {
+            let root = scope.resolve_root(project_id.as_deref());
+            let summary = FileLineGrounder::new(Some(&root)).ground_action_proposal(&mut owned);
+            (owned, summary)
+        })
+        .await;
+        match joined {
+            Ok((grounded, summary)) => {
+                *spec = grounded;
+                summary
+            }
+            Err(_) => FileLineGrounder::new(None).ground_action_proposal(spec),
+        }
     }
 }
 
@@ -361,7 +478,7 @@ pub fn ground_file_line_evidence(
     evidence: &mut CardEvidence,
     root: &Path,
 ) -> GroundingSummary {
-    FileLineGrounder::new(root).ground_card(options, block_claims, evidence)
+    FileLineGrounder::new(Some(root)).ground_card(options, block_claims, evidence)
 }
 
 #[cfg(test)]
@@ -369,8 +486,11 @@ mod tests {
     use super::*;
     use crate::agy_routing::{redact_clean_text, validate_action_proposal};
     use crate::decision_evidence::normalize_genui_block_agent_input;
+    use crate::decision_grounding_scalars::MAX_GROUNDING_FILES_PER_TURN;
+    use crate::file_line_check::MAX_EVIDENCE_CHECK_FILE_BYTES;
     use crate::session_genui::build_session_genui_blocks;
     use serde_json::json;
+    use std::fs;
 
     struct TempRoot(PathBuf);
 
@@ -532,9 +652,12 @@ mod tests {
         let root = TempRoot::new();
         root.write(
             "big.txt",
-            &vec![b'\n'; (MAX_GROUNDING_FILE_BYTES + 1) as usize],
+            &vec![b'\n'; (MAX_EVIDENCE_CHECK_FILE_BYTES + 1) as usize],
         );
-        root.write("edge.txt", &vec![b'\n'; MAX_GROUNDING_FILE_BYTES as usize]);
+        root.write(
+            "edge.txt",
+            &vec![b'\n'; MAX_EVIDENCE_CHECK_FILE_BYTES as usize],
+        );
         let (claims, evidence, _) = ground(
             vec![
                 file_claim("big", "big.txt", 1, None),
@@ -567,11 +690,11 @@ mod tests {
     fn t1_files_past_cap_are_skipped_and_kept() {
         let root = TempRoot::new();
         let mut claims = Vec::new();
-        for n in 0..(MAX_GROUNDING_FILES_PER_TURN + 1) {
+        for n in 0..(MAX_GROUNDING_FILES_PER_TURN as usize + 1) {
             root.write(&format!("f{n}.rs"), b"a\n");
             claims.push(file_claim(&format!("c{n}"), &format!("f{n}.rs"), 1, None));
         }
-        let mut grounder = FileLineGrounder::new(&root.0);
+        let mut grounder = FileLineGrounder::new(Some(&root.0));
         let mut options = vec![(
             Some("a".to_string()),
             OptionClaims {
@@ -587,17 +710,17 @@ mod tests {
         assert_eq!(summary.grounding_skipped, 1);
         assert_eq!(options[0].1.impact.len(), claims.len());
 
-        let missing: Vec<EvidenceClaim> = (0..=MAX_GROUNDING_FILES_PER_TURN)
+        let missing: Vec<EvidenceClaim> = (0..=MAX_GROUNDING_FILES_PER_TURN as usize)
             .map(|n| file_claim(&format!("m{n}"), &format!("missing{n}.rs"), 1, None))
             .collect();
         let (kept, evidence, summary) = ground(missing, None, &root.0);
         assert_eq!(summary.grounding_skipped, 1);
         assert_eq!(kept.impact.len(), 1);
-        assert_eq!(summary.moved, MAX_GROUNDING_FILES_PER_TURN);
+        assert_eq!(summary.moved, MAX_GROUNDING_FILES_PER_TURN as usize);
         assert_eq!(evidence.unverified.len(), MAX_UNVERIFIED_ITEMS);
         assert_eq!(
             evidence.unverified_overflow as usize,
-            MAX_GROUNDING_FILES_PER_TURN - MAX_UNVERIFIED_ITEMS
+            MAX_GROUNDING_FILES_PER_TURN as usize - MAX_UNVERIFIED_ITEMS
         );
     }
 
@@ -676,13 +799,13 @@ mod tests {
         option.insert("label".to_string(), json!("A"));
         room_input["reason"] = json!("r");
         let mut spec = validate_action_proposal(&room_input).expect("room proposal");
-        FileLineGrounder::new(&root.0).ground_action_proposal(&mut spec);
+        FileLineGrounder::new(Some(&root.0)).ground_action_proposal(&mut spec);
         let room_unverified = spec.evidence.expect("room evidence").unverified;
 
         let mut bot_block =
             json!({ "kind": "choice_list", "title": "t", "content": input.clone() });
         normalize_genui_block_agent_input(&mut bot_block, &redact_clean_text);
-        FileLineGrounder::new(&root.0).ground_genui_block(&mut bot_block);
+        FileLineGrounder::new(Some(&root.0)).ground_genui_block(&mut bot_block);
         let bot_unverified: Vec<UnverifiedItem> =
             serde_json::from_value(bot_block["content"]["unverified"].clone())
                 .expect("bot unverified");
@@ -691,8 +814,8 @@ mod tests {
             "x\n```a2ui\n{}\n```",
             json!({ "kind": "choice_list", "title": "t", "content": input })
         );
-        let mut grounder = FileLineGrounder::new(&root.0);
-        let blocks = build_session_genui_blocks(&text, Some(&mut grounder));
+        let mut grounder = FileLineGrounder::new(Some(&root.0));
+        let blocks = build_session_genui_blocks(&text, &mut grounder);
         let session_unverified: Vec<UnverifiedItem> =
             serde_json::from_value(blocks[0]["block"]["content"]["unverified"].clone())
                 .expect("session unverified");
@@ -706,5 +829,30 @@ mod tests {
                 .get("recommendation")
                 .is_none()
         );
+    }
+    #[test]
+    fn scalar_gates_match_production_limits() {
+        use crate::decision_grounding_scalars::*;
+        assert_eq!(classify_line_range(3, 0, false, 3), GROUNDING_OK);
+        assert_eq!(
+            classify_line_range(4, 0, false, 3),
+            GROUNDING_LINE_OUT_OF_RANGE
+        );
+        assert_eq!(
+            classify_line_range(1, 4, true, 3),
+            GROUNDING_LINE_OUT_OF_RANGE
+        );
+        assert_eq!(classify_line_range(1, 9, false, 3), GROUNDING_OK);
+        assert!(fence_closes(true, 3, true, 5));
+        assert!(!fence_closes(true, 4, true, 3));
+        assert!(!fence_closes(true, 3, false, 3));
+        assert_eq!(admit_grounding_file(31, false), FILE_ADMIT_CHECK);
+        assert_eq!(admit_grounding_file(32, false), FILE_ADMIT_SKIP);
+        assert_eq!(admit_grounding_file(32, true), FILE_ADMIT_CACHED);
+        assert!(admit_genui_block(7, 0, MAX_GENUI_BLOCKS_BYTES));
+        assert!(!admit_genui_block(8, 0, 1));
+        assert!(!admit_genui_block(0, 1, MAX_GENUI_BLOCKS_BYTES));
+        assert!(!admit_genui_block(0, 0, MAX_GENUI_BLOCKS_BYTES + 1));
+        assert!(!admit_genui_block(0, u64::MAX, 1));
     }
 }

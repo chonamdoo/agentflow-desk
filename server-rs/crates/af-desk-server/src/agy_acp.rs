@@ -7474,6 +7474,7 @@ done
                 allow_summary: false,
                 allow_readonly_lookup: true,
                 allow_action_proposal: true,
+                grounding: None,
             }))
             .await
             .expect("start mcp server");

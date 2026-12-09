@@ -323,6 +323,7 @@ impl RoomModePolicy {
             allow_summary: self.allow_summary,
             allow_readonly_lookup,
             allow_action_proposal,
+            grounding: None,
         }))
     }
 
@@ -2368,14 +2369,18 @@ async fn execute_single_room_bot_cli(
     let allow_readonly_lookup = tool_profile == ToolProfile::ReadOnlyExplorer;
     let uses_mcp = provider.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools;
     let routing = if uses_mcp {
-        build_room_turn_mcp_toolset_with_reply_all(
+        let mut toolset = build_room_turn_mcp_toolset_with_reply_all(
             &snapshot.mode,
             effective_targeted_single,
             reply_all,
             active_members,
             &bot_id,
             tool_profile,
-        )
+        );
+        if let Some(RoutingToolset::Room(spec)) = toolset.as_mut() {
+            spec.grounding = Some(room_grounding_scope(runtime, &snapshot.room_id));
+        }
+        toolset
     } else {
         None
     };
@@ -4097,24 +4102,27 @@ fn latest_owner_steer_message(
         .map(neutralize_room_prompt_text)
 }
 
+fn room_grounding_scope(
+    runtime: &RoomRunnerRuntime,
+    room_id: &str,
+) -> crate::decision_grounding::RoomGroundingScope {
+    crate::decision_grounding::RoomGroundingScope::new(
+        Arc::clone(&runtime.db),
+        runtime.data_dir.clone(),
+        room_id.to_string(),
+    )
+}
+
 async fn ground_room_action_proposal(
     runtime: &RoomRunnerRuntime,
     room_id: &str,
     proposal: Option<ActionProposalSpec>,
 ) -> Option<ActionProposalSpec> {
-    let spec = proposal?;
-    let Ok(root) =
-        crate::workspace_isolation::ensure_room_workspace_dir(&runtime.data_dir, room_id)
-    else {
-        return Some(spec);
-    };
-    let mut owned = spec.clone();
-    let grounded = tokio::task::spawn_blocking(move || {
-        crate::decision_grounding::FileLineGrounder::new(&root).ground_action_proposal(&mut owned);
-        owned
-    })
-    .await;
-    Some(grounded.unwrap_or(spec))
+    let mut spec = proposal?;
+    room_grounding_scope(runtime, room_id)
+        .ground(&mut spec)
+        .await;
+    Some(spec)
 }
 
 fn proposal_spec_to_db_insert(spec: &ActionProposalSpec) -> Option<RoomActionProposalInsert> {
@@ -4428,6 +4436,7 @@ mod tests {
                 allow_summary: false,
                 allow_readonly_lookup: false,
                 allow_action_proposal: true,
+                grounding: None,
             }))
         );
         assert_eq!(
@@ -4445,6 +4454,7 @@ mod tests {
                 allow_summary: true,
                 allow_readonly_lookup: true,
                 allow_action_proposal: true,
+                grounding: None,
             }))
         );
     }
