@@ -312,7 +312,8 @@ fn capture_migration_parity(conn: &Connection) -> Result<MigrationParitySnapshot
     let mut table_counts = Vec::with_capacity(CHECKED_TABLES.len());
     for table in CHECKED_TABLES {
         if table_exists(conn, table)? {
-            let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+            let count: i64 =
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
             table_counts.push((table, count));
         }
     }
@@ -522,11 +523,7 @@ pub fn vacuum_into_verified_from_path(
 
 impl DeskDb {
     /// Persists the highest event sequence processed by a named projection consumer.
-    pub fn record_projection_mark(
-        &self,
-        consumer: &str,
-        through_seq: i64,
-    ) -> Result<(), DbError> {
+    pub fn record_projection_mark(&self, consumer: &str, through_seq: i64) -> Result<(), DbError> {
         let name = consumer.trim();
         if name.is_empty() || through_seq < 0 {
             return Err(DbError::InvalidInput {
@@ -1097,8 +1094,7 @@ impl DeskDb {
             if auto_vac != 2 {
                 return Ok(false);
             }
-            let freelist_count: i64 =
-                conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
+            let freelist_count: i64 = conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
             if freelist_count <= 0 {
                 return Ok(false);
             }
