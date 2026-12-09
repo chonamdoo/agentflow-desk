@@ -1590,14 +1590,7 @@ pub fn should_retry_bot_session_not_found(
 /// Estimates the model context window in tokens for 1:1 bot resume compaction threshold checks.
 pub fn model_context_window_for_id(model: Option<&str>) -> i64 {
     let lower = model.unwrap_or("").trim().to_ascii_lowercase();
-    if lower.contains("gemini")
-        || lower.contains("[1m]")
-        || lower.contains("-1m")
-        || lower.contains("opus-5")
-        || lower.contains("sonnet-5")
-        || lower.contains("opus-4-6")
-        || lower.contains("sonnet-4-6")
-    {
+    if lower.contains("gemini") || lower.contains("[1m]") || lower.contains("-1m") {
         1_000_000
     } else if lower.contains("gpt-4o") || lower.contains("o1") || lower.contains("o3") {
         128_000
@@ -3958,7 +3951,11 @@ pub(crate) fn read_vault_secret_keys(data_dir: &Path) -> BTreeMap<String, Value>
 
 pub(crate) fn normalize_valid_effort(raw: Option<&str>) -> Option<String> {
     let norm = raw?.trim().to_ascii_lowercase();
-    matches!(norm.as_str(), "low" | "medium" | "high" | "xhigh").then_some(norm)
+    matches!(
+        norm.as_str(),
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    )
+    .then_some(norm)
 }
 
 pub(crate) fn resolve_account_default_effort(
@@ -3966,7 +3963,14 @@ pub(crate) fn resolve_account_default_effort(
     account_id: Option<&str>,
 ) -> Option<String> {
     let aid = account_id.map(str::trim).filter(|s| !s.is_empty())?;
-    let acct = db.get_provider_account(aid).ok()?;
+    let acct = match db.get_provider_account(aid) {
+        Ok(acct) => acct,
+        Err(DbError::NotFound { .. }) => return None,
+        Err(err) => {
+            eprintln!("Failed to resolve provider account default effort for {aid}: {err}");
+            return None;
+        }
+    };
     normalize_valid_effort(acct.get("defaultEffort").and_then(Value::as_str))
 }
 

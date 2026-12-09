@@ -833,21 +833,23 @@ impl TurnReadOnlyCallBudget {
                 let shared_remaining = shared.remaining();
                 json!({
                     "com.agentflow.desk/budget": {
-                        "readsUsed": local_used,
-                        "readsRemaining": local_remaining.min(shared_remaining),
-                        "readLimit": self.max_calls,
+                        "turnReadsUsed": local_used,
+                        "turnReadsRemaining": local_remaining,
+                        "turnReadLimit": self.max_calls,
                         "sharedReadsUsed": shared_used,
                         "sharedReadsRemaining": shared_remaining,
                         "sharedReadLimit": shared.max(),
+                        "effectiveReadsRemaining": local_remaining.min(shared_remaining),
                         "elapsedSecs": shared.elapsed_secs(),
                     }
                 })
             }
             None => json!({
                 "com.agentflow.desk/budget": {
-                    "readsUsed": local_used,
-                    "readsRemaining": local_remaining,
-                    "readLimit": self.max_calls,
+                    "turnReadsUsed": local_used,
+                    "turnReadsRemaining": local_remaining,
+                    "turnReadLimit": self.max_calls,
+                    "effectiveReadsRemaining": local_remaining,
                     "elapsedSecs": self.started_at.elapsed().as_secs(),
                 }
             }),
@@ -2713,12 +2715,13 @@ mod tests {
 
         let meta = ro.budget_meta();
         let entry = &meta["com.agentflow.desk/budget"];
-        assert_eq!(entry["readsUsed"], json!(0));
-        assert_eq!(entry["readsRemaining"], json!(0));
-        assert_eq!(entry["readLimit"], json!(6));
+        assert_eq!(entry["turnReadsUsed"], json!(0));
+        assert_eq!(entry["turnReadsRemaining"], json!(6));
+        assert_eq!(entry["turnReadLimit"], json!(6));
         assert_eq!(entry["sharedReadsUsed"], json!(2));
         assert_eq!(entry["sharedReadsRemaining"], json!(0));
         assert_eq!(entry["sharedReadLimit"], json!(2));
+        assert_eq!(entry["effectiveReadsRemaining"], json!(0));
         assert!(entry["elapsedSecs"].as_u64().is_some());
         assert!(ro.try_reserve().is_err());
     }
@@ -2821,12 +2824,13 @@ mod tests {
         let ok_res = &ok_call["result"];
         assert_eq!(ok_res["isError"], json!(false), "{ok_call}");
         let ok_meta = &ok_res["_meta"]["com.agentflow.desk/budget"];
-        assert_eq!(ok_meta["readsUsed"], json!(1), "{ok_call}");
-        assert_eq!(ok_meta["readsRemaining"], json!(0), "{ok_call}");
-        assert_eq!(ok_meta["readLimit"], json!(1), "{ok_call}");
+        assert_eq!(ok_meta["turnReadsUsed"], json!(1), "{ok_call}");
+        assert_eq!(ok_meta["turnReadsRemaining"], json!(0), "{ok_call}");
+        assert_eq!(ok_meta["turnReadLimit"], json!(1), "{ok_call}");
         assert_eq!(ok_meta["sharedReadsUsed"], json!(1), "{ok_call}");
         assert_eq!(ok_meta["sharedReadsRemaining"], json!(2), "{ok_call}");
         assert_eq!(ok_meta["sharedReadLimit"], json!(3), "{ok_call}");
+        assert_eq!(ok_meta["effectiveReadsRemaining"], json!(0), "{ok_call}");
         assert!(ok_meta["elapsedSecs"].as_u64().is_some(), "{ok_call}");
         assert!(
             ok_res["structuredContent"].get("_meta").is_none(),
@@ -2849,8 +2853,13 @@ mod tests {
             "{capped_call}"
         );
         let cap_meta = &capped_res["_meta"]["com.agentflow.desk/budget"];
-        assert_eq!(cap_meta["readsUsed"], json!(1), "{capped_call}");
-        assert_eq!(cap_meta["readsRemaining"], json!(0), "{capped_call}");
+        assert_eq!(cap_meta["turnReadsUsed"], json!(1), "{capped_call}");
+        assert_eq!(cap_meta["turnReadsRemaining"], json!(0), "{capped_call}");
+        assert_eq!(
+            cap_meta["effectiveReadsRemaining"],
+            json!(0),
+            "{capped_call}"
+        );
         assert_eq!(cap_meta["sharedReadsRemaining"], json!(2), "{capped_call}");
         assert!(cap_meta["elapsedSecs"].as_u64().is_some(), "{capped_call}");
     }

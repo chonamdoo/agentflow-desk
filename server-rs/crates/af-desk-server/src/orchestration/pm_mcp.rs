@@ -134,9 +134,9 @@ impl SharedReadBudget {
         let used = self.used();
         json!({
             "com.agentflow.desk/budget": {
-                "readsUsed": used,
-                "readsRemaining": self.max.saturating_sub(used),
-                "readLimit": self.max,
+                "sharedReadsUsed": used,
+                "sharedReadsRemaining": self.max.saturating_sub(used),
+                "sharedReadLimit": self.max,
                 "elapsedSecs": self.elapsed_secs(),
             }
         })
@@ -2559,15 +2559,15 @@ mod tests {
         assert_valid(&first, PM_TOOL_GET_PROJECT_STATUS);
         assert_eq!(first["isError"], false);
         assert_eq!(
-            first["_meta"]["com.agentflow.desk/budget"]["readsUsed"],
+            first["_meta"]["com.agentflow.desk/budget"]["sharedReadsUsed"],
             json!(3)
         );
         assert_eq!(
-            first["_meta"]["com.agentflow.desk/budget"]["readsRemaining"],
+            first["_meta"]["com.agentflow.desk/budget"]["sharedReadsRemaining"],
             json!(0)
         );
         assert_eq!(
-            first["_meta"]["com.agentflow.desk/budget"]["readLimit"],
+            first["_meta"]["com.agentflow.desk/budget"]["sharedReadLimit"],
             json!(3)
         );
         assert!(
@@ -2580,7 +2580,7 @@ mod tests {
         assert_valid(&capped, PM_TOOL_GET_PROJECT_STATUS);
         assert_eq!(error_code(&capped), "call_cap_reached");
         assert_eq!(
-            capped["_meta"]["com.agentflow.desk/budget"]["readsRemaining"],
+            capped["_meta"]["com.agentflow.desk/budget"]["sharedReadsRemaining"],
             json!(0)
         );
         assert!(ro.try_reserve().is_err());

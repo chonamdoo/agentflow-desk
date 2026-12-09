@@ -2256,25 +2256,24 @@ async fn execute_single_room_bot_cli(
     let write_mode = BotWriteMode::from_bot(bot);
     let bot_id_for_db = bot_id.clone();
     let resolved = run_db(&runtime.db, move |db| {
-        let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
-        let effort =
-            crate::bot_chat_runner::resolve_account_default_effort(db, account_id.as_deref());
-        let instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
+        let context = resolve_room_bot_execution_context(db, &bot_id_for_db)?;
         let mut skill_events = Vec::new();
         collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
-        Ok((
-            provider,
-            model,
-            account_id,
-            effort,
-            instructions,
-            skill_events,
-        ))
+        Ok((context, skill_events))
     })
     .await;
 
-    let (raw_provider, raw_model, account_id, effort, instructions, skill_events) = match resolved {
-        Ok(tuple) => tuple,
+    let (
+        RoomBotDbResolution {
+            provider: raw_provider,
+            model: raw_model,
+            account_id,
+            effort,
+            instructions,
+        },
+        skill_events,
+    ) = match resolved {
+        Ok(pair) => pair,
         Err(err) => {
             return TurnExecutionResult::Failed(BotTurnFailure {
                 error: db_err_to_cli(err),
@@ -2925,6 +2924,30 @@ enum DeepDrillEntryOutcome {
     Stopped(StopTrigger),
 }
 
+struct RoomBotDbResolution {
+    provider: String,
+    model: Option<String>,
+    account_id: Option<String>,
+    effort: Option<String>,
+    instructions: Option<String>,
+}
+
+fn resolve_room_bot_execution_context(
+    db: &DeskDb,
+    bot_id: &str,
+) -> Result<RoomBotDbResolution, af_desk_db::DbError> {
+    let (provider, model, account_id) = resolve_bot_provider(db, bot_id)?;
+    let effort = crate::bot_chat_runner::resolve_account_default_effort(db, account_id.as_deref());
+    let instructions = db.get_bot_effective_instructions_md(bot_id)?;
+    Ok(RoomBotDbResolution {
+        provider,
+        model,
+        account_id,
+        effort,
+        instructions,
+    })
+}
+
 async fn run_room_deep_drill_entry_pass1(
     params: &RoomDeepDrillEntryParams<'_>,
     cancel_rx: &mut oneshot::Receiver<()>,
@@ -2938,15 +2961,16 @@ async fn run_room_deep_drill_entry_pass1(
     let estop_epoch = params.estop_epoch;
     let bot_id = bot["botId"].as_str().unwrap_or_default().to_string();
     let bot_id_for_db = bot_id.clone();
-    let Ok((raw_provider, raw_model, account_id, effort, instructions)) =
-        run_db(&runtime.db, move |db| {
-            let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
-            let effort =
-                crate::bot_chat_runner::resolve_account_default_effort(db, account_id.as_deref());
-            let instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
-            Ok((provider, model, account_id, effort, instructions))
-        })
-        .await
+    let Ok(RoomBotDbResolution {
+        provider: raw_provider,
+        model: raw_model,
+        account_id,
+        effort,
+        instructions,
+    }) = run_db(&runtime.db, move |db| {
+        resolve_room_bot_execution_context(db, &bot_id_for_db)
+    })
+    .await
     else {
         return DeepDrillEntryOutcome::Completed {
             rewritten_prompt: None,
@@ -4872,6 +4896,22 @@ mod tests {
             crate::bot_chat_runner::resolve_account_default_effort(&db, Some(high_id));
         assert_eq!(resolved_high.as_deref(), Some("high"));
 
+        let max_acct = db
+            .create_provider_account(&json!({
+                "id": "acct-effort-max",
+                "providerKind": "claude",
+                "label": "Claude Max",
+                "authMode": "subscription_cli",
+                "defaultEffort": "max",
+                "enabled": true,
+            }))
+            .expect("insert max account");
+        let max_id = max_acct["id"].as_str().expect("max id");
+        assert_eq!(
+            crate::bot_chat_runner::resolve_account_default_effort(&db, Some(max_id)).as_deref(),
+            Some("max")
+        );
+
         let bogus_acct = db
             .create_provider_account(&json!({
                 "id": "acct-effort-bad",
@@ -4893,9 +4933,15 @@ mod tests {
             "slug": "alpha",
             "displayName": "Alpha",
             "role": "reviewer",
-            "agentHarness": "claude"
+            "agentHarness": "claude",
+            "providerAccountId": high_id
         }))
         .expect("create bot-a");
+        let resolved_bot = resolve_room_bot_execution_context(&db, "bot-a").expect("resolve bot");
+        assert_eq!(resolved_bot.account_id.as_deref(), Some(high_id));
+        assert_eq!(resolved_bot.effort.as_deref(), Some("high"));
+        assert_eq!(resolved_bot.instructions, None);
+
         let created_room = db
             .create_or_upsert_p4_room(&json!({
                 "roomId": "room-effort",
@@ -4941,7 +4987,6 @@ mod tests {
         );
         let captured_args_path = dir.join("captured-args.txt");
         let mock_cli = dir.join("mock-claude.sh");
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let script = format!(
@@ -4968,9 +5013,9 @@ mod tests {
             run_id: "run-effort",
             cli: &cli,
             provider: SupportedProvider::Claude,
-            account_id: Some(high_id),
+            account_id: resolved_bot.account_id.as_deref(),
             model: Some("claude-sonnet-5-5"),
-            effort: resolved_high.as_deref(),
+            effort: resolved_bot.effort.as_deref(),
             account_env: &account_env,
             bot_id: "bot-a",
             display_name: "Alpha",

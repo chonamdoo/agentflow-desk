@@ -899,12 +899,20 @@ fn b06_threshold_boundary_table_uses_gte_and_min_90k_half_window() {
         (200_000, 0, false),
     ];
     assert_eq!(
-        model_context_window_for_id(Some("claude-opus-5-5")),
+        model_context_window_for_id(Some("claude-opus-5-5[1m]")),
+        1_000_000
+    );
+    assert_eq!(
+        model_context_window_for_id(Some("claude-sonnet-4-6-1m")),
         1_000_000
     );
     assert_eq!(
         model_context_window_for_id(Some("gemini-4-neon")),
         1_000_000
+    );
+    assert_eq!(
+        model_context_window_for_id(Some("claude-opus-5-5")),
+        200_000
     );
     assert_eq!(model_context_window_for_id(Some("unknown-model")), 200_000);
     for (window, tokens, expected_reseed) in cases {
