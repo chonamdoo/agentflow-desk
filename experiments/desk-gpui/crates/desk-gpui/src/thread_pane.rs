@@ -1364,6 +1364,42 @@ fn format_a2ui_form_reply(
     Ok((summary, reply_text))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingA2uiSubmit {
+    scope: String,
+    block_id: String,
+    sent_text: String,
+    done_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum A2uiSubmitOutcome {
+    Unrelated,
+    Failed { scope: String, block_id: String },
+    Sent(PendingA2uiSubmit),
+}
+
+fn resolve_a2ui_submit(
+    pending: &mut Option<PendingA2uiSubmit>,
+    failed: bool,
+    sent_text: &str,
+) -> A2uiSubmitOutcome {
+    if !pending.as_ref().is_some_and(|p| p.sent_text == sent_text) {
+        return A2uiSubmitOutcome::Unrelated;
+    }
+    let Some(done) = pending.take() else {
+        return A2uiSubmitOutcome::Unrelated;
+    };
+    if failed {
+        A2uiSubmitOutcome::Failed {
+            scope: done.scope,
+            block_id: done.block_id,
+        }
+    } else {
+        A2uiSubmitOutcome::Sent(done)
+    }
+}
+
 enum A2UiThreadAction {
     SelectChoice {
         session_id: Option<String>,
@@ -1811,7 +1847,7 @@ pub struct ThreadPane {
     working_tick_task: Option<gpui::Task<()>>,
     submitted_a2ui_labels_by_session: HashMap<String, HashMap<String, String>>,
     a2ui_label_session_order: std::collections::VecDeque<String>,
-    last_a2ui_submit: Option<(String, String, String)>,
+    last_a2ui_submit: Option<PendingA2uiSubmit>,
     pub a2ui_toggle_overrides_by_session: HashMap<String, HashMap<String, HashMap<String, bool>>>,
     a2ui_toggle_session_order: std::collections::VecDeque<String>,
     a2ui_action_tx: async_channel::Sender<A2UiThreadAction>,
@@ -3201,18 +3237,19 @@ impl ThreadPane {
                     || self.session_archived
                     || self.is_turn_active()
                     || !self.can_send()
+                    || self.last_a2ui_submit.is_some()
                     || label.trim().is_empty()
                 {
                     return;
                 }
                 let scope = a2ui_scope_key(session_id.as_deref());
-                touch_bounded_session_map(
-                    &mut self.submitted_a2ui_labels_by_session,
-                    &mut self.a2ui_label_session_order,
-                    &scope,
-                )
-                .insert(block_id.clone(), format!("선택 완료 · {label}"));
-                self.last_a2ui_submit = Some((scope, block_id, label.clone()));
+                self.last_a2ui_submit = Some(PendingA2uiSubmit {
+                    scope,
+                    block_id,
+                    sent_text: label.clone(),
+                    done_label: format!("선택 완료 · {label}"),
+                });
+                cx.notify();
                 self.submit_a2ui_reply(label, cx);
             }
             A2UiThreadAction::SubmitForm {
@@ -3226,19 +3263,20 @@ impl ThreadPane {
                     || self.session_archived
                     || self.is_turn_active()
                     || !self.can_send()
+                    || self.last_a2ui_submit.is_some()
                 {
                     return;
                 }
                 match format_a2ui_form_reply(&title, &fields, &values) {
                     Ok((summary, reply_text)) => {
                         let scope = a2ui_scope_key(session_id.as_deref());
-                        touch_bounded_session_map(
-                            &mut self.submitted_a2ui_labels_by_session,
-                            &mut self.a2ui_label_session_order,
-                            &scope,
-                        )
-                        .insert(block_id.clone(), format!("제출 완료 · {summary}"));
-                        self.last_a2ui_submit = Some((scope, block_id, reply_text.clone()));
+                        self.last_a2ui_submit = Some(PendingA2uiSubmit {
+                            scope,
+                            block_id,
+                            sent_text: reply_text.clone(),
+                            done_label: format!("제출 완료 · {summary}"),
+                        });
+                        cx.notify();
                         self.submit_a2ui_reply(reply_text, cx);
                     }
                     Err(msg) => {
@@ -3588,18 +3626,16 @@ impl ThreadPane {
     }
 
     fn apply_a2ui_send_outcome(&mut self, failed: bool, sent_text: &str) {
-        if self
-            .last_a2ui_submit
-            .as_ref()
-            .is_some_and(|(_, _, text)| text == sent_text)
-            && let Some((scope, block, _)) = self.last_a2ui_submit.take()
-        {
-            if failed {
-                if let Some(labels) = self.submitted_a2ui_labels_by_session.get_mut(&scope) {
-                    labels.remove(&block);
-                }
-            } else {
-                clear_form_draft_values(&scope, &block);
+        match resolve_a2ui_submit(&mut self.last_a2ui_submit, failed, sent_text) {
+            A2uiSubmitOutcome::Unrelated | A2uiSubmitOutcome::Failed { .. } => {}
+            A2uiSubmitOutcome::Sent(done) => {
+                touch_bounded_session_map(
+                    &mut self.submitted_a2ui_labels_by_session,
+                    &mut self.a2ui_label_session_order,
+                    &done.scope,
+                )
+                .insert(done.block_id.clone(), done.done_label);
+                clear_form_draft_values(&done.scope, &done.block_id);
             }
         }
     }
@@ -6291,6 +6327,7 @@ impl Render for ThreadPane {
                                 a2ui_click_probe,
                                 has_later_user_message,
                                 is_latest_assistant,
+                                pending_a2ui_block,
                                 show_unread,
                                 mention_candidates,
                                 on_open_image_preview,
@@ -6348,6 +6385,10 @@ impl Render for ThreadPane {
                                     pane.a2ui_click_probe.clone(),
                                     has_later_user_message,
                                     is_latest_assistant,
+                                    pane.last_a2ui_submit
+                                        .as_ref()
+                                        .filter(|p| p.scope == scope)
+                                        .map(|p| p.block_id.clone()),
                                     show_unread,
                                     pane.mention_candidates.clone(),
                                     pane.on_open_image_preview.clone(),
@@ -6375,6 +6416,7 @@ impl Render for ThreadPane {
                                 can_toggle: can_toggle_a2ui,
                                 has_later_user_message,
                                 is_latest_assistant,
+                                pending_block_id: pending_a2ui_block,
                                 layout_probe: a2ui_layout_probe,
                                 click_probe: a2ui_click_probe,
                             };
@@ -7434,6 +7476,7 @@ struct ThreadA2UiCtx {
     can_toggle: bool,
     has_later_user_message: bool,
     is_latest_assistant: bool,
+    pending_block_id: Option<String>,
     layout_probe: Option<GenUiLayoutProbe>,
     click_probe: Option<GenUiClickProbe>,
 }
@@ -7801,6 +7844,22 @@ fn render_assistant_message(
                                 .text_xs()
                                 .text_color(rgb(palette.fg3))
                                 .child("선택 카드 준비 중…"),
+                        );
+                        continue;
+                    }
+                    if a2ui_ctx.pending_block_id.as_deref() == Some(block_id.as_str()) {
+                        content = content.child(
+                            div()
+                                .w_full()
+                                .px(px(space::S3U))
+                                .py(px(space::S2U))
+                                .rounded(px(radius::LG))
+                                .bg(rgb(palette.s1))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_size(px(type_scale::legacy::T12))
+                                .text_color(rgb(palette.fg3))
+                                .child("전송 중"),
                         );
                         continue;
                     }
@@ -9490,6 +9549,48 @@ fn thread_now_epoch_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::genui_view::parse_inline_a2ui_block;
+
+    #[test]
+    fn a2ui_submit_marks_done_only_on_success_and_keeps_selection_on_failure() {
+        let pending = || {
+            Some(PendingA2uiSubmit {
+                scope: "s".to_string(),
+                block_id: "item:a2ui:0".to_string(),
+                sent_text: "안 A".to_string(),
+                done_label: "선택 완료 · 안 A".to_string(),
+            })
+        };
+
+        let mut slot = pending();
+        assert_eq!(
+            resolve_a2ui_submit(&mut slot, false, "다른 문장"),
+            A2uiSubmitOutcome::Unrelated
+        );
+        assert!(
+            slot.is_some(),
+            "unrelated send must not clear the pending submit"
+        );
+
+        let mut slot = pending();
+        assert_eq!(
+            resolve_a2ui_submit(&mut slot, true, "안 A"),
+            A2uiSubmitOutcome::Failed {
+                scope: "s".to_string(),
+                block_id: "item:a2ui:0".to_string(),
+            }
+        );
+        assert!(
+            slot.is_none(),
+            "failure must make the card selectable again"
+        );
+
+        let mut slot = pending();
+        match resolve_a2ui_submit(&mut slot, false, "안 A") {
+            A2uiSubmitOutcome::Sent(done) => assert_eq!(done.done_label, "선택 완료 · 안 A"),
+            other => panic!("expected Sent, got {other:?}"),
+        }
+        assert!(slot.is_none());
+    }
 
     #[test]
     fn message_blocks_agree_with_shared_fence_fixture() {

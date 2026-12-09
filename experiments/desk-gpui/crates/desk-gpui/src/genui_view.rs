@@ -2799,10 +2799,8 @@ impl CoreChoiceWalk<'_> {
             self.ctx.callbacks.on_select_choice.clone(),
         ) {
             let block_owned = self.spec.block_id.to_string();
-            let scope_owned = self.spec.scope_key.to_string();
             let confirm: GenUiClickAction = Arc::new(move |window, _cx| {
                 cb(block_owned.clone(), selected.clone());
-                clear_form_draft_values(&scope_owned, &block_owned);
                 window.refresh();
             });
             if let Some(probe) = &self.ctx.click_probe
