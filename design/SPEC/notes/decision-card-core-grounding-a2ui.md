@@ -147,6 +147,9 @@ C2는 요구(생성 시 실재 검증)를 충족할 수 없어 C1로 정한다.
 
 - 코어는 저장 전에 결정 블록의 루트 `kind`를 정식값(`choice_list` 또는 `form`, 소문자·공백 없음)으로 덮어쓴다. 판정은 루트·`content`·`payload` 순으로 `kind`를 찾아 trim·소문자 비교한다. 클라이언트는 루트 `kind`만 본다.
 - 코어는 옵션 이름·부제목에서 제어 문자와 양방향(bidi) 제어 문자를 지운 값을 저장한다. 클라이언트는 저장값을 trim만 해서 표시·전송한다.
+- 옵션 id는 코어가 표준형으로 저장한다: 제어·양방향 문자를 지우고 trim한 값이며, 비면 그 옵션을 `options`와 `items` 모두에서 뺀다. `title`·`label`이 모두 비어 있으면 코어가 표준형 id를 `title`로 저장한다. 그래서 네 화면이 같은 표시·전송 문자열을 쓴다.
+- `choice_list` 블록은 코어가 surface를 직접 만들므로, 모델이 넣은 루트 `a2ui`·`components`·`messages` 키를 저장 전에 지운다. `form` 블록은 이 키를 지우지 않는다(모델이 쓴 A2UI 폼의 기존 동작 유지).
+- 룸 카드도 `groundingSkipped`를 `CardEvidence`에 싣는다(0이면 생략). 네 화면의 룸 카드가 `검사 생략 N건`을 표시한다.
 - 코어는 `block` 전체 문자열 값(옵션 `title`·`subtitle`·`label`·`detail`, 블록 `title`, `form` 필드 포함)에 `af_redact`의 비밀 가림을 적용한 뒤 surface를 만든다. 근거 필드만 가리던 기존 정규화를 넓힌다.
 - 한 assistant 항목의 결정 블록은 최대 `MAX_GENUI_BLOCKS_PER_ITEM`(8)개다. 넘는 펜스는 `genuiBlocks`에 넣지 않고 원문으로 남긴다. `genuiBlocks` 직렬화 크기는 `MAX_GENUI_BLOCKS_BYTES`(256 KiB) 이하이며, 넘으면 뒤에서부터 항목을 뺀다.
 - `dataModel.unverifiedText`는 A2UI 평가기의 문자열 상한(4,096자, `a2ui-expressions.ts:256`, `a2ui_expressions.rs`)보다 작게 4,000자에서 자르고 끝에 `…`를 붙인다. 목록 전체는 `block`의 `unverified`에 그대로 있다.
