@@ -51,6 +51,7 @@ fn item(id: &str, role_kind: ThreadRoleKind, body: &str) -> ThreadItemView {
         meta: None,
         error_summary: None,
         file_evidence: None,
+        genui_blocks: None,
     }
 }
 

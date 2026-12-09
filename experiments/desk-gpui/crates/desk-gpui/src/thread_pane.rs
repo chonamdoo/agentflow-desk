@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use desk_protocol::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, GenUiField, GenUiKind,
     McpPreviewServer, ResumableSessionEntry, SendMessageModelSelection, SessionTranscriptExport,
-    SessionWorkItem, SlashCommand, StartSessionRequest,
+    SessionWorkItem, SlashCommand, StartSessionRequest, is_fence_close, is_target_fence_info,
+    parse_fence_open,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
@@ -39,9 +40,9 @@ use crate::composer::{
     render_attachment_chips, visual_vertical_move_utf8,
 };
 use crate::genui_view::{
-    GenUiCallbacks, GenUiChoiceHandler, GenUiClickProbe, GenUiFormSubmitHandler, GenUiLayoutProbe,
-    GenUiRenderContext, GenUiToggleHandler, clear_form_draft_values, parse_inline_a2ui_block,
-    render_genui_block,
+    CoreInlineBlock, GenUiCallbacks, GenUiChoiceHandler, GenUiClickProbe, GenUiFormSubmitHandler,
+    GenUiLayoutProbe, GenUiRenderContext, GenUiToggleHandler, ResolvedInlineA2UiBlock,
+    clear_form_draft_values, inline_a2ui_block_id, render_genui_block, resolve_inline_a2ui_block,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::inbox_pane::{ApproveHandler, InboxItemView};
@@ -161,6 +162,7 @@ pub struct ThreadItemView {
     pub meta: Option<String>,
     pub error_summary: Option<String>,
     pub file_evidence: Option<Arc<desk_protocol::file_evidence::FileEvidence>>,
+    pub genui_blocks: Option<Arc<Vec<CoreInlineBlock>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1362,6 +1364,42 @@ fn format_a2ui_form_reply(
     Ok((summary, reply_text))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingA2uiSubmit {
+    scope: String,
+    block_id: String,
+    sent_text: String,
+    done_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum A2uiSubmitOutcome {
+    Unrelated,
+    Failed { scope: String, block_id: String },
+    Sent(PendingA2uiSubmit),
+}
+
+fn resolve_a2ui_submit(
+    pending: &mut Option<PendingA2uiSubmit>,
+    failed: bool,
+    sent_text: &str,
+) -> A2uiSubmitOutcome {
+    if !pending.as_ref().is_some_and(|p| p.sent_text == sent_text) {
+        return A2uiSubmitOutcome::Unrelated;
+    }
+    let Some(done) = pending.take() else {
+        return A2uiSubmitOutcome::Unrelated;
+    };
+    if failed {
+        A2uiSubmitOutcome::Failed {
+            scope: done.scope,
+            block_id: done.block_id,
+        }
+    } else {
+        A2uiSubmitOutcome::Sent(done)
+    }
+}
+
 enum A2UiThreadAction {
     SelectChoice {
         session_id: Option<String>,
@@ -1809,7 +1847,7 @@ pub struct ThreadPane {
     working_tick_task: Option<gpui::Task<()>>,
     submitted_a2ui_labels_by_session: HashMap<String, HashMap<String, String>>,
     a2ui_label_session_order: std::collections::VecDeque<String>,
-    last_a2ui_submit: Option<(String, String, String)>,
+    last_a2ui_submit: Option<PendingA2uiSubmit>,
     pub a2ui_toggle_overrides_by_session: HashMap<String, HashMap<String, HashMap<String, bool>>>,
     a2ui_toggle_session_order: std::collections::VecDeque<String>,
     a2ui_action_tx: async_channel::Sender<A2UiThreadAction>,
@@ -3199,18 +3237,19 @@ impl ThreadPane {
                     || self.session_archived
                     || self.is_turn_active()
                     || !self.can_send()
+                    || self.last_a2ui_submit.is_some()
                     || label.trim().is_empty()
                 {
                     return;
                 }
                 let scope = a2ui_scope_key(session_id.as_deref());
-                touch_bounded_session_map(
-                    &mut self.submitted_a2ui_labels_by_session,
-                    &mut self.a2ui_label_session_order,
-                    &scope,
-                )
-                .insert(block_id.clone(), format!("선택 완료 · {label}"));
-                self.last_a2ui_submit = Some((scope, block_id, label.clone()));
+                self.last_a2ui_submit = Some(PendingA2uiSubmit {
+                    scope,
+                    block_id,
+                    sent_text: label.clone(),
+                    done_label: format!("선택 완료 · {label}"),
+                });
+                cx.notify();
                 self.submit_a2ui_reply(label, cx);
             }
             A2UiThreadAction::SubmitForm {
@@ -3224,19 +3263,20 @@ impl ThreadPane {
                     || self.session_archived
                     || self.is_turn_active()
                     || !self.can_send()
+                    || self.last_a2ui_submit.is_some()
                 {
                     return;
                 }
                 match format_a2ui_form_reply(&title, &fields, &values) {
                     Ok((summary, reply_text)) => {
                         let scope = a2ui_scope_key(session_id.as_deref());
-                        touch_bounded_session_map(
-                            &mut self.submitted_a2ui_labels_by_session,
-                            &mut self.a2ui_label_session_order,
-                            &scope,
-                        )
-                        .insert(block_id.clone(), format!("제출 완료 · {summary}"));
-                        self.last_a2ui_submit = Some((scope, block_id, reply_text.clone()));
+                        self.last_a2ui_submit = Some(PendingA2uiSubmit {
+                            scope,
+                            block_id,
+                            sent_text: reply_text.clone(),
+                            done_label: format!("제출 완료 · {summary}"),
+                        });
+                        cx.notify();
                         self.submit_a2ui_reply(reply_text, cx);
                     }
                     Err(msg) => {
@@ -3586,18 +3626,16 @@ impl ThreadPane {
     }
 
     fn apply_a2ui_send_outcome(&mut self, failed: bool, sent_text: &str) {
-        if self
-            .last_a2ui_submit
-            .as_ref()
-            .is_some_and(|(_, _, text)| text == sent_text)
-            && let Some((scope, block, _)) = self.last_a2ui_submit.take()
-        {
-            if failed {
-                if let Some(labels) = self.submitted_a2ui_labels_by_session.get_mut(&scope) {
-                    labels.remove(&block);
-                }
-            } else {
-                clear_form_draft_values(&scope, &block);
+        match resolve_a2ui_submit(&mut self.last_a2ui_submit, failed, sent_text) {
+            A2uiSubmitOutcome::Unrelated | A2uiSubmitOutcome::Failed { .. } => {}
+            A2uiSubmitOutcome::Sent(done) => {
+                touch_bounded_session_map(
+                    &mut self.submitted_a2ui_labels_by_session,
+                    &mut self.a2ui_label_session_order,
+                    &done.scope,
+                )
+                .insert(done.block_id.clone(), done.done_label);
+                clear_form_draft_values(&done.scope, &done.block_id);
             }
         }
     }
@@ -5282,30 +5320,6 @@ impl gpui::Element for ComposerInputHook {
     }
 }
 
-fn parse_fence_open(trimmed: &str) -> Option<(char, usize, &str)> {
-    let first = trimmed.chars().next()?;
-    if first != '`' && first != '~' {
-        return None;
-    }
-    let len = trimmed.bytes().take_while(|&b| b == first as u8).count();
-    if len < 3 {
-        return None;
-    }
-    let rest = &trimmed[len..];
-    if first == '`' && rest.contains('`') {
-        return None;
-    }
-    Some((first, len, rest))
-}
-
-fn is_fence_close(trimmed: &str, fence_char: char, min_len: usize) -> bool {
-    let len = trimmed
-        .bytes()
-        .take_while(|&b| b == fence_char as u8)
-        .count();
-    len >= min_len && trimmed[len..].trim().is_empty()
-}
-
 fn split_table_row_cells(line: &str) -> Option<Vec<String>> {
     let trimmed = line.trim();
     if trimmed.is_empty() || !trimmed.contains('|') {
@@ -6312,6 +6326,8 @@ impl Render for ThreadPane {
                                 a2ui_layout_probe,
                                 a2ui_click_probe,
                                 has_later_user_message,
+                                is_latest_assistant,
+                                pending_a2ui_block,
                                 show_unread,
                                 mention_candidates,
                                 on_open_image_preview,
@@ -6330,6 +6346,13 @@ impl Render for ThreadPane {
                                     pane.items.get(orig_ix + 1..).is_some_and(|rest| {
                                         rest.iter().any(|it| it.role_kind == ThreadRoleKind::User)
                                     })
+                                });
+                                let is_latest_assistant = item.as_ref().is_some_and(|it| {
+                                    it.role_kind == ThreadRoleKind::Assistant
+                                        && !pane.items.get(orig_ix + 1..).is_some_and(|rest| {
+                                            rest.iter()
+                                                .any(|n| n.role_kind == ThreadRoleKind::Assistant)
+                                        })
                                 });
                                 let show_unread = !pane.is_search_filtering()
                                     && item.as_ref().is_some_and(|item| {
@@ -6361,6 +6384,11 @@ impl Render for ThreadPane {
                                     pane.a2ui_layout_probe.clone(),
                                     pane.a2ui_click_probe.clone(),
                                     has_later_user_message,
+                                    is_latest_assistant,
+                                    pane.last_a2ui_submit
+                                        .as_ref()
+                                        .filter(|p| p.scope == scope)
+                                        .map(|p| p.block_id.clone()),
                                     show_unread,
                                     pane.mention_candidates.clone(),
                                     pane.on_open_image_preview.clone(),
@@ -6387,6 +6415,8 @@ impl Render for ThreadPane {
                                 can_submit: can_submit_a2ui,
                                 can_toggle: can_toggle_a2ui,
                                 has_later_user_message,
+                                is_latest_assistant,
+                                pending_block_id: pending_a2ui_block,
                                 layout_probe: a2ui_layout_probe,
                                 click_probe: a2ui_click_probe,
                             };
@@ -7445,8 +7475,16 @@ struct ThreadA2UiCtx {
     can_submit: bool,
     can_toggle: bool,
     has_later_user_message: bool,
+    is_latest_assistant: bool,
+    pending_block_id: Option<String>,
     layout_probe: Option<GenUiLayoutProbe>,
     click_probe: Option<GenUiClickProbe>,
+}
+
+impl ThreadA2UiCtx {
+    fn can_answer(&self) -> bool {
+        self.can_submit && self.is_latest_assistant && !self.has_later_user_message
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7716,6 +7754,12 @@ fn render_assistant_message(
         on_click_link: Some(on_click_link.clone()),
     };
 
+    let core_genui_blocks: &[CoreInlineBlock] = item
+        .genui_blocks
+        .as_deref()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut a2ui_fence_seen = 0usize;
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
             MessageBlock::Prose(prose) => {
@@ -7782,10 +7826,11 @@ fn render_assistant_message(
                 content: code,
                 closed,
             } => {
-                if lang.as_deref().is_some_and(|l| {
-                    l.eq_ignore_ascii_case("a2ui") || l.eq_ignore_ascii_case("genui")
-                }) {
-                    let block_id = format!("{}:a2ui:{}", item.id, b_ix);
+                let is_inline_fence = lang.as_deref().is_some_and(is_target_fence_info);
+                if is_inline_fence {
+                    let fence_index = a2ui_fence_seen;
+                    a2ui_fence_seen += 1;
+                    let block_id = inline_a2ui_block_id(&item.id, fence_index);
                     if is_streaming_item && !closed {
                         content = content.child(
                             div()
@@ -7799,6 +7844,22 @@ fn render_assistant_message(
                                 .text_xs()
                                 .text_color(rgb(palette.fg3))
                                 .child("선택 카드 준비 중…"),
+                        );
+                        continue;
+                    }
+                    if a2ui_ctx.pending_block_id.as_deref() == Some(block_id.as_str()) {
+                        content = content.child(
+                            div()
+                                .w_full()
+                                .px(px(space::S3U))
+                                .py(px(space::S2U))
+                                .rounded(px(radius::LG))
+                                .bg(rgb(palette.s1))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_size(px(type_scale::legacy::T12))
+                                .text_color(rgb(palette.fg3))
+                                .child("전송 중"),
                         );
                         continue;
                     }
@@ -7849,7 +7910,14 @@ fn render_assistant_message(
                         );
                         continue;
                     }
-                    if let Some(a2ui_block) = parse_inline_a2ui_block(&block_id, &code) {
+                    if let Some(resolved) =
+                        resolve_inline_a2ui_block(&block_id, &code, core_genui_blocks, fence_index)
+                    {
+                        let ResolvedInlineA2UiBlock {
+                            block: a2ui_block,
+                            choice_surface,
+                        } = resolved;
+                        let a2ui_block = a2ui_block.as_ref();
                         let on_toggle = if a2ui_ctx.can_toggle {
                             let toggle_tx = a2ui_ctx.tx.clone();
                             let toggle_session_id = a2ui_ctx.session_id.clone();
@@ -7866,7 +7934,7 @@ fn render_assistant_message(
                         } else {
                             None
                         };
-                        let (on_submit_form, on_select_choice) = if a2ui_ctx.can_submit {
+                        let (on_submit_form, on_select_choice) = if a2ui_ctx.can_answer() {
                             let form_tx = a2ui_ctx.tx.clone();
                             let form_session_id = a2ui_ctx.session_id.clone();
                             let form_title = a2ui_block.title.clone();
@@ -7883,14 +7951,17 @@ fn render_assistant_message(
                                 });
                             let choice_tx = a2ui_ctx.tx.clone();
                             let choice_session_id = a2ui_ctx.session_id.clone();
-                            let block_for_choice = a2ui_block.clone();
+                            let choice_titles: Vec<(String, String)> = a2ui_block
+                                .options()
+                                .into_iter()
+                                .map(|opt| (opt.id, opt.title))
+                                .collect();
                             let on_select_choice: GenUiChoiceHandler =
                                 Arc::new(move |bid: String, option_id: String| {
-                                    let label = block_for_choice
-                                        .options()
-                                        .into_iter()
-                                        .find(|opt| opt.id == option_id)
-                                        .map(|opt| opt.title.trim().to_string())
+                                    let label = choice_titles
+                                        .iter()
+                                        .find(|(id, _)| *id == option_id)
+                                        .map(|(_, title)| title.trim().to_string())
                                         .filter(|t| !t.is_empty())
                                         .unwrap_or(option_id);
                                     let _ = choice_tx.try_send(A2UiThreadAction::SelectChoice {
@@ -7910,6 +7981,8 @@ fn render_assistant_message(
                         };
                         let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
                         ctx.scope_key = Some(&a2ui_ctx.scope_key);
+                        ctx.core_choice_surface = choice_surface;
+                        ctx.confirm_choice = true;
                         ctx.banner_override = Some(match a2ui_block.kind {
                             GenUiKind::Form => {
                                 "모델이 제안한 입력 카드 · 보내면 대화 메시지로 전송됩니다"
@@ -7917,10 +7990,12 @@ fn render_assistant_message(
                             GenUiKind::ToggleGroup => {
                                 "모델이 제안한 설정 카드 · 누르면 바로 전환됩니다"
                             }
-                            _ => "모델이 제안한 선택 카드 · 누르면 대화 메시지로 전송됩니다",
+                            _ => {
+                                "모델이 제안한 선택 카드 · 고른 뒤 선택을 누르면 대화 메시지로 전송됩니다"
+                            }
                         });
                         ctx.toggle_overrides = a2ui_ctx.toggle_overrides.get(&block_id);
-                        if a2ui_ctx.can_submit {
+                        if a2ui_ctx.can_answer() {
                             let err_tx = a2ui_ctx.tx.clone();
                             let err_session_id = a2ui_ctx.session_id.clone();
                             ctx.on_form_validation_error =
@@ -7933,7 +8008,7 @@ fn render_assistant_message(
                         }
                         ctx.layout_probe = a2ui_ctx.layout_probe.clone();
                         ctx.click_probe = a2ui_ctx.click_probe.clone();
-                        content = content.child(render_genui_block(&a2ui_block, &ctx));
+                        content = content.child(render_genui_block(a2ui_block, &ctx));
                         continue;
                     }
                     if is_streaming_item {
@@ -9476,6 +9551,79 @@ fn thread_now_epoch_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::genui_view::parse_inline_a2ui_block;
+
+    #[test]
+    fn a2ui_submit_marks_done_only_on_success_and_keeps_selection_on_failure() {
+        let pending = || {
+            Some(PendingA2uiSubmit {
+                scope: "s".to_string(),
+                block_id: "item:a2ui:0".to_string(),
+                sent_text: "안 A".to_string(),
+                done_label: "선택 완료 · 안 A".to_string(),
+            })
+        };
+
+        let mut slot = pending();
+        assert_eq!(
+            resolve_a2ui_submit(&mut slot, false, "다른 문장"),
+            A2uiSubmitOutcome::Unrelated
+        );
+        assert!(
+            slot.is_some(),
+            "unrelated send must not clear the pending submit"
+        );
+
+        let mut slot = pending();
+        assert_eq!(
+            resolve_a2ui_submit(&mut slot, true, "안 A"),
+            A2uiSubmitOutcome::Failed {
+                scope: "s".to_string(),
+                block_id: "item:a2ui:0".to_string(),
+            }
+        );
+        assert!(
+            slot.is_none(),
+            "failure must make the card selectable again"
+        );
+
+        let mut slot = pending();
+        match resolve_a2ui_submit(&mut slot, false, "안 A") {
+            A2uiSubmitOutcome::Sent(done) => assert_eq!(done.done_label, "선택 완료 · 안 A"),
+            other => panic!("expected Sent, got {other:?}"),
+        }
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn message_blocks_agree_with_shared_fence_fixture() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../design/fixtures/decision-cards/core-a2ui/02-fence-extraction.json");
+        let fixture: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("json");
+        for case in fixture["cases"].as_array().expect("cases") {
+            let id = case["id"].as_str().expect("id");
+            let blocks = parse_message_blocks(case["text"].as_str().expect("text"));
+            let found: Vec<String> = blocks
+                .into_iter()
+                .filter_map(|b| match b {
+                    MessageBlock::Code {
+                        lang: Some(lang),
+                        content,
+                        ..
+                    } if desk_protocol::is_target_fence_info(&lang) => Some(content),
+                    _ => None,
+                })
+                .collect();
+            let expected: Vec<&str> = case["expected"]["fences"]
+                .as_array()
+                .expect("fences")
+                .iter()
+                .map(|f| f["json"].as_str().expect("json"))
+                .collect();
+            assert_eq!(found, expected, "{id}");
+        }
+    }
 
     #[test]
     fn parses_fenced_code_blocks_and_prose_paragraphs() {
@@ -9740,6 +9888,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "t-1".to_string(),
@@ -9749,6 +9898,7 @@ mod tests {
                 meta: Some("142줄".to_string()),
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "t-2".to_string(),
@@ -9758,6 +9908,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
         ];
 
@@ -9848,6 +9999,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "a-plain".to_string(),
@@ -9857,6 +10009,7 @@ mod tests {
                 meta: Some("작성 중…".to_string()),
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
         ];
         let streaming = build_thread_working_card_data(
@@ -9938,6 +10091,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "h-1".to_string(),
@@ -9947,6 +10101,7 @@ mod tests {
                 meta: Some("12ms".to_string()),
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "t-1".to_string(),
@@ -9956,6 +10111,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "h-2".to_string(),
@@ -9965,6 +10121,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "a-1".to_string(),
@@ -9974,6 +10131,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
         ];
 
@@ -10061,6 +10219,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "t-fail-1".to_string(),
@@ -10070,6 +10229,7 @@ mod tests {
                 meta: Some("실패".to_string()),
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "t-fail-exit".to_string(),
@@ -10079,6 +10239,7 @@ mod tests {
                 meta: Some("실패 (exit 1)".to_string()),
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "t-cancel".to_string(),
@@ -10088,6 +10249,7 @@ mod tests {
                 meta: Some("취소됨".to_string()),
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "t-run".to_string(),
@@ -10097,6 +10259,7 @@ mod tests {
                 meta: Some("실행 중".to_string()),
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
         ];
 
@@ -10137,6 +10300,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "m-1".to_string(),
@@ -10146,6 +10310,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "m-2".to_string(),
@@ -10155,6 +10320,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "m-3".to_string(),
@@ -10164,6 +10330,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "m-4".to_string(),
@@ -10173,6 +10340,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "m-5".to_string(),
@@ -10182,6 +10350,7 @@ mod tests {
                 meta: Some("실행 중".to_string()),
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
         ];
         assert_eq!(visible_thread_item_count(&mcp_items), 1);
@@ -10294,6 +10463,7 @@ mod tests {
                     meta: None,
                     error_summary: None,
                     file_evidence: None,
+                    genui_blocks: None,
                 })
                 .collect::<Vec<_>>()
         };
@@ -11860,6 +12030,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "item-2".to_string(),
@@ -11869,6 +12040,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "item-3".to_string(),
@@ -11878,6 +12050,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
         ];
         let mut thread_ids = HashMap::new();
@@ -12036,6 +12209,7 @@ mod tests {
             meta: Some("실패 (exit 101)".to_string()),
             error_summary: Some("error[E0425]: cannot find value `x`".to_string()),
             file_evidence: None,
+            genui_blocks: None,
         };
         assert_eq!(
             tool_row_error_state(&with_summary),
@@ -12050,6 +12224,7 @@ mod tests {
             meta: Some("실패".to_string()),
             error_summary: Some("   ".to_string()),
             file_evidence: None,
+            genui_blocks: None,
         };
         assert_eq!(tool_row_error_state(&failed_meta_only), (true, None));
 
@@ -12061,6 +12236,7 @@ mod tests {
             meta: Some("12ms".to_string()),
             error_summary: None,
             file_evidence: None,
+            genui_blocks: None,
         };
         assert_eq!(tool_row_error_state(&ok), (false, None));
     }

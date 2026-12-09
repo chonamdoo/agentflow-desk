@@ -9974,6 +9974,7 @@ impl PendingHookBatch {
             meta,
             error_summary: None,
             file_evidence: None,
+            genui_blocks: None,
         });
         *self = Self::default();
     }
@@ -10094,7 +10095,19 @@ fn format_failed_hook_item(
         meta,
         error_summary: None,
         file_evidence: None,
+        genui_blocks: None,
     }
+}
+
+fn core_inline_blocks(
+    item_id: &str,
+    blocks: &[desk_protocol::InlineGenUiBlock],
+) -> Option<Arc<Vec<crate::genui_view::CoreInlineBlock>>> {
+    let resolved: Vec<_> = blocks
+        .iter()
+        .map(|entry| crate::genui_view::CoreInlineBlock::resolve(item_id, entry))
+        .collect();
+    (!resolved.is_empty()).then(|| Arc::new(resolved))
 }
 
 fn item_to_view(
@@ -10134,6 +10147,7 @@ fn item_to_view(
                 meta: thread_timestamp(&rec.created_at, Some(dated_user_days)),
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             })
         }
         Item::AssistantMessage(a) => {
@@ -10151,6 +10165,7 @@ fn item_to_view(
             } else {
                 thread_timestamp(&rec.created_at, None)
             };
+            let genui_blocks = core_inline_blocks(&id, &a.genui_blocks);
             Some(ThreadItemView {
                 id,
                 badge: "에이전트".to_string(),
@@ -10159,6 +10174,7 @@ fn item_to_view(
                 meta,
                 error_summary: None,
                 file_evidence,
+                genui_blocks,
             })
         }
         Item::Reasoning(r) => {
@@ -10179,6 +10195,7 @@ fn item_to_view(
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             })
         }
         Item::ToolCall(t) => Some(format_tool_call_item(id, t)),
@@ -10195,6 +10212,7 @@ fn item_to_view(
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             })
         }
         Item::Error(e) => Some(ThreadItemView {
@@ -10208,6 +10226,7 @@ fn item_to_view(
                 .filter(|t| !t.id.is_empty() && !t.thread_id.is_empty() && !t.session_id.is_empty())
                 .and(e.file_evidence.as_ref())
                 .cloned(),
+            genui_blocks: None,
         }),
         Item::Notice(n) => {
             let trimmed = n.message.trim();
@@ -10227,6 +10246,7 @@ fn item_to_view(
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             })
         }
         Item::Other(v) => {
@@ -10342,6 +10362,7 @@ fn format_tool_call_item(id: String, t: &ToolCallItemFields) -> ThreadItemView {
         meta,
         error_summary,
         file_evidence: None,
+        genui_blocks: None,
     }
 }
 
@@ -10563,6 +10584,7 @@ fn format_other_item(
             meta,
             error_summary,
             file_evidence: None,
+            genui_blocks: None,
         });
     }
 
@@ -10578,6 +10600,7 @@ fn format_other_item(
             meta: None,
             error_summary: None,
             file_evidence: None,
+            genui_blocks: None,
         });
     }
     if lower_kind == "plan"
@@ -10591,6 +10614,7 @@ fn format_other_item(
             meta: None,
             error_summary: None,
             file_evidence: None,
+            genui_blocks: None,
         });
     }
 
@@ -10628,6 +10652,7 @@ fn format_other_item(
         meta: None,
         error_summary: None,
         file_evidence: None,
+        genui_blocks: None,
     })
 }
 
@@ -12320,6 +12345,7 @@ Idle: 2
                         status: ItemStatus::Completed,
                         text: "테스트 통과했습니다.".to_string(),
                         file_evidence: None,
+                        genui_blocks: Vec::new(),
                     }),
                 ),
             ],

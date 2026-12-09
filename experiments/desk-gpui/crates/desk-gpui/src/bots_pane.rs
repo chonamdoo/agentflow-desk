@@ -19,8 +19,8 @@ use desk_protocol::{
     RoomProgressEvent, RoomReplyTarget, RoomSendMode, RoomSummary, SendRoomMessageRequest,
     SessionLiveness, ToolOutputBlobResponse, UntrustedWebSnippet, UpdateRoomRequest,
     WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
-    clean_bot_response, extract_untrusted_web_snippets, is_broken_stream, merge_room_messages_page,
-    project_bot_liveness, read_firing,
+    clean_bot_response, extract_untrusted_web_snippets, is_broken_stream, is_target_fence_info,
+    merge_room_messages_page, project_bot_liveness, read_firing,
 };
 use desk_protocol::{
     BotDirectWriteScope, BotSummary, BotWriteScopeReason, EffectiveWriteScopeView,
@@ -17314,9 +17314,8 @@ fn render_assistant_markdown_blocks_with_params(
                 content: code,
                 closed,
             } => {
-                if lang.as_deref().is_some_and(|l| {
-                    l.eq_ignore_ascii_case("a2ui") || l.eq_ignore_ascii_case("genui")
-                }) {
+                let is_inline_fence = lang.as_deref().is_some_and(is_target_fence_info);
+                if is_inline_fence {
                     let block_id = format!("{}:a2ui:{b_ix}", params.message_id);
                     if params.is_streaming_msg && !closed {
                         container = container.child(

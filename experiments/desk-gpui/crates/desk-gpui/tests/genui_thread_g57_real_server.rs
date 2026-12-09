@@ -145,8 +145,8 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::genui_view::{
-    GenUiCallbacks, GenUiClickProbe, GenUiLayoutProbe, GenUiRenderContext, clear_form_draft_values,
-    get_form_draft_values, parse_inline_a2ui_block, render_genui_block,
+    CoreInlineBlock, GenUiCallbacks, GenUiClickProbe, GenUiLayoutProbe, GenUiRenderContext,
+    clear_form_draft_values, get_form_draft_values, parse_inline_a2ui_block, render_genui_block,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::thread_pane::{
@@ -304,6 +304,9 @@ fn build_fake_claude_script(root: &Path) -> String {
         "\n```\n\n",
         "```a2ui\n",
         r#"{"kind":"toggle_group","title":"실행 옵션","toggles":[{"id":"dry_run","label":"미리보기 실행","enabled":false},{"id":"verbose","label":"상세 로그","enabled":true}]}"#,
+        "\n```\n\n",
+        "```a2ui\n",
+        r#"{"kind":"choice_list","title":"배포 방식 선택","options":[{"id":"a","title":"점진 배포","impact":[{"text":"영향 범위가 작습니다"}]},{"id":"b","label":"일괄 배포"}]}"#,
         "\n```"
     );
     let result_json = serde_json::to_string(&json!({
@@ -313,6 +316,19 @@ fn build_fake_claude_script(root: &Path) -> String {
         "result": inline_result,
     }))
     .expect("encode fake claude json");
+    let choice_result = concat!(
+        "배포 방식을 골라 주세요.\n\n",
+        "```a2ui\n",
+        r#"{"kind":"choice_list","title":"배포 방식 선택","options":[{"id":"a","title":"점진 배포","impact":[{"text":"고스트 근거 주장","evidence":[{"kind":"file_line","path":"src/ghost-g57.rs","line":9}]}]},{"id":"b","label":"일괄 배포"}]}"#,
+        "\n```"
+    );
+    let choice_json = serde_json::to_string(&json!({
+        "type": "result",
+        "subtype": "success",
+        "session_id": "cl-g57-real-1",
+        "result": choice_result,
+    }))
+    .expect("encode fake claude choice json");
 
     format!(
         "#!/bin/sh\n\
@@ -328,6 +344,8 @@ fn build_fake_claude_script(root: &Path) -> String {
          printf '%s\\n' \"$@\" > \"$LOG_DIR/call-$N.log\"\n\
          if [ \"$N\" = \"1\" ]; then\n\
            printf '%s\\n' '{result_json}'\n\
+         elif [ \"$N\" = \"2\" ] || [ \"$N\" = \"3\" ]; then\n\
+           printf '%s\\n' '{choice_json}'\n\
          else\n\
            printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-g57-real-1\",\"result\":\"FORM_CONFIRMED\"}}'\n\
          fi\n"
@@ -549,6 +567,17 @@ fn read_call_log(root: &Path, call_index: usize) -> String {
     fs::read_to_string(&path).expect("read fake-claude call log")
 }
 
+fn core_blocks_for(
+    item_id: &str,
+    blocks: &[desk_protocol::InlineGenUiBlock],
+) -> Option<Arc<Vec<CoreInlineBlock>>> {
+    let resolved: Vec<_> = blocks
+        .iter()
+        .map(|entry| CoreInlineBlock::resolve(item_id, entry))
+        .collect();
+    (!resolved.is_empty()).then(|| Arc::new(resolved))
+}
+
 fn snapshot_to_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
     let mut views = Vec::new();
     for (idx, rec) in snap.items.iter().enumerate() {
@@ -566,15 +595,17 @@ fn snapshot_to_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             }),
             Item::AssistantMessage(msg) => views.push(ThreadItemView {
-                id,
+                id: id.clone(),
                 badge: "에이전트".to_string(),
                 role_kind: ThreadRoleKind::Assistant,
                 body: msg.text.clone(),
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: core_blocks_for(&id, &msg.genui_blocks),
             }),
             _ => {}
         }
@@ -680,6 +711,23 @@ fn click_probe_key(
     });
 }
 
+fn invoke_click_handler(
+    any_win: AnyWindowHandle,
+    click_probe: &GenUiClickProbe,
+    key: &str,
+    cx: &mut gpui::AsyncApp,
+) {
+    let handler = click_probe
+        .lock()
+        .expect("click probe")
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| panic!("missing click handler for {key}"));
+    let _ = any_win.update(cx, |_, window, cx| {
+        handler(window, cx);
+    });
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -713,6 +761,25 @@ fn main() {
         let snap = wait_for_completed_turn(&client, &sid, 1).await;
         (url, guard, client, sid, snap)
     });
+
+    let stored_blocks: Vec<&desk_protocol::InlineGenUiBlock> = initial_snap
+        .items
+        .iter()
+        .filter_map(|rec| match &rec.item {
+            Item::AssistantMessage(msg) => Some(msg.genui_blocks.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let stored_choice = stored_blocks
+        .iter()
+        .find(|entry| entry.fence_index == 2)
+        .expect("server must store the decision fence as genuiBlocks[fenceIndex=2]");
+    assert_eq!(stored_choice.block["kind"], "choice_list");
+    assert!(
+        stored_choice.a2ui.is_some(),
+        "choice_list genuiBlocks entry must carry the core a2ui surface"
+    );
 
     let server_guard_exit = Arc::new(Mutex::new(Some(server_guard_1)));
     let tmp_guard_exit = Arc::new(Mutex::new(Some(tmp_guard)));
@@ -952,8 +1019,31 @@ fn main() {
                 .expect("assistant message")
                 .id
                 .clone();
-            let form_block_id = format!("{asst_id}:a2ui:1");
-            let toggle_block_id = format!("{asst_id}:a2ui:2");
+            let form_block_id = format!("{asst_id}:a2ui:0");
+            let toggle_block_id = format!("{asst_id}:a2ui:1");
+            let choice_block_id = format!("{asst_id}:a2ui:2");
+            let choice_pick_key = format!("genui-choice-pick:{choice_block_id}:a");
+            let choice_confirm_key = format!("genui-choice-confirm:{choice_block_id}");
+            assert!(
+                initial_items
+                    .iter()
+                    .any(|it| it.genui_blocks.as_ref().is_some_and(|b| !b.is_empty())),
+                "server genuiBlocks must reach the thread item"
+            );
+            assert!(
+                a2ui_click_probe
+                    .lock()
+                    .expect("cp")
+                    .contains_key(&choice_pick_key),
+                "core choice surface must render a pickable option"
+            );
+            assert!(
+                !a2ui_click_probe
+                    .lock()
+                    .expect("cp")
+                    .contains_key(&choice_confirm_key),
+                "confirm must stay disabled before a selection"
+            );
             let repo_key = format!("genui-form-field:{form_block_id}:repo");
             let count_key = format!("genui-form-field:{form_block_id}:count");
             let submit_key = format!("genui-form-submit:{form_block_id}");
@@ -1173,6 +1263,132 @@ fn main() {
                 call2.contains("octocat/g57-repo") && call2.contains("7"),
                 "fake-claude turn 2 did not receive edited form values: {call2}"
             );
+
+            let mut snap_cur = snap_after_submit;
+            for (turn_no, pick_id, display) in
+                [(3usize, "a", "점진 배포"), (4usize, "b", "일괄 배포")]
+            {
+                let items = snapshot_to_thread_items(&snap_cur);
+                let asst_id = items
+                    .iter()
+                    .rev()
+                    .find(|it| it.role_kind == ThreadRoleKind::Assistant)
+                    .expect("assistant item")
+                    .id
+                    .clone();
+                let block_id = format!("{asst_id}:a2ui:0");
+                let last_msg = snap_cur
+                    .items
+                    .iter()
+                    .rev()
+                    .find_map(|rec| match &rec.item {
+                        Item::AssistantMessage(msg) => Some(msg),
+                        _ => None,
+                    })
+                    .expect("assistant message");
+                let stored = last_msg
+                    .genui_blocks
+                    .iter()
+                    .find(|entry| entry.fence_index == 0)
+                    .expect("server must store the choice fence");
+                let stored_unverified = stored.block["content"]
+                    .get("unverified")
+                    .or_else(|| stored.block.get("unverified"))
+                    .and_then(Value::as_array)
+                    .unwrap_or_else(|| {
+                        panic!("server must store the unverified claim: {}", stored.block)
+                    });
+                assert!(
+                    stored_unverified.iter().any(|item| item["code"] == "file_not_found"
+                        && item["text"] == "고스트 근거 주장"),
+                    "missing file_line must be stored as file_not_found: {stored_unverified:?}"
+                );
+                let surface = stored
+                    .choice_surface(&block_id)
+                    .expect("core choice surface");
+                let heading = surface.node("unv_head").expect("unv_head node");
+                assert_eq!(
+                    surface.text(heading, &surface.data_model(None)),
+                    "[미확인]"
+                );
+                let block = stored.to_genui_block(&block_id).expect("stored block");
+                let labels = evidence_decision_card::build_genui_option_labels(&block.options());
+                let rows: Vec<String> = block
+                    .decision_evidence()
+                    .unverified
+                    .iter()
+                    .filter_map(|item| evidence_decision_card::format_unverified_row(item, &labels))
+                    .map(|row| row.text)
+                    .collect();
+                assert!(
+                    rows.iter()
+                        .any(|t| t.contains("고스트 근거 주장") && t.ends_with("(파일 없음)")),
+                    "unverified row must render the missing file claim: {rows:?}"
+                );
+
+                let _ = thread_pane.update(cx, |pane, cx| {
+                    pane.begin_session_load(&session_id);
+                    pane.session_status = "idle".to_string();
+                    pane.set_items(session_id.clone(), items.clone());
+                    cx.notify();
+                });
+                a2ui_probe.lock().expect("lp").clear();
+                a2ui_click_probe.lock().expect("cp").clear();
+                pump_draw(any_win, cx).await;
+                let pick_key = format!("genui-choice-pick:{block_id}:{pick_id}");
+                let confirm_key = format!("genui-choice-confirm:{block_id}");
+                assert!(
+                    a2ui_click_probe
+                        .lock()
+                        .expect("cp")
+                        .contains_key(&pick_key),
+                    "option {pick_id} must be pickable"
+                );
+                assert!(
+                    !a2ui_click_probe
+                        .lock()
+                        .expect("cp")
+                        .contains_key(&confirm_key),
+                    "confirm must stay disabled before a pick"
+                );
+                let sent_before = sent_texts.lock().expect("sent").len();
+                invoke_click_handler(any_win, &a2ui_click_probe, &pick_key, cx);
+                pump_draw(any_win, cx).await;
+                assert!(
+                    a2ui_click_probe
+                        .lock()
+                        .expect("cp")
+                        .contains_key(&confirm_key),
+                    "confirm must enable after picking {pick_id}"
+                );
+                assert_eq!(
+                    sent_texts.lock().expect("sent").len(),
+                    sent_before,
+                    "picking an option must not send"
+                );
+                invoke_click_handler(any_win, &a2ui_click_probe, &confirm_key, cx);
+                pump_draw(any_win, cx).await;
+                pump_draw(any_win, cx).await;
+                assert_eq!(
+                    sent_texts.lock().expect("sent").last().map(String::as_str),
+                    Some(display),
+                    "confirm must send the option display name"
+                );
+                snap_cur = rt_run.block_on(wait_for_completed_turn(&client_1, &session_id, turn_no));
+                let last_user = snap_cur
+                    .items
+                    .iter()
+                    .rev()
+                    .find_map(|rec| match &rec.item {
+                        Item::UserMessage(u) => Some(u.input.text.clone()),
+                        _ => None,
+                    })
+                    .expect("user message");
+                assert_eq!(
+                    last_user, display,
+                    "server snapshot's next user message must equal the option display name"
+                );
+            }
 
             if let Ok(mut sg) = server_guard_task.lock()
                 && let Some(mut child) = sg.take()

@@ -132,6 +132,8 @@ pub struct AssistantMessageFields {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_evidence: Option<std::sync::Arc<crate::file_evidence::FileEvidence>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub genui_blocks: Vec<crate::inline_genui::InlineGenUiBlock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,10 +263,7 @@ impl Item {
             Self::Plan(_) => "plan",
             Self::Error(_) => "error",
             Self::Notice(_) => "notice",
-            Self::Other(val) => val
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown"),
+            Self::Other(val) => val.get("kind").and_then(Value::as_str).unwrap_or("unknown"),
         }
     }
 }
@@ -286,6 +285,7 @@ impl<'de> Deserialize<'de> for Item {
                     status: fields.status,
                     text: fields.text,
                     file_evidence: crate::file_evidence::FileEvidence::from_item(&value),
+                    genui_blocks: crate::inline_genui::InlineGenUiBlock::list_from_item(&value),
                 })
             }),
             "reasoning" => serde_json::from_value::<ReasoningItemFields>(value.clone())
