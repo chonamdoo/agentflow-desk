@@ -3952,12 +3952,21 @@ pub async fn handle(
                     "Releasing the E-STOP from this session requires a verified biometric signature, which this host cannot check yet. Release it from the desktop.",
                 ));
             }
-            let res = run_db(ctx.db, move |db| db.set_estop(enabled)).await;
-            if enabled {
-                ctx.realtime.computer_use.terminate_all_helpers().await;
-            } else if res.is_ok() {
-                ctx.realtime.computer_use.clear_estop_state();
-            }
+            let res = if enabled {
+                crate::policy_shadow::activate_estop_and_sweep(ctx.db, ctx.state, ctx.realtime)
+                    .await
+            } else {
+                let r = run_db(ctx.db, move |db| db.set_estop(false)).await;
+                if r.is_ok() {
+                    crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
+                        ctx.db,
+                        &ctx.state.orchestration().fleet,
+                    )
+                    .await;
+                    ctx.realtime.computer_use.clear_estop_state();
+                }
+                r
+            };
             return Some(match res {
                 Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
                 Err(err) => db_error_response(err, &b1),
@@ -4798,7 +4807,7 @@ async fn handle_bot_subroute(
                 "Bot conversation not found",
             ));
         }
-        crate::bot_chat_runner::cancel_active_bot_conversation_turns(conv_id);
+        crate::bot_chat_runner::cancel_active_bot_conversation_turns(ctx.state, conv_id);
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true, "botId": bot_id, "conversationId": conv_id }),
@@ -4820,7 +4829,7 @@ async fn handle_bot_subroute(
         })
         .await;
         if res.is_ok() {
-            crate::bot_chat_runner::cancel_active_bot_conversation_turns(&cid_cancel);
+            crate::bot_chat_runner::cancel_active_bot_conversation_turns(ctx.state, &cid_cancel);
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
         }
         return Some(match res {

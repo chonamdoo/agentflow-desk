@@ -265,7 +265,13 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
         shared_turn,
         body,
     } = request;
+    let wake_host_mode = port.host_mode();
     let grant = run_db(db, move |db| {
+        if let Err(reason) =
+            crate::policy_shadow::enforce_stop_policy(db, wake_host_mode, false, false)
+        {
+            return Err(crate::policy_shadow::stop_deny_db_error(reason));
+        }
         let origin = match (binding_id.as_deref(), raw_sha256.as_deref(), shared_turn) {
             (Some(binding_id), _, true) => WakeOrigin::SharedTurn { binding_id },
             (Some(binding_id), Some(raw_sha256), false) => WakeOrigin::HomeBinding {

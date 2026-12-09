@@ -1920,8 +1920,9 @@ pub fn run_scheduler_tick_sync(
     state: &mut RoutineSchedulerState,
     now_ms: i64,
 ) -> Result<usize, DbError> {
-    let (estop, _) = db.get_estop()?;
-    if estop {
+    if crate::policy_shadow::enforce_stop_policy(db, crate::config::HostMode::Normal, false, false)
+        .is_err()
+    {
         state.last_tick_ms = now_ms;
         return Ok(0);
     }
@@ -2628,14 +2629,13 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
     let bid_req = bot_id.clone();
     let rid_req = routine_id.clone();
     let source_owned = trigger_source.to_string();
+    let host_mode_dispatch = runtime.state.current_host_mode();
     let (run, bid, resolved_rid, prompt, deep_drill, workflow_id, workflow_run_id, routine_paused) =
         run_db(&db_ref, move |db| {
-            let (estop, _) = db.get_estop()?;
-            if estop {
-                return Err(DbError::Forbidden {
-                    code: "estop_active",
-                    message: "Desk emergency stop is active".to_string(),
-                });
+            if let Err(reason) =
+                crate::policy_shadow::enforce_stop_policy(db, host_mode_dispatch, false, false)
+            {
+                return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
             let bot = db.get_bot(&bid_req)?;
             let bid = bot
@@ -2643,11 +2643,28 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                 .and_then(Value::as_str)
                 .unwrap_or(&bid_req)
                 .to_string();
+            let bot_paused = bot
+                .get("state")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.eq_ignore_ascii_case("active"));
             let routine = find_owned_bot_routine(db, &bid, &rid_req)?;
             let resolved_rid = routine["routineId"]
                 .as_str()
                 .unwrap_or(&rid_req)
                 .to_string();
+            let routine_paused = routine
+                .get("paused")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || routine.get("state").and_then(Value::as_str) == Some("paused");
+            if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
+                db,
+                host_mode_dispatch,
+                routine_paused || bot_paused,
+                false,
+            ) {
+                return Err(crate::policy_shadow::stop_deny_db_error(reason));
+            }
             let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
             let overlap_policy =
                 normalize_overlap_policy(meta.get("overlapPolicy").and_then(Value::as_str));
@@ -2676,11 +2693,6 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| resolve_routine_prompt(&resolved_rid, &meta));
-            let routine_paused = routine
-                .get("paused")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || routine.get("state").and_then(Value::as_str) == Some("paused");
             let run = db.create_bot_run(
                 &bid,
                 &json!({

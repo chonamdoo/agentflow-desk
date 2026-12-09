@@ -106,6 +106,16 @@ pub struct SessionRecord {
     pub start_meta: Option<Value>,
 }
 
+impl SessionRecord {
+    pub fn is_af_bound(&self) -> bool {
+        self.af_run
+            .as_deref()
+            .or(self.af_run_compat.as_deref())
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadRecord {

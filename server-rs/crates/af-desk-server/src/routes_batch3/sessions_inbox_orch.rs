@@ -383,10 +383,16 @@ async fn dispatch_session_turn_action_locked(
     let data_dir_for_db = env.data_dir.to_path_buf();
     let granted = grant.cloned();
     let metrics_enabled = crate::decision_metrics::is_enabled();
+    let host_mode = env.state.current_host_mode();
     let (val, spawn_info) = run_db(env.db, move |db| {
         let (role_guard, turn_grant) = if is_control {
             (None, None)
         } else {
+            if let Err(reason) =
+                crate::policy_shadow::enforce_stop_policy(db, host_mode, false, false)
+            {
+                return Err(crate::policy_shadow::stop_deny_db_error(reason));
+            }
             let current = db.get_session(&sid_c)?;
             if session_violates_agy_read_only(
                 db,
@@ -931,7 +937,13 @@ async fn handle_home_project_confirm(
     let target_epoch = body_str(&body, "targetEpoch").map(str::to_string);
     let target_id = project_id.clone();
     let sha = raw_sha256.clone();
+    let host_mode_confirm = ctx.host_state.current_mode();
     let confirmed = run_db(ctx.db, move |db| {
+        if let Err(reason) =
+            crate::policy_shadow::enforce_stop_policy(db, host_mode_confirm, false, false)
+        {
+            return Err(crate::policy_shadow::stop_deny_db_error(reason));
+        }
         let pending = db.get_home_target_binding(&binding_id)?;
         if pending.is_some_and(|binding| binding.raw_sha256 != sha) {
             return Err(DbError::Conflict {
@@ -1010,7 +1022,14 @@ pub async fn handle(
             .and_then(Value::as_array)
             .is_some_and(|arr| !arr.is_empty());
         let has_initial_turn = extract_prompt_text(&body).is_some() || has_initial_attachments;
+        let host_mode_create = ctx.host_state.current_mode();
         let resolved_res = run_db(ctx.db, move |db| {
+            if has_initial_turn
+                && let Err(reason) =
+                    crate::policy_shadow::enforce_stop_policy(db, host_mode_create, false, false)
+            {
+                return Err(crate::policy_shadow::stop_deny_db_error(reason));
+            }
             let project_id = body_create
                 .get("projectId")
                 .and_then(Value::as_str)
@@ -1378,7 +1397,13 @@ pub async fn handle(
                     .is_some_and(|guard| guard.contains_key(&sid));
                 let sid_c = sid.clone();
                 let data_dir_for_rec = ctx.data_dir.to_path_buf();
+                let host_mode_rec = ctx.host_state.current_mode();
                 let res = run_db(ctx.db, move |db| {
+                    if let Err(reason) =
+                        crate::policy_shadow::enforce_stop_policy(db, host_mode_rec, false, false)
+                    {
+                        return Err(crate::policy_shadow::stop_deny_db_error(reason));
+                    }
                     let current = db.get_session(&sid_c)?;
                     if session_violates_agy_read_only(db, &data_dir_for_rec, &current, None) {
                         return Err(agy_ro_conflict_err());
@@ -1990,10 +2015,17 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     };
 
     let disabled = read_disabled_providers(ctx.data_dir);
+    let host_mode_side = ctx.host_state.current_mode();
     let sid_create = sid.clone();
     let question_for_create = question.clone();
     let turn_id_for_create = turn_id_ref.clone();
     let create_res = run_db(ctx.db, move |db| {
+        if question_for_create.is_some()
+            && let Err(reason) =
+                crate::policy_shadow::enforce_stop_policy(db, host_mode_side, false, false)
+        {
+            return Err(crate::policy_shadow::stop_deny_db_error(reason));
+        }
         let source = db.get_session(&sid_create)?;
         let norm_provider = normalize_session_provider_id(&source.provider)
             .unwrap_or_else(|| source.provider.clone());
@@ -2181,7 +2213,13 @@ async fn handle_queue(
         let mid_peek = mid.to_string();
         let sid_peek = sid.clone();
         let data_dir_peek = ctx.data_dir.to_path_buf();
+        let host_mode_peek = ctx.host_state.current_mode();
         let peeked = match run_db(ctx.db, move |db| {
+            if let Err(reason) =
+                crate::policy_shadow::enforce_stop_policy(db, host_mode_peek, false, false)
+            {
+                return Err(crate::policy_shadow::stop_deny_db_error(reason));
+            }
             let current = db.get_session(&sid_peek)?;
             if session_violates_agy_read_only(db, &data_dir_peek, &current, None) {
                 return Err(agy_ro_conflict_err());

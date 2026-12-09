@@ -19,9 +19,9 @@ pub use host_mode::{
 pub use policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,
     ElevationGrant, ModelResolutionInput, PolicyDecision, PolicyDenyReason, PolicyInput,
-    PolicyModelTarget, ProtectedPathInput, ResolvedModel, StopInput, effective_autonomy,
-    effective_policy, has_protected_write_target, is_protected_write_target,
-    normalize_provider_key, provider_decision, resolve_model, stop_decision,
+    PolicyModelTarget, ProtectedPathInput, ResolvedModel, StopInput, StopSweepDecision,
+    effective_autonomy, effective_policy, has_protected_write_target, is_protected_write_target,
+    normalize_provider_key, provider_decision, resolve_model, stop_decision, stop_sweep,
 };
 pub use settings::{
     AF_ATTACH_DEFAULT_BACKOFF_MS, AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,

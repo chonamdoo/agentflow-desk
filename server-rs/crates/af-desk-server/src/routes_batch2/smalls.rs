@@ -495,6 +495,20 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         );
     }
 
+    let img_host_mode = ctx.host_state.current_mode();
+    let img_stop_check = run_db(ctx.db, move |db| {
+        Ok(crate::policy_shadow::enforce_stop_policy(
+            db,
+            img_host_mode,
+            false,
+            false,
+        ))
+    })
+    .await;
+    if let Ok(Err(reason)) = img_stop_check {
+        return crate::policy_shadow::stop_deny_http_response(reason, ctx.csp_host, ctx.skip_csp);
+    }
+
     let generated = match engine {
         ImageEngineKind::OpenAi => generate_openai_test_image(ctx, &req.prompt).await,
         ImageEngineKind::Gemini => generate_gemini_test_image(ctx, &req.prompt).await,

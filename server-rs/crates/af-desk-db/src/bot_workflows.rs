@@ -75,13 +75,18 @@ fn check_estop(c: &Connection) -> Result<(), DbError> {
             |r| r.get(0),
         )
         .optional()?;
-    match f.as_deref() {
-        Some("1" | "true" | "on") => Err(DbError::Forbidden {
-            code: "estop_active",
+    let estop = matches!(f.as_deref(), Some("1" | "true" | "on"));
+    let stop = af_protocol::policy::StopInput {
+        estop,
+        ..Default::default()
+    };
+    if let Some(reason) = af_protocol::policy::stop_decision(&stop) {
+        return Err(DbError::Forbidden {
+            code: reason.as_str(),
             message: "Desk E-STOP active".into(),
-        }),
-        _ => Ok(()),
+        });
     }
+    Ok(())
 }
 
 fn bot_info(c: &Connection, bot_id: &str) -> Result<(String, i64), DbError> {

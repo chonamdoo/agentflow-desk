@@ -1187,6 +1187,23 @@ async fn submit_persisted_delegation(
         }
     };
 
+    let deleg_host_mode = realtime.current_host_mode();
+    let deleg_stop_check = run_db(db, move |d| {
+        Ok(crate::policy_shadow::enforce_stop_policy(
+            d,
+            deleg_host_mode,
+            false,
+            false,
+        ))
+    })
+    .await;
+    if let Ok(Err(reason)) = deleg_stop_check {
+        let code = not_called(reason.as_str());
+        let reason_text = not_called_reason(code, crate::policy_shadow::stop_deny_message(reason));
+        let upd = fail_pending(code, reason_text.clone());
+        return fail_delegation(db, realtime, upd, code, reason_text, taint, prefill).await;
+    }
+
     if let Some(blocked) = estop_block_code(db, attempt.estop_epoch).await {
         let code = not_called(blocked);
         let reason = not_called_reason(code, "긴급 중지(E-STOP) 상태 또는 이력 때문에");
@@ -1203,6 +1220,23 @@ async fn submit_persisted_delegation(
     let provider = start_provider_from_argv(&argv);
     let preset = resolve_delegation_autonomy_preset(db, &origin, taint).await;
     let argv = with_exec_args(with_host_arg(argv, &host_id), preset.exec_args(provider));
+
+    let deleg_host_mode = realtime.current_host_mode();
+    let deleg_stop_check = run_db(db, move |d| {
+        Ok(crate::policy_shadow::enforce_stop_policy(
+            d,
+            deleg_host_mode,
+            false,
+            false,
+        ))
+    })
+    .await;
+    if let Ok(Err(reason)) = deleg_stop_check {
+        let code = not_called(reason.as_str());
+        let reason_text = not_called_reason(code, crate::policy_shadow::stop_deny_message(reason));
+        let upd = fail_pending(code, reason_text.clone());
+        return fail_delegation(db, realtime, upd, code, reason_text, taint, prefill).await;
+    }
 
     if let Some(blocked) = estop_block_code(db, attempt.estop_epoch).await {
         let code = not_called(blocked);

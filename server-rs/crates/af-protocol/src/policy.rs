@@ -42,6 +42,28 @@ impl PolicyDenyReason {
             Self::AccountUnavailable => None,
         }
     }
+
+    pub const fn is_stop_reason(self) -> bool {
+        matches!(
+            self,
+            Self::HostBootHold | Self::EstopActive | Self::ScopePaused | Self::ProjectPaused
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopSweepDecision {
+    Interrupt,
+    Leave,
+}
+
+pub const fn stop_sweep(estop: bool, af_bound: bool) -> StopSweepDecision {
+    if !estop || af_bound {
+        StopSweepDecision::Leave
+    } else {
+        StopSweepDecision::Interrupt
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -535,6 +557,20 @@ mod tests {
 
         let clear = StopInput::default();
         assert_eq!(stop_decision(&clear), None);
+
+        assert!(PolicyDenyReason::HostBootHold.is_stop_reason());
+        assert!(PolicyDenyReason::EstopActive.is_stop_reason());
+        assert!(PolicyDenyReason::ScopePaused.is_stop_reason());
+        assert!(PolicyDenyReason::ProjectPaused.is_stop_reason());
+        assert!(!PolicyDenyReason::ProviderDisabled.is_stop_reason());
+        assert!(!PolicyDenyReason::ModelNotAllowed.is_stop_reason());
+        assert!(!PolicyDenyReason::AccountUnavailable.is_stop_reason());
+        assert!(!PolicyDenyReason::ProtectedPath.is_stop_reason());
+
+        assert_eq!(stop_sweep(false, false), StopSweepDecision::Leave);
+        assert_eq!(stop_sweep(false, true), StopSweepDecision::Leave);
+        assert_eq!(stop_sweep(true, true), StopSweepDecision::Leave);
+        assert_eq!(stop_sweep(true, false), StopSweepDecision::Interrupt);
     }
 
     #[test]

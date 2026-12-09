@@ -1079,6 +1079,11 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn batch3_state(&self) -> &Arc<crate::routes_batch3::Batch3State> {
+        &self.state.batch3_state
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_mobile_push_config_override(
         &self,
         cfg: Option<crate::routes_batch3::mobile_parity::PushConfig>,

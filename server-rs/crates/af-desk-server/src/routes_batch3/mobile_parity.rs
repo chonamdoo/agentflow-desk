@@ -1040,24 +1040,9 @@ async fn handle_estop_post(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         .and_then(Value::as_bool)
         .unwrap_or(true);
     if enabled {
-        let res = run_db(ctx.db, move |db| db.set_estop(true)).await;
-        if res.is_ok() {
-            crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
-                ctx.db,
-                &ctx.state.orchestration().fleet,
-            )
-            .await;
-        }
-        ctx.realtime.computer_use.terminate_all_helpers().await;
-        if res.is_ok()
-            && let Err(err) =
-                crate::orchestration::role_wake::halt_role_turns(ctx.db, ctx.state, ctx.realtime)
-                    .await
+        return match crate::policy_shadow::activate_estop_and_sweep(ctx.db, ctx.state, ctx.realtime)
+            .await
         {
-            eprintln!("E-STOP role turn halt failed: {err}");
-            return db_error_response(err, &b1);
-        }
-        return match res {
             Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
         };

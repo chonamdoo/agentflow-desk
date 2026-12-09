@@ -2800,6 +2800,40 @@ pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
     }
 }
 
+pub fn cancel_non_af_active_turns_on_estop(state: &Batch3State) -> Vec<String> {
+    let mut cancelled_ids = Vec::new();
+    let mut af_bound_ids = std::collections::HashSet::new();
+    let mut senders = Vec::new();
+    if let Ok(mut guard) = state.active_turns.lock() {
+        let keys: Vec<(String, bool)> = guard
+            .iter()
+            .map(|(sid, h)| (sid.clone(), h.af_bound))
+            .collect();
+        for (sid, af_bound) in keys {
+            match af_protocol::policy::stop_sweep(true, af_bound) {
+                af_protocol::policy::StopSweepDecision::Interrupt => {
+                    if let Some(handle) = guard.remove(&sid) {
+                        senders.push(handle.cancel_tx);
+                        cancelled_ids.push(sid);
+                    }
+                }
+                af_protocol::policy::StopSweepDecision::Leave => {
+                    af_bound_ids.insert(sid);
+                }
+            }
+        }
+    }
+    state.bump_non_af_limit_retry_epochs(&af_bound_ids);
+    for sid in &cancelled_ids {
+        state.bump_session_limit_retry_epoch(sid);
+        state.clear_queued_turn_wakes(sid);
+    }
+    for tx in senders {
+        let _ = tx.send(());
+    }
+    cancelled_ids
+}
+
 pub(crate) fn turn_timeout_duration() -> Duration {
     let secs = std::env::var("AFDESK_TURN_TIMEOUT_SECS")
         .ok()
@@ -6347,61 +6381,24 @@ fn spawn_session_turn_shadow(args: SessionTurnShadowArgs<'_>) {
 
 /// Spawns a background provider CLI task for a session turn, racing completion against cancellation and timeout.
 pub fn spawn_session_turn(mut params: SpawnTurnParams) {
-    if is_pm_or_orchestrator_role(&params.session.role)
-        && !matches!(params.db.get_estop_state(), Ok((false, _, _)))
-    {
-        let shadow_db = Arc::clone(&params.db);
-        let shadow_data_dir = params.data_dir.clone();
-        let shadow_host_mode = params.state.current_host_mode();
-        let shadow_session = params.session.clone();
-        let shadow_attended = !is_unattended_session(&params.session);
-        crate::policy_shadow::spawn_shadow_task("role_turn", move || {
-            let _ = crate::policy_shadow::evaluate_provider_site_shadow(
-                crate::policy_shadow::ProviderShadowParams {
-                    db: &shadow_db,
-                    data_dir: &shadow_data_dir,
-                    host_mode: shadow_host_mode,
-                    site: "role_turn",
-                    session_id: Some(&shadow_session.id),
-                    ctx: crate::policy_shadow::ShadowContext {
-                        bot_id: None,
-                        project_id: shadow_session.project_id.clone(),
-                        reference_id: Some(shadow_session.role.clone()),
-                    },
-                    scope_paused: false,
-                    project_paused: false,
-                    requested_provider: &shadow_session.provider,
-                    requested_model: shadow_session.model.as_deref(),
-                    requested_account: shadow_session.account_id.as_deref(),
-                    account_ready: true,
-                    backup_accounts: Vec::new(),
-                    write_target: None,
-                    requested_autonomy: af_protocol::policy::AutonomyLevel::ReadOnly,
-                    shape_cap: af_protocol::policy::AutonomyLevel::ReadOnly,
-                    parent_cap: af_protocol::policy::AutonomyLevel::Full,
-                    grant: af_protocol::policy::ElevationGrant::Owner,
-                    attended: shadow_attended,
-                    is_blackbox: false,
-                    actual: crate::policy_shadow::ActualExecution {
-                        will_start: false,
-                        deny_reason: Some("estop_active".to_string()),
-                        provider: Some(shadow_session.provider.clone()),
-                        model: shadow_session.model.clone(),
-                        account: shadow_session.account_id.clone(),
-                        autonomy: Some(af_protocol::policy::AutonomyLevel::ReadOnly),
-                        ask: None,
-                    },
-                },
-            );
-        });
+    if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
+        &params.db,
+        params.state.current_host_mode(),
+        false,
+        false,
+    ) {
         if let Err(err) = params.db.append_session_turn_message(
             &params.session.id,
             "interrupt",
-            &json!({}),
+            &json!({
+                "reason": reason.as_str(),
+                "message": crate::policy_shadow::stop_deny_message(reason),
+            }),
             TurnOrigin::Host,
         ) {
             eprintln!(
-                "E-STOP role turn interrupt failed for {}: {err}",
+                "Policy stop ({}) turn interrupt failed for {}: {err}",
+                reason.as_str(),
                 params.session.id
             );
         }
@@ -6467,6 +6464,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             ActiveTurnHandle {
                 turn_id: params.turn_id.clone(),
                 cancel_tx,
+                af_bound: params.session.is_af_bound(),
             },
         );
     }
@@ -7105,6 +7103,32 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         } else {
             None
         };
+        let host_mode = state.current_host_mode();
+        let stop_before_launch = run_db(&db, move |d| {
+            Ok(crate::policy_shadow::enforce_stop_policy(
+                d, host_mode, false, false,
+            ))
+        })
+        .await;
+        if let Ok(Err(reason)) = stop_before_launch {
+            drop(slot_guard);
+            let sid_stop = session.id.clone();
+            let _ = run_db(&db, move |d| {
+                d.append_session_turn_message(
+                    &sid_stop,
+                    "interrupt",
+                    &json!({
+                        "reason": reason.as_str(),
+                        "message": crate::policy_shadow::stop_deny_message(reason),
+                    }),
+                    TurnOrigin::Host,
+                )
+            })
+            .await;
+            state.clear_queued_turn_wakes(&session.id);
+            sync_db_events_and_notify(&db, &realtime).await;
+            return;
+        }
         let tool_approval_ctx =
             (permission.policy() == TurnPermissionPolicy::Supervised).then(|| {
                 crate::tool_approvals::TurnToolApprovalContext {
@@ -8631,6 +8655,19 @@ async fn maybe_schedule_usage_limit_auto_retry(
         {
             return;
         }
+        let host_mode_retry = state_c.current_host_mode();
+        let stop_check = run_db(&db_c, move |d| {
+            Ok(crate::policy_shadow::enforce_stop_policy(
+                d,
+                host_mode_retry,
+                false,
+                false,
+            ))
+        })
+        .await;
+        if !matches!(stop_check, Ok(Ok(()))) {
+            return;
+        }
         let retry_prompt =
             "Previous turn stopped (usage limit reached); continue where you left off.".to_string();
         let (prompt_c, sid_db, tid_db) = (retry_prompt.clone(), sid_c.clone(), failed_tid_c);
@@ -8987,6 +9024,23 @@ async fn execute_session_failover_attempt(
     } else {
         (attempt_session.account_id.as_deref(), true, Vec::new())
     };
+    if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
+        ctx.db,
+        ctx.state.current_host_mode(),
+        false,
+        false,
+    ) {
+        if let Some(m) = mcp {
+            m.close().await;
+        }
+        return FailoverAttemptOutcome::OtherError {
+            err: CliTurnError::new(
+                reason.as_str(),
+                crate::policy_shadow::stop_deny_message(reason),
+            ),
+            files: None,
+        };
+    }
     spawn_session_turn_shadow(SessionTurnShadowArgs {
         db: ctx.db,
         state: ctx.state,

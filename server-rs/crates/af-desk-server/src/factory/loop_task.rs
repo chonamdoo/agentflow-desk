@@ -3336,6 +3336,31 @@ impl FactorySupervisor {
             return Ok(StartCallResult::Stopped(report));
         }
         {
+            let stop_host_mode = self.host_mode.current_mode();
+            let stop_global_kill = self.global_kill_switch.load(Ordering::Acquire);
+            let stop_project_kill = ctx.project.kill_switch;
+            let stop_check = run_db(&self.db, move |db| {
+                Ok(crate::policy_shadow::enforce_stop_policy(
+                    db,
+                    stop_host_mode,
+                    stop_global_kill,
+                    stop_project_kill,
+                ))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            if let Err(reason) = stop_check {
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(StartCallResult::Stopped(report));
+                }
+                return Err(format!(
+                    "{}: {}",
+                    reason.as_str(),
+                    crate::policy_shadow::stop_deny_message(reason)
+                ));
+            }
+        }
+        {
             let shadow_db = Arc::clone(&self.db);
             let shadow_data_dir = self.data_dir.clone();
             let shadow_host_mode = self.host_mode.current_mode();

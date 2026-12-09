@@ -55,9 +55,9 @@ const GLOBAL_ROLE_PROJECT: &str = "global";
 
 fn db_error(err: DbError) -> PmToolError {
     match &err {
-        DbError::NotFound { code, message } | DbError::Conflict { code, message } => {
-            PmToolError::new(*code, message.clone())
-        }
+        DbError::NotFound { code, message }
+        | DbError::Conflict { code, message }
+        | DbError::Forbidden { code, message } => PmToolError::new(*code, message.clone()),
         _ => PmToolError::new("db_error", err.to_string()),
     }
 }
@@ -538,9 +538,17 @@ impl DeskPmBackend {
         let argv = apply_af_start_worker_pin(argv, pin.as_ref(), false, is_class_b_off())
             .map_err(|(code, message)| PmToolError::new(code, message))?;
         let estop_epoch = run.estop_epoch;
-        run_db(&self.db, move |db| db.recheck_estop_epoch(estop_epoch))
-            .await
-            .map_err(db_error)?;
+        let pm_host_mode = self.state.current_host_mode();
+        run_db(&self.db, move |db| {
+            if let Err(reason) =
+                crate::policy_shadow::enforce_stop_policy(db, pm_host_mode, false, false)
+            {
+                return Err(crate::policy_shadow::stop_deny_db_error(reason));
+            }
+            db.recheck_estop_epoch(estop_epoch)
+        })
+        .await
+        .map_err(db_error)?;
         let shadow_db = Arc::clone(&self.db);
         let shadow_data_dir = self.data_dir.clone();
         let shadow_host_mode = self.state.current_host_mode();

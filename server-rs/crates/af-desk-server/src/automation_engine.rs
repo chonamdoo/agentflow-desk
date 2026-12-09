@@ -49,7 +49,7 @@ impl AutomationSchedulerState {
 }
 
 pub enum AutomationExecuteError {
-    Paused,
+    PolicyDenied(af_protocol::policy::PolicyDenyReason),
     Conflict(Vec<Value>),
     Db(DbError),
 }
@@ -63,7 +63,6 @@ struct RunDispatchOpts<'a> {
     triggered_by: &'a str,
     trigger_context: Option<&'a Value>,
     slot_work_key: Option<&'a str>,
-    force_when_paused: bool,
     check_overlap: bool,
 }
 
@@ -1105,9 +1104,26 @@ pub async fn execute_manual_automation_run(
             let wait_data_dir = runtime.data_dir.clone();
             let wait_host_mode = runtime.state.current_host_mode();
             let wait_db = Arc::clone(&runtime.db);
-            let (run, session_id, behind, wait_shadow) = run_db_err(&runtime.db, move |db| {
+            let wait_data_dir_for_db = wait_data_dir.clone();
+            let wait_res = run_db_err(&runtime.db, move |db| {
                 let auto = db.get_automation(&aid)?;
                 let eff = resolve_effective_project_id(db, &auto, pid_opt.as_deref());
+                let settings = af_desk_db::read_settings_json(&wait_data_dir_for_db);
+                let global_paused =
+                    crate::policy_shadow::read_automations_globally_paused(&settings);
+                let local_paused = !auto.enabled || db.is_automation_paused(&auto.id, None)?;
+                let project_paused = match eff.as_deref() {
+                    Some(pid) => db.is_automation_paused(&auto.id, Some(pid))?,
+                    None => false,
+                };
+                if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
+                    db,
+                    wait_host_mode,
+                    global_paused || local_paused,
+                    project_paused,
+                ) {
+                    return Ok(Err(reason));
+                }
                 let wk = normalize_work_key(auto.work_key.as_deref(), &auto.id);
                 let behind: Vec<String> = db.find_active_automation_runs(&auto.id, &wk, eff.as_deref())?.into_iter().map(|r| r.id).collect();
                 let resolved_provider = resolve_automation_provider(&auto);
@@ -1122,7 +1138,7 @@ pub async fn execute_manual_automation_run(
                 }
                 let (sess, _) = db.create_session(&si)?;
                 let run = db.create_automation_run_with_details(run_spec(&auto.id, eff.as_deref(), "manual", "queued", Some(&sess.id), None, None))?;
-                Ok((
+                Ok(Ok((
                     run,
                     sess.id,
                     behind,
@@ -1134,9 +1150,11 @@ pub async fn execute_manual_automation_run(
                         requested_model,
                         approved_autonomy,
                     ),
-                ))
+                )))
             })
             .await?;
+            let (run, session_id, behind, wait_shadow) =
+                wait_res.map_err(AutomationExecuteError::PolicyDenied)?;
             let (
                 shadow_auto_id,
                 shadow_eff_pid,
@@ -1229,7 +1247,6 @@ pub async fn execute_manual_automation_run(
             triggered_by: "manual",
             trigger_context: context,
             slot_work_key: None,
-            force_when_paused: force_flag,
             check_overlap,
         },
     )
@@ -1244,7 +1261,7 @@ pub async fn execute_automation_run(
     triggered_by: &str,
     trigger_context: Option<&Value>,
     slot_work_key: Option<&str>,
-    force_when_paused: bool,
+    _force_when_paused: bool,
 ) -> Result<AutomationRunRecord, AutomationExecuteError> {
     execute_automation_run_inner(
         runtime,
@@ -1254,7 +1271,6 @@ pub async fn execute_automation_run(
             triggered_by,
             trigger_context,
             slot_work_key,
-            force_when_paused,
             check_overlap: false,
         },
     )
@@ -1277,13 +1293,24 @@ async fn execute_automation_run_inner(
         opts.trigger_context.cloned(),
         opts.slot_work_key.map(ToString::to_string),
     );
-    let force_when_paused = opts.force_when_paused;
     let check_overlap = opts.check_overlap;
     let prepared = tokio::task::spawn_blocking(move || {
         let auto = db.get_automation(&aid)?;
         let eff_pid = resolve_effective_project_id(&db, &auto, pid_opt.as_deref());
-        if !force_when_paused && db.is_automation_paused(&auto.id, eff_pid.as_deref())? {
-            return Err(AutomationExecuteError::Paused);
+        let settings = af_desk_db::read_settings_json(&data_dir);
+        let global_paused = crate::policy_shadow::read_automations_globally_paused(&settings);
+        let local_paused = !auto.enabled || db.is_automation_paused(&auto.id, None)?;
+        let project_paused = match eff_pid.as_deref() {
+            Some(pid) => db.is_automation_paused(&auto.id, Some(pid))?,
+            None => false,
+        };
+        if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
+            &db,
+            host_mode,
+            global_paused || local_paused,
+            project_paused,
+        ) {
+            return Err(AutomationExecuteError::PolicyDenied(reason));
         }
         let rendered_wk = wk_clone.clone().or_else(|| {
             ctx_clone.as_ref().zip(auto.work_key.as_deref()).and_then(|(ctx, raw)| {
@@ -1431,18 +1458,34 @@ async fn execute_automation_run_inner(
             }
             match tokio::time::timeout(remaining, rx.recv()).await {
                 Ok(Ok(ev)) if ev.session_id.as_deref() == Some(watch_sid.as_str()) => {
-                    let terminal =
-                        match ev.event_type.as_str() {
-                            "agent.turn.completed" | "turn.completed" => Some(("completed", None)),
-                            "agent.turn.failed" | "turn.failed" => Some((
+                    let terminal = match ev.event_type.as_str() {
+                        "agent.turn.completed" | "turn.completed" => {
+                            if ev.payload.get("interrupted").and_then(Value::as_bool) == Some(true)
+                            {
+                                let err_val = ev.payload.get("error").cloned().or_else(|| {
+                                    ev.payload
+                                        .get("reason")
+                                        .and_then(Value::as_str)
+                                        .map(|code| json!({ "code": code }))
+                                });
+                                Some(("cancelled", err_val))
+                            } else {
+                                Some(("completed", None))
+                            }
+                        }
+                        "agent.turn.failed" | "turn.failed" => {
+                            Some((
                                 "failed",
                                 Some(ev.payload.get("error").cloned().unwrap_or_else(
                                     || json!({ "message": "Automation turn failed" }),
                                 )),
-                            )),
-                            "agent.turn.cancelled" | "turn.cancelled" => Some(("cancelled", None)),
-                            _ => None,
-                        };
+                            ))
+                        }
+                        "agent.turn.cancelled" | "turn.cancelled" => {
+                            Some(("cancelled", ev.payload.get("error").cloned()))
+                        }
+                        _ => None,
+                    };
                     if let Some((final_status, err_val)) = terminal {
                         let (rid, sid, st) = (
                             watch_rid.clone(),
@@ -1562,9 +1605,25 @@ pub async fn run_automation_scheduler_tick(
         };
         let slot_key = format!("cron:{}:{}", auto.id, latest_due / 60_000);
         let (auto_c, sk_c) = (auto.clone(), slot_key.clone());
+        let sched_data_dir = runtime.data_dir.clone();
+        let sched_host_mode = runtime.state.current_host_mode();
         let Ok((paused, already, skip_next, eff_pid)) = run_db_err(&runtime.db, move |db| {
             let eff_pid = resolve_effective_project_id(db, &auto_c, None);
-            if db.is_automation_paused(&auto_c.id, eff_pid.as_deref())? {
+            let settings = af_desk_db::read_settings_json(&sched_data_dir);
+            let global_paused = crate::policy_shadow::read_automations_globally_paused(&settings);
+            let local_paused = !auto_c.enabled || db.is_automation_paused(&auto_c.id, None)?;
+            let project_paused = match eff_pid.as_deref() {
+                Some(pid) => db.is_automation_paused(&auto_c.id, Some(pid))?,
+                None => false,
+            };
+            if crate::policy_shadow::enforce_stop_policy(
+                db,
+                sched_host_mode,
+                global_paused || local_paused,
+                project_paused,
+            )
+            .is_err()
+            {
                 return Ok((true, false, false, eff_pid));
             }
             if db.has_automation_run_for_work_key(&auto_c.id, &sk_c)? {

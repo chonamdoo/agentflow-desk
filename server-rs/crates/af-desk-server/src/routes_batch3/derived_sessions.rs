@@ -1139,7 +1139,13 @@ async fn run_handoff_or_review(
     });
 
     let brief_clone = brief.clone();
+    let host_mode_derived = ctx.host_state.current_mode();
     let (created, turn_info) = run_db(ctx.db, move |db| {
+        if let Err(reason) =
+            crate::policy_shadow::enforce_stop_policy(db, host_mode_derived, false, false)
+        {
+            return Err(crate::policy_shadow::stop_deny_db_error(reason));
+        }
         let (created, _) = db.create_session(&create_input)?;
         let turn_info = db.append_session_turn_message(
             &created.id,

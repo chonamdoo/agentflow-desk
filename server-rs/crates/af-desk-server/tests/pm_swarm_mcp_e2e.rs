@@ -945,7 +945,7 @@ async fn class_b_off_keeps_afdesk_ro_drops_afdesk_pm_and_class_a_refusals_still_
             Some(json!({ "text": "turn under estop" })),
         )
         .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(st, StatusCode::FORBIDDEN, "{refused}");
     assert_eq!(refused["error"]["code"], "estop_active", "{refused}");
     let (st, home) = fx
         .api(
@@ -959,7 +959,7 @@ async fn class_b_off_keeps_afdesk_ro_drops_afdesk_pm_and_class_a_refusals_still_
             })),
         )
         .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{home}");
+    assert_eq!(st, StatusCode::FORBIDDEN, "{home}");
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(fx.records().is_empty(), "no provider spawn under estop");
     assert!(fx.af_start_lines().is_empty());

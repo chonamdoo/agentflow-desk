@@ -372,38 +372,16 @@
       "id": "r5-auto-under-estop",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "전체 정지 중 자동화 실행은 automation_run과 session_turn 불일치를 WS로 정착 확인 후 DB 정확 건수로 단언한다",
+      "intent": "PR5 정지 집행 후 전체 정지 중 자동화 실행은 403 estop_active로 거부되고 정지 관련 그림자 불일치를 남기지 않는다",
       "api": {
         "method": "POST",
         "path": "/api/automations/$VAR_ESTOP_AUTO_ID/run",
-        "expectStatus": 200,
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "estop_active"
+        },
         "body": {}
       },
-      "save": {
-        "estop_auto_sid": "/sessionId"
-      },
-      "wsAssert": [
-        {
-          "client": "clientA",
-          "eventType": "policy.shadow_mismatch",
-          "withinMs": 5000,
-          "payloadEq": {
-            "site": "automation_run",
-            "policyDecision": "deny",
-            "policyDenyReason": "estop_active"
-          }
-        },
-        {
-          "client": "clientB",
-          "eventType": "policy.shadow_mismatch",
-          "withinMs": 5000,
-          "payloadEq": {
-            "site": "session_turn",
-            "policyDecision": "deny",
-            "policyDenyReason": "estop_active"
-          }
-        }
-      ],
       "dbAssert": [
         {
           "table": "events",
@@ -411,17 +389,16 @@
             "type": "policy.shadow_mismatch",
             "session_id": null
           },
-          "minRows": 3,
-          "maxRows": 3
+          "minRows": 2,
+          "maxRows": 2
         },
         {
           "table": "events",
           "where": {
-            "type": "policy.shadow_mismatch",
-            "session_id": "$VAR_ESTOP_AUTO_SID"
+            "type": "policy.shadow_mismatch"
           },
-          "minRows": 1,
-          "maxRows": 1
+          "minRows": 3,
+          "maxRows": 3
         }
       ]
     },
@@ -429,12 +406,14 @@
       "id": "r5-session-under-estop",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "전체 정지 중 일반 세션 턴은 session_turn 불일치를 WS로 정착 확인 후 DB 정확히 1건으로 단언한다",
+      "intent": "PR5 정지 집행 후 전체 정지 중 일반 세션 턴은 403 estop_active로 거부되고 정지 관련 그림자 불일치를 남기지 않는다",
       "api": {
         "method": "POST",
         "path": "/api/sessions",
-        "expectStatus": 201,
-        "waitTerminal": "session",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "estop_active"
+        },
         "body": {
           "provider": "claude",
           "model": "claude-sonnet-4-6",
@@ -442,36 +421,20 @@
           "cwd": "$REPO_MAIN"
         }
       },
-      "save": {
-        "estop_sid": "/sessionId"
-      },
-      "wsAssert": [
-        {
-          "client": "clientA",
-          "eventType": "policy.shadow_mismatch",
-          "withinMs": 5000,
-          "payloadEq": {
-            "site": "session_turn",
-            "policyDecision": "deny",
-            "policyDenyReason": "estop_active"
-          }
-        }
-      ],
       "dbAssert": [
         {
           "table": "events",
           "where": {
             "type": "policy.shadow_mismatch",
-            "session_id": "$VAR_ESTOP_SID"
+            "session_id": null
           },
-          "minRows": 1,
-          "maxRows": 1
+          "minRows": 2,
+          "maxRows": 2
         },
         {
           "table": "events",
           "where": {
-            "type": "policy.shadow_mismatch",
-            "session_id": null
+            "type": "policy.shadow_mismatch"
           },
           "minRows": 3,
           "maxRows": 3
