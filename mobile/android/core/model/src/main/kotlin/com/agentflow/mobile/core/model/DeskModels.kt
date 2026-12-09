@@ -876,12 +876,12 @@ data class ProjectSessionMessage(
 
 data class InlineA2UiFence(val index: Int, val json: String, val firstLine: Int, val lastLine: Int)
 
-object InlineA2UiFences {
-    private fun isRustWhitespace(c: Char): Boolean = when (c) {
-        in '\u0009'..'\u000D', ' ', '\u0085', '\u00A0', '\u1680', in '\u2000'..'\u200A', '\u2028', '\u2029', '\u202F', '\u205F', '\u3000' -> true
-        else -> false
-    }
+fun isRustWhitespace(c: Char): Boolean = when (c) {
+    in '\u0009'..'\u000D', ' ', '\u0085', '\u00A0', '\u1680', in '\u2000'..'\u200A', '\u2028', '\u2029', '\u202F', '\u205F', '\u3000' -> true
+    else -> false
+}
 
+object InlineA2UiFences {
     private fun isTargetTag(lang: String): Boolean {
         if (lang.length != 4 && lang.length != 5) return false
         val lower = buildString { lang.forEach { append(if (it in 'A'..'Z') it + 32 else it) } }

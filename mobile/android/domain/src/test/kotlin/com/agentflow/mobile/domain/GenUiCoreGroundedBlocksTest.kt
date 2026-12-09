@@ -95,14 +95,15 @@ class GenUiCoreGroundedBlocksTest {
     }
 
     @Test
-    fun optionIdIsOnlyTrimmedAndKeptVerbatimOtherwise() {
+    fun optionIdIsCleanedOfControlBidiAndRustWhitespaceAndUsedAsTitleFallback() {
         val block = Json.parseToJsonElement(
-            """{"kind":"choice_list","title":"T","content":{"options":[{"id":"  a  ","title":"A"},{"id":"b\u0007c","title":"B"},{"id":"   ","title":"X"}]}}""",
+            """{"kind":"choice_list","title":"T","content":{"options":[{"id":"\u0085a\u202E\u0085"},{"id":"b\u0007c","title":"B"},{"id":"\u0085\u00A0"}]}}""",
         ).jsonObject
 
         val result = GenUiActivityMapper.evaluateCoreBlocks("봇", "i", item(listOf(entry(0, block))), 1L).single().result as GenUiGateResult.Allowed
 
-        assertEquals(listOf("a", "b\u0007c"), result.payload.options.map { it.id })
+        assertEquals(listOf("a", "bc"), result.payload.options.map { it.id })
+        assertEquals(listOf("a", "B"), result.payload.options.map { it.displayName })
     }
 
     @Test

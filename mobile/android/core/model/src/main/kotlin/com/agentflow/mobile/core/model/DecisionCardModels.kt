@@ -215,6 +215,9 @@ object DecisionEvidenceSanitizer {
     fun cleanText(raw: String?, preserveNewlines: Boolean = false): String =
         raw?.let { stripUntrustedControlAndBidiChars(it, preserveNewlines).trim() }.orEmpty()
 
+    fun cleanId(raw: String?): String =
+        raw?.let { stripUntrustedControlAndBidiChars(it, false).trim(::isRustWhitespace) }.orEmpty()
+
     fun containsForbiddenTitlePhrase(text: String): Boolean =
         DecisionCardCopy.FORBIDDEN_TITLE_PHRASES.any { cleanText(text).lowercase(Locale.ROOT).contains(it) }
 
