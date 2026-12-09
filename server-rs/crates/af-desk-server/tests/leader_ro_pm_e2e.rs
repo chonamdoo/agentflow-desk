@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use af_desk_db::write_sessions::TurnOrigin;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -589,6 +590,7 @@ sys.exit(1)
             &legacy_pm.id,
             "message",
             &json!({ "text": "Inspect repo safely" }),
+            TurnOrigin::Host,
         )
         .expect("append turn");
     let runner_state = Arc::new(Batch3State::default());

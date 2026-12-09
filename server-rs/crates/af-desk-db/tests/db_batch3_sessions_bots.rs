@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use af_desk_db::write_sessions::TurnOrigin;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -52,7 +53,12 @@ fn writes_sessions_inbox_conflicts_factory_and_enforces_bot_security_guards() {
 
     let (_, _) = db.set_session_archived(&session.id, true).expect("archive");
     let archived_err = db
-        .append_session_turn_message(&session.id, "steer", &json!({ "text": "late" }))
+        .append_session_turn_message(
+            &session.id,
+            "steer",
+            &json!({ "text": "late" }),
+            TurnOrigin::Host,
+        )
         .expect_err("archived role session must fail");
     assert!(matches!(
         archived_err,
@@ -295,19 +301,29 @@ fn session_lifecycle_statuses_default_and_transition_without_false_waiting() {
     assert_eq!(unarchived.status, "idle");
 
     let send_res = db
-        .append_session_turn_message(&created.id, "send", &json!({ "text": "go" }))
+        .append_session_turn_message(
+            &created.id,
+            "send",
+            &json!({ "text": "go" }),
+            TurnOrigin::Host,
+        )
         .expect("send turn");
     assert_eq!(send_res["status"], "running");
     assert_eq!(db.get_session(&created.id).expect("get").status, "running");
 
     let steer_res = db
-        .append_session_turn_message(&created.id, "steer", &json!({ "text": "adjust" }))
+        .append_session_turn_message(
+            &created.id,
+            "steer",
+            &json!({ "text": "adjust" }),
+            TurnOrigin::Host,
+        )
         .expect("steer turn");
     assert_eq!(steer_res["status"], "running");
     assert_eq!(db.get_session(&created.id).expect("get").status, "running");
 
     let interrupt_res = db
-        .append_session_turn_message(&created.id, "interrupt", &json!({}))
+        .append_session_turn_message(&created.id, "interrupt", &json!({}), TurnOrigin::Host)
         .expect("interrupt turn");
     assert_eq!(interrupt_res["status"], "idle");
     assert!(interrupt_res["itemId"].is_null());
@@ -326,13 +342,13 @@ fn session_lifecycle_statuses_default_and_transition_without_false_waiting() {
     );
 
     let stop_res = db
-        .append_session_turn_message(&created.id, "stop", &json!({}))
+        .append_session_turn_message(&created.id, "stop", &json!({}), TurnOrigin::Host)
         .expect("stop turn");
     assert_eq!(stop_res["status"], "stopped");
     assert_eq!(db.get_session(&created.id).expect("get").status, "stopped");
 
     let compact_res = db
-        .append_session_turn_message(&created.id, "compact", &json!({}))
+        .append_session_turn_message(&created.id, "compact", &json!({}), TurnOrigin::Host)
         .expect("compact turn");
     assert_eq!(compact_res["status"], "idle");
     assert_eq!(db.get_session(&created.id).expect("get").status, "idle");

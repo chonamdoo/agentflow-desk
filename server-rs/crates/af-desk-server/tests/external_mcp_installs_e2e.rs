@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use af_desk_db::write_sessions::TurnOrigin;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -790,7 +791,12 @@ done
         }))
         .expect("create agy session");
     let turn_err = db
-        .append_session_turn_message(&sess_err.id, "messages", &json!({ "text": "run" }))
+        .append_session_turn_message(
+            &sess_err.id,
+            "messages",
+            &json!({ "text": "run" }),
+            TurnOrigin::Host,
+        )
         .expect("append turn");
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(&db),
@@ -925,7 +931,12 @@ printf '%s\n' '{{"type":"result","result":"claude ok"}}'
         }))
         .expect("create claude session");
     let turn_c = db
-        .append_session_turn_message(&sess_c.id, "messages", &json!({ "text": "hello" }))
+        .append_session_turn_message(
+            &sess_c.id,
+            "messages",
+            &json!({ "text": "hello" }),
+            TurnOrigin::Host,
+        )
         .expect("append turn");
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(&db),
@@ -998,7 +1009,12 @@ done
         }))
         .expect("create agy session");
     let turn_a = db
-        .append_session_turn_message(&sess_a.id, "messages", &json!({ "text": "hello" }))
+        .append_session_turn_message(
+            &sess_a.id,
+            "messages",
+            &json!({ "text": "hello" }),
+            TurnOrigin::Host,
+        )
         .expect("append turn");
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(&db),
@@ -1054,7 +1070,12 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
         }))
         .expect("create codex session");
     let turn_x = db
-        .append_session_turn_message(&sess_x.id, "messages", &json!({ "text": "hello" }))
+        .append_session_turn_message(
+            &sess_x.id,
+            "messages",
+            &json!({ "text": "hello" }),
+            TurnOrigin::Host,
+        )
         .expect("append turn");
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(&db),

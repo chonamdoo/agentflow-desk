@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use af_desk_db::write_sessions::TurnOrigin;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -494,7 +495,12 @@ async fn workflow_progress_project_stop_rejects_invalid_body_without_changing_lo
 
 fn record_completed_turn(db: &DeskDb, session: &str, evidence: Option<&Value>) -> String {
     let turn = db
-        .append_session_turn_message(session, "messages", &json!({"text": "Inspect files"}))
+        .append_session_turn_message(
+            session,
+            "messages",
+            &json!({"text": "Inspect files"}),
+            TurnOrigin::Host,
+        )
         .expect("create turn");
     let id = turn["turnId"].as_str().expect("turn id");
     db.complete_session_turn(
@@ -703,6 +709,7 @@ async fn turn_diff_aggregates_same_turn_messages_and_error_items_in_position_ord
             &session.id,
             "messages",
             &json!({"text":"side","threadId":"side-thread"}),
+            TurnOrigin::Host,
         )
         .unwrap();
     let side_id = side_turn["turnId"].as_str().unwrap();
@@ -2254,6 +2261,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
             &json!({
                 "text": "retained question {\"token\":\"synthetic-pipeline-secret\"}"
             }),
+            TurnOrigin::Host,
         )
         .unwrap();
     db.complete_session_turn(
@@ -2268,7 +2276,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
     let prior_items = serde_json::to_value(db.list_items(&sid).unwrap()).unwrap();
     let launch_turn = |text: &str| {
         let turn = db
-            .append_session_turn_message(&sid, "message", &json!({"text":text}))
+            .append_session_turn_message(&sid, "message", &json!({"text":text}), TurnOrigin::Host)
             .unwrap();
         spawn_session_turn(SpawnTurnParams {
             db: db.clone(),

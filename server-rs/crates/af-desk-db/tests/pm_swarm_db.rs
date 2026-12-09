@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use af_desk_db::write_sessions::TurnOrigin;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -659,9 +660,9 @@ fn guarded_role_turn_append_checks_estop_epoch_and_consumes_binding_in_one_tx() 
             &pm.id,
             "messages",
             &body,
-            None,
-            &TurnEffortPatch::Unchanged,
+            (None, &TurnEffortPatch::Unchanged),
             Some(&stale),
+            TurnOrigin::Host,
         )
         .expect_err("stale epoch");
     assert_eq!(code_of(&err), "estop_epoch_changed");
@@ -674,12 +675,12 @@ fn guarded_role_turn_append_checks_estop_epoch_and_consumes_binding_in_one_tx() 
 
     db.set_estop(true).expect("estop on");
     let err = db
-        .append_session_turn_message(&pm.id, "respond", &body)
+        .append_session_turn_message(&pm.id, "respond", &body, TurnOrigin::Host)
         .expect_err("role turn during estop");
     assert_eq!(code_of(&err), "estop_active");
-    db.append_session_turn_message(&pm.id, "interrupt", &json!({}))
+    db.append_session_turn_message(&pm.id, "interrupt", &json!({}), TurnOrigin::Host)
         .expect("control during estop");
-    db.append_session_turn_message(&worker.id, "messages", &body)
+    db.append_session_turn_message(&worker.id, "messages", &body, TurnOrigin::Host)
         .expect("worker turn is not a role wake");
     db.set_estop(false).expect("estop off");
 
@@ -692,9 +693,9 @@ fn guarded_role_turn_append_checks_estop_epoch_and_consumes_binding_in_one_tx() 
         &pm.id,
         "messages",
         &body,
-        None,
-        &TurnEffortPatch::Unchanged,
+        (None, &TurnEffortPatch::Unchanged),
         Some(&guard),
+        TurnOrigin::Host,
     )
     .expect("guarded delivery");
     let consumed = db
@@ -708,9 +709,9 @@ fn guarded_role_turn_append_checks_estop_epoch_and_consumes_binding_in_one_tx() 
             &pm.id,
             "messages",
             &body,
-            None,
-            &TurnEffortPatch::Unchanged,
+            (None, &TurnEffortPatch::Unchanged),
             Some(&guard),
+            TurnOrigin::Host,
         )
         .expect_err("replay");
     assert_eq!(code_of(&err), "binding_already_consumed");

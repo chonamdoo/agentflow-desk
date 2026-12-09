@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use af_desk_db::write_sessions::TurnOrigin;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
@@ -120,7 +121,12 @@ async fn http_req(
 
 fn record_completed_turn(db: &DeskDb, session_id: &str, evidence: Option<&Value>) -> String {
     let turn = db
-        .append_session_turn_message(session_id, "messages", &json!({"text": "Inspect repo"}))
+        .append_session_turn_message(
+            session_id,
+            "messages",
+            &json!({"text": "Inspect repo"}),
+            TurnOrigin::Host,
+        )
         .expect("create turn");
     let turn_id = turn["turnId"].as_str().expect("turn id").to_string();
     let thread_id = turn["threadId"].as_str().expect("thread id");

@@ -1,0 +1,227 @@
+use std::collections::BTreeMap;
+
+use rusqlite::{Connection, params, params_from_iter, types::Value as SqlValue};
+
+use crate::migrate::{DbError, DeskDb};
+
+pub const DECISION_METRIC_SURFACES: [&str; 3] = ["session", "bot", "room"];
+pub const DECISION_METRIC_RECOMMENDATION_STATES: [&str; 3] = ["none", "kept", "removed"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionCardMetricsRow {
+    pub card_key: String,
+    pub surface: String,
+    pub created_at: i64,
+    pub option_count: i64,
+    pub claims_total: i64,
+    pub claims_grounded: i64,
+    pub unverified_count: i64,
+    pub unverified_overflow: i64,
+    pub evidence_dropped: i64,
+    pub grounding_skipped: i64,
+    pub recommendation_state: String,
+    pub codes: BTreeMap<String, i64>,
+    pub kinds: BTreeMap<String, i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DecisionMetricsSummary {
+    pub card_count: i64,
+    pub claims_total: i64,
+    pub claims_grounded: i64,
+    pub unverified_count: i64,
+    pub evidence_dropped: i64,
+    pub codes: BTreeMap<String, i64>,
+    pub kinds: BTreeMap<String, i64>,
+    pub selected_count: i64,
+    pub recommended_selected_count: i64,
+    pub recommended_match_count: i64,
+}
+
+fn invalid(code: &'static str, message: String) -> DbError {
+    DbError::InvalidInput { code, message }
+}
+
+fn validate_row(row: &DecisionCardMetricsRow) -> Result<(), DbError> {
+    if row.card_key.trim().is_empty() {
+        return Err(invalid(
+            "invalid_card_key",
+            "card_key must not be empty".to_string(),
+        ));
+    }
+    if !DECISION_METRIC_SURFACES.contains(&row.surface.as_str()) {
+        return Err(invalid(
+            "invalid_surface",
+            format!("Unsupported decision metric surface: {}", row.surface),
+        ));
+    }
+    if !DECISION_METRIC_RECOMMENDATION_STATES.contains(&row.recommendation_state.as_str()) {
+        return Err(invalid(
+            "invalid_recommendation_state",
+            format!(
+                "Unsupported recommendation state: {}",
+                row.recommendation_state
+            ),
+        ));
+    }
+    let counts = [
+        row.option_count,
+        row.claims_total,
+        row.claims_grounded,
+        row.unverified_count,
+        row.unverified_overflow,
+        row.evidence_dropped,
+        row.grounding_skipped,
+    ];
+    if counts.iter().any(|n| *n < 0)
+        || row.codes.values().any(|n| *n < 0)
+        || row.kinds.values().any(|n| *n < 0)
+    {
+        return Err(invalid(
+            "invalid_metric_count",
+            "decision metric counts must not be negative".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn sum_json_map(
+    conn: &Connection,
+    column: &str,
+    where_sql: &str,
+    args: &[SqlValue],
+) -> Result<BTreeMap<String, i64>, DbError> {
+    let sql = format!(
+        "SELECT j.key, COALESCE(SUM(j.value), 0)
+         FROM decision_card_metrics m, json_each(m.{column}) j
+         WHERE {where_sql}
+         GROUP BY j.key"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(args.iter()), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    Ok(rows)
+}
+
+impl DeskDb {
+    pub fn insert_decision_card_metrics(
+        &self,
+        row: &DecisionCardMetricsRow,
+    ) -> Result<bool, DbError> {
+        validate_row(row)?;
+        let codes_json = serde_json::to_string(&row.codes)?;
+        let kinds_json = serde_json::to_string(&row.kinds)?;
+        self.with_conn(|conn| {
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO decision_card_metrics (
+                    card_key, surface, created_at, option_count, claims_total, claims_grounded,
+                    unverified_count, unverified_overflow, evidence_dropped, grounding_skipped,
+                    recommendation_state, codes_json, kinds_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    row.card_key,
+                    row.surface,
+                    row.created_at,
+                    row.option_count,
+                    row.claims_total,
+                    row.claims_grounded,
+                    row.unverified_count,
+                    row.unverified_overflow,
+                    row.evidence_dropped,
+                    row.grounding_skipped,
+                    row.recommendation_state,
+                    codes_json,
+                    kinds_json,
+                ],
+            )?;
+            Ok(inserted == 1)
+        })
+    }
+
+    pub fn record_decision_card_selection(
+        &self,
+        card_key: &str,
+        selected_at: i64,
+        selected_index: Option<i64>,
+        selected_is_recommended: Option<bool>,
+    ) -> Result<bool, DbError> {
+        if selected_index.is_some_and(|i| i < 0) {
+            return Err(invalid(
+                "invalid_selected_index",
+                "selected_index must not be negative".to_string(),
+            ));
+        }
+        self.with_conn(|conn| {
+            let updated = conn.execute(
+                "UPDATE decision_card_metrics
+                 SET selected_at = ?2, selected_index = ?3, selected_is_recommended = ?4
+                 WHERE card_key = ?1 AND selected_at IS NULL",
+                params![
+                    card_key,
+                    selected_at,
+                    selected_index,
+                    selected_is_recommended.map(i64::from),
+                ],
+            )?;
+            Ok(updated == 1)
+        })
+    }
+
+    pub fn decision_metrics_summary(
+        &self,
+        since_ms: Option<i64>,
+        surface: Option<&str>,
+    ) -> Result<DecisionMetricsSummary, DbError> {
+        if let Some(s) = surface
+            && !DECISION_METRIC_SURFACES.contains(&s)
+        {
+            return Err(invalid(
+                "invalid_surface",
+                format!("Unsupported decision metric surface: {s}"),
+            ));
+        }
+        let mut args: Vec<SqlValue> = Vec::new();
+        let mut where_sql = String::from("1 = 1");
+        if let Some(since) = since_ms {
+            args.push(SqlValue::Integer(since));
+            where_sql.push_str(&format!(" AND m.created_at >= ?{}", args.len()));
+        }
+        if let Some(s) = surface {
+            args.push(SqlValue::Text(s.to_string()));
+            where_sql.push_str(&format!(" AND m.surface = ?{}", args.len()));
+        }
+        self.with_conn(|conn| {
+            let sql = format!(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(m.claims_total), 0),
+                        COALESCE(SUM(m.claims_grounded), 0),
+                        COALESCE(SUM(m.unverified_count), 0),
+                        COALESCE(SUM(m.evidence_dropped), 0),
+                        COALESCE(SUM(m.selected_at IS NOT NULL), 0),
+                        COALESCE(SUM(m.selected_is_recommended IS NOT NULL), 0),
+                        COALESCE(SUM(m.selected_is_recommended = 1), 0)
+                 FROM decision_card_metrics m
+                 WHERE {where_sql}"
+            );
+            let mut summary = conn.query_row(&sql, params_from_iter(args.iter()), |r| {
+                Ok(DecisionMetricsSummary {
+                    card_count: r.get(0)?,
+                    claims_total: r.get(1)?,
+                    claims_grounded: r.get(2)?,
+                    unverified_count: r.get(3)?,
+                    evidence_dropped: r.get(4)?,
+                    selected_count: r.get(5)?,
+                    recommended_selected_count: r.get(6)?,
+                    recommended_match_count: r.get(7)?,
+                    ..DecisionMetricsSummary::default()
+                })
+            })?;
+            summary.codes = sum_json_map(conn, "codes_json", &where_sql, &args)?;
+            summary.kinds = sum_json_map(conn, "kinds_json", &where_sql, &args)?;
+            Ok(summary)
+        })
+    }
+}

@@ -300,6 +300,7 @@ pub struct RoomBotTurnOutcome {
     pub message: Value,
     pub halted_reason: Option<String>,
     pub next_bot_id: Option<String>,
+    pub created_card_ids: Vec<String>,
 }
 
 pub(crate) struct RoomRow {
@@ -2591,6 +2592,7 @@ impl DeskDb {
                 let (tokens_used_after, token_budget) =
                     accumulate_chain_tokens_tx(tx, &chain_id, input.tokens_used)?;
 
+                let created_card_ids = std::cell::RefCell::new(Vec::<String>::new());
                 let insert_optional_proposal = |tx: &Connection| -> Result<(), DbError> {
                     if let Some(proposal) = &input.action_proposal {
                         let card = insert_owner_card_tx(
@@ -2609,6 +2611,9 @@ impl DeskDb {
                                 now_ms: now,
                             },
                         )?;
+                        if let Some(card_id) = card.get("cardId").and_then(Value::as_str) {
+                            created_card_ids.borrow_mut().push(card_id.to_string());
+                        }
                         append_event_on_conn(
                             tx,
                             None,
@@ -3012,6 +3017,7 @@ impl DeskDb {
                     message: msg,
                     halted_reason,
                     next_bot_id,
+                    created_card_ids: created_card_ids.into_inner(),
                 })
             })
         })

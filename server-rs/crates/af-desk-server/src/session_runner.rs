@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::validation::truncate_utf8_chars;
-use af_desk_db::write_sessions::{EverydayLens, SessionModeKind};
+use af_desk_db::write_sessions::{EverydayLens, SessionModeKind, TurnOrigin};
 use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionLatestUsage,
@@ -6186,11 +6186,12 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
     if is_pm_or_orchestrator_role(&params.session.role)
         && !matches!(params.db.get_estop_state(), Ok((false, _, _)))
     {
-        if let Err(err) =
-            params
-                .db
-                .append_session_turn_message(&params.session.id, "interrupt", &json!({}))
-        {
+        if let Err(err) = params.db.append_session_turn_message(
+            &params.session.id,
+            "interrupt",
+            &json!({}),
+            TurnOrigin::Host,
+        ) {
             eprintln!(
                 "E-STOP role turn interrupt failed for {}: {err}",
                 params.session.id
@@ -8304,8 +8305,12 @@ async fn maybe_schedule_usage_limit_auto_retry(
             if !is_eligible_for_usage_limit_retry(d, &sid_db, &tid_db)? {
                 return Ok(None);
             }
-            let val =
-                d.append_session_turn_message(&sid_db, "messages", &json!({ "text": prompt_c }))?;
+            let val = d.append_session_turn_message(
+                &sid_db,
+                "messages",
+                &json!({ "text": prompt_c }),
+                TurnOrigin::Host,
+            )?;
             if val.get("duplicate").and_then(Value::as_bool) == Some(true) {
                 return Ok(None);
             }
@@ -9196,6 +9201,7 @@ async fn handle_non_success_compaction_boundary(
 mod tests {
     use serde_json::json;
 
+    use super::TurnOrigin;
     use super::{
         CLAUDE_SESSION_ISOLATION_ARGS, CODEX_SESSION_ISOLATION_ARGS, CliInvocation,
         CliTurnInvocationInput, InvocationTrace, RolePromptContext, ToolProfile,
@@ -11786,13 +11792,23 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
             .expect("session");
         let t1 = db
-            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "first prompt" }))
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "first prompt" }),
+                TurnOrigin::Host,
+            )
             .expect("t1");
         let t1_id = t1["turnId"].as_str().expect("t1 id").to_string();
         let tid = t1["threadId"].as_str().expect("tid").to_string();
 
         let t2 = db
-            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "second prompt" }))
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "second prompt" }),
+                TurnOrigin::Host,
+            )
             .expect("t2 queued");
         assert_eq!(t2["status"], "queued");
         let t2_id = t2["turnId"].as_str().expect("t2 id").to_string();
@@ -11802,6 +11818,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 &sess.id,
                 "messages",
                 &json!({ "text": "third queued prompt" }),
+                TurnOrigin::Host,
             )
             .expect("t3 queued");
         assert_eq!(t3["status"], "queued");
@@ -12248,7 +12265,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "headers": { "Authorization": "Bearer mcp-secret-token-xyz-123" }
         }]));
         let turn_val = db
-            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "hello" }))
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "hello" }),
+                TurnOrigin::Host,
+            )
             .expect("append turn");
         let thread_id = turn_val["threadId"].as_str().expect("tid").to_string();
         let turn_id = turn_val["turnId"].as_str().expect("trid").to_string();
@@ -12427,6 +12449,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 &unattended_sess.id,
                 "messages",
                 &json!({ "text": "run nightly" }),
+                TurnOrigin::Host,
             )
             .expect("append turn");
         let thread_id = turn_val["threadId"].as_str().expect("tid").to_string();
@@ -12533,7 +12556,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             }))
             .expect("create session");
         let turn_val = db
-            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "hang forever" }))
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "hang forever" }),
+                TurnOrigin::Host,
+            )
             .expect("append turn");
         let thread_id = turn_val["threadId"].as_str().expect("tid").to_string();
         let turn_id = turn_val["turnId"].as_str().expect("trid").to_string();
@@ -12872,7 +12900,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             }))
             .expect("create worker session");
         let turn = db
-            .append_session_turn_message(&worker_sess.id, "messages", &json!({ "text": "Fix bug" }))
+            .append_session_turn_message(
+                &worker_sess.id,
+                "messages",
+                &json!({ "text": "Fix bug" }),
+                TurnOrigin::Host,
+            )
             .expect("append user message");
         let turn_id = turn["turnId"].as_str().expect("turn id").to_string();
 
@@ -13924,7 +13957,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         for (idx, text) in [(1usize, "turn 1"), (2usize, "turn 2")] {
             let current = db.get_session(&sess.id).expect("get session");
             let turn_val = db
-                .append_session_turn_message(&sess.id, "messages", &json!({ "text": text }))
+                .append_session_turn_message(
+                    &sess.id,
+                    "messages",
+                    &json!({ "text": text }),
+                    TurnOrigin::Host,
+                )
                 .expect("append turn");
             super::spawn_session_turn(super::SpawnTurnParams {
                 db: std::sync::Arc::clone(&db),
@@ -13979,7 +14017,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         let current = db.get_session(&sess.id).expect("get session 3");
         let turn_val = db
-            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "turn 3" }))
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "turn 3" }),
+                TurnOrigin::Host,
+            )
             .expect("append turn 3");
         super::spawn_session_turn(super::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
@@ -14648,7 +14691,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .unwrap();
 
         let t1 = db
-            .append_session_turn_message(&session.id, "messages", &json!({ "text": "one" }))
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "one" }),
+                TurnOrigin::Host,
+            )
             .unwrap();
         let tid = t1["threadId"].as_str().unwrap().to_string();
         let t1_id = t1["turnId"].as_str().unwrap().to_string();
@@ -14681,10 +14729,15 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert!(db.has_session_account_reseed(&session.id).unwrap());
 
         let t2 = db
-            .append_session_turn_message(&session.id, "messages", &json!({ "text": "two" }))
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "two" }),
+                TurnOrigin::Host,
+            )
             .unwrap();
         let t2_id = t2["turnId"].as_str().unwrap().to_string();
-        db.append_session_turn_message(&session.id, "interrupt", &json!({}))
+        db.append_session_turn_message(&session.id, "interrupt", &json!({}), TurnOrigin::Host)
             .unwrap();
         let current_session = db.get_session(&session.id).unwrap();
         let skipped_turn = super::SessionTurn {
@@ -15130,6 +15183,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 &sess.id,
                 "messages",
                 &json!({ "text": "Should we split?" }),
+                TurnOrigin::Host,
             )
             .unwrap();
         let thread_id = turn_val["threadId"].as_str().unwrap().to_string();
@@ -15185,7 +15239,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         .unwrap();
         let corrupt_loaded = db.get_session(&corrupt_sess.id).unwrap();
         let corrupt_turn = db
-            .append_session_turn_message(&corrupt_loaded.id, "messages", &json!({ "text": "hi" }))
+            .append_session_turn_message(
+                &corrupt_loaded.id,
+                "messages",
+                &json!({ "text": "hi" }),
+                TurnOrigin::Host,
+            )
             .unwrap();
         let corrupt_tid = corrupt_turn["threadId"].as_str().unwrap().to_string();
         let corrupt_trid = corrupt_turn["turnId"].as_str().unwrap().to_string();
@@ -15309,7 +15368,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         ));
 
         let turn_val = db
-            .append_session_turn_message(&session.id, "messages", &json!({ "text": "Compare?" }))
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "Compare?" }),
+                TurnOrigin::Host,
+            )
             .unwrap();
         let thread_id = turn_val["threadId"].as_str().unwrap().to_string();
         let turn_id = turn_val["turnId"].as_str().unwrap().to_string();
@@ -15463,7 +15527,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             }))
             .unwrap();
         let t1 = db
-            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "Turn 1 goal" }))
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "Turn 1 goal" }),
+                TurnOrigin::Host,
+            )
             .unwrap();
         let t1_thread_id = t1["threadId"].as_str().unwrap().to_string();
         let t1_id = t1["turnId"].as_str().unwrap().to_string();
@@ -15485,6 +15554,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 &sess.id,
                 "messages",
                 &json!({ "text": "Turn 2 follow-up" }),
+                TurnOrigin::Host,
             )
             .unwrap();
         let thread_id = t2["threadId"].as_str().unwrap().to_string();
@@ -15546,7 +15616,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             }))
             .unwrap();
         let s2_t1 = db
-            .append_session_turn_message(&sess2.id, "messages", &json!({ "text": "S2 goal" }))
+            .append_session_turn_message(
+                &sess2.id,
+                "messages",
+                &json!({ "text": "S2 goal" }),
+                TurnOrigin::Host,
+            )
             .unwrap();
         let s2_t1_tid = s2_t1["threadId"].as_str().unwrap().to_string();
         let s2_t1_id = s2_t1["turnId"].as_str().unwrap().to_string();
@@ -15561,7 +15636,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         .unwrap();
         let s2_loaded = db.get_session(&sess2.id).unwrap();
         let s2_t2 = db
-            .append_session_turn_message(&sess2.id, "messages", &json!({ "text": "S2 follow-up" }))
+            .append_session_turn_message(
+                &sess2.id,
+                "messages",
+                &json!({ "text": "S2 follow-up" }),
+                TurnOrigin::Host,
+            )
             .unwrap();
         let s2_t2_tid = s2_t2["threadId"].as_str().unwrap().to_string();
         let s2_t2_id = s2_t2["turnId"].as_str().unwrap().to_string();

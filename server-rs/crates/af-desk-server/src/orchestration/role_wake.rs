@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use af_desk_db::pm_swarm::RoleTurnGuard;
+use af_desk_db::write_sessions::TurnOrigin;
 use af_desk_db::{DbError, DeskDb};
 use serde_json::{Value, json};
 
@@ -299,7 +300,7 @@ pub async fn halt_role_turns(
         let mut touched_ids = Vec::new();
         for id in db.list_role_sessions_with_open_turns()? {
             touched_ids.push(id.clone());
-            match db.append_session_turn_message(&id, "interrupt", &json!({})) {
+            match db.append_session_turn_message(&id, "interrupt", &json!({}), TurnOrigin::Host) {
                 Ok(_) => interrupted += 1,
                 Err(DbError::Conflict {
                     code: "role_session_archived" | "session_archived",

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use af_desk_db::write_sessions::TurnOrigin;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -2652,7 +2653,12 @@ async fn resume_recovery_executes_persisted_queued_turns_after_restart() {
         }))
         .expect("create seeded session");
     let t1 = db
-        .append_session_turn_message(&sess.id, "messages", &json!({ "text": "첫번째 턴" }))
+        .append_session_turn_message(
+            &sess.id,
+            "messages",
+            &json!({ "text": "첫번째 턴" }),
+            TurnOrigin::Host,
+        )
         .expect("t1");
     let t1_id = t1["turnId"].as_str().expect("t1 id").to_string();
     let tid = t1["threadId"].as_str().expect("tid").to_string();
@@ -2661,6 +2667,7 @@ async fn resume_recovery_executes_persisted_queued_turns_after_restart() {
             &sess.id,
             "messages",
             &json!({ "text": "재시작 후 대기 턴 1" }),
+            TurnOrigin::Host,
         )
         .expect("t2 queued");
     assert_eq!(t2["status"], "queued");
@@ -2670,6 +2677,7 @@ async fn resume_recovery_executes_persisted_queued_turns_after_restart() {
             &sess.id,
             "messages",
             &json!({ "text": "재시작 후 대기 턴 2" }),
+            TurnOrigin::Host,
         )
         .expect("t3 queued");
     assert_eq!(t3["status"], "queued");
@@ -2761,17 +2769,32 @@ async fn db_first_queue_executes_recovered_and_newly_queued_turns_in_strict_orde
         }))
         .expect("create seeded session");
     let ta = db
-        .append_session_turn_message(&sess.id, "messages", &json!({ "text": "턴 A" }))
+        .append_session_turn_message(
+            &sess.id,
+            "messages",
+            &json!({ "text": "턴 A" }),
+            TurnOrigin::Host,
+        )
         .expect("ta");
     let ta_id = ta["turnId"].as_str().expect("ta id").to_string();
     let tid = ta["threadId"].as_str().expect("tid").to_string();
     let tb = db
-        .append_session_turn_message(&sess.id, "messages", &json!({ "text": "턴 B" }))
+        .append_session_turn_message(
+            &sess.id,
+            "messages",
+            &json!({ "text": "턴 B" }),
+            TurnOrigin::Host,
+        )
         .expect("tb queued");
     assert_eq!(tb["status"], "queued");
     let tb_id = tb["turnId"].as_str().expect("tb id").to_string();
     let tc = db
-        .append_session_turn_message(&sess.id, "messages", &json!({ "text": "턴 C" }))
+        .append_session_turn_message(
+            &sess.id,
+            "messages",
+            &json!({ "text": "턴 C" }),
+            TurnOrigin::Host,
+        )
         .expect("tc queued");
     assert_eq!(tc["status"], "queued");
     let tc_id = tc["turnId"].as_str().expect("tc id").to_string();

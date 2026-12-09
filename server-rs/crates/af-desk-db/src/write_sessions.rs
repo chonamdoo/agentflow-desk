@@ -646,6 +646,12 @@ fn is_true(flag: &bool) -> bool {
     *flag
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnOrigin {
+    Owner,
+    Host,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "camelCase")]
 pub enum TurnEffortPatch {
@@ -1937,6 +1943,7 @@ impl DeskDb {
         session_id: &str,
         action: &str,
         body: &Value,
+        origin: TurnOrigin,
     ) -> Result<Value, DbError> {
         self.append_session_turn_with_model(
             session_id,
@@ -1944,6 +1951,7 @@ impl DeskDb {
             body,
             None,
             &TurnEffortPatch::Unchanged,
+            origin,
         )
     }
 
@@ -1981,8 +1989,16 @@ impl DeskDb {
         body: &Value,
         selection: Option<&ChatTurnModel>,
         effort_patch: &TurnEffortPatch,
+        origin: TurnOrigin,
     ) -> Result<Value, DbError> {
-        self.append_session_turn_guarded(session_id, action, body, selection, effort_patch, None)
+        self.append_session_turn_guarded(
+            session_id,
+            action,
+            body,
+            (selection, effort_patch),
+            None,
+            origin,
+        )
     }
 
     pub fn append_session_turn_guarded(
@@ -1990,9 +2006,9 @@ impl DeskDb {
         session_id: &str,
         action: &str,
         body: &Value,
-        selection: Option<&ChatTurnModel>,
-        effort_patch: &TurnEffortPatch,
+        (selection, effort_patch): (Option<&ChatTurnModel>, &TurnEffortPatch),
         role_guard: Option<&crate::pm_swarm::RoleTurnGuard>,
+        origin: TurnOrigin,
     ) -> Result<Value, DbError> {
         Self::validate_session_turn_action(action)?;
         let sid = session_id.to_string();
@@ -2275,6 +2291,9 @@ impl DeskDb {
                         "attachments": attachments
                     }
                 });
+                if origin == TurnOrigin::Owner && act != "compact" {
+                    item_json["input"]["origin"] = Value::String("owner".to_string());
+                }
                 if let Some(cmid) = client_message_id.as_deref() {
                     item_json["clientMessageId"] = Value::String(cmid.to_string());
                 }
@@ -4123,6 +4142,7 @@ mod tests {
     use serde_json::json;
 
     use crate::DeskDb;
+    use crate::write_sessions::TurnOrigin;
 
     fn migrations_dir() -> PathBuf {
         crate::test_support::migrations_dir()
@@ -4134,8 +4154,13 @@ mod tests {
         let (session, _) = db
             .create_session(&json!({"provider":"codex","cwd":"/tmp","effort":"high"}))
             .unwrap();
-        db.append_session_turn_message(&session.id, "messages", &json!({"text":"first"}))
-            .unwrap();
+        db.append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({"text":"first"}),
+            TurnOrigin::Host,
+        )
+        .unwrap();
         let selected = super::ChatTurnModel {
             provider: "claude".into(),
             model: "alpha".into(),
@@ -4152,6 +4177,7 @@ mod tests {
                 &json!({"text":"second"}),
                 Some(&selected),
                 &super::TurnEffortPatch::Unchanged,
+                TurnOrigin::Host,
             )
             .unwrap();
         assert_eq!(queued["status"], "queued");
@@ -4184,6 +4210,7 @@ mod tests {
                 &json!({"text":"third"}),
                 Some(&with_effort),
                 &super::TurnEffortPatch::Unchanged,
+                TurnOrigin::Host,
             )
             .unwrap();
         assert_eq!(queued_effort["status"], "queued");
@@ -4214,6 +4241,7 @@ mod tests {
                 &json!({"text":"keep effort"}),
                 Some(&same_model_unchanged),
                 &super::TurnEffortPatch::Unchanged,
+                TurnOrigin::Host,
             )
             .unwrap();
         db.start_queued_session_turn(
@@ -4243,6 +4271,7 @@ mod tests {
                 &json!({"text":"reset effort"}),
                 Some(&same_model_clear),
                 &super::TurnEffortPatch::Unchanged,
+                TurnOrigin::Host,
             )
             .unwrap();
         db.start_queued_session_turn(
@@ -4260,6 +4289,7 @@ mod tests {
                 &json!({"text":"fourth"}),
                 None,
                 &super::TurnEffortPatch::Set("low".into()),
+                TurnOrigin::Host,
             )
             .unwrap();
         assert_eq!(queued_default_effort["status"], "queued");
@@ -4279,6 +4309,7 @@ mod tests {
                 &json!({"text":"fifth"}),
                 None,
                 &super::TurnEffortPatch::Clear,
+                TurnOrigin::Host,
             )
             .unwrap();
         db.start_queued_session_turn(
@@ -4335,13 +4366,19 @@ mod tests {
             .create_session(&json!({"provider":"codex","cwd":"/tmp"}))
             .unwrap();
         let first = db
-            .append_session_turn_message(&session.id, "messages", &json!({"text":"one"}))
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({"text":"one"}),
+                TurnOrigin::Host,
+            )
             .unwrap();
         let second = db
             .append_session_turn_message(
                 &session.id,
                 "messages",
                 &json!({"text":"two","whenBusy":"steer"}),
+                TurnOrigin::Host,
             )
             .unwrap();
         let tid = first["threadId"].as_str().unwrap();
@@ -4383,6 +4420,7 @@ mod tests {
                 &sess.id,
                 "messages",
                 &json!({ "input": { "text": "first" }, "whenBusy": "queue" }),
+                TurnOrigin::Host,
             )
             .expect("first turn");
         assert_eq!(t1["status"], "running");
@@ -4394,6 +4432,7 @@ mod tests {
                 &sess.id,
                 "messages",
                 &json!({ "input": { "text": "second" }, "whenBusy": "queue" }),
+                TurnOrigin::Host,
             )
             .expect("queued turn");
         assert_eq!(t2["status"], "queued");
@@ -4444,12 +4483,22 @@ mod tests {
         );
 
         let t3 = db
-            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "active" }))
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "active" }),
+                TurnOrigin::Host,
+            )
             .expect("t3");
         assert_eq!(t3["status"], "running");
 
         let t_omitted = db
-            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "omitted-queues" }))
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "omitted-queues" }),
+                TurnOrigin::Host,
+            )
             .expect("t_omitted");
         assert_eq!(t_omitted["status"], "queued");
         let t_omitted_id = t_omitted["turnId"]
@@ -4470,6 +4519,7 @@ mod tests {
                 &sess.id,
                 "messages",
                 &json!({ "text": "reject-me", "whenBusy": "reject" }),
+                TurnOrigin::Host,
             )
             .expect_err("reject when busy must return Conflict");
         assert!(matches!(
@@ -4485,6 +4535,7 @@ mod tests {
                 &sess.id,
                 "messages",
                 &json!({ "text": "steer-active", "whenBusy": "steer" }),
+                TurnOrigin::Host,
             )
             .expect("t4");
         assert_eq!(t4["status"], "running");
@@ -4498,6 +4549,7 @@ mod tests {
                 &sess.id,
                 "messages",
                 &json!({ "text": "interrupt-all", "whenBusy": "interrupt" }),
+                TurnOrigin::Host,
             )
             .expect("t5");
         assert_eq!(t5["status"], "running");
@@ -4511,6 +4563,7 @@ mod tests {
                 &sess.id,
                 "messages",
                 &json!({ "text": "bad-mode", "whenBusy": "bogus" }),
+                TurnOrigin::Host,
             )
             .expect_err("unknown whenBusy must return InvalidInput");
         assert!(matches!(
@@ -4554,19 +4607,34 @@ mod tests {
             .expect("create session");
 
         let ta = db
-            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "msg A" }))
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "msg A" }),
+                TurnOrigin::Host,
+            )
             .expect("ta");
         let ta_id = ta["turnId"].as_str().expect("ta id").to_string();
         let tid = ta["threadId"].as_str().expect("tid").to_string();
 
         let tb = db
-            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "msg B" }))
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "msg B" }),
+                TurnOrigin::Host,
+            )
             .expect("tb queued");
         assert_eq!(tb["status"], "queued");
         let tb_id = tb["turnId"].as_str().expect("tb id").to_string();
 
         let tc = db
-            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "msg C" }))
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "msg C" }),
+                TurnOrigin::Host,
+            )
             .expect("tc queued");
         assert_eq!(tc["status"], "queued");
         let tc_id = tc["turnId"].as_str().expect("tc id").to_string();
@@ -4612,6 +4680,7 @@ mod tests {
                 &sess.id,
                 "messages",
                 &json!({ "text": "deploy check", "clientMessageId": "retry-1" }),
+                TurnOrigin::Host,
             )
             .expect("first send");
         assert_eq!(first["status"], "running");
@@ -4627,6 +4696,7 @@ mod tests {
                     "clientMessageId": "retry-1",
                     "whenBusy": "reject"
                 }),
+                TurnOrigin::Host,
             )
             .expect("duplicate retry must not fail with turn_running");
         assert_eq!(dup_reject["duplicate"], true);
@@ -4639,6 +4709,7 @@ mod tests {
                 &sess.id,
                 "messages",
                 &json!({ "input": { "text": "follow up", "clientMessageId": "retry-2" } }),
+                TurnOrigin::Host,
             )
             .expect("queued send");
         assert_eq!(queued["status"], "queued");
@@ -4653,6 +4724,7 @@ mod tests {
                     "clientMessageId": "retry-2",
                     "whenBusy": "interrupt"
                 }),
+                TurnOrigin::Host,
             )
             .expect("duplicate queued retry must not interrupt active turn");
         assert_eq!(queued_dup["duplicate"], true);
@@ -4670,6 +4742,7 @@ mod tests {
                 &sess.id,
                 "messages",
                 &json!({ "text": "bad", "clientMessageId": 12345 }),
+                TurnOrigin::Host,
             )
             .expect_err("non-string clientMessageId must fail fast");
         assert!(matches!(
@@ -4773,14 +4846,25 @@ mod tests {
             .create_session(&json!({ "provider": "codex", "cwd": "/tmp" }))
             .expect("session without queue");
 
-        db.append_session_turn_message(&sess_with_queue.id, "messages", &json!({ "text": "t1" }))
-            .expect("t1");
-        db.append_session_turn_message(&sess_with_queue.id, "messages", &json!({ "text": "t2" }))
-            .expect("t2 queued");
+        db.append_session_turn_message(
+            &sess_with_queue.id,
+            "messages",
+            &json!({ "text": "t1" }),
+            TurnOrigin::Host,
+        )
+        .expect("t1");
+        db.append_session_turn_message(
+            &sess_with_queue.id,
+            "messages",
+            &json!({ "text": "t2" }),
+            TurnOrigin::Host,
+        )
+        .expect("t2 queued");
         db.append_session_turn_message(
             &sess_without_queue.id,
             "messages",
             &json!({ "text": "s1" }),
+            TurnOrigin::Host,
         )
         .expect("s1");
 
@@ -5043,7 +5127,12 @@ mod tests {
             .expect("create session");
 
         let finished = db
-            .append_session_turn_message(&session.id, "messages", &json!({ "text": "done turn" }))
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "done turn" }),
+                TurnOrigin::Host,
+            )
             .expect("append finished turn");
         let finished_id = finished["turnId"].as_str().expect("finished turnId");
         let thread_id = finished["threadId"].as_str().expect("threadId");
@@ -5051,17 +5140,27 @@ mod tests {
             .expect("complete first turn");
 
         let running = db
-            .append_session_turn_message(&session.id, "messages", &json!({ "text": "active turn" }))
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "active turn" }),
+                TurnOrigin::Host,
+            )
             .expect("append running turn");
         let running_id = running["turnId"].as_str().expect("running turnId");
         let queued = db
-            .append_session_turn_message(&session.id, "messages", &json!({ "text": "queued turn" }))
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "queued turn" }),
+                TurnOrigin::Host,
+            )
             .expect("append queued turn");
         let queued_id = queued["turnId"].as_str().expect("queued turnId");
         assert_eq!(queued["status"], "queued");
 
         let compact = db
-            .append_session_turn_message(&session.id, "compact", &json!({}))
+            .append_session_turn_message(&session.id, "compact", &json!({}), TurnOrigin::Host)
             .expect("compact session");
         assert_eq!(compact["status"], "idle");
         assert_eq!(db.get_session(&session.id).expect("session").status, "idle");
@@ -5086,17 +5185,32 @@ mod tests {
             .expect("create session");
 
         let running = db
-            .append_session_turn_message(&session.id, "messages", &json!({ "text": "active turn" }))
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "active turn" }),
+                TurnOrigin::Host,
+            )
             .expect("append running turn");
         let running_id = running["turnId"].as_str().expect("running turnId");
         let queued = db
-            .append_session_turn_message(&session.id, "messages", &json!({ "text": "queued turn" }))
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "queued turn" }),
+                TurnOrigin::Host,
+            )
             .expect("append queued turn");
         let queued_id = queued["turnId"].as_str().expect("queued turnId");
 
         for action in ["side-chat", "review", "handoff", "promote"] {
             let err = db
-                .append_session_turn_message(&session.id, action, &json!({ "text": "probe" }))
+                .append_session_turn_message(
+                    &session.id,
+                    action,
+                    &json!({ "text": "probe" }),
+                    TurnOrigin::Host,
+                )
                 .expect_err("derived action must fail closed");
             assert!(
                 matches!(
@@ -5140,7 +5254,12 @@ mod tests {
             .expect("create session");
 
         let _running = db
-            .append_session_turn_message(&session.id, "messages", &json!({ "text": "first turn" }))
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "first turn" }),
+                TurnOrigin::Host,
+            )
             .expect("first turn");
 
         let queued_att = json!({
@@ -5184,6 +5303,7 @@ mod tests {
                         "attachments": [queued_att]
                     }
                 }),
+                TurnOrigin::Host,
             )
             .expect("queued turn");
         let queued_id = queued["turnId"].as_str().expect("queued turnId");
@@ -5228,7 +5348,12 @@ mod tests {
         assert!(!db.has_session_account_reseed(&session.id).unwrap());
 
         let _turn = db
-            .append_session_turn_message(&session.id, "messages", &json!({ "text": "hello" }))
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "hello" }),
+                TurnOrigin::Host,
+            )
             .unwrap();
         let preserve_same = super::ChatTurnModel {
             provider: "claude".to_string(),
@@ -5274,11 +5399,16 @@ mod tests {
         assert!(db.has_session_account_reseed(&session.id).unwrap());
 
         let turn1 = db
-            .append_session_turn_message(&session.id, "messages", &json!({ "text": "t1" }))
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "t1" }),
+                TurnOrigin::Host,
+            )
             .unwrap();
         let tid = turn1["threadId"].as_str().unwrap().to_string();
         let t1_id = turn1["turnId"].as_str().unwrap().to_string();
-        db.append_session_turn_message(&session.id, "interrupt", &json!({}))
+        db.append_session_turn_message(&session.id, "interrupt", &json!({}), TurnOrigin::Host)
             .unwrap();
         let skipped = db
             .complete_session_turn_with_params(super::CompleteSessionTurnParams {
@@ -5298,7 +5428,12 @@ mod tests {
         assert!(db.has_session_account_reseed(&session.id).unwrap());
 
         let turn2 = db
-            .append_session_turn_message(&session.id, "messages", &json!({ "text": "t2" }))
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "t2" }),
+                TurnOrigin::Host,
+            )
             .unwrap();
         let t2_id = turn2["turnId"].as_str().unwrap().to_string();
         db.update_session(&session.id, &json!({ "accountId": "acc-c3" }))
@@ -5322,7 +5457,12 @@ mod tests {
         assert_eq!(db.get_session(&session.id).unwrap().resume_token, None);
 
         let turn3 = db
-            .append_session_turn_message(&session.id, "messages", &json!({ "text": "t3" }))
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "t3" }),
+                TurnOrigin::Host,
+            )
             .unwrap();
         let t3_id = turn3["turnId"].as_str().unwrap().to_string();
         let matched = db

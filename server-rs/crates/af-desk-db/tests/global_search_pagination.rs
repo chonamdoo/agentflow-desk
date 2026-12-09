@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use af_desk_db::write_sessions::TurnOrigin;
 use std::collections::HashSet;
 
 use af_desk_db::DeskDb;
@@ -68,6 +69,7 @@ fn write_sessions_populates_item_search_live_and_cursor_paginates_mixed_items() 
             &s1.id,
             "messages",
             &json!({ "text": "first user prompt G21_NEEDLE alpha" }),
+            TurnOrigin::Host,
         )
         .expect("append user msg 1");
     let u1_id = t1["itemId"].as_str().expect("u1 itemId").to_string();
@@ -135,6 +137,7 @@ fn write_sessions_populates_item_search_live_and_cursor_paginates_mixed_items() 
             &s1.id,
             "messages",
             &json!({ "text": "second prompt G21_NEEDLE queued-target" }),
+            TurnOrigin::Host,
         )
         .expect("append user msg 2");
     expected_s1_ids_newest_first.push(t2["itemId"].as_str().expect("u2 itemId").to_string());
@@ -144,6 +147,7 @@ fn write_sessions_populates_item_search_live_and_cursor_paginates_mixed_items() 
             &s1.id,
             "messages",
             &json!({ "text": "third prompt G21_NEEDLE queued", "whenBusy": "queue" }),
+            TurnOrigin::Host,
         )
         .expect("append queued msg 3");
     let u3_id = t3["itemId"].as_str().expect("u3 itemId").to_string();
@@ -175,6 +179,7 @@ fn write_sessions_populates_item_search_live_and_cursor_paginates_mixed_items() 
             &s1.id,
             "messages",
             &json!({ "text": "fourth prompt G21_NEEDLE steer", "whenBusy": "steer" }),
+            TurnOrigin::Host,
         )
         .expect("append user msg 4");
     expected_s1_ids_newest_first.push(t4["itemId"].as_str().expect("u4 itemId").to_string());
@@ -183,11 +188,17 @@ fn write_sessions_populates_item_search_live_and_cursor_paginates_mixed_items() 
         &s2.id,
         "messages",
         &json!({ "text": "other project G21_NEEDLE hit" }),
+        TurnOrigin::Host,
     )
     .expect("append p2 msg");
 
     let non_matching = db
-        .append_session_turn_message(&s1.id, "messages", &json!({ "text": "unrelated message" }))
+        .append_session_turn_message(
+            &s1.id,
+            "messages",
+            &json!({ "text": "unrelated message" }),
+            TurnOrigin::Host,
+        )
         .expect("append unrelated msg");
     assert!(non_matching["ok"].as_bool().unwrap_or(false));
 
@@ -266,8 +277,13 @@ fn search_transcripts_handles_short_queries_wildcards_unicode_and_sql_injection(
         "Café au lait",
         "q",
     ] {
-        db.append_session_turn_message(&s1.id, "messages", &json!({ "text": msg }))
-            .expect("append msg");
+        db.append_session_turn_message(
+            &s1.id,
+            "messages",
+            &json!({ "text": msg }),
+            TurnOrigin::Host,
+        )
+        .expect("append msg");
     }
 
     let pct = db
@@ -374,7 +390,12 @@ fn search_transcripts_paginates_diacritic_and_reversed_multi_term_across_mixed_r
             format!("Batch {idx}: Cafe\u{0301} au lait order")
         };
         let item = db
-            .append_session_turn_message(&s1.id, "messages", &json!({ "text": text }))
+            .append_session_turn_message(
+                &s1.id,
+                "messages",
+                &json!({ "text": text }),
+                TurnOrigin::Host,
+            )
             .expect("append accented item");
         let item_id = item["itemId"].as_str().expect("item id").to_string();
         ids.push(item_id);

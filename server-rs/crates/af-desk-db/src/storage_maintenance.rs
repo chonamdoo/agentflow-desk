@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::write::{append_event_on_conn, now_millis, with_write_tx};
@@ -16,6 +16,135 @@ pub const TEMP_ATTACHMENT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 pub const UPLOAD_PART_TTL_MS: i64 = 60 * 60 * 1000;
 pub const BOT_SCREENSHOT_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 const ALLOWED_TEMP_ROOTS: [&str; 3] = ["chat-attachments", "uploads", "bots"];
+
+const CONVERSATION_REF_KIND: &str = "conversation_ref";
+const CONVERSATION_REF_TOMBSTONE_QUOTE: &str = "[삭제된 인용]";
+const CONVERSATION_REF_PREFIX: &str = "conv:";
+const CONVERSATION_REF_PURGED: &str = "conv:purged";
+
+fn tombstone_conversation_refs(value: &mut Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter_mut().fold(false, |changed, item| {
+            tombstone_conversation_refs(item) | changed
+        }),
+        Value::Object(map) => {
+            if map.get("kind").and_then(Value::as_str) == Some(CONVERSATION_REF_KIND) {
+                let already = map.len() == 2
+                    && map.get("quote").and_then(Value::as_str)
+                        == Some(CONVERSATION_REF_TOMBSTONE_QUOTE);
+                if already {
+                    return false;
+                }
+                map.clear();
+                map.insert("kind".to_string(), json!(CONVERSATION_REF_KIND));
+                map.insert("quote".to_string(), json!(CONVERSATION_REF_TOMBSTONE_QUOTE));
+                return true;
+            }
+            let mut changed = false;
+            if let Some(votes) = map
+                .get_mut("triangulation")
+                .and_then(|t| t.get_mut("votes"))
+                .and_then(Value::as_array_mut)
+            {
+                for vote in votes {
+                    let Some(refs) = vote.get_mut("evidenceRefs").and_then(Value::as_array_mut)
+                    else {
+                        continue;
+                    };
+                    for item in refs {
+                        let rewrite = item.as_str().is_some_and(|r| {
+                            r.starts_with(CONVERSATION_REF_PREFIX) && r != CONVERSATION_REF_PURGED
+                        });
+                        if rewrite {
+                            *item = json!(CONVERSATION_REF_PURGED);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for child in map.values_mut() {
+                changed |= tombstone_conversation_refs(child);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn tombstone_json_text(raw: &str) -> Result<Option<String>, DbError> {
+    let Ok(mut value) = serde_json::from_str::<Value>(raw) else {
+        return Ok(None);
+    };
+    if !tombstone_conversation_refs(&mut value) {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_string(&value)?))
+}
+
+fn tombstone_conversation_refs_on_conn(
+    conn: &Connection,
+    kind: &str,
+    owner_id: &str,
+) -> Result<(), DbError> {
+    if kind == "room" {
+        let mut stmt = conn.prepare(
+            "SELECT card_id, options_json, evidence_json FROM p4_room_owner_cards
+             WHERE room_id = ?1
+               AND (instr(COALESCE(options_json, ''), 'conv') > 0
+                    OR instr(COALESCE(evidence_json, ''), 'conv') > 0)",
+        )?;
+        let rows = stmt
+            .query_map([owner_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (card_id, options, evidence) in rows {
+            let options = options.as_deref().map(tombstone_json_text).transpose()?;
+            let evidence = evidence.as_deref().map(tombstone_json_text).transpose()?;
+            if let Some(Some(next)) = options {
+                conn.execute(
+                    "UPDATE p4_room_owner_cards SET options_json = ?1 WHERE card_id = ?2",
+                    params![next, card_id],
+                )?;
+            }
+            if let Some(Some(next)) = evidence {
+                conn.execute(
+                    "UPDATE p4_room_owner_cards SET evidence_json = ?1 WHERE card_id = ?2",
+                    params![next, card_id],
+                )?;
+            }
+        }
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT bot_id, block_id, block_json FROM bot_genui_blocks
+         WHERE conversation_id = ?1 AND instr(block_json, 'conv') > 0",
+    )?;
+    let rows = stmt
+        .query_map([owner_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for (bot_id, block_id, raw) in rows {
+        if let Some(next) = tombstone_json_text(&raw)? {
+            conn.execute(
+                "UPDATE bot_genui_blocks SET block_json = ?1 WHERE bot_id = ?2 AND block_id = ?3",
+                params![next, bot_id, block_id],
+            )?;
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventsPruneOutcome {
@@ -516,6 +645,7 @@ impl DeskDb {
                      ON CONFLICT(kind, owner_id) DO NOTHING",
                     params![kind, owner_id, now],
                 )?;
+                tombstone_conversation_refs_on_conn(tx, kind, owner_id)?;
                 Ok(())
             })
         })
@@ -569,6 +699,7 @@ impl DeskDb {
                      ON CONFLICT(kind, owner_id) DO NOTHING",
                     params![trimmed_conv, now],
                 )?;
+                tombstone_conversation_refs_on_conn(tx, "bot_conversation", trimmed_conv)?;
                 append_event_on_conn(
                     tx,
                     None,
@@ -665,6 +796,7 @@ impl DeskDb {
                              WHERE kind = 'room' AND owner_id = ?3",
                             params![last_seq, now, owner_id],
                         )?;
+                        tombstone_conversation_refs_on_conn(tx, "room", &owner_id)?;
                         return Ok(HistoryPurgeOutcome {
                             deleted_rows: batch.len(),
                             jobs_completed: 1,
@@ -719,6 +851,7 @@ impl DeskDb {
                          WHERE kind = 'bot_conversation' AND owner_id = ?3",
                         params![last_seq, now, owner_id],
                     )?;
+                    tombstone_conversation_refs_on_conn(tx, "bot_conversation", &owner_id)?;
                     return Ok(HistoryPurgeOutcome {
                         deleted_rows: batch.len(),
                         jobs_completed: 1,
