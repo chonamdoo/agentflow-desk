@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 workspace = true
 
 [features]
-test-support = []
+test-support = ["rusqlite/functions"]
 
 [dependencies]
 af-factory-core = { path = "../af-factory-core" }

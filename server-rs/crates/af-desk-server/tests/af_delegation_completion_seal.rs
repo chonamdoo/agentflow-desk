@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use af_desk_db::rusqlite::Connection;
+use af_desk_db::rusqlite::functions::FunctionFlags;
 use af_desk_db::{
     AF_DELEGATION_STATUS_CANCELLED, AF_DELEGATION_STATUS_DONE_VERIFIED,
     AF_DELEGATION_STATUS_FAILED, AF_DELEGATION_STATUS_RUNNING, AfDelegationCompletion,
@@ -27,6 +28,7 @@ use af_desk_server::features::af_cli::tamper_verdict_gate::{
 };
 use af_tamper_verdict::{ChangedFile, ChangedFileStatus};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1380,6 +1382,125 @@ async fn boot_retries_a_pending_abort_once_and_records_the_outcome() {
 }
 
 #[tokio::test]
+async fn boot_retry_marks_unknown_only_on_not_found_and_preserves_pending_on_transient_db_error() {
+    let rig_not_found = Rig::new().await;
+    FakeAf::new(&rig_not_found.repo.base, Some(&rig_not_found.repo.base))
+        .install(&rig_not_found.root);
+    rig_not_found
+        .db
+        .update_af_delegation_status(&af_desk_db::UpdateAfDelegationStatusInput {
+            delegation_id: rig_not_found.delegation_id.clone(),
+            status: AF_DELEGATION_STATUS_CANCELLED.to_string(),
+            af_run_id: Some(AF_RUN.to_string()),
+            run_done_event_sha256: None,
+            tamper_verdict_sha256: None,
+            receipt_json: Some(json!({ "terminalStatus": "cancelled", "afAbort": "pending" })),
+        })
+        .expect("cancel with pending abort");
+    rig_not_found
+        .db
+        .with_conn(|conn| {
+            conn.execute("PRAGMA foreign_keys = OFF;", [])?;
+            conn.execute("DELETE FROM projects WHERE id = 'proj-seal'", [])?;
+            Ok(())
+        })
+        .expect("delete project row");
+    af_desk_server::features::af_cli::delegation::resume_active_af_delegations_on_boot(
+        Arc::clone(&rig_not_found.db),
+        Arc::new(Batch4State::default()),
+        rig_not_found.root.join("data"),
+        None,
+    );
+    for _ in 0..200 {
+        let receipt = rig_not_found.record().receipt_json.expect("receipt");
+        if receipt["afAbort"] != "pending" {
+            assert_eq!(receipt["afAbort"], "unknown");
+            assert_eq!(receipt["afAbortReason"], "af_abort_target_unavailable");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        rig_not_found.record().receipt_json.expect("receipt")["afAbort"],
+        "unknown"
+    );
+
+    let rig_transient = Rig::new().await;
+    FakeAf::new(&rig_transient.repo.base, Some(&rig_transient.repo.base))
+        .install(&rig_transient.root);
+    rig_transient
+        .db
+        .update_af_delegation_status(&af_desk_db::UpdateAfDelegationStatusInput {
+            delegation_id: rig_transient.delegation_id.clone(),
+            status: AF_DELEGATION_STATUS_CANCELLED.to_string(),
+            af_run_id: Some(AF_RUN.to_string()),
+            run_done_event_sha256: None,
+            tamper_verdict_sha256: None,
+            receipt_json: Some(json!({ "terminalStatus": "cancelled", "afAbort": "pending" })),
+        })
+        .expect("cancel with pending abort");
+    let query_blocked = Arc::new(AtomicU64::new(0));
+    let query_blocked_clone = Arc::clone(&query_blocked);
+    let fail_hit = Arc::new(Notify::new());
+    let fail_hit_clone = Arc::clone(&fail_hit);
+    rig_transient
+        .db
+        .with_conn(|conn| {
+            conn.create_scalar_function(
+                "nd_wp13b_query_fail",
+                0,
+                FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
+                move |_| -> af_desk_db::rusqlite::Result<i64> {
+                    if query_blocked_clone.load(Ordering::Acquire) > 0 {
+                        fail_hit_clone.notify_one();
+                        Err(af_desk_db::rusqlite::Error::UserFunctionError(
+                            std::io::Error::other("transient db read error").into(),
+                        ))
+                    } else {
+                        Ok(1_i64)
+                    }
+                },
+            )?;
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 ALTER TABLE projects RENAME TO projects_hidden;
+                 CREATE VIEW projects AS SELECT * FROM projects_hidden WHERE nd_wp13b_query_fail() = 1;",
+            )?;
+            Ok(())
+        })
+        .expect("install transient query view");
+    query_blocked.store(1, Ordering::Release);
+    af_desk_server::features::af_cli::delegation::resume_active_af_delegations_on_boot(
+        Arc::clone(&rig_transient.db),
+        Arc::new(Batch4State::default()),
+        rig_transient.root.join("data"),
+        None,
+    );
+    tokio::time::timeout(Duration::from_secs(5), fail_hit.notified())
+        .await
+        .expect("query fail scalar should interrupt transient query");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    query_blocked.store(0, Ordering::Release);
+    let receipt = rig_transient.record().receipt_json.expect("receipt");
+    assert_eq!(receipt["afAbort"], "pending", "{receipt}");
+    af_desk_server::features::af_cli::delegation::resume_active_af_delegations_on_boot(
+        Arc::clone(&rig_transient.db),
+        Arc::new(Batch4State::default()),
+        rig_transient.root.join("data"),
+        None,
+    );
+    for _ in 0..200 {
+        let updated = rig_transient.record().receipt_json.expect("receipt");
+        if updated["afAbort"] != "pending" {
+            assert_eq!(updated["afAbort"], "ok", "{updated}");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("pending abort did not recover after transient DB error cleared");
+}
+
+#[tokio::test]
 async fn estop_during_finalize_retries_blocks_the_completion_write() {
     let rig = Rig::new().await;
     let head = rig
@@ -1387,12 +1508,29 @@ async fn estop_during_finalize_retries_blocks_the_completion_write() {
         .commit(|repo| write(repo, "src/lib.rs", "pub fn one() -> u32 { 12 }\n"))
         .await;
     FakeAf::new(&head, Some(&rig.repo.base)).install(&rig.root);
-    let conn = Connection::open(&rig.db_path).expect("open sqlite");
-    conn.execute_batch(
-        "CREATE TRIGGER nd_wp13b_block_seal BEFORE INSERT ON af_run_seals
-         BEGIN SELECT RAISE(ABORT, 'seal insert injected failure'); END;",
-    )
-    .expect("install trigger");
+    let trigger_hit = Arc::new(Notify::new());
+    let trigger_hit_cb = Arc::clone(&trigger_hit);
+    let trigger_calls = Arc::new(AtomicU64::new(0));
+    let trigger_calls_cb = Arc::clone(&trigger_calls);
+    rig.db
+        .with_conn(|conn| {
+            conn.create_scalar_function(
+                "nd_wp13b_trigger_hit",
+                0,
+                FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
+                move |_| {
+                    trigger_calls_cb.fetch_add(1, Ordering::AcqRel);
+                    trigger_hit_cb.notify_one();
+                    Ok(1_i64)
+                },
+            )?;
+            conn.execute_batch(
+                "CREATE TRIGGER nd_wp13b_block_seal BEFORE INSERT ON af_run_seals
+                 BEGIN SELECT CASE WHEN nd_wp13b_trigger_hit() = 1 THEN RAISE(ABORT, 'seal insert injected failure') END; END;",
+            )?;
+            Ok(())
+        })
+        .expect("install trigger");
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mut ctx = rig.context();
     ctx.shutdown_rx = Some(stop_rx);
@@ -1402,16 +1540,18 @@ async fn estop_during_finalize_retries_blocks_the_completion_write() {
         Duration::from_secs(60),
         Duration::from_secs(20),
     ));
-    let marker = rig.root.join("watch-seen");
-    let started = std::time::Instant::now();
-    while !marker.exists() && started.elapsed() < Duration::from_secs(10) {
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(90)).await;
+    tokio::time::timeout(Duration::from_secs(10), trigger_hit.notified())
+        .await
+        .expect("wait for seal insert trigger fire");
+    assert!(trigger_calls.load(Ordering::Acquire) >= 1);
     rig.db.set_estop(true).expect("estop");
-    conn.execute_batch("DROP TRIGGER nd_wp13b_block_seal;")
+    rig.db
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER nd_wp13b_block_seal;")?;
+            Ok(())
+        })
         .expect("drop trigger");
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
     let record = rig.record();
     assert_eq!(record.status, AF_DELEGATION_STATUS_RUNNING, "{record:?}");
     assert_eq!(rig.seal_count(), 0);

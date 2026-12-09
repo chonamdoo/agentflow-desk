@@ -1445,14 +1445,25 @@ async fn retry_pending_abort_on_boot(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let repo_id = rec.repo_id.clone();
-    let project = run_db(&db, move |d| d.get_project(&repo_id)).await.ok();
-    let (Some(af_run_id), Some(project)) = (af_run_id, project) else {
+    let Some(af_run_id) = af_run_id else {
         let _ = run_db(&db, move |d| {
             d.record_af_abort_outcome(&did, "unknown", Some("af_abort_target_unavailable"))
         })
         .await;
         sync_db_events_and_notify(&db, &realtime).await;
         return;
+    };
+    let project = match run_db(&db, move |d| d.get_project(&repo_id)).await {
+        Ok(project) => project,
+        Err(DbError::NotFound { .. }) => {
+            let _ = run_db(&db, move |d| {
+                d.record_af_abort_outcome(&did, "unknown", Some("af_abort_target_unavailable"))
+            })
+            .await;
+            sync_db_events_and_notify(&db, &realtime).await;
+            return;
+        }
+        Err(_) => return,
     };
     let project_path = PathBuf::from(&project.path);
     if !project_path.is_dir() {
