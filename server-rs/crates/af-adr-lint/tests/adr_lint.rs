@@ -670,6 +670,26 @@ fn no_skipped_tests_across_all_four_languages() {
             "expected Swift skip violation for: {bad_swift}"
         );
     }
+
+    for ok_swift in [
+        "Button(\"a\") {}.disabled(isSending)",
+        "Toggle(\"a\", isOn: $on).disabled(onSelect == nil || done)",
+    ] {
+        let diff =
+            make_added_file_diff("mobile/ios/Packages/AgentFlowKit/Sources/V.swift", ok_swift);
+        assert!(
+            !has_rule(&lint_diff_text(&diff, false), "ADR-0001-NO-SKIPPED-TESTS"),
+            "unexpected Swift skip violation for production SwiftUI: {ok_swift}"
+        );
+    }
+    let prod_xctskip = make_added_file_diff(
+        "mobile/ios/Packages/AgentFlowKit/Sources/V.swift",
+        "throw XCTSkip(\"x\")",
+    );
+    assert!(has_rule(
+        &lint_diff_text(&prod_xctskip, false),
+        "ADR-0001-NO-SKIPPED-TESTS"
+    ));
 }
 
 #[test]
