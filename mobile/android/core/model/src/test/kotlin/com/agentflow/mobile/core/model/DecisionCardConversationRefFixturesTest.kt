@@ -57,6 +57,18 @@ class DecisionCardConversationRefFixturesTest {
         val tombstoneItem = parseSingle(tombstone["evidence"]!!.jsonObject)
         assertNull(tombstoneItem.note)
         assertNull(tombstoneItem.messageId)
+        val plain = cases.map { it.jsonObject }.single { it["id"]!!.jsonPrimitive.content == "stored_plain" }
+        assertEquals("u2", parseSingle(plain["evidence"]!!.jsonObject).messageId)
+    }
+
+    @Test
+    fun invisibleOnlyQuotesAreInvalidAndControlCharsAreStrippedFromChip() {
+        for (q in listOf("\u200B", "\uFEFF", "\u0007", "\u202E")) {
+            assertEquals(false, DecisionEvidenceSanitizer.isValidStoredEvidenceItem(DecisionEvidenceItem(kind = "conversation_ref", quote = q)))
+        }
+        val item = DecisionEvidenceItem(kind = "conversation_ref", quote = "a\u202Eb")
+        assertTrue(DecisionEvidenceSanitizer.isValidStoredEvidenceItem(item))
+        assertEquals("“ab”", DecisionEvidenceSanitizer.formatEvidencePrimaryLine(item))
     }
 
     @Test
