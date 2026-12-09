@@ -51,10 +51,15 @@ impl InlineGenUiBlock {
 
     /// Builds the renderable [`GenUiBlock`] from the core-normalized `block` without re-normalizing it.
     pub fn to_genui_block(&self, block_id: &str) -> Option<GenUiBlock> {
-        let mut wire: Map<String, Value> = self.block.as_object()?.clone();
+        let mut content = self.block.as_object()?.clone();
+        if let Some(Value::Object(inner)) = content.remove("content") {
+            content.extend(inner);
+        }
+        let mut wire = Map::new();
         wire.insert("blockId".into(), Value::String(block_id.to_string()));
         wire.insert("botId".into(), Value::String(String::new()));
         wire.insert("status".into(), Value::String("open".into()));
+        wire.insert("content".into(), Value::Object(content));
         serde_json::from_value(Value::Object(wire)).ok()
     }
 

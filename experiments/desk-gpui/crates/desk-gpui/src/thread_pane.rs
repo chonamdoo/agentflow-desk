@@ -7982,6 +7982,7 @@ fn render_assistant_message(
                         let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
                         ctx.scope_key = Some(&a2ui_ctx.scope_key);
                         ctx.core_choice_surface = choice_surface;
+                        ctx.confirm_choice = true;
                         ctx.banner_override = Some(match a2ui_block.kind {
                             GenUiKind::Form => {
                                 "모델이 제안한 입력 카드 · 보내면 대화 메시지로 전송됩니다"
@@ -7989,7 +7990,9 @@ fn render_assistant_message(
                             GenUiKind::ToggleGroup => {
                                 "모델이 제안한 설정 카드 · 누르면 바로 전환됩니다"
                             }
-                            _ => "모델이 제안한 선택 카드 · 누르면 대화 메시지로 전송됩니다",
+                            _ => {
+                                "모델이 제안한 선택 카드 · 고른 뒤 선택을 누르면 대화 메시지로 전송됩니다"
+                            }
                         });
                         ctx.toggle_overrides = a2ui_ctx.toggle_overrides.get(&block_id);
                         if a2ui_ctx.can_answer() {

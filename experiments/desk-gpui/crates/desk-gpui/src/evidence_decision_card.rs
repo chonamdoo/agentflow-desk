@@ -974,15 +974,30 @@ fn render_recommendation_block(rec: &RecommendationView, p: &ThemePalette) -> Di
         .border_color(p.tint_border(p.ember))
         .child(head)
         .child(tbox(rec.reason.clone(), Tone::Ui, p.fg).w_full());
-    if !rec.evidence.is_empty() {
-        let ev = col(space::S1U).children(
-            rec.evidence
-                .iter()
-                .map(|c| render_evidence_chip(c, p, false)),
-        );
+    if let Some(ev) = render_recommendation_chip_views(&rec.evidence, p) {
         block = block.child(ev);
     }
     block
+}
+
+pub fn render_recommendation_chip_views(
+    chips: &[EvidenceChipView],
+    p: &ThemePalette,
+) -> Option<Div> {
+    (!chips.is_empty())
+        .then(|| col(space::S1U).children(chips.iter().map(|c| render_evidence_chip(c, p, false))))
+}
+
+pub fn recommendation_evidence_chips(
+    evidence: &CardEvidence,
+    labels: &HashMap<String, String>,
+) -> Vec<EvidenceChipView> {
+    evidence
+        .recommendation
+        .as_ref()
+        .and_then(|r| build_recommendation_view(r, labels))
+        .map(|rec| rec.evidence)
+        .unwrap_or_default()
 }
 
 pub fn render_room_evidence_header(
@@ -1112,14 +1127,12 @@ pub fn render_unverified_section_with_heading(
         .filter_map(|i| format_unverified_row(i, labels))
         .collect();
     let overflow = format_unverified_overflow(evidence.unverified_overflow);
-    if heading.is_empty() && skipped.is_none() {
-        return None;
-    }
-    if rows.is_empty() && overflow.is_none() && skipped.is_none() {
+    let shows_heading = !heading.is_empty() && (!rows.is_empty() || overflow.is_some());
+    if !shows_heading && skipped.is_none() {
         return None;
     }
     let mut head = wrap_row(space::S1_5U).w_full().items_center();
-    if !heading.is_empty() {
+    if shows_heading {
         head = head.child(dashed_unfilled_pill(p, "?", heading.to_string()));
     }
     if let Some(note) = skipped {

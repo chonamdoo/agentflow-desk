@@ -26,10 +26,11 @@ use gpui::{
 
 use crate::composer::{ComposerBuffer, build_composer_text_runs};
 use crate::evidence_decision_card::{
-    GenUiDecisionEvidenceRef, RoomDecisionEvidenceContext, build_genui_option_labels,
-    can_trigger_manual_triangulation, genui_choice_has_evidence, genui_form_has_evidence,
-    render_evidence_header, render_genui_evidence_header, render_option_claims_section,
-    render_option_decision_badges, render_recommendation_badge, render_room_evidence_header,
+    EvidenceChipView, GenUiDecisionEvidenceRef, RoomDecisionEvidenceContext, UNVERIFIED_HEADING_KO,
+    build_genui_option_labels, can_trigger_manual_triangulation, genui_choice_has_evidence,
+    genui_form_has_evidence, recommendation_evidence_chips, render_evidence_header,
+    render_genui_evidence_header, render_option_claims_section, render_option_decision_badges,
+    render_recommendation_badge, render_recommendation_chip_views, render_room_evidence_header,
     render_triangulation_action_row, render_unverified_section,
     render_unverified_section_with_heading, sanitize_single_line_text, valid_recommended_option_id,
     valid_split_option_ids,
@@ -110,6 +111,7 @@ pub struct GenUiRenderContext<'a> {
     pub triangulating: bool,
     pub selected_choice_id: Option<&'a str>,
     pub core_choice_surface: Option<&'a CoreChoiceSurface>,
+    pub confirm_choice: bool,
     pub toggle_overrides: Option<&'a HashMap<String, bool>>,
     pub banner_override: Option<&'a str>,
     pub layout_probe: Option<GenUiLayoutProbe>,
@@ -138,6 +140,7 @@ impl<'a> GenUiRenderContext<'a> {
             triangulating: false,
             selected_choice_id: None,
             core_choice_surface: None,
+            confirm_choice: false,
             toggle_overrides: None,
             banner_override: None,
             layout_probe: None,
@@ -1220,6 +1223,7 @@ fn render_resolved_genui_view(
                 fields: &fields,
                 submit_label: &submit_label,
                 submitted,
+                grounding_skipped,
             },
             evidence,
             ctx,
@@ -1247,6 +1251,7 @@ fn render_resolved_genui_view(
                 &options,
                 is_open,
                 evidence,
+                grounding_skipped,
                 ctx,
             ),
         },
@@ -1317,7 +1322,7 @@ fn render_resolved_genui_view(
 #[derive(Debug, Clone)]
 pub struct CoreInlineBlock {
     source: InlineGenUiBlock,
-    block: GenUiBlock,
+    block: Option<GenUiBlock>,
     choice_surface: Option<CoreChoiceSurface>,
 }
 
@@ -1330,16 +1335,14 @@ impl PartialEq for CoreInlineBlock {
 impl Eq for CoreInlineBlock {}
 
 impl CoreInlineBlock {
-    /// Binds `source` to the item-scoped block id; returns `None` when the core block is not renderable.
-    pub fn resolve(item_id: &str, source: &InlineGenUiBlock) -> Option<Self> {
+    /// Binds `source` to the item-scoped block id; an unreadable block stays registered so its fence is never re-parsed from raw text.
+    pub fn resolve(item_id: &str, source: &InlineGenUiBlock) -> Self {
         let block_id = inline_a2ui_block_id(item_id, source.fence_index);
-        let block = source.to_genui_block(&block_id)?;
-        let choice_surface = source.choice_surface(&block_id);
-        Some(Self {
+        Self {
+            block: source.to_genui_block(&block_id),
+            choice_surface: source.choice_surface(&block_id),
             source: source.clone(),
-            block,
-            choice_surface,
-        })
+        }
     }
 
     pub fn fence_index(&self) -> usize {
@@ -1352,32 +1355,61 @@ pub fn inline_a2ui_block_id(item_id: &str, fence_index: usize) -> String {
     format!("{item_id}:a2ui:{fence_index}")
 }
 
-/// Inline decision block resolved either from core `genuiBlocks` or from legacy fence parsing.
+/// Inline block resolved from core `genuiBlocks` (decision blocks) or legacy fence parsing (any other kind).
 pub struct ResolvedInlineA2UiBlock<'a> {
     pub block: Cow<'a, GenUiBlock>,
     pub choice_surface: Option<&'a CoreChoiceSurface>,
 }
 
-/// Prefers the core-normalized block whose `fenceIndex` matches and falls back to parsing the raw fence.
+fn is_decision_fence(raw_json: &str) -> bool {
+    let Ok(serde_json::Value::Object(root)) =
+        serde_json::from_str::<serde_json::Value>(raw_json.trim())
+    else {
+        return false;
+    };
+    let kind_of = |map: &serde_json::Map<String, serde_json::Value>| {
+        ["kind", "componentType"].into_iter().find_map(|key| {
+            map.get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    };
+    let nested = |key: &str| {
+        root.get(key)
+            .and_then(serde_json::Value::as_object)
+            .and_then(kind_of)
+    };
+    kind_of(&root)
+        .or_else(|| nested("content"))
+        .or_else(|| nested("payload"))
+        .is_some_and(|kind| {
+            kind.eq_ignore_ascii_case("choice_list") || kind.eq_ignore_ascii_case("form")
+        })
+}
+
+/// Prefers the core block whose `fenceIndex` matches; a decision fence the core did not store or could not read is never rebuilt from raw text, other kinds are parsed from the fence.
 pub fn resolve_inline_a2ui_block<'a>(
     block_id: &str,
     raw_json: &str,
     core_blocks: &'a [CoreInlineBlock],
     fence_index: usize,
 ) -> Option<ResolvedInlineA2UiBlock<'a>> {
-    core_blocks
+    match core_blocks
         .iter()
         .find(|entry| entry.fence_index() == fence_index)
-        .map(|entry| ResolvedInlineA2UiBlock {
-            block: Cow::Borrowed(&entry.block),
+    {
+        Some(entry) => Some(ResolvedInlineA2UiBlock {
+            block: Cow::Borrowed(entry.block.as_ref()?),
             choice_surface: entry.choice_surface.as_ref(),
-        })
-        .or_else(|| {
-            parse_inline_a2ui_block(block_id, raw_json).map(|block| ResolvedInlineA2UiBlock {
-                block: Cow::Owned(block),
-                choice_surface: None,
-            })
-        })
+        }),
+        None if is_decision_fence(raw_json) => None,
+        None => parse_inline_a2ui_block(block_id, raw_json).map(|block| ResolvedInlineA2UiBlock {
+            block: Cow::Owned(block),
+            choice_surface: None,
+        }),
+    }
 }
 
 pub fn parse_inline_a2ui_block(block_id: &str, raw_json: &str) -> Option<GenUiBlock> {
@@ -1474,6 +1506,7 @@ struct FormBodySpec<'a> {
     fields: &'a [GenUiField],
     submit_label: &'a str,
     submitted: bool,
+    grounding_skipped: u32,
 }
 
 struct GenUiFormFieldModel {
@@ -2050,6 +2083,7 @@ fn render_form_body(
         fields,
         submit_label,
         submitted,
+        grounding_skipped,
     } = form;
     let palette = ctx.palette;
     let static_palette = ThemePalette::for_mode(palette.mode);
@@ -2252,11 +2286,15 @@ fn render_form_body(
         );
     }
 
-    if has_evidence {
+    if has_evidence || grounding_skipped > 0 {
         let empty_labels = HashMap::new();
-        if let Some(unverified_el) =
-            render_unverified_section(evidence.evidence, &empty_labels, palette)
-        {
+        if let Some(unverified_el) = render_unverified_section_with_heading(
+            evidence.evidence,
+            &empty_labels,
+            palette,
+            UNVERIFIED_HEADING_KO,
+            grounding_skipped,
+        ) {
             container = container.child(unverified_el);
         }
     }
@@ -2333,6 +2371,7 @@ fn render_choice_list_body(
     options: &[GenUiOption],
     is_open: bool,
     evidence: GenUiDecisionEvidenceRef<'_>,
+    grounding_skipped: u32,
     ctx: &GenUiRenderContext<'_>,
 ) -> Div {
     let palette = ctx.palette;
@@ -2342,6 +2381,8 @@ fn render_choice_list_body(
         .gap_1p5()
         .child(render_block_heading(title, subtitle, palette));
 
+    let two_step =
+        ctx.confirm_choice && ctx.scope_key.is_some() && ctx.callbacks.on_select_choice.is_some();
     let has_evidence = genui_choice_has_evidence(options, evidence);
     let option_labels = if has_evidence {
         build_genui_option_labels(options)
@@ -2365,10 +2406,24 @@ fn render_choice_list_body(
         container = container.child(header);
     }
 
+    let staged = two_step
+        .then(|| {
+            ctx.scope_key.and_then(|scope_key| {
+                form_state_store()
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.get(scope_key, block_id))
+                    .and_then(|map| map.get(CHOICE_SELECTED_FIELD).cloned())
+                    .filter(|id| !id.is_empty())
+            })
+        })
+        .flatten();
+
     for option in options {
-        let active = match ctx.selected_choice_id {
-            Some(selected_id) => selected_id == option.id,
-            None => option.selected,
+        let active = match (&staged, ctx.selected_choice_id) {
+            (Some(staged_id), _) => *staged_id == option.id,
+            (None, Some(selected_id)) => selected_id == option.id,
+            (None, None) => option.selected,
         };
         let mut row = div()
             .flex()
@@ -2429,7 +2484,9 @@ fn render_choice_list_body(
             row = row.child(render_recommendation_badge(palette));
         }
 
-        if let Some(cb) = ctx.callbacks.on_select_choice.clone() {
+        if two_step && let Some(scope_key) = ctx.scope_key {
+            row = bind_choice_pick(row, ctx, scope_key, block_id, &option.id);
+        } else if let Some(cb) = ctx.callbacks.on_select_choice.clone() {
             let block_id_owned = block_id.to_string();
             let option_id = option.id.clone();
             row = row.cursor_pointer().on_mouse_down(
@@ -2453,28 +2510,46 @@ fn render_choice_list_body(
         }
     }
 
-    if has_evidence {
-        if let Some(claims_el) = render_option_claims_section(evidence.block_claims, palette) {
+    let show_unverified = has_evidence || grounding_skipped > 0;
+    if show_unverified {
+        if has_evidence
+            && let Some(claims_el) = render_option_claims_section(evidence.block_claims, palette)
+        {
             container = container.child(claims_el);
         }
-        if let Some(unverified_el) =
-            render_unverified_section(evidence.evidence, &option_labels, palette)
-        {
+        if let Some(unverified_el) = render_unverified_section_with_heading(
+            evidence.evidence,
+            &option_labels,
+            palette,
+            UNVERIFIED_HEADING_KO,
+            grounding_skipped,
+        ) {
             container = container.child(unverified_el);
         }
-        if choice_list_shows_manual_triangulation(is_open, evidence.evidence, &option_labels, ctx) {
-            let trigger = ctx.on_triangulate.clone().map(|cb| {
-                let id_owned = block_id.to_string();
-                Arc::new(move || cb(id_owned.clone())) as Arc<dyn Fn() + Send + Sync>
-            });
-            container = container.child(render_triangulation_action_row(
-                SharedString::from(format!("genui-triangulate-{block_id}")),
-                true,
-                ctx.triangulating,
-                palette,
-                trigger,
-            ));
-        }
+    }
+    if has_evidence
+        && choice_list_shows_manual_triangulation(is_open, evidence.evidence, &option_labels, ctx)
+    {
+        let trigger = ctx.on_triangulate.clone().map(|cb| {
+            let id_owned = block_id.to_string();
+            Arc::new(move || cb(id_owned.clone())) as Arc<dyn Fn() + Send + Sync>
+        });
+        container = container.child(render_triangulation_action_row(
+            SharedString::from(format!("genui-triangulate-{block_id}")),
+            true,
+            ctx.triangulating,
+            palette,
+            trigger,
+        ));
+    }
+    if two_step {
+        container = container.child(render_choice_confirm_button(
+            ctx,
+            block_id,
+            CHOICE_CONFIRM_LABEL_KO.to_string(),
+            staged.clone(),
+            staged.is_some(),
+        ));
     }
 
     container
@@ -2482,6 +2557,7 @@ fn render_choice_list_body(
 
 const CHOICE_SELECTED_FIELD: &str = "selectedChoice";
 const CHOICE_SURFACE_MAX_DEPTH: usize = 8;
+const CHOICE_CONFIRM_LABEL_KO: &str = "선택";
 
 struct CoreChoiceBodySpec<'a> {
     block_id: &'a str,
@@ -2489,6 +2565,12 @@ struct CoreChoiceBodySpec<'a> {
     surface: &'a CoreChoiceSurface,
     options: &'a [GenUiOption],
     grounding_skipped: u32,
+}
+
+#[derive(Default)]
+struct CoreRecPlan {
+    text: Option<String>,
+    chips: Vec<EvidenceChipView>,
 }
 
 struct CoreChoiceWalk<'a> {
@@ -2503,11 +2585,11 @@ struct CoreChoiceWalk<'a> {
     interactive: bool,
 }
 
-fn render_core_choice_surface_body(
-    spec: CoreChoiceBodySpec<'_>,
-    evidence: GenUiDecisionEvidenceRef<'_>,
-    ctx: &GenUiRenderContext<'_>,
-) -> Div {
+fn build_core_choice_walk<'a>(
+    spec: &'a CoreChoiceBodySpec<'a>,
+    evidence: GenUiDecisionEvidenceRef<'a>,
+    ctx: &'a GenUiRenderContext<'a>,
+) -> CoreChoiceWalk<'a> {
     let selected = form_state_store()
         .lock()
         .ok()
@@ -2527,8 +2609,8 @@ fn render_core_choice_surface_body(
     } else {
         None
     };
-    let walk = CoreChoiceWalk {
-        spec: &spec,
+    CoreChoiceWalk {
+        spec,
         evidence,
         ctx,
         data_model,
@@ -2537,12 +2619,20 @@ fn render_core_choice_surface_body(
         option_labels,
         recommended_option_id,
         interactive: ctx.callbacks.on_select_choice.is_some(),
-    };
+    }
+}
+
+fn render_core_choice_surface_body(
+    spec: CoreChoiceBodySpec<'_>,
+    evidence: GenUiDecisionEvidenceRef<'_>,
+    ctx: &GenUiRenderContext<'_>,
+) -> Div {
+    let walk = build_core_choice_walk(&spec, evidence, ctx);
     let mut container = div().flex().flex_col().gap(px(space::S1_5U));
     if let Some(root) = spec.surface.root() {
         container = walk.render_children(root, 0, container);
     }
-    if has_evidence
+    if walk.has_evidence
         && let Some(claims_el) = render_option_claims_section(evidence.block_claims, ctx.palette)
     {
         container = container.child(claims_el);
@@ -2581,6 +2671,17 @@ impl CoreChoiceWalk<'_> {
         }
     }
 
+    fn recommendation_plan(&self, text: &str) -> CoreRecPlan {
+        let trimmed = text.trim();
+        if !self.has_evidence {
+            return CoreRecPlan::default();
+        }
+        CoreRecPlan {
+            text: (!trimmed.is_empty()).then(|| trimmed.to_string()),
+            chips: recommendation_evidence_chips(self.evidence.evidence, &self.option_labels),
+        }
+    }
+
     fn render_text(&self, node: &desk_protocol::A2UiComponentNode, container: Div) -> Div {
         let palette = self.ctx.palette;
         let text = self.spec.surface.text(node, &self.data_model);
@@ -2601,19 +2702,25 @@ impl CoreChoiceWalk<'_> {
                     &heading,
                     self.spec.grounding_skipped,
                 ) {
-                    Some(section) if self.has_evidence => container.child(section),
+                    Some(section) if self.has_evidence || self.spec.grounding_skipped > 0 => {
+                        container.child(section)
+                    }
                     _ => container,
                 }
             }
             "rec" => {
+                let plan = self.recommendation_plan(&text);
                 let mut container = container;
-                if self.recommended_option_id.is_none() && !text.trim().is_empty() {
+                if let Some(rec_text) = plan.text {
                     container = container.child(
                         div()
                             .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg2))
-                            .child(text),
+                            .child(rec_text),
                     );
+                }
+                if let Some(chips) = render_recommendation_chip_views(&plan.chips, palette) {
+                    container = container.child(chips);
                 }
                 if self.has_evidence
                     && let Some(header) = render_evidence_header(
@@ -2721,31 +2828,12 @@ impl CoreChoiceWalk<'_> {
             item = item.child(render_recommendation_badge(palette));
         }
         if self.interactive {
-            let scope_owned = self.spec.scope_key.to_string();
-            let block_owned = self.spec.block_id.to_string();
-            let option_owned = option_id.to_string();
-            let pick: GenUiClickAction = Arc::new(move |window, _cx| {
-                set_form_draft_field(
-                    &scope_owned,
-                    &block_owned,
-                    CHOICE_SELECTED_FIELD,
-                    &option_owned,
-                );
-                window.refresh();
-            });
-            if let Some(probe) = &self.ctx.click_probe
-                && let Ok(mut map) = probe.lock()
-            {
-                map.insert(
-                    format!("genui-choice-pick:{}:{option_id}", self.spec.block_id),
-                    Arc::clone(&pick),
-                );
-            }
-            item = item.cursor_pointer().on_mouse_down(
-                MouseButton::Left,
-                move |_event, window, cx| {
-                    pick(window, cx);
-                },
+            item = bind_choice_pick(
+                item,
+                self.ctx,
+                self.spec.scope_key,
+                self.spec.block_id,
+                option_id,
             );
         }
         let claims = self
@@ -2778,48 +2866,94 @@ impl CoreChoiceWalk<'_> {
     }
 
     fn render_confirm_button(&self, node: &desk_protocol::A2UiComponentNode) -> Div {
-        let palette = self.ctx.palette;
         let surface = self.spec.surface;
         let label = surface.text(node, &self.data_model);
         let submits = surface.button_action(node) == Some(CHOICE_SUBMIT_ACTION);
         let enabled = self.interactive && submits && surface.button_enabled(node, &self.data_model);
-        let (btn_bg, btn_fg) = primary_action_style(palette, enabled);
-        let mut button = div()
-            .px(px(space::S3U))
-            .py(px(space::S1_5U))
-            .rounded(px(radius::legacy::R6))
-            .bg(btn_bg)
-            .text_color(btn_fg)
-            .text_size(px(type_scale::legacy::T12))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(label);
-        if let (true, Some(selected), Some(cb)) = (
+        render_choice_confirm_button(
+            self.ctx,
+            self.spec.block_id,
+            label,
+            enabled.then(|| self.selected.clone()).flatten(),
             enabled,
-            self.selected.clone(),
-            self.ctx.callbacks.on_select_choice.clone(),
-        ) {
-            let block_owned = self.spec.block_id.to_string();
-            let confirm: GenUiClickAction = Arc::new(move |window, _cx| {
-                cb(block_owned.clone(), selected.clone());
-                window.refresh();
-            });
-            if let Some(probe) = &self.ctx.click_probe
-                && let Ok(mut map) = probe.lock()
-            {
-                map.insert(
-                    format!("genui-choice-confirm:{}", self.spec.block_id),
-                    Arc::clone(&confirm),
-                );
-            }
-            button = button.cursor_pointer().on_mouse_down(
-                MouseButton::Left,
-                move |_event, window, cx| {
-                    confirm(window, cx);
-                },
+        )
+    }
+}
+
+fn render_choice_confirm_button(
+    ctx: &GenUiRenderContext<'_>,
+    block_id: &str,
+    label: String,
+    selected: Option<String>,
+    enabled: bool,
+) -> Div {
+    let (btn_bg, btn_fg) = primary_action_style(ctx.palette, enabled);
+    let mut button = div()
+        .px(px(space::S3U))
+        .py(px(space::S1_5U))
+        .rounded(px(radius::legacy::R6))
+        .bg(btn_bg)
+        .text_color(btn_fg)
+        .text_size(px(type_scale::legacy::T12))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(label);
+    if let (true, Some(selected), Some(cb)) =
+        (enabled, selected, ctx.callbacks.on_select_choice.clone())
+    {
+        let block_owned = block_id.to_string();
+        let confirm: GenUiClickAction = Arc::new(move |window, _cx| {
+            cb(block_owned.clone(), selected.clone());
+            window.refresh();
+        });
+        if let Some(probe) = &ctx.click_probe
+            && let Ok(mut map) = probe.lock()
+        {
+            map.insert(
+                format!("genui-choice-confirm:{block_id}"),
+                Arc::clone(&confirm),
             );
         }
-        div().flex().justify_end().child(button)
+        button =
+            button
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                    confirm(window, cx);
+                });
     }
+    div().flex().justify_end().child(button)
+}
+
+fn bind_choice_pick(
+    row: Div,
+    ctx: &GenUiRenderContext<'_>,
+    scope_key: &str,
+    block_id: &str,
+    option_id: &str,
+) -> Div {
+    let scope_owned = scope_key.to_string();
+    let block_owned = block_id.to_string();
+    let option_owned = option_id.to_string();
+    let pick: GenUiClickAction = Arc::new(move |window, _cx| {
+        set_form_draft_field(
+            &scope_owned,
+            &block_owned,
+            CHOICE_SELECTED_FIELD,
+            &option_owned,
+        );
+        window.refresh();
+    });
+    if let Some(probe) = &ctx.click_probe
+        && let Ok(mut map) = probe.lock()
+    {
+        map.insert(
+            format!("genui-choice-pick:{block_id}:{option_id}"),
+            Arc::clone(&pick),
+        );
+    }
+    row.cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+            pick(window, cx);
+        })
 }
 
 fn render_progress_group_body(
@@ -6033,5 +6167,89 @@ mod tests {
 
         clear_form_draft_values(scope, bid);
         assert!(!is_form_field_touched(scope, bid, "email_field"));
+    }
+
+    fn core_fixture_entry(name: &str) -> InlineGenUiBlock {
+        let fixture: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../../design/fixtures/decision-cards/core-a2ui")
+                    .join(name),
+            )
+            .expect("fixture"),
+        )
+        .expect("fixture json");
+        InlineGenUiBlock::list_from_item(
+            &json!({ "genuiBlocks": fixture["expected"]["genuiBlocks"] }),
+        )
+        .remove(0)
+    }
+
+    fn text_nodes<'a>(
+        surface: &'a CoreChoiceSurface,
+        node: &'a desk_protocol::A2UiComponentNode,
+        out: &mut Vec<&'a desk_protocol::A2UiComponentNode>,
+    ) {
+        if node.component == "Text" {
+            out.push(node);
+        }
+        for child in surface.children(node) {
+            text_nodes(surface, child, out);
+        }
+    }
+
+    #[test]
+    fn core_choice_recommendation_text_and_chip_render_exactly_once() {
+        let entry = core_fixture_entry("01-grounding-choice-list.json");
+        let block = entry.to_genui_block("item:a2ui:0").expect("block");
+        let surface = entry.choice_surface("item:a2ui:0").expect("surface");
+        let options = block.options();
+        let decision_evidence = block.decision_evidence();
+        let block_claims = block.block_claims();
+        let evidence = GenUiDecisionEvidenceRef {
+            evidence: &decision_evidence,
+            block_claims: &block_claims,
+        };
+        let callbacks = GenUiCallbacks::default();
+        let ctx = GenUiRenderContext::new("AgentFlow", &crate::theme::DARK_PALETTE, &callbacks);
+        let spec = CoreChoiceBodySpec {
+            block_id: "item:a2ui:0",
+            scope_key: "scope-rec-once",
+            surface: &surface,
+            options: &options,
+            grounding_skipped: 0,
+        };
+        let walk = build_core_choice_walk(&spec, evidence, &ctx);
+        let mut texts = Vec::new();
+        text_nodes(&surface, surface.root().expect("root"), &mut texts);
+        let plans: Vec<CoreRecPlan> = texts
+            .iter()
+            .filter(|node| node.id == "rec")
+            .map(|node| walk.recommendation_plan(&surface.text(node, &walk.data_model)))
+            .collect();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].text.as_deref(), Some("추천: 안 A — 범위가 작다"));
+        assert_eq!(plans[0].chips.len(), 1);
+        assert_eq!(plans[0].chips[0].primary_line, "src/lib.rs:1-3");
+        let repeated = texts
+            .iter()
+            .filter(|node| node.id != "rec")
+            .any(|node| surface.text(node, &walk.data_model).trim() == "추천: 안 A — 범위가 작다");
+        assert!(!repeated);
+    }
+
+    #[test]
+    fn inline_resolution_never_rebuilds_a_decision_fence_the_core_did_not_store() {
+        let entry = core_fixture_entry("01-grounding-choice-list.json");
+        let core = vec![CoreInlineBlock::resolve("item", &entry)];
+        let choice = r#"{"kind":"choice_list","options":[{"id":"a","title":"A"}]}"#;
+        let form = r#"{"componentType":"Form","fields":[{"id":"x","label":"X"}]}"#;
+        let nested = r#"{"content":{"kind":" CHOICE_LIST ","options":[{"id":"a","title":"A"}]}}"#;
+        let toggle = r#"{"kind":"toggle_group","toggles":[{"id":"t","label":"T","enabled":true}]}"#;
+        assert!(resolve_inline_a2ui_block("item:a2ui:0", choice, &core, 0).is_some());
+        assert!(resolve_inline_a2ui_block("item:a2ui:1", choice, &core, 1).is_none());
+        assert!(resolve_inline_a2ui_block("item:a2ui:1", form, &core, 1).is_none());
+        assert!(resolve_inline_a2ui_block("item:a2ui:1", nested, &[], 1).is_none());
+        assert!(resolve_inline_a2ui_block("item:a2ui:1", toggle, &core, 1).is_some());
     }
 }

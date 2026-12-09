@@ -10105,7 +10105,7 @@ fn core_inline_blocks(
 ) -> Option<Arc<Vec<crate::genui_view::CoreInlineBlock>>> {
     let resolved: Vec<_> = blocks
         .iter()
-        .filter_map(|entry| crate::genui_view::CoreInlineBlock::resolve(item_id, entry))
+        .map(|entry| crate::genui_view::CoreInlineBlock::resolve(item_id, entry))
         .collect();
     (!resolved.is_empty()).then(|| Arc::new(resolved))
 }

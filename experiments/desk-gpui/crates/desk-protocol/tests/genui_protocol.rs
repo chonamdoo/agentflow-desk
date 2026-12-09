@@ -1514,3 +1514,26 @@ fn option_name_rule_prefers_title_then_label_then_id() {
         ]
     );
 }
+
+#[test]
+fn core_block_with_odd_root_scalars_still_builds_a_card_with_its_stored_decision_data() {
+    let entry: desk_protocol::InlineGenUiBlock = serde_json::from_value(json!({
+        "blockId": "x",
+        "fenceIndex": 0,
+        "block": {
+            "kind": "choice_list",
+            "title": "T",
+            "subtitle": {"x": 1},
+            "content": {
+                "options": [{"id": "a", "title": "A"}, {"id": "b", "label": "B"}],
+                "unverified": [{"text": "없는 파일", "origin": "host", "code": "file_not_found", "optionId": "a", "field": "pros"}]
+            }
+        }
+    }))
+    .expect("entry");
+    let block = entry.to_genui_block("item:a2ui:0").expect("block");
+    assert_eq!(block.kind, desk_protocol::GenUiKind::ChoiceList);
+    assert_eq!(block.block_id, "item:a2ui:0");
+    assert_eq!(block.options().len(), 2);
+    assert_eq!(block.decision_evidence().unverified.len(), 1);
+}
