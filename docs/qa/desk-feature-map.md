@@ -140,6 +140,20 @@
 
 ---
 
-## 10. 정적 검증 포인터
+## 10. 정책·안전 약속 원장 (Policy & Safety Promise Ledger, ADR-0035)
+
+`docs/adr/0035-promise-ledger-and-single-policy-function.md` §1·§6.1과 `design/SPEC/CONTRACTS.md` §30이 정한 안전·정책 약속 5건을 기록합니다. 기존 `## 1.`~`## 9.` 표 전체에 `effect` 칸을 확장하고 검사기를 연결하는 작업은 ADR-0035 PR12에서 진행하며, 아래 5개 줄은 서버 집행 전까지 빨간 목록(`redlist`) 상태로 관리합니다.
+
+| 기능 | 약속 | 검증된 셀렉터 · 경로 | 상태 | effect |
+|---|---|---|---|---|
+| X01 워크플로 승인 거절 (`P7`) | 봇 워크플로 승인 단계를 소유자가 거절(`{"approved": false}`)하면 단계를 `rejected`로 기록하고 다음 단계로 진행하지 않는다 | `api:/api/bots`, `api:/api/bots/workflows` | `redlist` | `tests/journeys-redlist/x01-workflow-reject-must-not-advance.journey.json` |
+| X02 전체 정지 중 자동화 (`P1`) | 전체 정지(E-Stop)가 켜져 있으면 자동화 실행 요청은 프로바이더를 호출하지 않고 `estop_active`(403)로 거부된다 | `api:/api/bots/estop`, `api:/api/automations` | `redlist` | `tests/journeys-redlist/x02-estop-must-block-automation-run.journey.json` |
+| X03 꺼진 프로바이더와 자동화 (`P3`) | 설정에서 끈 프로바이더는 자동화 실행에서도 호출되지 않고 `provider_disabled`(409)로 거부된다 | `api:/api/settings`, `api:/api/automations` | `redlist` | `tests/journeys-redlist/x03-provider-off-must-block-automation.journey.json` |
+| X04 봇 프로바이더 대체 금지 (`P5`) | 봇의 프로바이더가 꺼져 있으면 다른 프로바이더로 바꿔 실행하지 않고 실패(`failed`)로 끝난다 | `api:/api/bots`, `api:/api/settings` | `redlist` | `tests/journeys-redlist/x04-bot-provider-off-must-not-fallback.journey.json` |
+| X05 설정 파일 쓰기의 `.git` 보호 (`P8`) | 설정 파일 쓰기 API(`PUT /api/agent-config/file`)로 프로젝트의 `.git` 내부 파일을 덮어쓸 수 없으며 `forbidden_file`(403)로 거부된다 | `api:/api/agent-config/file` | `redlist` | `tests/journeys-redlist/x05-agent-config-must-not-write-git-dir.journey.json` |
+
+---
+
+## 11. 정적 검증 포인터
 
 `sh tools/check-skills-ci.sh`(`af-feature-map-check --self-test` 포함)와 `.agent-flow/checks/control-desk-sync.sh`가 누락 토큰과 번들 락 불일치를 비영 종료 코드(`1`)로 차단합니다.
