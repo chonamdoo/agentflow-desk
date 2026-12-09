@@ -1,0 +1,269 @@
+{
+  "class": "core_grounding_choice_list",
+  "rootFiles": {
+    "src/lib.rs": "fn a() {}\nfn b() {}\nfn c() {}\n"
+  },
+  "assistantText": "두 안 중 하나를 골라 주세요.\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"적용 방식\",\"content\":{\"options\":[{\"id\":\"a\",\"title\":\"안 A\",\"impact\":[{\"text\":\"lib.rs 한 곳\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/lib.rs\",\"line\":2}]}],\"pros\":[{\"text\":\"없는 파일 근거\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/missing.rs\",\"line\":1}]}],\"cons\":[{\"text\":\"줄 초과 근거\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/lib.rs\",\"line\":9}]}]},{\"id\":\"b\",\"title\":\"안 B\",\"subtitle\":\"변경 없음\"}],\"recommendation\":{\"optionId\":\"a\",\"reason\":\"범위가 작다\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/lib.rs\",\"line\":1,\"lineEnd\":3}]}}}\n```",
+  "expected": {
+    "genuiBlocks": [
+      {
+        "fenceIndex": 0,
+        "block": {
+          "kind": "choice_list",
+          "title": "적용 방식",
+          "content": {
+            "options": [
+              {
+                "id": "a",
+                "title": "안 A",
+                "impact": [
+                  {
+                    "text": "lib.rs 한 곳",
+                    "evidence": [
+                      {
+                        "kind": "file_line",
+                        "path": "src/lib.rs",
+                        "line": 2
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "b",
+                "title": "안 B",
+                "subtitle": "변경 없음"
+              }
+            ],
+            "recommendation": {
+              "optionId": "a",
+              "reason": "범위가 작다",
+              "evidence": [
+                {
+                  "kind": "file_line",
+                  "path": "src/lib.rs",
+                  "line": 1,
+                  "lineEnd": 3
+                }
+              ]
+            },
+            "unverified": [
+              {
+                "text": "없는 파일 근거",
+                "optionId": "a",
+                "field": "pros",
+                "origin": "host",
+                "code": "file_not_found"
+              },
+              {
+                "text": "줄 초과 근거",
+                "optionId": "a",
+                "field": "cons",
+                "origin": "host",
+                "code": "line_out_of_range"
+              }
+            ]
+          }
+        },
+        "a2ui": {
+          "catalogId": "agentflow.a2ui.v1",
+          "root": "root",
+          "components": [
+            {
+              "id": "root",
+              "component": "Card",
+              "child": "col"
+            },
+            {
+              "id": "col",
+              "component": "Column",
+              "children": [
+                "title",
+                "list",
+                "unv_head",
+                "unv_list",
+                "rec",
+                "confirm"
+              ]
+            },
+            {
+              "id": "title",
+              "component": "Text",
+              "text": {
+                "@path": "/title"
+              }
+            },
+            {
+              "id": "list",
+              "component": "List",
+              "children": [
+                "a",
+                "b"
+              ]
+            },
+            {
+              "id": "a",
+              "component": "Row",
+              "children": [
+                "c_a",
+                "pick_a"
+              ]
+            },
+            {
+              "id": "c_a",
+              "component": "Column",
+              "children": [
+                "t_a",
+                "cl_a_impact_0"
+              ]
+            },
+            {
+              "id": "t_a",
+              "component": "Text",
+              "text": "안 A"
+            },
+            {
+              "id": "cl_a_impact_0",
+              "component": "Text",
+              "text": "영향 범위: lib.rs 한 곳"
+            },
+            {
+              "id": "pick_a",
+              "component": "ChoicePicker",
+              "optionId": "a",
+              "value": {
+                "@path": "/selectedChoice"
+              }
+            },
+            {
+              "id": "b",
+              "component": "Row",
+              "children": [
+                "c_b",
+                "pick_b"
+              ]
+            },
+            {
+              "id": "c_b",
+              "component": "Column",
+              "children": [
+                "t_b",
+                "s_b"
+              ]
+            },
+            {
+              "id": "t_b",
+              "component": "Text",
+              "text": "안 B"
+            },
+            {
+              "id": "s_b",
+              "component": "Text",
+              "text": "변경 없음"
+            },
+            {
+              "id": "pick_b",
+              "component": "ChoicePicker",
+              "optionId": "b",
+              "value": {
+                "@path": "/selectedChoice"
+              }
+            },
+            {
+              "id": "unv_head",
+              "component": "Text",
+              "text": {
+                "@call": "if",
+                "args": {
+                  "condition": {
+                    "@call": "length",
+                    "args": {
+                      "value": {
+                        "@path": "/unverified"
+                      },
+                      "min": 1
+                    }
+                  },
+                  "then": "[미확인]",
+                  "else": ""
+                }
+              }
+            },
+            {
+              "id": "unv_list",
+              "component": "Text",
+              "text": {
+                "@call": "formatString",
+                "args": {
+                  "value": "${/unverifiedText}"
+                }
+              }
+            },
+            {
+              "id": "rec",
+              "component": "Text",
+              "text": {
+                "@path": "/recommendationText"
+              }
+            },
+            {
+              "id": "confirm",
+              "component": "Button",
+              "label": "선택",
+              "enabled": {
+                "@call": "required",
+                "args": {
+                  "value": {
+                    "@path": "/selectedChoice"
+                  }
+                }
+              },
+              "action": {
+                "event": {
+                  "name": "choice.submit",
+                  "context": {
+                    "selected": {
+                      "@path": "/selectedChoice"
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "dataModel": {
+            "title": "적용 방식",
+            "selectedChoice": "",
+            "unverified": [
+              {
+                "text": "없는 파일 근거",
+                "optionId": "a",
+                "field": "pros",
+                "origin": "host",
+                "code": "file_not_found"
+              },
+              {
+                "text": "줄 초과 근거",
+                "optionId": "a",
+                "field": "cons",
+                "origin": "host",
+                "code": "line_out_of_range"
+              }
+            ],
+            "unverifiedText": "없는 파일 근거\n줄 초과 근거",
+            "recommendationText": "추천: 안 A — 범위가 작다"
+          }
+        }
+      }
+    ]
+  },
+  "render": {
+    "beforeSelect": {
+      "confirmEnabled": false,
+      "unverifiedHeading": "[미확인]"
+    },
+    "afterSelect": {
+      "selectedChoice": "a",
+      "confirmEnabled": true
+    }
+  }
+}

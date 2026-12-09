@@ -1,0 +1,140 @@
+{
+  "class": "fence_extraction",
+  "rule": "design/SPEC/notes/decision-card-core-grounding-a2ui.md §3.3; textWithoutTargetFences removes target fence lines (open..close inclusive) and joins remaining lines with \\n; leading whitespace = Unicode White_Space (Rust char::is_whitespace), a backtick opening line whose info string contains a backtick is not a fence",
+  "cases": [
+    {
+      "id": "info_string_extra_word",
+      "text": "표\n```a2ui json\n{\"t\":1}\n```\n```a2ui\n{\"kind\":\"choice_list\"}\n```",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"kind\":\"choice_list\"}"
+          }
+        ],
+        "textWithoutTargetFences": "표\n```a2ui json\n{\"t\":1}\n```"
+      }
+    },
+    {
+      "id": "tilde_fence",
+      "text": "앞\n~~~a2ui\n{\"kind\":\"choice_list\"}\n~~~\n뒤",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"kind\":\"choice_list\"}"
+          }
+        ],
+        "textWithoutTargetFences": "앞\n뒤"
+      }
+    },
+    {
+      "id": "four_backticks_wrap_example",
+      "text": "예시:\n````markdown\n```a2ui\n{\"x\":1}\n```\n````\n```genui\n{\"kind\":\"choice_list\"}\n```",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"kind\":\"choice_list\"}"
+          }
+        ],
+        "textWithoutTargetFences": "예시:\n````markdown\n```a2ui\n{\"x\":1}\n```\n````"
+      }
+    },
+    {
+      "id": "unclosed_tail",
+      "text": "골라 주세요\n```a2ui\n{\"kind\":\"choice_list\"}",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"kind\":\"choice_list\"}"
+          }
+        ],
+        "textWithoutTargetFences": "골라 주세요"
+      }
+    },
+    {
+      "id": "inline_mention",
+      "text": "Use ```a2ui``` blocks.\n```A2UI\n{\"kind\":\"choice_list\"}\n```",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"kind\":\"choice_list\"}"
+          }
+        ],
+        "textWithoutTargetFences": "Use ```a2ui``` blocks."
+      }
+    },
+    {
+      "id": "genui_then_a2ui_case",
+      "text": "```GenUI\n{\"kind\":\"table\"}\n```\n문장\n```a2ui\n{\"kind\":\"choice_list\"}\n```",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"kind\":\"table\"}"
+          },
+          {
+            "index": 1,
+            "json": "{\"kind\":\"choice_list\"}"
+          }
+        ],
+        "textWithoutTargetFences": "문장"
+      }
+    },
+    {
+      "id": "indented_and_longer_close",
+      "text": "  ```a2ui\n  {\"kind\":\"choice_list\"}\n  `````\n끝",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "  {\"kind\":\"choice_list\"}"
+          }
+        ],
+        "textWithoutTargetFences": "끝"
+      }
+    },
+    {
+      "id": "backtick_in_json",
+      "text": "```a2ui\n{\"title\":\"use ``` here\"}\n```",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"title\":\"use ``` here\"}"
+          }
+        ],
+        "textWithoutTargetFences": ""
+      }
+    },
+    {
+      "id": "inline_fence_on_line_start",
+      "text": "```a2ui``` 블록 예시입니다\n```a2ui\n{\"kind\":\"choice_list\"}\n```",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"kind\":\"choice_list\"}"
+          }
+        ],
+        "textWithoutTargetFences": "```a2ui``` 블록 예시입니다"
+      }
+    },
+    {
+      "id": "nbsp_indented_fence",
+      "text": "앞\n ```a2ui\n{\"kind\":\"choice_list\"}\n ```\n뒤",
+      "expected": {
+        "fences": [
+          {
+            "index": 0,
+            "json": "{\"kind\":\"choice_list\"}"
+          }
+        ],
+        "textWithoutTargetFences": "앞\n뒤"
+      }
+    }
+  ]
+}
