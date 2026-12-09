@@ -782,7 +782,7 @@ Decision cards: when you offer the owner a choice, give every option `impact` (w
     "title": { "type": "string", "maxLength": 120, "description": "link: optional title." },
     "note": { "type": "string", "maxLength": 160, "description": "Optional short note." },
     "messageId": { "type": "string", "maxLength": 64, "description": "conversation_ref: optional. Use only an id you saw in the conversation record; omit it when unsure, the host fills it." },
-    "quote": { "type": "string", "minLength": 6, "maxLength": 200, "description": "conversation_ref: exact sentence the owner wrote, 6 to 200 characters." }
+    "quote": { "type": "string", "minLength": 6, "maxLength": 200, "description": "conversation_ref: exact words the owner wrote, 6 to 200 characters." }
   },
   "required": ["kind"],
   "additionalProperties": false
@@ -878,7 +878,13 @@ Decision cards: when you offer the owner a choice, give every option `impact` (w
 `DECISION_EVIDENCE_PROSE_GUIDANCE`:
 
 ```text
-When you ask the user to choose between options, structure the message per option as: 영향 범위, 장점, 단점. End every claim with its evidence in backticks: `path:line`, `$ command -> output`, a measured value, a URL, or the owner's exact words from this conversation as a quote (`conversation_ref` with `quote` in a `choice_list` block; add `messageId` only if you saw it in the conversation record). Put claims you could not verify under a separate [미확인] heading. Finish with one 추천 line naming the option, the reason, and its evidence; omit it if you have no evidence. If you emit an inline `choice_list` JSON block, attach `impact`, `pros`, `cons` (each with `evidence[]`), card-level `recommendation`, and `unverified` in the same schema; the host moves unsupported claims to [미확인]. Write only claims you can attach evidence to, and put the rest under the [미확인] heading.
+When you ask the user to choose between options, structure the message per option as: 영향 범위, 장점, 단점. End every claim with its evidence in backticks: `path:line`, `$ command -> output`, a measured value, or a URL. Put claims you could not verify under a separate [미확인] heading. Finish with one 추천 line naming the option, the reason, and its evidence; omit it if you have no evidence. If you emit an inline `choice_list` JSON block, attach `impact`, `pros`, `cons` (each with `evidence[]`), card-level `recommendation`, and `unverified` in the same schema; the host moves unsupported claims to [미확인]. Write only claims you can attach evidence to, and put the rest under the [미확인] heading.
+```
+
+세션 PM·오케스트레이터에는 `SESSION_DECISION_EVIDENCE_PROSE_GUIDANCE`를 쓴다. 1:1 봇·룸 심층 탐색에서는 `conversation_ref`가 호스트 검증을 거치지 않아 `[미확인]`으로 표시되므로 이 안내를 넣지 않는다.
+
+```text
+When you ask the user to choose between options, structure the message per option as: 영향 범위, 장점, 단점. End every claim with its evidence in backticks: `path:line`, `$ command -> output`, a measured value, a URL, or the user's exact words from this conversation as a quote (`conversation_ref` with `quote` in a `choice_list` block; add `messageId` only if you saw it in the conversation record). Put claims you could not verify under a separate [미확인] heading. Finish with one 추천 line naming the option, the reason, and its evidence; omit it if you have no evidence. If you emit an inline `choice_list` JSON block, attach `impact`, `pros`, `cons` (each with `evidence[]`), card-level `recommendation`, and `unverified` in the same schema; the host moves unsupported claims to [미확인]. Write only claims you can attach evidence to, and put the rest under the [미확인] heading.
 ```
 
 ### 7.5 데스크 코어: PM, Home Orchestrator

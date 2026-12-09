@@ -38,7 +38,17 @@ pub const EVIDENCE_REJECTED_TEXT: &str = "제시된 근거의 구조가 규칙�
 
 pub const DECISION_EVIDENCE_GUIDANCE: &str = "Decision cards: when you offer the owner a choice, give every option `impact` (what it touches), `pros`, and `cons` as short claims, and attach `evidence` to each claim. Evidence is exactly one of: `file_line` (repo-relative `path` + `line`), `command_output` (`command` + its actual `output`), `measured_value` (`metric` + measured `value`), `link` (public https `url`), `conversation_ref` (`quote`: the owner's exact words from this conversation; add `messageId` only if you saw it in the conversation record, otherwise omit it). Write only claims you can attach evidence to; list everything else under card-level `unverified`. A claim you could not back with evidence belongs in the card-level `unverified` list, not in `impact`/`pros`/`cons`; the host moves any claim without valid evidence there and shows it as [미확인]. Add one card-level `recommendation` {optionId, reason, evidence} only when you have evidence for it; otherwise omit it. Leave `origin`, `code`, and `triangulation` to the host: the host sets `origin` and `code` while it normalizes your card, and sets `triangulation` only when it runs a cross-check.";
 
-pub const DECISION_EVIDENCE_PROSE_GUIDANCE: &str = "When you ask the user to choose between options, structure the message per option as: 영향 범위, 장점, 단점. End every claim with its evidence in backticks: `path:line`, `$ command -> output`, a measured value, a URL, or the owner's exact words from this conversation as a quote (`conversation_ref` with `quote` in a `choice_list` block; add `messageId` only if you saw it in the conversation record). Put claims you could not verify under a separate [미확인] heading. Finish with one 추천 line naming the option, the reason, and its evidence; omit it if you have no evidence. If you emit an inline `choice_list` JSON block, attach `impact`, `pros`, `cons` (each with `evidence[]`), card-level `recommendation`, and `unverified` in the same schema; the host moves unsupported claims to [미확인]. Write only claims you can attach evidence to, and put the rest under the [미확인] heading.";
+macro_rules! prose_guidance {
+    ($evidence_tail:literal) => {
+        concat!("When you ask the user to choose between options, structure the message per option as: 영향 범위, 장점, 단점. End every claim with its evidence in backticks: `path:line`, `$ command -> output`, a measured value, ", $evidence_tail, " Put claims you could not verify under a separate [미확인] heading. Finish with one 추천 line naming the option, the reason, and its evidence; omit it if you have no evidence. If you emit an inline `choice_list` JSON block, attach `impact`, `pros`, `cons` (each with `evidence[]`), card-level `recommendation`, and `unverified` in the same schema; the host moves unsupported claims to [미확인]. Write only claims you can attach evidence to, and put the rest under the [미확인] heading.")
+    };
+}
+
+pub const DECISION_EVIDENCE_PROSE_GUIDANCE: &str = prose_guidance!("or a URL.");
+
+pub const SESSION_DECISION_EVIDENCE_PROSE_GUIDANCE: &str = prose_guidance!(
+    "a URL, or the user's exact words from this conversation as a quote (`conversation_ref` with `quote` in a `choice_list` block; add `messageId` only if you saw it in the conversation record)."
+);
 
 pub const ROOM_MCP_PROPOSAL_EVIDENCE_GUIDANCE: &str = "Every option in `propose_next_actions` should carry evidence-backed `impact`, `pros`, and `cons`; put anything you could not verify in `unverified`.";
 
@@ -402,7 +412,7 @@ pub fn evidence_item_schema() -> Value {
                 "type": "string",
                 "minLength": MIN_CONVERSATION_QUOTE_CHARS,
                 "maxLength": MAX_CONVERSATION_QUOTE_CHARS,
-                "description": "conversation_ref: exact sentence the owner wrote, 6 to 200 characters.",
+                "description": "conversation_ref: exact words the owner wrote, 6 to 200 characters.",
             },
         },
         "required": ["kind"],

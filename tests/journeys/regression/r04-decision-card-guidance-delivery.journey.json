@@ -133,10 +133,13 @@
           "invocationOrder": 1,
           "provider": "claude",
           "instructionsContains": [
-            "Write only claims you can attach evidence to, and put the rest under the [미확인] heading.",
-            "conversation_ref"
+            "Write only claims you can attach evidence to, and put the rest under the [미확인] heading."
           ],
           "instructionsNotContains": [
+            "Do not infer",
+            "conversation_ref"
+          ],
+          "promptNotContains": [
             "Do not infer"
           ]
         }
@@ -165,7 +168,10 @@
             "{\"kind\":\"conversation_ref\",\"quote\":\"...\"}"
           ],
           "instructionsNotContains": [
-            "Do not infer: a claim without evidence"
+            "Do not infer"
+          ],
+          "promptNotContains": [
+            "Do not infer"
           ]
         }
       }
@@ -200,6 +206,9 @@
           ],
           "instructionsNotContains": [
             "Do not infer"
+          ],
+          "promptNotContains": [
+            "Do not infer"
           ]
         }
       }
@@ -232,6 +241,9 @@
             "conversation_ref"
           ],
           "instructionsNotContains": [
+            "Do not infer"
+          ],
+          "promptNotContains": [
             "Do not infer"
           ]
         }

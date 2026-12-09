@@ -93,6 +93,7 @@
 |---|---|---|---|
 | `tests/journeys/regression/r01-decision-card-negatives.journey.json` | 없음(`dc3` 병합됨) | 통과 | 통과 출력 + 변이 증명(R1-08·R1-09 양성 대조군이 있어 "항상 통과" 상태가 아님을 보인다) |
 | `tests/journeys/regression/r02-decision-card-grounding.journey.json` | 없음(`dc3` 병합됨) | 통과 | 통과 출력 + 변이 증명 |
+| `tests/journeys/regression/r04-decision-card-guidance-delivery.journey.json` | `dc4-guidance` | 통과 | 1:1 봇은 새 문구만(`conversation_ref` 없음), PM·오케스트레이터는 `conversation_ref` 포함, 룸 태그는 새 문구, 옛 `Do not infer` 없음 | 통과 출력 + 상수 되돌리기 변이 증명 |
 | `tests/journeys/regression/r03-decision-card-conversation-ref.journey.json` | `dc4-core-ref` | 실패(근거 종류 없음, `quote_not_found` 코드 없음) | 구현 전 실패 출력 + 구현 후 통과 출력 + 변이 증명 |
 
 - 공통 머리: `schemaVersion: 1`, `category: "regression"`(`tests/journeys/schema/journey.v1.schema.json:8`), `ciBucket: "ci2"`, `tiers: ["T0_fake"]`, `maxLiveTurns: 0`, `clients: ["clientA"]`, `fixtures.gitRepos`에 `src/target.rs`(2줄)를 둔 `main`. `j07`의 픽스처 모양이다(`tests/journeys/feature/j07-decision-cards.journey.json:1-22`).
@@ -500,8 +501,8 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 | `T-met-api` | `dc4-core-metrics` | `GET /api/decision-metrics/summary` 집계 값, 잘못된 `since`·`surface` | 심은 행의 합계와 일치, 잘못된 입력은 `400` |
 | `T-met-off` | `dc4-core-metrics` | `is_class_b_disabled_values` 주입값이 켜짐이면 행이 생기지 않고 `GET /api/decision-metrics/summary`가 `404 decision_metrics_disabled`, 꺼짐이면 생김 | 둘 다 확인 |
 | `T-met-journey` | `dc4-reg-metrics` | `r02`·`r03` 뒤 `GET /api/decision-metrics/summary`로 카드 수와 코드별 합계 | 심은 시나리오 개수와 일치 |
-| `T-guid-delivery` | `dc4-guidance` | 1:1 봇 녹화의 `instructionsContains` 새 문구, `…NotContains` 옛 문구. MCP·룸·세션 상수 단위 시험 | 통과 |
-| `T-guid-regress` | `dc4-guidance` | 문구 변경 뒤 `r01`~`r03` 재실행 | 변경 전과 같은 통과 |
+| `T-guid-delivery` | `dc4-guidance` | `r04`: 1:1 봇·룸 태그·PM·오케스트레이터 녹화의 `instructionsContains` 새 문구, `…NotContains` 옛 문구(1:1 봇은 `conversation_ref`도 없음), `promptNotContains` 옛 문구. MCP 도구 설명 단위 시험 | 통과 |
+| `T-guid-regress` | `dc4-guidance` | 문구 변경 뒤 `r01`~`r03` 재실행(`r04` 포함 디렉터리 실행) | 변경 전과 같은 통과 |
 | `T-wire` (ADR-0029) | `dc4-core-ref`·`dc4-core-metrics` | `g1_wiring_gate`, `gen-ts-contracts --check`, `af-feature-map-check`, `bash tools/check-adr-ci.sh` 2·7·9·11단계(명령은 `decision-card-core-grounding-a2ui.md` §6 참조) | 통과 |
 
 각 시험은 구현 패키지가 PR에 명령과 출력을 붙인다(`REVIEW.md` §8). 시험 이름과 정확한 `cargo test` 필터는 구현 시 정한다 `[미확인]`.
@@ -527,7 +528,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 | `dc4-e2e-web` | `app/apps/web/e2e/session-decision-card.spec.ts` | `dc4-web`, `dc4-db`, `dc4-core-ref` | `T-ref-e2e-web` |
 | `dc4-e2e-ios` | `mobile/ios/Packages/AgentFlowKitRealServerTests/**/SessionDecisionCardRealServerTests.swift` | `dc4-ios`, `dc4-db`, `dc4-core-ref` | `T-ref-e2e-ios` |
 | `dc4-e2e-android` | 수동 에뮬레이터 E2E 증거(PR 본문), 보조 `DecisionCardRenderTest.kt` | `dc4-android`, `dc4-db`, `dc4-core-ref` | `T-ref-e2e-android` |
-| `dc4-guidance` | `server-rs/crates/af-desk-server/src/decision_evidence.rs`(상수 문장), `agy_routing.rs`(도구 설명), `design/SPEC/notes/evidence-decision-cards.md`(문구 사본) | `dc4-core-ref`·`dc4-core-metrics`(같은 파일), `dc4-reg-neg`·`dc4-reg-ground`·`dc4-reg-ref` 통과 | `T-guid-*` |
+| `dc4-guidance` | `server-rs/crates/af-desk-server/src/decision_evidence.rs`(상수 문장), `agy_routing.rs`(도구 설명), `session_runner.rs`(PM·오케스트레이터가 세션 전용 상수 사용), `tests/journeys/regression/r04-decision-card-guidance-delivery.journey.json`, `design/SPEC/notes/evidence-decision-cards.md`(문구 사본) | `dc4-core-ref`·`dc4-core-metrics`(같은 파일), `dc4-reg-neg`·`dc4-reg-ground`·`dc4-reg-ref` 통과 | `T-guid-*` |
 
 **불변식: 모든 패키지 PR은 병합된 상태에서 워크스페이스가 컴파일돼야 한다.** 시그니처를 바꾸는 패키지는 그 시그니처의 모든 호출자를 같은 PR에서 바꾼다(shim·옛 시그니처 유지 금지). 이 규칙 때문에 `TurnOrigin`과 그 서버 호출자가 `dc4-db`에 함께 있다.
 
@@ -566,4 +567,4 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 
 - `conversation_ref` 대조(`conversation_grounding.rs`, `UNSHIP_TRIGGER` 상수 선언)는 Class B다. 3개월 실측에서 `quote_not_found`와 `conversation_ref` 근거가 결정 카드 근거의 1% 미만이면 판정기의 대화 분기와 허용 키를 지우고 클라이언트 칩 분기를 제거한다. 순수 정규화와 강등 규칙, 소유자 표시(`input.origin`)는 영구 코어(Class A) 쪽에 남는다.
 - `decision_card_metrics`와 지표 기록(`decision_metrics.rs`, `UNSHIP_TRIGGER` 상수 선언)은 Class B다. 도구 출력 저장안(보류)에 대한 판단이 끝나면 테이블·API·기록 호출을 모두 지운다. 판단 전에도 `AFDESK_B_OFF`로 끌 수 있다.
-- 회귀 세트 `tests/journeys/regression/r0*`는 지우지 않는다. 호스트 강제 규칙이 남는 한 필요하다.
+- 회귀 세트 `tests/journeys/regression/r0*`는 지우지 않는다. 호스트 강제 규칙이 남는 한 필요하다. 예외로 `r04`는 안내 상수 문구를 고정하므로 안내 상수를 지울 때 함께 지운다.
