@@ -12,7 +12,7 @@
 2. `conversation_ref`는 `{ kind, messageId?, quote, note? }`다. 현재 어떤 경로도 에이전트에게 메시지 id를 보여 주지 않으므로(§1 관측 4) 소유자 결정 D2에 따라 `messageId`는 선택이고, 호스트가 같은 대화의 사용자 메시지에서 `quote`를 찾아 찾은 id를 채운다. 명시한 id는 그 메시지에서만 대조한다(§4).
 3. 대조 원문은 **사람이 직접 입력한 메시지**뿐이다: 세션은 소유자 입력 경로에서만 `input.origin = "owner"` 표시를 찍은 `user_message`(표시가 없는 레거시·파생 브리프·재시도·자동화·PM이 보낸 메시지 항목은 제외), 1:1 봇은 `role = 'user'`이며 승인·코딩 연결이 없는 행, 룸은 `origin_class = 'owner'`·`taint = 0` 행이다(§4.3).
 4. 호스트 처리 순서는 정규화 → `file_line` 실재 → `conversation_ref` 대조 → 마스킹이다. 세션 경로는 현재 마스킹이 정규화보다 앞서 있어 이를 뒤로 옮긴다(§4.4). 호출 지점은 네 곳이다: 세션 인라인, 1:1 봇 GenUI, 룸 태그, 룸 MCP.
-5. 클라이언트는 호스트가 저장한 근거에 저장 규칙(종류와 비지 않은 `quote`)만 적용하고 입력 규칙(7단계)은 서버만 쓴다. 클라이언트가 직접 파싱하는 비호스트 블록(GPUI 봇·룸 대화의 인라인 `a2ui`)은 `conversation_ref`를 호스트 검증 없이 보이지 않게 하고 새 안내 문구를 붙이지 않는다(§4.5).
+5. 클라이언트는 호스트가 저장한 근거에 저장 규칙(종류와 정리 뒤 비지 않은 `quote`)만 적용하고 입력 규칙(7단계)은 서버만 쓴다. 클라이언트가 직접 파싱하는 비호스트 블록(GPUI 봇·룸 대화의 인라인 `a2ui`)은 `conversation_ref`를 호스트 검증 없이 보이지 않게 하고 새 안내 문구를 붙이지 않는다(§4.5).
 6. 선택 지표는 새 테이블 `decision_card_metrics`에 카드당 한 행, 개수와 닫힌 코드 키만 저장한다. 기록 대상은 세션·봇의 `choice_list`·`form` 블록과 룸의 모든 `action_proposal` 카드다. 기록·선택 추정은 모두 `af-desk-server`(Class B)에서 하고 `af-desk-db`는 일반 삽입·갱신 함수만 제공한다. 카드 키는 해시이며 가명이지 비연결이 아니다(§5).
 7. 부정형 지침 세 문장은 대안 지시로 바꾼다. `r01`~`r03` 통과 뒤 바로 바꾼다(G-a)(§6).
 
@@ -312,7 +312,7 @@
 
 - `server-rs/af-desk-server`: `decision_evidence.rs`(허용 키·순수 규칙·저장 모드 검증·MCP 근거 스키마·요약 필드·상수), `decision_grounding.rs`(판정기 일반화·`filled`·`grounded` 순서), `session_genui.rs`(단계 순서), `session_runner.rs`(범위 정보), `routes_batch3/bot_genui_skills.rs`, `room_runner.rs`, `agy_routing.rs`(스키마 설명·MCP 경로), 신규 `conversation_grounding.rs`(Class B 경계, `UNSHIP_TRIGGER`), `triangulation.rs`(`format_evidence_ref`). `sessions_inbox_orch.rs`의 `TurnOrigin` 전달은 `dc4-db` 범위다(§4.3.1).
 - `server-rs/af-desk-db`: 말뭉치 읽기 함수 3종(신규 파일), `write_sessions.rs`(`TurnOrigin`·`input.origin`)와 그 호출자 전부(§4.3.1 표, 서버 호출 지점 포함), `storage_maintenance.rs`(묘비·완료 시 재적용), 신규 마이그레이션 없음(§5 마이그레이션과 별개).
-- `experiments/desk-gpui/crates/desk-protocol/src/decision_evidence.rs`·`genui.rs`: `EvidenceItem`에 `messageId`·`quote`, 저장 규칙(종류가 `conversation_ref`이고 `quote`가 trim 뒤 비어 있지 않으면 유효, `:837-981`의 근거 검증 미러에 분기 추가), `AgentInput`의 `conversation_ref` 거부.
+- `experiments/desk-gpui/crates/desk-protocol/src/decision_evidence.rs`·`genui.rs`: `EvidenceItem`에 `messageId`·`quote`, 저장 규칙(종류가 `conversation_ref`이고 `quote`를 정리(제어·양방향·보이지 않는 문자와 줄바꿈·탭 제거, 앞뒤 공백 trim)한 값이 비어 있지 않으면 유효, 칩은 정리한 값, `:837-981`의 근거 검증 미러에 분기 추가), `AgentInput`의 `conversation_ref` 거부.
 - 클라이언트 4곳: 칩, 형식 검증, `quote_not_found` 접미사, 고정 안내 문구, iOS는 `DecisionEvidenceJsonParser.swift:13-25`의 필드 수동 파싱에 두 키 추가, GPUI는 `host_verified`.
 - `CONTRACTS.md` §26.8: 2항 `conversation_ref`, 5항 `quote_not_found`, 11항 대조 규칙, 12항 지표. 이 PR에서 고쳤다. 변경 기록 3행.
 - 공용 픽스처: `01-quote-verification.json`(51건), `02-quote-normalization.json`(정규화 23건, `messageId` 8건), `03-stored-evidence-chips.json`(저장 규칙 11건, 접미사 3건)이다. 코어 DB 시험이 `01`의 `corpus`를 DB에 심어 대조하고(생성 행 `repeat`·`textRepeat` 표기와 `ownerMarker`·`classBOff`는 픽스처 `rule`에 정의), 클라이언트는 `01`의 `expected.chips`와 `03`을 확인한다. `02`의 입력 규칙은 클라이언트에 미러하지 않는다.

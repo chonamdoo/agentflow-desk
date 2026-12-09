@@ -1,6 +1,6 @@
 {
   "class": "stored-mode client rules for conversation_ref (gpui desk-protocol Stored, web isValidStoredEvidenceItem, android, ios)",
-  "rule": "design/SPEC/notes/decision-card-dc4-conversation-ref-regression-metrics.md §4.1 §4.5. Clients apply only the stored rules: kind conversation_ref is valid iff quote is a non-empty string after trimming; no length minimum or maximum, no secret or control check (the host already applied the input rules, and the purge tombstone is stored text). chip.primary is the quote in curly quotes, truncated to the first 79 Unicode scalar values plus U+2026 when the quote has more than 80 scalar values; chip.label is 대화; chip.secondary is the note when present and absent (null) otherwise (the purge tombstone carries no note, so its chip has a single line). unverifiedLabels maps a host code to the suffix appended after the claim text: a space then the label; a code absent from the map gets no suffix.",
+  "rule": "design/SPEC/notes/decision-card-dc4-conversation-ref-regression-metrics.md §4.1 §4.5. Clients apply only the stored rules: kind conversation_ref is valid iff the cleaned quote is non-empty, where cleaning removes control characters (including LF, CR, TAB), bidi controls and invisible characters (including U+200B and U+FEFF) and then trims Unicode White_Space at both ends; chip.primary uses the cleaned quote; no length minimum or maximum, no secret or control check (the host already applied the input rules, and the purge tombstone is stored text). chip.primary is the quote in curly quotes, truncated to the first 79 Unicode scalar values plus U+2026 when the quote has more than 80 scalar values; chip.label is 대화; chip.secondary is the note when present and absent (null) otherwise (the purge tombstone carries no note, so its chip has a single line). unverifiedLabels maps a host code to the suffix appended after the claim text: a space then the label; a code absent from the map gets no suffix.",
   "cases": [
     {
       "id": "stored_plain",
@@ -151,6 +151,61 @@
       },
       "expected": {
         "valid": false
+      }
+    },
+    {
+      "id": "stored_zwsp_only",
+      "evidence": {
+        "kind": "conversation_ref",
+        "quote": "​"
+      },
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "id": "stored_bom_only",
+      "evidence": {
+        "kind": "conversation_ref",
+        "quote": "﻿"
+      },
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "id": "stored_bel_only",
+      "evidence": {
+        "kind": "conversation_ref",
+        "quote": "\u0007"
+      },
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "id": "stored_rlo_only",
+      "evidence": {
+        "kind": "conversation_ref",
+        "quote": "‮"
+      },
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "id": "stored_embedded_controls_cleaned",
+      "evidence": {
+        "kind": "conversation_ref",
+        "quote": "월‮ 5만원\n이하\t유지"
+      },
+      "expected": {
+        "valid": true,
+        "chip": {
+          "label": "대화",
+          "primary": "“월 5만원이하유지”",
+          "secondary": null
+        }
       }
     }
   ],
