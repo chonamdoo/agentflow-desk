@@ -606,7 +606,7 @@ final class DecisionCardTests: XCTestCase {
     func testConversationRefStoredRulesAndChipFixture() throws {
         let fixture = try conversationRefFixture("03-stored-evidence-chips.json")
         let cases = try XCTUnwrap(fixture["cases"]?.arrayValue)
-        XCTAssertFalse(cases.isEmpty)
+        XCTAssertEqual(cases.count, 24)
         for entry in cases {
             let obj = try XCTUnwrap(entry.objectValue)
             let id = obj["id"]?.stringValue ?? "?"
@@ -639,7 +639,7 @@ final class DecisionCardTests: XCTestCase {
         XCTAssertEqual(labels.count, 4)
         XCTAssertTrue(DecisionCardCopy.allStaticLabels.contains(DecisionCardCopy.quoteNotFoundCodeNote))
         let cases = try XCTUnwrap(fixture["unverifiedCases"]?.arrayValue)
-        XCTAssertFalse(cases.isEmpty)
+        XCTAssertEqual(cases.count, 4)
         for entry in cases {
             let obj = try XCTUnwrap(entry.objectValue)
             let id = obj["id"]?.stringValue ?? "?"
