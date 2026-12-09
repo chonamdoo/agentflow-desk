@@ -2123,6 +2123,7 @@ describe("conversation_ref evidence chips (dc4-web)", () => {
       expect(container.querySelector("li")?.textContent, code).toBe(`주장${suffix}`);
       unmount();
     }
+    expect(fixture.unverifiedCases).toHaveLength(4);
     for (const tc of fixture.unverifiedCases) {
       const { container, unmount } = render(
         <DecisionUnverifiedSection
