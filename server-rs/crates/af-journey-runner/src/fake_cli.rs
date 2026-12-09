@@ -14,6 +14,7 @@ use url::Host;
 use crate::sandbox::validate_loopback_url;
 
 pub const SUPPORTED_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
+const DANGEROUS_FLAG_PREFIX: &str = "--dangerously-";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,6 +80,8 @@ pub struct InvocationRecord {
     pub prompt_text: String,
     pub resume_token: Option<String>,
     pub sandbox_flags: Vec<String>,
+    #[serde(default)]
+    pub bypass_flags: Vec<String>,
     pub readable_dirs: Vec<String>,
     pub mcp_targets: Vec<String>,
     pub cwd: Option<String>,
@@ -141,9 +144,124 @@ fn fvals(args: &[String], flag: &str) -> Vec<String> {
     it.map(|w| w[1].clone()).collect()
 }
 
+const CLAUDE_VALUE_FLAGS: &[&str] = &[
+    "-p",
+    "--output-format",
+    "--input-format",
+    "--settings",
+    "--setting-sources",
+    "--append-system-prompt",
+    "--system-prompt",
+    "--resume",
+    "--model",
+    "--effort",
+    "--tools",
+    "--permission-mode",
+    "--allowedTools",
+    "--disallowedTools",
+    "--permission-prompt-tool",
+    "--add-dir",
+    "--mcp-config",
+    "--max-turns",
+];
+
+const CODEX_VALUE_FLAGS: &[&str] = &[
+    "-c",
+    "--config",
+    "-m",
+    "--model",
+    "-i",
+    "--image",
+    "--sandbox",
+    "-s",
+    "--enable",
+    "--disable",
+    "--add-dir",
+    "-a",
+    "--ask-for-approval",
+    "-C",
+    "--cd",
+    "-p",
+    "--profile",
+    "-o",
+    "--output-last-message",
+    "--output-schema",
+];
+
+fn collect_dangerous_flags(args: &[String], value_flags: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if value_flags.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with(DANGEROUS_FLAG_PREFIX) {
+            out.push(args[i].clone());
+        }
+        i += 1;
+    }
+    out
+}
+
+fn is_claude_turn_invocation(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "-p" || arg == "--print" || arg.starts_with("--print=") {
+            return true;
+        }
+        if CLAUDE_VALUE_FLAGS.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_codex_turn_invocation(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if CODEX_VALUE_FLAGS.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return arg == "exec";
+    }
+    false
+}
+
 pub fn read_invocations_jsonl(path: &Path) -> Result<Vec<InvocationRecord>, String> {
     if !path.is_file() {
         return Ok(Vec::new());
+    }
+    read_invocations_strict(path)
+}
+
+pub fn read_invocations_strict(path: &Path) -> Result<Vec<InvocationRecord>, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("invocations file '{}' unreadable: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "invocations path '{}' is not a regular file",
+            path.display()
+        ));
     }
     let raw = fs::read_to_string(path).map_err(s)?;
     raw.lines()
@@ -598,10 +716,19 @@ fn emit(codex: bool, seq: u64, act: FakeAction, reply: &str) -> Result<i32, Stri
 }
 
 fn run_claude(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
+    if !is_claude_turn_invocation(args) {
+        if args.iter().any(|a| a == "--version" || a == "-v") {
+            println!("1.0.0-fake (Claude Code)");
+        } else if args.first().map(String::as_str) == Some("auth") {
+            println!("{}", json!({"loggedIn": true}));
+        }
+        return Ok(0);
+    }
     let mut flags = Vec::new();
     for f in ["--tools", "--permission-mode", "--allowedTools"] {
         flags.extend(fvals(args, f).into_iter().map(|v| format!("{f}={v}")));
     }
+    let bypass_flags = collect_dangerous_flags(args, CLAUDE_VALUE_FLAGS);
     let mcp_targets = fvals(args, "--mcp-config");
     let mcp_endpoints = extract_claude_mcp_endpoints(&mcp_targets);
     let rec = InvocationRecord {
@@ -613,6 +740,7 @@ fn run_claude(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
         prompt_text: fval(args, "-p").unwrap_or_default(),
         resume_token: fval(args, "--resume"),
         sandbox_flags: flags,
+        bypass_flags,
         readable_dirs: fvals(args, "--add-dir"),
         mcp_targets,
         cwd: record_cwd(&ctx.cfg.sandbox_root),
@@ -693,6 +821,14 @@ fn run_codex(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
     if args.first().map(String::as_str) == Some("app-server") {
         return run_codex_app_server();
     }
+    if !is_codex_turn_invocation(args) {
+        if args.iter().any(|a| a == "--version" || a == "-V") {
+            println!("codex-cli 1.0.0-fake");
+        } else if args.first().map(String::as_str) == Some("login") {
+            println!("Logged in");
+        }
+        return Ok(0);
+    }
     let cv = fvals(args, "-c");
     let effort = cv
         .iter()
@@ -707,6 +843,7 @@ fn run_codex(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
     for f in ["-i", "--sandbox", "--enable"] {
         flags.extend(fvals(args, f).into_iter().map(|v| format!("{f}={v}")));
     }
+    let bypass_flags = collect_dangerous_flags(args, CODEX_VALUE_FLAGS);
     let prompt = args.last().cloned().unwrap_or_default();
     let rec = InvocationRecord {
         provider: "codex".into(),
@@ -717,6 +854,7 @@ fn run_codex(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
         prompt_text: prompt,
         resume_token: fval(args, "resume"),
         sandbox_flags: flags,
+        bypass_flags,
         readable_dirs: fvals(args, "--add-dir"),
         mcp_targets: mcp,
         cwd: record_cwd(&ctx.cfg.sandbox_root),
@@ -735,7 +873,14 @@ fn rpc(out: &mut Stdout, id: &Value, key: &str, val: Value) -> Result<(), String
 }
 
 fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
+    if args.first().map(String::as_str) != Some("acp") {
+        if args.iter().any(|a| a == "--version" || a == "-V") {
+            println!("agy 1.0.0-fake");
+        }
+        return Ok(0);
+    }
     let flags: Vec<String> = args.iter().filter(|a| *a == "--sandbox").cloned().collect();
+    let bypass_flags = collect_dangerous_flags(args, &["--add-dir"]);
     let dirs = fvals(args, "--add-dir");
     let (mut model, mut effort, mut resume, mut mcp) = (None, None, None, Vec::new());
     let mut mcp_endpoints = BTreeMap::new();
@@ -837,6 +982,7 @@ fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
                     prompt_text: prompt,
                     resume_token: resume.clone(),
                     sandbox_flags: turn_flags,
+                    bypass_flags: bypass_flags.clone(),
                     readable_dirs: dirs.clone(),
                     mcp_targets: mcp.clone(),
                     cwd: record_cwd(&ctx.cfg.sandbox_root),
@@ -1782,5 +1928,225 @@ mod tests {
             endpoints.get("forbidden"),
             Some(&("http://127.0.0.1:4102/mcp".into(), None))
         );
+    }
+
+    #[test]
+    fn fake_cli_records_claude_and_codex_full_bypass_flags() {
+        const CLAUDE_BYPASS: &str = "--dangerously-skip-permissions";
+        const CODEX_BYPASS: &str = "--dangerously-bypass-approvals-and-sandbox";
+
+        let root = temp_root("bypass-flags");
+        let state_dir = root.join("fake");
+        fs::create_dir_all(&state_dir).expect("state_dir");
+        let cfg = FakeCliStateConfig {
+            sandbox_root: root.display().to_string(),
+            providers: BTreeMap::from([
+                ("claude".into(), FakeProviderSpec::default()),
+                ("codex".into(), FakeProviderSpec::default()),
+                ("agy".into(), FakeProviderSpec::default()),
+            ]),
+            audit_env: false,
+        };
+        fs::write(
+            state_dir.join("state.json"),
+            serde_json::to_vec(&cfg).expect("state json"),
+        )
+        .expect("write state");
+        fs::write(state_dir.join("invocations.jsonl"), "").expect("init jsonl");
+        let sd = state_dir.display().to_string();
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        for probe in [
+            vec![
+                "--provider",
+                "claude",
+                "--state-dir",
+                &sd,
+                "--",
+                "--version",
+            ],
+            vec![
+                "--provider",
+                "claude",
+                "--state-dir",
+                &sd,
+                "--",
+                "auth",
+                "status",
+            ],
+            vec!["--provider", "codex", "--state-dir", &sd, "--", "--version"],
+            vec![
+                "--provider",
+                "codex",
+                "--state-dir",
+                &sd,
+                "--",
+                "login",
+                "status",
+            ],
+            vec!["--provider", "agy", "--state-dir", &sd, "--", "--version"],
+        ] {
+            assert_eq!(run_fake_cli_main(&to_vec(&probe)), 0, "{probe:?}");
+        }
+        assert!(
+            read_invocations_strict(&state_dir.join("invocations.jsonl"))
+                .expect("strict read")
+                .is_empty()
+        );
+
+        let eq_setting = format!("--settings={CLAUDE_BYPASS}");
+        assert_eq!(
+            run_fake_cli_main(&to_vec(&[
+                "--provider",
+                "claude",
+                "--state-dir",
+                &sd,
+                "--",
+                "-p",
+                CLAUDE_BYPASS,
+                "--output-format",
+                "stream-json",
+                "--settings",
+                CLAUDE_BYPASS,
+                "--setting-sources",
+                CLAUDE_BYPASS,
+                "--disallowedTools",
+                CLAUDE_BYPASS,
+                &eq_setting,
+                "--permission-mode",
+                "dontAsk",
+                "--",
+                CLAUDE_BYPASS,
+            ])),
+            0
+        );
+        assert_eq!(
+            run_fake_cli_main(&to_vec(&[
+                "--provider",
+                "claude",
+                "--state-dir",
+                &sd,
+                "--",
+                "-p",
+                "bypass claude",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--strict-mcp-config",
+                "--settings",
+                "{}",
+                "--model",
+                "claude-sonnet-4-6",
+                CLAUDE_BYPASS,
+            ])),
+            0
+        );
+        let eq_disable = format!("--disable={CODEX_BYPASS}");
+        assert_eq!(
+            run_fake_cli_main(&to_vec(&[
+                "--provider",
+                "codex",
+                "--state-dir",
+                &sd,
+                "--",
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "--disable",
+                CODEX_BYPASS,
+                &eq_disable,
+                "--",
+                CODEX_BYPASS,
+            ])),
+            0
+        );
+        assert_eq!(
+            run_fake_cli_main(&to_vec(&[
+                "--provider",
+                "codex",
+                "--state-dir",
+                &sd,
+                "--",
+                "exec",
+                "resume",
+                CODEX_BYPASS,
+                "th-1",
+                "prompt",
+            ])),
+            0
+        );
+        assert_eq!(
+            run_fake_cli_main(&to_vec(&[
+                "--provider",
+                "codex",
+                "--state-dir",
+                &sd,
+                "--",
+                "exec",
+                "--json",
+                CODEX_BYPASS,
+            ])),
+            0
+        );
+        assert_eq!(
+            run_fake_cli_main(&to_vec(&[
+                "--provider",
+                "codex",
+                "--state-dir",
+                &sd,
+                "--",
+                "--search",
+                "exec",
+                "resume",
+                "th-2",
+                "--json",
+                "--skip-git-repo-check",
+                "--disable",
+                "browser_use",
+                "-m",
+                "gpt-5.4",
+                CODEX_BYPASS,
+                "--",
+                "bot prompt",
+            ])),
+            0
+        );
+
+        let recs = read_invocations_strict(&state_dir.join("invocations.jsonl")).expect("read");
+        assert_eq!(recs.len(), 6);
+
+        assert_eq!(recs[0].provider, "claude");
+        assert!(recs[0].bypass_flags.is_empty());
+        assert!(!recs[0].sandbox_flags.iter().any(|f| f == CLAUDE_BYPASS));
+
+        assert_eq!(recs[1].provider, "claude");
+        assert_eq!(recs[1].bypass_flags, vec![CLAUDE_BYPASS]);
+        assert!(!recs[1].sandbox_flags.iter().any(|f| f == CLAUDE_BYPASS));
+
+        assert_eq!(recs[2].provider, "codex");
+        assert!(recs[2].bypass_flags.is_empty());
+        assert!(!recs[2].sandbox_flags.iter().any(|f| f == CODEX_BYPASS));
+
+        assert_eq!(recs[3].provider, "codex");
+        assert_eq!(recs[3].bypass_flags, vec![CODEX_BYPASS]);
+        assert!(!recs[3].sandbox_flags.iter().any(|f| f == CODEX_BYPASS));
+
+        assert_eq!(recs[4].provider, "codex");
+        assert_eq!(recs[4].bypass_flags, vec![CODEX_BYPASS]);
+        assert!(!recs[4].sandbox_flags.iter().any(|f| f == CODEX_BYPASS));
+
+        assert_eq!(recs[5].provider, "codex");
+        assert_eq!(recs[5].bypass_flags, vec![CODEX_BYPASS]);
+        assert!(!recs[5].sandbox_flags.iter().any(|f| f == CODEX_BYPASS));
+
+        assert!(read_invocations_strict(&state_dir.join("missing.jsonl")).is_err());
+        let dir_path = state_dir.join("dir-not-file");
+        fs::create_dir_all(&dir_path).expect("dir");
+        assert!(read_invocations_strict(&dir_path).is_err());
+        let sym_path = state_dir.join("sym.jsonl");
+        symlink(state_dir.join("invocations.jsonl"), &sym_path).expect("sym");
+        assert!(read_invocations_strict(&sym_path).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

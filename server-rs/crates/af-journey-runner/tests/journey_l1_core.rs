@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use af_journey_runner::local_sites::LocalSitesHarness;
-use af_journey_runner::runner::run_journey_t0;
+use af_journey_runner::runner::{JourneyError, run_journey_t0, run_journey_t0_classified};
 use af_journey_runner::sandbox::{
     RunnerPaths, loopback_http, loopback_http_with_cookie, validate_loopback_url,
 };
@@ -317,4 +317,473 @@ async fn runner_cli_anchors_fixtures_and_schema_from_unrelated_cwd() {
         .expect("w");
     assert!(st.success());
     let _ = fs::remove_dir_all(&unrelated);
+}
+
+#[tokio::test]
+async fn expect_fail_cli_distinguishes_assertion_failure_pass_and_harness_errors() {
+    let p = ensure_paths();
+    let dir = std::env::temp_dir().join(format!("af-expect-fail-cli-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let run_ef = |file: &Path, srv: &Path| {
+        Command::new(&p.runner_bin)
+            .args(["run", "--tier", "fake", "--expect-fail", "--only"])
+            .arg(file)
+            .arg("--server-bin")
+            .arg(srv)
+            .arg("--migrations-dir")
+            .arg(&p.migrations_dir)
+            .output()
+            .expect("spawn runner")
+    };
+
+    let red_path = dir.join("still-red.journey.json");
+    fs::write(
+        &red_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "EF-red",
+            "title": "expected assertion failure",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [{
+                "id": "s1-red",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "expect 403 on health to fail assertion",
+                "api": { "method": "GET", "path": "/api/health", "expectStatus": 403 }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write red");
+    let red_out = run_ef(&red_path, &p.server_bin);
+    let red_stdout = String::from_utf8_lossy(&red_out.stdout);
+    assert_eq!(
+        red_out.status.code(),
+        Some(0),
+        "stdout={red_stdout} stderr={}",
+        String::from_utf8_lossy(&red_out.stderr)
+    );
+    assert!(red_stdout.contains("still red (expected)"), "{red_stdout}");
+    assert!(red_stdout.contains("status 200 != 403"), "{red_stdout}");
+
+    let pass_path = dir.join("now-green.journey.json");
+    fs::write(
+        &pass_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "EF-pass",
+            "title": "unexpected pass",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [{
+                "id": "s1-pass",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "health returns 200",
+                "api": { "method": "GET", "path": "/api/health", "expectStatus": 200 }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write pass");
+    let pass_out = run_ef(&pass_path, &p.server_bin);
+    let pass_stderr = String::from_utf8_lossy(&pass_out.stderr);
+    assert_eq!(pass_out.status.code(), Some(1), "stderr={pass_stderr}");
+    assert!(
+        pass_stderr.contains("tests/journeys/regression/"),
+        "{pass_stderr}"
+    );
+    assert!(
+        pass_stderr.contains(&pass_path.display().to_string()),
+        "{pass_stderr}"
+    );
+
+    let prereq_fail_path = dir.join("prereq-404.journey.json");
+    fs::write(
+        &prereq_fail_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "EF-prereq-404",
+            "title": "prerequisite step failure must exit 2 not 0",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [
+                {
+                    "id": "s1-setup-404",
+                    "tier": "T0",
+                    "actor": "clientA",
+                    "intent": "broken setup path returns 404",
+                    "api": { "method": "GET", "path": "/api/nonexistent-setup-endpoint", "expectStatus": 200 }
+                },
+                {
+                    "id": "s2-final-promise",
+                    "tier": "T0",
+                    "actor": "clientA",
+                    "intent": "final promise step never reached",
+                    "api": { "method": "GET", "path": "/api/health", "expectStatus": 403 }
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .expect("write prereq fail");
+    let prereq_out = run_ef(&prereq_fail_path, &p.server_bin);
+    let prereq_stderr = String::from_utf8_lossy(&prereq_out.stderr);
+    assert_eq!(prereq_out.status.code(), Some(2), "stderr={prereq_stderr}");
+    assert!(
+        prereq_stderr.contains("prerequisite step 's1-setup-404'"),
+        "{prereq_stderr}"
+    );
+
+    let unresolved_var_path = dir.join("unresolved-var.journey.json");
+    fs::write(
+        &unresolved_var_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "EF-unresolved-var",
+            "title": "unresolved variable must exit 2 not 0",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [{
+                "id": "s1-unresolved",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "call path with missing var",
+                "api": { "method": "GET", "path": "/api/automations/$VAR_MISSING_ID/run", "expectStatus": 403 }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write unresolved var");
+    let unres_out = run_ef(&unresolved_var_path, &p.server_bin);
+    assert_eq!(
+        unres_out.status.code(),
+        Some(2),
+        "stderr={}",
+        String::from_utf8_lossy(&unres_out.stderr)
+    );
+
+    let bad_schema_path = dir.join("bad-schema.journey.json");
+    fs::write(&bad_schema_path, r#"{"schemaVersion": 99}"#).expect("write bad schema");
+    let schema_out = run_ef(&bad_schema_path, &p.server_bin);
+    assert_eq!(schema_out.status.code(), Some(2));
+
+    let missing_srv = dir.join("nonexistent-af-desk-server");
+    let srv_out = run_ef(&red_path, &missing_srv);
+    assert_eq!(srv_out.status.code(), Some(2));
+
+    let no_match_out = Command::new(&p.runner_bin)
+        .args([
+            "run",
+            "--tier",
+            "fake",
+            "--expect-fail",
+            "--only",
+            "NO_SUCH_JOURNEY_ID",
+        ])
+        .arg("--dir")
+        .arg(&dir)
+        .arg("--server-bin")
+        .arg(&p.server_bin)
+        .arg("--migrations-dir")
+        .arg(&p.migrations_dir)
+        .output()
+        .expect("spawn no match");
+    assert_eq!(no_match_out.status.code(), Some(2));
+
+    let bad_db_path = dir.join("bad-db.journey.json");
+    fs::write(
+        &bad_db_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "EF-bad-db",
+            "title": "harness db error must not count as expected red",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [{
+                "id": "s1-bad-db",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "query nonexistent table",
+                "api": { "method": "GET", "path": "/api/health", "expectStatus": 200 },
+                "dbAssert": [{ "table": "no_such_table_xyz", "minRows": 1 }]
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write bad db");
+    let db_out = run_ef(&bad_db_path, &p.server_bin);
+    assert_eq!(db_out.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn run_journey_t0_classified_maps_server_start_failure_and_zero_t0_steps_to_harness() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut paths = ensure_paths();
+    let dir = std::env::temp_dir().join(format!("af-harness-map-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let t1_only = parse_and_validate_journey(
+        &json!({
+            "schemaVersion": 1,
+            "id": "H-zero-t0",
+            "title": "zero executable T0 steps",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "steps": [{
+                "id": "t1-step",
+                "tier": "T1",
+                "actor": "clientA",
+                "intent": "live-only step"
+            }]
+        })
+        .to_string(),
+    )
+    .expect("t1 spec");
+    let zero_err = run_journey_t0_classified(&t1_only, &paths)
+        .await
+        .expect_err("zero t0 steps must fail");
+    assert!(
+        matches!(zero_err, JourneyError::Harness(ref m) if m.contains("0 executable")),
+        "{zero_err:?}"
+    );
+
+    let broken_srv = dir.join("broken-server");
+    fs::write(&broken_srv, "#!/bin/sh\necho 'boom' >&2\nexit 1\n").expect("write broken");
+    fs::set_permissions(&broken_srv, fs::Permissions::from_mode(0o755)).expect("chmod");
+    paths.server_bin = broken_srv;
+
+    let spec = parse_and_validate_journey(
+        &json!({
+            "schemaVersion": 1,
+            "id": "H-srv-fail",
+            "title": "server startup failure",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "steps": [{
+                "id": "s1",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "health",
+                "api": { "method": "GET", "path": "/api/health", "expectStatus": 200 }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("spec");
+    let srv_err = run_journey_t0_classified(&spec, &paths)
+        .await
+        .expect_err("broken server must fail");
+    assert!(
+        matches!(srv_err, JourneyError::Harness(ref m) if m.contains("server start failed")),
+        "{srv_err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn no_invocations_assert_checks_all_and_per_provider_end_to_end() {
+    let paths = ensure_paths();
+    let mut doc = json!({
+        "schemaVersion": 1,
+        "id": "T-no-invocations",
+        "title": "noInvocations all and per provider",
+        "category": "regression",
+        "ciBucket": "ci1",
+        "tiers": ["T0_fake"],
+        "maxLiveTurns": 0,
+        "fixtures": {
+            "fakeProviders": {
+                "claude": { "mode": "ok" },
+                "codex": { "mode": "ok" },
+                "agy": { "mode": "ok" }
+            }
+        },
+        "steps": [
+            {
+                "id": "s1-probe-does-not-count",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "setup probe calls version/auth/login without counting as provider execution",
+                "api": { "method": "GET", "path": "/api/setup/status?refresh=1", "expectStatus": 200 },
+                "fakeAssert": { "noInvocations": {} }
+            },
+            {
+                "id": "s2-claude-only",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "invoke claude and assert codex not invoked",
+                "api": {
+                    "method": "POST",
+                    "path": "/api/sessions",
+                    "expectStatus": 201,
+                    "waitTerminal": "session",
+                    "body": { "provider": "claude", "text": "hello", "cwd": "$REPO_MAIN" }
+                },
+                "fakeAssert": {
+                    "recording": {
+                        "provider": "claude",
+                        "bypassPresent": false
+                    },
+                    "noInvocations": { "provider": "codex" }
+                }
+            }
+        ]
+    });
+    let ok_spec = parse_and_validate_journey(&doc.to_string()).expect("ok spec");
+    let rep = run_journey_t0_classified(&ok_spec, &paths)
+        .await
+        .expect("ok run");
+    assert_eq!(rep.invocations, 1);
+
+    let mut fail_claude = doc.clone();
+    fail_claude["steps"]
+        .as_array_mut()
+        .expect("steps")
+        .push(json!({
+            "id": "s3-assert-no-claude",
+            "tier": "T0",
+            "actor": "clientA",
+            "intent": "must fail because claude was invoked",
+            "fakeAssert": { "noInvocations": { "provider": "claude" } }
+        }));
+    let fc_spec = parse_and_validate_journey(&fail_claude.to_string()).expect("fc spec");
+    let fc_err = run_journey_t0_classified(&fc_spec, &paths)
+        .await
+        .expect_err("claude invoked");
+    assert!(
+        matches!(
+            fc_err,
+            JourneyError::Assertion {
+                is_last_step: true,
+                ref message,
+                ..
+            } if message.contains("provider 'claude'")
+        ),
+        "{fc_err:?}"
+    );
+
+    doc["steps"].as_array_mut().expect("steps").push(json!({
+        "id": "s3-assert-no-any",
+        "tier": "T0",
+        "actor": "clientA",
+        "intent": "must fail because a provider was invoked",
+        "fakeAssert": { "noInvocations": {} }
+    }));
+    let fa_spec = parse_and_validate_journey(&doc.to_string()).expect("fa spec");
+    let fa_err = run_journey_t0_classified(&fa_spec, &paths)
+        .await
+        .expect_err("any invoked");
+    assert!(
+        matches!(
+            fa_err,
+            JourneyError::Assertion {
+                is_last_step: true,
+                ref message,
+                ..
+            } if message.contains("expected 0 provider invocations")
+        ),
+        "{fa_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn mobile_actor_provisions_cds_token_and_enforces_scope_end_to_end() {
+    let paths = ensure_paths();
+    let doc = json!({
+        "schemaVersion": 1,
+        "id": "T-mobile-actor",
+        "title": "mobile:standard and mobile:readonly actor scopes",
+        "category": "regression",
+        "ciBucket": "ci1",
+        "tiers": ["T0_fake"],
+        "maxLiveTurns": 0,
+        "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+        "steps": [
+            {
+                "id": "m1-standard-allowed",
+                "tier": "T0",
+                "actor": "mobile:standard",
+                "intent": "mobile:standard authenticates on allowed endpoint",
+                "api": { "method": "GET", "path": "/api/bots", "expectStatus": 200 }
+            },
+            {
+                "id": "m2-standard-denied-secrets",
+                "tier": "T0",
+                "actor": "mobile:standard",
+                "intent": "mobile:standard is denied /api/secrets by is_cds_denied_path",
+                "api": {
+                    "method": "GET",
+                    "path": "/api/secrets",
+                    "expectStatus": 403,
+                    "expectJson": { "/error/code": "forbidden" }
+                }
+            },
+            {
+                "id": "m3-owner-allowed-secrets",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "owner actor can read /api/secrets",
+                "api": { "method": "GET", "path": "/api/secrets", "expectStatus": 200 }
+            },
+            {
+                "id": "m4-readonly-denied-mutation",
+                "tier": "T0",
+                "actor": "mobile:readonly",
+                "intent": "mobile:readonly cannot mutate /api/bots",
+                "api": {
+                    "method": "POST",
+                    "path": "/api/bots",
+                    "expectStatus": 403,
+                    "body": { "botId": "ro-bot", "slug": "ro-bot", "displayName": "RO" },
+                    "expectJson": { "/error/code": "forbidden" }
+                }
+            },
+            {
+                "id": "m5-reprovision-after-restart",
+                "tier": "T0",
+                "actor": "mobile:standard",
+                "intent": "re-provisions mobile token after server restart",
+                "serverControl": { "action": "restart" },
+                "api": {
+                    "method": "GET",
+                    "path": "/api/secrets",
+                    "expectStatus": 403,
+                    "expectJson": { "/error/code": "forbidden" }
+                }
+            }
+        ]
+    });
+    let spec = parse_and_validate_journey(&doc.to_string()).expect("mobile spec");
+    let rep = run_journey_t0_classified(&spec, &paths)
+        .await
+        .expect("mobile actor journey");
+    assert_eq!(rep.steps_executed, 5);
 }

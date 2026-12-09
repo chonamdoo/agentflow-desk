@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -18,11 +19,143 @@ use crate::sandbox::{OutOfProcessSandbox, RunnerPaths, SANDBOX_TOKEN, SandboxLau
 use crate::schema::LocalSiteKind::{self, LocalFakeBlog, LocalFakeEditor, LocalResearchFixtures};
 use crate::schema::{
     AfRecordingAssert, FakeControl, FakeProviderSpec, FileAssert, GhRecordingAssert, JourneySpec,
-    JourneyTier, RecordingAssert, SUPPORTED_PROVIDERS, SiteAssert, StepTier,
+    JourneyTier, NoInvocationsAssert, RecordingAssert, SUPPORTED_PROVIDERS, SiteAssert, StepTier,
+    actor_mobile_scope,
 };
-use crate::ws_db::{WsClientPool, check_db_assert};
+use crate::ws_db::{CheckError, WsClientPool, check_db_assert_classified};
 
 const ALL_SITES: [LocalSiteKind; 3] = [LocalFakeBlog, LocalFakeEditor, LocalResearchFixtures];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JourneyError {
+    Assertion {
+        step_id: String,
+        is_last_step: bool,
+        message: String,
+    },
+    Harness(String),
+}
+
+impl JourneyError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Assertion { message, .. } | Self::Harness(message) => message,
+        }
+    }
+}
+
+impl fmt::Display for JourneyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Assertion { message, .. } | Self::Harness(message) => f.write_str(message),
+        }
+    }
+}
+
+fn map_check(step_id: &str, is_last_step: bool, err: CheckError) -> JourneyError {
+    match err {
+        CheckError::Assertion(message) => JourneyError::Assertion {
+            step_id: step_id.to_string(),
+            is_last_step,
+            message,
+        },
+        CheckError::Harness(message) => JourneyError::Harness(message),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpectFailOutcome {
+    StillRed {
+        journey_id: String,
+        path: PathBuf,
+        reason: String,
+    },
+    UnexpectedPass {
+        journey_id: String,
+        path: PathBuf,
+    },
+    HarnessError {
+        journey_id: String,
+        path: PathBuf,
+        error: String,
+    },
+}
+
+impl ExpectFailOutcome {
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::StillRed { .. } => 0,
+            Self::UnexpectedPass { .. } => 1,
+            Self::HarnessError { .. } => 2,
+        }
+    }
+
+    pub fn format_message(&self) -> String {
+        match self {
+            Self::StillRed {
+                journey_id,
+                path,
+                reason,
+            } => format!(
+                "{reason}\nstill red (expected): {journey_id} ({})",
+                path.display()
+            ),
+            Self::UnexpectedPass { journey_id, path } => format!(
+                "unexpected pass: {journey_id} ({}) passed under --expect-fail; move {} to tests/journeys/regression/",
+                path.display(),
+                path.display()
+            ),
+            Self::HarnessError {
+                journey_id,
+                path,
+                error,
+            } => format!("harness error: {journey_id} ({}): {error}", path.display()),
+        }
+    }
+}
+
+pub fn evaluate_expect_fail(
+    journey_id: &str,
+    path: &Path,
+    result: Result<JourneyRunReport, JourneyError>,
+) -> ExpectFailOutcome {
+    match result {
+        Err(JourneyError::Assertion {
+            is_last_step: true,
+            message,
+            ..
+        }) => ExpectFailOutcome::StillRed {
+            journey_id: journey_id.to_string(),
+            path: path.to_path_buf(),
+            reason: message,
+        },
+        Err(JourneyError::Assertion {
+            step_id,
+            is_last_step: false,
+            message,
+        }) => ExpectFailOutcome::HarnessError {
+            journey_id: journey_id.to_string(),
+            path: path.to_path_buf(),
+            error: format!(
+                "prerequisite step '{step_id}' failed before final assertion: {message}"
+            ),
+        },
+        Ok(report) if report.steps_executed == 0 => ExpectFailOutcome::HarnessError {
+            journey_id: journey_id.to_string(),
+            path: path.to_path_buf(),
+            error: "journey executed 0 steps".to_string(),
+        },
+        Ok(_) => ExpectFailOutcome::UnexpectedPass {
+            journey_id: journey_id.to_string(),
+            path: path.to_path_buf(),
+        },
+        Err(JourneyError::Harness(error)) => ExpectFailOutcome::HarnessError {
+            journey_id: journey_id.to_string(),
+            path: path.to_path_buf(),
+            error,
+        },
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +163,31 @@ pub struct JourneyRunReport {
     pub id: String,
     pub steps_executed: usize,
     pub invocations: usize,
+}
+
+fn find_unresolved_var(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(pos) = rest.find("$VAR_") {
+        let after = &rest[pos + 5..];
+        let len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        if len > 0 {
+            return Some(rest[pos..pos + 5 + len].to_string());
+        }
+        rest = &rest[pos + 5..];
+    }
+    None
+}
+
+fn find_unresolved_var_in_val(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => find_unresolved_var(s),
+        Value::Array(arr) => arr.iter().find_map(find_unresolved_var_in_val),
+        Value::Object(map) => map.values().find_map(find_unresolved_var_in_val),
+        _ => None,
+    }
 }
 
 fn subst_str(raw: &str, vars: &BTreeMap<String, String>) -> String {
@@ -40,6 +198,20 @@ fn subst_str(raw: &str, vars: &BTreeMap<String, String>) -> String {
         out = out.replace(&format!("${k}"), &vars[k]);
     }
     out
+}
+
+fn subst_str_checked(
+    step_id: &str,
+    raw: &str,
+    vars: &BTreeMap<String, String>,
+) -> Result<String, CheckError> {
+    let out = subst_str(raw, vars);
+    if let Some(var) = find_unresolved_var(&out) {
+        return Err(CheckError::Harness(format!(
+            "{step_id}: unresolved variable '{var}'"
+        )));
+    }
+    Ok(out)
 }
 
 fn subst_val(
@@ -69,24 +241,51 @@ fn subst_val(
     }
 }
 
+fn subst_val_checked(
+    step_id: &str,
+    val: &Value,
+    vars: &BTreeMap<String, String>,
+    jvars: &BTreeMap<String, Value>,
+) -> Result<Value, CheckError> {
+    let out = subst_val(val, vars, jvars);
+    if let Some(var) = find_unresolved_var_in_val(&out) {
+        return Err(CheckError::Harness(format!(
+            "{step_id}: unresolved variable '{var}'"
+        )));
+    }
+    Ok(out)
+}
+
 fn check_recording(
     step: &str,
     recs: &[InvocationRecord],
     e: &RecordingAssert,
     vars: &BTreeMap<String, String>,
-) -> Result<(), String> {
+) -> Result<(), CheckError> {
     let r = match e.invocation_order {
         Some(o) => recs
             .iter()
             .find(|r| r.seq == o)
-            .ok_or_else(|| format!("{step}: seq {o}"))?,
+            .ok_or_else(|| CheckError::Assertion(format!("{step}: seq {o}")))?,
         None => recs
             .last()
-            .ok_or_else(|| format!("{step}: no invocations"))?,
+            .ok_or_else(|| CheckError::Assertion(format!("{step}: no invocations")))?,
     };
-    let resolved_provider = e.provider.as_deref().map(|v| subst_str(v, vars));
-    let resolved_model = e.model.as_deref().map(|v| subst_str(v, vars));
-    let resolved_effort = e.effort.as_deref().map(|v| subst_str(v, vars));
+    let resolved_provider = e
+        .provider
+        .as_deref()
+        .map(|v| subst_str_checked(step, v, vars))
+        .transpose()?;
+    let resolved_model = e
+        .model
+        .as_deref()
+        .map(|v| subst_str_checked(step, v, vars))
+        .transpose()?;
+    let resolved_effort = e
+        .effort
+        .as_deref()
+        .map(|v| subst_str_checked(step, v, vars))
+        .transpose()?;
     for (k, w, g) in [
         (
             "provider",
@@ -97,7 +296,7 @@ fn check_recording(
         ("effort", resolved_effort.as_deref(), r.effort.as_deref()),
     ] {
         if w.is_some_and(|x| g != Some(x)) {
-            return Err(format!("{step}: {k} {w:?} != {g:?}"));
+            return Err(CheckError::Assertion(format!("{step}: {k} {w:?} != {g:?}")));
         }
     }
     let acct = r.account_env_key.as_deref().unwrap_or("");
@@ -105,66 +304,137 @@ fn check_recording(
         .as_deref()
         .is_some_and(|p| !acct.starts_with(p))
     {
-        return Err(format!("{step}: accountEnvKey '{acct}'"));
+        return Err(CheckError::Assertion(format!(
+            "{step}: accountEnvKey '{acct}'"
+        )));
     }
     let instr = r.instructions_text.as_deref().unwrap_or("");
-    let miss = |ns: &[String], h: &str, want: bool| {
-        ns.iter()
-            .map(|n| subst_str(n, vars))
-            .find(|s| h.contains(s) != want)
-    };
     for (lbl, hay, ns, want) in [
         ("instructions", instr, &e.instructions_contains, true),
         ("instructions", instr, &e.instructions_not_contains, false),
         ("prompt", &r.prompt_text, &e.prompt_contains, true),
         ("prompt", &r.prompt_text, &e.prompt_not_contains, false),
     ] {
-        if let Some(b) = miss(ns, hay, want) {
-            return Err(format!("{step}: {lbl} '{b}' (want={want})"));
+        for n in ns {
+            let needle = subst_str_checked(step, n, vars)?;
+            if hay.contains(&needle) != want {
+                return Err(CheckError::Assertion(format!(
+                    "{step}: {lbl} '{needle}' (want={want})"
+                )));
+            }
         }
     }
     if e.resume_token_present
         .is_some_and(|w| r.resume_token.is_some() != w)
     {
-        return Err(format!("{step}: resumeToken {:?}", r.resume_token));
+        return Err(CheckError::Assertion(format!(
+            "{step}: resumeToken {:?}",
+            r.resume_token
+        )));
     }
     let has_any = |hs: &[String], needle: &str| hs.iter().any(|x| x.contains(needle));
     for f in &e.sandbox_flags_contains {
-        let exp = subst_str(f, vars);
+        let exp = subst_str_checked(step, f, vars)?;
         if !has_any(&r.sandbox_flags, &exp) {
-            return Err(format!("{step}: missing flag '{exp}'"));
+            return Err(CheckError::Assertion(format!(
+                "{step}: missing flag '{exp}'"
+            )));
         }
     }
     for f in &e.sandbox_flags_not_contains {
-        let bad = subst_str(f, vars);
+        let bad = subst_str_checked(step, f, vars)?;
         if has_any(&r.sandbox_flags, &bad) {
-            return Err(format!("{step}: forbidden flag '{bad}'"));
+            return Err(CheckError::Assertion(format!(
+                "{step}: forbidden flag '{bad}'"
+            )));
         }
     }
-    let mut d_it = e.readable_dirs_contains.iter().map(|d| subst_str(d, vars));
-    if let Some(d) = d_it.find(|s| !has_any(&r.readable_dirs, s)) {
-        return Err(format!("{step}: missing dir '{d}'"));
+    if let Some(want) = e.bypass_present
+        && r.bypass_flags.is_empty() == want
+    {
+        return Err(CheckError::Assertion(format!(
+            "{step}: bypassFlags {:?} (want present={want})",
+            r.bypass_flags
+        )));
+    }
+    for f in &e.bypass_flags_contains {
+        let exp = subst_str_checked(step, f, vars)?;
+        if !has_any(&r.bypass_flags, &exp) {
+            return Err(CheckError::Assertion(format!(
+                "{step}: missing bypass flag '{exp}' in {:?}",
+                r.bypass_flags
+            )));
+        }
+    }
+    for f in &e.bypass_flags_not_contains {
+        let bad = subst_str_checked(step, f, vars)?;
+        if has_any(&r.bypass_flags, &bad) {
+            return Err(CheckError::Assertion(format!(
+                "{step}: forbidden bypass flag '{bad}' in {:?}",
+                r.bypass_flags
+            )));
+        }
+    }
+    for d in &e.readable_dirs_contains {
+        let exp = subst_str_checked(step, d, vars)?;
+        if !has_any(&r.readable_dirs, &exp) {
+            return Err(CheckError::Assertion(format!(
+                "{step}: missing dir '{exp}'"
+            )));
+        }
     }
     let cwd = r.cwd.as_deref().unwrap_or("");
     for needle in &e.cwd_contains {
-        let exp = subst_str(needle, vars);
+        let exp = subst_str_checked(step, needle, vars)?;
         if !cwd.contains(&exp) {
-            return Err(format!("{step}: cwd '{cwd}' missing '{exp}'"));
+            return Err(CheckError::Assertion(format!(
+                "{step}: cwd '{cwd}' missing '{exp}'"
+            )));
         }
     }
     for needle in &e.cwd_not_contains {
-        let bad = subst_str(needle, vars);
+        let bad = subst_str_checked(step, needle, vars)?;
         if cwd.contains(&bad) {
-            return Err(format!("{step}: cwd '{cwd}' contained forbidden '{bad}'"));
+            return Err(CheckError::Assertion(format!(
+                "{step}: cwd '{cwd}' contained forbidden '{bad}'"
+            )));
         }
     }
     for tool in &e.mcp_calls_contains {
-        let exp = subst_str(tool, vars);
+        let exp = subst_str_checked(step, tool, vars)?;
         if !r.mcp_calls.iter().any(|c| c == &exp) {
-            return Err(format!(
+            return Err(CheckError::Assertion(format!(
                 "{step}: missing mcp call '{exp}' in {:?}",
                 r.mcp_calls
-            ));
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_no_invocations(
+    step: &str,
+    recs: &[InvocationRecord],
+    e: &NoInvocationsAssert,
+) -> Result<(), String> {
+    match e.provider.as_deref() {
+        Some(prov) => {
+            let matched = recs.iter().filter(|r| r.provider == prov).count();
+            if matched > 0 {
+                return Err(format!(
+                    "{step}: expected 0 invocations for provider '{prov}', got {matched}"
+                ));
+            }
+        }
+        None => {
+            if !recs.is_empty() {
+                let providers: Vec<&str> = recs.iter().map(|r| r.provider.as_str()).collect();
+                return Err(format!(
+                    "{step}: expected 0 provider invocations, got {} ({})",
+                    recs.len(),
+                    providers.join(", ")
+                ));
+            }
         }
     }
     Ok(())
@@ -175,10 +445,12 @@ fn check_af_recording(
     recs: &[AfInvocationRecord],
     e: &AfRecordingAssert,
     vars: &BTreeMap<String, String>,
-) -> Result<(), String> {
+) -> Result<(), CheckError> {
     if let Some(absent) = &e.absent_command {
         if recs.iter().any(|rec| rec.command == *absent) {
-            return Err(format!("{step}: unexpected af command '{absent}'"));
+            return Err(CheckError::Assertion(format!(
+                "{step}: unexpected af command '{absent}'"
+            )));
         }
         if e.invocation_order.is_none()
             && e.command.is_none()
@@ -198,10 +470,10 @@ fn check_af_recording(
             .filter(|rec| e.command.as_deref().is_none_or(|c| rec.command == c))
             .count();
         if matched != expected_count {
-            return Err(format!(
+            return Err(CheckError::Assertion(format!(
                 "{step}: af count {matched} != {expected_count} (cmd={:?})",
                 e.command
-            ));
+            )));
         }
         if e.invocation_order.is_none()
             && e.composition.is_none()
@@ -217,10 +489,10 @@ fn check_af_recording(
         Some(o) => recs
             .iter()
             .find(|r| r.seq == o)
-            .ok_or_else(|| format!("{step}: af seq {o}"))?,
+            .ok_or_else(|| CheckError::Assertion(format!("{step}: af seq {o}")))?,
         None => recs
             .last()
-            .ok_or_else(|| format!("{step}: no af invocations"))?,
+            .ok_or_else(|| CheckError::Assertion(format!("{step}: no af invocations")))?,
     };
     for (k, w, g) in [
         ("command", e.command.as_deref(), Some(r.command.as_str())),
@@ -234,16 +506,21 @@ fn check_af_recording(
         ("effort", e.effort.as_deref(), r.effort.as_deref()),
     ] {
         if let Some(raw) = w {
-            let exp = subst_str(raw, vars);
+            let exp = subst_str_checked(step, raw, vars)?;
             if g != Some(exp.as_str()) {
-                return Err(format!("{step}: af {k} '{exp}' != {g:?}"));
+                return Err(CheckError::Assertion(format!(
+                    "{step}: af {k} '{exp}' != {g:?}"
+                )));
             }
         }
     }
     for needle in &e.argv_contains {
-        let exp = subst_str(needle, vars);
+        let exp = subst_str_checked(step, needle, vars)?;
         if !r.argv.iter().any(|a| a.contains(&exp)) {
-            return Err(format!("{step}: af argv missing '{exp}' in {:?}", r.argv));
+            return Err(CheckError::Assertion(format!(
+                "{step}: af argv missing '{exp}' in {:?}",
+                r.argv
+            )));
         }
     }
     Ok(())
@@ -254,10 +531,12 @@ fn check_gh_recording(
     recs: &[GhInvocationRecord],
     e: &GhRecordingAssert,
     vars: &BTreeMap<String, String>,
-) -> Result<(), String> {
+) -> Result<(), CheckError> {
     if let Some(absent) = &e.absent_command {
         if recs.iter().any(|rec| rec.command == *absent) {
-            return Err(format!("{step}: unexpected gh command '{absent}'"));
+            return Err(CheckError::Assertion(format!(
+                "{step}: unexpected gh command '{absent}'"
+            )));
         }
         if e.invocation_order.is_none()
             && e.command.is_none()
@@ -273,10 +552,10 @@ fn check_gh_recording(
             .filter(|rec| e.command.as_deref().is_none_or(|c| rec.command == c))
             .count();
         if matched != expected_count {
-            return Err(format!(
+            return Err(CheckError::Assertion(format!(
                 "{step}: gh count {matched} != {expected_count} (cmd={:?})",
                 e.command
-            ));
+            )));
         }
         if e.invocation_order.is_none() && e.argv_contains.is_empty() {
             return Ok(());
@@ -286,20 +565,26 @@ fn check_gh_recording(
         Some(o) => recs
             .iter()
             .find(|r| r.seq == o)
-            .ok_or_else(|| format!("{step}: gh seq {o}"))?,
+            .ok_or_else(|| CheckError::Assertion(format!("{step}: gh seq {o}")))?,
         None => recs
             .last()
-            .ok_or_else(|| format!("{step}: no gh invocations"))?,
+            .ok_or_else(|| CheckError::Assertion(format!("{step}: no gh invocations")))?,
     };
     if let Some(cmd) = e.command.as_deref()
         && r.command != cmd
     {
-        return Err(format!("{step}: gh command '{cmd}' != '{}'", r.command));
+        return Err(CheckError::Assertion(format!(
+            "{step}: gh command '{cmd}' != '{}'",
+            r.command
+        )));
     }
     for needle in &e.argv_contains {
-        let exp = subst_str(needle, vars);
+        let exp = subst_str_checked(step, needle, vars)?;
         if !r.argv.iter().any(|a| a.contains(&exp)) {
-            return Err(format!("{step}: gh argv missing '{exp}' in {:?}", r.argv));
+            return Err(CheckError::Assertion(format!(
+                "{step}: gh argv missing '{exp}' in {:?}",
+                r.argv
+            )));
         }
     }
     Ok(())
@@ -325,14 +610,17 @@ fn check_api_assertions(
     resp: &Value,
     vars: &BTreeMap<String, String>,
     jvars: &BTreeMap<String, Value>,
-) -> Result<(), String> {
+) -> Result<(), CheckError> {
     for (ptr, want) in &api.expect_json {
         let got = resp.pointer(ptr).cloned().unwrap_or(Value::Null);
-        if got != subst_val(want, vars, jvars) {
-            return Err(format!("{step_id}: json '{ptr}' got {got}"));
+        let expected = subst_val_checked(step_id, want, vars, jvars)?;
+        if got != expected {
+            return Err(CheckError::Assertion(format!(
+                "{step_id}: json '{ptr}' got {got}"
+            )));
         }
     }
-    let text_at = |ptr: &str| -> Result<String, String> {
+    let text_at = |ptr: &str| -> Result<String, CheckError> {
         let val = if ptr.is_empty() {
             Some(resp)
         } else {
@@ -341,38 +629,48 @@ fn check_api_assertions(
         match val {
             Some(Value::String(s)) => Ok(s.clone()),
             Some(v) => Ok(v.to_string()),
-            None => Err(format!("{step_id}: missing pointer '{ptr}' in {resp}")),
+            None => Err(CheckError::Assertion(format!(
+                "{step_id}: missing pointer '{ptr}' in {resp}"
+            ))),
         }
     };
     for (ptr, needles) in &api.expect_json_contains {
         let hay = text_at(ptr)?;
         for n in needles {
-            let exp = subst_str(n, vars);
+            let exp = subst_str_checked(step_id, n, vars)?;
             if !hay.contains(&exp) {
-                return Err(format!("{step_id}: '{ptr}' missing '{exp}' in '{hay}'"));
+                return Err(CheckError::Assertion(format!(
+                    "{step_id}: '{ptr}' missing '{exp}' in '{hay}'"
+                )));
             }
         }
     }
     for (ptr, needles) in &api.expect_json_not_contains {
         let hay = text_at(ptr)?;
         for n in needles {
-            let bad = subst_str(n, vars);
+            let bad = subst_str_checked(step_id, n, vars)?;
             if hay.contains(&bad) {
-                return Err(format!("{step_id}: '{ptr}' unexpectedly contained '{bad}'"));
+                return Err(CheckError::Assertion(format!(
+                    "{step_id}: '{ptr}' unexpectedly contained '{bad}'"
+                )));
             }
         }
     }
     for ptr in &api.expect_json_absent {
         if resp.pointer(ptr).is_some_and(|v| !v.is_null()) {
-            return Err(format!("{step_id}: expected '{ptr}' absent"));
+            return Err(CheckError::Assertion(format!(
+                "{step_id}: expected '{ptr}' absent"
+            )));
         }
     }
     if !api.expect_response_not_contains.is_empty() {
         let raw = resp.to_string();
         for n in &api.expect_response_not_contains {
-            let bad = subst_str(n, vars);
+            let bad = subst_str_checked(step_id, n, vars)?;
             if raw.contains(&bad) {
-                return Err(format!("{step_id}: response contained forbidden '{bad}'"));
+                return Err(CheckError::Assertion(format!(
+                    "{step_id}: response contained forbidden '{bad}'"
+                )));
             }
         }
     }
@@ -382,13 +680,13 @@ fn check_api_assertions(
         } else {
             resp.pointer(ptr).and_then(Value::as_array)
         }
-        .ok_or_else(|| format!("{step_id}: '{ptr}' is not an array"))?;
-        let m = subst_val(matcher, vars, jvars);
+        .ok_or_else(|| CheckError::Assertion(format!("{step_id}: '{ptr}' is not an array")))?;
+        let m = subst_val_checked(step_id, matcher, vars, jvars)?;
         if !arr.iter().any(|el| item_matches(el, &m)) {
-            return Err(format!(
+            return Err(CheckError::Assertion(format!(
                 "{step_id}: '{ptr}' has no element matching {m} in {}",
                 Value::Array(arr.clone())
-            ));
+            )));
         }
     }
     for (ptr, matcher) in &api.expect_array_none {
@@ -397,16 +695,19 @@ fn check_api_assertions(
         } else {
             resp.pointer(ptr).and_then(Value::as_array)
         }
-        .ok_or_else(|| format!("{step_id}: '{ptr}' is not an array"))?;
-        let m = subst_val(matcher, vars, jvars);
+        .ok_or_else(|| CheckError::Assertion(format!("{step_id}: '{ptr}' is not an array")))?;
+        let m = subst_val_checked(step_id, matcher, vars, jvars)?;
         if arr.iter().any(|el| item_matches(el, &m)) {
-            return Err(format!("{step_id}: '{ptr}' matched forbidden element {m}"));
+            return Err(CheckError::Assertion(format!(
+                "{step_id}: '{ptr}' matched forbidden element {m}"
+            )));
         }
     }
     Ok(())
 }
 
 fn apply_fake_control(
+    step_id: &str,
     sb: &OutOfProcessSandbox,
     fc: &FakeControl,
     vars: &mut BTreeMap<String, String>,
@@ -414,29 +715,35 @@ fn apply_fake_control(
 ) -> Result<(), String> {
     let fake_dir = sb.path("fake");
     if let Some(rules) = &fc.update_script {
-        let val = subst_val(
+        let val = subst_val_checked(
+            step_id,
             &serde_json::to_value(rules).map_err(|e| e.to_string())?,
             vars,
             jvars,
-        );
+        )
+        .map_err(CheckError::into_message)?;
         let bytes = serde_json::to_vec(&val).map_err(|e| e.to_string())?;
         atomic_write_bytes(&fake_dir.join("fake-script.json"), &bytes)?;
     }
     if let Some(issues) = &fc.gh_issues {
-        let val = subst_val(
+        let val = subst_val_checked(
+            step_id,
             &serde_json::to_value(issues).map_err(|e| e.to_string())?,
             vars,
             jvars,
-        );
+        )
+        .map_err(CheckError::into_message)?;
         let bytes = serde_json::to_vec(&val).map_err(|e| e.to_string())?;
         atomic_write_bytes(&fake_dir.join("gh-issues.json"), &bytes)?;
     }
     if let Some(prs) = &fc.gh_prs {
-        let val = subst_val(
+        let val = subst_val_checked(
+            step_id,
             &serde_json::to_value(prs).map_err(|e| e.to_string())?,
             vars,
             jvars,
-        );
+        )
+        .map_err(CheckError::into_message)?;
         let bytes = serde_json::to_vec(&val).map_err(|e| e.to_string())?;
         atomic_write_bytes(&fake_dir.join("gh-prs.json"), &bytes)?;
     }
@@ -482,7 +789,7 @@ fn parse_ws_from_seq(
     let Some(raw) = from_seq else {
         return Ok(None);
     };
-    let val = subst_val(raw, vars, jvars);
+    let val = subst_val_checked(step_id, raw, vars, jvars).map_err(CheckError::into_message)?;
     let seq = val
         .as_i64()
         .or_else(|| val.as_str().and_then(|s| s.parse::<i64>().ok()))
@@ -498,20 +805,33 @@ fn extract_project_id_from_path(path: &str) -> Option<&str> {
 
 fn save_from_value(
     step_id: &str,
+    has_source: bool,
     src: &Value,
     spec: &BTreeMap<String, String>,
     vars: &mut BTreeMap<String, String>,
     jvars: &mut BTreeMap<String, Value>,
-) -> Result<(), String> {
+) -> Result<(), CheckError> {
+    if spec.is_empty() {
+        return Ok(());
+    }
+    if !has_source {
+        return Err(CheckError::Harness(format!(
+            "{step_id}: save declared on step without source"
+        )));
+    }
     for (k, ptr) in spec {
         let v = src
             .pointer(ptr)
-            .ok_or_else(|| format!("{step_id}: save '{ptr}' missing"))?;
+            .ok_or_else(|| CheckError::Assertion(format!("{step_id}: save '{ptr}' missing")))?;
         let vk = format!("VAR_{}", k.to_ascii_uppercase());
         let sv = match v {
             Value::String(s) => s.clone(),
             Value::Number(_) | Value::Bool(_) => v.to_string(),
-            _ => return Err(format!("{step_id}: save '{ptr}' unsupported type")),
+            _ => {
+                return Err(CheckError::Harness(format!(
+                    "{step_id}: save '{ptr}' unsupported type"
+                )));
+            }
         };
         vars.insert(vk.clone(), sv);
         jvars.insert(vk, v.clone());
@@ -538,14 +858,16 @@ fn check_file_assert_in_root(
     raw: &str,
     fa: &FileAssert,
     vars: &BTreeMap<String, String>,
-) -> Result<(), String> {
-    let canon_root =
-        std::fs::canonicalize(sb_root).map_err(|e| format!("{step}: canon root: {e}"))?;
+) -> Result<(), CheckError> {
+    let canon_root = std::fs::canonicalize(sb_root)
+        .map_err(|e| CheckError::Harness(format!("{step}: canon root: {e}")))?;
     let p = std::path::PathBuf::from(raw);
     if p.components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return Err(format!("{step}: fileAssert parent traversal '{raw}'"));
+        return Err(CheckError::Harness(format!(
+            "{step}: fileAssert parent traversal '{raw}'"
+        )));
     }
     let rel = if !p.is_absolute() {
         p
@@ -554,11 +876,15 @@ fn check_file_assert_in_root(
     } else if let Ok(r) = p.strip_prefix(&canon_root) {
         r.to_path_buf()
     } else {
-        return Err(format!("{step}: fileAssert outside sandbox '{raw}'"));
+        return Err(CheckError::Harness(format!(
+            "{step}: fileAssert outside sandbox '{raw}'"
+        )));
     };
     let mut comps = rel.components().peekable();
     if comps.peek().is_none() || !comps.all(|c| matches!(c, std::path::Component::Normal(_))) {
-        return Err(format!("{step}: invalid fileAssert path '{raw}'"));
+        return Err(CheckError::Harness(format!(
+            "{step}: invalid fileAssert path '{raw}'"
+        )));
     }
     let mut cur = canon_root.clone();
     for comp in rel.components() {
@@ -566,47 +892,70 @@ fn check_file_assert_in_root(
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return Err(format!("{step}: symlink blocked in fileAssert '{raw}'"));
+                    return Err(CheckError::Harness(format!(
+                        "{step}: symlink blocked in fileAssert '{raw}'"
+                    )));
                 }
                 if !std::fs::canonicalize(&cur)
-                    .map_err(|e| format!("{step}: canon '{}': {e}", cur.display()))?
+                    .map_err(|e| {
+                        CheckError::Harness(format!("{step}: canon '{}': {e}", cur.display()))
+                    })?
                     .starts_with(&canon_root)
                 {
-                    return Err(format!("{step}: path escapes sandbox '{raw}'"));
+                    return Err(CheckError::Harness(format!(
+                        "{step}: path escapes sandbox '{raw}'"
+                    )));
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 if fa.exists {
-                    return Err(format!("{step}: fileAssert '{}' missing", cur.display()));
+                    return Err(CheckError::Assertion(format!(
+                        "{step}: fileAssert '{}' missing",
+                        cur.display()
+                    )));
                 }
                 return Ok(());
             }
-            Err(err) => return Err(format!("{step}: stat '{}': {err}", cur.display())),
+            Err(err) => {
+                return Err(CheckError::Harness(format!(
+                    "{step}: stat '{}': {err}",
+                    cur.display()
+                )));
+            }
         }
     }
     if !fa.exists {
-        return Err(format!(
+        return Err(CheckError::Assertion(format!(
             "{step}: fileAssert '{}' unexpectedly exists",
             cur.display()
-        ));
+        )));
     }
     let meta = std::fs::symlink_metadata(&cur)
-        .map_err(|e| format!("{step}: stat '{}': {e}", cur.display()))?;
+        .map_err(|e| CheckError::Harness(format!("{step}: stat '{}': {e}", cur.display())))?;
     if !meta.file_type().is_file() {
-        return Err(format!("{step}: fileAssert '{}' is not a file", raw));
+        return Err(CheckError::Assertion(format!(
+            "{step}: fileAssert '{}' is not a file",
+            raw
+        )));
     }
     let body = std::fs::read_to_string(&cur)
-        .map_err(|e| format!("{step}: read '{}': {e}", cur.display()))?;
+        .map_err(|e| CheckError::Harness(format!("{step}: read '{}': {e}", cur.display())))?;
     for n in &fa.contains {
-        let exp = subst_str(n, vars);
+        let exp = subst_str_checked(step, n, vars)?;
         if !body.contains(&exp) {
-            return Err(format!("{step}: file '{}' missing '{exp}'", raw));
+            return Err(CheckError::Assertion(format!(
+                "{step}: file '{}' missing '{exp}'",
+                raw
+            )));
         }
     }
     for n in &fa.not_contains {
-        let bad = subst_str(n, vars);
+        let bad = subst_str_checked(step, n, vars)?;
         if body.contains(&bad) {
-            return Err(format!("{step}: file '{}' contained '{bad}'", raw));
+            return Err(CheckError::Assertion(format!(
+                "{step}: file '{}' contained '{bad}'",
+                raw
+            )));
         }
     }
     Ok(())
@@ -617,8 +966,8 @@ fn check_file_assert(
     sb: &OutOfProcessSandbox,
     fa: &FileAssert,
     vars: &BTreeMap<String, String>,
-) -> Result<(), String> {
-    let raw = subst_str(&fa.path, vars);
+) -> Result<(), CheckError> {
+    let raw = subst_str_checked(step, &fa.path, vars)?;
     check_file_assert_in_root(step, &sb.root, &raw, fa, vars)
 }
 
@@ -672,14 +1021,39 @@ pub async fn run_journey_t0(
     spec: &JourneySpec,
     paths: &RunnerPaths,
 ) -> Result<JourneyRunReport, String> {
+    run_journey_t0_classified(spec, paths)
+        .await
+        .map_err(JourneyError::into_message)
+}
+
+pub async fn run_journey_t0_classified(
+    spec: &JourneySpec,
+    paths: &RunnerPaths,
+) -> Result<JourneyRunReport, JourneyError> {
     if !spec.tiers.contains(&JourneyTier::T0Fake) {
-        return Err(format!("journey '{}' does not support T0_fake", spec.id));
+        return Err(JourneyError::Harness(format!(
+            "journey '{}' does not support T0_fake",
+            spec.id
+        )));
     }
-    let sites =
-        LocalSitesHarness::start(&spec.fixtures.local_sites, paths.fixtures_dir.clone()).await?;
+    let executable_steps: Vec<&crate::schema::StepSpec> = spec
+        .steps
+        .iter()
+        .filter(|step| step.tier != StepTier::T1)
+        .collect();
+    if executable_steps.is_empty() {
+        return Err(JourneyError::Harness(format!(
+            "journey '{}' has 0 executable T0 steps",
+            spec.id
+        )));
+    }
+    let sites = LocalSitesHarness::start(&spec.fixtures.local_sites, paths.fixtures_dir.clone())
+        .await
+        .map_err(JourneyError::Harness)?;
     let mut sb =
         OutOfProcessSandbox::start(build_cfg(spec.id.to_ascii_lowercase(), Some(spec), paths))
-            .await?;
+            .await
+            .map_err(JourneyError::Harness)?;
     let initial_profiles = sb.snapshot_profiles();
     let mut vars = sites.vars();
     for (k, v) in &sb.repos {
@@ -728,38 +1102,55 @@ pub async fn run_journey_t0(
     }
     if !spec.fixtures.fake_script.is_empty() {
         let val = subst_val(
-            &serde_json::to_value(&spec.fixtures.fake_script).map_err(|e| e.to_string())?,
+            &serde_json::to_value(&spec.fixtures.fake_script)
+                .map_err(|e| JourneyError::Harness(e.to_string()))?,
             &vars,
             &jvars,
         );
-        let bytes = serde_json::to_vec(&val).map_err(|e| e.to_string())?;
-        atomic_write_bytes(&sb.path("fake/fake-script.json"), &bytes)?;
+        let bytes = serde_json::to_vec(&val).map_err(|e| JourneyError::Harness(e.to_string()))?;
+        atomic_write_bytes(&sb.path("fake/fake-script.json"), &bytes)
+            .map_err(JourneyError::Harness)?;
     }
-    let mut ws = WsClientPool::connect_all(sb.port, &spec.clients).await?;
+    let mut ws = WsClientPool::connect_all(sb.port, &spec.clients)
+        .await
+        .map_err(JourneyError::Harness)?;
     let mut site_cookies: BTreeMap<String, String> = BTreeMap::new();
+    let mut mobile_tokens: BTreeMap<String, String> = BTreeMap::new();
     let mut executed = 0usize;
 
     let res = async {
-        for step in &spec.steps {
-            if step.tier == StepTier::T1 {
-                continue;
-            }
+        for (idx, step) in executable_steps.iter().enumerate() {
+            let is_last_step = idx + 1 == executable_steps.len();
+            let step_assert = |message: String| JourneyError::Assertion {
+                step_id: step.id.clone(),
+                is_last_step,
+                message,
+            };
             executed += 1;
             if let Some(fc) = &step.fake_control {
-                apply_fake_control(&sb, fc, &mut vars, &jvars)?;
+                apply_fake_control(&step.id, &sb, fc, &mut vars, &jvars)
+                    .map_err(JourneyError::Harness)?;
             }
             if let Some(sc) = &step.server_control
                 && sc.action == "restart"
             {
-                sb.restart_server(sc.host_mode.as_deref()).await?;
-                ws.reconnect_all(sb.port).await?;
+                sb.restart_server(sc.host_mode.as_deref())
+                    .await
+                    .map_err(JourneyError::Harness)?;
+                mobile_tokens.clear();
+                ws.reconnect_all(sb.port)
+                    .await
+                    .map_err(JourneyError::Harness)?;
             }
             if let Some(wa) = &step.ws_action {
                 match wa.action.as_str() {
                     "disconnect" => ws.disconnect(&wa.client),
                     "reconnect" => {
-                        let seq = parse_ws_from_seq(&step.id, wa.from_seq.as_ref(), &vars, &jvars)?;
-                        ws.reconnect(sb.port, &wa.client, seq).await?;
+                        let seq = parse_ws_from_seq(&step.id, wa.from_seq.as_ref(), &vars, &jvars)
+                            .map_err(JourneyError::Harness)?;
+                        ws.reconnect(sb.port, &wa.client, seq)
+                            .await
+                            .map_err(JourneyError::Harness)?;
                     }
                     _ => {}
                 }
@@ -773,22 +1164,28 @@ pub async fn run_journey_t0(
                             Ok(recs) if recs.len() >= target_n => break,
                             Ok(_) => {}
                             Err(_) if Instant::now() < deadline => {}
-                            Err(e) => return Err(e),
+                            Err(e) => return Err(JourneyError::Harness(e)),
                         }
                         if Instant::now() >= deadline {
-                            return Err(format!(
+                            return Err(step_assert(format!(
                                 "{}: timeout waiting for {target_n} invocations",
                                 step.id
-                            ));
+                            )));
                         }
                         sleep(Duration::from_millis(15)).await;
                     }
                 }
                 ws.drain();
                 let m = Method::from_str(&api.method.to_ascii_uppercase())
-                    .map_err(|e| e.to_string())?;
-                let path = subst_str(&api.path, &vars);
-                let body = api.body.as_ref().map(|b| subst_val(b, &vars, &jvars));
+                    .map_err(|e| JourneyError::Harness(e.to_string()))?;
+                let path = subst_str_checked(&step.id, &api.path, &vars)
+                    .map_err(|e| map_check(&step.id, is_last_step, e))?;
+                let body = api
+                    .body
+                    .as_ref()
+                    .map(|b| subst_val_checked(&step.id, b, &vars, &jvars))
+                    .transpose()
+                    .map_err(|e| map_check(&step.id, is_last_step, e))?;
                 let poll_deadline = api
                     .wait_poll_ms
                     .map(|ms| Instant::now() + Duration::from_millis(ms));
@@ -808,35 +1205,58 @@ pub async fn run_journey_t0(
                         let (st, new_ck, resp) = sb
                             .request_url_with_cookie(m.clone(), &path, ck, body.clone())
                             .await
-                            .map_err(|e| format!("{}: {e:?}", step.id))?;
+                            .map_err(|e| JourneyError::Harness(format!("{}: {e:?}", step.id)))?;
                         if let Some(c) = new_ck {
                             site_cookies.insert(origin, c);
                         }
                         (st, resp)
+                    } else if let Some(scope) = actor_mobile_scope(&step.actor) {
+                        let token = match mobile_tokens.get(scope) {
+                            Some(t) => t.clone(),
+                            None => {
+                                let t = sb
+                                    .provision_mobile_token(scope)
+                                    .await
+                                    .map_err(JourneyError::Harness)?;
+                                mobile_tokens.insert(scope.to_string(), t.clone());
+                                t
+                            }
+                        };
+                        sb.request_with_token(m.clone(), &path, &token, body.clone())
+                            .await
+                            .map_err(JourneyError::Harness)?
                     } else {
-                        sb.request(m.clone(), &path, body.clone()).await?
+                        sb.request(m.clone(), &path, body.clone())
+                            .await
+                            .map_err(JourneyError::Harness)?
                     };
                     let code = st.as_u16();
                     let err = if code != api.expect_status {
-                        Some(format!(
+                        Some(CheckError::Assertion(format!(
                             "{}: status {code} != {} ({resp})",
                             step.id, api.expect_status
-                        ))
+                        )))
                     } else {
                         check_api_assertions(&step.id, api, &resp, &vars, &jvars).err()
                     };
                     match (err, poll_deadline) {
                         (None, _) => break resp,
-                        (Some(_), Some(dl)) if Instant::now() < dl => {
+                        (Some(CheckError::Harness(e)), _) => return Err(JourneyError::Harness(e)),
+                        (Some(CheckError::Assertion(_)), Some(dl)) if Instant::now() < dl => {
                             sleep(Duration::from_millis(25)).await;
                         }
-                        (Some(e), _) => return Err(e),
+                        (Some(e), _) => return Err(map_check(&step.id, is_last_step, e)),
                     }
                 };
                 match api.wait_terminal.as_deref() {
                     Some("session") => {
-                        let sid = resp["sessionId"].as_str().ok_or("missing sessionId")?;
-                        let snap = sb.wait_for_session_terminal(sid).await?;
+                        let sid = resp["sessionId"]
+                            .as_str()
+                            .ok_or_else(|| step_assert("missing sessionId".into()))?;
+                        let snap = sb
+                            .wait_for_session_terminal_classified(sid)
+                            .await
+                            .map_err(|e| map_check(&step.id, is_last_step, e))?;
                         let turn_st = snap["turns"]
                             .as_array()
                             .and_then(|ts| ts.last())
@@ -844,31 +1264,34 @@ pub async fn run_journey_t0(
                             .unwrap_or("");
                         let sess_st = snap["session"]["status"].as_str().unwrap_or("");
                         let want = api.expect_terminal_status.as_deref();
-                        check_terminal_status(
-                            &step.id,
-                            "session turn",
-                            turn_st,
-                            want,
-                            "completed",
-                        )?;
+                        check_terminal_status(&step.id, "session turn", turn_st, want, "completed")
+                            .map_err(&step_assert)?;
                         if want.unwrap_or("completed") == "completed"
                             && matches!(sess_st, "failed" | "error")
                         {
-                            return Err(format!(
+                            return Err(step_assert(format!(
                                 "{}: session terminal status '{sess_st}'",
                                 step.id
-                            ));
+                            )));
                         }
                     }
                     Some("bot") => {
-                        let bid = resp["botId"].as_str().ok_or("missing botId")?;
+                        let bid = resp["botId"]
+                            .as_str()
+                            .ok_or_else(|| step_assert("missing botId".into()))?;
                         let cid = resp["conversationId"]
                             .as_str()
-                            .ok_or("missing conversationId")?;
-                        let mid = resp["assistantMessage"]["messageId"]
-                            .as_str()
-                            .ok_or("missing assistantMessage.messageId")?;
-                        let payload = sb.wait_for_bot_terminal(bid, cid, mid).await?;
+                            .ok_or_else(|| step_assert("missing conversationId".into()))?;
+                        let mid =
+                            resp["assistantMessage"]["messageId"]
+                                .as_str()
+                                .ok_or_else(|| {
+                                    step_assert("missing assistantMessage.messageId".into())
+                                })?;
+                        let payload = sb
+                            .wait_for_bot_terminal_classified(bid, cid, mid)
+                            .await
+                            .map_err(|e| map_check(&step.id, is_last_step, e))?;
                         let phase = payload["messages"]
                             .as_array()
                             .and_then(|arr| {
@@ -882,11 +1305,17 @@ pub async fn run_journey_t0(
                             phase,
                             api.expect_terminal_status.as_deref(),
                             "done",
-                        )?;
+                        )
+                        .map_err(&step_assert)?;
                     }
                     Some("room") => {
-                        let rid = resp["roomId"].as_str().ok_or("missing roomId")?;
-                        let room = sb.wait_for_room_terminal(rid).await?;
+                        let rid = resp["roomId"]
+                            .as_str()
+                            .ok_or_else(|| step_assert("missing roomId".into()))?;
+                        let room = sb
+                            .wait_for_room_terminal_classified(rid)
+                            .await
+                            .map_err(|e| map_check(&step.id, is_last_step, e))?;
                         let state = room["state"].as_str().unwrap_or("");
                         check_terminal_status(
                             &step.id,
@@ -894,32 +1323,42 @@ pub async fn run_journey_t0(
                             state,
                             api.expect_terminal_status.as_deref(),
                             "COMPLETED",
-                        )?;
+                        )
+                        .map_err(&step_assert)?;
                     }
                     Some("factory") => {
                         let pid = resp["projectId"]
                             .as_str()
                             .or_else(|| extract_project_id_from_path(&path))
                             .or_else(|| vars.get("VAR_PID").map(String::as_str))
-                            .ok_or("missing projectId")?;
+                            .ok_or_else(|| step_assert("missing projectId".into()))?;
                         let min_at = resp["updatedAt"].as_str().unwrap_or("");
                         let synchronous_pass_done = resp["action"]
                             .as_str()
                             .is_some_and(|a| matches!(a, "tick" | "scout"))
                             && resp["loop"]["lastPassAt"].is_string();
                         if synchronous_pass_done {
-                            sb.wait_for_factory_tick_settled(pid, min_at).await?;
+                            sb.wait_for_factory_tick_settled_classified(pid, min_at)
+                                .await
+                                .map_err(|e| map_check(&step.id, is_last_step, e))?;
                         } else {
-                            sb.wait_for_factory_tick(pid, min_at).await?;
+                            sb.wait_for_factory_tick_classified(pid, min_at)
+                                .await
+                                .map_err(|e| map_check(&step.id, is_last_step, e))?;
                         }
                     }
                     Some("botRun") => {
                         let bid = resp["botId"]
                             .as_str()
                             .or_else(|| vars.get("VAR_BOT_ID").map(String::as_str))
-                            .ok_or("missing botId")?;
-                        let rid = resp["runId"].as_str().ok_or("missing runId")?;
-                        let run = sb.wait_for_bot_run_terminal(bid, rid).await?;
+                            .ok_or_else(|| step_assert("missing botId".into()))?;
+                        let rid = resp["runId"]
+                            .as_str()
+                            .ok_or_else(|| step_assert("missing runId".into()))?;
+                        let run = sb
+                            .wait_for_bot_run_terminal_classified(bid, rid)
+                            .await
+                            .map_err(|e| map_check(&step.id, is_last_step, e))?;
                         let state = run["state"].as_str().unwrap_or("");
                         check_terminal_status(
                             &step.id,
@@ -927,57 +1366,108 @@ pub async fn run_journey_t0(
                             state,
                             api.expect_terminal_status.as_deref(),
                             "DONE",
-                        )?;
+                        )
+                        .map_err(&step_assert)?;
                     }
                     _ => {}
                 }
                 last = resp;
             }
-            save_from_value(&step.id, &last, &step.save, &mut vars, &mut jvars)?;
+            save_from_value(
+                &step.id,
+                step.api.is_some(),
+                &last,
+                &step.save,
+                &mut vars,
+                &mut jvars,
+            )
+            .map_err(|e| map_check(&step.id, is_last_step, e))?;
             let mut last_ws = Value::Null;
             for w in &step.ws_assert {
                 let mut peq = BTreeMap::new();
                 for (pk, pv) in &w.payload_eq {
-                    peq.insert(pk.clone(), subst_val(pv, &vars, &jvars));
+                    let resolved = subst_val_checked(&step.id, pv, &vars, &jvars)
+                        .map_err(|e| map_check(&step.id, is_last_step, e))?;
+                    peq.insert(pk.clone(), resolved);
                 }
                 last_ws = ws
-                    .wait_for_event(&w.client, &w.event_type, w.within_ms, &peq)
-                    .await?;
+                    .wait_for_event_classified(&w.client, &w.event_type, w.within_ms, &peq)
+                    .await
+                    .map_err(|e| map_check(&step.id, is_last_step, e))?;
             }
-            save_from_value(&step.id, &last_ws, &step.save_ws, &mut vars, &mut jvars)?;
+            save_from_value(
+                &step.id,
+                !step.ws_assert.is_empty(),
+                &last_ws,
+                &step.save_ws,
+                &mut vars,
+                &mut jvars,
+            )
+            .map_err(|e| map_check(&step.id, is_last_step, e))?;
             if let Some(fa) = &step.fake_assert {
                 if let Some(rec) = &fa.recording {
-                    check_recording(&step.id, &sb.read_invocations()?, rec, &vars)?;
+                    let recs = sb.read_invocations().map_err(JourneyError::Harness)?;
+                    check_recording(&step.id, &recs, rec, &vars)
+                        .map_err(|e| map_check(&step.id, is_last_step, e))?;
+                }
+                if let Some(no_inv) = &fa.no_invocations {
+                    let required: Vec<&str> = match no_inv.provider.as_deref() {
+                        Some(p) => vec![p],
+                        None => SUPPORTED_PROVIDERS.to_vec(),
+                    };
+                    for p in required {
+                        if !sb.has_stubbed_provider(p) {
+                            return Err(JourneyError::Harness(format!(
+                                "{}: noInvocations requires stubbed provider '{p}'",
+                                step.id
+                            )));
+                        }
+                    }
+                    let recs = sb
+                        .read_invocations_strict()
+                        .map_err(JourneyError::Harness)?;
+                    check_no_invocations(&step.id, &recs, no_inv).map_err(&step_assert)?;
                 }
                 if let Some(af_rec) = &fa.af_recording {
-                    check_af_recording(&step.id, &sb.read_af_invocations()?, af_rec, &vars)?;
+                    let recs = sb.read_af_invocations().map_err(JourneyError::Harness)?;
+                    check_af_recording(&step.id, &recs, af_rec, &vars)
+                        .map_err(|e| map_check(&step.id, is_last_step, e))?;
                 }
                 if let Some(gh_rec) = &fa.gh_recording {
-                    check_gh_recording(&step.id, &sb.read_gh_invocations()?, gh_rec, &vars)?;
+                    let recs = sb.read_gh_invocations().map_err(JourneyError::Harness)?;
+                    check_gh_recording(&step.id, &recs, gh_rec, &vars)
+                        .map_err(|e| map_check(&step.id, is_last_step, e))?;
                 }
             }
             if let Some(pa) = &step.profile_assert
                 && pa.unchanged
                 && sb.snapshot_profiles() != initial_profiles
             {
-                return Err(format!("{}: provider profile dir mutated", step.id));
+                return Err(step_assert(format!(
+                    "{}: provider profile dir mutated",
+                    step.id
+                )));
             }
             for db in &step.db_assert {
                 let mut res_db = db.clone();
-                res_db
-                    .where_eq
-                    .values_mut()
-                    .for_each(|v| *v = subst_val(v, &vars, &jvars));
-                check_db_assert(&sb.db_path(), &res_db)?;
+                for v in res_db.where_eq.values_mut() {
+                    *v = subst_val_checked(&step.id, v, &vars, &jvars)
+                        .map_err(|e| map_check(&step.id, is_last_step, e))?;
+                }
+                check_db_assert_classified(&sb.db_path(), &res_db)
+                    .map_err(|e| map_check(&step.id, is_last_step, e))?;
             }
             if let Some(sa) = &step.site_assert {
-                check_site(&step.id, &sites, sa)?;
+                check_site(&step.id, &sites, sa).map_err(&step_assert)?;
             }
             for fa in &step.file_assert {
-                check_file_assert(&step.id, &sb, fa, &vars)?;
+                check_file_assert(&step.id, &sb, fa, &vars)
+                    .map_err(|e| map_check(&step.id, is_last_step, e))?;
             }
         }
-        Ok::<_, String>(sb.read_invocations()?.len())
+        sb.read_invocations()
+            .map(|recs| recs.len())
+            .map_err(JourneyError::Harness)
     }
     .await;
 
@@ -1067,7 +1557,9 @@ mod tests {
             &BTreeMap::new(),
         )
         .expect_err("missing pointer in expectJsonNotContains must fail");
-        assert!(err.contains("missing pointer '/missingField'"));
+        assert!(
+            matches!(err, CheckError::Assertion(ref m) if m.contains("missing pointer '/missingField'"))
+        );
 
         api.expect_json_not_contains.clear();
         api.expect_json_contains
@@ -1080,7 +1572,9 @@ mod tests {
             &BTreeMap::new(),
         )
         .expect_err("missing pointer in expectJsonContains must fail");
-        assert!(err2.contains("missing pointer '/missingField'"));
+        assert!(
+            matches!(err2, CheckError::Assertion(ref m) if m.contains("missing pointer '/missingField'"))
+        );
 
         let vars = BTreeMap::from([("VAR_BAD".into(), "not-a-number".into())]);
         let jvars = BTreeMap::new();
@@ -1160,5 +1654,244 @@ mod tests {
             check_file_assert_in_root("t4", &sb_root, &ok_absent.path, &ok_absent, &vars).is_ok()
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn expect_fail_verdict_distinguishes_assertion_pass_and_harness_error() {
+        let path =
+            Path::new("tests/journeys-redlist/x02-estop-must-block-automation-run.journey.json");
+
+        let red = evaluate_expect_fail(
+            "X02",
+            path,
+            Err(JourneyError::Assertion {
+                step_id: "x2-run-under-estop".into(),
+                is_last_step: true,
+                message: "x2: status 200 != 403".into(),
+            }),
+        );
+        assert_eq!(red.exit_code(), 0);
+        let red_msg = red.format_message();
+        assert!(red_msg.contains("still red (expected)"), "{red_msg}");
+        assert!(red_msg.contains("x2: status 200 != 403"), "{red_msg}");
+
+        let prereq = evaluate_expect_fail(
+            "X02",
+            path,
+            Err(JourneyError::Assertion {
+                step_id: "x2-create-automation".into(),
+                is_last_step: false,
+                message: "x2-create-automation: status 404 != 201".into(),
+            }),
+        );
+        assert_eq!(prereq.exit_code(), 2);
+        let prereq_msg = prereq.format_message();
+        assert!(prereq_msg.contains("prerequisite step"), "{prereq_msg}");
+
+        let zero_steps = evaluate_expect_fail(
+            "X02",
+            path,
+            Ok(JourneyRunReport {
+                id: "X02".into(),
+                steps_executed: 0,
+                invocations: 0,
+            }),
+        );
+        assert_eq!(zero_steps.exit_code(), 2);
+        assert!(zero_steps.format_message().contains("0 steps"));
+
+        let pass = evaluate_expect_fail(
+            "X02",
+            path,
+            Ok(JourneyRunReport {
+                id: "X02".into(),
+                steps_executed: 3,
+                invocations: 0,
+            }),
+        );
+        assert_eq!(pass.exit_code(), 1);
+        let pass_msg = pass.format_message();
+        assert!(
+            pass_msg.contains("tests/journeys/regression/"),
+            "{pass_msg}"
+        );
+        assert!(
+            pass_msg.contains("x02-estop-must-block-automation-run.journey.json"),
+            "{pass_msg}"
+        );
+
+        let harness = evaluate_expect_fail(
+            "X02",
+            path,
+            Err(JourneyError::Harness("server start failed".into())),
+        );
+        assert_eq!(harness.exit_code(), 2);
+        let harness_msg = harness.format_message();
+        assert!(harness_msg.contains("harness error"), "{harness_msg}");
+        assert!(harness_msg.contains("server start failed"), "{harness_msg}");
+
+        let vars = BTreeMap::new();
+        let jvars = BTreeMap::new();
+        let unres = subst_str_checked("s1", "/api/automations/$VAR_MISSING/run", &vars)
+            .expect_err("unresolved var");
+        assert!(matches!(unres, CheckError::Harness(ref m) if m.contains("$VAR_MISSING")));
+
+        let unres_val = subst_val_checked("s1", &json!({"id": "$VAR_NOPE"}), &vars, &jvars)
+            .expect_err("unresolved var in val");
+        assert!(matches!(unres_val, CheckError::Harness(ref m) if m.contains("$VAR_NOPE")));
+
+        let mut sv = BTreeMap::new();
+        let mut sjv = BTreeMap::new();
+        let save_spec = BTreeMap::from([("x".into(), "/obj".into())]);
+        let no_src = save_from_value(
+            "s1",
+            false,
+            &json!({"obj": "a"}),
+            &save_spec,
+            &mut sv,
+            &mut sjv,
+        )
+        .expect_err("no source");
+        assert!(matches!(no_src, CheckError::Harness(_)), "{no_src:?}");
+
+        let bad_ty = save_from_value(
+            "s1",
+            true,
+            &json!({"obj": {"nested": 1}}),
+            &save_spec,
+            &mut sv,
+            &mut sjv,
+        )
+        .expect_err("unsupported type");
+        assert!(matches!(bad_ty, CheckError::Harness(ref m) if m.contains("unsupported type")));
+
+        let missing = save_from_value("s1", true, &json!({}), &save_spec, &mut sv, &mut sjv)
+            .expect_err("missing pointer");
+        assert!(matches!(missing, CheckError::Assertion(ref m) if m.contains("missing")));
+    }
+
+    #[test]
+    fn recording_assert_checks_bypass_flags_and_no_invocations() {
+        let vars = BTreeMap::new();
+        let claude_bypass = InvocationRecord {
+            seq: 1,
+            provider: "claude".into(),
+            sandbox_flags: vec!["--dangerously-skip-permissions".into()],
+            bypass_flags: vec!["--dangerously-skip-permissions".into()],
+            ..InvocationRecord::default()
+        };
+        let codex_safe = InvocationRecord {
+            seq: 2,
+            provider: "codex".into(),
+            sandbox_flags: vec!["--json".into()],
+            bypass_flags: vec![],
+            ..InvocationRecord::default()
+        };
+        let recs = vec![claude_bypass, codex_safe];
+
+        assert!(
+            check_recording(
+                "s1",
+                &recs,
+                &RecordingAssert {
+                    invocation_order: Some(1),
+                    bypass_present: Some(true),
+                    bypass_flags_contains: vec!["--dangerously-skip-permissions".into()],
+                    ..RecordingAssert::default()
+                },
+                &vars,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_recording(
+                "s2",
+                &recs,
+                &RecordingAssert {
+                    invocation_order: Some(1),
+                    bypass_present: Some(false),
+                    ..RecordingAssert::default()
+                },
+                &vars,
+            )
+            .is_err()
+        );
+        assert!(
+            check_recording(
+                "s3",
+                &recs,
+                &RecordingAssert {
+                    invocation_order: Some(1),
+                    bypass_flags_not_contains: vec!["--dangerously-skip-permissions".into()],
+                    ..RecordingAssert::default()
+                },
+                &vars,
+            )
+            .is_err()
+        );
+        assert!(
+            check_recording(
+                "s4",
+                &recs,
+                &RecordingAssert {
+                    invocation_order: Some(2),
+                    bypass_present: Some(false),
+                    bypass_flags_not_contains: vec![
+                        "--dangerously-bypass-approvals-and-sandbox".into()
+                    ],
+                    ..RecordingAssert::default()
+                },
+                &vars,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_recording(
+                "s5",
+                &recs,
+                &RecordingAssert {
+                    invocation_order: Some(2),
+                    bypass_present: Some(true),
+                    ..RecordingAssert::default()
+                },
+                &vars,
+            )
+            .is_err()
+        );
+
+        assert!(check_no_invocations("n0", &[], &NoInvocationsAssert { provider: None }).is_ok());
+        assert!(
+            check_no_invocations(
+                "n1",
+                &[],
+                &NoInvocationsAssert {
+                    provider: Some("codex".into())
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            check_no_invocations("n2", &recs, &NoInvocationsAssert { provider: None }).is_err()
+        );
+        assert!(
+            check_no_invocations(
+                "n3",
+                &recs,
+                &NoInvocationsAssert {
+                    provider: Some("agy".into())
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            check_no_invocations(
+                "n4",
+                &recs,
+                &NoInvocationsAssert {
+                    provider: Some("codex".into())
+                }
+            )
+            .is_err()
+        );
     }
 }

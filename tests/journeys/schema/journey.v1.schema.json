@@ -25,7 +25,81 @@
       }
     },
     "clients": { "type": "array", "items": { "type": "string", "minLength": 1 } },
-    "steps": { "type": "array", "minItems": 1, "items": { "type": "object", "additionalProperties": false, "required": ["id", "tier", "actor", "intent"], "properties": { "id": { "type": "string", "minLength": 1 }, "tier": { "enum": ["T0", "T1", "both"] }, "actor": { "type": "string", "minLength": 1 }, "intent": { "type": "string", "minLength": 1 }, "api": { "type": "object" }, "ui": { "type": "object" }, "wsAssert": { "type": "array" }, "wsAction": { "type": "object" }, "fakeControl": { "type": "object" }, "serverControl": { "type": "object" }, "profileAssert": { "type": "object" }, "fakeAssert": { "type": "object" }, "liveAssert": { "type": "object" }, "dbAssert": { "type": "array" }, "siteAssert": { "type": "object" }, "localSiteAssert": { "type": "object" }, "fileAssert": { "type": "array" }, "save": { "type": "object", "additionalProperties": { "type": "string" } }, "saveWs": { "type": "object", "additionalProperties": { "type": "string" } } } } }
+    "steps": { "type": "array", "minItems": 1, "items": { "type": "object", "additionalProperties": false, "required": ["id", "tier", "actor", "intent"], "properties": { "id": { "type": "string", "minLength": 1 }, "tier": { "enum": ["T0", "T1", "both"] }, "actor": { "type": "string", "minLength": 1, "oneOf": [{ "enum": ["mobile:standard", "mobile:readonly"] }, { "not": { "pattern": "^mobile:" } }] }, "intent": { "type": "string", "minLength": 1 }, "api": { "type": "object" }, "ui": { "type": "object" }, "wsAssert": { "type": "array" }, "wsAction": { "type": "object" }, "fakeControl": { "type": "object" }, "serverControl": { "type": "object" }, "profileAssert": { "type": "object" }, "fakeAssert": { "$ref": "#/$defs/fakeAssert" }, "liveAssert": { "type": "object" }, "dbAssert": { "type": "array" }, "siteAssert": { "type": "object" }, "localSiteAssert": { "type": "object" }, "fileAssert": { "type": "array" }, "save": { "type": "object", "additionalProperties": { "type": "string" } }, "saveWs": { "type": "object", "additionalProperties": { "type": "string" } } } } }
   },
-  "$defs": { "fakeProvider": { "type": "object", "additionalProperties": false, "properties": { "mode": { "enum": ["ok", "fail_exit_17", "fail_429_rate_limit", "write_workspace_file"] }, "responseText": { "type": "string" } } } }
+  "$defs": {
+    "fakeProvider": { "type": "object", "additionalProperties": false, "properties": { "mode": { "enum": ["ok", "fail_exit_17", "fail_429_rate_limit", "write_workspace_file"] }, "responseText": { "type": "string" } } },
+    "fakeAssert": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "recording": { "$ref": "#/$defs/recordingAssert" },
+        "noInvocations": { "$ref": "#/$defs/noInvocationsAssert" },
+        "afRecording": { "$ref": "#/$defs/afRecordingAssert" },
+        "ghRecording": { "$ref": "#/$defs/ghRecordingAssert" }
+      }
+    },
+    "recordingAssert": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "invocationOrder": { "type": "integer", "minimum": 1 },
+        "provider": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "effort": { "type": "string", "minLength": 1 },
+        "accountEnvKeyPrefix": { "type": "string" },
+        "instructionsContains": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "instructionsNotContains": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "promptContains": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "promptNotContains": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "resumeTokenPresent": { "type": "boolean" },
+        "sandboxFlagsContains": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "sandboxFlagsNotContains": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "bypassPresent": { "type": "boolean" },
+        "bypassFlagsContains": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "bypassFlagsNotContains": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "readableDirsContains": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "cwdContains": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "cwdNotContains": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "mcpCallsContains": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+      }
+    },
+    "noInvocationsAssert": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": { "enum": ["claude", "codex", "agy"] }
+      }
+    },
+    "afRecordingAssert": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "invocationOrder": { "type": "integer", "minimum": 1 },
+        "command": { "type": "string", "minLength": 1 },
+        "composition": { "type": "string", "minLength": 1 },
+        "provider": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "effort": { "type": "string", "minLength": 1 },
+        "argvContains": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "absentCommand": { "type": "string", "minLength": 1 },
+        "count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ghRecordingAssert": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "invocationOrder": { "type": "integer", "minimum": 1 },
+        "command": { "type": "string", "minLength": 1 },
+        "argvContains": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "absentCommand": { "type": "string", "minLength": 1 },
+        "count": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
 }
