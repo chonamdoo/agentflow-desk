@@ -105,6 +105,8 @@ public struct DecisionUnverifiedItem: Codable, Sendable, Equatable, Hashable {
         case "invalid_evidence": return DecisionCardCopy.invalidEvidenceCodeNote
         case "option_mismatch": return DecisionCardCopy.optionMismatchCodeNote
         case "evidence_rejected": return DecisionCardCopy.evidenceRejectedCodeNote
+        case "file_not_found": return DecisionCardCopy.fileNotFoundCodeNote
+        case "line_out_of_range": return DecisionCardCopy.lineOutOfRangeCodeNote
         default: return nil
         }
     }
@@ -225,6 +227,8 @@ public enum DecisionCardCopy {
     public static let invalidEvidenceCodeNote = "(근거 형식 오류)"
     public static let optionMismatchCodeNote = "(추천 대상 옵션 없음)"
     public static let evidenceRejectedCodeNote = "(근거 구조 오류로 전체 제외)"
+    public static let fileNotFoundCodeNote = "(파일 없음)"
+    public static let lineOutOfRangeCodeNote = "(줄 범위 밖)"
 
     public static func verifiedEvidenceCountLabel(_ count: Int) -> String { "근거 확인 \(count)건" }
     public static func failedEvidenceCountLabel(_ count: Int) -> String { "확인 실패 \(count)건" }
@@ -235,6 +239,7 @@ public enum DecisionCardCopy {
             evidenceNotice, missingEvidenceNotice, impactLabel, prosLabel, consLabel,
             recommendationBadge, unverifiedHeader, triangulationSectionLabel, splitHighlightLabel,
             invalidEvidenceCodeNote, optionMismatchCodeNote, evidenceRejectedCodeNote,
+            fileNotFoundCodeNote, lineOutOfRangeCodeNote,
             verifiedEvidenceCountLabel(1), failedEvidenceCountLabel(1), overflowLabel(1)
         ] + DecisionEvidenceKind.allCases.map(\.chipLabelKo)
           + DecisionTriangulationOutcome.allCases.map(\.labelKo)

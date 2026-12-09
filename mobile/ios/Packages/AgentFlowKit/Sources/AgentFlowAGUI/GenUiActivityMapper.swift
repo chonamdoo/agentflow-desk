@@ -10,6 +10,20 @@ import Foundation
 public enum GenUiActivityMapper {
     public static let activityType = "genui"
 
+    public static func blocks(fromCoreGenuiBlocksJson json: String?, agentName: String) -> [GenUiBlock] {
+        guard let json, let entries = try? JSONDecoder().decode(JsonValue.self, from: Data(json.utf8)) else { return [] }
+        return objects(entries).enumerated().compactMap { index, entry -> GenUiBlock? in
+            guard case .object(var content)? = entry["block"] else { return nil }
+            let blockId = string(entry["blockId"]) ?? "core-fence-\(index)"
+            content["blockId"] = .string(blockId)
+            content["status"] = .string("submitted")
+            return block(
+                from: AgUiActivityItem(id: "\(activityType):\(blockId)", activityType: activityType, content: content, timestamp: 0),
+                agentName: agentName
+            )
+        }
+    }
+
     public static func block(from item: AgUiActivityItem, agentName: String) -> GenUiBlock? {
         guard item.activityType.lowercased() == activityType else { return nil }
         let c = item.content

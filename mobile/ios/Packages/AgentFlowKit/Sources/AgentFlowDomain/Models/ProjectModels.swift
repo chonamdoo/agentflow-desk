@@ -117,14 +117,17 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
     public let content: String
     public let createdAt: Date?
     public let isError: Bool
+    public let genuiBlocksJson: String?
 
     public init(
         id: String,
         role: BotChatRole,
         content: String,
         createdAt: Date? = nil,
-        isError: Bool = false
+        isError: Bool = false,
+        genuiBlocksJson: String? = nil
     ) {
+        self.genuiBlocksJson = genuiBlocksJson
         self.id = id
         self.role = role
         self.content = content

@@ -1,3 +1,4 @@
+import AgentFlowAGUI
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
@@ -285,6 +286,9 @@ public struct ProjectSessionView: View {
             .padding(AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, alignment: .leading)
             .agentFlowCard()
+            ForEach(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")) { block in
+                GenUiFrameView(block: block, isSubmitted: true)
+            }
         }
     }
 
