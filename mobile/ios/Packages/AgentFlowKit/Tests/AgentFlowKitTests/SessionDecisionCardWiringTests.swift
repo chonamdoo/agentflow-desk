@@ -1,0 +1,178 @@
+import AgentFlowAGUI
+@testable import AgentFlowData
+import AgentFlowDesignSystem
+import AgentFlowDomain
+import Foundation
+import XCTest
+
+final class SessionDecisionCardWiringTests: XCTestCase {
+    private func fixtureURL(_ name: String) -> URL {
+        var url = URL(fileURLWithPath: #filePath)
+        for _ in 0..<7 { url.deleteLastPathComponent() }
+        return url.appendingPathComponent("design/fixtures/decision-cards/core-a2ui/\(name)")
+    }
+
+    private func decode(_ raw: String) throws -> [String: JsonValue] {
+        try JSONDecoder().decode([String: JsonValue].self, from: Data(raw.utf8))
+    }
+
+    func testFenceExtractionFixtureCasesAllPass() throws {
+        let fixture = try JSONDecoder().decode([String: JsonValue].self, from: Data(contentsOf: fixtureURL("02-fence-extraction.json")))
+        let cases = try XCTUnwrap(fixture["cases"]?.arrayValue)
+        XCTAssertFalse(cases.isEmpty)
+        for entry in cases {
+            let obj = try XCTUnwrap(entry.objectValue)
+            let id = try XCTUnwrap(obj["id"]?.stringValue)
+            let text = try XCTUnwrap(obj["text"]?.stringValue)
+            let expected = try XCTUnwrap(obj["expected"]?.objectValue)
+            let expectedFences = try XCTUnwrap(expected["fences"]?.arrayValue).map { fence -> (Int, String) in
+                let f = fence.objectValue ?? [:]
+                guard case .int(let index)? = f["index"] else { return (-1, "") }
+                return (Int(index), f["json"]?.stringValue ?? "")
+            }
+            let actual = MarkdownBlockParser.targetFences(in: text).map { ($0.index, $0.json) }
+            XCTAssertEqual(actual.map { $0.0 }, expectedFences.map { $0.0 }, id)
+            XCTAssertEqual(actual.map { $0.1 }, expectedFences.map { $0.1 }, id)
+            XCTAssertEqual(
+                MarkdownBlockParser.textWithoutTargetFences(text),
+                expected["textWithoutTargetFences"]?.stringValue,
+                id
+            )
+            let replaced = Set(actual.map { $0.0 })
+            let segments = MarkdownBlockParser.splitting(text, replacingA2UiFences: replaced)
+            XCTAssertEqual(segments.compactMap { segment -> Int? in
+                if case .fence(let index) = segment { return index }
+                return nil
+            }, actual.map { $0.0 }.sorted(), id)
+        }
+    }
+
+    func testSessionItemDtoCarriesGenuiBlocksIntoRenderableCard() throws {
+        let fixture = try JSONDecoder().decode([String: JsonValue].self, from: Data(contentsOf: fixtureURL("01-grounding-choice-list.json")))
+        let text = try XCTUnwrap(fixture["assistantText"]?.stringValue)
+        var blocks = try XCTUnwrap(fixture["expected"]?.objectValue?["genuiBlocks"]?.arrayValue)
+        if case .object(var first) = blocks[0] {
+            first["blockId"] = .string("item-1:0")
+            blocks[0] = .object(first)
+        }
+        let item: JsonValue = .object([
+            "id": .string("item-1"),
+            "kind": .string("assistant_message"),
+            "text": .string(text),
+            "genuiBlocks": .array(blocks)
+        ])
+        let payload = JsonValue.object(["items": .array([.object(["turnId": .string("t1"), "position": .int(1), "item": item])])])
+        let dto = try JSONDecoder().decode(SessionDetailResponseDTO.self, from: JSONEncoder().encode(payload))
+        let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: "sess-1")
+        let message = try XCTUnwrap(detail.messages.first)
+        XCTAssertEqual(message.role, .assistant)
+        XCTAssertEqual(message.content, text)
+
+        let core = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
+        XCTAssertEqual(core.map(\.fenceIndex), [0])
+        XCTAssertEqual(core[0].block.id, "item-1:0")
+        let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(core.map(\.fenceIndex)))
+        XCTAssertEqual(segments, [.text("두 안 중 하나를 골라 주세요."), .fence(0)])
+        let texts = DecisionCardPresentation(block: core[0].block).allVisibleTexts
+        XCTAssertTrue(texts.contains("(파일 없음)"))
+        XCTAssertTrue(texts.contains("(줄 범위 밖)"))
+    }
+
+    func testOptionNameFollowsTitleLabelIdAndKeepsIdOnlyOptions() throws {
+        let content = try decode(#"""
+        {"blockId":"b1","kind":"choice_list","title":"선택","options":[
+          {"id":"t","title":"제목","label":"라벨"},
+          {"id":"l","label":"라벨만"},
+          {"id":"blank","title":"  ","label":""},
+          {"id":"only-id"},
+          {"id":"d","title":"d옵션","detail":"상세"}
+        ]}
+        """#)
+        let block = try XCTUnwrap(GenUiActivityMapper.block(from: AgUiActivityItem(id: "genui:b1", activityType: "genui", content: content, timestamp: 0), agentName: "봇"))
+        XCTAssertEqual(block.options.map(\.id), ["t", "l", "blank", "only-id", "d"])
+        XCTAssertEqual(block.options.map(\.title), ["제목", "라벨만", "blank", "only-id", "d옵션"])
+        XCTAssertEqual(block.options.last?.subtitle, "상세")
+    }
+
+    func testCoreBlockWithHoistedRootKindAndNestedContentIsAccepted() throws {
+        let json = #"""
+        [{"blockId":"i:0","fenceIndex":0,"block":{"kind":"choice_list","title":"고르기","content":{"options":[{"id":"x"},{"id":"y","label":"와이"}],
+          "unverified":[{"text":"미검증","optionId":"x","field":"pros","origin":"host","code":"file_not_found"}],"groundingSkipped":3}}}]
+        """#
+        let core = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "봇")
+        let block = try XCTUnwrap(core.first?.block)
+        XCTAssertEqual(block.rawKind, "choice_list")
+        XCTAssertEqual(block.options.map(\.title), ["x", "와이"])
+        XCTAssertEqual(block.decisionEvidence.groundingSkipped, 3)
+        let texts = DecisionCardPresentation(block: block).allVisibleTexts
+        let header = try XCTUnwrap(texts.firstIndex(of: "[미확인]"))
+        XCTAssertEqual(texts[header + 1], "검사 생략 3건")
+        XCTAssertTrue(texts.contains("(파일 없음)"))
+    }
+
+    func testSubmitChoiceLeavesDraftAndAttachmentsAndMarksSuccessOnly() {
+        let reducer = ProjectSessionReducer()
+        let attachment = ChatAttachmentDraft(name: "a.png", mimeType: "image/png", dataBase64: "AA==", sizeBytes: 1)
+        var state = ProjectSessionState(sessionId: "s1", composerText: "작성 중", attachments: [attachment])
+        let sent = reducer.reduce(state: state, intent: .submitChoice("안 A"))
+        state = sent.state
+        XCTAssertEqual(state.composerText, "작성 중")
+        XCTAssertEqual(state.attachments, [attachment])
+        XCTAssertTrue(state.isSending)
+        guard case .postMessage(let sessionId, let text, let token, _, let attachments)? = sent.effects.first else {
+            return XCTFail("expected postMessage")
+        }
+        XCTAssertEqual(sessionId, "s1")
+        XCTAssertEqual(text, "안 A")
+        XCTAssertTrue(attachments.isEmpty)
+
+        let duplicate = reducer.reduce(state: state, intent: .submitChoice("안 B"))
+        XCTAssertTrue(duplicate.effects.isEmpty)
+
+        let failed = reducer.reduce(state: state, intent: .sendFailed(sessionId: "s1", message: "실패", sendToken: token))
+        XCTAssertEqual(failed.state.confirmedChoiceCount, 0)
+        XCTAssertFalse(failed.state.isSending)
+        XCTAssertEqual(failed.state.composerText, "작성 중")
+
+        let done = reducer.reduce(state: state, intent: .messageSent(sessionId: "s1", sentText: "안 A", sendToken: token))
+        XCTAssertEqual(done.state.confirmedChoiceCount, 1)
+        XCTAssertEqual(done.state.composerText, "작성 중")
+        XCTAssertEqual(done.state.attachments, [attachment])
+    }
+
+    func testRegularSendStillClearsComposerAndAttachments() {
+        let reducer = ProjectSessionReducer()
+        let attachment = ChatAttachmentDraft(name: "a.png", mimeType: "image/png", dataBase64: "AA==", sizeBytes: 1)
+        let started = reducer.reduce(state: ProjectSessionState(sessionId: "s1", composerText: "안녕", attachments: [attachment]), intent: .sendMessage)
+        guard case .postMessage(_, _, let token, _, _)? = started.effects.first else { return XCTFail("expected postMessage") }
+        let done = reducer.reduce(state: started.state, intent: .messageSent(sessionId: "s1", sentText: "안녕", sendToken: token))
+        XCTAssertEqual(done.state.composerText, "")
+        XCTAssertTrue(done.state.attachments.isEmpty)
+        XCTAssertEqual(done.state.confirmedChoiceCount, 0)
+    }
+
+    func testSkippedCountShowsWithoutUnverifiedHeader() throws {
+        let json = #"""
+        [{"blockId":"i:0","fenceIndex":0,"block":{"kind":"choice_list","title":"고르기","content":{"options":[{"id":"x"}],"groundingSkipped":2}}}]
+        """#
+        let block = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "봇").first?.block)
+        let texts = DecisionCardPresentation(block: block).allVisibleTexts
+        XCTAssertFalse(texts.contains("[미확인]"))
+        XCTAssertTrue(texts.contains("검사 생략 2건"))
+    }
+
+    func testArchivedSessionSummaryIsDetectedByFieldOrStatus() {
+        XCTAssertTrue(ProjectSessionSummary(id: "a", projectId: "p", title: "t", status: "idle", archivedAt: "2026-01-01T00:00:00Z").isArchived)
+        XCTAssertTrue(ProjectSessionSummary(id: "a", projectId: "p", title: "t", status: "Archived").isArchived)
+        XCTAssertFalse(ProjectSessionSummary(id: "a", projectId: "p", title: "t", status: "idle", archivedAt: " ").isArchived)
+    }
+
+    func testOpeningAnotherSessionClearsChoiceSendFlag() {
+        let reducer = ProjectSessionReducer()
+        var state = ProjectSessionState(sessionId: "s1")
+        state = reducer.reduce(state: state, intent: .submitChoice("안 A")).state
+        XCTAssertTrue(state.activeSendIsChoice)
+        state = reducer.reduce(state: state, intent: .open(sessionId: "s2", projectName: "", cachedSession: nil)).state
+        XCTAssertFalse(state.activeSendIsChoice)
+    }
+}

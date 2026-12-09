@@ -985,7 +985,8 @@ public struct RoomDetailView: View {
                     readOnlyOptionClaimsView(card: card, presentation: decisionPresentation)
                     DecisionUnverifiedSectionView(
                         items: decisionPresentation.unverifiedItems,
-                        overflowText: decisionPresentation.unverifiedOverflowText
+                        overflowText: decisionPresentation.unverifiedOverflowText,
+                        skippedText: decisionPresentation.groundingSkippedText
                     )
                 }
                 let actionLabel = RoomCardActionKind(wireValue: card.committedAction)?.settledLabelKo
@@ -1001,7 +1002,8 @@ public struct RoomDetailView: View {
                     readOnlyOptionClaimsView(card: card, presentation: decisionPresentation)
                     DecisionUnverifiedSectionView(
                         items: decisionPresentation.unverifiedItems,
-                        overflowText: decisionPresentation.unverifiedOverflowText
+                        overflowText: decisionPresentation.unverifiedOverflowText,
+                        skippedText: decisionPresentation.groundingSkippedText
                     )
                 }
                 Text("보기 전용 기기에서는 실행하거나 재개할 수 없습니다.")
@@ -1103,7 +1105,8 @@ public struct RoomDetailView: View {
                         if !decisionPresentation.isEmpty {
                             DecisionUnverifiedSectionView(
                                 items: decisionPresentation.unverifiedItems,
-                                overflowText: decisionPresentation.unverifiedOverflowText
+                                overflowText: decisionPresentation.unverifiedOverflowText,
+                                skippedText: decisionPresentation.groundingSkippedText
                             )
                         }
 

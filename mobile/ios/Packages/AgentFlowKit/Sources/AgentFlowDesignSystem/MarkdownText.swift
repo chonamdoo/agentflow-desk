@@ -21,8 +21,93 @@ public enum MarkdownBlock: Sendable, Equatable {
     case code(String)
 }
 
+public enum InlineFenceSegment: Equatable, Sendable {
+    case text(String)
+    case fence(Int)
+}
+
 public enum MarkdownBlockParser {
     public static let bulletMarker = "•"
+
+    public static let inlineBlockFenceLanguages: Set<String> = ["a2ui", "genui"]
+
+    public struct TargetFence: Equatable, Sendable {
+        public let index: Int
+        public let json: String
+        public let openLine: Int
+        public let closeLine: Int
+    }
+
+    public static func targetFences(in text: String) -> [TargetFence] {
+        targetFences(inLines: normalizedLines(text))
+    }
+
+    public static func textWithoutTargetFences(_ text: String) -> String {
+        let lines = normalizedLines(text)
+        var removed = Set<Int>()
+        for fence in targetFences(inLines: lines) { removed.formUnion(fence.openLine...fence.closeLine) }
+        return lines.enumerated().filter { !removed.contains($0.offset) }.map(\.element).joined(separator: "\n")
+    }
+
+    static func targetFences(inLines lines: [String]) -> [TargetFence] {
+        var result: [TargetFence] = []
+        var index = 0
+        while index < lines.count {
+            guard let open = fenceRun(lines[index]) else {
+                index += 1
+                continue
+            }
+            var close = lines.count
+            var cursor = index + 1
+            while cursor < lines.count {
+                if let candidate = fenceRun(lines[cursor]), candidate.marker == open.marker, candidate.length >= open.length,
+                   candidate.info.isEmpty {
+                    close = cursor
+                    break
+                }
+                cursor += 1
+            }
+            if inlineBlockFenceLanguages.contains(open.info.lowercased()) {
+                result.append(TargetFence(
+                    index: result.count,
+                    json: lines[(index + 1)..<close].joined(separator: "\n"),
+                    openLine: index,
+                    closeLine: min(close, lines.count - 1)
+                ))
+            }
+            index = close + 1
+        }
+        return result
+    }
+
+    private static func fenceRun(_ line: String) -> (marker: Character, length: Int, info: String)? {
+        let body = line.drop(while: { $0.isWhitespace })
+        guard let marker = body.first, marker == "`" || marker == "~" else { return nil }
+        let run = body.prefix(while: { $0 == marker })
+        guard run.count >= 3 else { return nil }
+        let rest = body.dropFirst(run.count)
+        if marker == "`", rest.contains("`") { return nil }
+        let info = String(rest.drop(while: { $0.isWhitespace }).reversed().drop(while: { $0.isWhitespace }).reversed())
+        return (marker, run.count, info)
+    }
+
+    public static func splitting(_ text: String, replacingA2UiFences replaced: Set<Int>) -> [InlineFenceSegment] {
+        let lines = normalizedLines(text)
+        let fences = targetFences(inLines: lines).filter { replaced.contains($0.index) }
+        var segments: [InlineFenceSegment] = []
+        var cursor = 0
+        func flush(upTo end: Int) {
+            let joined = lines[cursor..<end].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty { segments.append(.text(joined)) }
+        }
+        for fence in fences {
+            flush(upTo: fence.openLine)
+            segments.append(.fence(fence.index))
+            cursor = fence.closeLine + 1
+        }
+        flush(upTo: lines.count)
+        return segments
+    }
 
     public static func parse(_ text: String) -> [MarkdownBlock] {
         let lines = normalizedLines(text)

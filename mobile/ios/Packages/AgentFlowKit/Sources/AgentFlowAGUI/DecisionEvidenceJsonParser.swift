@@ -3,7 +3,7 @@ import Foundation
 
 public enum DecisionEvidenceJsonParser {
     private static let evidenceTopLevelKeys: Set<String> = [
-        "impact", "pros", "cons", "recommendation", "unverified", "unverifiedOverflow", "triangulation"
+        "impact", "pros", "cons", "recommendation", "unverified", "unverifiedOverflow", "groundingSkipped", "triangulation"
     ]
 
     public static func hasAnyEvidenceKey(_ container: [String: JsonValue]) -> Bool {
@@ -108,7 +108,8 @@ public enum DecisionEvidenceJsonParser {
             recommendation: parseRecommendation(container["recommendation"]),
             unverified: parseUnverified(container["unverified"]),
             unverifiedOverflow: max(0, strictInt(container["unverifiedOverflow"]) ?? 0),
-            triangulation: parseTriangulation(container["triangulation"])
+            triangulation: parseTriangulation(container["triangulation"]),
+            groundingSkipped: max(0, strictInt(container["groundingSkipped"]) ?? 0)
         )
     }
 

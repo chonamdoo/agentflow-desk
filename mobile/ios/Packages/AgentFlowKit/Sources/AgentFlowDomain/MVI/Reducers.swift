@@ -1589,6 +1589,8 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var livenessGuard: ProgressLivenessGuard
     public var activeSendToken: Int?
     public var nextSendToken: Int
+    public var activeSendIsChoice: Bool
+    public var confirmedChoiceCount: Int
     public var errorMessage: String?
 
     public init(
@@ -1613,6 +1615,8 @@ public struct ProjectSessionState: Sendable, Equatable {
         livenessGuard: ProgressLivenessGuard = ProgressLivenessGuard(),
         activeSendToken: Int? = nil,
         nextSendToken: Int = 0,
+        activeSendIsChoice: Bool = false,
+        confirmedChoiceCount: Int = 0,
         errorMessage: String? = nil
     ) {
         self.sessionId = sessionId
@@ -1636,6 +1640,8 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.livenessGuard = livenessGuard
         self.activeSendToken = activeSendToken
         self.nextSendToken = nextSendToken
+        self.activeSendIsChoice = activeSendIsChoice
+        self.confirmedChoiceCount = confirmedChoiceCount
         self.errorMessage = errorMessage
     }
 
@@ -1658,6 +1664,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case updateAttachments([ChatAttachmentDraft])
     case reportAttachmentError(String)
     case sendMessage
+    case submitChoice(String)
     case messageSent(sessionId: String, sentText: String, sendToken: Int)
     case sendFailed(sessionId: String, message: String, sendToken: Int)
     case interruptSession
@@ -1723,6 +1730,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.attachments = []
                 next.selectedModel = nil
                 next.activeSendToken = nil
+                next.activeSendIsChoice = false
                 next.isSending = false
                 next.isInterrupting = false
                 next.isAwaitingReply = false
@@ -1867,12 +1875,30 @@ public struct ProjectSessionReducer: MviReducer {
             next.nextSendToken += 1
             let token = next.nextSendToken
             next.activeSendToken = token
+            next.activeSendIsChoice = false
             next.isSending = true
             next.sendingAttachmentCount = next.attachments.count
             next.errorMessage = nil
             return ReduceResult(
                 state: next,
                 effects: [.postMessage(sessionId: next.sessionId, text: trimmed, sendToken: token, model: next.selectedModel, attachments: next.attachments)]
+            )
+
+        case .submitChoice(let text):
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !next.sessionId.isEmpty, !trimmed.isEmpty, !next.isSending, !next.isTurnInFlight else {
+                return ReduceResult(state: next)
+            }
+            next.nextSendToken += 1
+            let token = next.nextSendToken
+            next.activeSendToken = token
+            next.activeSendIsChoice = true
+            next.isSending = true
+            next.sendingAttachmentCount = 0
+            next.errorMessage = nil
+            return ReduceResult(
+                state: next,
+                effects: [.postMessage(sessionId: next.sessionId, text: trimmed, sendToken: token, model: next.selectedModel, attachments: [])]
             )
 
         case .messageSent(let sentSessionId, let sentText, let sendToken):
@@ -1889,10 +1915,15 @@ public struct ProjectSessionReducer: MviReducer {
             next.hasPendingResync = false
             next.sendingAttachmentCount = 0
             next.errorMessage = nil
-            if next.composerText.trimmingCharacters(in: .whitespacesAndNewlines) == sentText {
-                next.composerText = ""
+            if next.activeSendIsChoice {
+                next.confirmedChoiceCount += 1
+            } else {
+                if next.composerText.trimmingCharacters(in: .whitespacesAndNewlines) == sentText {
+                    next.composerText = ""
+                }
+                next.attachments = []
             }
-            next.attachments = []
+            next.activeSendIsChoice = false
             next.loadGeneration += 1
             next.isFetching = true
             return ReduceResult(state: next, effects: [.fetchSession(sessionId: sentSessionId, generation: next.loadGeneration)])
@@ -1902,6 +1933,7 @@ public struct ProjectSessionReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.activeSendToken = nil
+            next.activeSendIsChoice = false
             next.isSending = false
             next.sendingAttachmentCount = 0
             next.errorMessage = message
