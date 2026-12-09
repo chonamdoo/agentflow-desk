@@ -3673,7 +3673,6 @@ async fn handle_room_card_commit(
 
     match settled {
         Ok(settlement) => {
-            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             let metrics_enabled = crate::decision_metrics::is_enabled();
             if metrics_enabled && next_status == "committed" {
                 let (rid, card_owned, option_owned) =
@@ -3690,6 +3689,7 @@ async fn handle_room_card_commit(
                 })
                 .await;
             }
+            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             json_response_opts(
                 StatusCode::OK,
                 &json!({
