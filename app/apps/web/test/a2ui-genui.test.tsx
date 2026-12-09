@@ -384,4 +384,13 @@ describe("Web GenUiSurface A2UI v1.0 composition, JSON Pointer binding, and reje
     render(<GenUiSurface agentName="봇" block={choice} />);
     expect(screen.getByText("검사 생략 5건")).toBeTruthy();
   });
+
+  it("labels a bot choice_list option with the cleaned id when title and label are absent", () => {
+    const block = normalizeServerGenUiBlock({
+      kind: "choice_list",
+      options: [{ id: "\u202Etxt.exe" }],
+    });
+    render(<GenUiSurface agentName="봇" block={block} />);
+    expect(screen.getByRole("button", { name: "txt.exe" }).textContent).toBe("txt.exe");
+  });
 });

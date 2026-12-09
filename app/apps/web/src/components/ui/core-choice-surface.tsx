@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import {
   type CardEvidence,
   claimsEvidenceOf,
+  cleanText,
   DecisionCardHeader,
   DecisionGroundingSkipped,
   DecisionRecommendationBadge,
@@ -38,6 +39,7 @@ const CLAIM_FIELDS = [
 const isRec = (value: unknown): value is Rec =>
   Boolean(value) && typeof value === "object" && !Array.isArray(value);
 const text = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+const optionIdOf = (raw: Rec): string => cleanText(typeof raw.id === "string" ? raw.id : undefined);
 
 interface ChoiceOptionView {
   readonly id: string;
@@ -66,7 +68,7 @@ interface Decision {
 }
 
 function optionDisplayName(raw: Rec): string {
-  return text(raw.title) || text(raw.label) || text(raw.id);
+  return text(raw.title) || text(raw.label) || optionIdOf(raw);
 }
 
 function optionSubtitle(raw: Rec): string {
@@ -80,13 +82,13 @@ function readDecision(block: Rec): Decision {
     : undefined;
   const options = rawOptions ?? [];
   const resolved = resolveGenUiChoiceDecision(
-    options.map((option) => ({ id: text(option.id) })),
+    options.map((option) => ({ id: optionIdOf(option) })),
     container,
   );
   const claimsById = new Map<string, OptionClaims>();
   const labelsById = new Map<string, string>();
   options.forEach((option, index) => {
-    const id = text(option.id);
+    const id = optionIdOf(option);
     claimsById.set(id, resolved.claimsByItemIndex[index] ?? EMPTY_OPTION_CLAIMS);
     labelsById.set(id, optionDisplayName(option));
   });
@@ -104,7 +106,7 @@ export function hasChoiceOptions(block: Rec): boolean {
   const options = container
     ? [container.options, container.items].find(Array.isArray)?.filter(isRec)
     : undefined;
-  return (options?.filter((option) => text(option.id) !== "").length ?? 0) > 0;
+  return (options?.filter((option) => optionIdOf(option) !== "").length ?? 0) > 0;
 }
 
 function claimLines(claims: OptionClaims): string[] {
@@ -122,9 +124,9 @@ function viewFromBlock(block: Rec, decision: Decision, selected: string): Choice
   return {
     title: text(block.title) || text(decision.container?.title),
     options: options
-      .filter((option) => text(option.id) !== "")
+      .filter((option) => optionIdOf(option) !== "")
       .map((option) => {
-        const id = text(option.id);
+        const id = optionIdOf(option);
         const claims = decision.claimsById.get(id) ?? EMPTY_OPTION_CLAIMS;
         return {
           id,
