@@ -752,7 +752,7 @@ fn conversation_ref_chips_match_shared_fixtures() {
     assert_eq!(checked, 14, "fixture chip cases");
 
     let stored = conversation_ref_fixture("03-stored-evidence-chips.json");
-    assert!(!stored["unverifiedCases"].as_array().unwrap().is_empty());
+    assert_eq!(stored["unverifiedCases"].as_array().unwrap().len(), 4);
     for case in stored["cases"].as_array().expect("cases") {
         let item: EvidenceItem = serde_json::from_value(case["evidence"].clone()).expect("item");
         let expected = &case["expected"];

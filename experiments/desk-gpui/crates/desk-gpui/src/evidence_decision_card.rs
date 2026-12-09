@@ -499,8 +499,8 @@ pub fn format_evidence_check_summary(verified: usize, failed: usize) -> Option<S
     }
 }
 
-pub const VOTE_REF_PURGED_CONVERSATION_KO: &str = "삭제된 인용";
-pub const VOTE_REF_CONVERSATION_KO: &str = "대화 인용";
+const VOTE_REF_PURGED_CONVERSATION_KO: &str = "삭제된 인용";
+const VOTE_REF_CONVERSATION_KO: &str = "대화 인용";
 
 pub fn format_vote_ref(raw: &str) -> String {
     let clean = sanitize_single_line_text(raw);
