@@ -501,8 +501,11 @@ pub async fn sync_global_hold_with_estop(db: &Arc<DeskDb>, fleet: &SharedFleetPr
     fleet.with_projector(|projector| apply_estop_observation(projector, active, epoch));
 }
 
-/// Applies one observed `(active, estop_epoch)` E-STOP reading: engaging (or re-engaging under a newer epoch) raises a fresh `pause` hold; a release lifts only a `pause` hold raised at an older epoch, so a stale reading never lifts a newer hold and `cancel` holds keep their drain-verified clear.
+/// Applies one observed `(active, estop_epoch)` E-STOP reading: stale epochs are ignored across both activations and releases, engaging under a newer epoch raises a fresh `pause` hold, and `cancel` holds keep their drain-verified clear.
 pub fn apply_estop_observation(projector: &mut FleetProjector, active: bool, estop_epoch: u64) {
+    if !projector.note_estop_observation(active, estop_epoch) {
+        return;
+    }
     let gate = projector.hold_gate();
     if !active {
         if matches!(gate.mode(), Some(HoldMode::Pause { .. })) {
@@ -1092,5 +1095,61 @@ mod tests {
             admit_pm_slice(&rt, &snaps, "p1", "claude"),
             AdmissionVerdict::Denied(GateDenyReason::GlobalHoldActive)
         );
+    }
+
+    #[test]
+    fn stale_active_reading_never_re_activates_a_released_hold_and_cancel_clear_reapplies_live_estop()
+     {
+        let rt = runtime(false);
+        rt.fleet.with_projector(|p| {
+            apply_estop_observation(p, true, 5);
+            assert!(p.hold_gate().is_active());
+            apply_estop_observation(p, false, 6);
+            assert!(!p.hold_gate().is_active());
+            apply_estop_observation(p, true, 5);
+            assert!(
+                !p.hold_gate().is_active(),
+                "stale active=true reading after newer release must never re-activate hold"
+            );
+            apply_estop_observation(p, true, 6);
+            assert!(
+                !p.hold_gate().is_active(),
+                "same-epoch active=true after release at epoch 6 must be ignored"
+            );
+            apply_estop_observation(p, true, 7);
+            assert_eq!(
+                p.hold_gate().mode(),
+                Some(HoldMode::Pause { estop_epoch: 7 })
+            );
+        });
+
+        let cold_rt = runtime(false);
+        cold_rt.fleet.with_projector(|p| {
+            apply_estop_observation(p, false, 6);
+            apply_estop_observation(p, true, 5);
+            assert!(
+                !p.hold_gate().is_active(),
+                "stale active=true after cold release observation must be ignored"
+            );
+        });
+
+        let cancel_rt = runtime(false);
+        let now = Instant::now();
+        cancel_rt.fleet.with_projector(|p| {
+            p.register_project("p1", now);
+            p.activate_global_hold(1, HoldMode::Cancel)
+                .expect("cancel hold");
+            apply_estop_observation(p, true, 3);
+            assert_eq!(p.hold_gate().mode(), Some(HoldMode::Cancel));
+            p.mark_project_drained(1, "p1").expect("drain p1");
+            p.clear_global_hold(1).expect("clear cancel hold");
+            assert!(!p.hold_gate().is_active());
+            apply_estop_observation(p, true, 3);
+            assert_eq!(
+                p.hold_gate().mode(),
+                Some(HoldMode::Pause { estop_epoch: 3 }),
+                "unchanged active E-STOP must re-apply as Pause after Cancel hold clears"
+            );
+        });
     }
 }

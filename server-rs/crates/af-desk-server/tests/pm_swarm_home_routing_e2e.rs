@@ -51,7 +51,7 @@ for i, arg in enumerate(argv):
         record["mcp"] = {"error": str(exc)}
 with open(os.path.join(log_dir, f"call-{idx}.json"), "w") as f:
     json.dump(record, f)
-if any("SLOW_TURN" in a for a in argv):
+if idx == 1 and any("SLOW_TURN" in a for a in argv):
     import time
     time.sleep(30)
 print(json.dumps({"type": "system", "subtype": "init", "session_id": f"claude-home-{idx}"}))
@@ -652,11 +652,113 @@ async fn interrupt_drops_the_wake_parked_for_a_queued_role_turn() {
     halt_running_role_turn("interrupt-drain", Halt::Interrupt).await;
 }
 
+#[tokio::test]
+async fn compact_drops_the_wake_parked_for_a_queued_role_turn() {
+    halt_running_role_turn("compact-drain", Halt::Compact).await;
+}
+
+#[tokio::test]
+async fn start_fresh_drops_the_wake_parked_for_the_archived_pm_session() {
+    let h = Harness::start("start-fresh-wake").await;
+    let (alpha, _) = h.project("Alpha").await;
+    let pm_sid = pm_session(&h, &alpha).await;
+    let (st, first) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{pm_sid}/messages"),
+            Some(json!({ "text": "SLOW_TURN first" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{first}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while h.call_count() < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "first turn never launched"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (st, second) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{pm_sid}/messages"),
+            Some(json!({ "text": "second" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{second}");
+    assert_eq!(parked_wakes(&h, &pm_sid), 1);
+
+    let (st, fresh) = h
+        .req(
+            Method::POST,
+            &format!("/api/orchestration/projects/{alpha}/pm/start-fresh"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{fresh}");
+    assert_eq!(fresh["archivedSessionId"], pm_sid);
+    assert_eq!(
+        parked_wakes(&h, &pm_sid),
+        0,
+        "start-fresh must drop parked wakes for the archived PM session"
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn messages_when_busy_interrupt_drops_parked_wakes() {
+    let h = Harness::start("when-busy-interrupt-wake").await;
+    let (alpha, _) = h.project("Alpha").await;
+    let pm_sid = pm_session(&h, &alpha).await;
+    let (st, first) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{pm_sid}/messages"),
+            Some(json!({ "text": "SLOW_TURN first" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{first}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while h.call_count() < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "first turn never launched"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (st, queued) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{pm_sid}/messages"),
+            Some(json!({ "text": "queued behind slow turn" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{queued}");
+    assert_eq!(parked_wakes(&h, &pm_sid), 1);
+
+    let (st, interrupting) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{pm_sid}/messages"),
+            Some(json!({ "text": "interrupt now", "whenBusy": "interrupt" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{interrupting}");
+    let detail = h.wait_idle(&pm_sid, 3).await;
+    assert_eq!(
+        parked_wakes(&h, &pm_sid),
+        0,
+        "whenBusy=interrupt must drop wakes of interrupted queued turns: {detail}"
+    );
+    h.finish().await;
+}
+
 #[derive(Clone, Copy)]
 enum Halt {
     HttpEstop,
     McpEstop,
     Interrupt,
+    Compact,
 }
 
 fn parked_wakes(h: &Harness, session_id: &str) -> usize {
@@ -724,6 +826,16 @@ async fn halt_running_role_turn(label: &str, halt: Halt) {
                 .req(
                     Method::POST,
                     &format!("/api/sessions/{pm_sid}/interrupt"),
+                    Some(json!({})),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{out}");
+        }
+        Halt::Compact => {
+            let (st, out) = h
+                .req(
+                    Method::POST,
+                    &format!("/api/sessions/{pm_sid}/compact"),
                     Some(json!({})),
                 )
                 .await;

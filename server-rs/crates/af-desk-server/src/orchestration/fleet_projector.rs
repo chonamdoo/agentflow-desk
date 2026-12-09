@@ -108,6 +108,8 @@ pub struct GlobalHoldGate {
     active_generation: Option<u64>,
     active_mode: Option<HoldMode>,
     last_generation: u64,
+    #[serde(default)]
+    last_estop_observed: Option<(u64, bool)>,
     drained_projects: BTreeSet<String>,
 }
 
@@ -166,6 +168,20 @@ impl GlobalHoldGate {
         self.last_generation
     }
 
+    /// Records an observed `(active, estop_epoch)` E-STOP reading and returns `true` when it should be applied; stale epochs are ignored across both activations and releases, while an unchanged active epoch may re-apply once a `cancel` hold clears.
+    pub fn note_estop_observation(&mut self, active: bool, estop_epoch: u64) -> bool {
+        match self.last_estop_observed {
+            Some((seen_epoch, _)) if estop_epoch < seen_epoch => false,
+            Some((seen_epoch, seen_active)) if estop_epoch == seen_epoch => {
+                active && seen_active && self.active_mode.is_none()
+            }
+            _ => {
+                self.last_estop_observed = Some((estop_epoch, active));
+                true
+            }
+        }
+    }
+
     /// Returns the set of projects that have reported `hold.drained` for the active generation.
     pub fn drained_projects(&self) -> &BTreeSet<String> {
         &self.drained_projects
@@ -178,6 +194,13 @@ impl GlobalHoldGate {
                 last: self.last_generation,
                 got: generation,
             });
+        }
+        if let HoldMode::Pause { estop_epoch } = mode
+            && self
+                .last_estop_observed
+                .is_none_or(|(seen_epoch, _)| estop_epoch > seen_epoch)
+        {
+            self.last_estop_observed = Some((estop_epoch, true));
         }
         self.last_generation = generation;
         self.active_generation = Some(generation);
@@ -275,6 +298,12 @@ impl GlobalHoldGate {
                 })
             }
             Some(HoldMode::Pause { .. }) => {
+                if self
+                    .last_estop_observed
+                    .is_none_or(|(seen_epoch, _)| observed_estop_epoch > seen_epoch)
+                {
+                    self.last_estop_observed = Some((observed_estop_epoch, false));
+                }
                 self.active_generation = None;
                 self.active_mode = None;
                 self.drained_projects.clear();
@@ -684,6 +713,11 @@ impl FleetProjector {
     pub fn clear_global_hold(&mut self, generation: u64) -> Result<(), HoldGateError> {
         let authoritative = self.authoritative_project_health();
         self.hold_gate.clear(generation, &authoritative)
+    }
+
+    /// Records an observed `(active, estop_epoch)` E-STOP reading on the hold gate and reports whether it should be applied.
+    pub fn note_estop_observation(&mut self, active: bool, estop_epoch: u64) -> bool {
+        self.hold_gate.note_estop_observation(active, estop_epoch)
     }
 
     /// Lifts the active `pause` hold when a newer E-STOP epoch reports release, without drain confirmation.

@@ -169,7 +169,7 @@ impl Batch3State {
         wake
     }
 
-    /// Parks `wake` under `own_turn_id` and returns the wake parked for `picked_turn_id` when a queue pick-up runs a different turn; returns `wake` unchanged when both are the same turn.
+    /// Atomically parks `wake` under `own_turn_id` and returns the wake parked for `picked_turn_id` when a queue pick-up runs a different turn; returns `wake` unchanged when both are the same turn.
     pub fn exchange_queued_turn_wake(
         &self,
         session_id: &str,
@@ -180,10 +180,22 @@ impl Batch3State {
         if own_turn_id == picked_turn_id {
             return wake;
         }
+        let mut guard = self
+            .queued_turn_wakes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(wake) = wake {
-            self.park_queued_turn_wake(session_id, own_turn_id, wake);
+            guard
+                .entry(session_id.to_string())
+                .or_default()
+                .insert(own_turn_id, wake);
         }
-        self.take_queued_turn_wake(session_id, picked_turn_id)
+        let parked = guard.get_mut(session_id)?;
+        let taken = parked.remove(picked_turn_id);
+        if parked.is_empty() {
+            guard.remove(session_id);
+        }
+        taken
     }
 
     /// Drops every wake parked for `session_id`, used when its queued turns are interrupted, stopped, halted, or archived.

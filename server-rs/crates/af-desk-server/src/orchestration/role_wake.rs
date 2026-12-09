@@ -296,7 +296,9 @@ pub async fn halt_role_turns(
     let result = run_db(db, |db| {
         let mut interrupted = 0;
         let mut first_err = None;
+        let mut touched_ids = Vec::new();
         for id in db.list_role_sessions_with_open_turns()? {
+            touched_ids.push(id.clone());
             match db.append_session_turn_message(&id, "interrupt", &json!({})) {
                 Ok(_) => interrupted += 1,
                 Err(DbError::Conflict {
@@ -308,9 +310,18 @@ pub async fn halt_role_turns(
                 }
             }
         }
-        first_err.map_or(Ok(interrupted), Err)
+        first_err.map_or(Ok((interrupted, touched_ids)), Err)
     })
     .await;
+    for id in &ids {
+        state.clear_queued_turn_wakes(id);
+    }
+    let result = result.map(|(interrupted, touched_ids)| {
+        for id in &touched_ids {
+            state.clear_queued_turn_wakes(id);
+        }
+        interrupted
+    });
     crate::event_hub::sync_db_events_and_notify(db, realtime).await;
     result
 }
