@@ -1239,7 +1239,7 @@
       "id": "r3-select-session",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "R3-15 직전 어시스턴트 카드의 옵션 표시 이름 그대로 소유자 메시지를 보내 세션 선택으로 집계한다",
+      "intent": "직전 어시스턴트 카드의 옵션 표시 이름 그대로 소유자 메시지를 보내 세션 선택으로 집계한다",
       "api": {
         "method": "POST",
         "path": "/api/sessions/$VAR_SID_1/messages",
@@ -1254,7 +1254,7 @@
       "id": "r3-select-bot",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "R3-15 1:1 봇 GenUI 블록에 옵션 id를 제출해 봇 선택으로 집계한다",
+      "intent": "1:1 봇 GenUI 블록에 옵션 id를 제출해 봇 선택으로 집계한다",
       "api": {
         "method": "POST",
         "path": "/api/bots/r3-proposer/genui/blk-r3-bot-ok/submit",
@@ -1267,10 +1267,40 @@
       }
     },
     {
+      "id": "r3-select-control-plain",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "파생 세션에 카드와 무관한 소유자 문장을 보내 일반 답변을 받는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_HANDOFF/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {
+          "text": "오늘 점심 메뉴는 무엇이 좋을까요"
+        }
+      }
+    },
+    {
+      "id": "r3-select-control-no-card",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "직전 항목이 카드 없는 일반 답변일 때 옵션 이름을 보내도 선택으로 집계되지 않는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_HANDOFF/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {
+          "text": "Option 1"
+        }
+      }
+    },
+    {
       "id": "r3-metrics-selected",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "R3-15 선택 두 건이 집계되고 추천이 없는 카드라 추천 일치 분모는 0임을 검증한다",
+      "intent": "선택 두 건만(카드 없는 직전 항목 뒤 메시지는 제외) 집계되고 추천이 없는 카드라 추천 일치 분모는 0임을 검증한다",
       "api": {
         "method": "GET",
         "path": "/api/decision-metrics/summary",
