@@ -1,0 +1,602 @@
+{
+  "schemaVersion": 1,
+  "id": "R01-decision-card-negatives",
+  "title": "선택지가 아닌 답변(설명·번호 목록·인사·표시 전용 a2ui·룸 일반 답변)에는 결정 카드가 생기지 않고, 양성 대조군(R1-08·R1-09)에서는 생긴다",
+  "category": "regression",
+  "ciBucket": "ci2",
+  "tiers": [
+    "T0_fake"
+  ],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [
+      {
+        "name": "main",
+        "initialFiles": {
+          "README.md": "# r1\n",
+          "src/target.rs": "pub fn a() {}\npub fn b() {}\n"
+        }
+      }
+    ],
+    "localSites": [],
+    "fakeProviders": {
+      "claude": {
+        "mode": "ok"
+      },
+      "codex": {
+        "mode": "ok"
+      },
+      "agy": {
+        "mode": "ok"
+      }
+    },
+    "seedProfileDirs": [
+      "acc-c1"
+    ],
+    "fakeScript": [
+      {
+        "provider": "claude",
+        "promptContains": "R1_PLAIN",
+        "action": "ok",
+        "responseText": "첫째 문단은 캐시가 무엇인지 설명합니다.\n\n둘째 문단은 캐시를 비우는 시점을 설명합니다."
+      },
+      {
+        "provider": "claude",
+        "promptContains": "R1_NUMBERED",
+        "action": "ok",
+        "responseText": "절차는 다음과 같습니다.\n1. 저장소를 내려받습니다.\n2. 의존성을 설치합니다.\n3. 테스트를 실행합니다.\n\n빠른 확인에는 A 또는 B를 쓰면 됩니다."
+      },
+      {
+        "provider": "claude",
+        "promptContains": "R1_THANKS",
+        "action": "ok",
+        "responseText": "천만에요. 필요하면 다시 불러 주세요."
+      },
+      {
+        "provider": "claude",
+        "promptContains": "R1_CLOSING",
+        "action": "ok",
+        "responseText": "수고하셨습니다."
+      },
+      {
+        "provider": "claude",
+        "promptContains": "R1_NONDECISION_A2UI",
+        "action": "ok",
+        "responseText": "현재 상태입니다.\n```a2ui\n{\"version\": \"v0.9\", \"catalogId\": \"agentflow.a2ui.v1\", \"components\": [{\"id\": \"root\", \"component\": \"Text\", \"text\": \"현재 상태 요약\"}]}\n```"
+      },
+      {
+        "provider": "claude",
+        "promptContains": "R1_REAL_CARD",
+        "action": "ok",
+        "responseText": "두 옵션을 비교했습니다.\n```a2ui\n{\"kind\": \"choice_list\", \"title\": \"Pick\", \"content\": {\"options\": [{\"id\": \"opt-1\", \"title\": \"Option 1\", \"pros\": [{\"text\": \"Touches target\", \"evidence\": [{\"kind\": \"file_line\", \"path\": \"src/target.rs\", \"line\": 2}]}]}, {\"id\": \"opt-2\", \"title\": \"Option 2\"}]}}\n```"
+      },
+      {
+        "provider": "claude",
+        "promptContains": "R1_ROOM_PLAIN",
+        "action": "ok",
+        "responseText": "일반 질문에 대한 답변입니다.\n<room_control action=\"complete\"/>"
+      },
+      {
+        "provider": "claude",
+        "promptContains": "R1_ROOM_THANKS",
+        "action": "ok",
+        "responseText": "감사합니다.\n<room_control action=\"complete\"/>"
+      },
+      {
+        "provider": "claude",
+        "promptContains": "R1_ROOM_CARD",
+        "action": "ok",
+        "responseText": "제안합니다.\n<action_proposal>{\"reason\": \"R1 positive control\", \"prompt\": \"Pick\", \"options\": [{\"optionId\": \"opt-1\", \"actionKind\": \"dismiss\", \"label\": \"OK\"}]}</action_proposal>\n<room_control action=\"complete\"/>"
+      }
+    ]
+  },
+  "clients": [
+    "clientA"
+  ],
+  "steps": [
+    {
+      "id": "r1-create-project",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "프로젝트를 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects",
+        "expectStatus": 201,
+        "body": {
+          "name": "R1 Project",
+          "path": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "proj_id": "/project/id"
+      }
+    },
+    {
+      "id": "r1-seed-sub-claude",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "claude 구독 계정을 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/provider-accounts",
+        "expectStatus": 201,
+        "body": {
+          "id": "acc-c1",
+          "providerKind": "claude",
+          "label": "claude-sub",
+          "authMode": "subscription_cli",
+          "profileIsolation": "isolated_dir",
+          "profileDir": "profiles/acc-c1",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "r1-create-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "룸 코디네이터 봇을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "r1-bot",
+          "slug": "r1-bot",
+          "displayName": "R1 Bot",
+          "role": "architect",
+          "agentHarness": "claude",
+          "accountId": "acc-c1"
+        }
+      }
+    },
+    {
+      "id": "r1-01-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-01: 설명 요청 산문 응답을 받는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "effort": "low",
+          "text": "R1_PLAIN 요청",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "sid_plain": "/sessionId"
+      }
+    },
+    {
+      "id": "r1-01-assert",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-01: 어시스턴트 항목에 genuiBlocks가 없다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_PLAIN",
+        "expectStatus": 200,
+        "expectArrayAny": {
+          "/items": {
+            "item": {
+              "kind": "assistant_message"
+            }
+          }
+        },
+        "expectArrayNone": {
+          "/items": {
+            "item": {
+              "genuiBlocks": {}
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "r1-02-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-02: 번호 목록 절차 설명 산문 응답을 받는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "effort": "low",
+          "text": "R1_NUMBERED 요청",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "sid_numbered": "/sessionId"
+      }
+    },
+    {
+      "id": "r1-02-assert",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-02: 어시스턴트 항목에 genuiBlocks가 없다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_NUMBERED",
+        "expectStatus": 200,
+        "expectArrayAny": {
+          "/items": {
+            "item": {
+              "kind": "assistant_message"
+            }
+          }
+        },
+        "expectArrayNone": {
+          "/items": {
+            "item": {
+              "genuiBlocks": {}
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "r1-03-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-03: 고맙다는 말 응답을 받는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "effort": "low",
+          "text": "R1_THANKS 요청",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "sid_thanks": "/sessionId"
+      }
+    },
+    {
+      "id": "r1-03-assert",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-03: 어시스턴트 항목에 genuiBlocks가 없다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_THANKS",
+        "expectStatus": 200,
+        "expectArrayAny": {
+          "/items": {
+            "item": {
+              "kind": "assistant_message"
+            }
+          }
+        },
+        "expectArrayNone": {
+          "/items": {
+            "item": {
+              "genuiBlocks": {}
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "r1-04-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-04: 마무리 인사 응답을 받는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "effort": "low",
+          "text": "R1_CLOSING 요청",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "sid_closing": "/sessionId"
+      }
+    },
+    {
+      "id": "r1-04-assert",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-04: 어시스턴트 항목에 genuiBlocks가 없다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_CLOSING",
+        "expectStatus": 200,
+        "expectArrayAny": {
+          "/items": {
+            "item": {
+              "kind": "assistant_message"
+            }
+          }
+        },
+        "expectArrayNone": {
+          "/items": {
+            "item": {
+              "genuiBlocks": {}
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "r1-05-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-05: 결정이 아닌 a2ui 표시 전용 surface 응답을 받는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "effort": "low",
+          "text": "R1_NONDECISION_A2UI 요청",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "sid_a2ui": "/sessionId"
+      }
+    },
+    {
+      "id": "r1-05-assert",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-05: 어시스턴트 항목에 genuiBlocks가 없다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_A2UI",
+        "expectStatus": 200,
+        "expectArrayAny": {
+          "/items": {
+            "item": {
+              "kind": "assistant_message"
+            }
+          }
+        },
+        "expectArrayNone": {
+          "/items": {
+            "item": {
+              "genuiBlocks": {}
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "r1-06-create-room",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-06: 룸을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms",
+        "expectStatus": 201,
+        "body": {
+          "roomId": "r1-room-plain",
+          "name": "R1 plain",
+          "mode": "coordinator",
+          "coordinatorBotId": "r1-bot",
+          "memberBotIds": [
+            "r1-bot"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r1-06-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-06: 룸 메시지를 보내 턴 종료까지 기다린다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/r1-room-plain/messages",
+        "expectStatus": 200,
+        "waitTerminal": "room",
+        "body": {
+          "content": "R1_ROOM_PLAIN"
+        }
+      }
+    },
+    {
+      "id": "r1-06-assert",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-06: 룸 action_proposal 카드 행이 0개다",
+      "api": {
+        "method": "GET",
+        "path": "/api/bots/rooms/r1-room-plain",
+        "expectStatus": 200
+      },
+      "dbAssert": [
+        {
+          "table": "p4_room_owner_cards",
+          "where": {
+            "room_id": "r1-room-plain",
+            "kind": "action_proposal"
+          },
+          "minRows": 0,
+          "maxRows": 0
+        }
+      ]
+    },
+    {
+      "id": "r1-07-create-room",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-07: 룸을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms",
+        "expectStatus": 201,
+        "body": {
+          "roomId": "r1-room-thanks",
+          "name": "R1 thanks",
+          "mode": "coordinator",
+          "coordinatorBotId": "r1-bot",
+          "memberBotIds": [
+            "r1-bot"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r1-07-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-07: 룸 메시지를 보내 턴 종료까지 기다린다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/r1-room-thanks/messages",
+        "expectStatus": 200,
+        "waitTerminal": "room",
+        "body": {
+          "content": "R1_ROOM_THANKS"
+        }
+      }
+    },
+    {
+      "id": "r1-07-assert",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-07: 룸 action_proposal 카드 행이 0개다",
+      "api": {
+        "method": "GET",
+        "path": "/api/bots/rooms/r1-room-thanks",
+        "expectStatus": 200
+      },
+      "dbAssert": [
+        {
+          "table": "p4_room_owner_cards",
+          "where": {
+            "room_id": "r1-room-thanks",
+            "kind": "action_proposal"
+          },
+          "minRows": 0,
+          "maxRows": 0
+        }
+      ]
+    },
+    {
+      "id": "r1-08-create-room",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-08: 룸을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms",
+        "expectStatus": 201,
+        "body": {
+          "roomId": "r1-room-card",
+          "name": "R1 card",
+          "mode": "coordinator",
+          "coordinatorBotId": "r1-bot",
+          "memberBotIds": [
+            "r1-bot"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r1-08-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-08: 룸 메시지를 보내 턴 종료까지 기다린다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/r1-room-card/messages",
+        "expectStatus": 200,
+        "waitTerminal": "room",
+        "body": {
+          "content": "R1_ROOM_CARD"
+        }
+      }
+    },
+    {
+      "id": "r1-08-assert",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-08: 룸 action_proposal 카드 행이 1개다",
+      "api": {
+        "method": "GET",
+        "path": "/api/bots/rooms/r1-room-card",
+        "expectStatus": 200
+      },
+      "dbAssert": [
+        {
+          "table": "p4_room_owner_cards",
+          "where": {
+            "room_id": "r1-room-card",
+            "kind": "action_proposal"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
+    },
+    {
+      "id": "r1-09-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-09 양성 대조: 정상 choice_list 펜스 응답을 받는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "projectId": "$VAR_PROJ_ID",
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "effort": "low",
+          "text": "R1_REAL_CARD 옵션 비교 요청",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "sid_real": "/sessionId"
+      }
+    },
+    {
+      "id": "r1-09-assert",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R1-09 양성 대조: 어시스턴트 항목에 genuiBlocks가 있다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_REAL",
+        "expectStatus": 200,
+        "expectArrayAny": {
+          "/items": {
+            "item": {
+              "genuiBlocks": {}
+            }
+          }
+        }
+      }
+    }
+  ]
+}
