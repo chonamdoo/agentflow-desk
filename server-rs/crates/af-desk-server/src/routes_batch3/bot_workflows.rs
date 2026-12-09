@@ -145,6 +145,13 @@ pub async fn handle_bot_workflows_subroute(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        if body["dryRun"] == Value::Bool(true) {
+            let r = run_db(ctx.db, move |db| {
+                db.dry_run_bot_workflow_definition(&bid, &wf_id)
+            })
+            .await;
+            return Some(reply(ctx, StatusCode::OK, false, r).await);
+        }
         let bid_stop = bid.clone();
         let stop_check = run_db(ctx.db, move |db| {
             let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bid_stop);
@@ -159,13 +166,6 @@ pub async fn handle_bot_workflows_subroute(
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
-        }
-        if body["dryRun"] == Value::Bool(true) {
-            let r = run_db(ctx.db, move |db| {
-                db.dry_run_bot_workflow_definition(&bid, &wf_id)
-            })
-            .await;
-            return Some(reply(ctx, StatusCode::OK, false, r).await);
         }
         let shadow_db = std::sync::Arc::clone(ctx.db);
         let shadow_bid = bid.clone();

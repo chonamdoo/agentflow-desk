@@ -1723,7 +1723,7 @@ async fn handle_automations(
                     let settings = af_desk_db::read_settings_json(&data_dir_fb);
                     let global_paused =
                         crate::policy_shadow::read_automations_globally_paused(&settings);
-                    let local_paused = !auto.enabled || db.is_automation_paused(&auto.id, None)?;
+                    let local_paused = db.is_automation_paused(&auto.id, None)?;
                     let project_paused = match pid_fb.as_deref() {
                         Some(p) => db.is_automation_paused(&auto.id, Some(p))?,
                         None => false,

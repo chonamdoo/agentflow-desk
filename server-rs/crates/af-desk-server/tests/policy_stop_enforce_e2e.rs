@@ -3,10 +3,15 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
+use af_desk_server::automation_engine::{
+    AutomationRuntime, AutomationSchedulerState, run_automation_scheduler_tick,
+};
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::power_gate::{FakePowerStateProvider, PowerGate, PowerStateProvider};
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -594,6 +599,200 @@ async fn estop_sweep_interrupts_running_desk_turns_and_leaves_af_bound_sessions_
         spoofed_reason_ev.is_none(),
         "owner interrupt request body must NOT forge reason=estop_active"
     );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn d1_d2_owner_decisions_delegate_boot_hold_disabled_automation_and_dry_run_e2e() {
+    let bh = StopFx::start(HostMode::BootHold, false).await;
+    let (st_bot_del, bot_del) = bh
+        .req(
+            Method::POST,
+            "/api/bots/bot-bh/delegate-af",
+            Some(json!({ "task": "blocked by boot hold" })),
+        )
+        .await;
+    assert_eq!(st_bot_del, StatusCode::CONFLICT, "{bot_del}");
+    assert_eq!(bot_del["error"]["code"], "host_boot_hold");
+
+    let (st_room_del, room_del) = bh
+        .req(
+            Method::POST,
+            "/api/bots/rooms/room-bh/delegate-af",
+            Some(json!({ "botId": "bot-bh", "task": "blocked by boot hold" })),
+        )
+        .await;
+    assert_eq!(st_room_del, StatusCode::CONFLICT, "{room_del}");
+    assert_eq!(room_del["error"]["code"], "host_boot_hold");
+    assert_eq!(bh.invocation_count(), 0);
+    bh.shutdown().await;
+
+    let fx = StopFx::start(HostMode::Normal, false).await;
+    let (st, proj) = fx
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "id": "proj-d2",
+                "name": "D2Proj",
+                "path": fx.repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+
+    let (st, disabled_auto) = fx
+        .req(
+            Method::POST,
+            "/api/automations",
+            Some(json!({
+                "name": "Disabled Auto D2",
+                "enabled": false,
+                "trigger": { "type": "cron", "cron": "* * * * *" },
+                "target": { "projectId": "proj-d2" },
+                "action": {
+                    "prompt": "D2_MANUAL_ALLOWED_ON_DISABLED",
+                    "provider": "claude",
+                },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{disabled_auto}");
+    let disabled_auto_id = disabled_auto["id"].as_str().expect("auto id").to_string();
+
+    let srv_state = fx.srv.as_ref().expect("server").state();
+    let rt = AutomationRuntime {
+        db: Arc::clone(srv_state.db.as_ref().expect("db")),
+        state: Arc::clone(&srv_state.batch3_state),
+        realtime: Arc::clone(&srv_state.batch4_state),
+        data_dir: srv_state.data_dir.clone().expect("data_dir"),
+    };
+    let awake_provider = FakePowerStateProvider::new(false, true, 1);
+    let power_gate =
+        PowerGate::from_provider(Arc::clone(&awake_provider) as Arc<dyn PowerStateProvider>);
+    let mut sched_state = AutomationSchedulerState::new(1_760_000_000_000);
+    let scheduled =
+        run_automation_scheduler_tick(&rt, &power_gate, &mut sched_state, 1_760_000_180_000).await;
+    assert!(
+        scheduled.is_empty(),
+        "scheduler must not start an enabled=false automation"
+    );
+    assert_eq!(fx.invocation_count(), 0);
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "automations": { "enabled": false } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, global_off_res) = fx
+        .req(
+            Method::POST,
+            &format!("/api/automations/{disabled_auto_id}/run"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{global_off_res}");
+    assert_eq!(global_off_res["error"]["code"], "scope_paused");
+    assert_eq!(fx.invocation_count(), 0);
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "automations": { "enabled": true } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, manual_res) = fx
+        .req(
+            Method::POST,
+            &format!("/api/automations/{disabled_auto_id}/run"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{manual_res}");
+    assert_eq!(manual_res["status"], "started");
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    while fx.invocation_count() < 1 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for fake provider invocation on enabled=false manual run"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(fx.invocation_count(), 1);
+
+    let (st, bot_res) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "name": "Paused Workflow Bot",
+                "role": "ops",
+                "provider": "claude",
+                "permissionTier": "T1",
+                "domains": ["custom"],
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_res}");
+    let bot_id = bot_res["bot"]["botId"]
+        .as_str()
+        .or_else(|| bot_res["botId"].as_str())
+        .expect("botId")
+        .to_string();
+    let (st, wf_res) = fx
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "name": "DryRun Paused Bot WF",
+                "steps": [{
+                    "kind": "check",
+                    "stepName": "check_ready",
+                    "predicate": { "stateKey": "ready", "op": "equals", "expected": true },
+                    "outputKey": "ready_ok"
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{wf_res}");
+    let wf_id = wf_res["workflow"]["workflowId"]
+        .as_str()
+        .or_else(|| wf_res["workflowId"].as_str())
+        .expect("workflowId")
+        .to_string();
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}"),
+            Some(json!({ "state": "paused" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, dry_res) = fx
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({ "dryRun": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "dryRun must not be blocked: {dry_res}");
+
+    let (st, real_wf_res) = fx
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{real_wf_res}");
+    assert_eq!(real_wf_res["error"]["code"], "scope_paused");
 
     fx.shutdown().await;
 }

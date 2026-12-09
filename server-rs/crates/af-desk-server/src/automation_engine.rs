@@ -1111,7 +1111,7 @@ pub async fn execute_manual_automation_run(
                 let settings = af_desk_db::read_settings_json(&wait_data_dir_for_db);
                 let global_paused =
                     crate::policy_shadow::read_automations_globally_paused(&settings);
-                let local_paused = !auto.enabled || db.is_automation_paused(&auto.id, None)?;
+                let local_paused = db.is_automation_paused(&auto.id, None)?;
                 let project_paused = match eff.as_deref() {
                     Some(pid) => db.is_automation_paused(&auto.id, Some(pid))?,
                     None => false,
@@ -1129,7 +1129,6 @@ pub async fn execute_manual_automation_run(
                 let resolved_provider = resolve_automation_provider(&auto);
                 let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
                 let approved_autonomy = auto.approved_autonomy.clone();
-                let auto_enabled = auto.enabled;
                 let auto_id_for_shadow = auto.id.clone();
                 let eff_for_shadow = eff.clone();
                 let mut si = json!({ "title": format!("[자동화] {}", auto.name), "provider": resolved_provider, "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised"), "status": "queued" });
@@ -1145,7 +1144,6 @@ pub async fn execute_manual_automation_run(
                     (
                         auto_id_for_shadow,
                         eff_for_shadow,
-                        auto_enabled,
                         resolved_provider,
                         requested_model,
                         approved_autonomy,
@@ -1158,7 +1156,6 @@ pub async fn execute_manual_automation_run(
             let (
                 shadow_auto_id,
                 shadow_eff_pid,
-                shadow_auto_enabled,
                 shadow_provider,
                 shadow_req_model,
                 shadow_approved_autonomy,
@@ -1167,10 +1164,9 @@ pub async fn execute_manual_automation_run(
                 let settings = af_desk_db::read_settings_json(&wait_data_dir);
                 let global_paused =
                     crate::policy_shadow::read_automations_globally_paused(&settings);
-                let local_paused = !shadow_auto_enabled
-                    || wait_db
-                        .is_automation_paused(&shadow_auto_id, None)
-                        .unwrap_or(false);
+                let local_paused = wait_db
+                    .is_automation_paused(&shadow_auto_id, None)
+                    .unwrap_or(false);
                 let project_paused = shadow_eff_pid.as_deref().is_some_and(|pid| {
                     wait_db
                         .is_automation_paused(&shadow_auto_id, Some(pid))
@@ -1261,7 +1257,6 @@ pub async fn execute_automation_run(
     triggered_by: &str,
     trigger_context: Option<&Value>,
     slot_work_key: Option<&str>,
-    _force_when_paused: bool,
 ) -> Result<AutomationRunRecord, AutomationExecuteError> {
     execute_automation_run_inner(
         runtime,
@@ -1299,7 +1294,7 @@ async fn execute_automation_run_inner(
         let eff_pid = resolve_effective_project_id(&db, &auto, pid_opt.as_deref());
         let settings = af_desk_db::read_settings_json(&data_dir);
         let global_paused = crate::policy_shadow::read_automations_globally_paused(&settings);
-        let local_paused = !auto.enabled || db.is_automation_paused(&auto.id, None)?;
+        let local_paused = db.is_automation_paused(&auto.id, None)?;
         let project_paused = match eff_pid.as_deref() {
             Some(pid) => db.is_automation_paused(&auto.id, Some(pid))?,
             None => false,
@@ -1339,7 +1334,6 @@ async fn execute_automation_run_inner(
         let shadow_db = Arc::clone(&db);
         let shadow_data_dir = data_dir.clone();
         let shadow_auto_id = auto.id.clone();
-        let shadow_auto_enabled = auto.enabled;
         let shadow_eff_pid = eff_pid.clone();
         let shadow_provider = resolved_provider.clone();
         let shadow_req_model = requested_model.clone();
@@ -1347,10 +1341,9 @@ async fn execute_automation_run_inner(
         crate::policy_shadow::spawn_shadow_task("automation_run", move || {
             let settings = af_desk_db::read_settings_json(&shadow_data_dir);
             let global_paused = crate::policy_shadow::read_automations_globally_paused(&settings);
-            let local_paused = !shadow_auto_enabled
-                || shadow_db
-                    .is_automation_paused(&shadow_auto_id, None)
-                    .unwrap_or(false);
+            let local_paused = shadow_db
+                .is_automation_paused(&shadow_auto_id, None)
+                .unwrap_or(false);
             let project_paused = shadow_eff_pid.as_deref().is_some_and(|pid| {
                 shadow_db
                     .is_automation_paused(&shadow_auto_id, Some(pid))
@@ -1624,7 +1617,7 @@ pub async fn run_automation_scheduler_tick(
             let eff_pid = resolve_effective_project_id(db, &auto_c, None);
             let settings = af_desk_db::read_settings_json(&sched_data_dir);
             let global_paused = crate::policy_shadow::read_automations_globally_paused(&settings);
-            let local_paused = !auto_c.enabled || db.is_automation_paused(&auto_c.id, None)?;
+            let local_paused = db.is_automation_paused(&auto_c.id, None)?;
             let project_paused = match eff_pid.as_deref() {
                 Some(pid) => db.is_automation_paused(&auto_c.id, Some(pid))?,
                 None => false,
@@ -1682,7 +1675,6 @@ pub async fn run_automation_scheduler_tick(
             "cron",
             None,
             Some(&slot_key),
-            false,
         )
         .await
         {
@@ -1808,7 +1800,6 @@ pub async fn dispatch_automation_event(
             "event",
             Some(payload),
             None,
-            false,
         )
         .await
         {

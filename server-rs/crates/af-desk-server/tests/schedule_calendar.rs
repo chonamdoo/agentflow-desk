@@ -716,7 +716,6 @@ async fn routine_run_failure_and_empty_prompt_fallback_clear_active_guard() {
             "title": "Fallback Title",
             "description": "Fallback Description",
             "scheduleMode": "off",
-            "paused": false,
             "promptMd": "   "
         })),
     )

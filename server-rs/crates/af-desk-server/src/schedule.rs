@@ -2636,7 +2636,7 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
     let rid_req = routine_id.clone();
     let source_owned = trigger_source.to_string();
     let host_mode_dispatch = runtime.state.current_host_mode();
-    let (run, bid, resolved_rid, prompt, deep_drill, workflow_id, workflow_run_id, routine_paused) =
+    let (run, bid, resolved_rid, prompt, deep_drill, workflow_id, workflow_run_id) =
         run_db(&db_ref, move |db| {
             if let Err(reason) =
                 crate::policy_shadow::enforce_stop_policy(db, host_mode_dispatch, false, false)
@@ -2655,17 +2655,9 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                 .as_str()
                 .unwrap_or(&rid_req)
                 .to_string();
-            let routine_paused = routine
-                .get("paused")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || routine.get("state").and_then(Value::as_str) == Some("paused");
-            if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
-                db,
-                host_mode_dispatch,
-                routine_paused || bot_paused,
-                false,
-            ) {
+            if let Err(reason) =
+                crate::policy_shadow::enforce_stop_policy(db, host_mode_dispatch, bot_paused, false)
+            {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
             let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
@@ -2719,7 +2711,6 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                 deep_drill,
                 workflow_id,
                 wf_run_id,
-                routine_paused,
             ))
         })
         .await?;
@@ -2747,7 +2738,7 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                         project_id: None,
                         reference_id: Some(shadow_rid),
                     },
-                    scope_paused: routine_paused || bot_paused,
+                    scope_paused: bot_paused,
                     project_paused: false,
                     requested_provider: req_provider,
                     requested_model: pref_model.as_deref(),

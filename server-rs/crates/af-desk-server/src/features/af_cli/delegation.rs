@@ -1057,19 +1057,6 @@ fn persist_failure_reason(err: &DbError) -> (&'static str, String) {
     }
 }
 
-async fn estop_block_code(db: &Arc<DeskDb>, recorded_epoch: Option<i64>) -> Option<&'static str> {
-    match run_db(db, |d| d.get_estop_state()).await {
-        Ok((estop_on, _, epoch_now)) => {
-            if estop_on || recorded_epoch.is_some_and(|epoch| epoch != epoch_now) {
-                Some("estop")
-            } else {
-                None
-            }
-        }
-        Err(_) => Some("estop_state_unavailable"),
-    }
-}
-
 async fn fail_delegation(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
@@ -1188,27 +1175,25 @@ async fn submit_persisted_delegation(
     };
 
     let deleg_host_mode = realtime.current_host_mode();
+    let recorded_epoch = attempt.estop_epoch;
     let deleg_stop_check = run_db(db, move |d| {
-        Ok(crate::policy_shadow::enforce_stop_policy(
-            d,
-            deleg_host_mode,
-            false,
-            false,
+        let (estop_on, _, epoch_now) = d.get_estop_state()?;
+        let epoch_changed = recorded_epoch.is_some_and(|epoch| epoch != epoch_now);
+        Ok(crate::policy_shadow::enforce_stop_with_input(
+            af_protocol::policy::StopInput {
+                host_mode: deleg_host_mode,
+                estop: estop_on || epoch_changed,
+                scope_paused: false,
+                project_paused: false,
+            },
         ))
     })
     .await;
-    if let Ok(Err(reason)) = deleg_stop_check {
+    if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(deleg_stop_check) {
         let code = not_called(reason.as_str());
         let reason_text = not_called_reason(code, crate::policy_shadow::stop_deny_message(reason));
         let upd = fail_pending(code, reason_text.clone());
         return fail_delegation(db, realtime, upd, code, reason_text, taint, prefill).await;
-    }
-
-    if let Some(blocked) = estop_block_code(db, attempt.estop_epoch).await {
-        let code = not_called(blocked);
-        let reason = not_called_reason(code, "긴급 중지(E-STOP) 상태 또는 이력 때문에");
-        let upd = fail_pending(code, reason.clone());
-        return fail_delegation(db, realtime, upd, code, reason, taint, prefill).await;
     }
 
     let Some(host_id) = desk_host_id(data_dir, &project_path, None).await else {
@@ -1222,27 +1207,25 @@ async fn submit_persisted_delegation(
     let argv = with_exec_args(with_host_arg(argv, &host_id), preset.exec_args(provider));
 
     let deleg_host_mode = realtime.current_host_mode();
+    let recorded_epoch = attempt.estop_epoch;
     let deleg_stop_check = run_db(db, move |d| {
-        Ok(crate::policy_shadow::enforce_stop_policy(
-            d,
-            deleg_host_mode,
-            false,
-            false,
+        let (estop_on, _, epoch_now) = d.get_estop_state()?;
+        let epoch_changed = recorded_epoch.is_some_and(|epoch| epoch != epoch_now);
+        Ok(crate::policy_shadow::enforce_stop_with_input(
+            af_protocol::policy::StopInput {
+                host_mode: deleg_host_mode,
+                estop: estop_on || epoch_changed,
+                scope_paused: false,
+                project_paused: false,
+            },
         ))
     })
     .await;
-    if let Ok(Err(reason)) = deleg_stop_check {
+    if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(deleg_stop_check) {
         let code = not_called(reason.as_str());
         let reason_text = not_called_reason(code, crate::policy_shadow::stop_deny_message(reason));
         let upd = fail_pending(code, reason_text.clone());
         return fail_delegation(db, realtime, upd, code, reason_text, taint, prefill).await;
-    }
-
-    if let Some(blocked) = estop_block_code(db, attempt.estop_epoch).await {
-        let code = not_called(blocked);
-        let reason = not_called_reason(code, "긴급 중지(E-STOP) 상태 또는 이력 때문에");
-        let upd = fail_pending(code, reason.clone());
-        return fail_delegation(db, realtime, upd, code, reason, taint, prefill).await;
     }
 
     let shadow_db = Arc::clone(db);
