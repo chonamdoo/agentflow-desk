@@ -33,6 +33,10 @@ const PENDING_PATH: &str = "tools/g1-wiring-pending.txt";
 const GPUI_ORCHESTRATION_PROTOCOL_PATH: &str =
     "experiments/desk-gpui/crates/desk-protocol/src/orchestration.rs";
 const WEB_ORCHESTRATION_API_PATH: &str = "app/apps/web/src/lib/api/http-orchestration.ts";
+const ANDROID_API_SERVICE_PATH: &str = "mobile/android/core/network/src/main/kotlin/com/agentflow/mobile/core/network/api/AgentFlowApiService.kt";
+const ANDROID_ORCHESTRATION_REPO_PATH: &str = "mobile/android/data/src/main/kotlin/com/agentflow/mobile/data/repository/ReadOnlyRepositoriesImpl.kt";
+const IOS_ORCHESTRATION_REPO_PATH: &str =
+    "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowData/RepositoriesImpl.swift";
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
 const FAKE_PROVIDER_SH: &str = r#"#!/bin/sh
@@ -757,13 +761,63 @@ fn verify_home_project_request_decoder_parity(
     Ok(())
 }
 
+fn verify_mobile_home_project_request_wiring_sources(
+    android_api_src: &str,
+    android_repo_src: &str,
+    ios_repo_src: &str,
+) -> Result<(), String> {
+    if !android_api_src.contains("@POST(\"/api/orchestration/home/project-request\")") {
+        return Err("missing Android @POST /api/orchestration/home/project-request".to_string());
+    }
+    if !android_api_src
+        .contains("@POST(\"/api/orchestration/home/project-request/{bindingId}/confirm\")")
+    {
+        return Err(
+            "missing Android @POST /api/orchestration/home/project-request/{bindingId}/confirm"
+                .to_string(),
+        );
+    }
+    if !ios_repo_src.contains("path: \"/api/orchestration/home/project-request\"") {
+        return Err("missing iOS POST /api/orchestration/home/project-request".to_string());
+    }
+    if !ios_repo_src.contains("/api/orchestration/home/project-request/\\(encodedBinding)/confirm")
+    {
+        return Err(
+            "missing iOS POST /api/orchestration/home/project-request/{bindingId}/confirm"
+                .to_string(),
+        );
+    }
+    for (name, repo_src) in [("Android", android_repo_src), ("iOS", ios_repo_src)] {
+        for needle in ["ambiguous_project_target", "delivered"] {
+            if !repo_src.contains(needle) {
+                return Err(format!(
+                    "{name} HomeProjectRequest decoder missing variant tag `{needle}`"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verify_repo_home_project_request_decoder_parity(repo_root: &Path) -> Result<(), String> {
     let mirror_src = include_str!("g1_wiring_gate.rs");
     let gpui_src = fs::read_to_string(repo_root.join(GPUI_ORCHESTRATION_PROTOCOL_PATH))
         .map_err(|err| format!("read {GPUI_ORCHESTRATION_PROTOCOL_PATH}: {err}"))?;
     let web_src = fs::read_to_string(repo_root.join(WEB_ORCHESTRATION_API_PATH))
         .map_err(|err| format!("read {WEB_ORCHESTRATION_API_PATH}: {err}"))?;
-    verify_home_project_request_decoder_parity(mirror_src, &gpui_src, &web_src)
+    verify_home_project_request_decoder_parity(mirror_src, &gpui_src, &web_src)?;
+
+    let android_api_src = fs::read_to_string(repo_root.join(ANDROID_API_SERVICE_PATH))
+        .map_err(|err| format!("read {ANDROID_API_SERVICE_PATH}: {err}"))?;
+    let android_repo_src = fs::read_to_string(repo_root.join(ANDROID_ORCHESTRATION_REPO_PATH))
+        .map_err(|err| format!("read {ANDROID_ORCHESTRATION_REPO_PATH}: {err}"))?;
+    let ios_repo_src = fs::read_to_string(repo_root.join(IOS_ORCHESTRATION_REPO_PATH))
+        .map_err(|err| format!("read {IOS_ORCHESTRATION_REPO_PATH}: {err}"))?;
+    verify_mobile_home_project_request_wiring_sources(
+        &android_api_src,
+        &android_repo_src,
+        &ios_repo_src,
+    )
 }
 
 struct ProbeResponse {
@@ -1708,6 +1762,43 @@ export function Updates() {
         .expect("read Web orchestration api");
     verify_home_project_request_decoder_parity(mirror_src, &gpui_src, &web_src)
         .expect("clean mirror/GPUI/Web decoder parity must pass");
+
+    let android_api_src =
+        fs::read_to_string(root.join(ANDROID_API_SERVICE_PATH)).expect("read Android API service");
+    let android_repo_src = fs::read_to_string(root.join(ANDROID_ORCHESTRATION_REPO_PATH))
+        .expect("read Android orchestration repo");
+    let ios_repo_src = fs::read_to_string(root.join(IOS_ORCHESTRATION_REPO_PATH))
+        .expect("read iOS orchestration repo");
+    verify_mobile_home_project_request_wiring_sources(
+        &android_api_src,
+        &android_repo_src,
+        &ios_repo_src,
+    )
+    .expect("clean Android/iOS home project-request wiring must pass");
+    let broken_android = android_api_src.replacen(
+        "@POST(\"/api/orchestration/home/project-request\")",
+        "@POST(\"/api/orchestration/home/broken-route\")",
+        1,
+    );
+    assert!(
+        verify_mobile_home_project_request_wiring_sources(
+            &broken_android,
+            &android_repo_src,
+            &ios_repo_src,
+        )
+        .is_err(),
+        "mutated Android route must fail G1 wiring check"
+    );
+    let broken_ios = ios_repo_src.replacen("ambiguous_project_target", "ambiguous_target", 1);
+    assert!(
+        verify_mobile_home_project_request_wiring_sources(
+            &android_api_src,
+            &android_repo_src,
+            &broken_ios,
+        )
+        .is_err(),
+        "mutated iOS decoder tag must fail G1 wiring check"
+    );
 
     let mutated_mirror_field =
         mirror_src.replacen("rename = \"sessionId\"", "rename = \"pmSessionId\"", 1);

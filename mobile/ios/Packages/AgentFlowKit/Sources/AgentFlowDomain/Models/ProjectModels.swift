@@ -257,3 +257,147 @@ public struct OrchestratorMessage: Identifiable, Codable, Sendable, Equatable, H
         self.isError = isError
     }
 }
+
+public struct ParsedHomeProjectDirective: Sendable, Equatable, Hashable {
+    public let projectName: String
+    public let content: String
+
+    public init(projectName: String, content: String) {
+        self.projectName = projectName
+        self.content = content
+    }
+}
+
+public func parseHomeProjectDirective(_ text: String) -> ParsedHomeProjectDirective? {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let prefixLength: Int
+    if trimmed.hasPrefix("/pm") {
+        prefixLength = 3
+    } else if trimmed.hasPrefix("/project") {
+        prefixLength = 8
+    } else {
+        return nil
+    }
+    let afterCommand = trimmed.dropFirst(prefixLength)
+    guard let firstScalar = afterCommand.unicodeScalars.first,
+          CharacterSet.whitespacesAndNewlines.contains(firstScalar) else {
+        return nil
+    }
+    let rest = String(afterCommand).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !rest.isEmpty else { return nil }
+    if let quote = rest.first, quote == "\"" || quote == "'" {
+        let afterOpening = rest.index(after: rest.startIndex)
+        guard let endQuote = rest[afterOpening...].firstIndex(of: quote) else {
+            return nil
+        }
+        let projectName = String(rest[afterOpening..<endQuote]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let afterClosing = rest.index(after: endQuote)
+        let content = String(rest[afterClosing...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !projectName.isEmpty, !content.isEmpty else { return nil }
+        return ParsedHomeProjectDirective(projectName: projectName, content: content)
+    }
+    guard let splitIdx = rest.firstIndex(where: { $0.isWhitespace }) else {
+        return nil
+    }
+    let projectName = String(rest[..<splitIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+    let content = String(rest[rest.index(after: splitIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !projectName.isEmpty, !content.isEmpty else { return nil }
+    return ParsedHomeProjectDirective(projectName: projectName, content: content)
+}
+
+public func homeProjectAmbiguityMessage(_ reason: String) -> String {
+    switch reason {
+    case "multiple_matches":
+        return "같은 이름의 프로젝트가 여러 개 있어요. 요청을 전달할 프로젝트를 선택해 주세요."
+    case "released_name":
+        return "이미 정리된 프로젝트 이름이에요. 활성 프로젝트 중에서 선택해 주세요."
+    default:
+        return "일치하는 프로젝트를 찾지 못했어요. 요청을 전달할 프로젝트를 아래에서 선택해 주세요."
+    }
+}
+
+public struct HomeProjectCandidate: Identifiable, Sendable, Equatable, Hashable {
+    public let projectId: String
+    public let projectName: String
+    public let targetEpoch: String
+
+    public var id: String { "\(projectId):\(targetEpoch)" }
+
+    public init(projectId: String, projectName: String, targetEpoch: String) {
+        self.projectId = projectId
+        self.projectName = projectName
+        self.targetEpoch = targetEpoch
+    }
+}
+
+public struct HomeProjectRequestInput: Sendable, Equatable, Hashable {
+    public let content: String
+    public let targetProjectId: String?
+    public let projectName: String?
+    public let targetEpoch: String?
+    public let homeMessageId: String?
+    public let requestId: String?
+    public let whenBusy: String?
+
+    public init(
+        content: String,
+        targetProjectId: String? = nil,
+        projectName: String? = nil,
+        targetEpoch: String? = nil,
+        homeMessageId: String? = nil,
+        requestId: String? = nil,
+        whenBusy: String? = nil
+    ) {
+        self.content = content
+        self.targetProjectId = targetProjectId
+        self.projectName = projectName
+        self.targetEpoch = targetEpoch
+        self.homeMessageId = homeMessageId
+        self.requestId = requestId
+        self.whenBusy = whenBusy
+    }
+}
+
+public struct ConfirmHomeProjectRequestInput: Sendable, Equatable, Hashable {
+    public let content: String
+    public let targetProjectId: String
+    public let targetEpoch: String
+
+    public init(content: String, targetProjectId: String, targetEpoch: String) {
+        self.content = content
+        self.targetProjectId = targetProjectId
+        self.targetEpoch = targetEpoch
+    }
+}
+
+public enum HomeProjectRequestResult: Sendable, Equatable, Hashable {
+    case delivered(bindingId: String, homeMessageId: String, projectId: String, sessionId: String)
+    case ambiguous(
+        bindingId: String,
+        homeMessageId: String,
+        reason: String,
+        candidates: [HomeProjectCandidate],
+        wakes: Int
+    )
+}
+
+public enum HomeProjectRequestUiState: Sendable, Equatable {
+    case idle
+    case sending(targetLabel: String, content: String)
+    case ambiguous(
+        bindingId: String,
+        reason: String,
+        content: String,
+        candidates: [HomeProjectCandidate],
+        confirmingProjectId: String?,
+        error: String?
+    )
+    case delivered(
+        bindingId: String,
+        projectId: String,
+        projectName: String,
+        sessionId: String,
+        content: String
+    )
+    case error(targetLabel: String, content: String, message: String)
+}

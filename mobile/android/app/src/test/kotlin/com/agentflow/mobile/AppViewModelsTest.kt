@@ -1,10 +1,18 @@
 package com.agentflow.mobile
 
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ConfirmHomeProjectRequestInput
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.HomeProjectCandidate
+import com.agentflow.mobile.core.model.HomeProjectRequestInput
+import com.agentflow.mobile.core.model.HomeProjectRequestResult
+import com.agentflow.mobile.core.model.HomeProjectRequestUiState
+import com.agentflow.mobile.core.model.ParsedHomeProjectDirective
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.parseHomeProjectDirective
 import com.agentflow.mobile.domain.mvi.HomeChatRole
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HomeInstructionReceipt
@@ -44,6 +52,7 @@ import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
 import com.agentflow.mobile.ui.screens.QrScanDebouncer
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.HomeViewModel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -567,5 +576,84 @@ class AppViewModelsTest {
             vm.setVisible(false)
             runCurrent()
         }
+    }
+
+    @Test
+    fun briefingViewModelRoutesProjectRequestsHandlesAmbiguityConfirmAndGuardsDuplicates() = runTest(mainDispatcher) {
+        val directive = parseHomeProjectDirective("/pm \"Alpha App\" Run CI checks")
+        assertEquals(ParsedHomeProjectDirective("Alpha App", "Run CI checks"), directive)
+
+        val confirmGate = CompletableDeferred<Result<HomeProjectRequestResult>>()
+        val sentInputs = mutableListOf<HomeProjectRequestInput>()
+        val confirmedIds = mutableListOf<String>()
+
+        val repo = object : QuickInstructionRepository {
+            override suspend fun resolveSession() = Result.failure<ProjectSessionSummary>(UnsupportedOperationException())
+            override suspend fun loadSession(sessionId: String) = Result.failure<ProjectSessionDetail>(UnsupportedOperationException())
+            override suspend fun send(sessionId: String?, text: String, selection: ChatModelOption?) =
+                Result.failure<HomeInstructionReceipt>(UnsupportedOperationException())
+
+            override suspend fun sendHomeProjectRequest(input: HomeProjectRequestInput): Result<HomeProjectRequestResult> {
+                sentInputs += input
+                return Result.success(
+                    HomeProjectRequestResult.Ambiguous(
+                        bindingId = "bind-1",
+                        homeMessageId = "hm-1",
+                        reason = "multiple_matches",
+                        candidates = listOf(
+                            HomeProjectCandidate("p-a", "Alpha A", "10"),
+                            HomeProjectCandidate("p-b", "Alpha B", "20"),
+                        ),
+                        wakes = 0,
+                    ),
+                )
+            }
+
+            override suspend fun confirmHomeProjectRequest(
+                bindingId: String,
+                input: ConfirmHomeProjectRequestInput,
+            ): Result<HomeProjectRequestResult> {
+                confirmedIds += input.targetProjectId
+                return confirmGate.await()
+            }
+        }
+
+        val vm = BriefingViewModel(repo)
+        vm.syncSession(connected = true, snapshotSessionId = null)
+        vm.selectProjectTarget("p-a")
+        vm.edit("/pm Alpha Fix flaky test")
+        vm.send(
+            sessionId = null,
+            projects = listOf(RegisteredProject(projectId = "p-a", name = "Alpha A")),
+        )
+        runCurrent()
+
+        assertEquals(listOf(HomeProjectRequestInput(content = "Fix flaky test", projectName = "Alpha")), sentInputs)
+        assertEquals("", vm.state.value.input)
+        val card = vm.state.value.projectRequestState as HomeProjectRequestUiState.Ambiguous
+        assertEquals(2, card.candidates.size)
+
+        vm.confirmProjectCandidate(card.candidates[0])
+        vm.confirmProjectCandidate(card.candidates[1])
+        runCurrent()
+        assertEquals(listOf("p-a"), confirmedIds)
+
+        confirmGate.complete(
+            Result.success(
+                HomeProjectRequestResult.Delivered(
+                    bindingId = "bind-1",
+                    homeMessageId = "hm-1",
+                    projectId = "p-a",
+                    sessionId = "pm-sess-a",
+                ),
+            ),
+        )
+        runCurrent()
+
+        val delivered = vm.state.value.projectRequestState as HomeProjectRequestUiState.Delivered
+        assertEquals("Alpha A", delivered.projectName)
+        assertEquals("pm-sess-a", delivered.sessionId)
+        vm.dismissProjectRequestCard()
+        assertEquals(HomeProjectRequestUiState.Idle, vm.state.value.projectRequestState)
     }
 }

@@ -428,6 +428,10 @@ fun AgentFlowAppShell(
                             snapshotSessionId = snapshot?.orchestratorSessionId,
                         )
                     }
+                    val activeProjects = snapshot?.projects.orEmpty()
+                    LaunchedEffect(activeProjects) {
+                        briefingViewModel.syncAvailableProjects(activeProjects)
+                    }
                     BriefingScreen(
                         home = homeState,
                         state = briefingState,
@@ -436,7 +440,7 @@ fun AgentFlowAppShell(
                         estopActive = snapshot?.estop?.active == true,
                         nowMs = nowMs,
                         onEdit = briefingViewModel::edit,
-                        onSend = briefingViewModel::send,
+                        onSend = { sid -> briefingViewModel.send(sid, activeProjects) },
                         onRetry = {
                             homeViewModel.refresh()
                             briefingViewModel.refresh()
@@ -460,6 +464,18 @@ fun AgentFlowAppShell(
                         onOpenBots = { selectTab(TopLevelTab.BOTS) },
                         onLoadModels = briefingViewModel::loadModels,
                         onSelectModel = briefingViewModel::selectModel,
+                        projects = activeProjects,
+                        onSelectProjectTarget = briefingViewModel::selectProjectTarget,
+                        onConfirmProjectCandidate = briefingViewModel::confirmProjectCandidate,
+                        onDismissProjectRequestCard = briefingViewModel::dismissProjectRequestCard,
+                        onOpenProjectSession = { _, projectName, targetSessionId ->
+                            push(
+                                AppDestination.ProjectSession(
+                                    sessionId = targetSessionId,
+                                    projectName = projectName,
+                                ),
+                            )
+                        },
                     )
                 }
                 entry<AppDestination.Approvals> {

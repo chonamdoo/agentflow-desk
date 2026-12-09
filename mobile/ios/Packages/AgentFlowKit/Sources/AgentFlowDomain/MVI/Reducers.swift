@@ -1061,6 +1061,9 @@ public struct OrchestratorState: Sendable, Equatable {
     public var sessionStatus: String?
     public var currentModel: String?
     public var selectedModel: ComposerModel?
+    public var selectedProjectId: String?
+    public var selectedProjectName: String?
+    public var projectRequestState: HomeProjectRequestUiState
     public var messages: [OrchestratorMessage]
     public var persistedMessages: [OrchestratorMessage]
     public var pendingMessages: [PendingOrchestratorPrompt]
@@ -1080,6 +1083,9 @@ public struct OrchestratorState: Sendable, Equatable {
         sessionStatus: String? = nil,
         currentModel: String? = nil,
         selectedModel: ComposerModel? = nil,
+        selectedProjectId: String? = nil,
+        selectedProjectName: String? = nil,
+        projectRequestState: HomeProjectRequestUiState = .idle,
         messages: [OrchestratorMessage] = [],
         persistedMessages: [OrchestratorMessage]? = nil,
         pendingMessages: [PendingOrchestratorPrompt] = [],
@@ -1098,6 +1104,9 @@ public struct OrchestratorState: Sendable, Equatable {
         self.sessionStatus = sessionStatus
         self.currentModel = currentModel
         self.selectedModel = selectedModel
+        self.selectedProjectId = selectedProjectId
+        self.selectedProjectName = selectedProjectName
+        self.projectRequestState = projectRequestState
         self.messages = messages
         self.persistedMessages = persistedMessages ?? messages
         self.pendingMessages = pendingMessages
@@ -1128,16 +1137,26 @@ public enum OrchestratorIntent: Sendable, Equatable {
     case sessionLoaded(ProjectSessionDetail, generation: Int)
     case loadFailed(String, generation: Int)
     case selectModel(ComposerModel?)
+    case selectProjectTarget(id: String?, name: String?)
+    case syncAvailableProjects([ProjectSummary])
     case updateComposer(String)
     case submitPrompt
     case promptAccepted(sessionId: String?, status: String?, sentText: String, sendToken: Int)
     case sendFailed(message: String, sentText: String, sendToken: Int)
+    case projectRequestResolved(HomeProjectRequestResult, content: String, fallbackTargetName: String, sendToken: Int)
+    case projectRequestFailed(targetLabel: String, content: String, message: String, sendToken: Int)
+    case confirmProjectCandidate(HomeProjectCandidate)
+    case projectCandidateConfirmed(HomeProjectRequestResult, chosenProjectName: String, bindingId: String)
+    case projectCandidateConfirmFailed(bindingId: String, message: String)
+    case dismissProjectRequestCard
     case resetForConnectionChange
 }
 
 public enum OrchestratorEffect: Sendable, Equatable {
     case fetchSession(knownSessionId: String?, resolveSession: Bool, generation: Int)
     case sendPrompt(text: String, model: ComposerModel?, sendToken: Int)
+    case sendHomeProjectRequest(input: HomeProjectRequestInput, fallbackTargetName: String, sendToken: Int)
+    case confirmHomeProjectRequest(bindingId: String, input: ConfirmHomeProjectRequestInput, chosenProjectName: String)
 }
 
 public struct OrchestratorReducer: MviReducer {
@@ -1211,6 +1230,28 @@ public struct OrchestratorReducer: MviReducer {
             next.selectedModel = model
             return ReduceResult(state: next)
 
+        case .selectProjectTarget(let id, let name):
+            let cleanId = id?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let cleanId, !cleanId.isEmpty {
+                next.selectedProjectId = cleanId
+                let cleanName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+                next.selectedProjectName = (cleanName?.isEmpty == false) ? cleanName : cleanId
+            } else {
+                next.selectedProjectId = nil
+                next.selectedProjectName = nil
+            }
+            return ReduceResult(state: next)
+
+        case .syncAvailableProjects(let projects):
+            guard let selectedId = next.selectedProjectId else { return ReduceResult(state: next) }
+            if let matched = projects.first(where: { $0.id == selectedId }) {
+                next.selectedProjectName = matched.name
+            } else {
+                next.selectedProjectId = nil
+                next.selectedProjectName = nil
+            }
+            return ReduceResult(state: next)
+
         case .updateComposer(let value):
             next.composerText = value
             return ReduceResult(state: next)
@@ -1221,6 +1262,39 @@ public struct OrchestratorReducer: MviReducer {
             next.nextSendToken += 1
             let token = next.nextSendToken
             next.activeSendToken = token
+            if let directive = parseHomeProjectDirective(trimmed) {
+                next.composerText = ""
+                next.isSending = true
+                next.errorMessage = nil
+                next.projectRequestState = .sending(targetLabel: directive.projectName, content: directive.content)
+                return ReduceResult(
+                    state: next,
+                    effects: [
+                        .sendHomeProjectRequest(
+                            input: HomeProjectRequestInput(content: directive.content, projectName: directive.projectName),
+                            fallbackTargetName: directive.projectName,
+                            sendToken: token
+                        )
+                    ]
+                )
+            }
+            if let targetProjectId = next.selectedProjectId {
+                let targetLabel = next.selectedProjectName ?? targetProjectId
+                next.composerText = ""
+                next.isSending = true
+                next.errorMessage = nil
+                next.projectRequestState = .sending(targetLabel: targetLabel, content: trimmed)
+                return ReduceResult(
+                    state: next,
+                    effects: [
+                        .sendHomeProjectRequest(
+                            input: HomeProjectRequestInput(content: trimmed, targetProjectId: targetProjectId),
+                            fallbackTargetName: targetLabel,
+                            sendToken: token
+                        )
+                    ]
+                )
+            }
             let pending = PendingOrchestratorPrompt(
                 sendToken: token,
                 baselineCount: next.persistedMessages.count,
@@ -1271,6 +1345,121 @@ public struct OrchestratorReducer: MviReducer {
                 next.composerText = sentText
             }
             next.errorMessage = message
+            return ReduceResult(state: next)
+
+        case .projectRequestResolved(let result, let content, let fallbackTargetName, let sendToken):
+            guard next.activeSendToken == sendToken else { return ReduceResult(state: next) }
+            next.activeSendToken = nil
+            next.isSending = false
+            switch result {
+            case .delivered(let bindingId, _, let projectId, let sessionId):
+                next.projectRequestState = .delivered(
+                    bindingId: bindingId,
+                    projectId: projectId,
+                    projectName: fallbackTargetName,
+                    sessionId: sessionId,
+                    content: content
+                )
+            case .ambiguous(let bindingId, _, let reason, let candidates, _):
+                next.projectRequestState = .ambiguous(
+                    bindingId: bindingId,
+                    reason: reason,
+                    content: content,
+                    candidates: candidates,
+                    confirmingProjectId: nil,
+                    error: nil
+                )
+            }
+            return ReduceResult(state: next)
+
+        case .projectRequestFailed(let targetLabel, let content, let message, let sendToken):
+            guard next.activeSendToken == sendToken else { return ReduceResult(state: next) }
+            next.activeSendToken = nil
+            next.isSending = false
+            if next.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                next.composerText = content
+            }
+            next.projectRequestState = .error(targetLabel: targetLabel, content: content, message: message)
+            return ReduceResult(state: next)
+
+        case .confirmProjectCandidate(let candidate):
+            guard case .ambiguous(
+                let bindingId,
+                let reason,
+                let content,
+                let candidates,
+                let confirmingProjectId,
+                _
+            ) = next.projectRequestState,
+            confirmingProjectId == nil else {
+                return ReduceResult(state: next)
+            }
+            next.projectRequestState = .ambiguous(
+                bindingId: bindingId,
+                reason: reason,
+                content: content,
+                candidates: candidates,
+                confirmingProjectId: candidate.projectId,
+                error: nil
+            )
+            return ReduceResult(
+                state: next,
+                effects: [
+                    .confirmHomeProjectRequest(
+                        bindingId: bindingId,
+                        input: ConfirmHomeProjectRequestInput(
+                            content: content,
+                            targetProjectId: candidate.projectId,
+                            targetEpoch: candidate.targetEpoch
+                        ),
+                        chosenProjectName: candidate.projectName
+                    )
+                ]
+            )
+
+        case .projectCandidateConfirmed(let result, let chosenProjectName, let expectedBindingId):
+            guard case .ambiguous(let bindingId, _, let content, _, _, _) = next.projectRequestState,
+                  bindingId == expectedBindingId else {
+                return ReduceResult(state: next)
+            }
+            switch result {
+            case .delivered(let resolvedBindingId, _, let projectId, let sessionId):
+                next.projectRequestState = .delivered(
+                    bindingId: resolvedBindingId,
+                    projectId: projectId,
+                    projectName: chosenProjectName,
+                    sessionId: sessionId,
+                    content: content
+                )
+            case .ambiguous(let nextBindingId, _, let nextReason, let nextCandidates, _):
+                next.projectRequestState = .ambiguous(
+                    bindingId: nextBindingId,
+                    reason: nextReason,
+                    content: content,
+                    candidates: nextCandidates,
+                    confirmingProjectId: nil,
+                    error: nil
+                )
+            }
+            return ReduceResult(state: next)
+
+        case .projectCandidateConfirmFailed(let expectedBindingId, let message):
+            guard case .ambiguous(let bindingId, let reason, let content, let candidates, _, _) = next.projectRequestState,
+                  bindingId == expectedBindingId else {
+                return ReduceResult(state: next)
+            }
+            next.projectRequestState = .ambiguous(
+                bindingId: bindingId,
+                reason: reason,
+                content: content,
+                candidates: candidates,
+                confirmingProjectId: nil,
+                error: message
+            )
+            return ReduceResult(state: next)
+
+        case .dismissProjectRequestCard:
+            next.projectRequestState = .idle
             return ReduceResult(state: next)
 
         case .resetForConnectionChange:

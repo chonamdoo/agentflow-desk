@@ -240,6 +240,15 @@ interface QuickInstructionRepository {
         text: String,
         selection: ChatModelOption? = null,
     ): Result<HomeInstructionReceipt>
+    suspend fun sendHomeProjectRequest(
+        input: com.agentflow.mobile.core.model.HomeProjectRequestInput,
+    ): Result<com.agentflow.mobile.core.model.HomeProjectRequestResult> =
+        Result.failure(UnsupportedOperationException("프로젝트 직접 요청을 지원하지 않습니다"))
+    suspend fun confirmHomeProjectRequest(
+        bindingId: String,
+        input: com.agentflow.mobile.core.model.ConfirmHomeProjectRequestInput,
+    ): Result<com.agentflow.mobile.core.model.HomeProjectRequestResult> =
+        Result.failure(UnsupportedOperationException("프로젝트 대상 확정을 지원하지 않습니다"))
 }
 
 interface ProjectSessionRepository {

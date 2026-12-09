@@ -1353,6 +1353,123 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         )
     }
 
+    public func sendHomeProjectRequest(_ input: HomeProjectRequestInput) async throws -> HomeProjectRequestResult {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 요청을 보낼 수 없습니다.")
+        }
+        let content = input.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty else {
+            throw DomainError.invalidInput("메시지를 입력하세요.")
+        }
+        let targetProjectId = input.targetProjectId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let projectName = input.projectName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTargetProjectId = (targetProjectId?.isEmpty == false) ? targetProjectId : nil
+        let cleanProjectName = (projectName?.isEmpty == false) ? projectName : nil
+        guard cleanTargetProjectId != nil || cleanProjectName != nil else {
+            throw DomainError.invalidInput("대상 프로젝트를 선택하세요.")
+        }
+        let dto: HomeProjectRequestResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/orchestration/home/project-request",
+            body: HomeProjectRequestBodyDTO(
+                content: content,
+                targetProjectId: cleanTargetProjectId,
+                projectName: cleanProjectName,
+                targetEpoch: Self.trimmedNonEmpty(input.targetEpoch),
+                homeMessageId: Self.trimmedNonEmpty(input.homeMessageId),
+                requestId: Self.trimmedNonEmpty(input.requestId),
+                whenBusy: Self.trimmedNonEmpty(input.whenBusy)
+            ),
+            bearerToken: token
+        )
+        return try Self.decodeHomeProjectRequestResult(dto)
+    }
+
+    public func confirmHomeProjectRequest(
+        bindingId: String,
+        input: ConfirmHomeProjectRequestInput
+    ) async throws -> HomeProjectRequestResult {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 요청을 확정할 수 없습니다.")
+        }
+        let cleanBinding = bindingId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanBinding.isEmpty,
+              !cleanBinding.contains("/"),
+              !cleanBinding.contains("\\"),
+              !cleanBinding.contains("..") else {
+            throw DomainError.invalidInput("잘못된 bindingId입니다.")
+        }
+        let encodedBinding = try encodedSegment(cleanBinding, field: "bindingId")
+        let content = input.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetProjectId = input.targetProjectId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetEpoch = input.targetEpoch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty else {
+            throw DomainError.invalidInput("메시지를 입력하세요.")
+        }
+        guard !targetProjectId.isEmpty, !targetEpoch.isEmpty else {
+            throw DomainError.invalidInput("대상 프로젝트 정보가 비어 있습니다.")
+        }
+        let dto: HomeProjectRequestResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/orchestration/home/project-request/\(encodedBinding)/confirm",
+            body: ConfirmHomeProjectRequestBodyDTO(
+                content: content,
+                targetProjectId: targetProjectId,
+                targetEpoch: targetEpoch
+            ),
+            bearerToken: token
+        )
+        return try Self.decodeHomeProjectRequestResult(dto)
+    }
+
+    private static func trimmedNonEmpty(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func decodeHomeProjectRequestResult(_ dto: HomeProjectRequestResponseDTO) throws -> HomeProjectRequestResult {
+        let kind = dto.kind?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch kind {
+        case "ambiguous_project_target":
+            guard let bindingId = Self.trimmedNonEmpty(dto.bindingId) else {
+                throw DomainError.serverRefused(code: "invalid_response", message: "확인 식별자가 비어 있습니다.")
+            }
+            let candidates = try (dto.candidates ?? []).map { candidate -> HomeProjectCandidate in
+                let projectId = Self.trimmedNonEmpty(candidate.projectId) ?? ""
+                let projectName = Self.trimmedNonEmpty(candidate.projectName) ?? Self.trimmedNonEmpty(candidate.name) ?? ""
+                let targetEpoch = Self.trimmedNonEmpty(candidate.targetEpoch) ?? ""
+                guard !projectId.isEmpty, !projectName.isEmpty, !targetEpoch.isEmpty else {
+                    throw DomainError.serverRefused(code: "invalid_response", message: "후보 프로젝트 정보가 올바르지 않습니다.")
+                }
+                return HomeProjectCandidate(projectId: projectId, projectName: projectName, targetEpoch: targetEpoch)
+            }
+            return .ambiguous(
+                bindingId: bindingId,
+                homeMessageId: Self.trimmedNonEmpty(dto.homeMessageId) ?? "",
+                reason: Self.trimmedNonEmpty(dto.reason) ?? "no_match",
+                candidates: candidates,
+                wakes: dto.wakes ?? 0
+            )
+        case "delivered", "direct_routed", "":
+            guard let projectId = dto.projectId?.trimmingCharacters(in: .whitespacesAndNewlines), !projectId.isEmpty,
+                  let sessionId = dto.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sessionId.isEmpty else {
+                throw DomainError.serverRefused(code: "invalid_response", message: "전달 응답에 프로젝트 또는 세션 ID가 없습니다.")
+            }
+            return .delivered(
+                bindingId: dto.bindingId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                homeMessageId: dto.homeMessageId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                projectId: projectId,
+                sessionId: sessionId
+            )
+        default:
+            throw DomainError.serverRefused(code: "invalid_response", message: "알 수 없는 응답 형식입니다 (\(kind)).")
+        }
+    }
+
     public func fetchEstopState() async throws -> EstopState {
         let (profile, token) = try await activeContext()
         let dto: EstopResponseDTO = try await apiClient.get(

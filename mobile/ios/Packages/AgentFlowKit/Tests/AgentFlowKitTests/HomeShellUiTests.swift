@@ -318,4 +318,93 @@ final class HomeShellUiTests: XCTestCase {
         XCTAssertEqual(store.state.messages.last?.text, "안녕하세요!")
         XCTAssertFalse(store.state.showsThinkingIndicator)
     }
+
+    func testHomeProjectDirectiveParserMatchesWebRules() {
+        XCTAssertEqual(
+            parseHomeProjectDirective("/pm alpha Ship fix"),
+            ParsedHomeProjectDirective(projectName: "alpha", content: "Ship fix")
+        )
+        XCTAssertEqual(
+            parseHomeProjectDirective("  /project \"My App\" Run suite  "),
+            ParsedHomeProjectDirective(projectName: "My App", content: "Run suite")
+        )
+        XCTAssertEqual(
+            parseHomeProjectDirective("/pm 'Another App' Check CI"),
+            ParsedHomeProjectDirective(projectName: "Another App", content: "Check CI")
+        )
+        XCTAssertNil(parseHomeProjectDirective("/pm alpha"))
+        XCTAssertNil(parseHomeProjectDirective("/pm \"unclosed App\""))
+        XCTAssertNil(parseHomeProjectDirective("/pm \"unclosed body"))
+        XCTAssertNil(parseHomeProjectDirective("hello /pm alpha test"))
+    }
+
+    func testOrchestratorReducerHomeProjectTargetAndConfirmSingleFlight() {
+        let reducer = OrchestratorReducer()
+        let selected = reducer.reduce(
+            state: OrchestratorState(),
+            intent: .selectProjectTarget(id: "p1", name: "Alpha")
+        )
+        XCTAssertEqual(selected.state.selectedProjectId, "p1")
+        XCTAssertEqual(selected.state.selectedProjectName, "Alpha")
+
+        var state = selected.state
+        state.composerText = "Build release"
+        let submitted = reducer.reduce(state: state, intent: .submitPrompt)
+        XCTAssertTrue(submitted.state.isSending)
+        XCTAssertEqual(submitted.state.composerText, "")
+        XCTAssertEqual(
+            submitted.effects,
+            [
+                .sendHomeProjectRequest(
+                    input: HomeProjectRequestInput(content: "Build release", targetProjectId: "p1"),
+                    fallbackTargetName: "Alpha",
+                    sendToken: 1
+                )
+            ]
+        )
+
+        let candA = HomeProjectCandidate(projectId: "p-a", projectName: "Alpha A", targetEpoch: "10")
+        let candB = HomeProjectCandidate(projectId: "p-b", projectName: "Alpha B", targetEpoch: "20")
+        let ambiguous = reducer.reduce(
+            state: submitted.state,
+            intent: .projectRequestResolved(
+                .ambiguous(bindingId: "bind-1", homeMessageId: "hm-1", reason: "multiple_matches", candidates: [candA, candB], wakes: 0),
+                content: "Build release",
+                fallbackTargetName: "Alpha",
+                sendToken: 1
+            )
+        )
+        XCTAssertFalse(ambiguous.state.isSending)
+        if case .ambiguous(let bindingId, let reason, _, let candidates, let confirming, let err) = ambiguous.state.projectRequestState {
+            XCTAssertEqual(bindingId, "bind-1")
+            XCTAssertEqual(reason, "multiple_matches")
+            XCTAssertEqual(candidates.count, 2)
+            XCTAssertNil(confirming)
+            XCTAssertNil(err)
+        } else {
+            XCTFail("Expected ambiguous card state")
+        }
+
+        let confirmFirst = reducer.reduce(state: ambiguous.state, intent: .confirmProjectCandidate(candA))
+        XCTAssertEqual(confirmFirst.effects.count, 1)
+        let duplicateTap = reducer.reduce(state: confirmFirst.state, intent: .confirmProjectCandidate(candB))
+        XCTAssertTrue(duplicateTap.effects.isEmpty)
+
+        let delivered = reducer.reduce(
+            state: confirmFirst.state,
+            intent: .projectCandidateConfirmed(
+                .delivered(bindingId: "bind-1", homeMessageId: "hm-1", projectId: "p-a", sessionId: "sess-a"),
+                chosenProjectName: "Alpha A",
+                bindingId: "bind-1"
+            )
+        )
+        if case .delivered(_, let pid, let pname, let sid, let content) = delivered.state.projectRequestState {
+            XCTAssertEqual(pid, "p-a")
+            XCTAssertEqual(pname, "Alpha A")
+            XCTAssertEqual(sid, "sess-a")
+            XCTAssertEqual(content, "Build release")
+        } else {
+            XCTFail("Expected delivered card state")
+        }
+    }
 }

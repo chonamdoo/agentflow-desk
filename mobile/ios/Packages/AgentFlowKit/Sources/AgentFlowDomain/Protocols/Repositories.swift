@@ -529,6 +529,11 @@ public protocol ProjectRepository: Sendable {
     func fetchIssues(projectId: String) async throws -> [IssueSummary]
     func resolveOrchestratorSession() async throws -> ProjectSessionSummary
     func sendOrchestratorPrompt(_ prompt: String, model: ComposerModel?) async throws -> OrchestratorPromptReceipt
+    func sendHomeProjectRequest(_ input: HomeProjectRequestInput) async throws -> HomeProjectRequestResult
+    func confirmHomeProjectRequest(
+        bindingId: String,
+        input: ConfirmHomeProjectRequestInput
+    ) async throws -> HomeProjectRequestResult
     func fetchSessionDetail(sessionId: String) async throws -> ProjectSessionDetail
     func sendSessionMessage(sessionId: String, text: String, model: ComposerModel?) async throws -> String
     func sendSessionMessage(
@@ -552,6 +557,17 @@ public extension ProjectRepository {
 
     func interruptSession(sessionId: String) async throws -> String {
         "interrupted"
+    }
+
+    func sendHomeProjectRequest(_ input: HomeProjectRequestInput) async throws -> HomeProjectRequestResult {
+        throw DomainError.serverRefused(code: "unsupported", message: "프로젝트 직접 요청을 지원하지 않습니다.")
+    }
+
+    func confirmHomeProjectRequest(
+        bindingId: String,
+        input: ConfirmHomeProjectRequestInput
+    ) async throws -> HomeProjectRequestResult {
+        throw DomainError.serverRefused(code: "unsupported", message: "프로젝트 대상 확정을 지원하지 않습니다.")
     }
 }
 

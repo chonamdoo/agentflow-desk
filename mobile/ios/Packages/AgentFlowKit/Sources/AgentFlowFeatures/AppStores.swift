@@ -563,7 +563,7 @@ public final class AppStores {
             }
         }
 
-        self.projects = ProjectsStore(initialState: ProjectsState(), reducer: ProjectsReducer()) { effect, dispatch in
+        let projectsStore = ProjectsStore(initialState: ProjectsState(), reducer: ProjectsReducer()) { effect, dispatch in
             Task {
                 switch effect {
                 case .fetchProjects:
@@ -583,6 +583,7 @@ public final class AppStores {
                 }
             }
         }
+        self.projects = projectsStore
 
         self.projectSession = Self.makeProjectSessionStore(
             projectRepo: projectRepo,
@@ -651,6 +652,53 @@ public final class AppStores {
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.sendFailed(message: Self.errorMessage(error), sentText: text, sendToken: sendToken))
+                    }
+                case .sendHomeProjectRequest(let input, let fallbackTargetName, let sendToken):
+                    do {
+                        let result = try await projectRepo.sendHomeProjectRequest(input)
+                        let resolvedName: String = switch result {
+                        case .delivered(_, _, let projectId, _):
+                            projectsStore.state.projects.first(where: { $0.id == projectId })?.name ?? fallbackTargetName
+                        case .ambiguous:
+                            fallbackTargetName
+                        }
+                        dispatch(
+                            .projectRequestResolved(
+                                result,
+                                content: input.content,
+                                fallbackTargetName: resolvedName,
+                                sendToken: sendToken
+                            )
+                        )
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(
+                            .projectRequestFailed(
+                                targetLabel: fallbackTargetName,
+                                content: input.content,
+                                message: Self.errorMessage(error),
+                                sendToken: sendToken
+                            )
+                        )
+                    }
+                case .confirmHomeProjectRequest(let bindingId, let input, let chosenProjectName):
+                    do {
+                        let result = try await projectRepo.confirmHomeProjectRequest(bindingId: bindingId, input: input)
+                        dispatch(
+                            .projectCandidateConfirmed(
+                                result,
+                                chosenProjectName: chosenProjectName,
+                                bindingId: bindingId
+                            )
+                        )
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(
+                            .projectCandidateConfirmFailed(
+                                bindingId: bindingId,
+                                message: Self.errorMessage(error)
+                            )
+                        )
                     }
                 }
             }

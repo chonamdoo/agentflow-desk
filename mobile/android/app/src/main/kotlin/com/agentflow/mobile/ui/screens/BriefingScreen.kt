@@ -14,6 +14,8 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -31,7 +33,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -50,6 +55,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -72,10 +78,14 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.HomeProjectCandidate
+import com.agentflow.mobile.core.model.HomeProjectRequestUiState
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostStatus
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.core.model.homeProjectAmbiguityMessage
 import com.agentflow.mobile.domain.mvi.BriefingReducer
 import com.agentflow.mobile.domain.mvi.BriefingUiState
 import com.agentflow.mobile.domain.mvi.HomeChatMessage
@@ -114,13 +124,19 @@ fun BriefingScreen(
     onOpenBots: () -> Unit = {},
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>> = { Result.success(emptyList()) },
     onSelectModel: (ChatModelOption?) -> Unit = {},
+    projects: List<RegisteredProject> = emptyList(),
+    onSelectProjectTarget: (String?) -> Unit = {},
+    onConfirmProjectCandidate: (HomeProjectCandidate) -> Unit = {},
+    onDismissProjectRequestCard: () -> Unit = {},
+    onOpenProjectSession: (projectId: String, projectName: String, sessionId: String) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
     val contentState = HomeContentState.from(home)
     val sessionId = state.sessionId
         ?: (contentState as? HomeContentState.Loaded)?.snapshot?.orchestratorSessionId
-    val canSend = BriefingReducer.canSend(state, sessionId)
+    val isConnected = contentState != HomeContentState.Unpaired && contentState !is HomeContentState.AuthExpired
+    val canSend = isConnected && BriefingReducer.canSend(state, sessionId)
     val topStatusPill = HomeBriefingHelpers.resolveTopStatusPill(
         contentState = contentState,
         estopActive = estopActive,
@@ -208,6 +224,22 @@ fun BriefingScreen(
                     onClickHeroPill = { heroStatusPill?.let { handlePillAction(it.action) } },
                 )
             }
+        }
+
+        HomeProjectRequestCard(
+            state = state.projectRequestState,
+            onConfirmCandidate = onConfirmProjectCandidate,
+            onDismiss = onDismissProjectRequestCard,
+            onOpenSession = onOpenProjectSession,
+        )
+
+        if (projects.isNotEmpty()) {
+            HomeProjectTargetPickerBar(
+                projects = projects,
+                selectedProjectId = state.selectedProjectId,
+                disabled = state.isSending || !isConnected,
+                onSelect = onSelectProjectTarget,
+            )
         }
 
         val canSelectModel = MobileScope.isMobileOwner(activeScope)
@@ -1064,6 +1096,403 @@ private fun HomeQuickActionsSheet(
                 badgeTone = StatusTone.NEEDS,
                 onClick = onOpenQaList,
             )
+        }
+    }
+}
+
+@Composable
+private fun HomeProjectTargetPickerBar(
+    projects: List<RegisteredProject>,
+    selectedProjectId: String?,
+    disabled: Boolean,
+    onSelect: (String?) -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
+    var expanded by remember { mutableStateOf(false) }
+    val selected = selectedProjectId?.let { id -> projects.firstOrNull { it.projectId == id } }
+    val label = selected?.let { "${it.name} · PM 직접 요청" } ?: "홈 전체"
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box {
+            Row(
+                modifier = Modifier
+                    .heightIn(min = 44.dp)
+                    .clip(pillShape)
+                    .background(tokens.s2, pillShape)
+                    .border(1.dp, if (selected != null) tokens.line2 else tokens.line, pillShape)
+                    .clickable(enabled = !disabled, role = Role.Button) { expanded = true }
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .testTag("home-project-target-picker"),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = DsIcons.Folder,
+                    contentDescription = null,
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (disabled) tokens.fg3 else tokens.fg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Icon(
+                    imageVector = DsIcons.ChevronDown,
+                    contentDescription = null,
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false },
+                modifier = Modifier.background(tokens.s2),
+            ) {
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = "홈 전체",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg,
+                        )
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelect(null)
+                    },
+                )
+                projects.forEach { project ->
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = "${project.name} · PM 직접 요청",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg,
+                            )
+                        },
+                        onClick = {
+                            expanded = false
+                            onSelect(project.projectId)
+                        },
+                    )
+                }
+            }
+        }
+
+        if (selected != null) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable(enabled = !disabled, role = Role.Button, onClickLabel = "프로젝트 지정 해제") {
+                        onSelect(null)
+                    }
+                    .testTag("home-project-target-clear"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .background(tokens.s2, CircleShape)
+                        .border(1.dp, tokens.line, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "프로젝트 지정 해제",
+                        tint = tokens.fg3,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun HomeProjectRequestCard(
+    state: HomeProjectRequestUiState,
+    onConfirmCandidate: (HomeProjectCandidate) -> Unit,
+    onDismiss: () -> Unit,
+    onOpenSession: (projectId: String, projectName: String, sessionId: String) -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val cardShape = RoundedCornerShape(AgentFlowRadius.lg)
+    when (state) {
+        HomeProjectRequestUiState.Idle -> Unit
+        is HomeProjectRequestUiState.Sending -> {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(cardShape)
+                    .background(tokens.s1, cardShape)
+                    .border(1.dp, tokens.line, cardShape)
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .testTag("home-project-request-sending"),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = tokens.running,
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "${state.targetLabel} PM에게 요청 전달 중",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = tokens.fg,
+                    )
+                    Text(
+                        text = state.content,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        is HomeProjectRequestUiState.Ambiguous -> {
+            val busy = state.confirmingProjectId != null
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(cardShape)
+                    .background(tokens.s1, cardShape)
+                    .border(1.dp, tokens.needs.copy(alpha = 0.45f), cardShape)
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                    .testTag("home-project-ambiguity-card"),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            StatusPill(text = "프로젝트 선택 필요", tone = StatusTone.NEEDS)
+                            Text(
+                                text = state.content,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.fg3,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            text = homeProjectAmbiguityMessage(state.reason),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .clickable(enabled = !busy, role = Role.Button, onClickLabel = "선택 취소", onClick = onDismiss),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "선택 취소",
+                            tint = tokens.fg3,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+
+                if (state.candidates.isNotEmpty()) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth().testTag("home-project-ambiguity-candidates"),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        state.candidates.forEach { candidate ->
+                            val isSelected = state.confirmingProjectId == candidate.projectId
+                            val btnShape = RoundedCornerShape(AgentFlowRadius.md)
+                            Row(
+                                modifier = Modifier
+                                    .heightIn(min = 44.dp)
+                                    .clip(btnShape)
+                                    .background(tokens.s2, btnShape)
+                                    .border(1.dp, tokens.line2, btnShape)
+                                    .clickable(enabled = !busy, role = Role.Button) {
+                                        onConfirmCandidate(candidate)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                                    .testTag("home-project-candidate-${candidate.projectId}"),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (isSelected) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(12.dp),
+                                        strokeWidth = 2.dp,
+                                        color = tokens.fg,
+                                    )
+                                }
+                                Text(
+                                    text = candidate.projectName,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (busy && !isSelected) tokens.fg3 else tokens.fg,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "선택할 수 있는 활성 프로젝트가 없어요. 먼저 프로젝트를 추가해 주세요.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                    )
+                }
+
+                val errorText = state.error?.takeIf { it.isNotBlank() }
+                if (errorText != null) {
+                    Text(
+                        text = errorText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.failed,
+                        modifier = Modifier.testTag("home-project-ambiguity-error"),
+                    )
+                }
+            }
+        }
+        is HomeProjectRequestUiState.Delivered -> {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(cardShape)
+                    .background(tokens.s1, cardShape)
+                    .border(1.dp, tokens.done.copy(alpha = 0.40f), cardShape)
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .testTag("home-project-request-delivered"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "${state.projectName} PM에게 요청을 전달했어요",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = tokens.fg,
+                    )
+                    Text(
+                        text = state.content,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val actionShape = RoundedCornerShape(AgentFlowRadius.md)
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 44.dp)
+                            .clip(actionShape)
+                            .background(tokens.s2, actionShape)
+                            .border(1.dp, tokens.line, actionShape)
+                            .clickable(role = Role.Button) {
+                                onOpenSession(state.projectId, state.projectName, state.sessionId)
+                            }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "PM 대화 보기",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.fg,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .clickable(role = Role.Button, onClickLabel = "결과 닫기", onClick = onDismiss),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "결과 닫기",
+                            tint = tokens.fg3,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+        }
+        is HomeProjectRequestUiState.Error -> {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(cardShape)
+                    .background(tokens.s1, cardShape)
+                    .border(1.dp, tokens.failed.copy(alpha = 0.42f), cardShape)
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .testTag("home-project-request-error"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "${state.targetLabel} 요청을 전달하지 못했어요",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = tokens.failed,
+                    )
+                    Text(
+                        text = state.message,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .clickable(role = Role.Button, onClickLabel = "오류 닫기", onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "오류 닫기",
+                        tint = tokens.fg3,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
         }
     }
 }

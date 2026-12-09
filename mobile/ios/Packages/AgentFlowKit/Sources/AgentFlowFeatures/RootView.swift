@@ -30,6 +30,7 @@ public struct RootView: View {
                             board: stores.board,
                             orchestrator: stores.orchestrator,
                             connection: stores.connection,
+                            projects: stores.projects,
                             modelRepository: stores.composerModelRepository,
                             unreadCount: stores.notifications.state.unreadCount,
                             qaPendingCount: stores.qa.state.awaitingApprovalCount,
@@ -37,6 +38,15 @@ public struct RootView: View {
                             onOpenCard: open,
                             onOpenConfirmations: { router.selectedTab = .confirmations },
                             onOpenProjects: { router.selectedTab = .projects },
+                            onOpenProjectSession: { _, projectName, sessionId in
+                                router.push(
+                                    .projectSession(
+                                        sessionId: sessionId,
+                                        projectName: projectName,
+                                        initialTitle: "\(projectName) PM"
+                                    )
+                                )
+                            },
                             onOpenQa: { router.push(.qaList) },
                             onOpenNotifications: { router.push(.notifications) },
                             onOpenHalt: { router.push(.halt) },

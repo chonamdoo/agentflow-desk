@@ -4,9 +4,13 @@ import android.content.Context
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.AfExitCode
+import com.agentflow.mobile.core.model.ConfirmHomeProjectRequestInput
 import com.agentflow.mobile.core.model.DateTimeValidationResult
 import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
+import com.agentflow.mobile.core.model.HomeProjectCandidate
+import com.agentflow.mobile.core.model.HomeProjectRequestInput
+import com.agentflow.mobile.core.model.HomeProjectRequestResult
 import com.agentflow.mobile.core.model.IncidentOverview
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionDetail
@@ -22,8 +26,11 @@ import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.AfActRequestDto
+import com.agentflow.mobile.core.network.dto.ConfirmHomeProjectRequestDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
+import com.agentflow.mobile.core.network.dto.HomeProjectRequestDto
+import com.agentflow.mobile.core.network.dto.HomeProjectRequestResponseDto
 import com.agentflow.mobile.core.network.dto.SendMessageInputDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
@@ -208,6 +215,54 @@ class QuickInstructionRepositoryImpl @Inject constructor(
             sessionId = body.sessionId?.takeIf { it.isNotBlank() } ?: sessionId,
         )
     }
+
+    override suspend fun sendHomeProjectRequest(
+        input: HomeProjectRequestInput,
+    ): Result<HomeProjectRequestResult> = runSuspendCatching {
+        requireWritableHost(hostRepository)
+        val content = input.content.trim()
+        require(content.isNotEmpty()) { "메시지를 입력하세요" }
+        val targetProjectId = input.targetProjectId?.trim()?.takeIf { it.isNotEmpty() }
+        val projectName = input.projectName?.trim()?.takeIf { it.isNotEmpty() }
+        require(targetProjectId != null || projectName != null) { "프로젝트를 지정해 주세요" }
+        val dto = HomeProjectRequestDto(
+            content = content,
+            targetProjectId = targetProjectId,
+            projectName = projectName,
+            targetEpoch = input.targetEpoch?.trim()?.takeIf { it.isNotEmpty() },
+            homeMessageId = input.homeMessageId?.trim()?.takeIf { it.isNotEmpty() },
+            requestId = input.requestId?.trim()?.takeIf { it.isNotEmpty() },
+            whenBusy = input.whenBusy?.trim()?.takeIf { it.isNotEmpty() },
+        )
+        val response = api.sendHomeProjectRequest(dto)
+        decodeHomeProjectResponse(response, "프로젝트 요청을 전달하지 못했습니다")
+    }
+
+    override suspend fun confirmHomeProjectRequest(
+        bindingId: String,
+        input: ConfirmHomeProjectRequestInput,
+    ): Result<HomeProjectRequestResult> = runSuspendCatching {
+        requireWritableHost(hostRepository)
+        val cleanBindingId = bindingId.trim()
+        require(
+            cleanBindingId.isNotEmpty() &&
+                !cleanBindingId.contains('/') &&
+                !cleanBindingId.contains('\\') &&
+                !cleanBindingId.contains(".."),
+        ) { "올바르지 않은 요청 식별자입니다" }
+        val content = input.content.trim()
+        val targetProjectId = input.targetProjectId.trim()
+        val targetEpoch = input.targetEpoch.trim()
+        require(content.isNotEmpty()) { "메시지를 입력하세요" }
+        require(targetProjectId.isNotEmpty() && targetEpoch.isNotEmpty()) { "대상 프로젝트 정보가 비어 있습니다" }
+        val dto = ConfirmHomeProjectRequestDto(
+            content = content,
+            targetProjectId = targetProjectId,
+            targetEpoch = targetEpoch,
+        )
+        val response = api.confirmHomeProjectRequest(cleanBindingId, dto)
+        decodeHomeProjectResponse(response, "프로젝트 확정에 실패했습니다")
+    }
 }
 
 @Singleton
@@ -372,6 +427,68 @@ private suspend fun fetchSessionDetailWithSnapshot(
     )
 }
 
+private fun requireWritableHost(hostRepository: HostConnectionRepository) {
+    val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+    if (!MobileScope.isMobileOwner(active.scope)) {
+        throw IllegalStateException("거부 — 보기만 권한에서는 메시지를 보낼 수 없습니다")
+    }
+}
+
+private fun decodeHomeProjectResponse(
+    response: retrofit2.Response<HomeProjectRequestResponseDto>,
+    fallbackError: String,
+): HomeProjectRequestResult {
+    if (response.code() == 401) throw UnauthorizedSessionException()
+    val body = response.body()
+    if (!response.isSuccessful || body == null) {
+        val err = parseApiError(response.errorBody()?.string())
+        throw IllegalStateException(
+            err?.message?.takeIf { it.isNotBlank() }
+                ?: "$fallbackError (HTTP ${response.code()})",
+        )
+    }
+    return when (body.kind.trim()) {
+        "ambiguous_project_target" -> {
+            val bindingId = body.bindingId.trim()
+            require(bindingId.isNotEmpty()) { "확인 식별자가 비어 있습니다" }
+            val candidates = body.candidates.map { candidate ->
+                val projectId = candidate.projectId.trim()
+                val projectName = (candidate.projectName ?: candidate.name)?.trim().orEmpty()
+                val targetEpoch = candidate.targetEpoch.trim()
+                require(projectId.isNotEmpty() && projectName.isNotEmpty() && targetEpoch.isNotEmpty()) {
+                    "후보 프로젝트 정보가 올바르지 않습니다"
+                }
+                HomeProjectCandidate(
+                    projectId = projectId,
+                    projectName = projectName,
+                    targetEpoch = targetEpoch,
+                )
+            }
+            HomeProjectRequestResult.Ambiguous(
+                bindingId = bindingId,
+                homeMessageId = body.homeMessageId.trim(),
+                reason = body.reason?.trim()?.takeIf { it.isNotEmpty() } ?: "no_match",
+                candidates = candidates,
+                wakes = body.wakes,
+            )
+        }
+        "delivered", "direct_routed", "" -> {
+            val projectId = body.projectId?.trim().orEmpty()
+            val sessionId = body.sessionId?.trim().orEmpty()
+            require(projectId.isNotEmpty() && sessionId.isNotEmpty()) {
+                "전달 응답에 프로젝트 또는 세션 ID가 없습니다"
+            }
+            HomeProjectRequestResult.Delivered(
+                bindingId = body.bindingId.trim(),
+                homeMessageId = body.homeMessageId.trim(),
+                projectId = projectId,
+                sessionId = sessionId,
+            )
+        }
+        else -> throw IllegalStateException("알 수 없는 응답 형식입니다 (${body.kind})")
+    }
+}
+
 private suspend fun dispatchSessionTurn(
     hostRepository: HostConnectionRepository,
     text: String,
@@ -379,10 +496,7 @@ private suspend fun dispatchSessionTurn(
     attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft> = emptyList(),
     call: suspend (SendMessageRequestDto) -> retrofit2.Response<SendMessageResponseDto>,
 ): SendMessageResponseDto {
-    val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
-    if (!MobileScope.isMobileOwner(active.scope)) {
-        throw IllegalStateException("거부 — 보기만 권한에서는 메시지를 보낼 수 없습니다")
-    }
+    requireWritableHost(hostRepository)
     val trimmed = text.trim()
     require(trimmed.isNotEmpty() || attachments.isNotEmpty()) { "메시지를 입력하세요" }
     val uploadAttachments = attachments
