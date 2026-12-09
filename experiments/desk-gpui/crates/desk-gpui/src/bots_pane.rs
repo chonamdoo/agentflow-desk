@@ -59,10 +59,10 @@ use crate::features::qa::state::{
     latest_attempt_for_platform,
 };
 use crate::genui_view::{
-    GenUiCallbacks, GenUiChoiceHandler, GenUiFormSubmitHandler, GenUiRenderContext,
-    GenUiToggleHandler, RoomActionProposalClick, RoomActionProposalClickHandler,
-    RoomActionProposalRenderCtx, parse_inline_a2ui_block, render_genui_block,
-    render_room_action_proposal_card,
+    GenUiCallbacks, GenUiChoiceHandler, GenUiFormSubmitHandler, GenUiLayoutProbe,
+    GenUiRenderContext, GenUiToggleHandler, RoomActionProposalClick,
+    RoomActionProposalClickHandler, RoomActionProposalRenderCtx, parse_inline_a2ui_block,
+    render_genui_block, render_room_action_proposal_card,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::media_preview::{
@@ -2561,6 +2561,7 @@ pub struct BotsPane {
     pub workspace_root: Option<PathBuf>,
     streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     pub layout_probe: Option<LayoutProbe>,
+    pub genui_layout_probe: Option<GenUiLayoutProbe>,
 }
 
 pub type LayoutProbe = std::sync::Arc<
@@ -2745,6 +2746,7 @@ impl BotsPane {
             workspace_root: None,
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             layout_probe: None,
+            genui_layout_probe: None,
         }
     }
 
@@ -9594,6 +9596,7 @@ impl BotsPane {
                                     pane.workspace_root.as_deref(),
                                     &pane.streaming_md_cache,
                                     pane.layout_probe.as_ref(),
+                                    pane.genui_layout_probe.clone(),
                                     &pane.tool_output_blobs,
                                     pane_for_list.clone(),
                                 );
@@ -10413,6 +10416,7 @@ impl BotsPane {
             genui_ctx.on_submit_typed = on_submit_typed;
             genui_ctx.accent_hex = accent_hex;
             genui_ctx.provenance = BlockProvenance::HostStored;
+            genui_ctx.layout_probe = self.genui_layout_probe.clone();
 
             for block in &visible_genui {
                 let block_el = render_genui_block(block, &genui_ctx);
@@ -11188,6 +11192,7 @@ impl BotsPane {
                 a2ui_tx: &self.inline_a2ui_tx,
                 streaming_md_cache: &self.streaming_md_cache,
                 on_click_link: Some(room_link_handler),
+                genui_probe: self.genui_layout_probe.clone(),
             };
             render_assistant_markdown_blocks_with_params(&room_md_params).into_any_element()
         };
@@ -17021,6 +17026,7 @@ struct RoomAssistantMarkdownParams<'a> {
     a2ui_tx: &'a async_channel::Sender<BotInlineA2UiAction>,
     streaming_md_cache: &'a Arc<Mutex<StreamingMarkdownCache>>,
     on_click_link: Option<SelectableLinkClickHandler>,
+    genui_probe: Option<GenUiLayoutProbe>,
 }
 
 struct SelectableMarkdownParams<'a> {
@@ -17454,6 +17460,7 @@ fn render_assistant_markdown_blocks_with_params(
                         ctx.banner_override =
                             Some("봇이 제안한 선택 카드 · 누르면 대화 메시지로 전송됩니다");
                         ctx.toggle_overrides = params.toggle_overrides.get(&block_id);
+                        ctx.layout_probe = params.genui_probe.clone();
                         container = container.child(render_genui_block(&a2ui_block, &ctx));
                         continue;
                     }
@@ -18823,6 +18830,7 @@ fn render_chat_message_bubble(
     workspace_root: Option<&Path>,
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     layout_probe: Option<&LayoutProbe>,
+    genui_probe: Option<GenUiLayoutProbe>,
     tool_output_blobs: &HashMap<String, ToolOutputBlobViewState>,
     pane_entity: Entity<BotsPane>,
 ) -> gpui::Stateful<gpui::Div> {
@@ -19037,6 +19045,7 @@ fn render_chat_message_bubble(
                     a2ui_tx: inline_a2ui_tx,
                     streaming_md_cache,
                     on_click_link: Some(link_handler),
+                    genui_probe,
                 });
             d.child(
                 div()

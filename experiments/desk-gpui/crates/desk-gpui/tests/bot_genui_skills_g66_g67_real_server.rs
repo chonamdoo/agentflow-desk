@@ -3,6 +3,7 @@
 #[path = "../src/main.rs"]
 mod desk_app_bin;
 
+pub(crate) use desk_app_bin::bot_chat_msg_to_view;
 pub(crate) use desk_app_bin::{
     CenterMode, ConfirmedSessionModelPatch, DeskApp, EmptyProjectSessionFallback,
     PendingDeleteConfirm, ProjectOverview, ProjectSelectionTarget, ProjectTaskItem,
@@ -29,7 +30,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{BotSkillItem, CreateBotRequest, DeskClient, DeskConfig, HostMode};
 use gpui::{
@@ -122,6 +123,44 @@ fn resolve_desk_server_bin() -> PathBuf {
     candidate
 }
 
+const DC4_CARD_REPLY: &str = "선택지를 비교했습니다.\n\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"배포 방식 선택\",\"options\":[{\"id\":\"opt-1\",\"title\":\"안 A\"},{\"id\":\"opt-2\",\"title\":\"안 B\"}]}\n```\n";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dc4Expect {
+    NoCard,
+    Card,
+    EvidenceCard,
+}
+
+const DC4_EVIDENCE_REPLY: &str = "근거가 있는 선택지입니다.\n\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"구현 방식 선택\",\"options\":[{\"id\":\"a\",\"title\":\"안 A\",\"pros\":[{\"text\":\"빠름\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/m.rs\",\"line\":10}]}]},{\"id\":\"b\",\"title\":\"안 B\"}]}\n```\n";
+
+const DC4_HOST_BLOCK_ID: &str = "dc4-host-blk";
+
+const DC4_CASES: &[(&str, &str, Dc4Expect)] = &[
+    (
+        "R1_PLAIN",
+        "설명 요청에 답합니다.\n\n두 번째 문단도 일반 산문입니다.",
+        Dc4Expect::NoCard,
+    ),
+    (
+        "R1_NUMBERED",
+        "절차는 다음과 같습니다.\n\n1. 설정을 연다\n2. 값을 바꾼다\n3. 저장한다\n\nA 또는 B를 쓰면 됩니다.",
+        Dc4Expect::NoCard,
+    ),
+    (
+        "R1_THANKS",
+        "천만에요. 필요하면 다시 불러 주세요.",
+        Dc4Expect::NoCard,
+    ),
+    ("R1_CLOSING", "수고하셨습니다.", Dc4Expect::NoCard),
+    ("R1_REAL_CARD", DC4_CARD_REPLY, Dc4Expect::Card),
+    (
+        "R1_EVIDENCE_CARD",
+        DC4_EVIDENCE_REPLY,
+        Dc4Expect::EvidenceCard,
+    ),
+];
+
 fn write_fake_codex_and_af(bin_dir: &Path, data_dir: &Path, prompt_log: &Path) -> PathBuf {
     std::fs::create_dir_all(bin_dir).expect("bin_dir");
     let af_bin = bin_dir.join("af");
@@ -135,10 +174,24 @@ fn write_fake_codex_and_af(bin_dir: &Path, data_dir: &Path, prompt_log: &Path) -
     )
     .expect("write af");
     std::fs::set_permissions(&af_bin, std::fs::Permissions::from_mode(0o755)).expect("chmod af");
+    let mut reply_cases = String::from("case \"$last\" in\n");
+    for (marker, reply, _) in DC4_CASES {
+        let reply_file = bin_dir.join(format!("reply-{marker}.jsonl"));
+        let event = json!({
+            "type": "item.completed",
+            "item": { "id": "m1", "type": "agent_message", "text": reply }
+        });
+        std::fs::write(&reply_file, format!("{event}\n")).expect("write reply");
+        reply_cases.push_str(&format!(
+            "*{marker}*) cat \"{}\"; exit 0;;\n",
+            reply_file.display()
+        ));
+    }
+    reply_cases.push_str("esac\n");
     std::fs::write(
         &codex_bin,
         format!(
-            "#!/bin/sh\nset -eu\nfor arg do last=$arg; done\nprintf '%s\\n---TURN---\\n' \"$last\" >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"gpui-real-thread\"}}'\nprintf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"GPUI 실서버 턴 완료\"}}}}'\n",
+            "#!/bin/sh\nset -eu\nfor arg do last=$arg; done\nprintf '%s\\n---TURN---\\n' \"$last\" >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"gpui-real-thread\"}}'\n{reply_cases}printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"GPUI 실서버 턴 완료\"}}}}'\n",
             prompt_log.display()
         ),
     )
@@ -158,6 +211,127 @@ fn write_fake_codex_and_af(bin_dir: &Path, data_dir: &Path, prompt_log: &Path) -
     )
     .expect("write tools.lock.json");
     af_bin
+}
+
+struct Dc4Conversation {
+    marker: &'static str,
+    expect: Dc4Expect,
+    bot_id: String,
+    conversation_id: Option<String>,
+    messages: Vec<desk_protocol::BotChatMessage>,
+    genui_blocks: Vec<desk_protocol::GenUiBlock>,
+}
+
+async fn dc4_bot_conversation(
+    client: &DeskClient,
+    marker: &'static str,
+    expected: &str,
+    expect: Dc4Expect,
+) -> Dc4Conversation {
+    let created = client
+        .create_bot(&CreateBotRequest {
+            slug: format!("gpui-dc4-{}", marker.to_ascii_lowercase().replace('_', "-")),
+            display_name: format!("GPUI DC4 {marker}"),
+            kind: "specialist".to_string(),
+            role: "ops".to_string(),
+            autonomy_level: 2,
+            write_mode: Some("workspace_write".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("create dc4 bot");
+    client
+        .send_bot_message(&created.bot_id, &format!("{marker} 요청입니다"), None)
+        .await
+        .expect("send_bot_message");
+    let page = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let page = client
+                .list_bot_messages_page(&created.bot_id, None, None, 40)
+                .await
+                .expect("list_bot_messages_page");
+            if page
+                .messages
+                .iter()
+                .any(|m| m.role == "assistant" && m.content.trim() == expected.trim())
+            {
+                return page;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("wait assistant reply for {marker}"));
+    let genui_blocks = client
+        .list_bot_genui(&created.bot_id)
+        .await
+        .expect("list_bot_genui");
+    Dc4Conversation {
+        marker,
+        expect,
+        bot_id: created.bot_id,
+        conversation_id: page.conversation_id,
+        messages: page.messages,
+        genui_blocks,
+    }
+}
+
+type Dc4Probes = (
+    crate::bots_pane::LayoutProbe,
+    crate::genui_view::GenUiLayoutProbe,
+);
+
+fn dc4_snapshot(probes: &Dc4Probes) -> Vec<(String, gpui::Bounds<gpui::Pixels>)> {
+    let layout = probes.0.lock().expect("layout probe");
+    let genui = probes.1.lock().expect("genui probe");
+    layout
+        .iter()
+        .map(|(k, v)| (k.to_string(), *v))
+        .chain(genui.iter().map(|(k, v)| (k.clone(), *v)))
+        .collect()
+}
+
+fn dc4_render_conversation(
+    any_win: AnyWindowHandle,
+    cx: &mut App,
+    pane: &Entity<BotsPane>,
+    probes: &Dc4Probes,
+    bots: &[BotListItemView],
+    bot_id: &str,
+    conversation_id: Option<String>,
+    messages: Vec<crate::bots_pane::BotChatMessageView>,
+    blocks: Vec<desk_protocol::GenUiBlock>,
+) -> Vec<(String, gpui::Bounds<gpui::Pixels>)> {
+    probes.0.lock().expect("layout probe").clear();
+    probes.1.lock().expect("genui probe").clear();
+    let bots = bots.to_vec();
+    let selected = bot_id.to_string();
+    any_win
+        .update(cx, |_, window, cx| {
+            pane.update(cx, |p, cx| {
+                p.set_bots(bots, Some(selected.clone()), cx);
+                p.apply_bot_messages_page(
+                    &selected,
+                    crate::bots_pane::BotMessagesPageUpdate {
+                        requested_at: Instant::now(),
+                        request_generation: None,
+                        requested_conversation_id: None,
+                        response_conversation_id: conversation_id,
+                        before_seq: None,
+                        messages,
+                        has_more: false,
+                        next_before_seq: None,
+                    },
+                    cx,
+                );
+                p.set_genui_blocks(&selected, blocks, cx);
+            });
+            for _ in 0..4 {
+                window.draw(cx).clear();
+            }
+        })
+        .expect("render conversation");
+    dc4_snapshot(probes)
 }
 
 fn start_isolated_server(
@@ -343,7 +517,7 @@ fn main() {
         .build()
         .expect("tokio rt");
 
-    let (bot, skills) = rt.block_on(async {
+    let (bot, skills, dc4_convs, dc4_bots, host_block) = rt.block_on(async {
         let client = DeskClient::new(DeskConfig::new(base_url.clone(), token).expect("cfg"))
             .expect("client");
         let (st, acc) = http_post_json(
@@ -450,27 +624,89 @@ fn main() {
         .await
         .expect("wait genui turn");
 
-        let bots = client.list_bots().await.expect("list_bots");
-        let bot = bots
-            .into_iter()
+        let mut dc4_convs = Vec::new();
+        for (marker, reply, expect) in DC4_CASES {
+            dc4_convs.push(dc4_bot_conversation(&client, marker, reply, *expect).await);
+        }
+
+        let host_bot = client
+            .create_bot(&CreateBotRequest {
+                slug: "gpui-dc4-host-genui".to_string(),
+                display_name: "GPUI DC4 Host GenUI".to_string(),
+                kind: "specialist".to_string(),
+                role: "ops".to_string(),
+                autonomy_level: 2,
+                write_mode: Some("workspace_write".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("create host genui bot");
+        let (st, host_post) = http_post_json(
+            &base_url,
+            token,
+            &format!("/api/bots/{}/genui", host_bot.bot_id),
+            json!({
+                "blockId": DC4_HOST_BLOCK_ID,
+                "kind": "choice_list",
+                "title": "서버 저장 선택",
+                "content": {
+                    "options": [
+                        {
+                            "id": "a",
+                            "title": "안 A",
+                            "pros": [{
+                                "text": "빠름",
+                                "evidence": [{ "kind": "file_line", "path": "src/m.rs", "line": 10 }]
+                            }]
+                        },
+                        { "id": "b", "title": "안 B" }
+                    ]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, 201, "{host_post}");
+        let host_blocks = client
+            .list_bot_genui(&host_bot.bot_id)
+            .await
+            .expect("list_bot_genui");
+        let host_block = (host_bot.bot_id.clone(), host_blocks);
+
+        let summaries = client.list_bots().await.expect("list_bots");
+        let bot = summaries
+            .iter()
             .find(|b| b.bot_id == created.bot_id)
+            .cloned()
             .expect("bot summary");
-        (bot, skills)
+        let dc4_bots: Vec<_> = summaries
+            .into_iter()
+            .filter(|b| {
+                b.bot_id == host_bot.bot_id || dc4_convs.iter().any(|c| c.bot_id == b.bot_id)
+            })
+            .collect();
+        (bot, skills, dc4_convs, dc4_bots, host_block)
     });
 
     let dispatched: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let dispatched_ref = Arc::clone(&dispatched);
-    let bot_slot = std::cell::RefCell::new(Some((bot, skills)));
+    let bot_slot = std::cell::RefCell::new(Some((bot, skills, dc4_convs, dc4_bots, host_block)));
 
     Application::new().run(move |cx: &mut App| {
-        let (bot, skills) = bot_slot.borrow_mut().take().expect("bot slot");
+        let (bot, skills, dc4_convs, dc4_bots, host_block) =
+            bot_slot.borrow_mut().take().expect("bot slot");
         let bot_id = bot.bot_id.clone();
         let bot_view = BotListItemView::from_summary(bot.clone());
         let cb = test_callbacks(Arc::clone(&dispatched_ref));
+        let probes: Dc4Probes = (
+            Arc::new(Mutex::new(Default::default())),
+            Arc::new(Mutex::new(Default::default())),
+        );
         let pane = cx.new(|cx| {
             let mut p = BotsPane::new(cx, cb);
             p.set_theme(ThemeMode::Dark, cx);
             p.set_cloud_context(None, HostMode::Normal, true, cx);
+            p.layout_probe = Some(Arc::clone(&probes.0));
+            p.genui_layout_probe = Some(Arc::clone(&probes.1));
             p.set_bots(vec![bot_view], Some(bot_id.clone()), cx);
             p.set_bot_skills(&bot_id, skills, cx);
             p
@@ -522,6 +758,119 @@ fn main() {
         assert!(
             prompt_captured.contains("- target: canary"),
             "{prompt_captured}"
+        );
+
+        let all_bot_views: Vec<BotListItemView> = std::iter::once(bot.clone())
+            .chain(dc4_bots.iter().cloned())
+            .map(BotListItemView::from_summary)
+            .collect();
+        let client_notice = crate::evidence_decision_card::evidence_provenance_notice_ko(
+            crate::evidence_decision_card::BlockProvenance::ClientParsed,
+        );
+        let has_size =
+            |b: &gpui::Bounds<gpui::Pixels>| b.size.width > px(0.0) && b.size.height > px(0.0);
+
+        for conv in &dc4_convs {
+            let views: Vec<_> = conv
+                .messages
+                .iter()
+                .cloned()
+                .map(crate::bot_chat_msg_to_view)
+                .collect();
+            let assistant_id = views
+                .iter()
+                .find(|v| v.role == "assistant")
+                .map(|v| v.message_id.clone())
+                .expect("assistant view");
+            assert!(views.iter().any(|v| v.role == "user"), "{}", conv.marker);
+            let keys = dc4_render_conversation(
+                any_win,
+                cx,
+                &pane,
+                &probes,
+                &all_bot_views,
+                &conv.bot_id,
+                conv.conversation_id.clone(),
+                views,
+                conv.genui_blocks.clone(),
+            );
+            let key_names: Vec<&str> = keys.iter().map(|(k, _)| k.as_str()).collect();
+            assert!(
+                keys.iter()
+                    .any(|(k, b)| k == "bots-stream-msg-body" && has_size(b)),
+                "{}: message body not laid out: {key_names:?}",
+                conv.marker
+            );
+            let card_prefix = format!("genui-block:{assistant_id}:a2ui:");
+            let notice_prefix = format!("genui-evidence-notice:{assistant_id}:a2ui:");
+            let cards: Vec<_> = keys
+                .iter()
+                .filter(|(k, _)| k.starts_with("genui-block:"))
+                .collect();
+            let notices: Vec<_> = keys
+                .iter()
+                .filter(|(k, _)| k.starts_with("genui-evidence-notice:"))
+                .collect();
+            match conv.expect {
+                Dc4Expect::NoCard => {
+                    assert!(cards.is_empty(), "{}: {key_names:?}", conv.marker);
+                    assert!(notices.is_empty(), "{}: {key_names:?}", conv.marker);
+                }
+                Dc4Expect::Card | Dc4Expect::EvidenceCard => {
+                    assert_eq!(cards.len(), 1, "{}: {key_names:?}", conv.marker);
+                    assert!(
+                        cards[0].0.starts_with(&card_prefix) && has_size(&cards[0].1),
+                        "{}: {key_names:?}",
+                        conv.marker
+                    );
+                    if conv.expect == Dc4Expect::EvidenceCard {
+                        assert_eq!(notices.len(), 1, "{}: {key_names:?}", conv.marker);
+                        assert!(
+                            notices[0].0.starts_with(&notice_prefix)
+                                && notices[0].0.ends_with(client_notice)
+                                && has_size(&notices[0].1),
+                            "{}: {key_names:?}",
+                            conv.marker
+                        );
+                    } else {
+                        assert!(notices.is_empty(), "{}: {key_names:?}", conv.marker);
+                    }
+                }
+            }
+        }
+
+        let (host_bot_id, host_blocks) = host_block;
+        let host_keys = dc4_render_conversation(
+            any_win,
+            cx,
+            &pane,
+            &probes,
+            &all_bot_views,
+            &host_bot_id,
+            None,
+            Vec::new(),
+            host_blocks,
+        );
+        let host_names: Vec<&str> = host_keys.iter().map(|(k, _)| k.as_str()).collect();
+        let host_notice_key = crate::evidence_decision_card::evidence_notice_probe_key(
+            DC4_HOST_BLOCK_ID,
+            crate::evidence_decision_card::BlockProvenance::HostStored,
+        );
+        assert!(
+            host_keys
+                .iter()
+                .any(|(k, b)| *k == format!("genui-block:{DC4_HOST_BLOCK_ID}") && has_size(b)),
+            "{host_names:?}"
+        );
+        assert!(
+            host_keys
+                .iter()
+                .any(|(k, b)| *k == host_notice_key && has_size(b)),
+            "{host_names:?}"
+        );
+        assert!(
+            !host_keys.iter().any(|(k, _)| k.ends_with(client_notice)),
+            "{host_names:?}"
         );
 
         println!("BOT_GENUI_SKILLS_GPUI_REAL_SERVER_PASS");

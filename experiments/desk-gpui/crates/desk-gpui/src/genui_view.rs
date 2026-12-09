@@ -1165,6 +1165,16 @@ pub fn render_genui_block(block: &GenUiBlock, ctx: &GenUiRenderContext<'_>) -> D
         effective.grounding_skipped(),
         ctx,
     )
+    .when_some(ctx.layout_probe.clone(), |el, probe| {
+        let block_key = format!("genui-block:{}", block.block_id);
+        el.on_children_prepainted(move |children, _, _| {
+            if let Some(bounds) = children.iter().copied().reduce(|a, b| a.union(&b))
+                && let Ok(mut map) = probe.lock()
+            {
+                map.insert(block_key.clone(), bounds);
+            }
+        })
+    })
 }
 
 pub fn is_interactive_genui_view(resolved: &GenUiResolvedView) -> bool {
