@@ -26,6 +26,8 @@ pub const MAX_OPTIONS_JSON_BYTES: usize = 32 * 1024;
 pub const MAX_EVIDENCE_JSON_BYTES: usize = 16 * 1024;
 pub const MAX_BLOCK_EVIDENCE_BYTES: usize = 32 * 1024;
 pub const MAX_BLOCK_CLAIMS: usize = 54;
+pub(crate) const GENUI_CONTAINER_PATHS: [&[&str]; 4] =
+    [&["content", "payload"], &["content"], &["payload"], &[]];
 pub const EVIDENCE_OUTPUT_DISPLAY_LINES: usize = 6;
 
 pub const EVIDENCE_REJECTED_TEXT: &str = "제시된 근거의 구조가 규칙과 맞지 않아 제외했습니다";
@@ -1007,14 +1009,14 @@ pub fn normalize_room_evidence_agent_input(
     })
 }
 
-fn non_empty_str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+pub(crate) fn non_empty_str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     obj.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
-fn is_optionless_genui_block(root: &Map<String, Value>) -> bool {
+pub(crate) fn is_optionless_genui_block(root: &Map<String, Value>) -> bool {
     let content_obj = root.get("content").and_then(Value::as_object);
     let raw_kind = non_empty_str_field(root, "kind")
         .or_else(|| non_empty_str_field(root, "componentType"))
@@ -1023,7 +1025,13 @@ fn is_optionless_genui_block(root: &Map<String, Value>) -> bool {
     raw_kind.is_some_and(|k| k.eq_ignore_ascii_case("form"))
 }
 
-fn resolve_genui_options_key(
+pub(crate) fn genui_block_allows_options(block: &Value) -> bool {
+    block
+        .as_object()
+        .is_none_or(|root| !is_optionless_genui_block(root))
+}
+
+pub(crate) fn resolve_genui_options_key(
     container: &Map<String, Value>,
     allow_options: bool,
 ) -> Option<&'static str> {
@@ -1049,7 +1057,10 @@ fn resolve_genui_options_key(
     }
 }
 
-fn container_has_any_evidence_field(container: &Map<String, Value>, allow_options: bool) -> bool {
+pub(crate) fn container_has_any_evidence_field(
+    container: &Map<String, Value>,
+    allow_options: bool,
+) -> bool {
     if EVIDENCE_TOP_LEVEL_KEYS
         .iter()
         .any(|k| container.contains_key(*k))

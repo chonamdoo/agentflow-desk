@@ -3647,8 +3647,13 @@ async fn execute_room_chain(
                     .or(safe_summary.as_deref())
                     .unwrap_or(&safe_content)
                     .to_string();
-                let action_proposal = parsed
-                    .action_proposal
+                let grounded_proposal = ground_room_action_proposal(
+                    runtime,
+                    &req.room_id,
+                    parsed.action_proposal.clone(),
+                )
+                .await;
+                let action_proposal = grounded_proposal
                     .as_ref()
                     .and_then(proposal_spec_to_db_insert);
 
@@ -4090,6 +4095,26 @@ fn latest_owner_steer_message(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(neutralize_room_prompt_text)
+}
+
+async fn ground_room_action_proposal(
+    runtime: &RoomRunnerRuntime,
+    room_id: &str,
+    proposal: Option<ActionProposalSpec>,
+) -> Option<ActionProposalSpec> {
+    let spec = proposal?;
+    let Ok(root) =
+        crate::workspace_isolation::ensure_room_workspace_dir(&runtime.data_dir, room_id)
+    else {
+        return Some(spec);
+    };
+    let mut owned = spec.clone();
+    let grounded = tokio::task::spawn_blocking(move || {
+        crate::decision_grounding::FileLineGrounder::new(&root).ground_action_proposal(&mut owned);
+        owned
+    })
+    .await;
+    Some(grounded.unwrap_or(spec))
 }
 
 fn proposal_spec_to_db_insert(spec: &ActionProposalSpec) -> Option<RoomActionProposalInsert> {

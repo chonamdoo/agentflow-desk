@@ -1,0 +1,412 @@
+use std::collections::HashSet;
+use std::path::Path;
+
+use serde_json::{Map, Value, json};
+
+use crate::agy_routing::redact_clean_text;
+use crate::decision_evidence::{
+    GENUI_CONTAINER_PATHS, is_optionless_genui_block, non_empty_str_field,
+    normalize_genui_block_agent_input, resolve_genui_options_key,
+};
+use crate::decision_grounding::FileLineGrounder;
+
+pub const A2UI_CATALOG_ID: &str = "agentflow.a2ui.v1";
+const RESERVED_COMPONENT_IDS: [&str; 8] = [
+    "root", "col", "title", "list", "unv_head", "unv_list", "rec", "confirm",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A2uiFence {
+    pub index: usize,
+    pub json: String,
+}
+
+fn parse_fence_open(trimmed: &str) -> Option<(char, usize, &str)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == first as u8).count();
+    if len < 3 {
+        return None;
+    }
+    let rest = &trimmed[len..];
+    if first == '`' && rest.contains('`') {
+        return None;
+    }
+    Some((first, len, rest))
+}
+
+fn is_fence_close(trimmed: &str, fence_char: char, min_len: usize) -> bool {
+    let len = trimmed
+        .bytes()
+        .take_while(|&b| b == fence_char as u8)
+        .count();
+    len >= min_len && trimmed[len..].trim().is_empty()
+}
+
+fn is_a2ui_lang(lang: &str) -> bool {
+    lang.eq_ignore_ascii_case("a2ui") || lang.eq_ignore_ascii_case("genui")
+}
+
+pub fn extract_a2ui_fences(text: &str) -> Vec<A2uiFence> {
+    let mut fences = Vec::new();
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut lang_is_a2ui = false;
+    let mut code_lines: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        match in_fence {
+            None => {
+                if let Some((fc, flen, rest)) = parse_fence_open(trimmed) {
+                    in_fence = Some((fc, flen));
+                    lang_is_a2ui = is_a2ui_lang(rest.trim());
+                    code_lines.clear();
+                }
+            }
+            Some((fc, flen)) => {
+                if is_fence_close(trimmed, fc, flen) {
+                    if lang_is_a2ui {
+                        fences.push(A2uiFence {
+                            index: fences.len(),
+                            json: code_lines.join("\n"),
+                        });
+                    }
+                    in_fence = None;
+                    code_lines.clear();
+                } else {
+                    code_lines.push(line);
+                }
+            }
+        }
+    }
+    if in_fence.is_some() && lang_is_a2ui {
+        fences.push(A2uiFence {
+            index: fences.len(),
+            json: code_lines.join("\n"),
+        });
+    }
+    fences
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecisionKind {
+    ChoiceList,
+    Form,
+}
+
+fn decision_kind(block: &Value) -> Option<DecisionKind> {
+    let root = block.as_object()?;
+    if is_optionless_genui_block(root) {
+        return Some(DecisionKind::Form);
+    }
+    let content = root.get("content").and_then(Value::as_object);
+    let raw = non_empty_str_field(root, "kind")
+        .or_else(|| non_empty_str_field(root, "componentType"))
+        .or_else(|| content.and_then(|c| non_empty_str_field(c, "kind")))
+        .or_else(|| content.and_then(|c| non_empty_str_field(c, "componentType")))?;
+    raw.eq_ignore_ascii_case("choice_list")
+        .then_some(DecisionKind::ChoiceList)
+}
+
+fn options_container(block: &Value) -> Option<(&Map<String, Value>, &'static str)> {
+    GENUI_CONTAINER_PATHS.iter().find_map(|path| {
+        let mut cur = block;
+        for key in *path {
+            cur = cur.as_object()?.get(*key)?;
+        }
+        let map = cur.as_object()?;
+        resolve_genui_options_key(map, true).map(|key| (map, key))
+    })
+}
+
+fn claim_components(
+    option_id: &str,
+    option: &Map<String, Value>,
+    children: &mut Vec<String>,
+    components: &mut Vec<Value>,
+) {
+    for (field, label) in [("impact", "영향 범위"), ("pros", "장점"), ("cons", "단점")] {
+        let Some(claims) = option.get(field).and_then(Value::as_array) else {
+            continue;
+        };
+        for (n, claim) in claims.iter().enumerate() {
+            let Some(text) = claim.get("text").and_then(Value::as_str) else {
+                continue;
+            };
+            let id = format!("cl_{option_id}_{field}_{n}");
+            children.push(id.clone());
+            components.push(json!({
+                "id": id,
+                "component": "Text",
+                "text": format!("{label}: {text}")
+            }));
+        }
+    }
+}
+
+pub fn choice_list_a2ui_surface(block: &Value) -> Option<Value> {
+    let (container, options_key) = options_container(block)?;
+    let title = non_empty_str_field(block.as_object()?, "title")
+        .or_else(|| non_empty_str_field(container, "title"))
+        .unwrap_or_default()
+        .to_string();
+    let options = container.get(options_key)?.as_array()?;
+    let mut used: HashSet<String> = RESERVED_COMPONENT_IDS
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let mut option_ids = Vec::new();
+    let mut option_components = Vec::new();
+    let mut option_titles: Vec<(String, String)> = Vec::new();
+    for option in options {
+        let obj = option.as_object()?;
+        let id = non_empty_str_field(obj, "id")?.to_string();
+        let option_title = non_empty_str_field(obj, "title").unwrap_or(&id).to_string();
+        let subtitle = non_empty_str_field(obj, "subtitle");
+        let mut column_children = vec![format!("t_{id}")];
+        let mut local = vec![json!({
+            "id": format!("t_{id}"), "component": "Text", "text": option_title
+        })];
+        if let Some(sub) = subtitle {
+            column_children.push(format!("s_{id}"));
+            local.push(json!({
+                "id": format!("s_{id}"), "component": "Text", "text": sub
+            }));
+        }
+        claim_components(&id, obj, &mut column_children, &mut local);
+        let mut ids = vec![id.clone(), format!("c_{id}"), format!("pick_{id}")];
+        ids.extend(column_children.iter().cloned());
+        if ids.iter().any(|candidate| !used.insert(candidate.clone())) {
+            return None;
+        }
+        option_components.push(json!({
+            "id": id, "component": "Row",
+            "children": [format!("c_{id}"), format!("pick_{id}")]
+        }));
+        option_components.push(json!({
+            "id": format!("c_{id}"), "component": "Column", "children": column_children
+        }));
+        option_components.extend(local);
+        option_components.push(json!({
+            "id": format!("pick_{id}"), "component": "ChoicePicker",
+            "optionId": id, "value": { "@path": "/selectedChoice" }
+        }));
+        option_titles.push((id.clone(), option_title));
+        option_ids.push(id);
+    }
+    if option_ids.is_empty() {
+        return None;
+    }
+    let unverified = container
+        .get("unverified")
+        .filter(|v| v.is_array())
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let unverified_text = unverified
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|i| i.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let recommendation_text = container
+        .get("recommendation")
+        .and_then(Value::as_object)
+        .and_then(|rec| {
+            let id = rec.get("optionId")?.as_str()?;
+            let reason = rec.get("reason")?.as_str()?;
+            let (_, label) = option_titles.iter().find(|(oid, _)| oid == id)?;
+            Some(format!("추천: {label} — {reason}"))
+        })
+        .unwrap_or_default();
+
+    let mut components = vec![
+        json!({ "id": "root", "component": "Card", "child": "col" }),
+        json!({
+            "id": "col", "component": "Column",
+            "children": ["title", "list", "unv_head", "unv_list", "rec", "confirm"]
+        }),
+        json!({ "id": "title", "component": "Text", "text": { "@path": "/title" } }),
+        json!({ "id": "list", "component": "List", "children": option_ids }),
+    ];
+    components.extend(option_components);
+    components.extend([
+        json!({
+            "id": "unv_head", "component": "Text",
+            "text": { "@call": "if", "args": {
+                "condition": { "@call": "length", "args": {
+                    "value": { "@path": "/unverified" }, "min": 1
+                } },
+                "then": "[미확인]",
+                "else": ""
+            } }
+        }),
+        json!({
+            "id": "unv_list", "component": "Text",
+            "text": { "@call": "formatString", "args": { "value": "${/unverifiedText}" } }
+        }),
+        json!({ "id": "rec", "component": "Text", "text": { "@path": "/recommendationText" } }),
+        json!({
+            "id": "confirm", "component": "Button",
+            "label": "선택",
+            "enabled": { "@call": "required", "args": { "value": { "@path": "/selectedChoice" } } },
+            "action": { "event": {
+                "name": "choice.submit",
+                "context": { "selected": { "@path": "/selectedChoice" } }
+            } }
+        }),
+    ]);
+    Some(json!({
+        "catalogId": A2UI_CATALOG_ID,
+        "root": "root",
+        "components": components,
+        "dataModel": {
+            "title": title,
+            "selectedChoice": "",
+            "unverified": unverified,
+            "unverifiedText": unverified_text,
+            "recommendationText": recommendation_text,
+        }
+    }))
+}
+
+pub fn build_session_genui_blocks(
+    text: &str,
+    grounder: Option<&mut FileLineGrounder>,
+) -> Vec<Value> {
+    let mut grounder = grounder;
+    let mut blocks = Vec::new();
+    for fence in extract_a2ui_fences(text) {
+        let Ok(mut block) = serde_json::from_str::<Value>(fence.json.trim()) else {
+            continue;
+        };
+        let Some(kind) = decision_kind(&block) else {
+            continue;
+        };
+        normalize_genui_block_agent_input(&mut block, &redact_clean_text);
+        if let Some(g) = grounder.as_deref_mut() {
+            g.ground_genui_block(&mut block);
+        }
+        let mut entry = Map::new();
+        entry.insert("fenceIndex".to_string(), json!(fence.index));
+        if kind == DecisionKind::ChoiceList
+            && let Some(surface) = choice_list_a2ui_surface(&block)
+        {
+            entry.insert("a2ui".to_string(), surface);
+        }
+        entry.insert("block".to_string(), block);
+        blocks.push(Value::Object(entry));
+    }
+    blocks
+}
+
+pub async fn build_session_genui_blocks_in(text: &str, root: Option<&Path>) -> Vec<Value> {
+    if !text.contains("```") && !text.contains("~~~") {
+        return Vec::new();
+    }
+    let root = root.map(Path::to_path_buf);
+    let text = text.to_string();
+    tokio::task::spawn_blocking(move || {
+        let mut grounder = root.as_deref().map(FileLineGrounder::new);
+        build_session_genui_blocks(&text, grounder.as_mut())
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn strip_ids(value: &mut Value) {
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("blockId");
+            obj.remove("surfaceId");
+            obj.values_mut().for_each(strip_ids);
+        } else if let Some(items) = value.as_array_mut() {
+            items.iter_mut().for_each(strip_ids);
+        }
+    }
+
+    #[test]
+    fn t4_shared_fixtures_match_core_output() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../design/fixtures/decision-cards/core-a2ui");
+        let mut seen = 0;
+        for entry in fs::read_dir(&dir).expect("fixture dir") {
+            let path = entry.expect("entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let fixture: Value =
+                serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("parse");
+            let root =
+                std::env::temp_dir().join(format!("af-a2ui-fixture-{}", uuid::Uuid::new_v4()));
+            for (rel, content) in fixture["rootFiles"].as_object().expect("rootFiles") {
+                let file = root.join(rel);
+                fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+                fs::write(file, content.as_str().expect("content")).expect("write");
+            }
+            let mut grounder = FileLineGrounder::new(&root);
+            let mut actual = Value::Array(build_session_genui_blocks(
+                fixture["assistantText"].as_str().expect("assistantText"),
+                Some(&mut grounder),
+            ));
+            let _ = fs::remove_dir_all(&root);
+            strip_ids(&mut actual);
+            let mut expected = fixture["expected"]["genuiBlocks"].clone();
+            strip_ids(&mut expected);
+            assert_eq!(actual, expected, "{}", path.display());
+            seen += 1;
+        }
+        assert!(seen > 0);
+    }
+
+    #[test]
+    fn fences_follow_gpui_extraction_rules() {
+        let text = "a\n```a2ui\n{\"x\":1}\n```\n```rust\nfn f() {}\n```\n~~~GenUI\n[1]\n~~~\n````a2ui\nopen";
+        let fences = extract_a2ui_fences(text);
+        assert_eq!(
+            fences,
+            vec![
+                A2uiFence {
+                    index: 0,
+                    json: "{\"x\":1}".to_string()
+                },
+                A2uiFence {
+                    index: 1,
+                    json: "[1]".to_string()
+                },
+                A2uiFence {
+                    index: 2,
+                    json: "open".to_string()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn non_decision_blocks_and_option_id_collisions_get_no_surface() {
+        let plain = "```a2ui\n{\"a2ui\":{\"components\":[]}}\n```";
+        assert!(build_session_genui_blocks(plain, None).is_empty());
+        let collide = "```a2ui\n{\"kind\":\"choice_list\",\"content\":{\"options\":[{\"id\":\"title\",\"title\":\"x\"}]}}\n```";
+        let blocks = build_session_genui_blocks(collide, None);
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].get("a2ui").is_none());
+        assert_eq!(blocks[0]["fenceIndex"], 0);
+    }
+
+    #[test]
+    fn optionless_form_is_normalized_without_surface() {
+        let form = "```a2ui\n{\"kind\":\"form\",\"title\":\"f\",\"fields\":[],\"options\":[{\"id\":\"a\"}],\"recommendation\":{\"optionId\":\"a\",\"reason\":\"r\"}}\n```";
+        let blocks = build_session_genui_blocks(form, None);
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].get("a2ui").is_none());
+        assert!(blocks[0]["block"].get("options").is_none());
+    }
+}

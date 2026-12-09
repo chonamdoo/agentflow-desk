@@ -288,6 +288,16 @@ pub struct RegisterArtifactParams<'a> {
     pub session_id: Option<&'a str>,
 }
 
+fn stamp_genui_block_ids(mut entry: Value, item_id: &str) -> Value {
+    let fence_index = entry.get("fenceIndex").and_then(Value::as_u64).unwrap_or(0);
+    let block_id = format!("{item_id}:{fence_index}");
+    if let Some(surface) = entry.get_mut("a2ui").and_then(Value::as_object_mut) {
+        surface.insert("surfaceId".to_string(), Value::String(block_id.clone()));
+    }
+    entry["blockId"] = Value::String(block_id);
+    entry
+}
+
 pub type QueuedSessionTurnWithAttachments = (String, String, String, Vec<Value>);
 
 pub struct CompleteSessionTurnParams<'a> {
@@ -297,6 +307,7 @@ pub struct CompleteSessionTurnParams<'a> {
     pub assistant_text: &'a str,
     pub resume_token: Option<&'a str>,
     pub file_evidence: Option<Value>,
+    pub genui_blocks: Vec<Value>,
     pub expected_provider: Option<&'a str>,
     pub expected_account_id: Option<Option<&'a str>>,
 }
@@ -2634,6 +2645,7 @@ impl DeskDb {
             assistant_text,
             resume_token,
             file_evidence,
+            genui_blocks: Vec::new(),
             expected_provider: None,
             expected_account_id: None,
         })
@@ -2663,6 +2675,7 @@ impl DeskDb {
                 .map(ToString::to_string)
         });
         let file_evidence = input.file_evidence;
+        let genui_blocks = input.genui_blocks;
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -2725,6 +2738,14 @@ impl DeskDb {
                 });
                 if let Some(evidence) = file_evidence {
                     item_json["fileEvidence"] = evidence;
+                }
+                if !genui_blocks.is_empty() {
+                    item_json["genuiBlocks"] = Value::Array(
+                        genui_blocks
+                            .into_iter()
+                            .map(|entry| stamp_genui_block_ids(entry, &item_id))
+                            .collect(),
+                    );
                 }
                 let data_json = serde_json::to_string(&item_json)?;
                 tx.execute(
@@ -5267,6 +5288,7 @@ mod tests {
                 assistant_text: "late",
                 resume_token: Some("tok-c2"),
                 file_evidence: None,
+                genui_blocks: Vec::new(),
                 expected_provider: Some("claude"),
                 expected_account_id: Some(Some("acc-c2")),
             })
@@ -5289,6 +5311,7 @@ mod tests {
                 assistant_text: "stale",
                 resume_token: Some("tok-c2"),
                 file_evidence: None,
+                genui_blocks: Vec::new(),
                 expected_provider: Some("claude"),
                 expected_account_id: Some(Some("acc-c2")),
             })
@@ -5310,6 +5333,7 @@ mod tests {
                 assistant_text: "ok",
                 resume_token: Some("tok-c3"),
                 file_evidence: None,
+                genui_blocks: Vec::new(),
                 expected_provider: Some("claude"),
                 expected_account_id: Some(Some("acc-c3")),
             })

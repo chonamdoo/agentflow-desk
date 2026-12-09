@@ -124,6 +124,9 @@ pub async fn handle_bot_genui_route(
                 &mut body,
                 &crate::agy_routing::redact_clean_text,
             );
+            if let Ok(root) = ensure_bot_workspace_dir(ctx.data_dir, &bot_id) {
+                crate::decision_grounding::ground_genui_block_blocking(root, &mut body).await;
+            }
             let bid = bot_id.clone();
             return Some(
                 match run_db(ctx.db, move |db| db.create_bot_genui_block(&bid, &body)).await {

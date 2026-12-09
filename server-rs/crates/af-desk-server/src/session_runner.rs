@@ -5459,7 +5459,10 @@ async fn complete_turn_and_notify(
     text: String,
     resume_token: Option<String>,
     file_evidence: Option<Value>,
+    ground_root: Option<&Path>,
 ) -> (bool, bool) {
+    let genui_blocks =
+        crate::session_genui::build_session_genui_blocks_in(&text, ground_root).await;
     let sid = turn.session.id.clone();
     let tid = turn.thread_id.to_string();
     let trid = turn.turn_id.to_string();
@@ -5473,6 +5476,7 @@ async fn complete_turn_and_notify(
             assistant_text: &text,
             resume_token: resume_token.as_deref(),
             file_evidence,
+            genui_blocks,
             expected_provider: Some(expected_provider.as_str()),
             expected_account_id: Some(expected_account_id.as_deref()),
         })
@@ -5739,9 +5743,16 @@ async fn route_session_bot_mention(
     }
     match result {
         Ok((text, files)) => {
-            let _ =
-                complete_turn_and_notify(&runtime.db, &runtime.realtime, turn, text, None, files)
-                    .await;
+            let _ = complete_turn_and_notify(
+                &runtime.db,
+                &runtime.realtime,
+                turn,
+                text,
+                None,
+                files,
+                None,
+            )
+            .await;
         }
         Err(error) if error.code == "turn_cancelled" => {}
         Err(error) => {
@@ -7872,6 +7883,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                         output.parsed.text,
                         output.parsed.resume_token,
                         files,
+                        Some(Path::new(&preferred_cwd)),
                     )
                     .await;
                     if committed && identity_matches {
@@ -14634,6 +14646,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "done".to_string(),
             Some("tok-c1".to_string()),
             None,
+            None,
         )
         .await;
         assert!(committed);
@@ -14662,6 +14675,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             &skipped_turn,
             "late".to_string(),
             Some("tok-c2".to_string()),
+            None,
             None,
         )
         .await;
