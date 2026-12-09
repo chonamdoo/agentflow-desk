@@ -1114,6 +1114,43 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_providers_
         Some(SessionReseedReason::ContextThresholdExceeded)
     );
 
+    let below_1m = SessionLatestUsage {
+        last_context_tokens: 449_999,
+        peak_context_tokens: 449_999,
+        ..below.clone()
+    };
+    let d_below_1m = evaluate_session_resume_policy(
+        "pm",
+        "claude",
+        Some("claude-opus-5-5[1m]"),
+        Some("tok-1m"),
+        Some(&below_1m),
+        Some(("completed", None)),
+    );
+    assert_eq!(d_below_1m.effective_resume_token.as_deref(), Some("tok-1m"));
+    assert_eq!(d_below_1m.reseed_reason, None);
+    assert!(!d_below_1m.use_structured_handoff);
+
+    let at_1m = SessionLatestUsage {
+        last_context_tokens: 450_000,
+        peak_context_tokens: 450_000,
+        ..below.clone()
+    };
+    let d_at_1m = evaluate_session_resume_policy(
+        "pm",
+        "claude",
+        Some("claude-opus-5-5[1m]"),
+        Some("tok-1m"),
+        Some(&at_1m),
+        Some(("completed", None)),
+    );
+    assert_eq!(d_at_1m.effective_resume_token, None);
+    assert_eq!(
+        d_at_1m.reseed_reason,
+        Some(SessionReseedReason::ContextThresholdExceeded)
+    );
+    assert!(d_at_1m.use_structured_handoff);
+
     let d_no_tok_after_timeout = evaluate_session_resume_policy(
         "pm",
         "claude",
