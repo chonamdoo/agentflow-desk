@@ -14,20 +14,6 @@ pub const CHOICE_SELECTED_POINTER: &str = "/selectedChoice";
 /// Action event name emitted by the confirm button of a core-built `choice_list` surface.
 pub const CHOICE_SUBMIT_ACTION: &str = "choice.submit";
 
-const CONTAINER_KEYS: [&str; 11] = [
-    "options",
-    "items",
-    "impact",
-    "pros",
-    "cons",
-    "unverified",
-    "unverifiedOverflow",
-    "groundingSkipped",
-    "recommendation",
-    "triangulation",
-    "payload",
-];
-
 const MAX_SURFACE_DEPTH: usize = 16;
 
 /// Core-normalized decision block stored on an assistant item (`genuiBlocks[]`).
@@ -66,14 +52,12 @@ impl InlineGenUiBlock {
     /// Builds the renderable [`GenUiBlock`] from the core-normalized `block` without re-normalizing it.
     pub fn to_genui_block(&self, block_id: &str) -> Option<GenUiBlock> {
         let mut content = self.block.as_object()?.clone();
-        if let Some(Value::Object(mut merged)) = content.remove("content") {
-            for (key, value) in content {
-                if CONTAINER_KEYS.contains(&key.as_str()) && merged.contains_key(&key) {
-                    continue;
-                }
-                merged.insert(key, value);
+        if let Some(Value::Object(inner)) = content.remove("content") {
+            let canonical_kind = content.get("kind").cloned();
+            content.extend(inner);
+            if let Some(kind) = canonical_kind {
+                content.insert("kind".into(), kind);
             }
-            content = merged;
         }
         if content.get("kind").and_then(Value::as_str) == Some("choice_list") {
             for key in ["a2ui", "components", "messages"] {
