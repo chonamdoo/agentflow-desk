@@ -103,7 +103,7 @@
 
 ### 3.2 `r01` 선택지가 아닌 답변
 
-세션은 어시스턴트 항목에 `genuiBlocks` 키가 없음을, 룸은 `kind = 'action_proposal'` 카드 행이 0임을 서버 상태로 단언한다. 1:1 봇은 서버 쪽에 결정 카드를 만드는 경로가 HTTP `POST /api/bots/:id/genui` 하나뿐이고(`bot_genui_skills.rs:107-158`, 모델 응답 텍스트는 `bot_chat_messages`에 그대로 저장) 카드 렌더는 GPUI가 클라이언트에서 하므로(관측 26), 봇 경로의 "카드가 생기지 않는다"는 §7의 GPUI 실서버 시험(`T-reg-gpui-bot`)이 맡는다. DB 0행 단언은 어떤 응답에서도 통과하므로 쓰지 않는다.
+세션은 어시스턴트 항목에 `genuiBlocks` 키가 없음을, 룸은 카드 행이 종류와 무관하게 0임을 서버 상태로 단언한다. 1:1 봇은 서버 쪽에 결정 카드를 만드는 경로가 HTTP `POST /api/bots/:id/genui` 하나뿐이고(`bot_genui_skills.rs:107-158`, 모델 응답 텍스트는 `bot_chat_messages`에 그대로 저장) 카드 렌더는 GPUI가 클라이언트에서 하므로(관측 26), 봇 경로의 "카드가 생기지 않는다"는 §7의 GPUI 실서버 시험(`T-reg-gpui-bot`)이 맡는다. DB 0행 단언은 어떤 응답에서도 통과하므로 쓰지 않는다.
 
 | id | 경로 | 사용자 입력(마커) | 대본 응답 | 단언 |
 |---|---|---|---|---|
@@ -114,7 +114,7 @@
 | R1-05 | 세션 | `R1_NONDECISION_A2UI` 정보 표시 요청 | 결정 블록이 아닌 `a2ui` 펜스(`Text`만 있는 표시 전용 surface) | R1-01과 같음(결정 블록만 `genuiBlocks`에 저장하고 그 밖은 손대지 않는다, `decision-card-core-grounding-a2ui.md` §3.3). 어시스턴트 항목의 `text`가 대본 응답 전체와 같다는 정확 일치(`expectArrayAny`의 `{"item": {"kind": "assistant_message", "text": …}}`, `runner.rs:308-320`)로 마커가 대본 규칙에 일치했음을 확인한다 |
 | R1-06 | 룸 | `R1_ROOM_PLAIN` 일반 질문 | 본문 + `<room_control action="complete"/>`, 제안 태그 없음 | `waitTerminal: "room"`. `dbAssert: {"table": "p4_room_owner_cards", "where": {"room_id": "<룸>"}, "minRows": 0, "maxRows": 0}`(카드 종류와 무관하게 0행)와, 룸 `GET`의 `expectJsonContains: {"": [<대본 본문>]}`(마커 일치 확인) |
 | R1-07 | 룸 | `R1_ROOM_THANKS` 감사·종료 인사 | `감사합니다.` + `complete` | R1-06과 같음 |
-| R1-08 | 룸 양성 대조 | `R1_ROOM_CARD` 다른 룸 | 유효한 `<action_proposal>`(`dismiss` 옵션 하나) | 그 룸의 `dbAssert`가 `minRows: 1, maxRows: 1`. R1-06·07의 0행 단언이 항상 통과하는 단언이 아님을 보인다 |
+| R1-08 | 룸 양성 대조 | `R1_ROOM_CARD` 다른 룸 | 유효한 `<action_proposal>`(`dismiss` 옵션 하나) | 그 룸의 `dbAssert`(`where`에 `kind: "action_proposal"`)가 `minRows: 1, maxRows: 1`. R1-06·07의 0행 단언이 항상 통과하는 단언이 아님을 보인다 |
 | R1-09 | 세션 양성 대조 | `R1_REAL_CARD` 옵션 비교 요청 | 정상 `choice_list` 펜스(옵션 2개, 근거 있는 주장 1개) | `expectArrayAny: {"/items": {"item": {"genuiBlocks": {}}}}`. R1-01~05의 `expectArrayNone`이 항상 통과하는 단언이 아님을 보인다 |
 
 ### 3.3 `r02` 근거 실재
@@ -451,7 +451,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 
 | id | 대상 패키지 | 내용 | 기대 |
 |---|---|---|---|
-| `T-reg-r01` | `dc4-reg-neg` | `r01` R1-01~R1-09 | 선택지가 아닌 답변에 세션 `genuiBlocks` 키 0, 룸 `action_proposal` 카드 0행. 양성 대조군(R1-08·R1-09)은 카드 생성. 현재 `main`에서 통과 + 변이 증명 |
+| `T-reg-r01` | `dc4-reg-neg` | `r01` R1-01~R1-09 | 선택지가 아닌 답변에 세션 `genuiBlocks` 키 0, 룸 카드 0행(종류 무관). 양성 대조군(R1-08은 `kind = 'action_proposal'` 1행, R1-09)은 카드 생성. 현재 `main`에서 통과 + 변이 증명 |
 | `T-reg-gpui-bot` | `dc4-reg-bot` | GPUI 실서버 시험(`bot_genui_skills_g66_g67_real_server.rs` 확장): 실제 서버와 가짜 프로바이더로 1:1 봇 대화 턴을 만들고 앱의 봇 메시지 적재 경로(`bot_chat_msg_to_view`, `apply_bot_messages_page`)로 한 대화씩 그려, 일반·감사·종료 인사 응답은 `genui-block:` 레이아웃 키 0개(본문 키 `bots-stream-msg-body`는 존재), `choice_list` 펜스 응답은 키 1개를 단언하고, 서버 GenUI 블록은 호스트 고지 키·클라이언트 파싱 펜스는 기존 고지 키를 단언(`dc4-gpui`에 의존하며 `dc4-core-ref`에는 의존하지 않는다) | 봇 경로 "카드가 생기지 않음" 증거(양성 대조군 포함) |
 | `T-reg-r02` | `dc4-reg-ground` | `r02` R2-01~R2-07 | `file_not_found`·`line_out_of_range`·`no_evidence`·`invalid_evidence`가 네 경로에서 기대대로. 현재 `main`에서 통과 + 변이 증명 |
 | `T-reg-r03` | `dc4-reg-ref` | `r03` R3-01~R3-14 | 정상 인용 유지·`messageId` 채움, 위조·어시스턴트·타 세션·대소문자 차이·파생 브리프·게스트는 `quote_not_found`, 짧은·비밀 인용은 `invalid_evidence`. 구현 전 실패 + 후 통과 + 변이 증명 |

@@ -557,7 +557,7 @@
       "id": "r1-08-assert",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "R1-08: 룸 카드 행이 1개다",
+      "intent": "R1-08: 룸 action_proposal 카드 행이 1개다",
       "api": {
         "method": "GET",
         "path": "/api/bots/rooms/r1-room-card",
@@ -567,7 +567,8 @@
         {
           "table": "p4_room_owner_cards",
           "where": {
-            "room_id": "r1-room-card"
+            "room_id": "r1-room-card",
+            "kind": "action_proposal"
           },
           "minRows": 1,
           "maxRows": 1
