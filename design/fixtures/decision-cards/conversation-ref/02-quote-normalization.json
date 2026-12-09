@@ -1,0 +1,294 @@
+{
+  "class": "conversation_ref_quote_normalization",
+  "rule": "§4.1 order: CRLF->LF, collapse each run of Unicode White_Space (Rust char::is_whitespace, includes U+0085 U+2028 U+2029) into one ASCII space, trim; then invalid (invalidReason control_or_invisible) if any char is Unicode Cc or in af_redact::unicode::is_bidi_or_invisible_control; then invalid (redaction_marker) if it contains '[REDACTED'; then invalid (secret) if af_redact inspect_chat_markdown_for_persistence is not Clean on the normalized text; then length counted in Unicode scalar values (not UTF-16 units, not grapheme clusters) must be 6..=200 (too_short / too_long). No case folding, no NFC/NFD. messageIdCases: trim; empty is absent; more than 64 scalar values or any control/bidi/invisible char is invalid; otherwise valid. Expected values were produced by a Rust program linked against server-rs/crates/af-redact. Server-only: this fixture and T-ref-norm exercise the host input rules (dc4-core-ref); clients and desk-protocol never apply them, they apply only the stored rules in 03-stored-evidence-chips.json. purge_tombstone_valid shows the purge tombstone text satisfies the 6-scalar minimum.",
+  "cases": [
+    {
+      "id": "collapse_spaces_tabs_newlines",
+      "input": "  a\t\tb\r\n\r\nc  ",
+      "expected": {
+        "chars": 5,
+        "invalidReason": "too_short",
+        "normalized": "a b c",
+        "valid": false
+      }
+    },
+    {
+      "id": "nbsp_and_ideographic_space",
+      "input": "무중단 배포　필요",
+      "expected": {
+        "chars": 9,
+        "invalidReason": null,
+        "normalized": "무중단 배포 필요",
+        "valid": true
+      }
+    },
+    {
+      "id": "keeps_case",
+      "input": "Use PostgreSQL",
+      "expected": {
+        "chars": 14,
+        "invalidReason": null,
+        "normalized": "Use PostgreSQL",
+        "valid": true
+      }
+    },
+    {
+      "id": "exactly_6_chars",
+      "input": "가나다라마바",
+      "expected": {
+        "chars": 6,
+        "invalidReason": null,
+        "normalized": "가나다라마바",
+        "valid": true
+      }
+    },
+    {
+      "id": "five_chars_rejected",
+      "input": "가나다라마",
+      "expected": {
+        "chars": 5,
+        "invalidReason": "too_short",
+        "normalized": "가나다라마",
+        "valid": false
+      }
+    },
+    {
+      "id": "exactly_200_chars",
+      "input": "가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가",
+      "expected": {
+        "chars": 200,
+        "invalidReason": null,
+        "normalized": "가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가",
+        "valid": true
+      }
+    },
+    {
+      "id": "201_chars_rejected",
+      "input": "가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가",
+      "expected": {
+        "chars": 201,
+        "invalidReason": "too_long",
+        "normalized": "가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가",
+        "valid": false
+      }
+    },
+    {
+      "id": "whitespace_only_rejected",
+      "input": " \t\n ",
+      "expected": {
+        "chars": 0,
+        "invalidReason": "too_short",
+        "normalized": "",
+        "valid": false
+      }
+    },
+    {
+      "id": "astral_emoji_200_scalars_valid",
+      "input": "가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가👍",
+      "expected": {
+        "chars": 200,
+        "invalidReason": null,
+        "normalized": "가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가👍",
+        "valid": true
+      }
+    },
+    {
+      "id": "astral_emoji_201_scalars_rejected",
+      "input": "가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가👍",
+      "expected": {
+        "chars": 201,
+        "invalidReason": "too_long",
+        "normalized": "가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가👍",
+        "valid": false
+      }
+    },
+    {
+      "id": "nfd_hangul_counted_by_scalars",
+      "input": "한글한글",
+      "expected": {
+        "chars": 12,
+        "invalidReason": null,
+        "normalized": "한글한글",
+        "valid": true
+      }
+    },
+    {
+      "id": "nel_u0085_is_whitespace",
+      "input": "가나다라마바",
+      "expected": {
+        "chars": 7,
+        "invalidReason": null,
+        "normalized": "가나다 라마바",
+        "valid": true
+      }
+    },
+    {
+      "id": "line_separator_u2028_is_whitespace",
+      "input": "가나다 라마바",
+      "expected": {
+        "chars": 7,
+        "invalidReason": null,
+        "normalized": "가나다 라마바",
+        "valid": true
+      }
+    },
+    {
+      "id": "paragraph_separator_u2029_is_whitespace",
+      "input": "가나다 라마바",
+      "expected": {
+        "chars": 7,
+        "invalidReason": null,
+        "normalized": "가나다 라마바",
+        "valid": true
+      }
+    },
+    {
+      "id": "zero_width_space_rejected",
+      "input": "가나다​라마바",
+      "expected": {
+        "chars": 7,
+        "invalidReason": "control_or_invisible",
+        "normalized": "가나다​라마바",
+        "valid": false
+      }
+    },
+    {
+      "id": "right_to_left_override_rejected",
+      "input": "가나다‮라마바",
+      "expected": {
+        "chars": 7,
+        "invalidReason": "control_or_invisible",
+        "normalized": "가나다‮라마바",
+        "valid": false
+      }
+    },
+    {
+      "id": "bell_control_rejected",
+      "input": "가나다\u0007라마바",
+      "expected": {
+        "chars": 7,
+        "invalidReason": "control_or_invisible",
+        "normalized": "가나다\u0007라마바",
+        "valid": false
+      }
+    },
+    {
+      "id": "nul_control_rejected",
+      "input": "가나다\u0000라마바",
+      "expected": {
+        "chars": 7,
+        "invalidReason": "control_or_invisible",
+        "normalized": "가나다\u0000라마바",
+        "valid": false
+      }
+    },
+    {
+      "id": "redaction_marker_rejected",
+      "input": "토큰은 [REDACTED sha256:12d94b9d83c4] 입니다",
+      "expected": {
+        "chars": 38,
+        "invalidReason": "redaction_marker",
+        "normalized": "토큰은 [REDACTED sha256:12d94b9d83c4] 입니다",
+        "valid": false
+      }
+    },
+    {
+      "id": "bearer_secret_rejected",
+      "input": "Bearer test_only_credential",
+      "expected": {
+        "chars": 27,
+        "invalidReason": "secret",
+        "normalized": "Bearer test_only_credential",
+        "valid": false
+      }
+    },
+    {
+      "id": "bom_rejected",
+      "input": "가나다﻿라마바",
+      "expected": {
+        "chars": 7,
+        "invalidReason": "control_or_invisible",
+        "normalized": "가나다﻿라마바",
+        "valid": false
+      }
+    },
+    {
+      "id": "file_separator_control_rejected",
+      "input": "가나다\u001c라마바",
+      "expected": {
+        "chars": 7,
+        "invalidReason": "control_or_invisible",
+        "normalized": "가나다\u001c라마바",
+        "valid": false
+      }
+    },
+    {
+      "id": "purge_tombstone_valid",
+      "input": "[삭제된 인용]",
+      "expected": {
+        "chars": 8,
+        "invalidReason": null,
+        "normalized": "[삭제된 인용]",
+        "valid": true
+      }
+    }
+  ],
+  "messageIdCases": [
+    {
+      "id": "blank_message_id_is_absent",
+      "input": "",
+      "expected": {
+        "state": "absent"
+      }
+    },
+    {
+      "id": "whitespace_message_id_is_absent",
+      "input": "   ",
+      "expected": {
+        "state": "absent"
+      }
+    },
+    {
+      "id": "simple_message_id",
+      "input": "u1",
+      "expected": {
+        "state": "valid"
+      }
+    },
+    {
+      "id": "message_id_trimmed",
+      "input": " u1 ",
+      "expected": {
+        "state": "valid"
+      }
+    },
+    {
+      "id": "message_id_64_chars_valid",
+      "input": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
+      "expected": {
+        "state": "valid"
+      }
+    },
+    {
+      "id": "message_id_65_chars_invalid",
+      "input": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
+      "expected": {
+        "state": "invalid"
+      }
+    },
+    {
+      "id": "message_id_control_invalid",
+      "input": "u\u0001",
+      "expected": {
+        "state": "invalid"
+      }
+    },
+    {
+      "id": "message_id_zero_width_invalid",
+      "input": "u​1",
+      "expected": {
+        "state": "invalid"
+      }
+    }
+  ]
+}
