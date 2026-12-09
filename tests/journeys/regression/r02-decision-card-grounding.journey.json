@@ -438,7 +438,8 @@
           "/selectedCount": 0,
           "/recommendedSelectedCount": 0,
           "/recommendedMatchCount": 0
-        }
+        },
+        "waitPollMs": 5000
       }
     },
     {
@@ -465,7 +466,8 @@
           "/selectedCount": 0,
           "/recommendedSelectedCount": 0,
           "/recommendedMatchCount": 0
-        }
+        },
+        "waitPollMs": 5000
       }
     },
     {
@@ -492,7 +494,8 @@
           "/selectedCount": 0,
           "/recommendedSelectedCount": 0,
           "/recommendedMatchCount": 0
-        }
+        },
+        "waitPollMs": 5000
       }
     },
     {
@@ -522,7 +525,8 @@
           "/selectedCount": 0,
           "/recommendedSelectedCount": 0,
           "/recommendedMatchCount": 0
-        }
+        },
+        "waitPollMs": 5000
       }
     },
     {
@@ -545,7 +549,39 @@
           "/selectedCount": 0,
           "/recommendedSelectedCount": 0,
           "/recommendedMatchCount": 0
-        }
+        },
+        "waitPollMs": 5000
+      }
+    },
+    {
+      "id": "r2-metrics-since-epoch",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R2 since에 밀리초 타임스탬프(1e11)를 주어도 전체 합계가 같음을 검증한다(초 단위 회귀 차단)",
+      "api": {
+        "method": "GET",
+        "path": "/api/decision-metrics/summary?since=100000000000",
+        "expectStatus": 200,
+        "expectJson": {
+          "/cardCount": 6,
+          "/claimsTotal": 9,
+          "/claimsGrounded": 3,
+          "/unverifiedCount": 6,
+          "/evidenceDropped": 5,
+          "/codes": {
+            "file_not_found": 3,
+            "invalid_evidence": 1,
+            "line_out_of_range": 1,
+            "no_evidence": 1
+          },
+          "/kinds": {
+            "file_line": 3
+          },
+          "/selectedCount": 0,
+          "/recommendedSelectedCount": 0,
+          "/recommendedMatchCount": 0
+        },
+        "waitPollMs": 5000
       }
     }
   ]
