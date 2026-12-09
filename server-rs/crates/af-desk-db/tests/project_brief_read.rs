@@ -817,3 +817,59 @@ fn scope_helpers_parse_and_resolve_capabilities_cleanly() {
         .expect("resolve qa.read");
     assert!(resolved_generic.is_empty());
 }
+
+#[test]
+fn list_sealed_af_run_receipts_reads_coding_delegation_seals_from_af_run_seals() {
+    let db = open_db();
+    seed_projects_and_bot(&db);
+    let delegation = db
+        .create_af_delegation(&af_desk_db::CreateAfDelegationInput {
+            delegation_id: Some("del-seal-read".to_string()),
+            request_id: "88888888-8888-4888-8888-888888888888".to_string(),
+            bot_id: "bot-pm".to_string(),
+            run_id: "room:r1:c1".to_string(),
+            step_id: "af_delegate:read".to_string(),
+            repo_id: "proj-p1".to_string(),
+            task: "seal read".to_string(),
+            taint: false,
+            af_run_id: Some("af-run-seal-read".to_string()),
+            status: af_desk_db::AF_DELEGATION_STATUS_RUNNING.to_string(),
+            receipt_json: None,
+        })
+        .expect("delegation");
+    let artifact = "9".repeat(64);
+    let seal = af_desk_db::AfRunSeal {
+        step_id: "af_delegate:read".to_string(),
+        af_run_id: "af-run-seal-read".to_string(),
+        repo_id: "proj-p1".to_string(),
+        head_commit_sha: "1".repeat(40),
+        run_done_event_sha256: "2".repeat(64),
+        tamper_verdict_sha256: "3".repeat(64),
+        scope_exec_output_sha256: "4".repeat(64),
+        composite_artifact_sha256: "5".repeat(64),
+        artifact_sha256: artifact.clone(),
+    };
+    let queried = vec!["af-run-seal-read".to_string()];
+    assert!(
+        db.list_sealed_af_run_receipts("proj-p1", &queried)
+            .expect("before seal")
+            .is_empty()
+    );
+    db.complete_af_delegation_verified(&af_desk_db::AfDelegationCompletion {
+        delegation_id: delegation.delegation_id,
+        receipt_json: json!({}),
+        seal,
+    })
+    .expect("complete");
+    let found = db
+        .list_sealed_af_run_receipts("proj-p1", &queried)
+        .expect("after seal");
+    let receipt = found.get("af-run-seal-read").expect("sealed receipt");
+    assert_eq!(receipt.artifact_sha256.as_deref(), Some(artifact.as_str()));
+    assert_eq!(receipt.sealed_sha256, artifact);
+    assert!(
+        db.list_sealed_af_run_receipts("proj-p2", &queried)
+            .expect("other project")
+            .is_empty()
+    );
+}

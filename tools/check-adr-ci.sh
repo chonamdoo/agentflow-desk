@@ -111,6 +111,7 @@ SERVER_TEST_TARGETS=(
   "bot_resume_reseed_e2e"
   "bot_write_scope_e2e"
   "af_delegation_and_room_reply_target_e2e"
+  "af_delegation_completion_seal"
   "mcp_codemode_contract_e2e"
   "pm_swarm_home_routing_e2e"
   "pm_swarm_mcp_e2e"

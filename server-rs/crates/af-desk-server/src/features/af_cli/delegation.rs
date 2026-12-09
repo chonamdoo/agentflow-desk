@@ -25,7 +25,8 @@ use crate::features::af_cli::cli::{
     start_provider_from_argv, with_exec_args, with_host_arg,
 };
 use crate::features::af_cli::completion_receipt::AfRunReceipt;
-use crate::features::af_cli::tamper_verdict_gate::{self, TamperOutcome};
+use crate::features::af_cli::js_json::JsValue;
+use crate::features::af_cli::tamper_verdict_gate::{self, GitDiffError, TamperOutcome};
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::run_db;
 
@@ -438,19 +439,36 @@ fn is_head_commit_sha(value: &str) -> bool {
 }
 
 pub fn parse_af_summary_conditions(stdout: &str) -> Option<String> {
-    parse_af_summary(stdout).map(|(sha, _)| sha)
+    parse_af_summary(stdout).map(|summary| summary.sha)
 }
 
-fn parse_af_summary(stdout: &str) -> Option<(String, String)> {
-    let val = serde_json::from_str::<Value>(stdout.trim()).ok()?;
+struct AfSummary {
+    sha: String,
+    scope_exec_output_json: String,
+    base_oid: Option<String>,
+}
+
+fn parse_af_summary(stdout: &str) -> Option<AfSummary> {
+    let val = JsValue::parse(stdout.trim())?;
     let summary = val.get("summary")?;
     let sha = summary.get("sha")?.as_str()?;
     if !is_head_commit_sha(sha) {
         return None;
     }
     let verify = summary.get("verify")?;
-    verify.as_array()?;
-    Some((sha.to_string(), serde_json::to_string(verify).ok()?))
+    if !verify.is_array() {
+        return None;
+    }
+    let base_oid = summary
+        .get("base_oid")
+        .and_then(JsValue::as_str)
+        .filter(|oid| is_head_commit_sha(oid))
+        .map(ToString::to_string);
+    Some(AfSummary {
+        sha: sha.to_string(),
+        scope_exec_output_json: verify.stringify(),
+        base_oid,
+    })
 }
 
 pub fn extract_run_done_line<'a>(stdout: &'a str, af_run_id: &str) -> Option<&'a str> {
@@ -489,6 +507,7 @@ enum DoneVerdict {
         summary_sha: String,
         run_done_event_sha256: String,
         scope_exec_output_json: String,
+        base_oid: Option<String>,
     },
     Unmet(&'static str),
     Unobservable(&'static str),
@@ -603,7 +622,12 @@ async fn verify_finished_run(
     if summary_out.code != Some(0) {
         return DoneVerdict::Unobservable("af_status_unavailable");
     }
-    let Some((summary_sha, scope_exec_output_json)) = parse_af_summary(&summary_out.stdout) else {
+    let Some(AfSummary {
+        sha: summary_sha,
+        scope_exec_output_json,
+        base_oid,
+    }) = parse_af_summary(&summary_out.stdout)
+    else {
         return DoneVerdict::Unmet("summary_conditions_unmet");
     };
     match read_run_done_line(ctx, budget, cursor).await {
@@ -611,6 +635,7 @@ async fn verify_finished_run(
             summary_sha,
             run_done_event_sha256: run_done_line_sha256(&line),
             scope_exec_output_json,
+            base_oid,
         },
         RunDoneRead::Absent => DoneVerdict::Unmet("run_done_event_missing"),
         RunDoneRead::Unavailable => DoneVerdict::Unobservable("af_status_unavailable"),
@@ -1186,8 +1211,6 @@ async fn submit_persisted_delegation(
         return fail_delegation(db, realtime, upd, code, reason, taint, prefill).await;
     }
 
-    let base_commit = tamper_verdict_gate::resolve_head_commit(&project_path).await;
-
     let invoke_res = invoke_af_with_options(AfInvokeOptions {
         home_dir: data_dir,
         cwd: &project_path,
@@ -1257,7 +1280,6 @@ async fn submit_persisted_delegation(
             "projectId": project.id,
             "projectName": project.name,
             "tainted": taint,
-            "baseCommit": base_commit,
         }),
         &origin,
     );
@@ -1332,6 +1354,8 @@ pub async fn abort_af_delegation_best_effort(
         Value::String("cancelled".to_string()),
     );
     receipt_obj.insert("reason".to_string(), Value::String(reason.to_string()));
+    receipt_obj.insert("afAbort".to_string(), Value::String("pending".to_string()));
+    receipt_obj.remove("afAbortReason");
 
     let upd = UpdateAfDelegationStatusInput {
         delegation_id: delegation_id.to_string(),
@@ -1341,8 +1365,14 @@ pub async fn abort_af_delegation_best_effort(
         tamper_verdict_sha256: None,
         receipt_json: Some(Value::Object(receipt_obj)),
     };
-    let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
+    let cancelled = matches!(
+        run_db(db, move |d| d.update_af_delegation_status(&upd)).await,
+        Ok((_, true))
+    );
     sync_db_events_and_notify(db, realtime).await;
+    if !cancelled {
+        return;
+    }
 
     let abort_argv = vec![
         "abort".to_string(),
@@ -1369,11 +1399,13 @@ pub async fn abort_af_delegation_best_effort(
         Ok(_) => None,
         Err(_) => Some("af_abort_unavailable"),
     };
-    if let Some(code) = abort_failure {
-        let did = delegation_id.to_string();
-        let _ = run_db(db, move |d| d.record_af_abort_failure(&did, code)).await;
-        sync_db_events_and_notify(db, realtime).await;
-    }
+    let did = delegation_id.to_string();
+    let _ = run_db(db, move |d| match abort_failure {
+        Some(code) => d.record_af_abort_outcome(&did, "failed", Some(code)),
+        None => d.record_af_abort_outcome(&did, "ok", None),
+    })
+    .await;
+    sync_db_events_and_notify(db, realtime).await;
 }
 
 pub struct AfDelegationPollContext {
@@ -1774,8 +1806,32 @@ pub async fn poll_af_delegation_until_terminal(
     let slow_poll_interval = poll_interval
         .saturating_mul(4)
         .min(Duration::from_millis(MAX_DELEGATION_POLL_MS));
-
-    loop {
+    macro_rules! settle {
+        ($outcome:expr, $poll:lifetime) => {
+            match $outcome {
+                FinalizeOutcome::Settled => return,
+                FinalizeOutcome::Interrupted => continue $poll,
+                FinalizeOutcome::Unrecorded => {
+                    consecutive_unobservable = consecutive_unobservable.saturating_add(1);
+                    unobservable_since.get_or_insert_with(Instant::now);
+                    last_unobservable_reason = "delegation_persist_failed";
+                }
+            }
+        };
+        ($outcome:expr, $poll:lifetime, $label:lifetime) => {
+            match $outcome {
+                FinalizeOutcome::Settled => return,
+                FinalizeOutcome::Interrupted => continue $poll,
+                FinalizeOutcome::Unrecorded => {
+                    consecutive_unobservable = consecutive_unobservable.saturating_add(1);
+                    unobservable_since.get_or_insert_with(Instant::now);
+                    last_unobservable_reason = "delegation_persist_failed";
+                    break $label;
+                }
+            }
+        };
+    }
+    'poll: loop {
         if ctx.shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             return;
         }
@@ -1887,10 +1943,23 @@ pub async fn poll_af_delegation_until_terminal(
                                 summary_sha,
                                 run_done_event_sha256,
                                 scope_exec_output_json,
-                            } => {
-                                let tamper = evaluate_tamper_condition(&ctx, &summary_sha).await;
+                                base_oid,
+                            } => 'verified: {
+                                let tamper = evaluate_tamper_condition(
+                                    &ctx,
+                                    &summary_sha,
+                                    base_oid.as_deref(),
+                                )
+                                .await;
                                 let (verdict, base_commit, step_id) = match tamper {
-                                    TamperCondition::Interrupted => continue,
+                                    TamperCondition::Interrupted => continue 'poll,
+                                    TamperCondition::Retry(reason) => {
+                                        consecutive_unobservable =
+                                            consecutive_unobservable.saturating_add(1);
+                                        unobservable_since.get_or_insert_with(Instant::now);
+                                        last_unobservable_reason = reason;
+                                        break 'verified;
+                                    }
                                     TamperCondition::Failed {
                                         reason,
                                         verdict_sha256,
@@ -1917,7 +1986,7 @@ pub async fn poll_af_delegation_until_terminal(
                                             }),
                                             &ctx.origin,
                                         );
-                                        if !finalize_delegation(
+                                        settle!(finalize_delegation(
                                             &ctx,
                                             AF_DELEGATION_STATUS_FAILED,
                                             Finalization {
@@ -1927,12 +1996,7 @@ pub async fn poll_af_delegation_until_terminal(
                                             },
                                             receipt,
                                             &final_status,
-                                        )
-                                        .await
-                                        {
-                                            continue;
-                                        }
-                                        return;
+                                        ).await, 'poll, 'verified);
                                     }
                                     TamperCondition::Passed {
                                         verdict,
@@ -1968,7 +2032,7 @@ pub async fn poll_af_delegation_until_terminal(
                                             }),
                                             &ctx.origin,
                                         );
-                                        if !finalize_delegation(
+                                        settle!(finalize_delegation(
                                             &ctx,
                                             AF_DELEGATION_STATUS_FAILED,
                                             Finalization {
@@ -1978,12 +2042,7 @@ pub async fn poll_af_delegation_until_terminal(
                                             },
                                             receipt,
                                             &final_status,
-                                        )
-                                        .await
-                                        {
-                                            continue;
-                                        }
-                                        return;
+                                        ).await, 'poll, 'verified);
                                     }
                                 };
                                 let final_status = PolledAfRunStatus::Done {
@@ -2012,7 +2071,7 @@ pub async fn poll_af_delegation_until_terminal(
                                 ) {
                                     target.extend(fields);
                                 }
-                                if !finalize_delegation(
+                                settle!(finalize_delegation(
                                     &ctx,
                                     AF_DELEGATION_STATUS_DONE_VERIFIED,
                                     Finalization {
@@ -2022,12 +2081,7 @@ pub async fn poll_af_delegation_until_terminal(
                                     },
                                     receipt,
                                     &final_status,
-                                )
-                                .await
-                                {
-                                    continue;
-                                }
-                                return;
+                                ).await, 'poll, 'verified);
                             }
                             DoneVerdict::Unmet(reason) => {
                                 let final_status = PolledAfRunStatus::Failed {
@@ -2048,18 +2102,13 @@ pub async fn poll_af_delegation_until_terminal(
                                     }),
                                     &ctx.origin,
                                 );
-                                if !finalize_delegation(
+                                settle!(finalize_delegation(
                                     &ctx,
                                     AF_DELEGATION_STATUS_FAILED,
                                     Finalization::default(),
                                     receipt,
                                     &final_status,
-                                )
-                                .await
-                                {
-                                    continue;
-                                }
-                                return;
+                                ).await, 'poll);
                             }
                             DoneVerdict::Unobservable(reason) => {
                                 consecutive_unobservable =
@@ -2094,18 +2143,13 @@ pub async fn poll_af_delegation_until_terminal(
                             }),
                             &ctx.origin,
                         );
-                        if !finalize_delegation(
+                        settle!(finalize_delegation(
                             &ctx,
                             AF_DELEGATION_STATUS_CANCELLED,
                             Finalization::default(),
                             receipt,
                             &final_status,
-                        )
-                        .await
-                        {
-                            continue;
-                        }
-                        return;
+                        ).await, 'poll);
                     }
                     PolledAfRunStatus::Failed {
                         reason,
@@ -2131,18 +2175,13 @@ pub async fn poll_af_delegation_until_terminal(
                             }),
                             &ctx.origin,
                         );
-                        if !finalize_delegation(
+                        settle!(finalize_delegation(
                             &ctx,
                             AF_DELEGATION_STATUS_FAILED,
                             Finalization::default(),
                             receipt,
                             &final_status,
-                        )
-                        .await
-                        {
-                            continue;
-                        }
-                        return;
+                        ).await, 'poll);
                     }
                 }
             } else {
@@ -2177,18 +2216,13 @@ pub async fn poll_af_delegation_until_terminal(
                 }),
                 &ctx.origin,
             );
-            if !finalize_delegation(
+            settle!(finalize_delegation(
                 &ctx,
                 AF_DELEGATION_STATUS_FAILED,
                 Finalization::default(),
                 receipt,
                 &final_status,
-            )
-            .await
-            {
-                continue;
-            }
-            return;
+            ).await, 'poll);
         }
 
         let next_sleep = if last_non_terminal != AF_DELEGATION_STATUS_NEEDS_YOU
@@ -2247,11 +2281,13 @@ enum TamperCondition {
         violations: Value,
     },
     Interrupted,
+    Retry(&'static str),
 }
 
 async fn evaluate_tamper_condition(
     ctx: &AfDelegationPollContext,
     head_commit: &str,
+    base_oid: Option<&str>,
 ) -> TamperCondition {
     let failed = |reason: &'static str| TamperCondition::Failed {
         reason,
@@ -2263,22 +2299,20 @@ async fn evaluate_tamper_condition(
     }
     let did = ctx.delegation_id.clone();
     let Ok(record) = run_db(&ctx.db, move |d| d.get_af_delegation(&did)).await else {
+        return TamperCondition::Retry("delegation_persist_failed");
+    };
+    let Some(base_commit) = base_oid.map(ToString::to_string) else {
         return failed("tamper_base_unavailable");
     };
-    let Some(base_commit) = record
-        .receipt_json
-        .as_ref()
-        .and_then(|r| r.get("baseCommit"))
-        .and_then(Value::as_str)
-        .filter(|c| is_head_commit_sha(c))
-        .map(ToString::to_string)
-    else {
-        return failed("tamper_base_unavailable");
-    };
-    let Ok(diff) =
-        tamper_verdict_gate::commit_diff(&ctx.project_path, &base_commit, head_commit).await
-    else {
-        return failed("tamper_diff_unavailable");
+    let diff = match tamper_verdict_gate::commit_diff(&ctx.project_path, &base_commit, head_commit)
+        .await
+    {
+        Ok(diff) => diff,
+        Err(GitDiffError::Transient) => return TamperCondition::Retry("tamper_diff_unavailable"),
+        Err(GitDiffError::TooLarge) => return failed("tamper_diff_too_large"),
+        Err(GitDiffError::Failed | GitDiffError::Malformed) => {
+            return failed("tamper_diff_unavailable");
+        }
     };
     match tamper_verdict_gate::evaluate_completion_tamper(&diff, &base_commit, head_commit) {
         TamperOutcome::Passed(verdict) => TamperCondition::Passed {
@@ -2298,49 +2332,68 @@ async fn evaluate_tamper_condition(
     }
 }
 
+enum FinalizeOutcome {
+    Settled,
+    Interrupted,
+    Unrecorded,
+}
+
+const FINALIZE_DB_ATTEMPTS: u32 = 3;
+
 async fn finalize_delegation(
     ctx: &AfDelegationPollContext,
     db_status: &str,
     finalization: Finalization,
     receipt: Value,
     terminal_status: &PolledAfRunStatus,
-) -> bool {
+) -> FinalizeOutcome {
     if poll_interrupted(ctx).await {
-        return false;
+        return FinalizeOutcome::Interrupted;
     }
     let Finalization {
         run_done_event_sha256,
         tamper_verdict_sha256,
         seal,
     } = finalization;
-    let transitioned = if let Some(seal) = seal {
-        let completion = AfDelegationCompletion {
-            delegation_id: ctx.delegation_id.clone(),
-            receipt_json: receipt,
-            seal,
-        };
-        matches!(
-            run_db(&ctx.db, move |d| d
-                .complete_af_delegation_verified(&completion))
-            .await,
-            Ok((_, true))
-        )
-    } else {
-        let upd = UpdateAfDelegationStatusInput {
-            delegation_id: ctx.delegation_id.clone(),
-            status: db_status.to_string(),
-            af_run_id: Some(ctx.af_run_id.clone()),
-            run_done_event_sha256,
-            tamper_verdict_sha256,
-            receipt_json: Some(receipt),
-        };
-        matches!(
-            run_db(&ctx.db, move |d| d.update_af_delegation_status(&upd)).await,
-            Ok((_, true))
-        )
+    let completion = seal.map(|seal| AfDelegationCompletion {
+        delegation_id: ctx.delegation_id.clone(),
+        receipt_json: receipt.clone(),
+        seal,
+    });
+    let upd = UpdateAfDelegationStatusInput {
+        delegation_id: ctx.delegation_id.clone(),
+        status: db_status.to_string(),
+        af_run_id: Some(ctx.af_run_id.clone()),
+        run_done_event_sha256,
+        tamper_verdict_sha256,
+        receipt_json: Some(receipt),
     };
-    if !transitioned {
-        return true;
+    let mut transitioned = None;
+    for attempt in 0..FINALIZE_DB_ATTEMPTS {
+        let result = match completion.clone() {
+            Some(completion) => {
+                run_db(&ctx.db, move |d| {
+                    d.complete_af_delegation_verified(&completion)
+                })
+                .await
+            }
+            None => {
+                let upd = upd.clone();
+                run_db(&ctx.db, move |d| d.update_af_delegation_status(&upd)).await
+            }
+        };
+        if let Ok((_, changed)) = result {
+            transitioned = Some(changed);
+            break;
+        }
+        if attempt + 1 < FINALIZE_DB_ATTEMPTS {
+            tokio::time::sleep(Duration::from_millis(100 * u64::from(attempt + 1))).await;
+        }
+    }
+    match transitioned {
+        None => return FinalizeOutcome::Unrecorded,
+        Some(false) => return FinalizeOutcome::Settled,
+        Some(true) => {}
     }
 
     let summary_text =
@@ -2380,7 +2433,7 @@ async fn finalize_delegation(
         }
     }
     sync_db_events_and_notify(&ctx.db, &ctx.realtime).await;
-    true
+    FinalizeOutcome::Settled
 }
 
 #[cfg(test)]

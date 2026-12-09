@@ -215,7 +215,7 @@ case "$cmd" in
     fi
     if [ "$summary" -eq 1 ]; then
       if [ "$(read_file "$st/runs/$run/desired" live)" = done ]; then
-        printf '{"summary":{"sha":"%s","verify":[]}}\n' "$HEAD_SHA"
+        printf '{"summary":{"sha":"%s","base_oid":"%s","verify":[]}}\n' "$HEAD_SHA" "$HEAD_SHA"
       else
         printf '{"summary":null}\n'
       fi

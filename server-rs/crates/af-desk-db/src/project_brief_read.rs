@@ -61,7 +61,7 @@ pub struct ScopedOpenInboxItem {
     pub updated_at: String,
 }
 
-/// Verified sealed `af_run` deliverable receipt metadata read from `bot_deliverables`.
+/// Verified sealed `af_run` receipt metadata read from `bot_deliverables` or, for coding delegations, `af_run_seals`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SealedAfRunReceiptInfo {
@@ -584,6 +584,51 @@ impl DeskDb {
                     },
                 )?;
                 for row in join_rows {
+                    let receipt = row?;
+                    out.entry(receipt.af_run_id.clone()).or_insert(receipt);
+                }
+            }
+
+            let unsealed: Vec<String> = wanted
+                .iter()
+                .filter(|id| !out.contains_key(*id))
+                .cloned()
+                .collect();
+            if !unsealed.is_empty() && has_delegations {
+                let seal_placeholders: String = (0..unsealed.len())
+                    .map(|idx| format!("?{}", idx + 2))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let seal_sql = format!(
+                    "SELECT s.delegation_id, s.af_run_id, s.artifact_sha256, s.sealed_at \
+                     FROM af_run_seals s \
+                     INNER JOIN af_delegations del ON del.delegation_id = s.delegation_id \
+                     WHERE del.repo_id = ?1 \
+                       AND del.status = 'DONE_VERIFIED' \
+                       AND s.af_run_id IN ({seal_placeholders}) \
+                     ORDER BY s.sealed_at DESC, s.delegation_id DESC"
+                );
+                let mut seal_params: Vec<&dyn ToSql> = Vec::with_capacity(unsealed.len() + 1);
+                seal_params.push(&project_id as &dyn ToSql);
+                for id in &unsealed {
+                    seal_params.push(id as &dyn ToSql);
+                }
+                let mut seal_stmt = conn.prepare(&seal_sql)?;
+                let seal_rows =
+                    seal_stmt.query_map(rusqlite::params_from_iter(seal_params), |r| {
+                        let delegation_id: String = r.get(0)?;
+                        let af_run_id: String = r.get(1)?;
+                        let artifact_sha256: String = r.get(2)?;
+                        let sealed_at_raw: SqlValue = r.get(3)?;
+                        Ok(SealedAfRunReceiptInfo {
+                            deliverable_id: format!("af_run_seal:{delegation_id}"),
+                            af_run_id,
+                            sealed_sha256: artifact_sha256.clone(),
+                            artifact_sha256: Some(artifact_sha256),
+                            sealed_at: format_sealed_at(sealed_at_raw),
+                        })
+                    })?;
+                for row in seal_rows {
                     let receipt = row?;
                     out.entry(receipt.af_run_id.clone()).or_insert(receipt);
                 }

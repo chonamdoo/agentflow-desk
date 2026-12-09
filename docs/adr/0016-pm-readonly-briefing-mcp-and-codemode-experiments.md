@@ -59,7 +59,7 @@ related: docs/adr/0002-deletable-harness-working-bots-and-rust-core.md
    - 세 출처(`qa` / `work` / `afCore`)의 장애 도메인이 겹치지 않으므로 한 출처가 실패해도 나머지 출처의 사실이 유지된다.
 4. **AF Core 완료 증거 판정 (`4A` — `af status --board` 1회 + `bot_deliverables` `SEALED` 읽기 1쿼리)**:
    - `IMPLEMENTER-GUIDE.md` §3.8을 지켜 `af` 호출은 `af status --project <id> --board` 1회로 제한한다(프로젝트 미발견 시 `data_dir` 폴백 금지).
-   - 같은 프로젝트의 run ID 목록에 대해 `bot_deliverables`에서 `type = 'af_run' AND receipt_state = 'SEALED' AND superseded_by IS NULL` 행을 읽기 전용으로 조회한다(테이블이 없는 최소 테스트 DB에서는 빈 맵 반환).
+   - 같은 프로젝트의 run ID 목록에 대해 `bot_deliverables`에서 `type = 'af_run' AND receipt_state = 'SEALED' AND superseded_by IS NULL` 행을 읽기 전용으로 조회한다(테이블이 없는 최소 테스트 DB에서는 빈 맵 반환). 2026-12-09부터 코딩 위임의 봉인은 `af_run_seals`에 있으므로(CONTRACTS §26.2 변경 기록), 이 조회에서 봉인을 찾지 못한 run은 `af_run_seals`의 `DONE_VERIFIED` 위임 행도 같은 프로젝트 범위로 읽는다.
    - 봉인 영수증이 있으면 `evidence: "sealed_receipt"`(`sealedSha256` 포함), `desired == "done"`이지만 봉인 영수증이 없으면 `evidence: "board_only_unverified"`(`verifiedDoneRuns`에 미포함), 진행 중이면 `evidence: "in_progress"`로 표기한다.
 
 ### 2.3 Code Mode 실험 경계 (P1 · P2) 및 선택 채택 경로

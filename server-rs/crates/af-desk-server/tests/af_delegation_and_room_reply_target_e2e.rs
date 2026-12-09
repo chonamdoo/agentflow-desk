@@ -69,13 +69,19 @@ macro_rules! approved_delegation_body {
     }};
 }
 
-const FIXED_COMMIT_SHA: &str = "cb98b60d3e83165203ce66ab856d97a4c275c030";
-
 fn init_git_repo_with_fixed_commit(dir: &Path) {
     let run = |args: &[&str]| {
         let status = Command::new("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
             .args(args)
             .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "t")
             .env("GIT_AUTHOR_EMAIL", "t@t")
             .env("GIT_COMMITTER_NAME", "t")
@@ -321,7 +327,7 @@ for a in "$@"; do
 done
 case "$mode" in
   summary)
-    printf '%s\n' '{{"summary":{{"sha":"{FAKE_HEAD_SHA}","verify":[]}}}}'
+    printf '%s\n' '{{"summary":{{"sha":"{FAKE_HEAD_SHA}","base_oid":"{FAKE_HEAD_SHA}","verify":[]}}}}'
     ;;
   watch)
     printf '%s\n' '{run_created}'
@@ -1196,8 +1202,7 @@ async fn boot_reconciles_orphaned_rooms_and_resumes_active_af_delegation_poller(
                 "originKind": "room",
                 "originRoomId": "room-boot-resume",
                 "originBotId": "bot-boot-resume",
-                "branch": "af/af-run-boot-303",
-                "baseCommit": FIXED_COMMIT_SHA
+                "branch": "af/af-run-boot-303"
             })),
         })
         .expect("seed active delegation");
@@ -1649,8 +1654,7 @@ async fn settle_finished_run_delegation(
     }
 }
 
-const FINISHED_RUN_SUMMARY: &str =
-    r#"{"summary":{"sha":"cb98b60d3e83165203ce66ab856d97a4c275c030","verify":[]}}"#;
+const FINISHED_RUN_SUMMARY: &str = r#"{"summary":{"sha":"cb98b60d3e83165203ce66ab856d97a4c275c030","base_oid":"cb98b60d3e83165203ce66ab856d97a4c275c030","verify":[]}}"#;
 
 fn finished_run_lines(run_id: &str, with_done: bool) -> Vec<String> {
     let mut lines = vec![fake_run_created_line(run_id)];
@@ -1665,7 +1669,7 @@ async fn finished_run_without_summary_verify_array_fails_closed_not_done_verifie
     let rec = settle_finished_run_delegation(
         "noverify",
         "af-run-noverify-1",
-        r#"{"summary":{"sha":"cb98b60d3e83165203ce66ab856d97a4c275c030"}}"#,
+        r#"{"summary":{"sha":"cb98b60d3e83165203ce66ab856d97a4c275c030","base_oid":"cb98b60d3e83165203ce66ab856d97a4c275c030"}}"#,
         &finished_run_lines("af-run-noverify-1", true),
     )
     .await;
@@ -1990,10 +1994,10 @@ case "$cmd" in
             exit 1
           fi
           if [ -f "{root}/summary-malformed" ]; then
-            printf '%s\n' '{{"summary":{{"sha":"cb98b60d3e83165203ce66ab856d97a4c275c030"}}}}'
+            printf '%s\n' '{{"summary":{{"sha":"cb98b60d3e83165203ce66ab856d97a4c275c030","base_oid":"cb98b60d3e83165203ce66ab856d97a4c275c030"}}}}'
             exit 0
           fi
-          printf '%s\n' '{{"summary":{{"sha":"cb98b60d3e83165203ce66ab856d97a4c275c030","verify":[]}}}}'
+          printf '%s\n' '{{"summary":{{"sha":"cb98b60d3e83165203ce66ab856d97a4c275c030","base_oid":"cb98b60d3e83165203ce66ab856d97a4c275c030","verify":[]}}}}'
           ;;
         watch)
           if [ -f "{root}/watch-mode" ]; then

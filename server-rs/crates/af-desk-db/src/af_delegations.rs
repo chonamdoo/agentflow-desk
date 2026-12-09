@@ -136,26 +136,13 @@ impl NormalizedStatusUpdate {
     }
 }
 
-fn carry_base_commit(raw: &str, existing: Option<&Value>) -> Result<String, DbError> {
-    let Some(base) = existing.and_then(|v| v.get("baseCommit")).cloned() else {
-        return Ok(raw.to_string());
-    };
-    let mut next: Value = serde_json::from_str(raw)?;
-    if let Some(obj) = next.as_object_mut() {
-        obj.entry("baseCommit").or_insert(base);
-    }
-    Ok(serde_json::to_string(&next)?)
-}
-
 fn apply_status_update_on_tx(
     tx: &rusqlite::Connection,
     update: &NormalizedStatusUpdate,
 ) -> Result<(AfDelegationRecord, bool), DbError> {
     let status = update.status.as_str();
     let existing = load_af_delegation_by_id(tx, &update.delegation_id)?;
-    let allow_timeout_reconcile =
-        is_reconcilable_poll_timeout_failure(&existing, status, update.run_done_sha.as_deref());
-    if is_terminal_af_delegation_status(&existing.status) && !allow_timeout_reconcile {
+    if is_terminal_af_delegation_status(&existing.status) {
         return Ok((existing, false));
     }
     let next_af_run_id = update.af_run_id.clone().or(existing.af_run_id);
@@ -165,7 +152,7 @@ fn apply_status_update_on_tx(
         .or(existing.run_done_event_sha256);
     let next_tamper_sha = update.tamper_sha.clone().or(existing.tamper_verdict_sha256);
     let next_receipt_raw = match &update.receipt_raw {
-        Some(raw) => Some(carry_base_commit(raw, existing.receipt_json.as_ref())?),
+        Some(raw) => Some(raw.clone()),
         None => existing
             .receipt_json
             .as_ref()
@@ -183,8 +170,7 @@ fn apply_status_update_on_tx(
              receipt_json = ?6,
              submit_json = CASE WHEN ?2 = 'PENDING' THEN submit_json ELSE NULL END
          WHERE delegation_id = ?7
-           AND (status NOT IN ('DONE_VERIFIED', 'FAILED', 'CANCELLED')
-                OR (?8 != 0 AND status = 'FAILED'))",
+           AND status NOT IN ('DONE_VERIFIED', 'FAILED', 'CANCELLED')",
         params![
             next_af_run_id,
             status,
@@ -193,7 +179,6 @@ fn apply_status_update_on_tx(
             next_tamper_sha,
             next_receipt_raw,
             update.delegation_id,
-            i64::from(allow_timeout_reconcile),
         ],
     )?;
     let updated = load_af_delegation_by_id(tx, &update.delegation_id)?;
@@ -241,22 +226,6 @@ pub fn is_terminal_af_delegation_status(status: &str) -> bool {
             | AF_DELEGATION_STATUS_FAILED
             | AF_DELEGATION_STATUS_CANCELLED
     )
-}
-
-fn is_reconcilable_poll_timeout_failure(
-    existing: &AfDelegationRecord,
-    next_status: &str,
-    run_done_sha: Option<&str>,
-) -> bool {
-    existing.status == AF_DELEGATION_STATUS_FAILED
-        && existing.run_done_event_sha256.is_none()
-        && existing
-            .receipt_json
-            .as_ref()
-            .and_then(|v| v.get("reason").and_then(Value::as_str))
-            == Some("delegation_poll_timeout")
-        && next_status == AF_DELEGATION_STATUS_DONE_VERIFIED
-        && run_done_sha.is_some()
 }
 
 fn map_af_delegation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AfDelegationRecord> {
@@ -572,6 +541,13 @@ impl DeskDb {
         &self,
         input: &UpdateAfDelegationStatusInput,
     ) -> Result<(AfDelegationRecord, bool), DbError> {
+        if input.status.trim() == AF_DELEGATION_STATUS_DONE_VERIFIED {
+            return Err(DbError::InvalidInput {
+                code: "done_verified_requires_seal",
+                message: "DONE_VERIFIED is written only by complete_af_delegation_verified"
+                    .to_string(),
+            });
+        }
         let normalized = NormalizedStatusUpdate::new(input)?;
         self.with_conn(|conn| with_write_tx(conn, |tx| apply_status_update_on_tx(tx, &normalized)))
     }
@@ -621,23 +597,48 @@ impl DeskDb {
         })
     }
 
-    pub fn record_af_abort_failure(
+    pub fn record_af_abort_outcome(
         &self,
         delegation_id: &str,
-        failure_code: &str,
+        outcome: &str,
+        reason: Option<&str>,
     ) -> Result<bool, DbError> {
+        if !matches!(outcome, "ok" | "failed") {
+            return Err(DbError::InvalidInput {
+                code: "invalid_af_abort_outcome",
+                message: format!("Unsupported afAbort outcome: {outcome}"),
+            });
+        }
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let changed = tx.execute(
                     "UPDATE af_delegations
                      SET receipt_json = json_set(
                          COALESCE(receipt_json, '{}'),
-                         '$.afAbort', 'failed',
-                         '$.afAbortReason', ?2
+                         '$.afAbort', ?2,
+                         '$.afAbortReason', ?3
                      )
-                     WHERE delegation_id = ?1 AND status = 'CANCELLED'",
-                    params![delegation_id, failure_code],
+                     WHERE delegation_id = ?1 AND status = 'CANCELLED'
+                       AND json_extract(receipt_json, '$.afAbort') = 'pending'",
+                    params![delegation_id, outcome, reason],
                 )?;
+                if changed == 1 {
+                    let record = load_af_delegation_by_id(tx, delegation_id)?;
+                    append_event_on_conn(
+                        tx,
+                        Some(&record.repo_id),
+                        "af.delegation.updated",
+                        &json!({
+                            "delegationId": record.delegation_id,
+                            "requestId": record.request_id,
+                            "botId": record.bot_id,
+                            "repoId": record.repo_id,
+                            "afRunId": record.af_run_id,
+                            "status": record.status,
+                            "afAbort": outcome,
+                        }),
+                    )?;
+                }
                 Ok(changed == 1)
             })
         })
@@ -857,18 +858,27 @@ mod tests {
         let (updated, transitioned) = db
             .update_af_delegation_status(&UpdateAfDelegationStatusInput {
                 delegation_id: created.delegation_id.clone(),
-                status: AF_DELEGATION_STATUS_DONE_VERIFIED.to_string(),
+                status: AF_DELEGATION_STATUS_NEEDS_YOU.to_string(),
                 af_run_id: None,
-                run_done_event_sha256: Some(
-                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
-                ),
+                run_done_event_sha256: None,
                 tamper_verdict_sha256: None,
                 receipt_json: Some(json!({ "desired": "done", "branch": "af/run-af-1" })),
             })
             .expect("update delegation");
         assert!(transitioned);
-        assert_eq!(updated.status, AF_DELEGATION_STATUS_DONE_VERIFIED);
+        assert_eq!(updated.status, AF_DELEGATION_STATUS_NEEDS_YOU);
         assert_eq!(updated.af_run_id.as_deref(), Some("run-af-1"));
+        assert!(
+            db.update_af_delegation_status(&UpdateAfDelegationStatusInput {
+                delegation_id: created.delegation_id.clone(),
+                status: AF_DELEGATION_STATUS_DONE_VERIFIED.to_string(),
+                af_run_id: None,
+                run_done_event_sha256: None,
+                tamper_verdict_sha256: None,
+                receipt_json: None,
+            })
+            .is_err()
+        );
         assert_eq!(
             updated
                 .receipt_json
@@ -877,7 +887,7 @@ mod tests {
             Some("af/run-af-1")
         );
 
-        let (after_terminal, transitioned_again) = db
+        let (_, failed_transition) = db
             .update_af_delegation_status(&UpdateAfDelegationStatusInput {
                 delegation_id: created.delegation_id.clone(),
                 status: AF_DELEGATION_STATUS_FAILED.to_string(),
@@ -886,9 +896,20 @@ mod tests {
                 tamper_verdict_sha256: None,
                 receipt_json: None,
             })
+            .expect("fail transition");
+        assert!(failed_transition);
+        let (after_terminal, transitioned_again) = db
+            .update_af_delegation_status(&UpdateAfDelegationStatusInput {
+                delegation_id: created.delegation_id.clone(),
+                status: AF_DELEGATION_STATUS_RUNNING.to_string(),
+                af_run_id: None,
+                run_done_event_sha256: None,
+                tamper_verdict_sha256: None,
+                receipt_json: None,
+            })
             .expect("terminal status stays immutable");
         assert!(!transitioned_again);
-        assert_eq!(after_terminal.status, AF_DELEGATION_STATUS_DONE_VERIFIED);
+        assert_eq!(after_terminal.status, AF_DELEGATION_STATUS_FAILED);
 
         let listed = db
             .list_af_delegations(Some("proj-1"), Some("bot-coder"))

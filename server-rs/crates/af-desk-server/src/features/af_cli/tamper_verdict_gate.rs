@@ -2,6 +2,8 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use tokio::io::AsyncReadExt;
+
 use af_tamper_verdict::{
     ChangedFile, ChangedFileStatus, TamperInput, TamperInputError, TamperRejection, TamperVerdict,
     require_test_tamper_pass,
@@ -10,7 +12,10 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_GIT_OUTPUT_BYTES: usize = 80 * 1024 * 1024;
+const MAX_PATCH_BYTES: usize = 16 * 1024 * 1024;
+const MAX_NAME_STATUS_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REVPARSE_BYTES: usize = 1024;
+pub const MAX_VIOLATIONS_IN_RECEIPT: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitDiff {
@@ -20,7 +25,9 @@ pub struct CommitDiff {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitDiffError {
-    Unavailable,
+    Transient,
+    Failed,
+    TooLarge,
     Malformed,
 }
 
@@ -35,10 +42,12 @@ pub enum TamperOutcome {
 }
 
 pub fn violations_summary(verdict: &TamperVerdict) -> Value {
-    Value::Array(
-        verdict
-            .violations()
+    let all = verdict.violations();
+    json!({
+        "total": all.len(),
+        "items": all
             .iter()
+            .take(MAX_VIOLATIONS_IN_RECEIPT)
             .map(|v| {
                 json!({
                     "ruleId": v.rule_id.as_str(),
@@ -46,8 +55,8 @@ pub fn violations_summary(verdict: &TamperVerdict) -> Value {
                     "line": v.line.to_js_string(),
                 })
             })
-            .collect(),
-    )
+            .collect::<Vec<_>>(),
+    })
 }
 
 pub fn evaluate_completion_tamper(
@@ -93,24 +102,28 @@ fn parse_name_status(raw: &[u8]) -> Result<Vec<ChangedFile>, GitDiffError> {
     let mut tokens = text.split('\0').filter(|t| !t.is_empty());
     let mut files = Vec::new();
     while let Some(code) = tokens.next() {
-        let status = match code {
-            "A" => ChangedFileStatus::Added,
-            "M" => ChangedFileStatus::Modified,
-            "D" => ChangedFileStatus::Deleted,
-            "T" => ChangedFileStatus::TypeChanged,
+        let path = tokens.next().ok_or(GitDiffError::Malformed)?;
+        let (status, previous_path, path) = match code.as_bytes().first() {
+            Some(b'A') => (ChangedFileStatus::Added, None, path),
+            Some(b'M') => (ChangedFileStatus::Modified, None, path),
+            Some(b'D') => (ChangedFileStatus::Deleted, None, path),
+            Some(b'T') => (ChangedFileStatus::TypeChanged, None, path),
+            Some(b'R') => {
+                let new_path = tokens.next().ok_or(GitDiffError::Malformed)?;
+                (ChangedFileStatus::Renamed, Some(path.to_string()), new_path)
+            }
             _ => return Err(GitDiffError::Malformed),
         };
-        let path = tokens.next().ok_or(GitDiffError::Malformed)?;
         files.push(ChangedFile {
             path: path.to_string(),
             status,
-            previous_path: None,
+            previous_path,
         });
     }
     Ok(files)
 }
 
-async fn run_git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, GitDiffError> {
+async fn run_git(repo: &Path, args: &[&str], cap: usize) -> Result<Vec<u8>, GitDiffError> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -120,27 +133,70 @@ async fn run_git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, GitDiffError> {
             "-c",
             "core.quotepath=false",
             "-c",
-            "diff.renames=false",
+            "diff.context=3",
+            "-c",
+            "diff.renames=true",
+            "-c",
+            "diff.ignoreSubmodules=none",
+            "-c",
+            "diff.submodule=short",
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            "-c",
+            "diff.relative=false",
             "-c",
             "diff.external=",
         ])
         .args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+        .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_GRAFT_FILE", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(GIT_DIFF_TIMEOUT, command.output())
-        .await
-        .map_err(|_| GitDiffError::Unavailable)?
-        .map_err(|_| GitDiffError::Unavailable)?;
-    if !output.status.success() || output.stdout.len() > MAX_GIT_OUTPUT_BYTES {
-        return Err(GitDiffError::Unavailable);
+    let mut child = command.spawn().map_err(|_| GitDiffError::Transient)?;
+    let mut stdout = child.stdout.take().ok_or(GitDiffError::Transient)?;
+    let read = async {
+        let mut buf = Vec::new();
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let n = stdout
+                .read(&mut chunk)
+                .await
+                .map_err(|_| GitDiffError::Transient)?;
+            if n == 0 {
+                return Ok(buf);
+            }
+            if buf.len() + n > cap {
+                return Err(GitDiffError::TooLarge);
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    };
+    let outcome = tokio::time::timeout(GIT_DIFF_TIMEOUT, read).await;
+    let buf = match outcome {
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(GitDiffError::Transient);
+        }
+        Ok(Err(err)) => {
+            let _ = child.kill().await;
+            return Err(err);
+        }
+        Ok(Ok(buf)) => buf,
+    };
+    let status = child.wait().await.map_err(|_| GitDiffError::Transient)?;
+    if !status.success() {
+        return Err(GitDiffError::Failed);
     }
-    Ok(output.stdout)
+    Ok(buf)
 }
 
 pub async fn commit_diff(
@@ -156,13 +212,18 @@ pub async fn commit_diff(
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
-            "--no-renames",
+            "--no-relative",
+            "--find-renames=50%",
+            "--unified=3",
+            "--ignore-submodules=none",
+            "--submodule=short",
             "--src-prefix=a/",
             "--dst-prefix=b/",
             base_commit,
             head_commit,
             "--",
         ],
+        MAX_PATCH_BYTES,
     )
     .await?;
     let names = run_git(
@@ -172,11 +233,15 @@ pub async fn commit_diff(
             "--name-status",
             "-z",
             "--no-ext-diff",
-            "--no-renames",
+            "--no-textconv",
+            "--no-relative",
+            "--find-renames=50%",
+            "--ignore-submodules=none",
             base_commit,
             head_commit,
             "--",
         ],
+        MAX_NAME_STATUS_BYTES,
     )
     .await?;
     Ok(CommitDiff {
@@ -186,9 +251,13 @@ pub async fn commit_diff(
 }
 
 pub async fn resolve_head_commit(repo: &Path) -> Option<String> {
-    let out = run_git(repo, &["rev-parse", "--verify", "HEAD^{commit}"])
-        .await
-        .ok()?;
+    let out = run_git(
+        repo,
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+        MAX_REVPARSE_BYTES,
+    )
+    .await
+    .ok()?;
     let sha = String::from_utf8(out).ok()?.trim().to_string();
     (sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(sha)
 }

@@ -68,7 +68,15 @@ fn migrations_dir() -> PathBuf {
 fn run_git_sync(cwd: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(cwd)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
         .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00+0000")
         .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00+0000")
         .output()
@@ -182,7 +190,7 @@ async fn wait_for_session_status(port: u16, sid: &str, target: &str) -> Value {
 }
 
 #[test]
-fn p0_1_poll_timeout_failed_delegation_reconciles_to_done_verified() {
+fn p0_1_poll_timeout_failed_delegation_stays_failed_and_rejects_late_done_verified() {
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
     let created = db
         .create_af_delegation(&CreateAfDelegationInput {
@@ -217,23 +225,21 @@ fn p0_1_poll_timeout_failed_delegation_reconciles_to_done_verified() {
     assert!(timed_out);
 
     let done_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let (reconciled, transitioned) = db
-        .update_af_delegation_status(&UpdateAfDelegationStatusInput {
-            delegation_id: created.delegation_id.clone(),
-            status: AF_DELEGATION_STATUS_DONE_VERIFIED.to_string(),
-            af_run_id: Some("af-run-1".to_string()),
-            run_done_event_sha256: Some(done_sha.to_string()),
-            tamper_verdict_sha256: None,
-            receipt_json: Some(json!({
-                "afRunId": "af-run-1",
-                "terminalStatus": "done",
-                "runDoneVerified": true
-            })),
-        })
-        .expect("reconcile done_verified");
-    assert!(transitioned);
-    assert_eq!(reconciled.status, AF_DELEGATION_STATUS_DONE_VERIFIED);
-    assert_eq!(reconciled.run_done_event_sha256.as_deref(), Some(done_sha));
+    let late_done = db.update_af_delegation_status(&UpdateAfDelegationStatusInput {
+        delegation_id: created.delegation_id.clone(),
+        status: AF_DELEGATION_STATUS_DONE_VERIFIED.to_string(),
+        af_run_id: Some("af-run-1".to_string()),
+        run_done_event_sha256: Some(done_sha.to_string()),
+        tamper_verdict_sha256: None,
+        receipt_json: None,
+    });
+    assert!(late_done.is_err());
+    assert_eq!(
+        db.get_af_delegation(&created.delegation_id)
+            .expect("reload")
+            .status,
+        AF_DELEGATION_STATUS_FAILED
+    );
 
     let real_fail = db
         .create_af_delegation(&CreateAfDelegationInput {
@@ -264,9 +270,9 @@ fn p0_1_poll_timeout_failed_delegation_reconciles_to_done_verified() {
     let (still_failed, changed_after_real_fail) = db
         .update_af_delegation_status(&UpdateAfDelegationStatusInput {
             delegation_id: real_fail.delegation_id.clone(),
-            status: AF_DELEGATION_STATUS_DONE_VERIFIED.to_string(),
+            status: AF_DELEGATION_STATUS_RUNNING.to_string(),
             af_run_id: Some("af-run-2".to_string()),
-            run_done_event_sha256: Some(done_sha.to_string()),
+            run_done_event_sha256: None,
             tamper_verdict_sha256: None,
             receipt_json: None,
         })
@@ -319,7 +325,7 @@ for a in "$@"; do
   prev="$a"
 done
 if [ "$mode" = summary ]; then
-  printf '{{"summary":{{"sha":"3a263970ff7ca79fac188e4886611690f2e6beaf","verify":[]}}}}\n'
+  printf '{{"summary":{{"sha":"3a263970ff7ca79fac188e4886611690f2e6beaf","base_oid":"3a263970ff7ca79fac188e4886611690f2e6beaf","verify":[]}}}}\n'
   exit 0
 fi
 if [ "$mode" = watch ]; then
@@ -368,7 +374,7 @@ fi
             taint: false,
             af_run_id: Some("af-run-live".to_string()),
             status: AF_DELEGATION_STATUS_RUNNING.to_string(),
-            receipt_json: Some(json!({ "baseCommit": "3a263970ff7ca79fac188e4886611690f2e6beaf" })),
+            receipt_json: None,
         })
         .expect("create delegation");
 
@@ -561,7 +567,7 @@ for a in "$@"; do
   prev="$a"
 done
 if [ "$mode" = summary ]; then
-  printf '{{"summary":{{"sha":"3a263970ff7ca79fac188e4886611690f2e6beaf","verify":[]}}}}\n'
+  printf '{{"summary":{{"sha":"3a263970ff7ca79fac188e4886611690f2e6beaf","base_oid":"3a263970ff7ca79fac188e4886611690f2e6beaf","verify":[]}}}}\n'
   exit 0
 fi
 if [ "$mode" = watch ]; then
@@ -610,7 +616,7 @@ fi
             taint: false,
             af_run_id: Some("af-run-blip".to_string()),
             status: AF_DELEGATION_STATUS_RUNNING.to_string(),
-            receipt_json: Some(json!({ "baseCommit": "3a263970ff7ca79fac188e4886611690f2e6beaf" })),
+            receipt_json: None,
         })
         .expect("create delegation");
 
