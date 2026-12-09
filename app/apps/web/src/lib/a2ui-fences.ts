@@ -1,0 +1,114 @@
+export interface A2UiFence {
+  readonly index: number;
+  readonly json: string;
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
+interface FenceOpen {
+  readonly char: string;
+  readonly length: number;
+  readonly info: string;
+}
+
+function parseFenceOpen(trimmed: string): FenceOpen | null {
+  const char = trimmed[0];
+  if (char !== "`" && char !== "~") return null;
+  let length = 0;
+  while (trimmed[length] === char) length += 1;
+  if (length < 3) return null;
+  const info = trimmed.slice(length);
+  if (char === "`" && info.includes("`")) return null;
+  return { char, length, info };
+}
+
+function isFenceClose(trimmed: string, open: FenceOpen): boolean {
+  let length = 0;
+  while (trimmed[length] === open.char) length += 1;
+  return length >= open.length && trimmed.slice(length).trim() === "";
+}
+
+function isTargetInfo(info: string): boolean {
+  const lang = info.trim().toLowerCase();
+  return lang === "a2ui" || lang === "genui";
+}
+
+export function splitTextLines(text: string): string[] {
+  const lines = text.split(/\r?\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+
+export function scanA2UiFences(lines: readonly string[]): A2UiFence[] {
+  const fences: A2UiFence[] = [];
+  let open: FenceOpen | null = null;
+  let target = false;
+  let startLine = 0;
+  let body: string[] = [];
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const line = lines[lineIndex] ?? "";
+    const trimmed = line.trimStart();
+    if (!open) {
+      const next = parseFenceOpen(trimmed);
+      if (next) {
+        open = next;
+        target = isTargetInfo(next.info);
+        startLine = lineIndex;
+        body = [];
+      }
+      continue;
+    }
+    if (isFenceClose(trimmed, open)) {
+      if (target) {
+        fences.push({
+          index: fences.length,
+          json: body.join("\n"),
+          startLine,
+          endLine: lineIndex,
+        });
+      }
+      open = null;
+      body = [];
+      continue;
+    }
+    body.push(line);
+  }
+  if (open && target) {
+    fences.push({
+      index: fences.length,
+      json: body.join("\n"),
+      startLine,
+      endLine: lines.length - 1,
+    });
+  }
+  return fences;
+}
+
+export function extractA2UiFences(text: string): {
+  readonly fences: readonly A2UiFence[];
+  readonly textWithoutTargetFences: string;
+} {
+  const lines = splitTextLines(text);
+  const fences = scanA2UiFences(lines);
+  return { fences, textWithoutTargetFences: removeFenceLines(lines, fences, () => true) };
+}
+
+function removeFenceLines(
+  lines: readonly string[],
+  fences: readonly A2UiFence[],
+  shouldRemove: (fence: A2UiFence) => boolean,
+): string {
+  const dropped = new Set<number>();
+  for (const fence of fences) {
+    if (!shouldRemove(fence)) continue;
+    for (let line = fence.startLine; line <= fence.endLine; line += 1) dropped.add(line);
+  }
+  return lines.filter((_, index) => !dropped.has(index)).join("\n");
+}
+
+export function stripA2UiFencesByIndex(text: string, indexes: ReadonlySet<number>): string {
+  if (indexes.size === 0) return text;
+  const lines = splitTextLines(text);
+  const fences = scanA2UiFences(lines);
+  return removeFenceLines(lines, fences, (fence) => indexes.has(fence.index));
+}

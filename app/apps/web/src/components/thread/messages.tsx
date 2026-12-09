@@ -167,35 +167,52 @@ function AttachmentView({
   );
 }
 
+function attachmentKeys(id: string, attachments: readonly Attachment[]): string[] {
+  const seen = new Map<string, number>();
+  return attachments.map((a) => {
+    const src = a?.source;
+    const ref = !src
+      ? ""
+      : src.type === "artifact"
+        ? src.artifactId
+        : src.type === "path"
+          ? src.path
+          : `${src.data.length}:${src.data.slice(0, 24)}`;
+    const base = `${id}:${a?.type}:${a?.name ?? ""}:${src?.type ?? ""}:${ref}`;
+    const count = (seen.get(base) ?? 0) + 1;
+    seen.set(base, count);
+    return `${base}#${count}`;
+  });
+}
+
 function Attachments({ id, attachments }: { id: string; attachments: Attachment[] }) {
   const client = useClient();
   const { images, positions } = useMemo(
     () => attachmentGallery(attachments, client.artifactUrl),
     [attachments, client],
   );
+  const keys = useMemo(() => attachmentKeys(id, attachments), [id, attachments]);
   return (
     <ImageGallery images={images}>
       <div className="flex max-w-[80%] flex-wrap justify-end gap-1.5">
-        {attachments
-          .map((a, i) => ({ a, key: `${id}-${i}` }))
-          .map(({ a, key }, i) => {
-            const image = positions[i] ?? -1;
-            const fileHref =
-              a?.type === "file" &&
-              a.source?.type === "artifact" &&
-              a.source.artifactId.trim().length > 0
-                ? client.artifactUrl(a.source.artifactId)
-                : undefined;
-            return (
-              <AttachmentView
-                key={key}
-                attachment={a}
-                image={image}
-                src={images[image]?.src}
-                fileHref={fileHref}
-              />
-            );
-          })}
+        {attachments.map((a, i) => {
+          const image = positions[i] ?? -1;
+          const fileHref =
+            a?.type === "file" &&
+            a.source?.type === "artifact" &&
+            a.source.artifactId.trim().length > 0
+              ? client.artifactUrl(a.source.artifactId)
+              : undefined;
+          return (
+            <AttachmentView
+              key={keys[i]}
+              attachment={a}
+              image={image}
+              src={images[image]?.src}
+              fileHref={fileHref}
+            />
+          );
+        })}
       </div>
     </ImageGallery>
   );
@@ -259,11 +276,13 @@ export function AssistantMessage({
   streaming,
   timestamp,
   sessionId,
+  current = false,
 }: {
   item: ItemOf<"assistant_message">;
   streaming: boolean;
   timestamp?: string;
   sessionId?: string;
+  current?: boolean;
 }) {
   const formatted = timestamp ? messageTimestamp(timestamp) : "";
   const blocks = sessionId ? item.genuiBlocks : undefined;
@@ -271,7 +290,11 @@ export function AssistantMessage({
     <div className="group relative">
       <Markdown streaming={streaming}>{stripRenderedA2UiFences(item.text, blocks)}</Markdown>
       {sessionId && blocks && blocks.length > 0 && (
-        <SessionDecisionSurfaces sessionId={sessionId} blocks={blocks} />
+        <SessionDecisionSurfaces
+          sessionId={sessionId}
+          blocks={blocks}
+          current={current && !streaming}
+        />
       )}
       {!streaming && (item.text || (formatted && timestamp)) && (
         <div className="absolute -bottom-5 left-0 flex items-center gap-2.5 text-3xs text-muted-foreground">

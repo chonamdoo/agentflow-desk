@@ -1,17 +1,13 @@
 import {
   type A2UiActionPayload,
   type A2UiCheckRule,
-  type A2UiChoiceTailNode,
   type A2UiCompiledBlock,
-  type A2UiNormalizedTextLine,
   asksForSecret,
   buildA2UiActionEvent,
   evaluateA2UiChecks,
   mimicsAuthorityTitle,
   redactSecrets,
-  resolveBoundBoolean,
   resolveBoundString,
-  resolveBoundValue,
   setJsonPointer,
   validateAndClassifyA2UiSurface,
 } from "@codeden/contracts";
@@ -22,13 +18,11 @@ import { BotCharacter } from "@/components/ui/bot-character";
 import { Button } from "@/components/ui/button";
 import {
   type CardEvidence,
-  claimsEvidenceOf,
   DecisionCardHeader,
   DecisionOptionClaimsSection,
   DecisionRecommendationBadge,
   DecisionUnverifiedSection,
   EMPTY_OPTION_CLAIMS,
-  EvidenceList,
   findGenUiDecisionContainer,
   firstGenUiArray,
   isCardEvidenceEmpty,
@@ -99,7 +93,6 @@ export interface GenUiChoiceItem extends Partial<OptionClaims> {
   subtitle?: string;
   selected?: boolean;
   bindingPath?: string;
-  lines?: readonly A2UiNormalizedTextLine[];
 }
 
 export interface GenUiChoiceListBlock extends Partial<CardEvidence> {
@@ -110,7 +103,6 @@ export interface GenUiChoiceListBlock extends Partial<CardEvidence> {
   titleExpr?: unknown;
   items?: readonly GenUiChoiceItem[];
   options?: readonly GenUiChoiceItem[];
-  choiceTail?: readonly A2UiChoiceTailNode[];
   a2uiDataModel?: Readonly<Record<string, unknown>>;
   decisionEvidence?: CardEvidence;
 }
@@ -290,9 +282,7 @@ function compiledA2UiToBlock(
           detail: o.subtitle || undefined,
           selected: o.selected,
           bindingPath: o.bindingPath,
-          ...(o.lines ? { lines: o.lines } : {}),
         })),
-        ...(compiled.choiceTail ? { choiceTail: compiled.choiceTail } : {}),
         a2uiDataModel: dataModel,
       };
     case "progress_group":
@@ -892,20 +882,12 @@ function GenUiChoiceListRenderer({
     ...(block.a2uiDataModel ?? {}),
   }));
   const liveTitle = liveTitleOf(block.titleExpr, dataModel, block.title);
-  const tail = block.choiceTail;
-  const headerEvidence: CardEvidence = tail
-    ? {
-        unverified: evidence.unverified,
-        unverifiedOverflow: evidence.unverifiedOverflow,
-        ...(evidence.triangulation ? { triangulation: evidence.triangulation } : {}),
-      }
-    : evidence;
 
   return (
-    <div data-slot="genui-choice-list" className="flex min-w-0 flex-col gap-1.5">
-      {liveTitle && <p className="mb-1.5 break-words t-ui text-fg">{liveTitle}</p>}
+    <div data-slot="genui-choice-list" className="flex flex-col gap-1.5">
+      {liveTitle && <p className="mb-1.5 t-ui text-fg">{liveTitle}</p>}
       <DecisionCardHeader
-        evidence={headerEvidence}
+        evidence={evidence}
         optionLabelsById={optionLabelsById}
         showProvenance={hasDecisionData}
       />
@@ -914,16 +896,7 @@ function GenUiChoiceListRenderer({
         const primaryLabel = item.label ?? item.title ?? item.id;
         const detailText = item.detail ?? item.subtitle;
         const itemClaims = claimsByItemIndex[idx] ?? EMPTY_OPTION_CLAIMS;
-        const itemLines = (item.lines ?? [])
-          .map((line) => ({
-            id: line.id,
-            text: resolveLiveBoundText(line.textExpr, dataModel, line.text),
-          }))
-          .filter((line): line is { id: string; text: string } => Boolean(line.text));
-        const itemChips = tail ? claimsEvidenceOf(itemClaims) : [];
-        const hasItemClaims = tail
-          ? itemLines.length > 0 || itemChips.length > 0
-          : !isOptionClaimsEmpty(itemClaims);
+        const hasItemClaims = !isOptionClaimsEmpty(itemClaims);
         const isRecommended = evidence.recommendation?.optionId === item.id;
         const choiceButton = (
           <button
@@ -949,7 +922,7 @@ function GenUiChoiceListRenderer({
               }
             }}
             className={cn(
-              "flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-[var(--r-md)] border-0 px-3 py-2 text-left transition-colors",
+              "flex w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-md)] border-0 px-3 py-2 text-left transition-colors",
               active
                 ? "bg-s2 shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--genui-hue,var(--agent-2))_50%,transparent)]"
                 : "bg-transparent hover:bg-s2/60",
@@ -963,10 +936,10 @@ function GenUiChoiceListRenderer({
             </span>
             <span className="grid min-w-0 flex-1 gap-0.5">
               <span className="flex flex-wrap items-center gap-1.5">
-                <span className="min-w-0 break-words t-2xs text-fg">{primaryLabel}</span>
+                <span className="t-2xs text-fg">{primaryLabel}</span>
                 {isRecommended && <DecisionRecommendationBadge />}
               </span>
-              {detailText && <span className="break-words t-3xs text-fg4">{detailText}</span>}
+              {detailText && <span className="t-3xs text-fg4">{detailText}</span>}
             </span>
           </button>
         );
@@ -981,119 +954,16 @@ function GenUiChoiceListRenderer({
             className="flex flex-col gap-1.5"
           >
             {choiceButton}
-            {tail ? (
-              <div className="flex min-w-0 flex-col gap-1 pl-3">
-                {itemLines.map((line) => (
-                  <p key={line.id} className="m-0 break-words t-ui text-fg2">
-                    {line.text}
-                  </p>
-                ))}
-                <EvidenceList items={itemChips} />
-              </div>
-            ) : (
-              <DecisionOptionClaimsSection claims={itemClaims} />
-            )}
+            <DecisionOptionClaimsSection claims={itemClaims} />
           </div>
         );
       })}
-      {tail ? (
-        <GenUiChoiceTail
-          tail={tail}
-          dataModel={dataModel}
-          evidence={evidence}
-          optionLabelsById={optionLabelsById}
-          surfaceId={resolvedBlockId ?? "default"}
-          onA2UiAction={onA2UiAction}
-        />
-      ) : (
-        <DecisionUnverifiedSection
-          items={evidence.unverified}
-          overflow={evidence.unverifiedOverflow}
-          optionLabelsById={optionLabelsById}
-        />
-      )}
+      <DecisionUnverifiedSection
+        items={evidence.unverified}
+        overflow={evidence.unverifiedOverflow}
+        optionLabelsById={optionLabelsById}
+      />
     </div>
-  );
-}
-
-function resolveActionContext(
-  context: Readonly<Record<string, unknown>>,
-  dataModel: Readonly<Record<string, unknown>>,
-): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(context).map(([key, value]) => [key, resolveBoundValue(value, dataModel)]),
-  );
-}
-
-function GenUiChoiceTail({
-  tail,
-  dataModel,
-  evidence,
-  optionLabelsById,
-  surfaceId,
-  onA2UiAction,
-}: {
-  tail: readonly A2UiChoiceTailNode[];
-  dataModel: Readonly<Record<string, unknown>>;
-  evidence: CardEvidence;
-  optionLabelsById: ReadonlyMap<string, string>;
-  surfaceId: string;
-  onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
-}) {
-  return (
-    <>
-      {tail.map((node) => {
-        if (node.kind === "button") {
-          const enabled =
-            node.enabledExpr === undefined || resolveBoundBoolean(node.enabledExpr, dataModel);
-          return (
-            <div key={node.id} className="flex min-w-0 flex-wrap pt-1">
-              <Button
-                type="button"
-                variant="action"
-                size="sm"
-                data-slot="genui-choice-confirm"
-                disabled={!enabled}
-                onClick={() =>
-                  onA2UiAction?.(
-                    buildA2UiActionEvent({
-                      name: node.actionName,
-                      surfaceId,
-                      sourceComponentId: node.id,
-                      context: resolveActionContext(node.actionContext, dataModel),
-                    }),
-                  )
-                }
-              >
-                {node.label}
-              </Button>
-            </div>
-          );
-        }
-        if (node.id === "unv_list") return null;
-        const text = resolveLiveBoundText(node.textExpr, dataModel, node.text);
-        if (node.id === "unv_head") {
-          return (
-            <DecisionUnverifiedSection
-              key={node.id}
-              heading={text ?? ""}
-              items={evidence.unverified}
-              overflow={evidence.unverifiedOverflow}
-              optionLabelsById={optionLabelsById}
-            />
-          );
-        }
-        if (!text) return null;
-        return (
-          <div key={node.id} className="flex min-w-0 flex-col gap-1">
-            <p className="m-0 break-words t-ui text-fg2">{text}</p>
-            {node.id === "rec" && evidence.recommendation ? (
-              <EvidenceList items={evidence.recommendation.evidence} />
-            ) : null}
-          </div>
-        );
-      })}
-    </>
   );
 }
 

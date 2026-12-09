@@ -9,6 +9,8 @@ import { renderWithClient } from "./utils";
 
 afterEach(cleanup);
 
+type Rec = Record<string, unknown>;
+
 const fixture = JSON.parse(
   readFileSync(
     resolve(
@@ -19,16 +21,26 @@ const fixture = JSON.parse(
   ),
 ) as {
   assistantText: string;
-  expected: {
-    genuiBlocks: Array<{
-      fenceIndex: number;
-      block: Record<string, unknown>;
-      a2ui: Record<string, unknown>;
-    }>;
-  };
+  expected: { genuiBlocks: Array<{ fenceIndex: number; block: Rec; a2ui: Rec }> };
 };
 
-function assistantItem(genuiBlocks: unknown, text: string = fixture.assistantText) {
+const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+const first = () =>
+  clone(fixture.expected.genuiBlocks[0] as (typeof fixture.expected.genuiBlocks)[0]);
+
+function wire(overrides: { block?: Rec; a2ui?: Rec | null } = {}) {
+  const base = first();
+  const entry: Rec = {
+    blockId: "it-1:0",
+    fenceIndex: base.fenceIndex,
+    block: overrides.block ?? base.block,
+  };
+  if (overrides.a2ui !== null)
+    entry.a2ui = { surfaceId: "it-1:0", ...(overrides.a2ui ?? base.a2ui) };
+  return [entry];
+}
+
+function item(genuiBlocks: unknown, text: string = fixture.assistantText) {
   return AssistantMessageItem.parse({
     id: "it-1",
     status: "completed",
@@ -38,62 +50,145 @@ function assistantItem(genuiBlocks: unknown, text: string = fixture.assistantTex
   });
 }
 
-function wireBlocks(a2ui: Record<string, unknown> = fixture.expected.genuiBlocks[0]?.a2ui ?? {}) {
-  const first = fixture.expected.genuiBlocks[0];
-  return [
-    {
-      blockId: "it-1:0",
-      fenceIndex: first?.fenceIndex ?? 0,
-      block: first?.block,
-      a2ui: { surfaceId: "it-1:0", ...a2ui },
-    },
-  ];
+function mount(
+  genuiBlocks: unknown,
+  opts: { current?: boolean; sendMessage?: () => Promise<void>; text?: string } = {},
+) {
+  const sendMessage = vi.fn(opts.sendMessage ?? (async () => {}));
+  const client = { ...createMockClient(), sendMessage };
+  renderWithClient(
+    <AssistantMessage
+      item={item(genuiBlocks, opts.text)}
+      streaming={false}
+      sessionId="s-1"
+      current={opts.current ?? true}
+    />,
+    client,
+  );
+  return { sendMessage, surface: screen.getByTestId("session-inline-decision") };
 }
 
+const confirmOf = (surface: HTMLElement) =>
+  within(surface).getByRole("button", { name: "선택" }) as HTMLButtonElement;
+
 describe("session inline decision surface from core genuiBlocks", () => {
-  it("keeps genuiBlocks through the item boundary schema", () => {
-    expect(assistantItem(wireBlocks()).genuiBlocks).toHaveLength(1);
-  });
-
-  it("renders the A2UI surface with a gated confirm button and the grounding labels", async () => {
-    const client = createMockClient();
-    const sendMessage = vi.fn(async () => {});
-    renderWithClient(
-      <AssistantMessage item={assistantItem(wireBlocks())} streaming={false} sessionId="s-1" />,
-      { ...client, sendMessage },
-    );
-
-    const surface = screen.getByTestId("session-inline-decision");
+  it("evaluates the confirm button, heading and recommendation from the A2UI surface and sends the option name", async () => {
+    const { sendMessage, surface } = mount(wire());
     expect(surface.textContent).toContain("[미확인]");
     expect(surface.textContent).toContain("(파일 없음)");
     expect(surface.textContent).toContain("(줄 범위 밖)");
     expect(surface.textContent).toContain("영향 범위: lib.rs 한 곳");
     expect(surface.textContent).toContain("추천: 안 A — 범위가 작다");
-
-    const confirm = within(surface).getByRole("button", { name: "선택" }) as HTMLButtonElement;
+    const confirm = confirmOf(surface);
     expect(confirm.disabled).toBe(true);
-
     fireEvent.click(within(surface).getByRole("button", { name: /안 A/ }));
     expect(confirm.disabled).toBe(false);
-
     fireEvent.click(confirm);
     await waitFor(() => expect(sendMessage).toHaveBeenCalledWith("s-1", { text: "안 A" }, "send"));
+    await waitFor(() => expect(surface.textContent).toContain("전송됨"));
+    expect(confirmOf(surface).disabled).toBe(true);
   });
 
-  it("hides the raw a2ui fence only for rendered blocks", () => {
-    const { container, rerender } = renderWithClient(
-      <AssistantMessage item={assistantItem(wireBlocks())} streaming={false} sessionId="s-1" />,
-    );
-    expect(container.textContent).not.toContain("```a2ui");
-    expect(container.textContent).not.toContain('"kind":"choice_list"');
-    expect(container.textContent).toContain("두 안 중 하나를 골라 주세요.");
-    rerender(
-      <AssistantMessage item={assistantItem(undefined)} streaming={false} sessionId="s-1" />,
-    );
-    expect(container.textContent).toContain("choice_list");
+  it("takes the [미확인] heading from the surface expression, not from the stored block", () => {
+    const base = first();
+    const a2ui = clone(base.a2ui) as { dataModel: Rec };
+    a2ui.dataModel.unverified = [];
+    const { surface } = mount(wire({ a2ui }));
+    expect(surface.textContent).not.toContain("[미확인]");
+    expect(surface.querySelector('[data-slot="decision-unverified"]')).toBeNull();
   });
 
-  it("counts genui and a2ui fences together, case-insensitively, when hiding rendered fences", () => {
+  it("shows the heading and the stored unverified items when the surface data has them", () => {
+    const { surface } = mount(wire());
+    const items = surface.querySelectorAll('[data-slot="decision-unverified"] li');
+    expect(Array.from(items, (li) => li.textContent)).toEqual([
+      expect.stringContaining("없는 파일 근거"),
+      expect.stringContaining("줄 초과 근거"),
+    ]);
+  });
+
+  it("keeps the confirm button disabled until the surface binding is non-empty", () => {
+    const base = first();
+    const a2ui = clone(base.a2ui) as { components: Rec[] };
+    const confirm = a2ui.components.find((node) => node.id === "confirm") as Rec;
+    confirm.enabled = false;
+    const { surface } = mount(wire({ a2ui }));
+    fireEvent.click(within(surface).getByRole("button", { name: /안 A/ }));
+    expect(confirmOf(surface).disabled).toBe(true);
+  });
+
+  it("reads the whole decision container when options sit at the block root", () => {
+    const base = first();
+    const content = base.block.content as Rec;
+    const flat: Rec = { kind: "choice_list", title: base.block.title, ...content };
+    const { surface } = mount(wire({ block: flat }));
+    expect(surface.textContent).toContain("(파일 없음)");
+    expect(surface.textContent).toContain("영향 범위: lib.rs 한 곳");
+  });
+
+  it("reads the decision container under payload", () => {
+    const base = first();
+    const payload = { kind: "choice_list", payload: base.block.content };
+    const { surface } = mount(wire({ block: payload }));
+    expect(surface.textContent).toContain("(줄 범위 밖)");
+  });
+
+  it("shows how many evidence checks were skipped", () => {
+    const base = first();
+    const block = clone(base.block) as { content: Rec };
+    block.content.groundingSkipped = 3;
+    const { surface } = mount(wire({ block: block as Rec }));
+    expect(surface.textContent).toContain("검사 생략 3건");
+  });
+
+  it("lets an a2ui-less choice_list be picked and confirmed, using label then id as the name", async () => {
+    const block = {
+      kind: "choice_list",
+      title: "순서",
+      content: { options: [{ id: "x", label: "라벨 안" }, { id: "only-id" }] },
+    };
+    const { sendMessage, surface } = mount(wire({ block, a2ui: null }));
+    expect(confirmOf(surface).disabled).toBe(true);
+    fireEvent.click(within(surface).getByRole("button", { name: "only-id" }));
+    fireEvent.click(confirmOf(surface));
+    await waitFor(() =>
+      expect(sendMessage).toHaveBeenCalledWith("s-1", { text: "only-id" }, "send"),
+    );
+  });
+
+  it("is read-only when the item is not the current assistant turn", () => {
+    const { sendMessage, surface } = mount(wire(), { current: false });
+    const option = within(surface).getByRole("button", { name: /안 A/ }) as HTMLButtonElement;
+    expect(option.disabled).toBe(true);
+    fireEvent.click(option);
+    expect(confirmOf(surface).disabled).toBe(true);
+    expect(sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("sends once while the first send is pending and allows a retry after a failure", async () => {
+    let release: (() => void) | undefined;
+    let fail = true;
+    const { sendMessage, surface } = mount(wire(), {
+      sendMessage: () =>
+        new Promise<void>((resolveSend, rejectSend) => {
+          release = () => (fail ? rejectSend(new Error("offline")) : resolveSend());
+        }),
+    });
+    fireEvent.click(within(surface).getByRole("button", { name: /안 A/ }));
+    fireEvent.click(confirmOf(surface));
+    fireEvent.click(confirmOf(surface));
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
+    release?.();
+    await waitFor(() => expect(surface.textContent).toContain("전송하지 못했습니다"));
+    fail = false;
+    fireEvent.click(within(surface).getByRole("button", { name: /안 A/ }));
+    fireEvent.click(confirmOf(surface));
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(2));
+    release?.();
+    await waitFor(() => expect(surface.textContent).toContain("전송됨"));
+  });
+
+  it("hides rendered fences by index, counting genui and a2ui fences together", () => {
     const text = [
       "먼저",
       "```GenUI",
@@ -104,63 +199,10 @@ describe("session inline decision surface from core genuiBlocks", () => {
       '{"kind":"choice_list","title":"가려질 선택"}',
       "```",
     ].join("\n");
-    const blocks = wireBlocks().map((entry) => ({ ...entry, fenceIndex: 1 }));
-    const { container } = renderWithClient(
-      <AssistantMessage item={assistantItem(blocks, text)} streaming={false} sessionId="s-1" />,
-    );
+    const blocks = wire().map((entry) => ({ ...entry, fenceIndex: 1 }));
+    const { surface } = mount(blocks, { text });
+    const container = surface.parentElement as HTMLElement;
     expect(container.textContent).toContain("남겨야 할 표");
     expect(container.textContent).not.toContain("가려질 선택");
-  });
-
-  it("lists the stored unverified items from block.content with their host labels", () => {
-    renderWithClient(
-      <AssistantMessage item={assistantItem(wireBlocks())} streaming={false} sessionId="s-1" />,
-    );
-    const items = screen
-      .getByTestId("session-inline-decision")
-      .querySelectorAll('[data-slot="decision-unverified"] li');
-    expect(Array.from(items, (li) => li.textContent)).toEqual([
-      expect.stringContaining("없는 파일 근거"),
-      expect.stringContaining("줄 초과 근거"),
-    ]);
-    expect(items[0]?.textContent).toContain("(파일 없음)");
-    expect(items[1]?.textContent).toContain("(줄 범위 밖)");
-  });
-
-  it("shows no unverified heading when nothing is unverified", () => {
-    const first = fixture.expected.genuiBlocks[0];
-    const a2ui = JSON.parse(JSON.stringify(first?.a2ui)) as {
-      dataModel: Record<string, unknown>;
-    };
-    a2ui.dataModel.unverified = [];
-    a2ui.dataModel.unverifiedText = "";
-    const block = JSON.parse(JSON.stringify(first?.block)) as {
-      content: Record<string, unknown>;
-    };
-    block.content.unverified = [];
-    renderWithClient(
-      <AssistantMessage
-        item={assistantItem([{ ...wireBlocks(a2ui)[0], block }])}
-        streaming={false}
-        sessionId="s-1"
-      />,
-    );
-    expect(screen.getByTestId("session-inline-decision").textContent).not.toContain("[미확인]");
-  });
-
-  it("wraps long content instead of overflowing narrow widths", () => {
-    renderWithClient(
-      <AssistantMessage item={assistantItem(wireBlocks())} streaming={false} sessionId="s-1" />,
-    );
-    const surface = screen.getByTestId("session-inline-decision");
-    expect(surface.className).toContain("min-w-0");
-    expect(surface.className).toContain("max-w-full");
-    const list = surface.querySelector('[data-slot="genui-choice-list"]');
-    expect(list?.className).toContain("min-w-0");
-    for (const text of list?.querySelectorAll("[data-option-id] p") ?? []) {
-      expect(text.className).toContain("break-words");
-    }
-    const pill = surface.querySelector('[data-slot="decision-unverified"]');
-    expect(pill?.className).toContain("flex-col");
   });
 });

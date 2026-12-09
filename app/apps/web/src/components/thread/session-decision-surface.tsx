@@ -1,64 +1,60 @@
-import type { A2UiActionPayload, AssistantGenuiBlock } from "@codeden/contracts";
+import type { AssistantGenuiBlock } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
-import { useMemo } from "react";
-import {
-  type GenUiBlock,
-  type GenUiChoiceListBlock,
-  GenUiSurface,
-  normalizeServerGenUiBlock,
-} from "@/components/ui/genui";
+import { useMemo, useRef, useState } from "react";
+import { CoreChoiceSurface } from "@/components/ui/core-choice-surface";
+import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
+import { stripA2UiFencesByIndex } from "@/lib/a2ui-fences";
 import { useClient } from "@/lib/api";
-
-const INLINE_FENCE = /```(?:a2ui|genui)(?![\w-])[^\n]*\n[\s\S]*?```/gi;
-const CHOICE_SUBMIT = "choice.submit";
+import { useProjectArchived, useSession } from "@/lib/queries";
 
 export function stripRenderedA2UiFences(
   text: string,
   blocks: readonly AssistantGenuiBlock[] | undefined,
 ): string {
   if (!blocks || blocks.length === 0) return text;
-  const rendered = new Set(blocks.map((block) => block.fenceIndex));
-  let index = 0;
-  return text
-    .replace(INLINE_FENCE, (fence) => (rendered.has(index++) ? "" : fence))
+  return stripA2UiFencesByIndex(text, new Set(blocks.map((block) => block.fenceIndex)))
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 
-function toGenUiBlock(entry: AssistantGenuiBlock): GenUiBlock {
-  const content = entry.block.content;
-  if (entry.a2ui) {
-    return normalizeServerGenUiBlock({ ...entry.a2ui, blockId: entry.blockId, content });
-  }
-  return normalizeServerGenUiBlock({
-    ...entry.block,
-    blockId: entry.blockId,
-    ...(content && typeof content === "object" ? content : {}),
-  });
-}
-
-function selectedReplyText(block: GenUiBlock, selected: unknown): string | null {
-  if (typeof selected !== "string" || selected.length === 0) return null;
-  const choice = block as GenUiChoiceListBlock;
-  const item = (choice.items ?? choice.options ?? []).find(
-    (candidate) => candidate.id === selected,
-  );
-  return item?.label ?? item?.title ?? selected;
+function isChoiceList(entry: AssistantGenuiBlock): boolean {
+  const kind = entry.block.kind;
+  return typeof kind === "string" && kind.toLowerCase() === "choice_list";
 }
 
 export function SessionDecisionSurfaces({
   sessionId,
   blocks,
+  current,
 }: {
   sessionId: string;
   blocks: readonly AssistantGenuiBlock[];
+  current: boolean;
 }) {
   const client = useClient();
+  const session = useSession(sessionId);
+  const projectArchived = useProjectArchived(session?.projectId);
+  const [submitted, setSubmitted] = useState<ReadonlySet<string>>(new Set());
+  const [failedBlock, setFailedBlock] = useState<string | null>(null);
+  const inFlight = useRef(false);
   const reply = useMutation({
-    mutationFn: (text: string) => client.sendMessage(sessionId, { text }, "send"),
+    mutationFn: ({ text }: { blockId: string; text: string }) =>
+      client.sendMessage(sessionId, { text }, "send"),
+    onMutate: () => setFailedBlock(null),
+    onSuccess: (_data, { blockId }) => setSubmitted((prev) => new Set(prev).add(blockId)),
+    onError: (_error, { blockId }) => setFailedBlock(blockId),
+    onSettled: () => {
+      inFlight.current = false;
+    },
   });
+  const selectable = current && !session?.archivedAt && !projectArchived;
   const surfaces = useMemo(
-    () => blocks.map((entry) => ({ entry, block: toGenUiBlock(entry) })),
+    () =>
+      blocks.map((entry) =>
+        isChoiceList(entry)
+          ? null
+          : normalizeServerGenUiBlock({ ...entry.block, blockId: entry.blockId }),
+      ),
     [blocks],
   );
   return (
@@ -66,20 +62,35 @@ export function SessionDecisionSurfaces({
       data-testid="session-inline-decision"
       className="my-2 flex min-w-0 max-w-full flex-col gap-2.5"
     >
-      {surfaces.map(({ entry, block }) => (
-        <GenUiSurface
-          key={entry.blockId}
-          agentName="에이전트"
-          block={block}
-          className="min-w-0 max-w-full"
-          onA2UiAction={({ action }: { readonly action: A2UiActionPayload }) => {
-            const name = action.event?.name ?? action.name;
-            if (name !== CHOICE_SUBMIT) return;
-            const text = selectedReplyText(block, action.event?.context?.selected);
-            if (text) reply.mutate(text);
-          }}
-        />
-      ))}
+      {blocks.map((entry, index) => {
+        const generic = surfaces[index];
+        if (generic) {
+          return (
+            <GenUiSurface
+              key={entry.blockId}
+              agentName="에이전트"
+              block={generic}
+              className="min-w-0 max-w-full"
+            />
+          );
+        }
+        return (
+          <CoreChoiceSurface
+            key={entry.blockId}
+            block={entry.block}
+            surface={entry.a2ui}
+            selectable={selectable}
+            pending={reply.isPending}
+            submitted={submitted.has(entry.blockId)}
+            error={failedBlock === entry.blockId}
+            onConfirm={(text) => {
+              if (inFlight.current || submitted.has(entry.blockId)) return;
+              inFlight.current = true;
+              reply.mutate({ blockId: entry.blockId, text });
+            }}
+          />
+        );
+      })}
     </div>
   );
 }

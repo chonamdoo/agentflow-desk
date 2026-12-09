@@ -228,35 +228,13 @@ export interface A2UiNormalizedField {
   readonly placeholderExpr?: unknown;
 }
 
-export interface A2UiNormalizedTextLine {
-  readonly id: string;
-  readonly text: string;
-  readonly textExpr?: unknown;
-}
-
 export interface A2UiNormalizedOption {
   readonly id: string;
   readonly title: string;
   readonly subtitle: string;
   readonly selected: boolean;
   readonly bindingPath?: string;
-  readonly lines?: readonly A2UiNormalizedTextLine[];
 }
-
-export interface A2UiChoiceTailText extends A2UiNormalizedTextLine {
-  readonly kind: "text";
-}
-
-export interface A2UiChoiceTailButton {
-  readonly kind: "button";
-  readonly id: string;
-  readonly label: string;
-  readonly enabledExpr?: unknown;
-  readonly actionName: string;
-  readonly actionContext: Readonly<Record<string, unknown>>;
-}
-
-export type A2UiChoiceTailNode = A2UiChoiceTailText | A2UiChoiceTailButton;
 
 export interface A2UiNormalizedProgressItem {
   readonly id: string;
@@ -291,7 +269,6 @@ export interface A2UiCompiledBlock {
   readonly actionName?: string;
   readonly fields: readonly A2UiNormalizedField[];
   readonly options: readonly A2UiNormalizedOption[];
-  readonly choiceTail?: readonly A2UiChoiceTailNode[];
   readonly progress: readonly A2UiNormalizedProgressItem[];
   readonly toggles: readonly A2UiNormalizedToggleItem[];
   readonly columns: readonly string[];
@@ -833,18 +810,6 @@ function parseProgressRatio(text: string): number | undefined {
   return undefined;
 }
 
-function textLineOf(
-  node: A2UiComponentNode,
-  dataModel: Readonly<Record<string, unknown>>,
-): A2UiNormalizedTextLine {
-  const textExpr = exprOf(node.props.text ?? node.props.label ?? node.props.title);
-  return {
-    id: node.id,
-    text: extractNodeText(node, dataModel),
-    ...(textExpr !== undefined ? { textExpr } : {}),
-  };
-}
-
 function tryClassifyChoiceList(
   card: A2UiComponentNode,
   byId: ReadonlyMap<string, A2UiComponentNode>,
@@ -854,34 +819,17 @@ function tryClassifyChoiceList(
   let title = "";
   let titleExpr: unknown;
   let listNode: A2UiComponentNode | undefined;
-  const choiceTail: A2UiChoiceTailNode[] = [];
 
   if (cardChildren.length === 1 && cardChildren[0]?.component === "List") {
     listNode = cardChildren[0];
   } else if (cardChildren.length === 1 && cardChildren[0]?.component === "Column") {
     const colChildren = resolveChildNodes(cardChildren[0], byId);
     for (const child of colChildren) {
-      if (child.component === "Text" && !title && !listNode) {
+      if (child.component === "Text" && !title) {
         title = extractNodeText(child, dataModel);
         titleExpr = exprOf(child.props.text ?? child.props.label ?? child.props.title);
       } else if (child.component === "List" && !listNode) {
         listNode = child;
-      } else if (listNode && child.component === "Text") {
-        choiceTail.push({ kind: "text", ...textLineOf(child, dataModel) });
-      } else if (listNode && child.component === "Button") {
-        const action = A2UiActionPayloadSchema.safeParse(child.props.action);
-        if (!action.success) return null;
-        const actionName = resolveA2UiActionName(action.data);
-        if (!actionName) return null;
-        const enabledExpr = exprOf(child.props.enabled);
-        choiceTail.push({
-          kind: "button",
-          id: child.id,
-          label: extractButtonLabel(child, byId, dataModel),
-          ...(enabledExpr !== undefined ? { enabledExpr } : {}),
-          actionName,
-          actionContext: resolveA2UiActionContext(action.data),
-        });
       } else {
         return null;
       }
@@ -903,7 +851,6 @@ function tryClassifyChoiceList(
     let selected = false;
     let bindingPath: string | undefined;
     let sawPicker = false;
-    const lines: A2UiNormalizedTextLine[] = [];
 
     for (const child of rowChildren) {
       if (child.component === "Icon") {
@@ -913,10 +860,7 @@ function tryClassifyChoiceList(
         const texts = resolveChildNodes(child, byId);
         if (texts.some((t) => t.component !== "Text")) return null;
         if (texts[0]) itemTitle = extractNodeText(texts[0], dataModel);
-        for (const text of texts.slice(1)) {
-          if (text.id.startsWith("cl_")) lines.push(textLineOf(text, dataModel));
-          else if (!itemSubtitle) itemSubtitle = extractNodeText(text, dataModel);
-        }
+        if (texts[1]) itemSubtitle = extractNodeText(texts[1], dataModel);
       } else if (child.component === "Text") {
         if (!itemTitle) itemTitle = extractNodeText(child, dataModel);
         else if (!itemSubtitle) itemSubtitle = extractNodeText(child, dataModel);
@@ -950,7 +894,6 @@ function tryClassifyChoiceList(
       subtitle: itemSubtitle,
       selected,
       ...(bindingPath !== undefined ? { bindingPath } : {}),
-      ...(lines.length > 0 ? { lines } : {}),
     });
   }
 
@@ -960,7 +903,6 @@ function tryClassifyChoiceList(
     ...(titleExpr !== undefined ? { titleExpr } : {}),
     fields: [],
     options,
-    ...(choiceTail.length > 0 ? { choiceTail } : {}),
     progress: [],
     toggles: [],
     columns: [],
