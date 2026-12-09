@@ -18,6 +18,7 @@ use tokio::net::TcpStream;
 
 const TOKEN: &str = "policy-shadow-e2e-token-0123456789abcdef";
 const POLL_TIMEOUT: Duration = Duration::from_secs(10);
+const QUIET_WINDOW: Duration = Duration::from_millis(500);
 
 struct ShadowFx {
     srv: Option<RunningServer>,
@@ -207,6 +208,21 @@ impl ShadowFx {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+    async fn assert_no_shadow_events_for(&self, label: &str, window: Duration) {
+        let deadline = Instant::now() + window;
+        loop {
+            let events = self.shadow_events();
+            assert!(
+                events.is_empty(),
+                "{label}: expected 0 shadow mismatches, got: {events:?}"
+            );
+            if Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     async fn shutdown(mut self) {
         if let Some(srv) = self.srv.take() {
             srv.shutdown().await;
@@ -307,12 +323,8 @@ async fn policy_shadow_records_exact_mismatch_payloads_and_stays_silent_on_norma
     assert_eq!(st, StatusCode::OK, "{normal_run}");
     let normal_auto_sid = normal_run["sessionId"].as_str().expect("auto sessionId");
     fx.wait_session_done(normal_auto_sid).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
-        fx.shadow_events().is_empty(),
-        "normal session, bot, and automation must emit 0 shadow mismatches, got: {:?}",
-        fx.shadow_events()
-    );
+    fx.assert_no_shadow_events_for("normal session, bot, and automation", QUIET_WINDOW)
+        .await;
 
     let (st, _) = fx
         .req(
@@ -376,6 +388,10 @@ async fn policy_shadow_records_exact_mismatch_payloads_and_stays_silent_on_norma
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{estop_auto_run}");
+    let estop_auto_sid = estop_auto_run["sessionId"]
+        .as_str()
+        .expect("estop auto sessionId");
+    fx.wait_session_done(estop_auto_sid).await;
     let auto_estop_ev = fx
         .wait_for_shadow_event("automation_run estop", |ev| {
             ev.payload["site"].as_str() == Some("automation_run")
@@ -431,6 +447,10 @@ async fn policy_shadow_records_exact_mismatch_payloads_and_stays_silent_on_norma
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{codex_run}");
+    let codex_auto_sid = codex_run["sessionId"]
+        .as_str()
+        .expect("codex auto sessionId");
+    fx.wait_session_done(codex_auto_sid).await;
     let auto_prov_ev = fx
         .wait_for_shadow_event("automation_run provider_disabled", |ev| {
             ev.payload["site"].as_str() == Some("automation_run")
@@ -539,6 +559,8 @@ async fn policy_shadow_records_exact_mismatch_payloads_and_stays_silent_on_norma
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{full_run}");
+    let full_auto_sid = full_run["sessionId"].as_str().expect("full auto sessionId");
+    fx.wait_session_done(full_auto_sid).await;
     let elev_ev = fx
         .wait_for_shadow_event("automation_run autonomy_mismatch", |ev| {
             ev.payload["site"].as_str() == Some("automation_run")

@@ -233,9 +233,7 @@ pub trait RoleWakePort {
         body: Value,
     ) -> impl Future<Output = Result<Value, Self::Error>> + Send;
 
-    fn host_mode(&self) -> af_protocol::host_mode::HostMode {
-        af_protocol::host_mode::HostMode::Normal
-    }
+    fn host_mode(&self) -> af_protocol::host_mode::HostMode;
 }
 
 #[derive(Debug, Clone, PartialEq)]

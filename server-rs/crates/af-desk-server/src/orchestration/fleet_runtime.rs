@@ -894,6 +894,10 @@ mod tests {
             ));
             async move { Ok(serde_json::json!({})) }
         }
+
+        fn host_mode(&self) -> af_protocol::host_mode::HostMode {
+            af_protocol::host_mode::HostMode::Normal
+        }
     }
 
     fn db_with_pm(project_name: &str) -> (Arc<DeskDb>, String) {
