@@ -31,7 +31,7 @@ use crate::evidence_decision_card::{
     genui_form_has_evidence, recommendation_evidence_chips, render_evidence_header,
     render_genui_evidence_header, render_option_claims_section, render_option_decision_badges,
     render_recommendation_badge, render_recommendation_chip_views, render_room_evidence_header,
-    render_triangulation_action_row, render_unverified_section, render_unverified_section_probed,
+    render_triangulation_action_row, render_unverified_section_probed,
     render_unverified_section_with_heading, sanitize_single_line_text, valid_recommended_option_id,
     valid_split_option_ids,
 };
@@ -4543,9 +4543,15 @@ fn render_room_action_proposal_card_inner(
                 }
             }
             body = body.child(options_col);
-            if ev_ctx.state == RoomCardEvidenceState::Present
-                && let Some(unverified_el) =
-                    render_unverified_section(&ev_ctx.evidence, &ev_ctx.labels, palette)
+            if (ev_ctx.state == RoomCardEvidenceState::Present
+                || ev_ctx.evidence.grounding_skipped > 0)
+                && let Some(unverified_el) = render_unverified_section_with_heading(
+                    &ev_ctx.evidence,
+                    &ev_ctx.labels,
+                    palette,
+                    UNVERIFIED_HEADING_KO,
+                    ev_ctx.evidence.grounding_skipped,
+                )
             {
                 body = body.child(unverified_el);
             }

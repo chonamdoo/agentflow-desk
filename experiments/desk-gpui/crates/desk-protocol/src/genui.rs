@@ -639,12 +639,13 @@ fn first_non_blank(candidates: [String; 2]) -> String {
 
 impl From<GenUiOptionWire> for GenUiOption {
     fn from(wire: GenUiOptionWire) -> Self {
+        let id = wire.id.trim().to_string();
         let title = first_non_blank([wire.title, wire.label]);
-        let title = first_non_blank([title, wire.id.clone()]);
+        let title = first_non_blank([title, id.clone()]);
         Self {
             subtitle: first_non_blank([wire.subtitle, wire.detail]),
             title,
-            id: wire.id,
+            id,
             selected: wire.selected,
             impact: wire.impact,
             pros: wire.pros,

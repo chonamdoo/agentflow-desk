@@ -1587,3 +1587,65 @@ fn options_without_id_are_skipped() {
     let ids: Vec<String> = block.options().into_iter().map(|o| o.id).collect();
     assert_eq!(ids, vec!["ok".to_string()]);
 }
+
+#[test]
+fn option_id_is_trimmed_and_used_as_title_fallback() {
+    let block: desk_protocol::GenUiBlock = serde_json::from_value(json!({
+        "blockId": "b",
+        "botId": "",
+        "status": "open",
+        "content": {"kind": "choice_list", "options": [{"id": " a "}]}
+    }))
+    .expect("block");
+    let options = block.options();
+    assert_eq!(options[0].id, "a");
+    assert_eq!(options[0].title, "a");
+}
+
+#[test]
+fn root_block_keys_win_over_nested_content_keys() {
+    let entry: desk_protocol::InlineGenUiBlock = serde_json::from_value(json!({
+        "blockId": "x",
+        "fenceIndex": 0,
+        "block": {
+            "kind": "choice_list",
+            "title": "루트 제목",
+            "content": {"title": "중첩 제목", "options": [{"id": "a"}]}
+        }
+    }))
+    .expect("entry");
+    let block = entry.to_genui_block("item:a2ui:0").expect("block");
+    assert_eq!(block.title, "루트 제목");
+}
+
+#[test]
+fn form_block_keeps_root_a2ui_key() {
+    let entry: desk_protocol::InlineGenUiBlock = serde_json::from_value(json!({
+        "blockId": "x",
+        "fenceIndex": 0,
+        "block": {"kind": "form", "a2ui": {"keep": true}, "fields": []}
+    }))
+    .expect("entry");
+    let block = entry.to_genui_block("item:a2ui:0").expect("block");
+    let content = block
+        .content
+        .as_ref()
+        .and_then(|c| c.as_object())
+        .expect("content");
+    assert!(content.contains_key("a2ui"));
+}
+
+#[test]
+fn room_card_evidence_carries_grounding_skipped() {
+    let card: desk_protocol::RoomOwnerCard = serde_json::from_value(json!({
+        "cardId": "c",
+        "kind": "action_proposal",
+        "roomId": "r",
+        "reason": "x",
+        "status": "pending",
+        "optionsJson": r#"[{"optionId":"o","actionKind":"dismiss","label":"닫기"}]"#,
+        "evidenceJson": {"groundingSkipped": 3}
+    }))
+    .expect("card");
+    assert_eq!(card.parsed_evidence().grounding_skipped, 3);
+}
