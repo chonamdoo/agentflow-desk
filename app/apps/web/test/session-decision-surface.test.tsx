@@ -145,6 +145,33 @@ describe("session inline decision surface from core genuiBlocks", () => {
     expect(surface.textContent).toContain("검사 생략 3건");
   });
 
+  it("does not mark an option with an empty id as active before any selection", () => {
+    const block = {
+      kind: "choice_list",
+      title: "순서",
+      content: {
+        options: [
+          { id: "", label: "이름 없음" },
+          { id: "b", label: "B 안" },
+        ],
+      },
+    };
+    const { surface } = mount(wire({ block, a2ui: null }));
+    const pressed = Array.from(surface.querySelectorAll("button[aria-pressed]"));
+    expect(pressed.map((button) => button.getAttribute("aria-pressed"))).toEqual(["false"]);
+    expect(surface.textContent).not.toContain("이름 없음");
+  });
+
+  it("shows skipped evidence checks on a session form", () => {
+    const block = {
+      kind: "form",
+      title: "정보",
+      content: { fields: [{ id: "a", label: "A" }], groundingSkipped: 4 },
+    };
+    const { surface } = mount(wire({ block, a2ui: null }));
+    expect(surface.textContent).toContain("검사 생략 4건");
+  });
+
   it("lets an a2ui-less choice_list be picked and confirmed, using label then id as the name", async () => {
     const block = {
       kind: "choice_list",

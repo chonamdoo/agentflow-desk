@@ -1061,6 +1061,20 @@ export function DecisionUnverifiedSection(p: {
   );
 }
 
+export function groundingSkippedOf(container: Rec | null | undefined): number {
+  const skipped = container?.groundingSkipped;
+  return typeof skipped === "number" && Number.isInteger(skipped) && skipped > 0 ? skipped : 0;
+}
+
+export function DecisionGroundingSkipped({ count }: { readonly count: number }) {
+  if (count <= 0) return null;
+  return (
+    <p data-slot="decision-grounding-skipped" className="m-0 t-3xs text-fg3">
+      검사 생략 {count}건
+    </p>
+  );
+}
+
 export const DecisionRecommendationBadge = () => (
   <span data-slot="decision-recommended-badge" style={EMBER_TINT} className={EMBER_PILL}>
     추천

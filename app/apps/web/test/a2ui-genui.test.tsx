@@ -366,4 +366,22 @@ describe("Web GenUiSurface A2UI v1.0 composition, JSON Pointer binding, and reje
     expect(screen.getByText("확인 필요")).toBeTruthy();
     expect(screen.getAllByText(/genui:contact_form/).length).toBeGreaterThanOrEqual(1);
   });
+
+  it("shows skipped evidence checks on a bot form and choice_list decision area", () => {
+    const form = normalizeServerGenUiBlock({
+      kind: "form",
+      fields: [{ id: "a", label: "A" }],
+      groundingSkipped: 2,
+    });
+    render(<GenUiSurface agentName="봇" block={form} />);
+    expect(screen.getByText("검사 생략 2건")).toBeTruthy();
+    cleanup();
+    const choice = normalizeServerGenUiBlock({
+      kind: "choice_list",
+      options: [{ id: "a", label: "A" }],
+      groundingSkipped: 5,
+    });
+    render(<GenUiSurface agentName="봇" block={choice} />);
+    expect(screen.getByText("검사 생략 5건")).toBeTruthy();
+  });
 });

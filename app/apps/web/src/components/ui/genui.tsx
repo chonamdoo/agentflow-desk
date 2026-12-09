@@ -19,12 +19,14 @@ import { Button } from "@/components/ui/button";
 import {
   type CardEvidence,
   DecisionCardHeader,
+  DecisionGroundingSkipped,
   DecisionOptionClaimsSection,
   DecisionRecommendationBadge,
   DecisionUnverifiedSection,
   EMPTY_OPTION_CLAIMS,
   findGenUiDecisionContainer,
   firstGenUiArray,
+  groundingSkippedOf,
   isCardEvidenceEmpty,
   isOptionClaimsEmpty,
   type OptionClaims,
@@ -83,6 +85,7 @@ export interface GenUiFormBlock extends Partial<OptionClaims>, Partial<CardEvide
   a2uiDataModel?: Readonly<Record<string, unknown>>;
   blockClaims?: OptionClaims;
   decisionEvidence?: CardEvidence;
+  groundingSkipped?: number;
 }
 
 export interface GenUiChoiceItem extends Partial<OptionClaims> {
@@ -105,6 +108,7 @@ export interface GenUiChoiceListBlock extends Partial<CardEvidence> {
   options?: readonly GenUiChoiceItem[];
   a2uiDataModel?: Readonly<Record<string, unknown>>;
   decisionEvidence?: CardEvidence;
+  groundingSkipped?: number;
 }
 
 export interface GenUiProgressItem {
@@ -348,9 +352,11 @@ function attachCompiledBlockDecisionMetadata(
     const { claimsByItemIndex, evidence } = resolveGenUiChoiceDecision(items, container);
     const hasClaims = claimsByItemIndex.some((c) => !isOptionClaimsEmpty(c));
     const hasEv = !isCardEvidenceEmpty(evidence);
-    if (!hasClaims && !hasEv) return block;
+    const skipped = groundingSkippedOf(container);
+    if (!hasClaims && !hasEv && skipped === 0) return block;
     return {
       ...block,
+      ...(skipped > 0 ? { groundingSkipped: skipped } : {}),
       items: items.map((item, idx) => {
         const c = claimsByItemIndex[idx] ?? EMPTY_OPTION_CLAIMS;
         return isOptionClaimsEmpty(c) ? item : { ...item, ...c };
@@ -364,9 +370,11 @@ function attachCompiledBlockDecisionMetadata(
     const { blockClaims, evidence } = resolveGenUiFormDecision(container);
     const hasClaims = !isOptionClaimsEmpty(blockClaims);
     const hasEv = !isCardEvidenceEmpty(evidence);
-    return hasClaims || hasEv
+    const skipped = groundingSkippedOf(container);
+    return hasClaims || hasEv || skipped > 0
       ? {
           ...block,
+          ...(skipped > 0 ? { groundingSkipped: skipped } : {}),
           ...(hasClaims ? { blockClaims } : {}),
           ...(hasEv ? { decisionEvidence: evidence } : {}),
         }
@@ -722,12 +730,15 @@ function GenUiFormRenderer({
 }) {
   const resolvedBlockId = block.id ?? block.blockId;
   const blockRecord = block as unknown as Record<string, unknown>;
+  const decisionContainer = findGenUiDecisionContainer(blockRecord, false);
+  const skipped = block.groundingSkipped ?? groundingSkippedOf(decisionContainer);
   const { blockClaims, evidence } = resolveGenUiFormDecision(
-    findGenUiDecisionContainer(blockRecord, false),
+    decisionContainer,
     block.blockClaims,
     block.decisionEvidence,
   );
-  const hasDecisionData = !isOptionClaimsEmpty(blockClaims) || !isCardEvidenceEmpty(evidence);
+  const hasDecisionData =
+    !isOptionClaimsEmpty(blockClaims) || !isCardEvidenceEmpty(evidence) || skipped > 0;
   const emptyOptionLabels = new Map<string, string>();
   const [values, setValues] = React.useState<Record<string, string>>(() =>
     Object.fromEntries(
@@ -802,6 +813,7 @@ function GenUiFormRenderer({
             overflow={evidence.unverifiedOverflow}
             optionLabelsById={emptyOptionLabels}
           />
+          <DecisionGroundingSkipped count={skipped} />
         </div>
       )}
       {block.fields.map((field, index) => {
@@ -867,9 +879,12 @@ function GenUiChoiceListRenderer({
 }) {
   const items = resolveChoiceItems(block);
   const resolvedBlockId = block.id ?? block.blockId;
+  const blockRecord = block as unknown as Record<string, unknown>;
+  const skipped =
+    block.groundingSkipped ?? groundingSkippedOf(findGenUiDecisionContainer(blockRecord));
   const { claimsByItemIndex, evidence } = resolveGenUiChoiceDecision(
     items,
-    block as unknown as Record<string, unknown>,
+    blockRecord,
     block.decisionEvidence,
   );
   const optionLabelsById = new Map(
@@ -877,7 +892,8 @@ function GenUiChoiceListRenderer({
   );
   const hasDecisionData =
     claimsByItemIndex.some((claims) => !isOptionClaimsEmpty(claims)) ||
-    !isCardEvidenceEmpty(evidence);
+    !isCardEvidenceEmpty(evidence) ||
+    skipped > 0;
   const itemKeys = uniqKeys(items.map((item) => item.id));
   const [selectedId, setSelectedId] = React.useState<string | undefined>(
     () => items.find((item) => item.selected)?.id,
@@ -967,6 +983,7 @@ function GenUiChoiceListRenderer({
         overflow={evidence.unverifiedOverflow}
         optionLabelsById={optionLabelsById}
       />
+      <DecisionGroundingSkipped count={skipped} />
     </div>
   );
 }

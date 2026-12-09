@@ -35,4 +35,8 @@ describe("a2ui fence extraction shared fixture", () => {
     const text = "a\n```a2ui\n1\n```\nb\n~~~genui\n2\n~~~\nc";
     expect(stripA2UiFencesByIndex(text, new Set([1]))).toBe("a\n```a2ui\n1\n```\nb\nc");
   });
+
+  it("removes only one trailing CR per LF-terminated line", () => {
+    expect(extractA2UiFences("a\r\r\n```a2ui\r\n1\r\n```\r").textWithoutTargetFences).toBe("a\r");
+  });
 });
