@@ -62,6 +62,8 @@ fun GenUiFrame(
     onOpenFormSheet: ((blockId: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
     onOpenUrl: ((String) -> Unit)? = null,
+    selectedOptionId: String? = null,
+    optionsEnabled: Boolean = true,
 ) {
     when (result) {
         is GenUiGateResult.DegradedToProse -> {
@@ -77,7 +79,7 @@ fun GenUiFrame(
                 if (result.title.isNotBlank() && result.kind != GenUiAllowedKind.FORM) {
                     Text(result.title, style = MaterialTheme.typography.titleMedium, color = AgentFlowTokens.colors.fg)
                 }
-                AllowedBody(result, formValues, onOptionSelected, onToggleChanged, onOpenFormSheet, onOpenUrl)
+                AllowedBody(result, formValues, onOptionSelected, onToggleChanged, onOpenFormSheet, onOpenUrl, selectedOptionId, optionsEnabled)
             }
         }
     }
@@ -165,6 +167,8 @@ private fun AllowedBody(
     onToggleChanged: (String, String, Boolean) -> Unit,
     onOpenFormSheet: ((String) -> Unit)?,
     onOpenUrl: ((String) -> Unit)?,
+    selectedOptionId: String?,
+    optionsEnabled: Boolean,
 ) {
     val tokens = AgentFlowTokens.colors
     when (result.kind) {
@@ -196,8 +200,8 @@ private fun AllowedBody(
             } else {
                 GenUiFormFields(fields, values)
             }
-            if (result.payload.unverified.isNotEmpty() || result.payload.unverifiedOverflow > 0) {
-                DecisionUnverifiedSection(result.payload.unverified, Modifier.fillMaxWidth(), result.payload.unverifiedOverflow)
+            if (result.payload.unverified.isNotEmpty() || result.payload.unverifiedOverflow > 0 || result.payload.groundingSkipped > 0) {
+                DecisionUnverifiedSection(result.payload.unverified, Modifier.fillMaxWidth(), result.payload.unverifiedOverflow, groundingSkipped = result.payload.groundingSkipped)
             }
         }
 
@@ -205,7 +209,7 @@ private fun AllowedBody(
             val payload = result.payload
             if (payload.hasDecisionEvidence) {
                 val optionLabels = remember(payload.options) {
-                    payload.options.associate { DecisionEvidenceSanitizer.cleanText(it.id) to DecisionEvidenceSanitizer.cleanText(it.title) }.toImmutableMap()
+                    payload.options.associate { DecisionEvidenceSanitizer.cleanText(it.id) to DecisionEvidenceSanitizer.cleanText(it.displayName) }.toImmutableMap()
                 }
                 val rec = payload.recommendation
                 val recOptId = rec?.optionId?.let(DecisionEvidenceSanitizer::cleanText)
@@ -215,7 +219,7 @@ private fun AllowedBody(
                 DecisionTriangulationSection(payload.triangulation, Modifier.fillMaxWidth(), optionLabels)
                 payload.options.forEach { option ->
                     val cleanOptId = DecisionEvidenceSanitizer.cleanText(option.id)
-                    val cleanTitle = DecisionEvidenceSanitizer.cleanText(option.title)
+                    val cleanTitle = DecisionEvidenceSanitizer.cleanText(option.displayName).ifEmpty { cleanOptId }
                     val cleanSub = DecisionEvidenceSanitizer.cleanText(option.subtitle)
                     val isRec = recOptId == cleanOptId
                     val isSplit = cleanOptId in splitOptionIds
@@ -224,15 +228,15 @@ private fun AllowedBody(
                         titleContent = { Text(cleanTitle, style = MaterialTheme.typography.titleMedium, color = tokens.fg) },
                         claims = option.claims,
                         modifier = Modifier.fillMaxWidth(),
-                        emphasized = isRec || isSplit,
-                        onClick = onSelectOption,
+                        emphasized = isRec || isSplit || option.id == selectedOptionId,
+                        onClick = if (optionsEnabled) onSelectOption else null,
                         supportingContent = cleanSub.takeIf(String::isNotEmpty)?.let { sub -> { Text(sub, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) } },
                         trailingBadgeContent = if (isRec || isSplit) { { DecisionCardDefaults.OptionBadges(isRec, isSplit) } } else null,
                         onOpenUrl = onOpenUrl,
                     )
                 }
                 DecisionOptionClaimsBlock(payload.blockClaims, Modifier.fillMaxWidth(), onOpenUrl)
-                DecisionUnverifiedSection(payload.unverified, Modifier.fillMaxWidth(), payload.unverifiedOverflow, optionLabels)
+                DecisionUnverifiedSection(payload.unverified, Modifier.fillMaxWidth(), payload.unverifiedOverflow, optionLabels, payload.groundingSkipped)
                 return
             }
             result.payload.options.forEach { option ->
@@ -243,11 +247,11 @@ private fun AllowedBody(
                         .clip(RoundedCornerShape(12.dp))
                         .background(tokens.s2)
                         .border(1.dp, tokens.line, RoundedCornerShape(12.dp))
-                        .clickable(role = Role.Button) { onOptionSelected(result.id, option.id) }
+                        .clickable(enabled = optionsEnabled, role = Role.Button) { onOptionSelected(result.id, option.id) }
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Text(option.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    Text(option.displayName, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                     Text(option.subtitle, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
                 }
             }

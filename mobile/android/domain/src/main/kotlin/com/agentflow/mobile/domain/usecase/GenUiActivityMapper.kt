@@ -29,6 +29,8 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 
+data class CoreGenUiBlock(val fenceIndex: Int, val result: GenUiGateResult)
+
 /**
  * Reads agent-drawn UI blocks from AG-UI `ACTIVITY_SNAPSHOT` events of type `genui` (any letter case),
  * supporting both legacy `{ componentType, title, payload }` and finalized A2UI v1.0 surfaces,
@@ -43,27 +45,26 @@ object GenUiActivityMapper {
         activities
             .filter { it.activityType.equals(ACTIVITY_TYPE, ignoreCase = true) }
             .sortedBy { it.updatedAt }
-            .flatMap { expandCoreBlocks(it).ifEmpty { listOf(it) } }
             .mapNotNull { toRequest(botDisplayName, it) }
             .map(GenUiPolicyGate::evaluate)
 
-    fun evaluateCoreBlocks(botDisplayName: String, itemId: String, item: JsonObject, updatedAt: Long): List<GenUiGateResult> =
-        expandCoreBlocks(AgUiActivity("$MESSAGE_ID_PREFIX$itemId", ACTIVITY_TYPE, item, updatedAt))
-            .mapNotNull { toRequest(botDisplayName, it) }
-            .map(GenUiPolicyGate::evaluate)
+    fun evaluateCoreBlocks(botDisplayName: String, itemId: String, item: JsonObject, updatedAt: Long): List<CoreGenUiBlock> =
+        (item["genuiBlocks"] as? JsonArray).orEmpty().mapNotNull { entry ->
+            val entryObj = entry as? JsonObject ?: return@mapNotNull null
+            val block = entryObj["block"] as? JsonObject ?: return@mapNotNull null
+            val fenceIndex = (entryObj["fenceIndex"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: return@mapNotNull null
+            val blockId = (entryObj["blockId"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: "$itemId:$fenceIndex"
+            val content = JsonObject(withRootKind(block).filterKeys { it != "a2ui" } + ("blockId" to JsonPrimitive(blockId)))
+            val request = toRequest(botDisplayName, AgUiActivity("$MESSAGE_ID_PREFIX$blockId", ACTIVITY_TYPE, content, updatedAt))
+                ?: return@mapNotNull null
+            CoreGenUiBlock(fenceIndex, GenUiPolicyGate.evaluate(request))
+        }
 
-    private fun expandCoreBlocks(activity: AgUiActivity): List<AgUiActivity> =
-        (activity.content["genuiBlocks"] as? JsonArray)
-            ?.mapNotNull { entry ->
-                val entryObj = entry as? JsonObject ?: return@mapNotNull null
-                val block = entryObj["block"] as? JsonObject ?: return@mapNotNull null
-                val fenceIndex = entryObj["fenceIndex"]?.jsonPrimitive?.contentOrNull
-                val blockId = entryObj["blockId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                    ?: "${activity.messageId.removePrefix(MESSAGE_ID_PREFIX)}:${fenceIndex ?: 0}"
-                val content = JsonObject(block.filterKeys { it != "a2ui" } + ("blockId" to JsonPrimitive(blockId)))
-                AgUiActivity("$MESSAGE_ID_PREFIX$blockId", activity.activityType, content, activity.updatedAt)
-            }
-            .orEmpty()
+    private fun withRootKind(block: JsonObject): JsonObject {
+        if (block["kind"] != null || block["componentType"] != null) return block
+        val nested = ((block["content"] as? JsonObject)?.get("kind") ?: (block["payload"] as? JsonObject)?.get("kind")) ?: return block
+        return JsonObject(block + ("kind" to nested))
+    }
 
     private fun toRequest(botDisplayName: String, activity: AgUiActivity): GenUiRequest? {
         val content: JsonObject = activity.content
@@ -140,7 +141,7 @@ object GenUiActivityMapper {
 
     private fun decodeBasePayload(payloadObj: JsonObject?): GenUiPayload {
         if (payloadObj == null) return GenUiPayload()
-        val excluded = setOf("options", "items", "impact", "pros", "cons", "recommendation", "unverified", "unverifiedOverflow", "triangulation")
+        val excluded = setOf("options", "items", "impact", "pros", "cons", "recommendation", "unverified", "unverifiedOverflow", "triangulation", "groundingSkipped")
         return runCatching { json.decodeFromJsonElement(GenUiPayload.serializer(), JsonObject(payloadObj.filterKeys { it !in excluded })) }
             .getOrDefault(GenUiPayload())
     }
@@ -239,6 +240,7 @@ object GenUiActivityMapper {
                 recommendation = cardEvidence.recommendation,
                 unverified = cardEvidence.unverified,
                 unverifiedOverflow = cardEvidence.unverifiedOverflow,
+                groundingSkipped = cardEvidence.groundingSkipped,
                 triangulation = cardEvidence.triangulation,
             ),
             allowOptions = allowOptions,

@@ -1066,14 +1066,6 @@ object DeskMappers {
         }
     }
 
-    private fun renderedFenceIndices(item: JsonObject): ImmutableList<Int> =
-        (item["genuiBlocks"] as? JsonArray).orEmpty()
-            .mapNotNull { entry ->
-                val entryObj = entry as? JsonObject ?: return@mapNotNull null
-                if (entryObj["block"] !is JsonObject) null else entryObj["fenceIndex"].primitiveContentOrNull()?.toIntOrNull()
-            }
-            .toImmutableList()
-
     private fun mapSessionItem(entry: SessionItemDto): ProjectSessionMessage? {
         val obj = entry.item as? JsonObject ?: return null
         val kind = obj["kind"].primitiveContentOrNull()?.trim()?.lowercase().orEmpty()
@@ -1109,13 +1101,14 @@ object DeskMappers {
                     text = text,
                     attachmentsElement = obj["attachments"] ?: outputObj?.get("attachments"),
                 ) ?: return null
+                val coreBlocks = GenUiActivityMapper.evaluateCoreBlocks(SESSION_BLOCK_SOURCE, id, obj, createdAtEpochMs)
                 ProjectSessionMessage(
                     messageId = id,
                     role = BotChatRole.ASSISTANT,
                     content = content,
                     createdAtEpochMs = createdAtEpochMs,
-                    genuiBlocks = GenUiActivityMapper.evaluateCoreBlocks(SESSION_BLOCK_SOURCE, id, obj, createdAtEpochMs).toImmutableList(),
-                    renderedFenceIndices = renderedFenceIndices(obj),
+                    genuiBlocks = coreBlocks.map { it.result }.toImmutableList(),
+                    renderedFenceIndices = coreBlocks.map { it.fenceIndex }.toImmutableList(),
                 )
             }
             "error" -> {

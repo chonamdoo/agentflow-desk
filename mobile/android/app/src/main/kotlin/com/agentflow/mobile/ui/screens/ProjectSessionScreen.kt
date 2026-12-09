@@ -52,6 +52,7 @@ import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.StatusTone
@@ -152,7 +153,10 @@ fun ProjectSessionScreen(
                 }
             }
             items(state.messages.size, key = { state.messages[it].messageId }) { index ->
-                SessionMessageRow(state.messages[index], onChoiceSelected = if (canSendRole && !state.isSending) onChoiceSelected else null)
+                SessionMessageRow(
+                    state.messages[index],
+                    onChoiceSubmit = if (canSendRole && index == state.messages.lastIndex && state.canSubmitChoice) onChoiceSelected else null,
+                )
             }
             if (state.isSending) {
                 item(key = "uploading-turn-indicator") {
@@ -296,7 +300,7 @@ fun ProjectSessionScreen(
 }
 
 @Composable
-private fun SessionMessageRow(message: ProjectSessionMessage, onChoiceSelected: ((String) -> Unit)?) {
+internal fun SessionMessageRow(message: ProjectSessionMessage, onChoiceSubmit: ((String) -> Unit)?) {
     val tokens = AgentFlowTokens.colors
     when {
         message.role == BotChatRole.USER -> {
@@ -358,15 +362,32 @@ private fun SessionMessageRow(message: ProjectSessionMessage, onChoiceSelected: 
                     )
                 }
                 message.genuiBlocks.forEach { block ->
-                    GenUiFrame(
-                        result = block,
-                        onOptionSelected = { _, optionId ->
-                            val title = (block as? GenUiGateResult.Allowed)?.payload?.options?.firstOrNull { it.id == optionId }?.title
-                            if (onChoiceSelected != null && !title.isNullOrBlank()) onChoiceSelected(title)
-                        },
-                    )
+                    SessionChoiceBlock(block = block, onSubmit = onChoiceSubmit)
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun SessionChoiceBlock(block: GenUiGateResult, onSubmit: ((String) -> Unit)?) {
+    val allowed = block as? GenUiGateResult.Allowed
+    val selectable = allowed != null && allowed.kind == GenUiAllowedKind.SELECT_LIST
+    var selectedId by remember(allowed?.id) { mutableStateOf<String?>(null) }
+    val enabled = selectable && onSubmit != null
+    val selected = allowed?.payload?.options?.firstOrNull { it.id == selectedId }
+    GenUiFrame(
+        result = block,
+        selectedOptionId = selected?.id,
+        optionsEnabled = enabled,
+        onOptionSelected = { _, optionId -> if (enabled) selectedId = optionId },
+    )
+    if (selectable) {
+        PrimaryActionButton(
+            label = "선택",
+            onClick = { selected?.let { onSubmit?.invoke(it.displayName) } },
+            modifier = Modifier.fillMaxWidth(),
+            enabled = enabled && selected != null,
+        )
     }
 }

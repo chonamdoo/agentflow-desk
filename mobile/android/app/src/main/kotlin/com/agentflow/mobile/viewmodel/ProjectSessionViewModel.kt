@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
+import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.ProjectSessionDetail
@@ -45,7 +46,14 @@ data class ProjectSessionUiState(
     val turnStartedAtEpochMs: Long? = null,
     val scrollToLatestSignal: Int = 0,
     val errorMessage: String? = null,
-)
+) {
+    val canSubmitChoice: Boolean
+        get() = !isSending &&
+            session?.isActiveTurn != true &&
+            session?.isArchived != true &&
+            liveProgressLabel.isNullOrBlank() &&
+            messages.lastOrNull()?.role == BotChatRole.ASSISTANT
+}
 
 @HiltViewModel
 class ProjectSessionViewModel internal constructor(
@@ -347,10 +355,11 @@ class ProjectSessionViewModel internal constructor(
     }
 
     fun submitChoice(optionText: String) {
-        send(optionText.trim(), persistentListOf())
+        if (!mutableState.value.canSubmitChoice) return
+        send(optionText.trim(), persistentListOf(), preservesDraft = true)
     }
 
-    private fun send(sentText: String, sentAttachments: List<ChatAttachmentDraft>) {
+    private fun send(sentText: String, sentAttachments: List<ChatAttachmentDraft>, preservesDraft: Boolean = false) {
         val current = mutableState.value
         val sentSessionId = current.sessionId
         if (sentSessionId.isBlank() || (sentText.isEmpty() && sentAttachments.isEmpty()) || current.isSending) return
@@ -370,7 +379,7 @@ class ProjectSessionViewModel internal constructor(
                     val latest = mutableState.value
                     if (latest.sessionId == sentSessionId && activeSendId == sendId) {
                         activeSendId = null
-                        val shouldClearInput = latest.inputText.trim() == sentText
+                        val shouldClearInput = !preservesDraft && latest.inputText.trim() == sentText
                         val sentIds = sentAttachments.mapTo(mutableSetOf()) { it.id }
                         mutableState.value = latest.copy(
                             inputText = if (shouldClearInput) "" else latest.inputText,

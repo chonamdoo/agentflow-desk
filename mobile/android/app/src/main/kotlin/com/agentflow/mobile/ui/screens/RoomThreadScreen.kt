@@ -927,14 +927,14 @@ internal fun RoomOwnerCardView(
                     if (recommendation != null) DecisionRecommendationBanner(recommendation, optionLabels[recOptionId], Modifier.fillMaxWidth(), onOpenUrl)
                     DecisionTriangulationSection(triangulation, Modifier.fillMaxWidth(), optionLabels)
                     if (card.kind != RoomOwnerCardKind.ACTION_PROPOSAL) {
-                        DecisionUnverifiedSection(card.evidence.unverified, Modifier.fillMaxWidth(), card.evidence.unverifiedOverflow, optionLabels)
+                        DecisionUnverifiedSection(card.evidence.unverified, Modifier.fillMaxWidth(), card.evidence.unverifiedOverflow, optionLabels, card.evidence.groundingSkipped)
                     }
                 }
                 RoomCardEvidenceState.LEGACY -> Unit
             }
             if ((isSettled || !canMutate) && card.kind == RoomOwnerCardKind.ACTION_PROPOSAL && evidenceState == RoomCardEvidenceState.PRESENT) {
                 RoomActionProposalOptionsBlock(actionOptions, true, false, false, recOptionId, splitOptionIds, onCommitOption, onOpenUrl = onOpenUrl)
-                DecisionUnverifiedSection(card.evidence.unverified, Modifier.fillMaxWidth(), card.evidence.unverifiedOverflow, optionLabels)
+                DecisionUnverifiedSection(card.evidence.unverified, Modifier.fillMaxWidth(), card.evidence.unverifiedOverflow, optionLabels, card.evidence.groundingSkipped)
             }
             if (isSettled) {
                 val settledActionLabel = RoomCardActionKind.fromWire(card.committedAction)?.settledLabelKo
@@ -977,7 +977,7 @@ internal fun RoomOwnerCardView(
                         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                             RoomActionProposalOptionsBlock(actionOptions, evidenceState == RoomCardEvidenceState.PRESENT, true, isCommitting, recOptionId, splitOptionIds, onCommitOption, onOpenUrl = onOpenUrl)
                             if (evidenceState == RoomCardEvidenceState.PRESENT) {
-                                DecisionUnverifiedSection(card.evidence.unverified, Modifier.fillMaxWidth(), card.evidence.unverifiedOverflow, optionLabels)
+                                DecisionUnverifiedSection(card.evidence.unverified, Modifier.fillMaxWidth(), card.evidence.unverifiedOverflow, optionLabels, card.evidence.groundingSkipped)
                             }
                             SecondaryActionButton(
                                 label = if (isCommitting) "처리 중…" else "닫기",

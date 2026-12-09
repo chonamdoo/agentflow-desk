@@ -1,6 +1,5 @@
 package com.agentflow.mobile.domain
 
-import com.agentflow.mobile.core.agui.AgUiActivity
 import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
@@ -13,6 +12,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GenUiCoreGroundedBlocksTest {
@@ -29,22 +29,20 @@ class GenUiCoreGroundedBlocksTest {
         error("core-a2ui fixture not found")
     }
 
+    private fun item(blocks: List<JsonObject>) =
+        JsonObject(mapOf("text" to JsonPrimitive("원문"), "genuiBlocks" to JsonArray(blocks)))
+
+    private fun entry(fenceIndex: Int, block: JsonObject) =
+        JsonObject(mapOf("fenceIndex" to JsonPrimitive(fenceIndex), "block" to block))
+
     @Test
     fun rendersCoreNormalizedBlockWithGroundingCodesUnderUnverified() {
-        val blocks = JsonArray(
-            fixtureBlocks().map { entry ->
-                JsonObject(entry.jsonObject + ("blockId" to JsonPrimitive("item-1:0")))
-            },
-        )
-        val activity = AgUiActivity(
-            "genui:item-1",
-            "genui",
-            JsonObject(mapOf("text" to JsonPrimitive("원문 ```a2ui``` 생략"), "genuiBlocks" to blocks)),
-            1L,
-        )
+        val blocks = fixtureBlocks().map { JsonObject(it.jsonObject + ("blockId" to JsonPrimitive("item-1:0"))) }
 
-        val result = GenUiActivityMapper.evaluate("설계 봇", listOf(activity)).single() as GenUiGateResult.Allowed
+        val core = GenUiActivityMapper.evaluateCoreBlocks("설계 봇", "item-1", item(blocks), 1L).single()
+        val result = core.result as GenUiGateResult.Allowed
 
+        assertEquals(0, core.fenceIndex)
         assertEquals(GenUiAllowedKind.SELECT_LIST, result.kind)
         assertEquals(listOf("a", "b"), result.payload.options.map { it.id })
         assertEquals("lib.rs 한 곳", result.payload.options[0].impact.single().text)
@@ -52,5 +50,43 @@ class GenUiCoreGroundedBlocksTest {
         assertEquals(listOf("없는 파일 근거", "줄 초과 근거"), result.payload.unverified.map { it.text })
         assertEquals(listOf("(파일 없음)", "(줄 범위 밖)"), result.payload.unverified.map { it.codeNoteKo })
         assertNotNull(result.blockId)
+    }
+
+    @Test
+    fun optionNameFallsBackFromTitleToLabelToIdWithoutDroppingOptions() {
+        val block = Json.parseToJsonElement(
+            """{"kind":"choice_list","title":"고르기","content":{"options":[{"id":"a","title":"안 A"},{"id":"b","label":"안 B"},{"id":"c"}]}}""",
+        ).jsonObject
+
+        val result = GenUiActivityMapper.evaluateCoreBlocks("봇", "i", item(listOf(entry(0, block))), 1L).single().result as GenUiGateResult.Allowed
+
+        assertEquals(listOf("a", "b", "c"), result.payload.options.map { it.id })
+        assertEquals(listOf("안 A", "안 B", "c"), result.payload.options.map { it.displayName })
+    }
+
+    @Test
+    fun rootKindIsLiftedFromContentKindAndGroundingSkippedIsCarried() {
+        val block = Json.parseToJsonElement(
+            """{"title":"T","content":{"kind":"choice_list","options":[{"id":"a","title":"A"}],"groundingSkipped":3}}""",
+        ).jsonObject
+
+        val core = GenUiActivityMapper.evaluateCoreBlocks("봇", "i", item(listOf(entry(2, block))), 1L).single()
+        val result = core.result as GenUiGateResult.Allowed
+
+        assertEquals(2, core.fenceIndex)
+        assertEquals(GenUiAllowedKind.SELECT_LIST, result.kind)
+        assertEquals(3, result.payload.groundingSkipped)
+    }
+
+    @Test
+    fun entriesWithoutKindOrFenceIndexProduceNoRenderedBlock() {
+        val noKind = Json.parseToJsonElement("""{"title":"T","content":{"options":[{"id":"a"}]}}""").jsonObject
+        val ok = Json.parseToJsonElement("""{"kind":"choice_list","content":{"options":[{"id":"a","title":"A"}]}}""").jsonObject
+        val noIndex = JsonObject(mapOf("block" to ok))
+
+        val item = JsonObject(mapOf("genuiBlocks" to JsonArray(listOf(entry(0, noKind), noIndex, entry(1, ok)))))
+
+        assertEquals(listOf(1), GenUiActivityMapper.evaluateCoreBlocks("봇", "i", item, 1L).map { it.fenceIndex })
+        assertTrue(GenUiActivityMapper.evaluateCoreBlocks("봇", "i", JsonObject(emptyMap()), 1L).isEmpty())
     }
 }

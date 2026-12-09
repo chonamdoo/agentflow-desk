@@ -29,6 +29,7 @@ object DecisionCardCopy {
     const val CODE_LINE_OUT_OF_RANGE = "(줄 범위 밖)"
     const val CODE_OPTION_MISMATCH = "(추천 대상 옵션 없음)"
     const val CODE_EVIDENCE_REJECTED = "(근거 구조 오류로 전체 제외)"
+    fun groundingSkippedLabel(count: Int): String = "검사 생략 ${count}건"
     val FORBIDDEN_WORDS: List<String> = listOf("확신", "정답")
     val FORBIDDEN_TITLE_PHRASES: List<String> = listOf("agentflow 검증 요약", "actiondescriptor")
 
@@ -177,10 +178,10 @@ data class DecisionTriangulation(
 @Serializable
 data class DecisionCardEvidence(
     val recommendation: DecisionRecommendation? = null, val unverified: ImmutableList<DecisionUnverifiedItem> = persistentListOf(),
-    val unverifiedOverflow: Int = 0, val triangulation: DecisionTriangulation? = null,
+    val unverifiedOverflow: Int = 0, val triangulation: DecisionTriangulation? = null, val groundingSkipped: Int = 0,
 ) {
     val hasRenderableTriangulation: Boolean get() = triangulation?.isRenderable == true
-    val isEmpty: Boolean get() = recommendation == null && unverified.isEmpty() && unverifiedOverflow <= 0 && !hasRenderableTriangulation
+    val isEmpty: Boolean get() = recommendation == null && unverified.isEmpty() && unverifiedOverflow <= 0 && groundingSkipped <= 0 && !hasRenderableTriangulation
 }
 
 enum class RoomCardEvidenceState { LEGACY, MISSING_EVIDENCE, PRESENT }
@@ -311,7 +312,7 @@ object DecisionEvidenceSanitizer {
         val extra = (allUnverified.size - MAX_UNVERIFIED_ITEMS).coerceAtLeast(0)
         return NormalizedStoredDecision(
             outOptions, outBlock,
-            DecisionCardEvidence(cleanedRec, allUnverified.take(MAX_UNVERIFIED_ITEMS).toImmutableList(), rawEvidence.unverifiedOverflow.coerceAtLeast(0) + extra, rawEvidence.triangulation?.let(::sanitizeTriangulation)),
+            DecisionCardEvidence(cleanedRec, allUnverified.take(MAX_UNVERIFIED_ITEMS).toImmutableList(), rawEvidence.unverifiedOverflow.coerceAtLeast(0) + extra, rawEvidence.triangulation?.let(::sanitizeTriangulation), rawEvidence.groundingSkipped.coerceAtLeast(0)),
         )
     }
 
@@ -330,7 +331,7 @@ object DecisionEvidenceSanitizer {
             options = normalizedOptions,
             impact = n.blockClaims.impact, pros = n.blockClaims.pros, cons = n.blockClaims.cons,
             recommendation = n.evidence.recommendation, unverified = n.evidence.unverified,
-            unverifiedOverflow = n.evidence.unverifiedOverflow, triangulation = n.evidence.triangulation,
+            unverifiedOverflow = n.evidence.unverifiedOverflow, triangulation = n.evidence.triangulation, groundingSkipped = n.evidence.groundingSkipped,
         )
     }
 
@@ -422,7 +423,7 @@ object DecisionEvidenceSanitizer {
 
 object DecisionEvidenceJsonParser {
     private val strictJson = Json { ignoreUnknownKeys = true }
-    private val evidenceTopKeys = listOf("impact", "pros", "cons", "recommendation", "unverified", "unverifiedOverflow", "triangulation")
+    private val evidenceTopKeys = listOf("impact", "pros", "cons", "recommendation", "unverified", "unverifiedOverflow", "triangulation", "groundingSkipped")
 
     fun parseOptionClaims(obj: JsonObject?): DecisionOptionClaims =
         if (obj == null) DecisionOptionClaims() else DecisionOptionClaims(parseClaims(obj["impact"]), parseClaims(obj["pros"]), parseClaims(obj["cons"]))
@@ -454,7 +455,7 @@ object DecisionEvidenceJsonParser {
 
     fun parseCardEvidence(container: JsonObject?): DecisionCardEvidence = if (container == null) DecisionCardEvidence() else DecisionCardEvidence(
         parseRecommendation(container["recommendation"]), parseUnverified(container["unverified"]),
-        container.int("unverifiedOverflow")?.coerceAtLeast(0) ?: 0, parseTriangulation(container["triangulation"]),
+        container.int("unverifiedOverflow")?.coerceAtLeast(0) ?: 0, parseTriangulation(container["triangulation"]), container.int("groundingSkipped")?.coerceAtLeast(0) ?: 0,
     )
 
     fun isEmptyObjectJson(raw: String): Boolean =
