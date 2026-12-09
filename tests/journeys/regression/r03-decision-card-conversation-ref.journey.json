@@ -1067,6 +1067,139 @@
           "/content/options/0/pros/0"
         ]
       }
+    },
+    {
+      "id": "r3-metrics-session",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3 세션 표면 지표: 카드 10장, quote_not_found 5건·invalid_evidence 2건, conversation_ref 3건",
+      "api": {
+        "method": "GET",
+        "path": "/api/decision-metrics/summary?surface=session",
+        "expectStatus": 200,
+        "expectJson": {
+          "/cardCount": 10,
+          "/claimsTotal": 10,
+          "/claimsGrounded": 3,
+          "/unverifiedCount": 7,
+          "/evidenceDropped": 7,
+          "/codes": {
+            "invalid_evidence": 2,
+            "quote_not_found": 5
+          },
+          "/kinds": {
+            "conversation_ref": 3
+          },
+          "/selectedCount": 0,
+          "/recommendedSelectedCount": 0,
+          "/recommendedMatchCount": 0
+        }
+      }
+    },
+    {
+      "id": "r3-metrics-room",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3 룸 표면 지표: 카드 2장, quote_not_found 3건",
+      "api": {
+        "method": "GET",
+        "path": "/api/decision-metrics/summary?surface=room",
+        "expectStatus": 200,
+        "expectJson": {
+          "/cardCount": 2,
+          "/claimsTotal": 4,
+          "/claimsGrounded": 1,
+          "/unverifiedCount": 3,
+          "/evidenceDropped": 3,
+          "/codes": {
+            "quote_not_found": 3
+          },
+          "/kinds": {
+            "conversation_ref": 1
+          },
+          "/selectedCount": 0,
+          "/recommendedSelectedCount": 0,
+          "/recommendedMatchCount": 0
+        }
+      }
+    },
+    {
+      "id": "r3-metrics-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3 1:1 봇 표면 지표: 카드 2장, quote_not_found 1건",
+      "api": {
+        "method": "GET",
+        "path": "/api/decision-metrics/summary?surface=bot",
+        "expectStatus": 200,
+        "expectJson": {
+          "/cardCount": 2,
+          "/claimsTotal": 2,
+          "/claimsGrounded": 1,
+          "/unverifiedCount": 1,
+          "/evidenceDropped": 1,
+          "/codes": {
+            "quote_not_found": 1
+          },
+          "/kinds": {
+            "conversation_ref": 1
+          },
+          "/selectedCount": 0,
+          "/recommendedSelectedCount": 0,
+          "/recommendedMatchCount": 0
+        }
+      }
+    },
+    {
+      "id": "r3-metrics-all",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3 전체 지표: 세 표면 합계",
+      "api": {
+        "method": "GET",
+        "path": "/api/decision-metrics/summary",
+        "expectStatus": 200,
+        "expectJson": {
+          "/cardCount": 14,
+          "/claimsTotal": 16,
+          "/claimsGrounded": 5,
+          "/unverifiedCount": 11,
+          "/evidenceDropped": 11,
+          "/codes": {
+            "invalid_evidence": 2,
+            "quote_not_found": 9
+          },
+          "/kinds": {
+            "conversation_ref": 5
+          },
+          "/selectedCount": 0,
+          "/recommendedSelectedCount": 0,
+          "/recommendedMatchCount": 0
+        }
+      }
+    },
+    {
+      "id": "r3-metrics-future",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3 since가 미래면 카드 0장",
+      "api": {
+        "method": "GET",
+        "path": "/api/decision-metrics/summary?since=99999999999999",
+        "expectStatus": 200,
+        "expectJson": {
+          "/cardCount": 0,
+          "/claimsTotal": 0,
+          "/claimsGrounded": 0,
+          "/unverifiedCount": 0,
+          "/evidenceDropped": 0,
+          "/codes": {},
+          "/kinds": {},
+          "/selectedCount": 0,
+          "/recommendedSelectedCount": 0,
+          "/recommendedMatchCount": 0
+        }
+      }
     }
   ]
 }
