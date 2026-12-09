@@ -228,9 +228,9 @@ where
 {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
-            let _ = handle.spawn_blocking(move || {
+            drop(handle.spawn_blocking(move || {
                 run_shadow_guarded(site, f);
-            });
+            }));
         }
         Err(_) => {
             run_shadow_guarded(site, f);
