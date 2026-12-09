@@ -28,12 +28,12 @@ const fixture = JSON.parse(
   };
 };
 
-function assistantItem(genuiBlocks: unknown) {
+function assistantItem(genuiBlocks: unknown, text: string = fixture.assistantText) {
   return AssistantMessageItem.parse({
     id: "it-1",
     status: "completed",
     kind: "assistant_message",
-    text: fixture.assistantText,
+    text,
     genuiBlocks,
   });
 }
@@ -91,6 +91,40 @@ describe("session inline decision surface from core genuiBlocks", () => {
       <AssistantMessage item={assistantItem(undefined)} streaming={false} sessionId="s-1" />,
     );
     expect(container.textContent).toContain("choice_list");
+  });
+
+  it("counts genui and a2ui fences together, case-insensitively, when hiding rendered fences", () => {
+    const text = [
+      "먼저",
+      "```GenUI",
+      '{"kind":"table","title":"남겨야 할 표"}',
+      "```",
+      "그다음",
+      "```a2ui",
+      '{"kind":"choice_list","title":"가려질 선택"}',
+      "```",
+    ].join("\n");
+    const blocks = wireBlocks().map((entry) => ({ ...entry, fenceIndex: 1 }));
+    const { container } = renderWithClient(
+      <AssistantMessage item={assistantItem(blocks, text)} streaming={false} sessionId="s-1" />,
+    );
+    expect(container.textContent).toContain("남겨야 할 표");
+    expect(container.textContent).not.toContain("가려질 선택");
+  });
+
+  it("lists the stored unverified items from block.content with their host labels", () => {
+    renderWithClient(
+      <AssistantMessage item={assistantItem(wireBlocks())} streaming={false} sessionId="s-1" />,
+    );
+    const items = screen
+      .getByTestId("session-inline-decision")
+      .querySelectorAll('[data-slot="decision-unverified"] li');
+    expect(Array.from(items, (li) => li.textContent)).toEqual([
+      expect.stringContaining("없는 파일 근거"),
+      expect.stringContaining("줄 초과 근거"),
+    ]);
+    expect(items[0]?.textContent).toContain("(파일 없음)");
+    expect(items[1]?.textContent).toContain("(줄 범위 밖)");
   });
 
   it("shows no unverified heading when nothing is unverified", () => {

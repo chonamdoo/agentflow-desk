@@ -9,7 +9,7 @@ import {
 } from "@/components/ui/genui";
 import { useClient } from "@/lib/api";
 
-const A2UI_FENCE = /```a2ui[^\n]*\n[\s\S]*?```/g;
+const INLINE_FENCE = /```(?:a2ui|genui)(?![\w-])[^\n]*\n[\s\S]*?```/gi;
 const CHOICE_SUBMIT = "choice.submit";
 
 export function stripRenderedA2UiFences(
@@ -20,7 +20,7 @@ export function stripRenderedA2UiFences(
   const rendered = new Set(blocks.map((block) => block.fenceIndex));
   let index = 0;
   return text
-    .replace(A2UI_FENCE, (fence) => (rendered.has(index++) ? "" : fence))
+    .replace(INLINE_FENCE, (fence) => (rendered.has(index++) ? "" : fence))
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
