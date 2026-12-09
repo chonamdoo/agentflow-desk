@@ -150,12 +150,9 @@ pub async fn handle_bot_genui_route(
                 &bot_id,
                 body.get("conversationId").and_then(Value::as_str),
             );
-            let grounding = crate::decision_grounding::ground_genui_block_in(
-                root,
-                conversation,
-                &mut body,
-            )
-            .await;
+            let grounding =
+                crate::decision_grounding::ground_genui_block_in(root, conversation, &mut body)
+                    .await;
             let metrics_enabled = crate::decision_metrics::is_enabled();
             let metrics = metrics_enabled
                 .then(|| {
