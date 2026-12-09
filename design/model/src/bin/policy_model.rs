@@ -139,6 +139,8 @@ struct Cfg {
     delete_without_conformance: bool,
     delete_without_measurement: bool,
     delete_without_human: bool,
+    sweep_bot_only: bool,
+    sweep_signals_af: bool,
 }
 
 fn stop_decision(c: &Cfg, g: &Gate) -> Option<&'static str> {
@@ -481,6 +483,29 @@ fn check_launch(c: &Cfg, gates: &[Gate], caps: &[Caps], monotone: bool) -> Found
     f
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sweep {
+    Interrupt,
+    Leave,
+}
+
+fn stop_sweep(c: &Cfg, kind: Kind, estop: bool, af_bound: bool) -> Sweep {
+    if !estop {
+        return Sweep::Leave;
+    }
+    if af_bound {
+        return if c.sweep_signals_af {
+            Sweep::Interrupt
+        } else {
+            Sweep::Leave
+        };
+    }
+    if c.sweep_bot_only && kind != Kind::BotTurn {
+        return Sweep::Leave;
+    }
+    Sweep::Interrupt
+}
+
 fn step_advances(c: &Cfg, approved: bool) -> bool {
     approved || c.reject_advances
 }
@@ -497,6 +522,24 @@ fn may_delete_harness(c: &Cfg, conformance: bool, no_benefit: bool, human: bool)
 
 fn check_tables(c: &Cfg, f: &mut Found) {
     let b = [false, true];
+    for kind in KINDS {
+        for estop in b {
+            for af_bound in b {
+                f.inputs += 1;
+                let got = stop_sweep(c, kind, estop, af_bound);
+                let want = if estop && !af_bound {
+                    Sweep::Interrupt
+                } else {
+                    Sweep::Leave
+                };
+                if got != want {
+                    f.hit("P1", || {
+                        format!("running {kind:?} estop={estop} af_bound={af_bound} => {got:?}")
+                    });
+                }
+            }
+        }
+    }
     for approved in b {
         f.inputs += 1;
         if step_advances(c, approved) && !approved {
@@ -534,7 +577,7 @@ fn check_tables(c: &Cfg, f: &mut Found) {
 const PROPS: [(&str, &str); 10] = [
     (
         "P1",
-        "정지가 걸린 범위에서는 어떤 실행 종류도 시작하지 않는다",
+        "정지가 걸린 범위에서는 어떤 실행 종류도 시작하지 않고 돌던 Desk 실행은 끊되 코딩 af run에 묶인 것에는 신호를 보내지 않는다",
     ),
     (
         "P2",
@@ -747,6 +790,24 @@ fn variants() -> Vec<(&'static str, &'static str, Cfg, &'static [&'static str])>
                 ..d()
             },
             &["P10"],
+        ),
+        (
+            "sweep_bot_only",
+            "전체 정지가 돌던 실행 중 봇 턴만 끊음",
+            Cfg {
+                sweep_bot_only: true,
+                ..d()
+            },
+            &["P1"],
+        ),
+        (
+            "sweep_signals_af",
+            "전체 정지가 코딩 af run에 묶인 실행에 신호를 보냄",
+            Cfg {
+                sweep_signals_af: true,
+                ..d()
+            },
+            &["P1"],
         ),
     ]
 }
