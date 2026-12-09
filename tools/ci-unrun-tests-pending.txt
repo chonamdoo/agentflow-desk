@@ -52,6 +52,7 @@ server-rs/crates/af-desk-server/tests/account_failover_bot_e2e.rs
 server-rs/crates/af-desk-server/tests/account_failover_session_e2e.rs
 server-rs/crates/af-desk-server/tests/af_abort_target.rs
 server-rs/crates/af-desk-server/tests/af_attach_loop_e2e.rs
+server-rs/crates/af-desk-server/tests/af_delegation_completion_seal.rs
 server-rs/crates/af-desk-server/tests/af_review_q2_e2e.rs
 server-rs/crates/af-desk-server/tests/agent_config_unified_api.rs
 server-rs/crates/af-desk-server/tests/agy_model_discovery.rs

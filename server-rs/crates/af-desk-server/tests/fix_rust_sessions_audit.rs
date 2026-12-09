@@ -69,6 +69,8 @@ fn run_git_sync(cwd: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(cwd)
         .args(args)
+        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00+0000")
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00+0000")
         .output()
         .expect("run git");
     assert!(
@@ -317,7 +319,7 @@ for a in "$@"; do
   prev="$a"
 done
 if [ "$mode" = summary ]; then
-  printf '{{"summary":{{"sha":"0123456789abcdef0123456789abcdef01234567","verify":[]}}}}\n'
+  printf '{{"summary":{{"sha":"3a263970ff7ca79fac188e4886611690f2e6beaf","verify":[]}}}}\n'
   exit 0
 fi
 if [ "$mode" = watch ]; then
@@ -366,7 +368,7 @@ fi
             taint: false,
             af_run_id: Some("af-run-live".to_string()),
             status: AF_DELEGATION_STATUS_RUNNING.to_string(),
-            receipt_json: None,
+            receipt_json: Some(json!({ "baseCommit": "3a263970ff7ca79fac188e4886611690f2e6beaf" })),
         })
         .expect("create delegation");
 
@@ -559,7 +561,7 @@ for a in "$@"; do
   prev="$a"
 done
 if [ "$mode" = summary ]; then
-  printf '{{"summary":{{"sha":"0123456789abcdef0123456789abcdef01234567","verify":[]}}}}\n'
+  printf '{{"summary":{{"sha":"3a263970ff7ca79fac188e4886611690f2e6beaf","verify":[]}}}}\n'
   exit 0
 fi
 if [ "$mode" = watch ]; then
@@ -608,7 +610,7 @@ fi
             taint: false,
             af_run_id: Some("af-run-blip".to_string()),
             status: AF_DELEGATION_STATUS_RUNNING.to_string(),
-            receipt_json: None,
+            receipt_json: Some(json!({ "baseCommit": "3a263970ff7ca79fac188e4886611690f2e6beaf" })),
         })
         .expect("create delegation");
 

@@ -8,9 +8,9 @@ use af_desk_db::write::new_uuid;
 use af_desk_db::{
     AF_DELEGATION_STATUS_CANCELLED, AF_DELEGATION_STATUS_DONE_VERIFIED,
     AF_DELEGATION_STATUS_FAILED, AF_DELEGATION_STATUS_NEEDS_YOU, AF_DELEGATION_STATUS_PENDING,
-    AF_DELEGATION_STATUS_RUNNING, AfDelegationApprovalConsume, AfDelegationRecord,
-    CreateAfDelegationInput, DbError, DeskDb, UpdateAfDelegationStatusInput,
-    is_terminal_af_delegation_status,
+    AF_DELEGATION_STATUS_RUNNING, AfDelegationApprovalConsume, AfDelegationCompletion,
+    AfDelegationRecord, AfRunSeal, CreateAfDelegationInput, DbError, DeskDb,
+    UpdateAfDelegationStatusInput, is_terminal_af_delegation_status,
 };
 use af_protocol::af_delegation_request_id;
 use af_redact::redact_sensitive_text_untruncated;
@@ -24,6 +24,8 @@ use crate::features::af_cli::cli::{
     desk_host_id, invoke_af_with_options, resolve_af_executable_with_default_xdg,
     start_provider_from_argv, with_exec_args, with_host_arg,
 };
+use crate::features::af_cli::completion_receipt::AfRunReceipt;
+use crate::features::af_cli::tamper_verdict_gate::{self, TamperOutcome};
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::run_db;
 
@@ -436,14 +438,19 @@ fn is_head_commit_sha(value: &str) -> bool {
 }
 
 pub fn parse_af_summary_conditions(stdout: &str) -> Option<String> {
+    parse_af_summary(stdout).map(|(sha, _)| sha)
+}
+
+fn parse_af_summary(stdout: &str) -> Option<(String, String)> {
     let val = serde_json::from_str::<Value>(stdout.trim()).ok()?;
     let summary = val.get("summary")?;
     let sha = summary.get("sha")?.as_str()?;
     if !is_head_commit_sha(sha) {
         return None;
     }
-    summary.get("verify")?.as_array()?;
-    Some(sha.to_string())
+    let verify = summary.get("verify")?;
+    verify.as_array()?;
+    Some((sha.to_string(), serde_json::to_string(verify).ok()?))
 }
 
 pub fn extract_run_done_line<'a>(stdout: &'a str, af_run_id: &str) -> Option<&'a str> {
@@ -481,6 +488,7 @@ enum DoneVerdict {
     Verified {
         summary_sha: String,
         run_done_event_sha256: String,
+        scope_exec_output_json: String,
     },
     Unmet(&'static str),
     Unobservable(&'static str),
@@ -595,13 +603,14 @@ async fn verify_finished_run(
     if summary_out.code != Some(0) {
         return DoneVerdict::Unobservable("af_status_unavailable");
     }
-    let Some(summary_sha) = parse_af_summary_conditions(&summary_out.stdout) else {
+    let Some((summary_sha, scope_exec_output_json)) = parse_af_summary(&summary_out.stdout) else {
         return DoneVerdict::Unmet("summary_conditions_unmet");
     };
     match read_run_done_line(ctx, budget, cursor).await {
         RunDoneRead::Found(line) => DoneVerdict::Verified {
             summary_sha,
             run_done_event_sha256: run_done_line_sha256(&line),
+            scope_exec_output_json,
         },
         RunDoneRead::Absent => DoneVerdict::Unmet("run_done_event_missing"),
         RunDoneRead::Unavailable => DoneVerdict::Unobservable("af_status_unavailable"),
@@ -621,7 +630,7 @@ pub fn format_korean_delegation_completion_summary(
             summary_sha,
             ..
         } => (
-            "코딩 위임이 완료되었습니다 (`run.done` 확인).",
+            "코딩 위임이 완료되었습니다 (`run.done` 확인, 시험 변조 검사 통과).",
             branch.as_deref(),
             worktree.as_deref(),
             summary_sha.as_deref(),
@@ -1177,6 +1186,8 @@ async fn submit_persisted_delegation(
         return fail_delegation(db, realtime, upd, code, reason, taint, prefill).await;
     }
 
+    let base_commit = tamper_verdict_gate::resolve_head_commit(&project_path).await;
+
     let invoke_res = invoke_af_with_options(AfInvokeOptions {
         home_dir: data_dir,
         cwd: &project_path,
@@ -1246,6 +1257,7 @@ async fn submit_persisted_delegation(
             "projectId": project.id,
             "projectName": project.name,
             "tainted": taint,
+            "baseCommit": base_commit,
         }),
         &origin,
     );
@@ -1339,7 +1351,7 @@ pub async fn abort_af_delegation_best_effort(
         "--cause".to_string(),
         "user".to_string(),
     ];
-    let _ = invoke_af_with_options(AfInvokeOptions {
+    let abort_result = invoke_af_with_options(AfInvokeOptions {
         home_dir: data_dir,
         cwd: project_path,
         argv: &abort_argv,
@@ -1351,6 +1363,17 @@ pub async fn abort_af_delegation_best_effort(
         publish_credential: None,
     })
     .await;
+    let abort_failure = match abort_result {
+        Ok(out) if out.timed_out => Some("af_abort_timeout"),
+        Ok(out) if out.code != Some(0) => Some("af_abort_failed"),
+        Ok(_) => None,
+        Err(_) => Some("af_abort_unavailable"),
+    };
+    if let Some(code) = abort_failure {
+        let did = delegation_id.to_string();
+        let _ = run_db(db, move |d| d.record_af_abort_failure(&did, code)).await;
+        sync_db_events_and_notify(db, realtime).await;
+    }
 }
 
 pub struct AfDelegationPollContext {
@@ -1863,29 +1886,140 @@ pub async fn poll_af_delegation_until_terminal(
                             DoneVerdict::Verified {
                                 summary_sha,
                                 run_done_event_sha256,
+                                scope_exec_output_json,
                             } => {
+                                let tamper = evaluate_tamper_condition(&ctx, &summary_sha).await;
+                                let (verdict, base_commit, step_id) = match tamper {
+                                    TamperCondition::Interrupted => continue,
+                                    TamperCondition::Failed {
+                                        reason,
+                                        verdict_sha256,
+                                        violations,
+                                    } => {
+                                        let final_status = PolledAfRunStatus::Failed {
+                                            reason: Some(reason.to_string()),
+                                            branch: branch.clone(),
+                                            worktree: worktree.clone(),
+                                        };
+                                        let receipt = merge_origin_into_receipt(
+                                            json!({
+                                                "afRunId": ctx.af_run_id,
+                                                "terminalStatus": "failed",
+                                                "runDoneVerified": true,
+                                                "tamperPassed": false,
+                                                "reason": reason,
+                                                "violations": violations,
+                                                "projectId": ctx.project_id,
+                                                "projectName": ctx.project_name,
+                                                "branch": branch,
+                                                "worktree": worktree,
+                                                "summarySha": summary_sha,
+                                            }),
+                                            &ctx.origin,
+                                        );
+                                        if !finalize_delegation(
+                                            &ctx,
+                                            AF_DELEGATION_STATUS_FAILED,
+                                            Finalization {
+                                                run_done_event_sha256: Some(run_done_event_sha256),
+                                                tamper_verdict_sha256: verdict_sha256,
+                                                seal: None,
+                                            },
+                                            receipt,
+                                            &final_status,
+                                        )
+                                        .await
+                                        {
+                                            continue;
+                                        }
+                                        return;
+                                    }
+                                    TamperCondition::Passed {
+                                        verdict,
+                                        base_commit,
+                                        step_id,
+                                    } => (verdict, base_commit, step_id),
+                                };
+                                let tamper_verdict_sha256 = verdict.result_sha256().to_string();
+                                let receipt_fields = match AfRunReceipt::build(
+                                    &step_id,
+                                    &ctx.af_run_id,
+                                    &ctx.project_id,
+                                    &summary_sha,
+                                    &run_done_event_sha256,
+                                    &tamper_verdict_sha256,
+                                    &scope_exec_output_json,
+                                ) {
+                                    Ok(fields) => fields,
+                                    Err(_) => {
+                                        let final_status = PolledAfRunStatus::Failed {
+                                            reason: Some("receipt_fields_invalid".to_string()),
+                                            branch: branch.clone(),
+                                            worktree: worktree.clone(),
+                                        };
+                                        let receipt = merge_origin_into_receipt(
+                                            json!({
+                                                "afRunId": ctx.af_run_id,
+                                                "terminalStatus": "failed",
+                                                "runDoneVerified": true,
+                                                "reason": "receipt_fields_invalid",
+                                                "projectId": ctx.project_id,
+                                                "projectName": ctx.project_name,
+                                            }),
+                                            &ctx.origin,
+                                        );
+                                        if !finalize_delegation(
+                                            &ctx,
+                                            AF_DELEGATION_STATUS_FAILED,
+                                            Finalization {
+                                                run_done_event_sha256: Some(run_done_event_sha256),
+                                                tamper_verdict_sha256: Some(tamper_verdict_sha256),
+                                                seal: None,
+                                            },
+                                            receipt,
+                                            &final_status,
+                                        )
+                                        .await
+                                        {
+                                            continue;
+                                        }
+                                        return;
+                                    }
+                                };
                                 let final_status = PolledAfRunStatus::Done {
                                     branch: branch.clone(),
                                     worktree: worktree.clone(),
                                     summary_sha: Some(summary_sha.clone()),
                                 };
-                                let receipt = merge_origin_into_receipt(
+                                let mut receipt = merge_origin_into_receipt(
                                     json!({
                                         "afRunId": ctx.af_run_id,
                                         "terminalStatus": "done",
                                         "runDoneVerified": true,
+                                        "tamperPassed": true,
                                         "projectId": ctx.project_id,
                                         "projectName": ctx.project_name,
                                         "branch": branch,
                                         "worktree": worktree,
                                         "summarySha": summary_sha,
+                                        "baseCommit": base_commit,
                                     }),
                                     &ctx.origin,
                                 );
+                                if let (Some(target), Value::Object(fields)) = (
+                                    receipt.as_object_mut(),
+                                    receipt_fields.to_json(&ctx.delegation_id),
+                                ) {
+                                    target.extend(fields);
+                                }
                                 if !finalize_delegation(
                                     &ctx,
                                     AF_DELEGATION_STATUS_DONE_VERIFIED,
-                                    Some(run_done_event_sha256),
+                                    Finalization {
+                                        run_done_event_sha256: Some(run_done_event_sha256),
+                                        tamper_verdict_sha256: Some(tamper_verdict_sha256),
+                                        seal: Some(receipt_fields.to_seal()),
+                                    },
                                     receipt,
                                     &final_status,
                                 )
@@ -1917,7 +2051,7 @@ pub async fn poll_af_delegation_until_terminal(
                                 if !finalize_delegation(
                                     &ctx,
                                     AF_DELEGATION_STATUS_FAILED,
-                                    None,
+                                    Finalization::default(),
                                     receipt,
                                     &final_status,
                                 )
@@ -1963,7 +2097,7 @@ pub async fn poll_af_delegation_until_terminal(
                         if !finalize_delegation(
                             &ctx,
                             AF_DELEGATION_STATUS_CANCELLED,
-                            None,
+                            Finalization::default(),
                             receipt,
                             &final_status,
                         )
@@ -2000,7 +2134,7 @@ pub async fn poll_af_delegation_until_terminal(
                         if !finalize_delegation(
                             &ctx,
                             AF_DELEGATION_STATUS_FAILED,
-                            None,
+                            Finalization::default(),
                             receipt,
                             &final_status,
                         )
@@ -2046,7 +2180,7 @@ pub async fn poll_af_delegation_until_terminal(
             if !finalize_delegation(
                 &ctx,
                 AF_DELEGATION_STATUS_FAILED,
-                None,
+                Finalization::default(),
                 receipt,
                 &final_status,
             )
@@ -2094,28 +2228,117 @@ pub async fn poll_af_delegation_until_terminal(
     }
 }
 
+#[derive(Default)]
+struct Finalization {
+    run_done_event_sha256: Option<String>,
+    tamper_verdict_sha256: Option<String>,
+    seal: Option<AfRunSeal>,
+}
+
+enum TamperCondition {
+    Passed {
+        verdict: af_tamper_verdict::TamperVerdict,
+        base_commit: String,
+        step_id: String,
+    },
+    Failed {
+        reason: &'static str,
+        verdict_sha256: Option<String>,
+        violations: Value,
+    },
+    Interrupted,
+}
+
+async fn evaluate_tamper_condition(
+    ctx: &AfDelegationPollContext,
+    head_commit: &str,
+) -> TamperCondition {
+    let failed = |reason: &'static str| TamperCondition::Failed {
+        reason,
+        verdict_sha256: None,
+        violations: Value::Null,
+    };
+    if poll_interrupted(ctx).await {
+        return TamperCondition::Interrupted;
+    }
+    let did = ctx.delegation_id.clone();
+    let Ok(record) = run_db(&ctx.db, move |d| d.get_af_delegation(&did)).await else {
+        return failed("tamper_base_unavailable");
+    };
+    let Some(base_commit) = record
+        .receipt_json
+        .as_ref()
+        .and_then(|r| r.get("baseCommit"))
+        .and_then(Value::as_str)
+        .filter(|c| is_head_commit_sha(c))
+        .map(ToString::to_string)
+    else {
+        return failed("tamper_base_unavailable");
+    };
+    let Ok(diff) =
+        tamper_verdict_gate::commit_diff(&ctx.project_path, &base_commit, head_commit).await
+    else {
+        return failed("tamper_diff_unavailable");
+    };
+    match tamper_verdict_gate::evaluate_completion_tamper(&diff, &base_commit, head_commit) {
+        TamperOutcome::Passed(verdict) => TamperCondition::Passed {
+            verdict,
+            base_commit,
+            step_id: record.step_id,
+        },
+        TamperOutcome::Rejected {
+            reason,
+            verdict_sha256,
+            violations,
+        } => TamperCondition::Failed {
+            reason,
+            verdict_sha256,
+            violations,
+        },
+    }
+}
+
 async fn finalize_delegation(
     ctx: &AfDelegationPollContext,
     db_status: &str,
-    run_done_event_sha256: Option<String>,
+    finalization: Finalization,
     receipt: Value,
     terminal_status: &PolledAfRunStatus,
 ) -> bool {
     if poll_interrupted(ctx).await {
         return false;
     }
-    let upd = UpdateAfDelegationStatusInput {
-        delegation_id: ctx.delegation_id.clone(),
-        status: db_status.to_string(),
-        af_run_id: Some(ctx.af_run_id.clone()),
+    let Finalization {
         run_done_event_sha256,
-        tamper_verdict_sha256: None,
-        receipt_json: Some(receipt),
+        tamper_verdict_sha256,
+        seal,
+    } = finalization;
+    let transitioned = if let Some(seal) = seal {
+        let completion = AfDelegationCompletion {
+            delegation_id: ctx.delegation_id.clone(),
+            receipt_json: receipt,
+            seal,
+        };
+        matches!(
+            run_db(&ctx.db, move |d| d
+                .complete_af_delegation_verified(&completion))
+            .await,
+            Ok((_, true))
+        )
+    } else {
+        let upd = UpdateAfDelegationStatusInput {
+            delegation_id: ctx.delegation_id.clone(),
+            status: db_status.to_string(),
+            af_run_id: Some(ctx.af_run_id.clone()),
+            run_done_event_sha256,
+            tamper_verdict_sha256,
+            receipt_json: Some(receipt),
+        };
+        matches!(
+            run_db(&ctx.db, move |d| d.update_af_delegation_status(&upd)).await,
+            Ok((_, true))
+        )
     };
-    let transitioned = matches!(
-        run_db(&ctx.db, move |d| d.update_af_delegation_status(&upd)).await,
-        Ok((_, true))
-    );
     if !transitioned {
         return true;
     }

@@ -66,6 +66,33 @@ macro_rules! approved_delegation_body {
     }};
 }
 
+fn init_git_repo_with_fixed_commit(dir: &Path) {
+    let run = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00+0000")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00+0000")
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run(&["init", "-q"]);
+    run(&[
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "base",
+    ]);
+}
+
 const TOKEN: &str = "attach-loop-e2e-token-0123456789abcdef";
 const FAKE_HOST_ID: &str = "0190a1b2-c3d4-7e5f-8a9b-00000000f00d";
 const FAKE_AF_SOURCE: &str = include_str!("fixtures/fake_af_stateful.sh");
@@ -278,12 +305,7 @@ impl ServerFixture {
     fn create_git_repo(&self, name: &str) -> PathBuf {
         let repo_dir = self.root.join(name);
         fs::create_dir_all(&repo_dir).expect("create repo dir");
-        let status = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo_dir)
-            .status()
-            .expect("git init");
-        assert!(status.success(), "git init failed");
+        init_git_repo_with_fixed_commit(&repo_dir);
         repo_dir
     }
 
@@ -1444,12 +1466,7 @@ impl AttachFixture {
     fn create_git_repo(&self, name: &str) -> PathBuf {
         let repo_dir = self.root.join(name);
         fs::create_dir_all(&repo_dir).expect("create repo dir");
-        let status = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo_dir)
-            .status()
-            .expect("git init");
-        assert!(status.success(), "git init failed");
+        init_git_repo_with_fixed_commit(&repo_dir);
         repo_dir
     }
 

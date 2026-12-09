@@ -295,12 +295,12 @@ L1의 공정성 가정(명시): (1) 서버는 결국 살아 있고 estop은 결�
 4. `af start` 직전에 start-attempted 표지를 별도 영속 단계로 먼저 쓴다(P2). 호스트 id 부재·estop·거절로 끝낼 때 "부르지 않았다"는 사유는 재기동 때 표지가 이미 있지 않았을 때만 쓰고, 있었으면 `unknown`을 쓴다(O2). 호스트 id를 얻지 못하면 `af start`를 부르지 않는다(H1). 끄면 실패하는 시험: 표지를 `af start` 뒤에 쓰게 하면 "`af start` 뒤 죽고 재기동한 사례"에서 가짜 `af`에 run이 있는데 사유가 "부르지 않음"으로 남는다.
 5. 폴러와 부팅 재개는 estop 중에 멈춘다(E4).
 
-**WP-13 의무.** `af_delegations`의 `DONE_VERIFIED`와 `bot_deliverables`(`type = 'af_run'`) 봉인은 한 트랜잭션이다(R2). 모델은 둘을 한 걸음으로 본다.
+**WP-13 의무.** `af_delegations`의 `DONE_VERIFIED`와 `af_run_seals`(코딩 위임 `type = 'af_run'` 봉인, 저장소 결정은 CONTRACTS 변경 기록 2026-12-09) 행은 한 트랜잭션이다(R2). 모델은 둘을 한 걸음으로 본다.
 
 **현재 코드와 다른 점.** request-id 결정적 UUIDv5, 승인 CAS·위임 행·request-id 한 트랜잭션, estop 깃발·epoch 재확인(호스트 id 조회 전과 `af start` 직전), start-attempted 표지, 폴러·부팅 재개의 estop 대기는 WP-11에서 구현됐다.
 - `NEEDS_YOU`는 코드에서 `af` 쪽 `waiting_on`이고, 모델에서는 소유자 예외 대기다.
 - 폴링 기한 실패와 `af_delegations.rs:86-100`의 조정 경로는 모델에 없다. 이 경로를 쓰는 서버 코드는 없다.
-- 조건 3, 영수증 8필드, `tamper_verdict_sha256`, `af_run` 봉인은 구현되지 않았다(조건 1·2는 WP-12가 구현했다). `af start`의 시간 초과·거절·`af_run_id_missing`·`PolledAfRunStatus::Failed`는 코드가 실패로 끝내지만 사유 문구와 orphan 기록은 모델(O1, O2)과 다를 수 있다.
+- 조건 3(서버가 계산한 `git diff --text`의 변조 판정), 영수증 8필드, `tamper_verdict_sha256`, `af_run_seals` 봉인(`DONE_VERIFIED`와 한 트랜잭션), 사용자 취소 뒤 `af abort` 실패 기록(`afAbort`)은 WP-13 2부가 구현했다. 모델이 `NEEDS_YOU`로 그리는 소유자 예외 대기와 1회용 예외 CAS 소비는 코드에 없다(예외 연결 보류, CONTRACTS 변경 기록). 그래서 코드는 예외 가능 규칙도 `FAILED`로 닫는다. `af start`의 시간 초과·거절·`af_run_id_missing`·`PolledAfRunStatus::Failed`는 코드가 실패로 끝내지만 사유 문구와 orphan 기록은 모델(O1, O2)과 다를 수 있다.
 
 **모델이 말하지 않는 것과 담당.**
 - 해시의 바이트 정의: WP-12·WP-13의 해시 시험.

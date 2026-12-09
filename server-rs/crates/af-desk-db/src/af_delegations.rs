@@ -76,6 +76,146 @@ pub struct UpdateAfDelegationStatusInput {
     pub receipt_json: Option<Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AfRunSeal {
+    pub step_id: String,
+    pub af_run_id: String,
+    pub repo_id: String,
+    pub head_commit_sha: String,
+    pub run_done_event_sha256: String,
+    pub tamper_verdict_sha256: String,
+    pub scope_exec_output_sha256: String,
+    pub composite_artifact_sha256: String,
+    pub artifact_sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AfDelegationCompletion {
+    pub delegation_id: String,
+    pub receipt_json: Value,
+    pub seal: AfRunSeal,
+}
+
+struct NormalizedStatusUpdate {
+    delegation_id: String,
+    status: String,
+    af_run_id: Option<String>,
+    run_done_sha: Option<String>,
+    tamper_sha: Option<String>,
+    receipt_raw: Option<String>,
+}
+
+impl NormalizedStatusUpdate {
+    fn new(input: &UpdateAfDelegationStatusInput) -> Result<Self, DbError> {
+        let status = input.status.trim();
+        if !is_valid_af_delegation_status(status) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_af_delegation_status",
+                message: format!("Unsupported af_delegations status: {status}"),
+            });
+        }
+        let clean = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+        Ok(Self {
+            delegation_id: input.delegation_id.clone(),
+            status: status.to_string(),
+            af_run_id: clean(&input.af_run_id),
+            run_done_sha: clean(&input.run_done_event_sha256),
+            tamper_sha: clean(&input.tamper_verdict_sha256),
+            receipt_raw: input
+                .receipt_json
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+        })
+    }
+}
+
+fn carry_base_commit(raw: &str, existing: Option<&Value>) -> Result<String, DbError> {
+    let Some(base) = existing.and_then(|v| v.get("baseCommit")).cloned() else {
+        return Ok(raw.to_string());
+    };
+    let mut next: Value = serde_json::from_str(raw)?;
+    if let Some(obj) = next.as_object_mut() {
+        obj.entry("baseCommit").or_insert(base);
+    }
+    Ok(serde_json::to_string(&next)?)
+}
+
+fn apply_status_update_on_tx(
+    tx: &rusqlite::Connection,
+    update: &NormalizedStatusUpdate,
+) -> Result<(AfDelegationRecord, bool), DbError> {
+    let status = update.status.as_str();
+    let existing = load_af_delegation_by_id(tx, &update.delegation_id)?;
+    let allow_timeout_reconcile =
+        is_reconcilable_poll_timeout_failure(&existing, status, update.run_done_sha.as_deref());
+    if is_terminal_af_delegation_status(&existing.status) && !allow_timeout_reconcile {
+        return Ok((existing, false));
+    }
+    let next_af_run_id = update.af_run_id.clone().or(existing.af_run_id);
+    let next_run_done_sha = update
+        .run_done_sha
+        .clone()
+        .or(existing.run_done_event_sha256);
+    let next_tamper_sha = update.tamper_sha.clone().or(existing.tamper_verdict_sha256);
+    let next_receipt_raw = match &update.receipt_raw {
+        Some(raw) => Some(carry_base_commit(raw, existing.receipt_json.as_ref())?),
+        None => existing
+            .receipt_json
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?,
+    };
+    let now = now_millis();
+    let changed = tx.execute(
+        "UPDATE af_delegations
+         SET af_run_id = ?1,
+             status = ?2,
+             observed_at = ?3,
+             run_done_event_sha256 = ?4,
+             tamper_verdict_sha256 = ?5,
+             receipt_json = ?6,
+             submit_json = CASE WHEN ?2 = 'PENDING' THEN submit_json ELSE NULL END
+         WHERE delegation_id = ?7
+           AND (status NOT IN ('DONE_VERIFIED', 'FAILED', 'CANCELLED')
+                OR (?8 != 0 AND status = 'FAILED'))",
+        params![
+            next_af_run_id,
+            status,
+            now,
+            next_run_done_sha,
+            next_tamper_sha,
+            next_receipt_raw,
+            update.delegation_id,
+            i64::from(allow_timeout_reconcile),
+        ],
+    )?;
+    let updated = load_af_delegation_by_id(tx, &update.delegation_id)?;
+    let transitioned = changed == 1;
+    if transitioned {
+        append_event_on_conn(
+            tx,
+            Some(&updated.repo_id),
+            "af.delegation.updated",
+            &json!({
+                "delegationId": updated.delegation_id,
+                "requestId": updated.request_id,
+                "botId": updated.bot_id,
+                "repoId": updated.repo_id,
+                "afRunId": updated.af_run_id,
+                "status": updated.status,
+            }),
+        )?;
+    }
+    Ok((updated, transitioned))
+}
+
 pub fn af_delegate_payload_sha256(repo_id: &str, raw_task: &str) -> String {
     let tuple = json!([repo_id.trim(), raw_task, ""]);
     sha256_lower_hex(tuple.to_string().as_bytes())
@@ -432,102 +572,101 @@ impl DeskDb {
         &self,
         input: &UpdateAfDelegationStatusInput,
     ) -> Result<(AfDelegationRecord, bool), DbError> {
-        let status = input.status.trim();
-        if !is_valid_af_delegation_status(status) {
-            return Err(DbError::InvalidInput {
-                code: "invalid_af_delegation_status",
-                message: format!("Unsupported af_delegations status: {status}"),
-            });
-        }
-        let af_run_id = input
-            .af_run_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let run_done_sha = input
-            .run_done_event_sha256
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let tamper_sha = input
-            .tamper_verdict_sha256
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let receipt_raw = input
-            .receipt_json
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
-        let now = now_millis();
+        let normalized = NormalizedStatusUpdate::new(input)?;
+        self.with_conn(|conn| with_write_tx(conn, |tx| apply_status_update_on_tx(tx, &normalized)))
+    }
 
+    pub fn complete_af_delegation_verified(
+        &self,
+        input: &AfDelegationCompletion,
+    ) -> Result<(AfDelegationRecord, bool), DbError> {
+        let seal = &input.seal;
+        let status_update = UpdateAfDelegationStatusInput {
+            delegation_id: input.delegation_id.clone(),
+            status: AF_DELEGATION_STATUS_DONE_VERIFIED.to_string(),
+            af_run_id: Some(seal.af_run_id.clone()),
+            run_done_event_sha256: Some(seal.run_done_event_sha256.clone()),
+            tamper_verdict_sha256: Some(seal.tamper_verdict_sha256.clone()),
+            receipt_json: Some(input.receipt_json.clone()),
+        };
+        let normalized = NormalizedStatusUpdate::new(&status_update)?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let existing = load_af_delegation_by_id(tx, &input.delegation_id)?;
-                let allow_timeout_reconcile = is_reconcilable_poll_timeout_failure(
-                    &existing,
-                    status,
-                    run_done_sha.as_deref(),
-                );
-                if is_terminal_af_delegation_status(&existing.status) && !allow_timeout_reconcile {
-                    return Ok((existing, false));
-                }
-                let next_af_run_id = af_run_id.or(existing.af_run_id);
-                let next_run_done_sha = run_done_sha.or(existing.run_done_event_sha256);
-                let next_tamper_sha = tamper_sha.or(existing.tamper_verdict_sha256);
-                let next_receipt_raw = match receipt_raw {
-                    Some(raw) => Some(raw),
-                    None => existing
-                        .receipt_json
-                        .as_ref()
-                        .map(serde_json::to_string)
-                        .transpose()?,
-                };
-                let changed = tx.execute(
-                    "UPDATE af_delegations
-                     SET af_run_id = ?1,
-                         status = ?2,
-                         observed_at = ?3,
-                         run_done_event_sha256 = ?4,
-                         tamper_verdict_sha256 = ?5,
-                         receipt_json = ?6,
-                         submit_json = CASE WHEN ?2 = 'PENDING' THEN submit_json ELSE NULL END
-                     WHERE delegation_id = ?7
-                       AND (status NOT IN ('DONE_VERIFIED', 'FAILED', 'CANCELLED')
-                            OR (?8 != 0 AND status = 'FAILED'))",
-                    params![
-                        next_af_run_id,
-                        status,
-                        now,
-                        next_run_done_sha,
-                        next_tamper_sha,
-                        next_receipt_raw,
-                        input.delegation_id,
-                        i64::from(allow_timeout_reconcile),
-                    ],
-                )?;
-                let updated = load_af_delegation_by_id(tx, &input.delegation_id)?;
-                let transitioned = changed == 1;
+                let (record, transitioned) = apply_status_update_on_tx(tx, &normalized)?;
                 if transitioned {
-                    append_event_on_conn(
-                        tx,
-                        Some(&updated.repo_id),
-                        "af.delegation.updated",
-                        &json!({
-                            "delegationId": updated.delegation_id,
-                            "requestId": updated.request_id,
-                            "botId": updated.bot_id,
-                            "repoId": updated.repo_id,
-                            "afRunId": updated.af_run_id,
-                            "status": updated.status,
-                        }),
+                    tx.execute(
+                        "INSERT INTO af_run_seals (
+                            delegation_id, step_id, af_run_id, repo_id, head_commit_sha,
+                            run_done_event_sha256, tamper_verdict_sha256,
+                            scope_exec_output_sha256, composite_artifact_sha256,
+                            artifact_sha256, sealed_at
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        params![
+                            record.delegation_id,
+                            seal.step_id,
+                            seal.af_run_id,
+                            seal.repo_id,
+                            seal.head_commit_sha,
+                            seal.run_done_event_sha256,
+                            seal.tamper_verdict_sha256,
+                            seal.scope_exec_output_sha256,
+                            seal.composite_artifact_sha256,
+                            seal.artifact_sha256,
+                            now_millis(),
+                        ],
                     )?;
                 }
-                Ok((updated, transitioned))
+                Ok((record, transitioned))
             })
+        })
+    }
+
+    pub fn record_af_abort_failure(
+        &self,
+        delegation_id: &str,
+        failure_code: &str,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let changed = tx.execute(
+                    "UPDATE af_delegations
+                     SET receipt_json = json_set(
+                         COALESCE(receipt_json, '{}'),
+                         '$.afAbort', 'failed',
+                         '$.afAbortReason', ?2
+                     )
+                     WHERE delegation_id = ?1 AND status = 'CANCELLED'",
+                    params![delegation_id, failure_code],
+                )?;
+                Ok(changed == 1)
+            })
+        })
+    }
+
+    pub fn get_af_run_seal(&self, delegation_id: &str) -> Result<Option<AfRunSeal>, DbError> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT step_id, af_run_id, repo_id, head_commit_sha, run_done_event_sha256,
+                            tamper_verdict_sha256, scope_exec_output_sha256,
+                            composite_artifact_sha256, artifact_sha256
+                     FROM af_run_seals WHERE delegation_id = ?1",
+                    [delegation_id],
+                    |r| {
+                        Ok(AfRunSeal {
+                            step_id: r.get(0)?,
+                            af_run_id: r.get(1)?,
+                            repo_id: r.get(2)?,
+                            head_commit_sha: r.get(3)?,
+                            run_done_event_sha256: r.get(4)?,
+                            tamper_verdict_sha256: r.get(5)?,
+                            scope_exec_output_sha256: r.get(6)?,
+                            composite_artifact_sha256: r.get(7)?,
+                            artifact_sha256: r.get(8)?,
+                        })
+                    },
+                )
+                .optional()?)
         })
     }
 
