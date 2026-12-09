@@ -6,7 +6,7 @@ import Foundation
 import XCTest
 
 #if os(macOS)
-private final class RealServerTokenStore: SecureTokenStore, @unchecked Sendable {
+final class RealServerTokenStore: SecureTokenStore, @unchecked Sendable {
     private let lock = NSLock()
     private var tokens: [String: String] = [:]
 
@@ -29,14 +29,14 @@ private final class RealServerTokenStore: SecureTokenStore, @unchecked Sendable 
     }
 }
 
-private struct RealServerStubSigner: BiometricSigner {
+struct RealServerStubSigner: BiometricSigner {
     var isHardwareSecureEnclaveAvailable: Bool { true }
     func existingPublicKey() -> String? { nil }
     func createKeyIfNeeded() throws -> String { "stub-key" }
     func sign(payload: String, reason: String) async -> Result<String, DomainError> { .success("sig") }
 }
 
-private final class LockedDataBuffer: @unchecked Sendable {
+final class LockedDataBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var storage = Data()
 
@@ -54,7 +54,7 @@ private final class LockedDataBuffer: @unchecked Sendable {
     }
 }
 
-private final class RealAfDeskServerHandle {
+final class RealAfDeskServerHandle {
     let baseURL: URL
     let token: String
     let homeDir: URL
@@ -62,7 +62,7 @@ private final class RealAfDeskServerHandle {
     let holdingFile: URL
     let releaseFile: URL
     let powerStateFile: URL
-    private let rootDir: URL
+    let rootDir: URL
     private let process: Process
     private let stdoutHandle: FileHandle
     private let stderrHandle: FileHandle
@@ -93,7 +93,7 @@ private final class RealAfDeskServerHandle {
         self.stderrHandle = stderrHandle
     }
 
-    static func start(serverBinPath: String, migrationsDir: URL) throws -> RealAfDeskServerHandle {
+    static func start(serverBinPath: String, migrationsDir: URL, providerScriptOverride: String? = nil) throws -> RealAfDeskServerHandle {
         let fm = FileManager.default
         let rootDir = fm.temporaryDirectory.appendingPathComponent("af-ios-410-\(UUID().uuidString)", isDirectory: true)
         let homeDir = rootDir.appendingPathComponent("home", isDirectory: true)
@@ -173,7 +173,7 @@ private final class RealAfDeskServerHandle {
             ;;
         esac
         """
-        try providerScript.write(to: providerBin, atomically: true, encoding: .utf8)
+        try (providerScriptOverride ?? providerScript).write(to: providerBin, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: providerBin.path)
 
         let process = Process()
