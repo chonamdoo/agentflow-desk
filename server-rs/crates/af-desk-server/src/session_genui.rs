@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 use af_redact::strip_untrusted_control_and_bidi_chars;
 
 use crate::agy_routing::redact_clean_text;
+use crate::conversation_grounding::{ConversationRefVerifier, ConversationScope};
 use crate::decision_evidence::{
     GENUI_CONTAINER_PATHS, genui_block_kind, non_empty_str_field,
     normalize_genui_block_agent_input, resolve_genui_options_key,
@@ -437,9 +438,9 @@ pub fn build_session_genui_blocks(text: &str, grounder: &mut FileLineGrounder) -
             strip_option_name_controls(&mut block);
             canonicalize_choice_option_ids(&mut block);
         }
-        redact_block_strings(&mut block);
         normalize_genui_block_agent_input(&mut block, &redact_clean_text);
         grounder.ground_genui_block(&mut block);
+        redact_block_strings(&mut block);
         let mut entry = Map::new();
         entry.insert("fenceIndex".to_string(), json!(fence.index));
         if kind == DecisionKind::ChoiceList
@@ -465,14 +466,20 @@ pub fn has_target_fence_open(text: &str) -> bool {
     })
 }
 
-pub async fn build_session_genui_blocks_in(text: &str, root: Option<PathBuf>) -> Vec<Value> {
+pub async fn build_session_genui_blocks_in(
+    text: &str,
+    root: Option<PathBuf>,
+    conversation: ConversationScope,
+) -> Vec<Value> {
     if !has_target_fence_open(text) {
         return Vec::new();
     }
     let text = text.to_string();
     let fallback_text = text.clone();
     let joined = tokio::task::spawn_blocking(move || {
-        build_session_genui_blocks(&text, &mut FileLineGrounder::new(root.as_deref()))
+        let mut grounder = FileLineGrounder::new(root.as_deref())
+            .with_conversation(ConversationRefVerifier::new(conversation));
+        build_session_genui_blocks(&text, &mut grounder)
     })
     .await;
     joined.unwrap_or_else(|_| {
@@ -894,5 +901,97 @@ mod tests {
         assert!(!has_target_fence_open("mention ```a2ui``` inline"));
         assert!(!has_target_fence_open("```a2ui json\n{}\n```"));
         assert!(!has_target_fence_open("no fences"));
+    }
+
+    fn conversation_session_db() -> (std::sync::Arc<af_desk_db::DeskDb>, String, String) {
+        use af_desk_db::write_sessions::TurnOrigin;
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("db"),
+        );
+        let sid = db
+            .create_session(&json!({"provider": "codex", "cwd": "/tmp"}))
+            .expect("session")
+            .0
+            .id;
+        let appended = db
+            .append_session_turn_message(
+                &sid,
+                "messages",
+                &json!({ "text": "이번 분기 예산은 월 5만원을 넘으면 안 돼요" }),
+                TurnOrigin::Owner,
+            )
+            .expect("append");
+        let item_id = appended["itemId"].as_str().expect("item id").to_string();
+        (db, sid, item_id)
+    }
+
+    fn quote_fence(quote: &str, title: &str) -> String {
+        format!(
+            "```a2ui\n{}\n```",
+            json!({
+                "kind": "choice_list",
+                "title": "t",
+                "content": { "options": [
+                    {
+                        "id": "a",
+                        "title": title,
+                        "pros": [{ "text": "제약을 지킨다", "evidence": [
+                            { "kind": "conversation_ref", "quote": quote }
+                        ] }]
+                    },
+                    { "id": "b", "title": "B" }
+                ] }
+            })
+        )
+    }
+
+    #[tokio::test]
+    async fn t_ref_writeback_session_fills_message_id_when_nothing_was_dropped() {
+        let (db, sid, item_id) = conversation_session_db();
+        let blocks = build_session_genui_blocks_in(
+            &quote_fence("월 5만원을 넘으면 안 돼요", "A"),
+            None,
+            ConversationScope::session(db, &sid),
+        )
+        .await;
+        let ev = &blocks[0]["block"]["content"]["options"][0]["pros"][0]["evidence"][0];
+        assert_eq!(ev["messageId"], item_id.as_str());
+        assert_eq!(ev["quote"], "월 5만원을 넘으면 안 돼요");
+        assert!(blocks[0]["block"]["content"].get("unverified").is_none());
+    }
+
+    #[tokio::test]
+    async fn t_ref_session_forged_quote_is_host_moved_with_quote_not_found() {
+        let (db, sid, _) = conversation_session_db();
+        let blocks = build_session_genui_blocks_in(
+            &quote_fence("월 50만원까지 써도 돼요 라고 했습니다", "A"),
+            None,
+            ConversationScope::session(db, &sid),
+        )
+        .await;
+        let content = &blocks[0]["block"]["content"];
+        assert!(content["options"][0].get("pros").is_none());
+        assert_eq!(content["unverified"][0]["code"], "quote_not_found");
+        assert_eq!(content["unverified"][0]["origin"], "host");
+    }
+
+    #[tokio::test]
+    async fn t_ref_order_secret_quote_is_invalid_evidence_and_title_secret_is_masked() {
+        let (db, sid, _) = conversation_session_db();
+        let blocks = build_session_genui_blocks_in(
+            &quote_fence(
+                "Bearer test_only_credential",
+                "Bearer test_only_credential 옵션",
+            ),
+            None,
+            ConversationScope::session(db, &sid),
+        )
+        .await;
+        let content = &blocks[0]["block"]["content"];
+        assert_eq!(content["unverified"][0]["code"], "invalid_evidence");
+        let stored = serde_json::to_string(&blocks).expect("json");
+        assert!(!stored.contains("test_only_credential"), "{stored}");
+        assert!(stored.contains("REDACTED"), "{stored}");
     }
 }

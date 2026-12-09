@@ -2530,6 +2530,173 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn mcp_propose_next_actions_grounds_file_line_evidence_against_the_room_workspace() {
+        struct TempBase(std::path::PathBuf);
+        impl Drop for TempBase {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+                let mut sibling = self.0.join("data").into_os_string();
+                sibling.push("-workspaces");
+                let _ = std::fs::remove_dir_all(std::path::PathBuf::from(sibling));
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let base = TempBase(
+            std::env::temp_dir().join(format!("af-r02-mcp-{}-{nanos}", std::process::id())),
+        );
+        let data_dir = base.0.join("data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let room_id = "room-r02-mcp";
+        let workspace =
+            crate::workspace_isolation::planned_room_workspace_dir(&data_dir, Some(room_id));
+        std::fs::create_dir_all(workspace.join("src")).expect("workspace");
+        std::fs::write(
+            workspace.join("src/target.rs"),
+            "pub fn a() {}\npub fn b() {}\n",
+        )
+        .expect("target");
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("db"),
+        );
+        let spec = RoutingToolset::Room(RoomRouteSpec {
+            enable_room_route: true,
+            handoff_targets: vec!["bot-b".to_string()],
+            allow_complete: true,
+            allow_summary: true,
+            allow_readonly_lookup: false,
+            allow_action_proposal: true,
+            grounding: Some(crate::decision_grounding::RoomGroundingScope::new(
+                db,
+                data_dir.clone(),
+                room_id.to_string(),
+            )),
+        });
+        let server = RoutingMcpServer::start(spec).await.expect("start");
+        server.decision_gate().open();
+
+        let reply = call_named(
+            &server,
+            PROPOSE_NEXT_ACTIONS_TOOL,
+            &json!({
+                "reason": "R2 room MCP grounding",
+                "options": [{
+                    "optionId": "opt-1",
+                    "actionKind": "dismiss",
+                    "label": "Hold",
+                    "pros": [{
+                        "text": "Real line",
+                        "evidence": [{ "kind": "file_line", "path": "src/target.rs", "line": 2 }]
+                    }],
+                    "cons": [{
+                        "text": "Ghost file",
+                        "evidence": [{ "kind": "file_line", "path": "src/missing.rs", "line": 1 }]
+                    }]
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+
+        match server.close_and_take().expect("recorded") {
+            RoutingCall::Room(route) => {
+                let proposal = route.action_proposal.expect("proposal");
+                assert_eq!(proposal.options[0].pros.len(), 1);
+                assert!(proposal.options[0].cons.is_empty());
+                let ev = proposal.evidence.expect("unverified evidence");
+                assert_eq!(ev.unverified.len(), 1);
+                assert_eq!(ev.unverified[0].origin, "host");
+                assert_eq!(ev.unverified[0].code.as_deref(), Some("file_not_found"));
+            }
+            other => panic!("unexpected call: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn r3_12_mcp_proposal_chains_through_the_room_pipeline_with_conversation_grounding() {
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("db"),
+        );
+        let room_id = "room-r3-12";
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": room_id,
+            "name": room_id,
+            "mode": "coordinator",
+            "memberBotIds": ["bot-a"],
+            "starterPrompt": "go"
+        }))
+        .expect("room");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO p4_room_messages
+                    (msg_id, room_id, chain_id, origin_class, author_ref, taint, body_ref, body_text, body_sha256, envelope_xml, created_at, seq_order)
+                 VALUES ('owner-msg-1', ?1, NULL, 'owner', 'a', 0, 'ref', '모바일 먼저 출시합니다', 'sha', NULL, 1, 1)",
+                af_desk_db::rusqlite::params![room_id],
+            )?;
+            Ok(())
+        })
+        .expect("owner message");
+        let data_dir = std::env::temp_dir().join(format!("af-r3-12-{}", std::process::id()));
+        let scope = crate::decision_grounding::RoomGroundingScope::new(
+            std::sync::Arc::clone(&db),
+            data_dir,
+            room_id.to_string(),
+        );
+        let server = RoutingMcpServer::start(RoutingToolset::Room(RoomRouteSpec {
+            enable_room_route: true,
+            handoff_targets: vec!["bot-b".to_string()],
+            allow_complete: true,
+            allow_summary: true,
+            allow_readonly_lookup: false,
+            allow_action_proposal: true,
+            grounding: Some(scope.clone()),
+        }))
+        .await
+        .expect("start");
+        server.decision_gate().open();
+        let reply = call_named(
+            &server,
+            PROPOSE_NEXT_ACTIONS_TOOL,
+            &json!({
+                "reason": "R3-12 room MCP conversation grounding",
+                "options": [{
+                    "optionId": "opt-1",
+                    "actionKind": "dismiss",
+                    "label": "Hold",
+                    "pros": [{
+                        "text": "Owner said mobile first",
+                        "evidence": [{ "kind": "conversation_ref", "quote": "모바일 먼저 출시" }]
+                    }],
+                    "cons": [{
+                        "text": "Forged owner statement",
+                        "evidence": [{ "kind": "conversation_ref", "quote": "웹은 다음 분기에 출시합니다" }]
+                    }]
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let call = server.close_and_take().expect("recorded");
+        let (_, insert) =
+            crate::room_runner::parse_and_ground_room_response(&scope, "agy", "", Some(call)).await;
+        let insert = insert.expect("proposal insert");
+        let options: Value = serde_json::from_str(&insert.options_json).expect("options json");
+        let filled = &options[0]["pros"][0]["evidence"][0];
+        assert_eq!(filled["messageId"], "owner-msg-1");
+        assert_eq!(filled["quote"], "모바일 먼저 출시");
+        assert!(options[0].get("cons").is_none_or(|c| c == &json!([])));
+        let evidence: Value =
+            serde_json::from_str(insert.evidence_json.as_deref().expect("evidence json"))
+                .expect("evidence json");
+        assert_eq!(evidence["unverified"][0]["code"], "quote_not_found");
+        assert_eq!(evidence["unverified"][0]["origin"], "host");
+    }
+
     #[test]
     fn s24_propose_next_actions_schema_is_flat_and_closed() {
         fn walk_schema(node: &Value, path: &str) {

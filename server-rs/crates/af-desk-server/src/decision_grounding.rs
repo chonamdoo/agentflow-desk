@@ -5,6 +5,8 @@ use std::sync::Arc;
 use af_desk_db::DeskDb;
 use serde_json::{Map, Value};
 
+use crate::conversation_grounding::{ConversationRefVerifier, ConversationScope, RefVerdict};
+
 use crate::agy_routing::ActionProposalSpec;
 use crate::decision_evidence::{
     CardEvidence, EvidenceClaim, EvidenceItem, GENUI_CONTAINER_PATHS, MAX_EVIDENCE_JSON_BYTES,
@@ -29,6 +31,7 @@ pub struct GroundingSummary {
     pub moved: usize,
     pub recommendation_removed: bool,
     pub grounding_skipped: usize,
+    pub filled: usize,
 }
 
 impl GroundingSummary {
@@ -36,6 +39,7 @@ impl GroundingSummary {
         self.dropped_evidence += other.dropped_evidence;
         self.moved += other.moved;
         self.recommendation_removed |= other.recommendation_removed;
+        self.filled += other.filled;
         self.grounding_skipped += other.grounding_skipped;
     }
 
@@ -52,6 +56,7 @@ type LineCount = Result<usize, &'static str>;
 pub struct FileLineGrounder {
     root: Option<PathBuf>,
     lines: HashMap<String, LineCount>,
+    conversation: ConversationRefVerifier,
 }
 
 impl FileLineGrounder {
@@ -59,14 +64,33 @@ impl FileLineGrounder {
         Self {
             root: root.and_then(|r| std::fs::canonicalize(r).ok()),
             lines: HashMap::new(),
+            conversation: ConversationRefVerifier::unscoped(),
         }
+    }
+
+    pub fn with_conversation(mut self, conversation: ConversationRefVerifier) -> Self {
+        self.conversation = conversation;
+        self
     }
 
     fn check(
         &mut self,
-        item: &EvidenceItem,
+        item: &mut EvidenceItem,
         summary: &mut GroundingSummary,
     ) -> Option<&'static str> {
+        if item.kind == "conversation_ref" {
+            let quote = item.quote.as_deref().unwrap_or_default();
+            return match self.conversation.verify(item.message_id.as_deref(), quote) {
+                RefVerdict::Rejected(code) => Some(code),
+                RefVerdict::Verified { message_id } => {
+                    if item.message_id.as_deref() != Some(message_id.as_str()) {
+                        item.message_id = Some(message_id);
+                        summary.filled += 1;
+                    }
+                    None
+                }
+            };
+        }
         if item.kind != "file_line" {
             return None;
         }
@@ -119,14 +143,16 @@ impl FileLineGrounder {
     ) {
         for mut claim in std::mem::take(claims) {
             let mut last_code = None;
-            claim.evidence.retain(|ev| match self.check(ev, summary) {
-                Some(code) => {
-                    last_code = Some(code);
-                    summary.dropped_evidence += 1;
-                    false
-                }
-                None => true,
-            });
+            claim
+                .evidence
+                .retain_mut(|ev| match self.check(ev, summary) {
+                    Some(code) => {
+                        last_code = Some(code);
+                        summary.dropped_evidence += 1;
+                        false
+                    }
+                    None => true,
+                });
             match last_code {
                 Some(code) if claim.evidence.is_empty() => {
                     moved.push(UnverifiedItem {
@@ -171,7 +197,7 @@ impl FileLineGrounder {
         if let Some(rec) = evidence.recommendation.as_mut() {
             let before = rec.evidence.len();
             rec.evidence
-                .retain(|ev| self.check(ev, &mut summary).is_none());
+                .retain_mut(|ev| self.check(ev, &mut summary).is_none());
             let dropped = before - rec.evidence.len();
             summary.dropped_evidence += dropped;
             if dropped > 0 && rec.evidence.is_empty() {
@@ -295,7 +321,7 @@ impl FileLineGrounder {
         } else {
             container.remove("groundingSkipped");
         }
-        if summary.dropped_evidence == 0 {
+        if summary.dropped_evidence == 0 && summary.filled == 0 {
             return summary;
         }
         if let Some(key) = options_key
@@ -373,6 +399,7 @@ fn write_claims(map: &mut Map<String, Value>, claims: &OptionClaims) {
 
 pub async fn ground_in_blocking<T, F>(
     root: Option<PathBuf>,
+    conversation: Option<ConversationScope>,
     value: &mut T,
     apply: F,
 ) -> GroundingSummary
@@ -382,7 +409,11 @@ where
 {
     let mut owned = value.clone();
     let joined = tokio::task::spawn_blocking(move || {
-        let summary = apply(&mut FileLineGrounder::new(root.as_deref()), &mut owned);
+        let mut grounder = FileLineGrounder::new(root.as_deref());
+        if let Some(scope) = conversation {
+            grounder = grounder.with_conversation(ConversationRefVerifier::new(scope));
+        }
+        let summary = apply(&mut grounder, &mut owned);
         (owned, summary)
     })
     .await;
@@ -395,8 +426,18 @@ where
     }
 }
 
-pub async fn ground_genui_block_in(root: Option<PathBuf>, block: &mut Value) -> GroundingSummary {
-    ground_in_blocking(root, block, FileLineGrounder::ground_genui_block).await
+pub async fn ground_genui_block_in(
+    root: Option<PathBuf>,
+    conversation: Option<ConversationScope>,
+    block: &mut Value,
+) -> GroundingSummary {
+    ground_in_blocking(
+        root,
+        conversation,
+        block,
+        FileLineGrounder::ground_genui_block,
+    )
+    .await
 }
 
 pub(crate) fn proposal_project_id(spec: &ActionProposalSpec) -> Option<String> {
@@ -472,7 +513,11 @@ impl RoomGroundingScope {
         let mut owned = spec.clone();
         let joined = tokio::task::spawn_blocking(move || {
             let root = scope.resolve_root(project_id.as_deref());
-            let summary = FileLineGrounder::new(Some(&root)).ground_action_proposal(&mut owned);
+            let mut grounder =
+                FileLineGrounder::new(Some(&root)).with_conversation(ConversationRefVerifier::new(
+                    ConversationScope::room(Arc::clone(&scope.db), &scope.room_id),
+                ));
+            let summary = grounder.ground_action_proposal(&mut owned);
             (owned, summary)
         })
         .await;
@@ -792,13 +837,13 @@ mod tests {
         let mut grounder = FileLineGrounder::new(Some(&root.0));
         let mut summary = GroundingSummary::default();
         for path in ["src/a.rs", "./src/a.rs", "src/./a.rs", "src//a.rs"] {
-            let item = EvidenceItem {
+            let mut item = EvidenceItem {
                 kind: "file_line".to_string(),
                 path: Some(path.to_string()),
                 line: Some(2),
                 ..EvidenceItem::default()
             };
-            assert_eq!(grounder.check(&item, &mut summary), None, "{path}");
+            assert_eq!(grounder.check(&mut item, &mut summary), None, "{path}");
         }
         assert_eq!(grounder.lines.len(), 1);
     }

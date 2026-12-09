@@ -19,6 +19,7 @@ pub mod codex_code_mode;
 pub mod comment_policy;
 pub mod computer_use;
 pub mod config;
+pub mod conversation_grounding;
 pub mod decision_evidence;
 pub mod decision_grounding;
 pub mod decision_grounding_scalars;

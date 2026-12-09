@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 use af_desk_db::models::RateLimitWindowRecord;
+use af_redact::is_bidi_or_invisible_control;
 use serde_json::{Value, json};
 
 use crate::agy_routing::{
@@ -316,6 +317,10 @@ pub fn format_evidence_ref(item: &EvidenceItem) -> Option<String> {
             let u = item.url.as_deref()?.trim();
             (!u.is_empty()).then(|| format!("link:{u}"))
         }
+        "conversation_ref" => {
+            let id = item.message_id.as_deref()?.trim();
+            (!id.is_empty()).then(|| format!("{CONV_VERIFIED_PREFIX}{id}"))
+        }
         _ => None,
     }
 }
@@ -453,6 +458,28 @@ pub fn run_evidence_check(
     TriangulationEvidenceCheck { verified, failed }
 }
 
+const CONV_REF_PREFIX: &str = "conv:";
+const CONV_VERIFIED_PREFIX: &str = "conv:verified:";
+
+fn without_unverified_conv_refs(raw_refs: &[String], proposer_conv: &[&str]) -> Vec<String> {
+    raw_refs
+        .iter()
+        .filter_map(|raw| {
+            let visible: String = raw
+                .chars()
+                .filter(|&ch| !is_bidi_or_invisible_control(ch) && !ch.is_control())
+                .collect();
+            let visible = visible.trim();
+            if !visible.starts_with(CONV_REF_PREFIX) {
+                return Some(raw.clone());
+            }
+            proposer_conv
+                .contains(&visible)
+                .then(|| visible.to_string())
+        })
+        .collect()
+}
+
 fn sanitize_vote_refs(raw_refs: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     raw_refs
@@ -521,7 +548,16 @@ pub async fn run_triangulation(
             let reason = bounded_trimmed_text(&clean, MAX_RECOMMENDATION_REASON_CHARS);
             if sanitized.allowed_option_ids.iter().any(|id| id == opt_id) && !reason.is_empty() {
                 let agrees = opt_id == proposer_vote.option_id;
-                let refs = sanitize_vote_refs(&raw.evidence_refs);
+                let proposer_conv: Vec<&str> = proposer_vote
+                    .evidence_refs
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|r| r.starts_with(CONV_VERIFIED_PREFIX))
+                    .collect();
+                let refs = sanitize_vote_refs(&without_unverified_conv_refs(
+                    &raw.evidence_refs,
+                    &proposer_conv,
+                ));
                 extra_refs = refs.clone();
                 votes.push(TriangulationVote {
                     source: source.clone(),
@@ -1070,5 +1106,69 @@ mod tests {
                 "independence `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn conversation_ref_becomes_verified_id_ref_without_quote_text() {
+        let with_id = EvidenceItem {
+            kind: "conversation_ref".into(),
+            quote: Some("무중단으로 해 주세요".into()),
+            message_id: Some(" u2 ".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_evidence_ref(&with_id).as_deref(),
+            Some("conv:verified:u2")
+        );
+        let without_id = EvidenceItem {
+            message_id: None,
+            ..with_id
+        };
+        assert_eq!(format_evidence_ref(&without_id), None);
+    }
+
+    #[tokio::test]
+    async fn second_vote_conv_refs_are_limited_to_the_proposer_verified_set() {
+        let u = subs(&[("a1", "claude", 1), ("a2", "codex", 2)]);
+        let mut card = sample_card(true);
+        card.evidence
+            .recommendation
+            .as_mut()
+            .expect("rec")
+            .evidence
+            .push(EvidenceItem {
+                kind: "conversation_ref".into(),
+                quote: Some("무중단으로 해 주세요".into()),
+                message_id: Some("u2".into()),
+                ..Default::default()
+            });
+        let w = [win("codex", Some(30.0), false)];
+        let p = plan(&u, HI, &w, (true, false, false));
+        let runner = Fake::ok(
+            "opt-1",
+            "Matches",
+            &[
+                "conv:verified:u2",
+                "conv:verified:forged",
+                "\u{200b}conv:verified:u2",
+                "co\u{200b}nv:purged",
+                " conv:anything",
+                "file:src/ok.rs:2",
+            ],
+        );
+        let tri = run_triangulation(&card, &p, &runner).await.expect("tri");
+        let proposer = &tri.votes[0];
+        assert!(
+            proposer
+                .evidence_refs
+                .contains(&"conv:verified:u2".to_string())
+        );
+        assert_eq!(
+            tri.votes[1].evidence_refs,
+            vec![
+                "conv:verified:u2".to_string(),
+                "file:src/ok.rs:2".to_string()
+            ]
+        );
     }
 }

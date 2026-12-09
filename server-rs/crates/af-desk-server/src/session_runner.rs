@@ -5465,7 +5465,12 @@ async fn build_session_turn_genui_blocks(
         .await
         .ok()
         .map(PathBuf::from);
-    crate::session_genui::build_session_genui_blocks_in(text, root).await
+    crate::session_genui::build_session_genui_blocks_in(
+        text,
+        root,
+        crate::conversation_grounding::ConversationScope::session(Arc::clone(db), &session.id),
+    )
+    .await
 }
 
 async fn complete_turn_and_notify(

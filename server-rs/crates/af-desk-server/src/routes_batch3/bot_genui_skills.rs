@@ -145,7 +145,13 @@ pub async fn handle_bot_genui_route(
                 &mut body,
                 &crate::agy_routing::redact_clean_text,
             );
-            crate::decision_grounding::ground_genui_block_in(root, &mut body).await;
+            let conversation = crate::conversation_grounding::ConversationScope::bot(
+                Arc::clone(ctx.db),
+                &bot_id,
+                body.get("conversationId").and_then(Value::as_str),
+            );
+            crate::decision_grounding::ground_genui_block_in(root, Some(conversation), &mut body)
+                .await;
             let bid = bot_id.clone();
             return Some(
                 match run_db(ctx.db, move |db| db.create_bot_genui_block(&bid, &body)).await {
