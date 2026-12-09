@@ -81,7 +81,7 @@ public enum GenUiActivityMapper {
         let rawOptions: [GenUiOption] = if allowOptions, let container {
             optionObjects(in: container).compactMap { o -> GenUiOption? in
                 guard let rawId = string(o["id"]) else { return nil }
-                let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+                let id = UnicodeWhiteSpace.trimmed(rawId)
                 guard !id.isEmpty else { return nil }
                 let name = ["title", "label"]
                     .lazy.compactMap { string(o[$0]).map { DecisionEvidenceValidator.cleanText($0, preserveNewlines: false) } }
@@ -176,7 +176,7 @@ public enum GenUiActivityMapper {
             var queuesByOptionId: [String: [DecisionOptionClaims]] = [:]
             for o in optionObjects(in: container) {
                 if let rawId = string(o["id"]) {
-                    let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let id = UnicodeWhiteSpace.trimmed(rawId)
                     if !id.isEmpty {
                         queuesByOptionId[id, default: []].append(DecisionEvidenceJsonParser.parseOptionClaims(from: o))
                     }

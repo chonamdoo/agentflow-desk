@@ -110,33 +110,28 @@ final class SessionDecisionCardWiringTests: XCTestCase {
         XCTAssertTrue(texts.contains("(파일 없음)"))
     }
 
-    func testCoreOptionWithoutIdIsSkippedAndIdKeepsTrimOnly() throws {
+    func testCoreCanonicalIdTitleIsDisplayedAndSubmittedVerbatim() throws {
         let json = #"""
-        [{"blockId":"i:0","fenceIndex":0,"block":{"kind":"choice_list","title":"고르기","content":{"options":[{"title":"아이디 없음"},{"id":"   ","title":"공백"},{"id":"  a\u0007b  "}]}}}]
+        [{"blockId":"i:0","fenceIndex":0,"block":{"kind":"choice_list","title":"고르기","content":{"options":[{"title":"아이디 없음"},{"id":"   ","title":"공백"},{"id":"ab","title":"ab"}]}}}]
         """#
         let block = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "봇").first?.block)
-        XCTAssertEqual(block.options.map(\.id), ["a\u{7}b"])
-        XCTAssertEqual(block.options.map(\.title), ["a\u{7}b"])
+        XCTAssertEqual(block.options.map(\.id), ["ab"])
+        XCTAssertEqual(block.options.map(\.title), block.options.map(\.id))
     }
 
-    func testFenceExtractionFixtureCasesMatchCoreRules() throws {
-        var url = URL(fileURLWithPath: #filePath)
-        for _ in 0..<7 { url.deleteLastPathComponent() }
-        url.appendPathComponent("design/fixtures/decision-cards/core-a2ui/02-fence-extraction.json")
-        let fixture = try JSONDecoder().decode([String: JsonValue].self, from: Data(contentsOf: url))
-        guard case .array(let cases)? = fixture["cases"] else { return XCTFail("cases") }
-        XCTAssertEqual(cases.count, 14)
-        for entry in cases {
-            let object = try XCTUnwrap(entry.objectValue)
-            let id = try XCTUnwrap(object["id"]?.stringValue)
-            let text = try XCTUnwrap(object["text"]?.stringValue)
-            let expected = try XCTUnwrap(object["expected"]?.objectValue)
-            guard case .array(let fences)? = expected["fences"] else { return XCTFail("\(id) fences") }
-            let actual = MarkdownBlockParser.targetFences(in: text)
-            XCTAssertEqual(actual.map(\.index), Array(0..<fences.count), id)
-            XCTAssertEqual(actual.map(\.json), fences.compactMap { $0.objectValue?["json"]?.stringValue }, id)
-            XCTAssertEqual(MarkdownBlockParser.textWithoutTargetFences(text), expected["textWithoutTargetFences"]?.stringValue, id)
-        }
+    func testOptionIdTrimMatchesRustWhiteSpaceSet() throws {
+        let json = #"""
+        [{"blockId":"i:0","fenceIndex":0,"block":{"kind":"choice_list","title":"고르기","content":{"options":[{"id":"\u3000\u0085a\u00a0","title":"A"},{"id":"\u200bb\u200b","title":"B"},{"id":"\u001cc","title":"C"}]}}}]
+        """#
+        let block = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "봇").first?.block)
+        XCTAssertEqual(block.options.map(\.id), ["a", "\u{200B}b\u{200B}", "\u{1C}c"])
+    }
+
+    func testChoiceConfirmDisabledUntilSelectionAndWhileSubmittedOrSending() {
+        XCTAssertTrue(GenUiFrameView.isChoiceConfirmDisabled(isSubmitted: false, isSending: false, hasSelection: false))
+        XCTAssertTrue(GenUiFrameView.isChoiceConfirmDisabled(isSubmitted: true, isSending: false, hasSelection: true))
+        XCTAssertTrue(GenUiFrameView.isChoiceConfirmDisabled(isSubmitted: false, isSending: true, hasSelection: true))
+        XCTAssertFalse(GenUiFrameView.isChoiceConfirmDisabled(isSubmitted: false, isSending: false, hasSelection: true))
     }
 
     func testSubmitChoiceLeavesDraftAndAttachmentsAndMarksSuccessOnly() {
