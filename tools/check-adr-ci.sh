@@ -134,6 +134,7 @@ SERVER_LIB_TEST_FILTERS=(
   "decision_grounding"
   "session_genui"
   "file_line_check"
+  "owner_input"
 )
 
 G1_SERVER_PKGS=(

@@ -256,7 +256,7 @@
 이 표가 호출자 전체다. 구현은 필수 인자라 목록에서 빠진 호출자가 있으면 컴파일이 실패한다. 시험 코드(`af-desk-db/tests`·`af-desk-server/src` 인라인 시험·`af-desk-server/tests`, 약 100곳)는 `Host`를 넘기도록 기계적으로 고치고, 소유자 표시가 필요한 시험만 `Owner`를 쓴다.
 
 - 한계: 소유자 HTTP 경로를 에이전트나 외부 스크립트가 호출하면 구별되지 않는다. 이 신뢰 경계는 기존 세션 입력과 같고 새로 만들지 않는다 `[판단]`. 행의 `sender`(큐 요청 본문 값)는 출처 증거로 쓰지 않는다.
-- 소유자 항목 읽기는 새 DB 함수가 한다: `items`에서 `session_id` 일치·`kind = 'user_message'`·`json_extract(data, '$.input.origin') = 'owner'`를 `position` 내림차순으로 최대 200건 읽는다. `items_thread_kind`는 `thread_id`가 두 번째 열이라 `kind` 조건만으로는 인덱스 이점이 없다(관측 9). 쿼리 계획과 실제 비용은 `dc4-db`가 `EXPLAIN QUERY PLAN`과 시험으로 확인하고, 필요하면 인덱스를 더하는 대신 `position` 인덱스(`items_thread`)를 쓰는 형태를 비교한다 `[미확인]`.
+- 소유자 항목 읽기는 새 DB 함수가 한다: `items`에서 `session_id` 일치·`kind = 'user_message'`·`json_extract(data, '$.input.origin') = 'owner'`를 `position` 내림차순으로 최대 200건 읽는다. `items_thread_kind`는 `thread_id`가 두 번째 열이라 `kind` 조건만으로는 인덱스 이점이 없다(관측 9). 그래서 `items(session_id, position)` 인덱스(`items_session_position`)를 더했고 `dc4-db`의 `EXPLAIN QUERY PLAN` 시험이 인덱스 사용과 전체 스캔·임시 정렬 없음을 고정한다.
 - 패키지 경계: `TurnOrigin` 시그니처 변경, 위 호출자 전부, 디스패처 전달은 **한 패키지(`dc4-db`)**에 둔다. 그렇지 않으면 `dc4-db`만 병합된 `main`에서 서버가 컴파일되지 않거나, 옛 시그니처를 남기는 shim이 필요해진다(§8 불변식).
 
 ### 4.4 호스트 검증 지점·순서·`code`
@@ -303,7 +303,7 @@
 - **퍼지**: 사용자가 대화(`bot_conversation`)나 룸을 명시 퍼지해도 카드에 최대 200자 원문 인용이 남는다(관측 13: 퍼지는 카드·GenUI 블록을 건드리지 않는다). 저장 정책의 "명시 삭제만 허용" 약속과 어긋나지 않도록 다음 세 단계로 닫는다.
   1. **시작 시 묘비**: 퍼지 행(`history_purge`)을 만드는 두 함수 모두에서 같은 트랜잭션 안에서 묘비 함수를 부른다. 룸은 `enqueue_history_purge("room", room_id)`(`storage_maintenance.rs:484`), 봇 대화는 `enqueue_bot_conversation_purge`(`:525`)다. 후자는 전자를 호출하지 않고 자체 트랜잭션에서 `history_purge`에 쓰므로 두 곳에 각각 훅을 둔다(`enqueue_history_purge`의 `bot_conversation` 종류 분기에도 같은 함수를 부른다). 묘비는 `p4_room_owner_cards`의 해당 `room_id` 행(`options_json`·`evidence_json`)과 `bot_genui_blocks`의 해당 `conversation_id` 행(`block_json`)에서 모든 `conversation_ref` 근거의 `quote`를 바꾼다.
   2. **읽기 제외**: §4.3의 "퍼지 중인 범위 제외"가 시작 직후부터 새 인용 통과를 막는다. 그래서 퍼지 시작 뒤에 저장되는 카드에는 원문 인용이 들어오지 않는다.
-  3. **완료 시 재적용**: `run_history_purge_batch`가 `history_purge`를 `done = 1`로 바꾸는 `room`·`bot_conversation` 두 완료 분기에서 묘비 함수를 한 번 더 부른다. 시작 뒤 저장된 카드가 있더라도 완료 시점에 남은 원문이 없게 하는 안전장치다.
+  3. **완료 시 재적용**: `run_history_purge_batch`가 `history_purge`를 `done = 1`로 바꾸는 `room`·`bot_conversation` 두 완료 분기에서 묘비 함수를 한 번 더 부른다. 시작 뒤 저장된 카드가 있더라도 완료 시점에 남은 원문이 없게 하는 안전장치다. 1:1 봇 GenUI 블록은 저장·갱신 트랜잭션 안에서도(대화에 퍼지 행이나 `archived_at`이 있으면) 같은 묘비를 바로 적용하므로 시작 뒤 저장된 블록에는 원문이 남지 않는다. 룸 카드는 완료 시 재적용이 닫는다.
   - 묘비 형식: `{ "kind": "conversation_ref", "quote": "[삭제된 인용]" }`(`messageId`·`note` 제거 — 묘비 텍스트 자체가 표시라 별도 표시 값을 두지 않는다. 보조 줄이 없어 칩은 `대화 “[삭제된 인용]”` 한 줄이다, 8 스칼라 값이라 입력 규칙의 6자 최소도 만족한다). 저장 규칙은 정리한 `quote`가 비어 있지 않으면 유효하고 정리가 묘비에서 항등이므로(§4.1) 칩은 `대화 “[삭제된 인용]”`으로 보인다. 빈 문자열로 두지 않는다.
   - 같은 묘비 함수가 `triangulation.votes[].evidenceRefs`의 `conv:` 접두사 항목도 `conv:purged`로 바꾼다. 새 카드는 `conv:verified:{messageId}`만 갖지만(§4.4) 이미 저장된 카드와 안전을 위해 남긴다.
   - 세션은 항목과 `genuiBlocks`가 같은 행이라 세션 삭제 때 함께 사라진다.
@@ -384,7 +384,7 @@ S1로 정한다. 마이그레이션 디렉터리명은 기존 관례를 따른�
 | 단점 | 옵션 이름과 같은 문장을 직접 입력해도 선택으로 집계된다 | 네 클라이언트를 `dc3` 뒤에 다시 바꾼다 |
 | 트레이드오프 | 약간의 과집계를 받아들이고 클라이언트 영향을 없앤다 | |
 
-M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상 그 옵션을 고른 것이라 지표 목적에서 오차가 작다 `[판단]`. 소유자 지점에서만 추정하므로 호스트 경로 메시지는 선택으로 세지 않는다. 추가 읽기는 새 항목 바로 앞 항목 1건이다(`items_thread`의 `position` 인덱스, `write_sessions.rs:2264-2268`이 이미 `MAX(position)`을 읽는다). 쿼리 계획과 비용은 `dc4-db`가 시험으로 확인한다 `[미확인]`.
+M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상 그 옵션을 고른 것이라 지표 목적에서 오차가 작다 `[판단]`. 소유자 지점에서만 추정하므로 호스트 경로 메시지는 선택으로 세지 않는다. 추가 읽기는 새 항목 바로 앞 항목 1건이다(`items_session_position` 인덱스, `write_sessions.rs`의 `MAX(position)` 읽기도 같은 인덱스를 쓴다). 읽기 함수는 `dc4-db`의 `session_item_before`이고 쿼리 계획은 시험으로 고정했다.
 
 첫 선택만 센다: 행의 `selected_at`이 이미 있으면 갱신하지 않는다.
 
@@ -410,7 +410,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 
 ### 5.6 영향 범위·계약 변경
 
-- `af-desk-db`: 마이그레이션, 신규 `decision_metrics.rs`(평범한 삽입·갱신·집계 함수), `rooms.rs`(`RoomBotTurnOutcome.created_card_ids`).
+- `af-desk-db`: 마이그레이션(`decision_card_metrics` 테이블과 `items_session_position`·`p4_room_owner_cards_room_idx`·`idx_bot_genui_blocks_conversation` 인덱스), 신규 `decision_metrics.rs`(평범한 삽입·갱신·집계 함수), `conversation_quotes.rs`(말뭉치 읽기와 `session_item_before`), `rooms.rs`(`RoomBotTurnOutcome.created_card_ids`).
 - `af-desk-server`: 정규화·판정 요약 확장(`decision_evidence.rs`·`decision_grounding.rs`), 신규 `decision_metrics.rs`(기록·키·끔 판정·`UNSHIP_TRIGGER`), 생성 기록 호출(세션 `session_runner.rs`, 룸 `room_runner.rs`, 봇 `bot_genui_skills.rs`), 선택 기록 호출(`bots_platform.rs`, `bot_genui_skills.rs`, `sessions_inbox_orch.rs`), 읽기 API 신규 `features/read_api/decision_metrics.rs`와 라우터 등록 `routes_batch1/mod.rs:6`·`:78`(`features/read_api/mod.rs`는 `pub mod` 선언만 가진다). `agy_routing.rs`는 건드리지 않는다.
 - `CONTRACTS.md` §26.8 12항(지표 저장은 Class B, 개수·코드만, 첫 선택만 집계, 가명 키)과 변경 기록. 이 PR에서 고쳤다.
 
@@ -465,7 +465,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 | `T-ref-wiring` | `dc4-core-ref` | 4개 호출 지점의 판정기 호출 제거(변이) | `T-reg-r03`과 통합 시험이 실패 |
 | `T-ref-origin` | `dc4-db` | §4.3.1 표의 12개 호출자별로 항목의 `input.origin`을 단언: 1~5는 `owner`(5는 `WakeProvenance::User`일 때만, 다른 출처는 표시 없음), 6~12는 표시 없음. 픽스처 `session_pm_delivered_message_excluded`는 7(PM `deliver_message`)이 만든 항목이 말뭉치에서 빠짐을 보인다 | 표시가 표와 일치. `TurnOrigin` 인자가 필수라 호출자를 빠뜨리면 컴파일 실패 |
 | `T-ref-purge` | `dc4-db` | 룸·봇 대화 퍼지 시작 뒤 해당 범위 카드·GenUI 블록의 `quote`와 `triangulation.votes[].evidenceRefs`의 `conv:` 항목. `enqueue_history_purge`와 `enqueue_bot_conversation_purge` 양쪽 | 원문 0건, 묘비 `[삭제된 인용]`(`note` 없음)·`conv:purged`, 다른 범위는 불변 |
-| `T-ref-purge-race` | `dc4-db` | 퍼지를 큐에 넣은 뒤(메시지는 아직 남은 상태) 그 범위에 대조 → `quote_not_found`. 1:1 봇 `POST`로 카드가 저장돼도 원문이 들어오지 않음. `run_history_purge_batch` 완료 때 묘비 재적용 | 순서와 무관하게 원문 0건 |
+| `T-ref-purge-race` | `dc4-db` | 퍼지를 큐에 넣은 뒤(메시지는 아직 남은 상태) 그 범위에 대조 → `quote_not_found`. 1:1 봇 `POST`·갱신으로 블록이 저장되면 같은 트랜잭션에서 묘비 처리됨(룸 카드는 완료 시 재적용). `run_history_purge_batch` 완료 때 묘비 재적용 | 순서와 무관하게 원문 0건 |
 | `T-ref-triangulation` | `dc4-core-ref` | `format_evidence_ref`가 `conversation_ref`를 `conv:verified:{messageId}`로만 변환 | 2차 판정 입력에 인용문이 없고 근거가 있음은 보임 |
 | `T-ref-chip-gpui` | `dc4-gpui` | `01`의 `expected.chips`와 `03`(저장 규칙·묘비·접미사 표), 새 안내 문구 | 라벨 `대화`, 주 줄 `“…”`(스칼라 80개 초과는 앞 79개 + `…`), `[삭제된 인용]` 저장본이 칩으로 표시됨, 빈 `quote`는 무효, `(대화에 없음)`·`(근거 형식 오류)` |
 | `T-ref-nonhost-gpui` | `dc4-gpui` | 봇·룸 대화의 직접 파싱 블록에 `conversation_ref`를 넣음 | 근거로 표시되지 않고 `[미확인]`, 안내 문구는 기존 "호스트는 형식만 확인", 호스트 저장 블록은 새 문구 |

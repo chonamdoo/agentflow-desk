@@ -9,7 +9,7 @@ pub const MAX_CONVERSATION_SCAN_BYTES: usize = 1024 * 1024;
 pub const SESSION_OWNER_MESSAGES_SQL: &str = "SELECT id,
             json_extract(data, '$.input.text'),
             length(CAST(json_extract(data, '$.input.text') AS BLOB))
-     FROM items INDEXED BY items_session_position
+     FROM items
      WHERE session_id = ?1
        AND kind = 'user_message'
        AND json_extract(data, '$.input.origin') = 'owner'

@@ -1081,6 +1081,51 @@ fn tombstone_replaces_only_conversation_ref_evidence_items() {
         json!({ "kind": "conversation_ref", "quote": TOMBSTONE })
     );
     assert_eq!(stored[0]["impact"][0]["evidence"][1]["kind"], "link");
+    assert_eq!(
+        stored[0]["optionId"], "conversation-option",
+        "objects outside evidence arrays are kept"
+    );
+}
+
+#[test]
+fn tombstone_keeps_conversation_ref_objects_inside_non_evidence_arrays() {
+    let db = open_db();
+    let chain = seed_room(&db, "room-nonev");
+    let options = json!([{
+        "optionId": "o1",
+        "notes": [{ "kind": "conversation_ref", "quote": SECRET_QUOTE, "label": "not evidence" }],
+        "impact": [{
+            "text": "claim",
+            "evidence": [{ "kind": "conversation_ref", "messageId": "m-1", "quote": SECRET_QUOTE }]
+        }]
+    }]);
+    let card = db
+        .create_p4_room_action_proposal_card(
+            "room-nonev",
+            Some(&chain),
+            Some("bot-a"),
+            &RoomActionProposalInsert {
+                reason: "r".to_string(),
+                prompt: None,
+                options_json: options.to_string(),
+                evidence_json: None,
+                expires_at: None,
+            },
+        )
+        .expect("card");
+    let card_id = card["cardId"].as_str().expect("id").to_string();
+    db.enqueue_history_purge("room", "room-nonev")
+        .expect("purge");
+    let stored: Value =
+        serde_json::from_str(&room_card_raw_options(&db, &card_id)).expect("options json");
+    assert_eq!(
+        stored[0]["notes"][0],
+        json!({ "kind": "conversation_ref", "quote": SECRET_QUOTE, "label": "not evidence" })
+    );
+    assert_eq!(
+        stored[0]["impact"][0]["evidence"][0],
+        json!({ "kind": "conversation_ref", "quote": TOMBSTONE })
+    );
 }
 
 #[test]

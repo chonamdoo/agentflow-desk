@@ -268,12 +268,16 @@ impl DeskDb {
                 if let Some(conv) = conversation_id.as_deref()
                     && crate::storage_maintenance::tombstone_if_bot_conversation_purging(tx, conv)?
                 {
-                    let raw: String = tx.query_row(
-                        "SELECT block_json FROM bot_genui_blocks WHERE bot_id = ?1 AND block_id = ?2",
-                        params![canonical_bot_id, block_id],
-                        |r| r.get(0),
-                    )?;
-                    stored_block = serde_json::from_str(&raw)?;
+                    let raw: Option<String> = tx
+                        .query_row(
+                            "SELECT block_json FROM bot_genui_blocks WHERE bot_id = ?1 AND block_id = ?2",
+                            params![canonical_bot_id, block_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(raw) = raw {
+                        stored_block = serde_json::from_str(&raw)?;
+                    }
                 }
                 Ok(stored_block)
             })
@@ -345,12 +349,16 @@ impl DeskDb {
                             tx, conv,
                         )?
                     {
-                        let raw: String = tx.query_row(
-                            "SELECT block_json FROM bot_genui_blocks WHERE bot_id = ?1 AND block_id = ?2",
-                            params![resolved_bot_id, block_id],
-                            |r| r.get(0),
-                        )?;
-                        block = serde_json::from_str(&raw)?;
+                        let raw: Option<String> = tx
+                            .query_row(
+                                "SELECT block_json FROM bot_genui_blocks WHERE bot_id = ?1 AND block_id = ?2",
+                                params![resolved_bot_id, block_id],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        if let Some(raw) = raw {
+                            block = serde_json::from_str(&raw)?;
+                        }
                     }
                 }
                 Ok(block)
