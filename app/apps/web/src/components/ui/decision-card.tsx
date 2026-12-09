@@ -30,6 +30,8 @@ const FIELD_LABELS: Dict = {
 };
 const CODE_SUFFIXES: Dict = {
   no_evidence: "(근거 없음)",
+  file_not_found: "(파일 없음)",
+  line_out_of_range: "(줄 범위 밖)",
   invalid_evidence: "(근거 형식 오류)",
   option_mismatch: "(추천 대상 옵션 없음)",
   evidence_rejected: "(근거 구조 오류로 전체 제외)",
@@ -842,7 +844,10 @@ export function DecisionEvidenceItemView({ item }: { readonly item: EvidenceItem
   );
 }
 
-function EvidenceList(p: { readonly items: readonly EvidenceItem[]; readonly className?: string }) {
+export function EvidenceList(p: {
+  readonly items: readonly EvidenceItem[];
+  readonly className?: string;
+}) {
   if (!p.items.length) return null;
   const keys = uniqKeys(
     p.items.map((i) => `${i.kind}:${i.path ?? i.command ?? i.metric ?? i.url ?? ""}`),
@@ -854,6 +859,10 @@ function EvidenceList(p: { readonly items: readonly EvidenceItem[]; readonly cla
       ))}
     </div>
   );
+}
+
+export function claimsEvidenceOf(claims: OptionClaims): readonly EvidenceItem[] {
+  return [...claims.impact, ...claims.pros, ...claims.cons].flatMap((claim) => claim.evidence);
 }
 
 export function DecisionOptionClaimsSection(p: {
@@ -1012,8 +1021,9 @@ export function DecisionUnverifiedSection(p: {
   readonly items: readonly UnverifiedItem[];
   readonly overflow: number;
   readonly optionLabelsById: Labels;
+  readonly heading?: string;
 }) {
-  const { items, overflow, optionLabelsById: labels } = p;
+  const { items, overflow, optionLabelsById: labels, heading = "[미확인]" } = p;
   if (!items.length && overflow <= 0) return null;
   const keys = uniqKeys(items.map((i) => `${i.optionId ?? ""}:${i.field ?? ""}:${i.text}`));
   return (
@@ -1021,10 +1031,12 @@ export function DecisionUnverifiedSection(p: {
       data-slot="decision-unverified"
       className="flex flex-col gap-1.5 border-t border-line pt-2"
     >
-      <span className={cn(DASHED_PILL, "text-fg3")}>
-        <span aria-hidden="true">?</span>
-        <span>[미확인]</span>
-      </span>
+      {heading && (
+        <span className={cn(DASHED_PILL, "text-fg3")}>
+          <span aria-hidden="true">?</span>
+          <span>{heading}</span>
+        </span>
+      )}
       {items.length > 0 && (
         <ul className={LIST}>
           {items.map((item, idx) => {

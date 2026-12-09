@@ -103,6 +103,7 @@ export function TimelineRowView({
           item={row.item}
           streaming={row.streaming}
           timestamp={showTimestamps ? row.timestamp : undefined}
+          sessionId={sessionId}
         />
       );
     case "work":

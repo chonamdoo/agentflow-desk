@@ -15,6 +15,7 @@ import { foldDigest } from "@/lib/orchestration";
 import { DigestDisclosure, WakeLine } from "./digest-fold";
 import { Markdown } from "./markdown";
 import { SenderMessage } from "./sender-message";
+import { SessionDecisionSurfaces, stripRenderedA2UiFences } from "./session-decision-surface";
 
 /** A file (or an image shown by name): long names are cut with an ellipsis, full on hover. */
 const VIDEO_CHIP_MEDIA_TYPES = new Set(["video/mp4", "video/quicktime", "video/webm"]);
@@ -256,15 +257,21 @@ export function AssistantMessage({
   item,
   streaming,
   timestamp,
+  sessionId,
 }: {
   item: ItemOf<"assistant_message">;
   streaming: boolean;
   timestamp?: string;
+  sessionId?: string;
 }) {
   const formatted = timestamp ? messageTimestamp(timestamp) : "";
+  const blocks = sessionId ? item.genuiBlocks : undefined;
   return (
     <div className="group relative">
-      <Markdown streaming={streaming}>{item.text}</Markdown>
+      <Markdown streaming={streaming}>{stripRenderedA2UiFences(item.text, blocks)}</Markdown>
+      {sessionId && blocks && blocks.length > 0 && (
+        <SessionDecisionSurfaces sessionId={sessionId} blocks={blocks} />
+      )}
       {!streaming && (item.text || (formatted && timestamp)) && (
         <div className="absolute -bottom-5 left-0 flex items-center gap-2.5 text-3xs text-muted-foreground">
           {formatted && timestamp && (

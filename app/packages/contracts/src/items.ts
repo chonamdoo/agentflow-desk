@@ -34,12 +34,22 @@ export const TurnFileEvidence = z.object({
   truncated: z.boolean(),
 });
 
+/** Core-normalized inline decision block stored beside the assistant text; `a2ui` is set for `choice_list`. */
+export const AssistantGenuiBlock = z.object({
+  blockId: z.string(),
+  fenceIndex: z.int().nonnegative(),
+  block: z.record(z.string(), JsonValue),
+  a2ui: z.record(z.string(), JsonValue).optional(),
+});
+export type AssistantGenuiBlock = z.infer<typeof AssistantGenuiBlock>;
+
 /** Assistant text (markdown). Streamed via `item.delta` `{ type: "text" }`. */
 export const AssistantMessageItem = z.object({
   ...itemBase,
   kind: z.literal("assistant_message"),
   text: z.string(),
   fileEvidence: TurnFileEvidence.optional(),
+  genuiBlocks: z.array(AssistantGenuiBlock).optional(),
 });
 
 /** Model reasoning, when the provider exposes it. */
