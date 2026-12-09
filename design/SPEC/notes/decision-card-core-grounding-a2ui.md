@@ -57,7 +57,7 @@ C2는 요구(생성 시 실재 검증)를 충족할 수 없어 C1로 정한다.
 | 경로 | 지점 | 실행 루트 |
 |---|---|---|
 | G2 세션 인라인 (봇 호출 턴 포함) | `session_runner.rs` 세션 잠금을 잡기 전, assistant 텍스트에서 블록 추출 | `resolve_session_read_workspace_dir`(`session_runner.rs:3322`: worktree 또는 등록 프로젝트 경로) |
-| G1 봇 GenUI | `bot_genui_skills.rs` 정규화 직후, 정식 `bot_id` 확인 뒤 | 봇에 프로젝트가 묶여 있으면 `resolve_bot_project_dir`, 아니면 `planned_bot_workspace_dir` |
+| G1 봇 GenUI | `bot_genui_skills.rs` 정규화 직후, 정식 `bot_id` 확인 뒤 | 블록에 `projectId`가 있으면 그 등록 저장소 루트(교차 확인과 같은 우선순위), 없고 봇에 프로젝트가 묶여 있으면 `resolve_bot_project_dir`, 둘 다 없으면 `planned_bot_workspace_dir` |
 | R·R' 룸 카드 | `room_runner.rs` 제안 저장 직전(MCP·태그 두 경로가 모이는 지점) | 교차 확인 `evidenceCheck`와 같은 루트(`triangulation/runtime.rs:358-366` `registered_repo_root`), 없으면 `planned_room_workspace_dir` |
 
 - 루트는 `CONTRACTS.md` §26 8항 교차 확인과 같은 기준이다. 같은 근거가 두 검사에서 다르게 판정되지 않게 하기 위해서다(R1 리뷰 B1: PM 세션 cwd는 빈 리더 폴더 `session_runner.rs:3235-3243`, 프로젝트 봇은 `resolve_bot_project_dir`에서 실행 `bot_chat_runner.rs:1252-1256`).
@@ -172,7 +172,7 @@ C2는 요구(생성 시 실재 검증)를 충족할 수 없어 C1로 정한다.
 
 | id | 대상 | 기대 |
 |---|---|---|
-| T1 | 코어 `ground_file_line_evidence` | 있는 파일·줄 유지, 없는 파일 `file_not_found`, 줄 초과 `line_out_of_range`, 루트 밖 심볼릭 링크 `file_not_found`, 4 MiB 초과 `file_not_found`, 33번째 파일 `groundingSkipped` |
+| T1 | 코어 `ground_file_line_evidence` | 있는 파일·줄 유지, 없는 파일 `file_not_found`, 줄 초과 `line_out_of_range`, 루트 밖 심볼릭 링크 `file_not_found`, 공용 검사기 상한(`MAX_EVIDENCE_CHECK_FILE_BYTES`, 2 MiB) 초과 `file_not_found`, 33번째 파일 `groundingSkipped` |
 | T2 | 코어 세션 턴 완료 | 가짜 프로바이더가 `a2ui` 펜스를 내면 assistant 항목에 `genuiBlocks[0].block`·`a2ui`가 저장되고 근거 없는 주장이 `unverified`로 이동 |
 | T3 | 코어 봇·룸 경로 | 같은 근거 입력에 세 경로가 같은 `unverified` 결과 |
 | T4 | 공용 픽스처 | `design/fixtures/decision-cards/core-a2ui/*.json`의 기대 `block`·`a2ui`와 코어 출력이 JSON 값으로 같다(키 순서 무시) |
