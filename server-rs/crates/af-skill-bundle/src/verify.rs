@@ -14,7 +14,7 @@ use crate::auto_resolve::{
 use crate::fs_no_follow::read_regular_file_no_follow;
 use crate::registry::reviewed_releases;
 
-/// Check ID for lint and type suppression directives (`comment-authoring-discipline`).
+/// Check ID for lint and type suppression directives (`coding-and-review-principles`, `comment-authoring-discipline`).
 pub const CHECK_NO_LINT_SUPPRESSION: &str = "no_lint_suppression_directives";
 /// Check ID for unsafe Kotlin coroutine scope/blocking patterns (`GlobalScope`, `runBlocking`).
 pub const CHECK_KOTLIN_CONCURRENCY: &str = "kotlin_no_global_scope_or_run_blocking";
@@ -215,10 +215,7 @@ fn unquote_git_path(raw: &str) -> String {
                     b'0'..=b'7' => {
                         let mut val: u16 = 0;
                         let mut digits = 0usize;
-                        while i < bytes.len()
-                            && digits < 3
-                            && (b'0'..=b'7').contains(&bytes[i])
-                        {
+                        while i < bytes.len() && digits < 3 && (b'0'..=b'7').contains(&bytes[i]) {
                             val = (val << 3) | u16::from(bytes[i] - b'0');
                             i += 1;
                             digits += 1;
@@ -594,7 +591,10 @@ fn find_hardcoded_secret_marker(content: &str) -> Option<&'static str> {
         })
 }
 
-fn run_check_no_lint_suppression(lines: &[AddedDiffLine]) -> SkillComplianceCheck {
+fn run_check_no_lint_suppression(
+    skill_slug: &str,
+    lines: &[AddedDiffLine],
+) -> SkillComplianceCheck {
     let mut evidence = Vec::new();
     for line in lines {
         if !is_source_code_path(&line.path) {
@@ -613,7 +613,7 @@ fn run_check_no_lint_suppression(lines: &[AddedDiffLine]) -> SkillComplianceChec
         CheckStatus::Failed
     };
     SkillComplianceCheck {
-        skill_slug: "comment-authoring-discipline".to_string(),
+        skill_slug: skill_slug.to_string(),
         check_id: CHECK_NO_LINT_SUPPRESSION.to_string(),
         status,
         evidence,
@@ -826,7 +826,9 @@ fn run_check_test_evidence(
 
 fn check_id_for_skill(skill_id: &str) -> Option<&'static str> {
     match skill_id {
-        "comment-authoring-discipline" => Some(CHECK_NO_LINT_SUPPRESSION),
+        "coding-and-review-principles" | "comment-authoring-discipline" => {
+            Some(CHECK_NO_LINT_SUPPRESSION)
+        }
         "android-clean-architecture"
         | "android-code-review"
         | "android-guides"
@@ -964,17 +966,15 @@ pub fn verify_diff_text(
         }
 
         let result = match check_id {
-            CHECK_NO_LINT_SUPPRESSION => run_check_no_lint_suppression(&added_lines),
+            CHECK_NO_LINT_SUPPRESSION => run_check_no_lint_suppression(&skill.id, &added_lines),
             CHECK_KOTLIN_CONCURRENCY => run_check_kotlin_concurrency(&skill.id, &added_lines),
             CHECK_TS_NO_EXPLICIT_ANY => run_check_ts_no_explicit_any(&skill.id, &added_lines),
             CHECK_DART_NO_IGNORE => run_check_dart_no_ignore(&skill.id, &added_lines),
             CHECK_PYTHON_NO_BARE_EXCEPT => run_check_python_no_bare_except(&skill.id, &added_lines),
             CHECK_NO_HARDCODED_SECRET => run_check_no_hardcoded_secret(&skill.id, &added_lines),
-            CHECK_TEST_EVIDENCE => run_check_test_evidence(
-                &skill.id,
-                &added_lines,
-                options.require_test_evidence,
-            ),
+            CHECK_TEST_EVIDENCE => {
+                run_check_test_evidence(&skill.id, &added_lines, options.require_test_evidence)
+            }
             _ => continue,
         };
         compliance_checks.push(result);
@@ -1118,19 +1118,16 @@ fn collect_untracked_workspace_diffs(workspace_root: &Path) -> UntrackedDiffColl
 
     let mut synthetic_diff = String::new();
     for rel in source_paths.into_iter().take(MAX_UNTRACKED_FILES) {
-        let bytes = match read_regular_file_no_follow(
-            workspace_root,
-            &rel,
-            MAX_UNTRACKED_FILE_BYTES,
-        ) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                skipped_evidence.push(format!(
-                    "{rel}: untracked source file could not be scanned ({err})"
-                ));
-                continue;
-            }
-        };
+        let bytes =
+            match read_regular_file_no_follow(workspace_root, &rel, MAX_UNTRACKED_FILE_BYTES) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    skipped_evidence.push(format!(
+                        "{rel}: untracked source file could not be scanned ({err})"
+                    ));
+                    continue;
+                }
+            };
         if bytes.contains(&0) {
             skipped_evidence.push(format!(
                 "{rel}: untracked source file contains NUL bytes and could not be scanned"
@@ -1270,7 +1267,10 @@ pub fn verify_workspace_diff(
         options,
     );
     if !untracked_skipped.is_empty() {
-        if options.disabled_checks.contains(CHECK_UNTRACKED_SCAN_COMPLETE) {
+        if options
+            .disabled_checks
+            .contains(CHECK_UNTRACKED_SCAN_COMPLETE)
+        {
             report.compliance_checks.push(SkillComplianceCheck {
                 skill_slug: "workspace-diff".to_string(),
                 check_id: CHECK_UNTRACKED_SCAN_COMPLETE.to_string(),

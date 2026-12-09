@@ -142,7 +142,7 @@ fn detects_and_resolves_kotlin_android_compose_workspace_for_coding_and_review()
         "{coding_ids:?}"
     );
     assert!(
-        coding_ids.contains(&"comment-authoring-discipline"),
+        !coding_ids.contains(&"comment-authoring-discipline"),
         "{coding_ids:?}"
     );
     assert!(
@@ -199,7 +199,7 @@ fn detects_and_resolves_rust_workspace_for_coding_and_review() {
         "{coding_ids:?}"
     );
     assert!(
-        coding_ids.contains(&"comment-authoring-discipline"),
+        !coding_ids.contains(&"comment-authoring-discipline"),
         "{coding_ids:?}"
     );
     assert!(coding_ids.contains(&"codebase-design"), "{coding_ids:?}");
@@ -213,6 +213,10 @@ fn detects_and_resolves_rust_workspace_for_coding_and_review() {
     )
     .expect("resolve rust review");
     let review_ids: Vec<&str> = review.skills.iter().map(|s| s.id.as_str()).collect();
+    assert!(
+        !review_ids.contains(&"comment-authoring-discipline"),
+        "{review_ids:?}"
+    );
     assert!(review_ids.contains(&"code-review"), "{review_ids:?}");
     assert!(
         review_ids.contains(&"solid-architecture-review"),
@@ -1085,9 +1089,35 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
         },
     );
     assert_eq!(verified.exit_code, 0);
-    assert_eq!(verified.verdict, VerifyVerdict::AdvisoryOnly);
+    assert_eq!(verified.verdict, VerifyVerdict::Verified);
+    assert!(verified.compliance_checks.iter().any(|c| {
+        c.skill_slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+            && c.check_id == CHECK_NO_LINT_SUPPRESSION
+            && c.status == CheckStatus::Passed
+    }));
     assert_eq!(verified.loaded_receipt.len(), 1);
     assert_eq!(verified.loaded_receipt[0].pinned_ref, expected_pin);
+
+    let blocked = verify_diff_text(
+        "mandatory-suppression-blocked",
+        &coding_empty,
+        "+++ b/src/lib.rs\n@@ -1,0 +1,2 @@\n+#[allow(dead_code)]\n+pub fn hidden() {}\n",
+        &VerifyOptions {
+            require_loaded_receipt: true,
+            loaded_receipt: vec![LoadedSkillReceiptEntry::from_resolved(
+                &coding_empty.skills[0],
+                "host_pre_turn_injection",
+            )],
+            ..VerifyOptions::default()
+        },
+    );
+    assert_eq!(blocked.exit_code, 1);
+    assert_eq!(blocked.verdict, VerifyVerdict::Blocked);
+    assert!(blocked.compliance_checks.iter().any(|c| {
+        c.skill_slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+            && c.check_id == CHECK_NO_LINT_SUPPRESSION
+            && c.status == CheckStatus::Failed
+    }));
 
     let forged = verify_diff_text(
         "mandatory-forged-receipt-check",
@@ -1513,4 +1543,37 @@ fn resolves_app_qa_control_desk_deep_research_and_oncall_repro_without_unrelated
             );
         }
     }
+}
+
+#[test]
+fn comment_authoring_discipline_is_not_auto_injected_but_remains_keyword_discoverable() {
+    let ws = TempWorkspace::new("comment-authoring-unship");
+    ws.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    ws.write("src/lib.rs", "pub fn demo() {}\n");
+
+    for task_kind in [AutoSkillTaskKind::Coding, AutoSkillTaskKind::CodeReview] {
+        let auto_res = resolve_auto_skills(&ws.root, task_kind, None, DEFAULT_MAX_AUTO_SKILLS)
+            .expect("resolve auto skills without query");
+        let auto_ids: Vec<&str> = auto_res.skills.iter().map(|s| s.id.as_str()).collect();
+        assert!(
+            !auto_ids.contains(&"comment-authoring-discipline"),
+            "{task_kind:?}: {auto_ids:?}"
+        );
+    }
+
+    let queried = resolve_auto_skills(
+        &ws.root,
+        AutoSkillTaskKind::Coding,
+        Some("comment doc lint suppress"),
+        DEFAULT_MAX_AUTO_SKILLS,
+    )
+    .expect("resolve keyword query");
+    let queried_ids: Vec<&str> = queried.skills.iter().map(|s| s.id.as_str()).collect();
+    assert!(
+        queried_ids.contains(&"comment-authoring-discipline"),
+        "{queried_ids:?}"
+    );
 }
