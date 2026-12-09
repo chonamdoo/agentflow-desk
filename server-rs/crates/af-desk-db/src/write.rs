@@ -1677,6 +1677,33 @@ impl DeskDb {
         self.get_automation_run(run_id)
     }
 
+    pub fn is_automation_project_paused(
+        &self,
+        automation_id: &str,
+        project_id: &str,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            let pe: Option<i64> = conn
+                .query_row(
+                    "SELECT enabled FROM automation_projects WHERE project_id = ?1 LIMIT 1",
+                    [project_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if pe == Some(0) {
+                return Ok(true);
+            }
+            let sp: Option<i64> = conn
+                .query_row(
+                    "SELECT paused FROM automation_schedules WHERE automation_id = ?1 AND project_id = ?2 LIMIT 1",
+                    params![automation_id, project_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(sp.unwrap_or(0) != 0)
+        })
+    }
+
     pub fn is_automation_paused(
         &self,
         automation_id: &str,

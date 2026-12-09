@@ -1107,7 +1107,7 @@ pub struct BotChatTurn {
     pub(crate) pinned_skill: Option<(String, String)>,
     direct_cwd: Option<PathBuf>,
     bot: Value,
-    conversation_id: String,
+    pub(crate) conversation_id: String,
     message_id: String,
     user_seq: i64,
     assistant_seq: i64,
@@ -1402,17 +1402,35 @@ async fn check_bots_active(
     targets: &[(String, Value)],
 ) -> Result<(), CliTurnError> {
     let targets = targets.to_vec();
+    let host_mode = runtime.state.current_host_mode();
     run_db(&runtime.db, move |db| {
         let (estop, _, current_estop_epoch) = db.get_estop_state()?;
-        if estop || current_estop_epoch != estop_epoch {
-            return Err(DbError::Forbidden {
-                code: "estop_active",
-                message: "Desk emergency stop interrupted the bot turn".to_string(),
-            });
+        if let Err(reason) =
+            crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
+                host_mode,
+                estop: estop || current_estop_epoch != estop_epoch,
+                scope_paused: false,
+                project_paused: false,
+            })
+        {
+            return Err(crate::policy_shadow::stop_deny_db_error(reason));
         }
         for (bot_id, policy_epoch) in &targets {
             let bot = db.get_bot(bot_id)?;
             if bot["state"] != "active" || &bot["policyEpoch"] != policy_epoch {
+                let paused = bot["state"].as_str() == Some("paused");
+                if paused
+                    && let Err(reason) = crate::policy_shadow::enforce_stop_with_input(
+                        af_protocol::policy::StopInput {
+                            host_mode,
+                            estop: false,
+                            scope_paused: true,
+                            project_paused: false,
+                        },
+                    )
+                {
+                    return Err(crate::policy_shadow::stop_deny_db_error(reason));
+                }
                 return Err(DbError::Conflict {
                     code: "bot_not_active",
                     message: "Bot state or policy changed during the turn".to_string(),
@@ -3198,6 +3216,33 @@ impl BotCliTurn {
                 );
             });
         }
+        {
+            let stop_db = Arc::clone(&self.db);
+            let stop_host_mode = cancel_ctx.runtime.state.current_host_mode();
+            let stop_bot_id = self.bot_id.clone();
+            let stop_res = run_db(&stop_db, move |db| {
+                let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &stop_bot_id);
+                Ok(crate::policy_shadow::enforce_stop_policy(
+                    db,
+                    stop_host_mode,
+                    bot_paused,
+                    false,
+                ))
+            })
+            .await;
+            if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_res) {
+                if let Some(session) = readonly_mcp_session {
+                    session.server.close_and_record_evidence(&evidence_sink);
+                }
+                if let Ok(mut guard) = self.pending_usage.lock() {
+                    *guard = None;
+                }
+                return Err((
+                    CliTurnError::new(stop_err.code("internal_error"), stop_err.message()),
+                    snapshot_evidence(&evidence_sink),
+                ));
+            }
+        }
         let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
         let mut acp_cancel_tx = Some(acp_cancel_tx);
         let pass_outcome = {
@@ -3281,10 +3326,20 @@ impl BotCliTurn {
                     self.persist_pass_usage(target, fallback.as_ref()).await;
                     persisted.store(true, Ordering::Release);
                 }
-                Err((
-                    CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다."),
-                    snapshot_evidence(&evidence_sink),
-                ))
+                let estop_now = run_db(&self.db, |db| {
+                    Ok(crate::policy_shadow::read_estop_fail_closed(db))
+                })
+                .await
+                .unwrap_or(false);
+                let err = if estop_now {
+                    CliTurnError::new(
+                        "estop_active",
+                        "Desk emergency stop interrupted the bot turn",
+                    )
+                } else {
+                    CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다.")
+                };
+                Err((err, snapshot_evidence(&evidence_sink)))
             }
             BotPassOutcome::Stopped(err) => {
                 let fallback = usage_sink.lock().ok().and_then(|g| g.clone());
@@ -7087,27 +7142,22 @@ pub(crate) async fn execute_bot_turn(
     }
 }
 
-type BotConversationCancelMap = std::collections::HashMap<String, Vec<(u64, oneshot::Sender<()>)>>;
-
-static ACTIVE_BOT_CONVERSATION_TURNS: OnceLock<std::sync::Mutex<BotConversationCancelMap>> =
-    OnceLock::new();
 static NEXT_BOT_TURN_CANCEL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn active_bot_conversation_turns() -> &'static std::sync::Mutex<BotConversationCancelMap> {
-    ACTIVE_BOT_CONVERSATION_TURNS
-        .get_or_init(|| std::sync::Mutex::new(BotConversationCancelMap::new()))
-}
-
-struct BotConversationTurnGuard {
+pub(crate) struct BotConversationTurnGuard {
+    state: Arc<Batch3State>,
     conversation_id: String,
     token_id: u64,
 }
 
 impl Drop for BotConversationTurnGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = active_bot_conversation_turns().lock()
-            && let Some(entries) = map.get_mut(&self.conversation_id)
-        {
+        let mut map = self
+            .state
+            .active_bot_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entries) = map.get_mut(&self.conversation_id) {
             entries.retain(|(id, _)| *id != self.token_id);
             if entries.is_empty() {
                 map.remove(&self.conversation_id);
@@ -7116,32 +7166,65 @@ impl Drop for BotConversationTurnGuard {
     }
 }
 
-pub(crate) fn cancel_active_bot_conversation_turns(conversation_id: &str) {
-    let senders = if let Ok(mut map) = active_bot_conversation_turns().lock() {
+pub(crate) fn register_active_bot_turn(
+    state: &Arc<Batch3State>,
+    conversation_id: String,
+) -> (BotConversationTurnGuard, oneshot::Receiver<()>) {
+    let token_id = NEXT_BOT_TURN_CANCEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    {
+        let mut map = state
+            .active_bot_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.entry(conversation_id.clone())
+            .or_default()
+            .push((token_id, cancel_tx));
+    }
+    (
+        BotConversationTurnGuard {
+            state: Arc::clone(state),
+            conversation_id,
+            token_id,
+        },
+        cancel_rx,
+    )
+}
+
+pub(crate) fn cancel_active_bot_conversation_turns(state: &Batch3State, conversation_id: &str) {
+    let senders = {
+        let mut map = state
+            .active_bot_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         map.remove(conversation_id).unwrap_or_default()
-    } else {
-        Vec::new()
     };
     for (_, tx) in senders {
         let _ = tx.send(());
     }
 }
 
+pub(crate) fn cancel_all_active_bot_turns(state: &Batch3State) {
+    let senders: Vec<oneshot::Sender<()>> = {
+        let mut map = state
+            .active_bot_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.drain()
+            .flat_map(|(_, entries)| entries.into_iter().map(|(_, tx)| tx))
+            .collect()
+    };
+    for tx in senders {
+        let _ = tx.send(());
+    }
+}
+
 pub(crate) fn spawn_bot_chat_turn(runtime: BotChatRuntime, turn: BotChatTurn) {
     let semaphore = shared_bot_turn_semaphore();
-    let token_id = NEXT_BOT_TURN_CANCEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (cancel_tx, mut cancel_rx) = oneshot::channel();
-    let conv_id = turn.conversation_id.clone();
-    if let Ok(mut map) = active_bot_conversation_turns().lock() {
-        map.entry(conv_id.clone())
-            .or_default()
-            .push((token_id, cancel_tx));
-    }
+    let (_guard, mut cancel_rx) =
+        register_active_bot_turn(&runtime.state, turn.conversation_id.clone());
     tokio::spawn(async move {
-        let _guard = BotConversationTurnGuard {
-            conversation_id: conv_id,
-            token_id,
-        };
+        let _guard = _guard;
         let _ =
             execute_bot_turn_with_semaphore(&runtime, &turn, Some(&mut cancel_rx), semaphore, None)
                 .await;

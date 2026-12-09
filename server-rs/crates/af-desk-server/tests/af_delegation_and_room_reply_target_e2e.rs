@@ -2475,14 +2475,14 @@ async fn submit_while_host_id_resolves(rig: &SubmitRig, interfere: impl FnOnce()
         fs::write(&release, "").expect("release host");
     };
     let (outcome, ()) = tokio::join!(submit, interference);
-    assert_eq!(rejection_code(outcome), "estop");
+    assert_eq!(rejection_code(outcome), "estop_active");
     assert!(
         read_lines(&rig.start_log).is_empty(),
         "af start must not run after the estop changed while the host id was resolving"
     );
     let failed = rig.only_delegation();
     assert_eq!(failed.status, "FAILED");
-    assert_eq!(reason_code(&failed), "estop");
+    assert_eq!(reason_code(&failed), "estop_active");
 }
 
 #[tokio::test]
@@ -2513,7 +2513,7 @@ async fn resubmit_is_blocked_when_estop_was_raised_and_cleared_after_persist() {
     let _ = stop.send(true);
 
     assert_eq!(failed.status, "FAILED", "{failed:?}");
-    assert_eq!(reason_code(&failed), "estop");
+    assert_eq!(reason_code(&failed), "estop_active");
     assert!(
         read_lines(&rig.start_log).is_empty(),
         "af start must not be called after an estop epoch change"
@@ -3359,7 +3359,7 @@ async fn boot_resume_defers_terminal_decisions_while_estop_is_on() {
     let blocked = rig
         .wait_status(&resubmittable.delegation_id, "FAILED")
         .await;
-    assert_eq!(reason_code(&blocked), "estop");
+    assert_eq!(reason_code(&blocked), "estop_active");
     rig.wait_status(&orphaned_run.delegation_id, "FAILED").await;
     rig.wait_status(&legacy_pending.delegation_id, "FAILED")
         .await;
@@ -3874,7 +3874,7 @@ async fn card_commit_evaluates_the_delegation_policy_of_the_target_bot() {
         .commit("room-http", &denied_card, Some("bot-allow"))
         .await;
     assert_eq!(st, StatusCode::CONFLICT, "{paused}");
-    assert_eq!(paused["error"]["code"], "bot_not_active");
+    assert_eq!(paused["error"]["code"], "scope_paused");
     assert_eq!(read_lines(&rig.start_log).len(), 1);
 
     let (st, retried) = rig.commit("room-http", &denied_card, Some("bot-ask")).await;

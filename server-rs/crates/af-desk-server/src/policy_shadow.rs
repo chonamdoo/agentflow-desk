@@ -1,9 +1,11 @@
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
+use af_desk_db::write_sessions::TurnOrigin;
 use af_desk_db::{
-    DeskDb, read_account_failover_settings, read_disabled_providers, read_settings_json,
+    DbError, DeskDb, read_account_failover_settings, read_disabled_providers, read_settings_json,
 };
 use af_protocol::host_mode::HostMode;
 use af_protocol::policy::{
@@ -12,6 +14,10 @@ use af_protocol::policy::{
     PolicyModelTarget, ProtectedPathInput, StopInput, effective_policy, has_protected_write_target,
     normalize_provider_key,
 };
+use bytes::Bytes;
+use http::StatusCode;
+use http_body_util::Full;
+use hyper::Response;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -635,23 +641,277 @@ pub fn extract_explicit_worker_model(argv: &[String]) -> Option<String> {
     (!cleaned.is_empty()).then(|| cleaned.to_string())
 }
 
-pub fn bot_requested_harness_and_model(
-    db: &DeskDb,
-    bot_id: &str,
-) -> (Option<String>, Option<String>, Option<String>, bool) {
-    let bot_paused = db
-        .get_bot(bot_id)
+pub fn is_bot_scope_paused(db: &DeskDb, bot_id: &str) -> bool {
+    db.get_bot(bot_id)
         .ok()
         .and_then(|v| {
             v.get("state")
                 .and_then(Value::as_str)
-                .map(|s| !s.eq_ignore_ascii_case("active"))
+                .map(|s| s.eq_ignore_ascii_case("paused"))
         })
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
+
+pub fn bot_requested_harness_and_model(
+    db: &DeskDb,
+    bot_id: &str,
+) -> (Option<String>, Option<String>, Option<String>, bool) {
+    let bot_paused = is_bot_scope_paused(db, bot_id);
     match db.get_bot_provider_preference(bot_id) {
         Ok(Some(pref)) => (pref.harness, pref.model, pref.account_id, bot_paused),
         _ => (None, None, None, bot_paused),
     }
+}
+
+pub fn enforce_stop_with_input(stop: StopInput) -> Result<(), PolicyDenyReason> {
+    let input = PolicyInput {
+        stop,
+        disabled_providers: Vec::new(),
+        target: PolicyModelTarget::AfPinned {
+            provider: None,
+            model: None,
+        },
+        protected_paths: ProtectedPathInput::default(),
+        autonomy: AutonomyInput {
+            requested: AutonomyLevel::ReadOnly,
+            owner_cap: AutonomyLevel::Full,
+            unattended_cap: AutonomyLevel::Full,
+            shape_cap: AutonomyLevel::Full,
+            parent_cap: AutonomyLevel::Full,
+            grant: ElevationGrant::Owner,
+            attended: true,
+            is_blackbox: false,
+        },
+    };
+    match effective_policy(&input) {
+        PolicyDecision::Deny(reason) if reason.is_stop_reason() => Err(reason),
+        _ => Ok(()),
+    }
+}
+
+pub fn enforce_stop_policy(
+    db: &DeskDb,
+    host_mode: HostMode,
+    scope_paused: bool,
+    project_paused: bool,
+) -> Result<(), PolicyDenyReason> {
+    enforce_stop_with_input(StopInput {
+        host_mode,
+        estop: read_estop_fail_closed(db),
+        scope_paused,
+        project_paused,
+    })
+}
+
+#[derive(Debug)]
+pub enum StopEnforceError {
+    Denied(PolicyDenyReason),
+    StateUnavailable(DbError),
+}
+
+impl StopEnforceError {
+    pub fn http_response(self, csp_host: Option<&str>, skip_csp: bool) -> Response<Full<Bytes>> {
+        match self {
+            Self::Denied(reason) => stop_deny_http_response(reason, csp_host, skip_csp),
+            Self::StateUnavailable(err) => match err {
+                DbError::NotFound { code, message } => crate::routes_wave0::json_error_opts(
+                    StatusCode::NOT_FOUND,
+                    code,
+                    &message,
+                    csp_host,
+                    skip_csp,
+                ),
+                DbError::InvalidInput { code, message } => crate::routes_wave0::json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    code,
+                    &message,
+                    csp_host,
+                    skip_csp,
+                ),
+                DbError::Conflict { code, message } => crate::routes_wave0::json_error_opts(
+                    StatusCode::CONFLICT,
+                    code,
+                    &message,
+                    csp_host,
+                    skip_csp,
+                ),
+                DbError::Forbidden { code, message } => crate::routes_wave0::json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    code,
+                    &message,
+                    csp_host,
+                    skip_csp,
+                ),
+                DbError::Gone { code, message } => crate::routes_wave0::json_error_opts(
+                    StatusCode::GONE,
+                    code,
+                    &message,
+                    csp_host,
+                    skip_csp,
+                ),
+                DbError::InsufficientStorage { code, message } => {
+                    crate::routes_wave0::json_error_opts(
+                        StatusCode::INSUFFICIENT_STORAGE,
+                        code,
+                        &message,
+                        csp_host,
+                        skip_csp,
+                    )
+                }
+                other => crate::routes_wave0::json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "database_error",
+                    &other.to_string(),
+                    csp_host,
+                    skip_csp,
+                ),
+            },
+        }
+    }
+
+    pub fn code(&self, unavailable_code: &'static str) -> &'static str {
+        match self {
+            Self::Denied(reason) => reason.as_str(),
+            Self::StateUnavailable(_) => unavailable_code,
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::Denied(reason) => stop_deny_message(*reason).to_string(),
+            Self::StateUnavailable(err) => {
+                format!("Stop policy state unavailable: {err}")
+            }
+        }
+    }
+}
+
+pub fn enforce_stop_run_db_result(
+    res: Result<Result<(), PolicyDenyReason>, DbError>,
+) -> Result<(), StopEnforceError> {
+    match res {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(reason)) => Err(StopEnforceError::Denied(reason)),
+        Err(err) => Err(StopEnforceError::StateUnavailable(err)),
+    }
+}
+
+pub const fn stop_deny_message(reason: PolicyDenyReason) -> &'static str {
+    match reason {
+        PolicyDenyReason::HostBootHold => {
+            "Host is in boot-hold mode; resume the host before starting new work."
+        }
+        PolicyDenyReason::EstopActive => "Desk emergency stop is active.",
+        PolicyDenyReason::ScopePaused => "Execution scope is paused.",
+        PolicyDenyReason::ProjectPaused => "Project execution scope is paused.",
+        PolicyDenyReason::ProviderDisabled => "Provider is disabled.",
+        PolicyDenyReason::ModelNotAllowed => "Model is not allowed.",
+        PolicyDenyReason::AccountUnavailable => "Account is unavailable.",
+        PolicyDenyReason::ProtectedPath => "Target path is protected.",
+    }
+}
+
+pub fn stop_deny_db_error(reason: PolicyDenyReason) -> DbError {
+    match reason {
+        PolicyDenyReason::EstopActive | PolicyDenyReason::ProtectedPath => DbError::Forbidden {
+            code: reason.as_str(),
+            message: stop_deny_message(reason).to_string(),
+        },
+        _ => DbError::Conflict {
+            code: reason.as_str(),
+            message: stop_deny_message(reason).to_string(),
+        },
+    }
+}
+
+pub fn stop_deny_http_response(
+    reason: PolicyDenyReason,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Response<Full<Bytes>> {
+    let status = reason
+        .http_status()
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .unwrap_or(StatusCode::CONFLICT);
+    crate::routes_wave0::json_error_opts(
+        status,
+        reason.as_str(),
+        stop_deny_message(reason),
+        csp_host,
+        skip_csp,
+    )
+}
+
+pub async fn activate_estop_and_sweep(
+    db: &Arc<DeskDb>,
+    state: &crate::routes_batch3::Batch3State,
+    realtime: &Arc<crate::event_hub::Batch4State>,
+) -> Result<Value, DbError> {
+    let set_res = crate::routes_batch1::run_db(db, |d| d.set_estop(true)).await;
+    state.notify_estop_sweep();
+    let cancelled_session_ids = crate::session_runner::cancel_non_af_active_turns_on_estop(state);
+    crate::bot_chat_runner::cancel_all_active_bot_turns(state);
+    crate::room_runner::cancel_all_active_room_runs(state);
+    realtime.computer_use.terminate_all_helpers().await;
+
+    let res = set_res?;
+    crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
+        db,
+        &state.orchestration().fleet,
+    )
+    .await;
+
+    let sweep_result = crate::routes_batch1::run_db(db, move |d| {
+        let mut first_err = None;
+        let mut touched_ids = Vec::new();
+        let mut open_ids = d.list_non_af_sessions_with_open_turns()?;
+        for cid in &cancelled_session_ids {
+            if !open_ids.contains(cid) {
+                open_ids.push(cid.clone());
+            }
+        }
+        for id in open_ids {
+            if let Ok(sess) = d.get_session(&id)
+                && sess.is_af_bound()
+            {
+                continue;
+            }
+            touched_ids.push(id.clone());
+            match d.append_session_turn_message(
+                &id,
+                "interrupt",
+                &json!({
+                    "reason": "estop_active",
+                    "message": "Desk emergency stop is active"
+                }),
+                TurnOrigin::Host,
+            ) {
+                Ok(_) => {}
+                Err(DbError::Conflict {
+                    code: "role_session_archived" | "session_archived",
+                    ..
+                })
+                | Err(DbError::NotFound { .. }) => {}
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        if let Err(err) = d.cancel_active_automation_runs_for_estop() {
+            first_err.get_or_insert(err);
+        }
+        first_err.map_or(Ok(touched_ids), Err)
+    })
+    .await;
+
+    if let Ok(ref touched_ids) = sweep_result {
+        for id in touched_ids {
+            state.clear_queued_turn_wakes(id);
+        }
+    }
+    crate::event_hub::sync_db_events_and_notify(db, realtime).await;
+    sweep_result?;
+    Ok(res)
 }
 
 #[cfg(test)]
@@ -813,5 +1073,21 @@ mod tests {
             PolicyDecision::Deny(PolicyDenyReason::ProtectedPath)
         );
         assert_eq!(diff.mismatches, vec!["policy_deny_but_actual_start"]);
+    }
+
+    #[test]
+    fn enforce_stop_run_db_result_preserves_state_unavailable_without_misreporting_estop() {
+        let err = enforce_stop_run_db_result(Err(DbError::Io(std::io::Error::other(
+            "blocking pool panic",
+        ))))
+        .expect_err("must fail closed");
+        assert!(matches!(err, StopEnforceError::StateUnavailable(_)));
+        assert_eq!(
+            err.code("estop_state_unavailable"),
+            "estop_state_unavailable"
+        );
+        assert_ne!(err.code("internal_error"), "estop_active");
+        let resp = err.http_response(None, true);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

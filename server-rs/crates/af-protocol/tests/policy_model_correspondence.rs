@@ -415,5 +415,26 @@ mod canonical_model {
                 }
             ));
         }
+
+        #[test]
+        fn stop_sweep_matches_policy_model_across_all_kinds_and_flags() {
+            let cfg = Cfg::default();
+            for kind in KINDS {
+                for estop in [false, true] {
+                    for af_bound in [false, true] {
+                        let model_res = super::stop_sweep(&cfg, kind, estop, af_bound);
+                        let prod_res = af_protocol::policy::stop_sweep(estop, af_bound);
+                        let expected = match model_res {
+                            Sweep::Interrupt => af_protocol::policy::StopSweepDecision::Interrupt,
+                            Sweep::Leave => af_protocol::policy::StopSweepDecision::Leave,
+                        };
+                        assert_eq!(
+                            prod_res, expected,
+                            "mismatch for kind={kind:?} estop={estop} af_bound={af_bound}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

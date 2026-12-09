@@ -260,7 +260,7 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{paused_err}");
-    assert_eq!(paused_err["error"]["code"], "automation_paused");
+    assert_eq!(paused_err["error"]["code"], "project_paused");
 
     let runtime = AutomationRuntime {
         db: Arc::clone(db),
@@ -304,7 +304,7 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{proj_paused_err}");
-    assert_eq!(proj_paused_err["error"]["code"], "automation_paused");
+    assert_eq!(proj_paused_err["error"]["code"], "project_paused");
 
     let (st, paused_ev) = send_req(
         port,
@@ -820,6 +820,7 @@ async fn g05_g59_manual_overlap_conflict_and_cancel_stops_session_turn_regressio
             ActiveTurnHandle {
                 turn_id: turn1_id,
                 cancel_tx,
+                af_bound: false,
             },
         );
     }

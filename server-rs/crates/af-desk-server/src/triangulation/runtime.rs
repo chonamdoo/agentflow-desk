@@ -166,6 +166,24 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                 env: res.env,
                 env_remove: res.env_remove,
             };
+            let mut estop_rx = self.state.subscribe_estop_sweep();
+            let tri_host_mode = self.state.current_host_mode();
+            let tri_stop = crate::routes_batch1::run_db(&self.db, move |db| {
+                Ok(crate::policy_shadow::enforce_stop_policy(
+                    db,
+                    tri_host_mode,
+                    false,
+                    false,
+                ))
+            })
+            .await;
+            if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(tri_stop) {
+                return Err(format!(
+                    "{}: {}",
+                    stop_err.code("internal_error"),
+                    stop_err.message()
+                ));
+            }
             let shadow_db = Arc::clone(&self.db);
             let shadow_data_dir = self.data_dir.clone();
             let shadow_host_mode = self.state.current_host_mode();
@@ -209,19 +227,28 @@ impl SecondVoteRunner for HostSecondVoteRunner {
             });
             let transport = build_second_vote_transport(checker, input, &acc_env, &cli.cwd)
                 .map_err(|err| format!("{}: {}", err.code(), err.message()))?;
+            let (acp_cancel_tx, acp_cancel_rx) = tokio::sync::oneshot::channel::<()>();
             let handles = TurnHandles {
                 provider_label: pid,
                 heartbeat_interval: self.state.progress_heartbeat_interval(),
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
-                cancel_rx: None,
+                cancel_rx: Some(acp_cancel_rx),
             };
-            let out =
-                tokio::time::timeout(self.timeout, run_turn(&cli, &transport, handles, |_| {}))
-                    .await
-                    .map_err(|_| "triangulation_timeout".to_string())?
-                    .map_err(|e| e.message)?;
+            let mut turn_fut = std::pin::pin!(run_turn(&cli, &transport, handles, |_| {}));
+            let out = tokio::select! {
+                biased;
+                _ = estop_rx.changed() => {
+                    let _ = acp_cancel_tx.send(());
+                    let _ = tokio::time::timeout(Duration::from_millis(600), &mut turn_fut).await;
+                    return Err("estop_active: Desk emergency stop is active.".to_string());
+                }
+                res = tokio::time::timeout(self.timeout, &mut turn_fut) => {
+                    res.map_err(|_| "triangulation_timeout".to_string())?
+                        .map_err(|e| e.message)?
+                }
+            };
             let mcp = match out.routing_call.map(|b| *b) {
                 Some(RoutingCall::TriangulationVote(v)) => Some(v),
                 _ => None,

@@ -347,22 +347,8 @@ async fn policy_shadow_records_exact_mismatch_payloads_and_stays_silent_on_norma
             })),
         )
         .await;
-    assert_eq!(st, StatusCode::CREATED, "{estop_sess}");
-    let estop_sid = estop_sess["sessionId"].as_str().expect("estop sessionId");
-    fx.wait_session_done(estop_sid).await;
-    let sess_ev = fx
-        .wait_for_shadow_event("session_turn estop", |ev| {
-            ev.session_id.as_deref() == Some(estop_sid)
-                && ev.payload["site"].as_str() == Some("session_turn")
-        })
-        .await;
-    assert_eq!(sess_ev.payload["policyDecision"], "deny");
-    assert_eq!(sess_ev.payload["policyDenyReason"], "estop_active");
-    assert_eq!(
-        sess_ev.payload["mismatches"],
-        json!(["policy_deny_but_actual_start"])
-    );
-    assert_eq!(sess_ev.payload["actualWillStart"], true);
+    assert_eq!(st, StatusCode::FORBIDDEN, "{estop_sess}");
+    assert_eq!(estop_sess["error"]["code"], "estop_active");
 
     let (st, estop_auto) = fx
         .req(
@@ -387,23 +373,10 @@ async fn policy_shadow_records_exact_mismatch_payloads_and_stays_silent_on_norma
             Some(json!({})),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{estop_auto_run}");
-    let estop_auto_sid = estop_auto_run["sessionId"]
-        .as_str()
-        .expect("estop auto sessionId");
-    fx.wait_session_done(estop_auto_sid).await;
-    let auto_estop_ev = fx
-        .wait_for_shadow_event("automation_run estop", |ev| {
-            ev.payload["site"].as_str() == Some("automation_run")
-                && ev.payload["referenceId"].as_str() == Some(estop_auto_id)
-        })
+    assert_eq!(st, StatusCode::FORBIDDEN, "{estop_auto_run}");
+    assert_eq!(estop_auto_run["error"]["code"], "estop_active");
+    fx.assert_no_shadow_events_for("estop enforced with zero stop mismatches", QUIET_WINDOW)
         .await;
-    assert_eq!(auto_estop_ev.payload["policyDecision"], "deny");
-    assert_eq!(auto_estop_ev.payload["policyDenyReason"], "estop_active");
-    assert_eq!(
-        auto_estop_ev.payload["mismatches"],
-        json!(["policy_deny_but_actual_start"])
-    );
 
     let (st, _) = fx
         .req(

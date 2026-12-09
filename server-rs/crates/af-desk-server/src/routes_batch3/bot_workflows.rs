@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 
 use af_desk_db::migrate::DbError;
 
-use crate::config::HostMode;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
@@ -141,28 +140,28 @@ pub async fn handle_bot_workflows_subroute(
         Err(m) => return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_workflow_id", m)),
     };
     if is_run {
-        let mode = ctx.host_state.current_mode();
-        if mode != HostMode::Normal {
-            let code = if mode == HostMode::BootHold {
-                "host_boot_hold"
-            } else {
-                "host_mode_blocked"
-            };
-            return Some(ctx.err(StatusCode::CONFLICT, code, &format!("Blocked in {mode:?}")));
-        }
+        let host_mode = ctx.host_state.current_mode();
         let body = match ctx.parse_json_or_empty() {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
         if body["dryRun"] == Value::Bool(true) {
-            if matches!(run_db(ctx.db, |db| db.is_estop_active()).await, Ok(true)) {
-                return Some(ctx.err(StatusCode::FORBIDDEN, "estop_active", "Desk E-STOP active"));
-            }
             let r = run_db(ctx.db, move |db| {
                 db.dry_run_bot_workflow_definition(&bid, &wf_id)
             })
             .await;
             return Some(reply(ctx, StatusCode::OK, false, r).await);
+        }
+        let bid_stop = bid.clone();
+        let stop_check = run_db(ctx.db, move |db| {
+            let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bid_stop);
+            Ok(crate::policy_shadow::enforce_stop_policy(
+                db, host_mode, bot_paused, false,
+            ))
+        })
+        .await;
+        if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+            return Some(stop_err.http_response(ctx.csp_host, ctx.skip_csp));
         }
         let shadow_db = std::sync::Arc::clone(ctx.db);
         let shadow_bid = bid.clone();
@@ -275,6 +274,25 @@ pub async fn handle_workflow_handoff_complete(
         run_id.to_string(),
         handoff_id.to_string(),
     );
+    let host_mode_adv = ctx.host_state.current_mode();
+    let rid_stop = rid.clone();
+    let stop_check = run_db(ctx.db, move |db| {
+        let bot_paused = db
+            .get_workflow_run_bot_id(&rid_stop)
+            .ok()
+            .flatten()
+            .is_some_and(|bid| crate::policy_shadow::is_bot_scope_paused(db, &bid));
+        Ok(crate::policy_shadow::enforce_stop_policy(
+            db,
+            host_mode_adv,
+            bot_paused,
+            false,
+        ))
+    })
+    .await;
+    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+        return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
+    }
     let shadow_db = std::sync::Arc::clone(ctx.db);
     let shadow_rid = rid.clone();
     let shadow_hid = hid.clone();

@@ -24,7 +24,6 @@ use tokio::process::Command;
 
 use crate::auth::{IngressMode, try_decode_uri_component};
 use crate::event_hub::sync_db_events_and_notify;
-use crate::features::af_cli::attach_inbox::is_af_inbox_id;
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, classify_project_add_refusal, invoke_af_with_options,
     parse_project_add_registration, project_add_invoke_error_payload,
@@ -135,15 +134,7 @@ pub fn checkpoint_ref(session_id: &str, index: i64) -> String {
 }
 
 pub(crate) fn is_af_run_session(session: &SessionRecord) -> bool {
-    session
-        .af_run
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-        || session
-            .af_run_compat
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-        || is_af_inbox_id(&session.id)
+    session.is_af_bound()
 }
 
 fn configure_isolated_git_cmd(cmd: &mut Command, workdir: &Path) {
@@ -1139,7 +1130,13 @@ async fn run_handoff_or_review(
     });
 
     let brief_clone = brief.clone();
+    let host_mode_derived = ctx.host_state.current_mode();
     let (created, turn_info) = run_db(ctx.db, move |db| {
+        if let Err(reason) =
+            crate::policy_shadow::enforce_stop_policy(db, host_mode_derived, false, false)
+        {
+            return Err(crate::policy_shadow::stop_deny_db_error(reason));
+        }
         let (created, _) = db.create_session(&create_input)?;
         let turn_info = db.append_session_turn_message(
             &created.id,

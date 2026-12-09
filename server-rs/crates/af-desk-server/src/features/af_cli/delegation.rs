@@ -819,13 +819,20 @@ pub async fn start_af_delegation(
 ) -> AfDelegationOutcome {
     let prefill = build_prefill_payload(&params);
 
-    let estop_active = run_db(db, |d| Ok(d.get_estop_state()?.0))
-        .await
-        .unwrap_or(false);
-    if estop_active {
+    let start_host_mode = realtime.current_host_mode();
+    let start_stop_check = run_db(db, move |d| {
+        Ok(crate::policy_shadow::enforce_stop_policy(
+            d,
+            start_host_mode,
+            false,
+            false,
+        ))
+    })
+    .await;
+    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(start_stop_check) {
         return AfDelegationOutcome::FallbackPrefill {
-            fallback_reason_code: "estop_active",
-            reason: "긴급 중지(E-STOP)가 활성화되어 코딩 위임을 시작할 수 없습니다.".to_string(),
+            fallback_reason_code: stop_err.code("estop_state_unavailable"),
+            reason: stop_err.message(),
             tainted: params.taint,
             prefill,
         };
@@ -1057,19 +1064,6 @@ fn persist_failure_reason(err: &DbError) -> (&'static str, String) {
     }
 }
 
-async fn estop_block_code(db: &Arc<DeskDb>, recorded_epoch: Option<i64>) -> Option<&'static str> {
-    match run_db(db, |d| d.get_estop_state()).await {
-        Ok((estop_on, _, epoch_now)) => {
-            if estop_on || recorded_epoch.is_some_and(|epoch| epoch != epoch_now) {
-                Some("estop")
-            } else {
-                None
-            }
-        }
-        Err(_) => Some("estop_state_unavailable"),
-    }
-}
-
 async fn fail_delegation(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
@@ -1187,11 +1181,26 @@ async fn submit_persisted_delegation(
         }
     };
 
-    if let Some(blocked) = estop_block_code(db, attempt.estop_epoch).await {
-        let code = not_called(blocked);
-        let reason = not_called_reason(code, "긴급 중지(E-STOP) 상태 또는 이력 때문에");
-        let upd = fail_pending(code, reason.clone());
-        return fail_delegation(db, realtime, upd, code, reason, taint, prefill).await;
+    let deleg_host_mode = realtime.current_host_mode();
+    let recorded_epoch = attempt.estop_epoch;
+    let deleg_stop_check = run_db(db, move |d| {
+        let (estop_on, _, epoch_now) = d.get_estop_state()?;
+        let epoch_changed = recorded_epoch.is_some_and(|epoch| epoch != epoch_now);
+        Ok(crate::policy_shadow::enforce_stop_with_input(
+            af_protocol::policy::StopInput {
+                host_mode: deleg_host_mode,
+                estop: estop_on || epoch_changed,
+                scope_paused: false,
+                project_paused: false,
+            },
+        ))
+    })
+    .await;
+    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(deleg_stop_check) {
+        let code = not_called(stop_err.code("estop_state_unavailable"));
+        let reason_text = not_called_reason(code, &stop_err.message());
+        let upd = fail_pending(code, reason_text.clone());
+        return fail_delegation(db, realtime, upd, code, reason_text, taint, prefill).await;
     }
 
     let Some(host_id) = desk_host_id(data_dir, &project_path, None).await else {
@@ -1204,11 +1213,26 @@ async fn submit_persisted_delegation(
     let preset = resolve_delegation_autonomy_preset(db, &origin, taint).await;
     let argv = with_exec_args(with_host_arg(argv, &host_id), preset.exec_args(provider));
 
-    if let Some(blocked) = estop_block_code(db, attempt.estop_epoch).await {
-        let code = not_called(blocked);
-        let reason = not_called_reason(code, "긴급 중지(E-STOP) 상태 또는 이력 때문에");
-        let upd = fail_pending(code, reason.clone());
-        return fail_delegation(db, realtime, upd, code, reason, taint, prefill).await;
+    let deleg_host_mode = realtime.current_host_mode();
+    let recorded_epoch = attempt.estop_epoch;
+    let deleg_stop_check = run_db(db, move |d| {
+        let (estop_on, _, epoch_now) = d.get_estop_state()?;
+        let epoch_changed = recorded_epoch.is_some_and(|epoch| epoch != epoch_now);
+        Ok(crate::policy_shadow::enforce_stop_with_input(
+            af_protocol::policy::StopInput {
+                host_mode: deleg_host_mode,
+                estop: estop_on || epoch_changed,
+                scope_paused: false,
+                project_paused: false,
+            },
+        ))
+    })
+    .await;
+    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(deleg_stop_check) {
+        let code = not_called(stop_err.code("estop_state_unavailable"));
+        let reason_text = not_called_reason(code, &stop_err.message());
+        let upd = fail_pending(code, reason_text.clone());
+        return fail_delegation(db, realtime, upd, code, reason_text, taint, prefill).await;
     }
 
     let shadow_db = Arc::clone(db);

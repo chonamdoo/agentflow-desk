@@ -43,6 +43,29 @@ use crate::routes_wave0::{HostRuntimeState, json_error_opts, json_response_opts}
 pub struct ActiveTurnHandle {
     pub turn_id: String,
     pub cancel_tx: tokio::sync::oneshot::Sender<()>,
+    pub af_bound: bool,
+}
+
+pub struct EstopSweepSignal {
+    tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for EstopSweepSignal {
+    fn default() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(0u64);
+        Self { tx }
+    }
+}
+
+impl EstopSweepSignal {
+    pub fn notify(&self) {
+        let next = self.tx.borrow().saturating_add(1);
+        let _ = self.tx.send(next);
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.tx.subscribe()
+    }
 }
 
 /// Cancellation handle for an active background multi-bot room run tied to its `run_id`.
@@ -51,6 +74,8 @@ pub struct ActiveRoomRunHandle {
     pub cancel_tx: tokio::sync::oneshot::Sender<()>,
     pub activity_rx: tokio::sync::watch::Receiver<u64>,
 }
+
+pub type ActiveBotTurnMap = HashMap<String, Vec<(u64, tokio::sync::oneshot::Sender<()>)>>;
 
 #[derive(Default)]
 pub struct Batch3State {
@@ -66,6 +91,7 @@ pub struct Batch3State {
     pub queued_turn_wakes:
         Mutex<HashMap<String, HashMap<String, crate::orchestration::role_wake::TurnWake>>>,
     pub active_room_runs: Mutex<HashMap<String, ActiveRoomRunHandle>>,
+    pub active_bot_turns: Mutex<ActiveBotTurnMap>,
     pub room_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub card_commit_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     pub shutdown_rx: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
@@ -97,6 +123,7 @@ pub struct Batch3State {
     pub voice_state: Arc<crate::routes_batch3::voice::VoiceEngineState>,
     pub mobile_parity: Arc<crate::routes_batch3::mobile_parity::MobileParityState>,
     pub orchestration: crate::orchestration::fleet_runtime::OrchestrationRuntime,
+    pub estop_sweep: EstopSweepSignal,
 }
 
 impl Batch3State {
@@ -136,6 +163,26 @@ impl Batch3State {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.get(session_id).copied().unwrap_or(0)
+    }
+
+    pub fn bump_non_af_limit_retry_epochs(&self, af_bound_ids: &std::collections::HashSet<String>) {
+        let mut guard = self
+            .session_limit_retry_epochs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (sid, epoch) in guard.iter_mut() {
+            if !af_bound_ids.contains(sid) {
+                *epoch = epoch.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn notify_estop_sweep(&self) {
+        self.estop_sweep.notify();
+    }
+
+    pub fn subscribe_estop_sweep(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.estop_sweep.subscribe()
     }
 
     /// Keeps the wake of a turn queued behind a running turn in memory so a later queue pick-up can restore it; a restart drops it (fail-closed).

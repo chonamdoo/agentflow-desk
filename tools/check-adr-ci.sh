@@ -131,6 +131,7 @@ SERVER_TEST_TARGETS=(
   "dc4_session_turn_origin"
   "dc4_decision_metrics_e2e"
   "policy_shadow_e2e"
+  "policy_stop_enforce_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(

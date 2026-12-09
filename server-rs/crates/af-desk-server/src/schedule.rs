@@ -1659,10 +1659,17 @@ pub async fn handle_parse_schedule_route(
 }
 
 /// Tracks per-routine dispatch cursors across background scheduler ticks.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RoutineSchedulerState {
     pub last_tick_ms: i64,
     pub last_dispatched_slot_ms: HashMap<(String, String), i64>,
+    pub host_mode: crate::config::HostMode,
+}
+
+impl Default for RoutineSchedulerState {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl RoutineSchedulerState {
@@ -1671,6 +1678,7 @@ impl RoutineSchedulerState {
         Self {
             last_tick_ms: now_ms,
             last_dispatched_slot_ms: HashMap::new(),
+            host_mode: crate::config::HostMode::Normal,
         }
     }
 }
@@ -1920,8 +1928,7 @@ pub fn run_scheduler_tick_sync(
     state: &mut RoutineSchedulerState,
     now_ms: i64,
 ) -> Result<usize, DbError> {
-    let (estop, _) = db.get_estop()?;
-    if estop {
+    if crate::policy_shadow::enforce_stop_policy(db, state.host_mode, false, false).is_err() {
         state.last_tick_ms = now_ms;
         return Ok(0);
     }
@@ -2628,14 +2635,13 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
     let bid_req = bot_id.clone();
     let rid_req = routine_id.clone();
     let source_owned = trigger_source.to_string();
-    let (run, bid, resolved_rid, prompt, deep_drill, workflow_id, workflow_run_id, routine_paused) =
+    let host_mode_dispatch = runtime.state.current_host_mode();
+    let (run, bid, resolved_rid, prompt, deep_drill, workflow_id, workflow_run_id) =
         run_db(&db_ref, move |db| {
-            let (estop, _) = db.get_estop()?;
-            if estop {
-                return Err(DbError::Forbidden {
-                    code: "estop_active",
-                    message: "Desk emergency stop is active".to_string(),
-                });
+            if let Err(reason) =
+                crate::policy_shadow::enforce_stop_policy(db, host_mode_dispatch, false, false)
+            {
+                return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
             let bot = db.get_bot(&bid_req)?;
             let bid = bot
@@ -2643,11 +2649,17 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                 .and_then(Value::as_str)
                 .unwrap_or(&bid_req)
                 .to_string();
+            let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bid);
             let routine = find_owned_bot_routine(db, &bid, &rid_req)?;
             let resolved_rid = routine["routineId"]
                 .as_str()
                 .unwrap_or(&rid_req)
                 .to_string();
+            if let Err(reason) =
+                crate::policy_shadow::enforce_stop_policy(db, host_mode_dispatch, bot_paused, false)
+            {
+                return Err(crate::policy_shadow::stop_deny_db_error(reason));
+            }
             let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
             let overlap_policy =
                 normalize_overlap_policy(meta.get("overlapPolicy").and_then(Value::as_str));
@@ -2676,11 +2688,6 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| resolve_routine_prompt(&resolved_rid, &meta));
-            let routine_paused = routine
-                .get("paused")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || routine.get("state").and_then(Value::as_str) == Some("paused");
             let run = db.create_bot_run(
                 &bid,
                 &json!({
@@ -2704,7 +2711,6 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                 deep_drill,
                 workflow_id,
                 wf_run_id,
-                routine_paused,
             ))
         })
         .await?;
@@ -2732,7 +2738,7 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                         project_id: None,
                         reference_id: Some(shadow_rid),
                     },
-                    scope_paused: routine_paused || bot_paused,
+                    scope_paused: bot_paused,
                     project_paused: false,
                     requested_provider: req_provider,
                     requested_model: pref_model.as_deref(),
@@ -3020,7 +3026,13 @@ async fn execute_dispatched_routine_run(spec: DispatchedRoutineRun) {
         })
         .flatten();
 
-    let outcome = execute_bot_turn_with_gate(&runtime, &turn, None, gate.as_ref()).await;
+    let (_cancel_guard, mut cancel_rx) = crate::bot_chat_runner::register_active_bot_turn(
+        &runtime.state,
+        turn.conversation_id.clone(),
+    );
+    let outcome =
+        execute_bot_turn_with_gate(&runtime, &turn, Some(&mut cancel_rx), gate.as_ref()).await;
+    drop(_cancel_guard);
     drop(_manual_awake_guard);
     drop(gate);
     let (terminal_state, error_summary) = match outcome {
@@ -3053,6 +3065,7 @@ pub async fn run_routine_scheduler_tick(
         return;
     }
     routine_queue_notify().notify_waiters();
+    scheduler_state.host_mode = runtime.state.current_host_mode();
     let initial_epoch = power.current_epoch();
     let prev_state = scheduler_state.clone();
     let tick_db = Arc::clone(&runtime.db);

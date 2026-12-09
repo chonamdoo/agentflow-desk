@@ -2017,7 +2017,7 @@ async fn g32_needs_you_resume_approval_gate_fail_closed_and_recovery() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
     assert_eq!(resp["error"]["code"], "estop_active");
     assert_eq!(run_state(), "NEEDS_YOU");
 

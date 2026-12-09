@@ -816,11 +816,11 @@
       "id": "j9-f4-estop-blocks-delegate-409",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "F4: E-STOP 상태에서 af 위임 라우트가 409 estop_active로 차단됨을 확인한다",
+      "intent": "F4: E-STOP 상태에서 af 위임 라우트가 403 estop_active로 차단됨을 확인한다",
       "api": {
         "method": "POST",
         "path": "/api/bots/rooms/j9-estop-room/delegate-af",
-        "expectStatus": 409,
+        "expectStatus": 403,
         "body": { "botId": "j9-estop-bot", "task": "Blocked under E-STOP" },
         "expectJson": { "/error/code": "estop_active" }
       }

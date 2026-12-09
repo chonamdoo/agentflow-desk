@@ -1703,22 +1703,42 @@ async fn handle_automations(
                                 ctx.csp_host,
                                 ctx.skip_csp,
                             ),
-                            Err(AutomationExecuteError::Paused) => json_error_opts(
-                                StatusCode::CONFLICT,
-                                "automation_paused",
-                                "Automation or project automations are paused",
-                                ctx.csp_host,
-                                ctx.skip_csp,
-                            ),
+                            Err(AutomationExecuteError::PolicyDenied(reason)) => {
+                                crate::policy_shadow::stop_deny_http_response(
+                                    reason,
+                                    ctx.csp_host,
+                                    ctx.skip_csp,
+                                )
+                            }
                             Err(AutomationExecuteError::Db(err)) => db_error_response(err, &b1),
                         },
                     );
                 }
-                let res = run_db(ctx.db, move |db| {
-                    db.create_automation_run(&id, pid.as_deref())
+                let host_mode_fb = ctx.host_state.current_mode();
+                let data_dir_fb = ctx.data_dir.to_path_buf();
+                let id_fb = id.clone();
+                let pid_fb = pid.clone();
+                let stop_fb = run_db(ctx.db, move |db| {
+                    let auto = db.get_automation(&id_fb)?;
+                    let settings = af_desk_db::read_settings_json(&data_dir_fb);
+                    let global_paused =
+                        crate::policy_shadow::read_automations_globally_paused(&settings);
+                    let project_paused = match pid_fb.as_deref() {
+                        Some(p) => db.is_automation_project_paused(&auto.id, p)?,
+                        None => false,
+                    };
+                    if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
+                        db,
+                        host_mode_fb,
+                        global_paused,
+                        project_paused,
+                    ) {
+                        return Err(crate::policy_shadow::stop_deny_db_error(reason));
+                    }
+                    db.create_automation_run(&id_fb, pid_fb.as_deref())
                 })
                 .await;
-                return Some(match res {
+                return Some(match stop_fb {
                     Ok(run) => json_response_opts(StatusCode::OK, &run, ctx.csp_host, ctx.skip_csp),
                     Err(err) => db_error_response(err, &b1),
                 });

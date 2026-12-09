@@ -254,9 +254,15 @@ pub(crate) fn is_estop_on_conn(conn: &Connection) -> Result<bool, DbError> {
 }
 
 fn ensure_not_estopped_on_conn(conn: &Connection) -> Result<(), DbError> {
-    if is_estop_on_conn(conn)? {
+    let estop = is_estop_on_conn(conn)?;
+    if let Some(reason) = af_protocol::policy::stop_decision(&af_protocol::policy::StopInput {
+        host_mode: af_protocol::HostMode::Normal,
+        estop,
+        scope_paused: false,
+        project_paused: false,
+    }) {
         return Err(DbError::Forbidden {
-            code: "estop_active",
+            code: reason.as_str(),
             message: "Desk emergency stop is active".to_string(),
         });
     }
@@ -2224,16 +2230,27 @@ impl DeskDb {
             .unwrap_or(bot_id)
             .to_string();
         let bot_state = bot.get("state").and_then(Value::as_str).unwrap_or("active");
-        if bot_state == "estopped" {
-            return Err(DbError::Forbidden {
-                code: "estop_active",
-                message: format!("Bot {bid} is estopped"),
-            });
-        }
         if bot_state == "archived" {
             return Err(DbError::Conflict {
                 code: "bot_archived",
                 message: format!("Bot {bid} is archived"),
+            });
+        }
+        if let Some(reason) = af_protocol::policy::stop_decision(&af_protocol::policy::StopInput {
+            host_mode: af_protocol::HostMode::Normal,
+            estop: bot_state.eq_ignore_ascii_case("estopped"),
+            scope_paused: bot_state.eq_ignore_ascii_case("paused"),
+            project_paused: false,
+        }) {
+            return Err(match reason {
+                af_protocol::policy::PolicyDenyReason::EstopActive => DbError::Forbidden {
+                    code: reason.as_str(),
+                    message: format!("Bot {bid} is estopped"),
+                },
+                _ => DbError::Conflict {
+                    code: reason.as_str(),
+                    message: format!("Bot {bid} is paused"),
+                },
             });
         }
         let domain = input

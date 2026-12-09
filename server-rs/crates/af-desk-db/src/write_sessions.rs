@@ -2038,6 +2038,26 @@ impl DeskDb {
                 )?;
 
                 if matches!(act.as_str(), "interrupt" | "stop") {
+                    let interrupt_reason = (origin == TurnOrigin::Host)
+                        .then(|| {
+                            body.get("reason")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .flatten();
+                    let interrupt_error = interrupt_reason.map(|code| {
+                        let msg = body
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Turn interrupted by policy stop");
+                        json!({ "code": code, "message": msg })
+                    });
+                    let interrupt_error_json = interrupt_error
+                        .as_ref()
+                        .and_then(|v| serde_json::to_string(v).ok());
                     let last_open_turn: Option<(String, String)> = tx
                         .query_row(
                             "SELECT id, thread_id FROM turns \
@@ -2048,9 +2068,10 @@ impl DeskDb {
                         )
                         .optional()?;
                     tx.execute(
-                        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
+                        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2), \
+                         error = COALESCE(?3, error) \
                          WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')",
-                        params![sid, now],
+                        params![sid, now, interrupt_error_json],
                     )?;
                     let new_status = if act == "stop" { "stopped" } else { "idle" };
                     tx.execute(
@@ -2067,26 +2088,40 @@ impl DeskDb {
                         .map(|(tid, _)| Value::String(tid.clone()))
                         .unwrap_or(Value::Null);
                     let turn_payload = last_open_turn.as_ref().map(|(tid, th_id)| {
-                        json!({
+                        let mut tp = json!({
                             "id": tid,
                             "sessionId": sid,
                             "threadId": th_id,
                             "status": "interrupted",
                             "completedAt": now
-                        })
+                        });
+                        if let Some(err) = &interrupt_error {
+                            tp["error"] = err.clone();
+                        }
+                        if let Some(code) = interrupt_reason {
+                            tp["reason"] = Value::String(code.to_string());
+                        }
+                        tp
                     });
+                    let mut completed_payload = json!({
+                        "type": "turn.completed",
+                        "sessionId": sid,
+                        "threadId": eff_thread_id,
+                        "turnId": turn_id_val,
+                        "turn": turn_payload,
+                        "interrupted": true
+                    });
+                    if let Some(code) = interrupt_reason {
+                        completed_payload["reason"] = Value::String(code.to_string());
+                    }
+                    if let Some(err) = &interrupt_error {
+                        completed_payload["error"] = err.clone();
+                    }
                     append_event_on_conn(
                         tx,
                         Some(&sid),
                         "agent.turn.completed",
-                        &json!({
-                            "type": "turn.completed",
-                            "sessionId": sid,
-                            "threadId": eff_thread_id,
-                            "turnId": turn_id_val,
-                            "turn": turn_payload,
-                            "interrupted": true
-                        }),
+                        &completed_payload,
                     )?;
                     let seq = append_event_on_conn(
                         tx,
@@ -4133,6 +4168,76 @@ impl DeskDb {
                     &json!({ "evidenceId": evidence_id, "projectId": project_id, "layer": layer }),
                 )?;
                 Ok(record)
+            })
+        })
+    }
+
+    pub fn list_non_af_sessions_with_open_turns(&self) -> Result<Vec<String>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT s.id FROM sessions s JOIN turns t ON t.session_id = s.id \
+                 WHERE s.archived_at IS NULL \
+                 AND t.status IN ('running', 'starting', 'queued') ORDER BY s.id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let id = row?;
+                if let Ok(sess) = get_session_on_conn(conn, &id)
+                    && !sess.is_af_bound()
+                {
+                    ids.push(id);
+                }
+            }
+            Ok(ids)
+        })
+    }
+
+    pub fn cancel_active_automation_runs_for_estop(&self) -> Result<usize, DbError> {
+        let now = now_iso();
+        let err_json = serde_json::to_string(&json!({
+            "code": "estop_active",
+            "message": "Desk emergency stop is active"
+        }))?;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut stmt = tx.prepare(
+                    "SELECT r.id, r.session_id FROM automation_runs r \
+                     WHERE r.status IN ('queued', 'running')",
+                )?;
+                let rows: Vec<(String, Option<String>)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                let mut count = 0usize;
+                for (run_id, session_id) in rows {
+                    if let Some(ref sid) = session_id
+                        && let Ok(sess) = get_session_on_conn(tx, sid)
+                        && sess.is_af_bound()
+                    {
+                        continue;
+                    }
+                    let changed = tx.execute(
+                        "UPDATE automation_runs \
+                         SET status = 'cancelled', error = ?2, finished_at = COALESCE(finished_at, ?3) \
+                         WHERE id = ?1 AND status IN ('queued', 'running')",
+                        params![run_id, err_json, now],
+                    )?;
+                    if changed > 0 {
+                        count += 1;
+                        let _ = append_event_on_conn(
+                            tx,
+                            session_id.as_deref(),
+                            "automation.run.updated",
+                            &json!({
+                                "runId": run_id,
+                                "status": "cancelled",
+                                "reason": "estop_active"
+                            }),
+                        )?;
+                    }
+                }
+                Ok(count)
             })
         })
     }

@@ -1607,28 +1607,20 @@ async fn handle_tool_call(
             }
             Ok(Some(flag)) => {
                 mutated = true;
-                let res = run_db(ctx.db, move |db| db.set_estop(flag)).await;
-                if res.is_ok() {
-                    crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
-                        ctx.db,
-                        &ctx.batch3.orchestration().fleet,
-                    )
-                    .await;
-                }
-                if flag {
-                    ctx.computer_use.terminate_all_helpers().await;
-                } else if res.is_ok() {
-                    ctx.computer_use.clear_estop_state();
-                }
-                let res = match res {
-                    Ok(value) if flag => crate::orchestration::role_wake::halt_role_turns(
-                        ctx.db,
-                        ctx.batch3,
-                        ctx.realtime,
-                    )
-                    .await
-                    .map(|_| value),
-                    other => other,
+                let res = if flag {
+                    crate::policy_shadow::activate_estop_and_sweep(ctx.db, ctx.batch3, ctx.realtime)
+                        .await
+                } else {
+                    let r = run_db(ctx.db, move |db| db.set_estop(false)).await;
+                    if r.is_ok() {
+                        crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
+                            ctx.db,
+                            &ctx.batch3.orchestration().fleet,
+                        )
+                        .await;
+                        ctx.computer_use.clear_estop_state();
+                    }
+                    r
                 };
                 res.map(McpToolOutput::structured)
             }

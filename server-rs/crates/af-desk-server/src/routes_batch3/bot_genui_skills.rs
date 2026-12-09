@@ -512,6 +512,13 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
                 true,
             );
             let shadow_host_mode = self.state.current_host_mode();
+            let mut estop_rx = self.state.subscribe_estop_sweep();
+            let bot_paused = crate::policy_shadow::is_bot_scope_paused(&db, &self.bot_id);
+            if let Err(reason) =
+                crate::policy_shadow::enforce_stop_policy(&db, shadow_host_mode, bot_paused, false)
+            {
+                return Err(reason.as_str());
+            }
             let shadow_bot_id = self.bot_id.clone();
             let shadow_db = Arc::clone(&db);
             let shadow_data_dir = data_dir.clone();
@@ -578,21 +585,28 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
                 })
                 .map_err(|_| "capability_unavailable")?;
 
+            let (acp_cancel_tx, acp_cancel_rx) = tokio::sync::oneshot::channel::<()>();
             let handles = TurnHandles {
                 provider_label: &pid,
                 heartbeat_interval,
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
-                cancel_rx: None,
+                cancel_rx: Some(acp_cancel_rx),
             };
-            let out = tokio::time::timeout(
-                ONE_SHOT_TIMEOUT,
-                run_turn(&cli, &transport, handles, |_| {}),
-            )
-            .await
-            .map_err(|_| "model_unreachable")?
-            .map_err(|_| "model_unreachable")?;
+            let mut turn_fut = std::pin::pin!(run_turn(&cli, &transport, handles, |_| {}));
+            let out = tokio::select! {
+                biased;
+                _ = estop_rx.changed() => {
+                    let _ = acp_cancel_tx.send(());
+                    let _ = tokio::time::timeout(Duration::from_millis(600), &mut turn_fut).await;
+                    return Err("estop_active");
+                }
+                res = tokio::time::timeout(ONE_SHOT_TIMEOUT, &mut turn_fut) => {
+                    res.map_err(|_| "model_unreachable")?
+                        .map_err(|_| "model_unreachable")?
+                }
+            };
 
             let prose = out.parsed.text;
             let tool_call = parse_proposed_tool_call_from_text(&prose);

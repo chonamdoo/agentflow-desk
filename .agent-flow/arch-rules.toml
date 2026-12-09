@@ -451,3 +451,18 @@ origin = "WP-S2"
 [rules.fixtures]
 positive = ".agent-flow/checks/fixtures/no-fallback-model-flag/positive"
 negative = ".agent-flow/checks/fixtures/no-fallback-model-flag/negative"
+
+[[rules]]
+id = "execution-sites-require-policy"
+kind = "check_adapter"
+mode = "blocking"
+enabled = true
+description = "모든 프로바이더·af start 실행 지점은 정책 게이트(enforce_stop_policy / effective_policy)를 거쳐야 한다 (ADR-0035 PR5)"
+scope_globs = ["server-rs/crates/af-desk-server/src/**/*.rs"]
+command = [".agent-flow/checks/execution-sites-require-policy.sh"]
+timeout_sec = 30
+origin = "ADR-0035-PR5"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/execution-sites-require-policy/positive"
+negative = ".agent-flow/checks/fixtures/execution-sites-require-policy/negative"

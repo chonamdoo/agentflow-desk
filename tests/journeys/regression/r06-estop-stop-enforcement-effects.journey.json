@@ -1,0 +1,234 @@
+{
+  "schemaVersion": 1,
+  "id": "R06-estop-stop-enforcement-effects",
+  "title": "정지 집행(P1) 효과: 전체 정지·범위 일시정지·프로젝트 일시정지 시 거부 코드와 프로바이더 호출 0건을 단언한다",
+  "category": "regression",
+  "ciBucket": "ci2",
+  "tiers": [
+    "T0_fake"
+  ],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [
+      {
+        "name": "main",
+        "initGit": true,
+        "initialFiles": {
+          "README.md": "# R06 Stop Enforcement Repo\n"
+        }
+      }
+    ],
+    "fakeProviders": {
+      "claude": {
+        "mode": "ok"
+      },
+      "codex": {
+        "mode": "ok"
+      },
+      "agy": {
+        "mode": "ok"
+      }
+    }
+  },
+  "clients": [
+    "clientA"
+  ],
+  "steps": [
+    {
+      "id": "r6-create-project",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "테스트 프로젝트를 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects",
+        "expectStatus": 201,
+        "body": {
+          "name": "R06 Stop Project",
+          "path": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "proj_id": "/project/id"
+      }
+    },
+    {
+      "id": "r6-create-automation",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "수동 실행 가능한 자동화를 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/automations",
+        "expectStatus": 201,
+        "body": {
+          "name": "R06 Stop Auto",
+          "enabled": true,
+          "target": {
+            "projectId": "$VAR_PROJ_ID"
+          },
+          "action": {
+            "prompt": "R6_SHOULD_NOT_RUN",
+            "provider": "claude"
+          }
+        }
+      },
+      "save": {
+        "auto_id": "/id"
+      }
+    },
+    {
+      "id": "r6-estop-on",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "전체 정지를 켠다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/estop",
+        "expectStatus": 200,
+        "body": {
+          "active": true
+        }
+      }
+    },
+    {
+      "id": "r6-automation-blocked-by-estop",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "전체 정지 중 자동화 실행은 403 estop_active로 거부되고 프로바이더 호출이 0건이다",
+      "api": {
+        "method": "POST",
+        "path": "/api/automations/$VAR_AUTO_ID/run",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "estop_active"
+        },
+        "body": {}
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    },
+    {
+      "id": "r6-session-blocked-by-estop",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "전체 정지 중 일반 세션 턴 시작도 403 estop_active로 거부되고 프로바이더 호출이 0건이다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "estop_active"
+        },
+        "body": {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "text": "R6_SESSION_BLOCKED",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    },
+    {
+      "id": "r6-estop-off",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "전체 정지를 끈다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/estop",
+        "expectStatus": 200,
+        "body": {
+          "active": false
+        }
+      }
+    },
+    {
+      "id": "r6-disable-automations-scope",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "자동화 전체 설정을 끈다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": {
+          "automations": {
+            "enabled": false
+          }
+        }
+      }
+    },
+    {
+      "id": "r6-automation-blocked-by-scope-pause",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "자동화 전체 끄기 상태에서는 409 scope_paused로 거부되고 프로바이더 호출이 0건이다",
+      "api": {
+        "method": "POST",
+        "path": "/api/automations/$VAR_AUTO_ID/run",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "scope_paused"
+        },
+        "body": {}
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    },
+    {
+      "id": "r6-reenable-automations-scope",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "자동화 전체 설정을 다시 켠다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": {
+          "automations": {
+            "enabled": true
+          }
+        }
+      }
+    },
+    {
+      "id": "r6-disable-project-automations",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "프로젝트 단위 자동화를 끈다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/projects/$VAR_PROJ_ID/automations/settings",
+        "expectStatus": 200,
+        "body": {
+          "enabled": false
+        }
+      }
+    },
+    {
+      "id": "r6-automation-blocked-by-project-pause",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "프로젝트 자동화 끄기 상태에서는 409 project_paused로 거부되고 프로바이더 호출이 0건이다",
+      "api": {
+        "method": "POST",
+        "path": "/api/automations/$VAR_AUTO_ID/run",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "project_paused"
+        },
+        "body": {
+          "projectId": "$VAR_PROJ_ID"
+        }
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    }
+  ]
+}

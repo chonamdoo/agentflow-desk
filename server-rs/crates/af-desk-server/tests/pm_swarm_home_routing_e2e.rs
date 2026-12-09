@@ -595,7 +595,7 @@ async fn estop_refuses_every_role_turn_path_and_bindings_stay_retryable_after_re
     ];
     for (path, body) in attempts {
         let (st, refused) = h.req(Method::POST, &path, body).await;
-        assert_eq!(st, StatusCode::CONFLICT, "{path}: {refused}");
+        assert_eq!(st, StatusCode::FORBIDDEN, "{path}: {refused}");
         assert_eq!(
             refused["error"]["code"], "estop_active",
             "{path}: {refused}"

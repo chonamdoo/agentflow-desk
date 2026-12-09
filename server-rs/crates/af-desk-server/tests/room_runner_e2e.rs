@@ -2751,7 +2751,7 @@ esac
         )
         .await;
     assert_eq!(st_paused, StatusCode::CONFLICT, "{paused_err}");
-    assert_eq!(paused_err["error"]["code"], "bot_not_active");
+    assert_eq!(paused_err["error"]["code"], "scope_paused");
 
     let (st_guest, guest_res) = fixture
         .request(
@@ -2917,7 +2917,7 @@ esac
             }),
         )
         .await;
-    assert_eq!(st_estop, StatusCode::CONFLICT, "{estop_err}");
+    assert_eq!(st_estop, StatusCode::FORBIDDEN, "{estop_err}");
     assert_eq!(estop_err["error"]["code"], "estop_active");
 
     fixture.finish().await;

@@ -341,6 +341,21 @@ pub async fn handle(
             ctx.data_dir.to_path_buf()
         };
         let publish_cred = ctx_publish_credential(ctx);
+        if op == "start" || op == "pm-start" {
+            let start_host_mode = ctx.host_state.current_mode();
+            let stop_check = run_db(ctx.db, move |db| {
+                Ok(crate::policy_shadow::enforce_stop_policy(
+                    db,
+                    start_host_mode,
+                    false,
+                    false,
+                ))
+            })
+            .await;
+            if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+                return Some(stop_err.http_response(ctx.csp_host, ctx.skip_csp));
+            }
+        }
         let mut started_host_id: Option<String> = None;
         if op == "start" {
             let Some(host_id) = desk_host_id(ctx.data_dir, &cwd, publish_cred).await else {

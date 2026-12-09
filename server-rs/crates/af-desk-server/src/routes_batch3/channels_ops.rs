@@ -1170,14 +1170,16 @@ pub async fn handle_bot_ticket_route(
     op: BotTicketOp,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
-    if let Err(resp) = require_connector_gate_open(ctx).await {
-        return resp;
-    }
     let b1 = ctx.as_batch1();
     let body = match ctx.parse_json() {
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let is_needs_you_answer = matches!(op, BotTicketOp::Dispatch)
+        && body.get("kind").and_then(Value::as_str).map(str::trim) == Some("answer");
+    if !is_needs_you_answer && let Err(resp) = require_connector_gate_open(ctx).await {
+        return resp;
+    }
 
     match op {
         BotTicketOp::Issue => {
@@ -1347,7 +1349,24 @@ pub async fn handle_bot_ticket_route(
                     policy_epoch: body.get("policyEpoch").and_then(Value::as_i64),
                     actor: ctx.actor.to_string(),
                 };
-                return match run_db(ctx.db, move |db| db.answer_needs_you_bot_run(&input)).await {
+                let ans_host_mode = ctx.host_state.current_mode();
+                return match run_db(ctx.db, move |db| {
+                    if !input.selected_option.eq_ignore_ascii_case("cancel") {
+                        let bot_paused =
+                            crate::policy_shadow::is_bot_scope_paused(db, &input.bot_id);
+                        if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
+                            db,
+                            ans_host_mode,
+                            bot_paused,
+                            false,
+                        ) {
+                            return Err(crate::policy_shadow::stop_deny_db_error(reason));
+                        }
+                    }
+                    db.answer_needs_you_bot_run(&input)
+                })
+                .await
+                {
                     Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
                     Err(err) => db_error_response(err, &b1),
                 };

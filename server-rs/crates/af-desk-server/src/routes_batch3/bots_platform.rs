@@ -1956,15 +1956,20 @@ fn delegation_policy_denied(
     reason_code: &str,
 ) -> Response<Full<Bytes>> {
     match reason_code {
-        "bot_paused" | "bot_archived" => ctx.err(
+        "bot_paused" => crate::policy_shadow::stop_deny_http_response(
+            af_protocol::policy::PolicyDenyReason::ScopePaused,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        "bot_archived" => ctx.err(
             StatusCode::CONFLICT,
             "bot_not_active",
             &format!("Bot {canonical_bot_id} is not active ({reason_code})"),
         ),
-        "estop_active" => ctx.err(
-            StatusCode::CONFLICT,
-            "estop_active",
-            "Emergency stop is active",
+        "estop_active" => crate::policy_shadow::stop_deny_http_response(
+            af_protocol::policy::PolicyDenyReason::EstopActive,
+            ctx.csp_host,
+            ctx.skip_csp,
         ),
         _ => ctx.err(
             StatusCode::FORBIDDEN,
@@ -2180,20 +2185,24 @@ async fn handle_room_delegate_af(
         .unwrap_or_else(|| format!("room:{room_id}"));
     let bid_for_policy = resolved_member_id.clone();
     let repo_for_policy = repo_target.clone();
+    let deleg_host_mode = ctx.host_state.current_mode();
     let policy_check = run_db(ctx.db, move |db| {
         let bot = db.get_bot(&bid_for_policy)?;
         let canonical_bot_id = bot["botId"].as_str().unwrap_or(&bid_for_policy).to_string();
         let state = bot["state"].as_str().unwrap_or("active").to_string();
+        let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &canonical_bot_id);
+        let stop_res =
+            crate::policy_shadow::enforce_stop_policy(db, deleg_host_mode, bot_paused, false);
         let decision = db.evaluate_af_delegation_policy(
             &canonical_bot_id,
             &repo_for_policy,
             room_tainted,
             None,
         )?;
-        Ok((canonical_bot_id, state, decision))
+        Ok((canonical_bot_id, state, stop_res, decision))
     })
     .await;
-    let (canonical_bot_id, bot_state, decision) = match policy_check {
+    let (canonical_bot_id, bot_state, stop_res, decision) = match policy_check {
         Ok(res) => res,
         Err(err) => return db_error_response(err, &b1),
     };
@@ -2204,6 +2213,9 @@ async fn handle_room_delegate_af(
             "bot_not_room_member",
             &format!("Bot {canonical_bot_id} is not an invited member of room {room_id}"),
         );
+    }
+    if let Err(reason) = stop_res {
+        return crate::policy_shadow::stop_deny_http_response(reason, ctx.csp_host, ctx.skip_csp);
     }
     if decision.effect == DecisionEffect::Deny {
         return delegation_policy_denied(ctx, &canonical_bot_id, &decision.reason_code);
@@ -3449,22 +3461,37 @@ async fn handle_room_card_commit(
                 .as_ref()
                 .map(|p| p.id.clone())
                 .unwrap_or_else(|| format!("room:{room_id}"));
+            let card_host_mode = ctx.host_state.current_mode();
             let policy_check = run_db(ctx.db, move |db| {
                 let bot = db.get_bot(&policy_bot_id)?;
                 let canonical_bot_id = bot["botId"].as_str().unwrap_or(&policy_bot_id).to_string();
+                let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &canonical_bot_id);
+                let stop_res = crate::policy_shadow::enforce_stop_policy(
+                    db,
+                    card_host_mode,
+                    bot_paused,
+                    false,
+                );
                 let decision = db.evaluate_af_delegation_policy(
                     &canonical_bot_id,
                     &policy_repo,
                     room_tainted,
                     None,
                 )?;
-                Ok((canonical_bot_id, decision))
+                Ok((canonical_bot_id, stop_res, decision))
             })
             .await;
-            let (policy_bot, decision) = match policy_check {
+            let (policy_bot, stop_res, decision) = match policy_check {
                 Ok(res) => res,
                 Err(err) => return db_error_response(err, &b1),
             };
+            if let Err(reason) = stop_res {
+                return crate::policy_shadow::stop_deny_http_response(
+                    reason,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            }
             if decision.effect == DecisionEffect::Deny {
                 return delegation_policy_denied(ctx, &policy_bot, &decision.reason_code);
             }
@@ -3952,12 +3979,21 @@ pub async fn handle(
                     "Releasing the E-STOP from this session requires a verified biometric signature, which this host cannot check yet. Release it from the desktop.",
                 ));
             }
-            let res = run_db(ctx.db, move |db| db.set_estop(enabled)).await;
-            if enabled {
-                ctx.realtime.computer_use.terminate_all_helpers().await;
-            } else if res.is_ok() {
-                ctx.realtime.computer_use.clear_estop_state();
-            }
+            let res = if enabled {
+                crate::policy_shadow::activate_estop_and_sweep(ctx.db, ctx.state, ctx.realtime)
+                    .await
+            } else {
+                let r = run_db(ctx.db, move |db| db.set_estop(false)).await;
+                if r.is_ok() {
+                    crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
+                        ctx.db,
+                        &ctx.state.orchestration().fleet,
+                    )
+                    .await;
+                    ctx.realtime.computer_use.clear_estop_state();
+                }
+                r
+            };
             return Some(match res {
                 Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
                 Err(err) => db_error_response(err, &b1),
@@ -4543,7 +4579,17 @@ async fn handle_bot_subroute(
             {
                 return Some(resp);
             }
-            let res = run_db(ctx.db, move |db| db.create_bot_run(&bot_id, &body)).await;
+            let run_host_mode = ctx.host_state.current_mode();
+            let res = run_db(ctx.db, move |db| {
+                let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bot_id);
+                if let Err(reason) =
+                    crate::policy_shadow::enforce_stop_policy(db, run_host_mode, bot_paused, false)
+                {
+                    return Err(crate::policy_shadow::stop_deny_db_error(reason));
+                }
+                db.create_bot_run(&bot_id, &body)
+            })
+            .await;
             return Some(match res {
                 Ok(v) => json_response_opts(
                     StatusCode::CREATED,
@@ -4798,7 +4844,7 @@ async fn handle_bot_subroute(
                 "Bot conversation not found",
             ));
         }
-        crate::bot_chat_runner::cancel_active_bot_conversation_turns(conv_id);
+        crate::bot_chat_runner::cancel_active_bot_conversation_turns(ctx.state, conv_id);
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true, "botId": bot_id, "conversationId": conv_id }),
@@ -4820,7 +4866,7 @@ async fn handle_bot_subroute(
         })
         .await;
         if res.is_ok() {
-            crate::bot_chat_runner::cancel_active_bot_conversation_turns(&cid_cancel);
+            crate::bot_chat_runner::cancel_active_bot_conversation_turns(ctx.state, &cid_cancel);
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
         }
         return Some(match res {
@@ -4908,14 +4954,27 @@ async fn handle_bot_subroute(
             .as_ref()
             .map_or_else(|| "unscoped".to_string(), |p| p.id.clone());
         let bid_for_policy = canonical_bot_id.clone();
-        let decision = match run_db(ctx.db, move |db| {
-            db.evaluate_af_delegation_policy(&bid_for_policy, &repo_for_policy, false, None)
+        let deleg_host_mode = ctx.host_state.current_mode();
+        let (stop_res, decision) = match run_db(ctx.db, move |db| {
+            let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bid_for_policy);
+            let stop_res =
+                crate::policy_shadow::enforce_stop_policy(db, deleg_host_mode, bot_paused, false);
+            let decision =
+                db.evaluate_af_delegation_policy(&bid_for_policy, &repo_for_policy, false, None)?;
+            Ok((stop_res, decision))
         })
         .await
         {
-            Ok(decision) => decision,
+            Ok(pair) => pair,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
+        if let Err(reason) = stop_res {
+            return Some(crate::policy_shadow::stop_deny_http_response(
+                reason,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         if decision.effect == DecisionEffect::Deny {
             return Some(delegation_policy_denied(
                 ctx,

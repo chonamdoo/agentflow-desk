@@ -106,6 +106,15 @@ pub struct SessionRecord {
     pub start_meta: Option<Value>,
 }
 
+pub const AF_SESSION_ID_PREFIX: &str = "af:";
+
+impl SessionRecord {
+    pub fn is_af_bound(&self) -> bool {
+        self.af_run.as_deref().is_some_and(|v| !v.trim().is_empty())
+            || self.id.starts_with(AF_SESSION_ID_PREFIX)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadRecord {
@@ -546,4 +555,69 @@ pub struct SessionLatestUsage {
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_write_tokens: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stub_session(id: &str, af_run: Option<&str>, af_run_compat: Option<&str>) -> SessionRecord {
+        SessionRecord {
+            id: id.to_string(),
+            project_id: None,
+            role: "worker".to_string(),
+            parent_session_id: None,
+            started_by: Value::Null,
+            purpose: String::new(),
+            work_key: String::new(),
+            scope: Value::Null,
+            progress: None,
+            title: None,
+            provider: "claude".to_string(),
+            account_id: None,
+            model: None,
+            effort: None,
+            autonomy: "auto".to_string(),
+            plan_mode: false,
+            checks: None,
+            status: "idle".to_string(),
+            cwd: "/tmp".to_string(),
+            worktree_path: None,
+            branch: None,
+            base_branch: None,
+            issue: None,
+            pr: None,
+            resume_token: None,
+            runner_id: None,
+            automation_run_id: None,
+            root_thread_id: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            ended_at: None,
+            archived_at: None,
+            worktree_removed_at: None,
+            forked_from: None,
+            af_run: af_run.map(ToString::to_string),
+            af_task: None,
+            af_attempt: None,
+            result: None,
+            start_error: None,
+            mcp_servers: None,
+            af_run_compat: af_run_compat.map(ToString::to_string),
+            af_scope: None,
+            session_mode: None,
+            lens: None,
+            start_meta: None,
+        }
+    }
+
+    #[test]
+    fn is_af_bound_uses_only_trusted_column_or_af_id_prefix() {
+        assert!(stub_session("s1", Some("run-123"), None).is_af_bound());
+        assert!(stub_session("af:proj:card:kind", None, None).is_af_bound());
+        assert!(!stub_session("s2", None, Some("spoofed")).is_af_bound());
+        assert!(!stub_session("s3", Some(""), Some("spoofed")).is_af_bound());
+        assert!(!stub_session("s4", Some("   "), Some("spoofed")).is_af_bound());
+        assert!(!stub_session("s5", None, None).is_af_bound());
+    }
 }

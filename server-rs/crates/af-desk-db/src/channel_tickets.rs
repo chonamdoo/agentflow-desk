@@ -825,10 +825,17 @@ impl DeskDb {
                     )
                     .optional()?
                     .as_deref()
-                    == Some("1");
-                if estop_active {
-                    return Err(DbError::Conflict {
-                        code: "estop_active",
+                    .is_some_and(|v| matches!(v, "1" | "true" | "on"));
+                if let Some(reason) =
+                    af_protocol::policy::stop_decision(&af_protocol::policy::StopInput {
+                        host_mode: af_protocol::HostMode::Normal,
+                        estop: estop_active,
+                        scope_paused: false,
+                        project_paused: false,
+                    })
+                {
+                    return Err(DbError::Forbidden {
+                        code: reason.as_str(),
                         message: "Cannot resume bot run while E-Stop is active".to_string(),
                     });
                 }

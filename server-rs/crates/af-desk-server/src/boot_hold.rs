@@ -133,12 +133,16 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
                 "fork" | "handoff" | "review" | "side-chat" | "messages" | "compact",
             ]
             | ["sessions", _, "queue", _, "send-now"]
-            | ["bots", _, "runs" | "messages"]
+            | ["bots", _, "runs" | "messages" | "delegate-af"]
             | ["bots", _, "routines" | "workflows", _, "run"]
             | ["bots", _, "approvals", _, "execute"]
-            | ["bots", "rooms", _, "messages" | "advance"]
+            | ["bots", "rooms", _, "messages" | "advance" | "delegate-af"]
             | ["bots", "rooms", _, "cards", _, "commit"]
-            | ["rooms", _, "messages" | "advance" | "chains" | "trigger"]
+            | [
+                "rooms",
+                _,
+                "messages" | "advance" | "chains" | "trigger" | "delegate-af"
+            ]
             | ["rooms", _, "cards", _, "commit"]
             | ["qa", "sessions"]
             | ["qa", "browser", "sessions"]
