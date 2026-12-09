@@ -126,8 +126,7 @@ export function KillSwitchButton({
     client: typeof client;
     projectId: string | null;
   } | null>(null);
-  const confirm =
-    prompt?.client === client && prompt.projectId === projectId ? prompt.action : null;
+  const confirm = prompt?.client === client && prompt.projectId === projectId ? prompt.action : null;
   const [limit, setLimit] = useState<string>("none");
   const kill = useMutation({
     mutationFn: (req: {
@@ -138,11 +137,9 @@ export function KillSwitchButton({
     }): Promise<GlobalStopSetting | ProjectStopSetting | KillSwitchResponse> => {
       if (scope === "global") {
         if (req.on) return client.factory.setGlobalKillSwitch({ active: true });
-        return client.factory.setGlobalKillSwitch(
-          req.revision === undefined
-            ? { on: false }
-            : { active: false, expectedRevision: req.revision },
-        );
+        return client.factory.setGlobalKillSwitch(req.revision === undefined
+          ? { on: false }
+          : { active: false, expectedRevision: req.revision });
       }
       return client.factory.killSwitch(scope, req.on, {
         mode: req.mode,
@@ -157,15 +154,10 @@ export function KillSwitchButton({
         );
         toast.success(res.killSwitch ? "Global stop setting is on" : "Global stop setting is off");
       } else if ("state" in res) {
-        toast.success(
-          res.state === "stopped" ? "Project stop setting is on" : "Project stop setting is off",
-        );
+        toast.success(res.state === "stopped" ? "Project stop setting is on" : "Project stop setting is off");
       } else toastResult(res, req.on ? (req.mode ?? "now") : "off");
     },
-    onError: (e) =>
-      toast.error(global ? "Check the global stop setting" : "Couldn't change the kill switch", {
-        description: e.message,
-      }),
+    onError: (e) => toast.error(global ? "Check the global stop setting" : "Couldn't change the kill switch", { description: e.message }),
     onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: factoryKeys.all });
       if (global) void queryClient.invalidateQueries({ queryKey: snapshotKey });

@@ -1974,40 +1974,46 @@ const storedChoiceBlock = (evidence: Record<string, unknown>) =>
   });
 
 describe("conversation_ref evidence chips (dc4-web)", () => {
-  it("renders every stored-evidence fixture case as the expected chip or invalid_evidence", () => {
+  it("renders every stored-evidence fixture case as the exact chip or invalid_evidence", () => {
     const fixture = loadConversationRefFixture<StoredChipFixture>("03-stored-evidence-chips.json");
     expect(fixture.cases.length).toBeGreaterThan(0);
     for (const tc of fixture.cases) {
-      const { container, unmount } = render(
+      const surface = render(
         <GenUiSurface agentName="설계 봇" block={storedChoiceBlock(tc.evidence)} />,
       );
-      const text = container.textContent ?? "";
+      const text = surface.container.textContent ?? "";
+      surface.unmount();
       if (tc.expected.valid && tc.expected.chip) {
         const { label, primary, secondary } = tc.expected.chip;
-        expect(text, tc.id).toContain(`${label}${primary}${secondary ?? ""}`);
         expect(text, tc.id).not.toContain("(근거 형식 오류)");
+        const chip = render(<DecisionEvidenceItemView item={tc.evidence as never} />);
+        expect(chip.container.firstElementChild?.textContent, tc.id).toBe(
+          `${label}${primary}${secondary ?? ""}`,
+        );
+        chip.unmount();
       } else {
         expect(text, tc.id).toContain("(근거 형식 오류)");
         expect(text, tc.id).not.toContain("대화“");
       }
-      unmount();
     }
   });
 
-  it("renders the expected chips for every host-stored conversation_ref in the verification fixture", () => {
+  it("renders the expected chip for every host-stored conversation_ref in the verification fixture", () => {
     const fixture = loadConversationRefFixture<QuoteVerificationFixture>(
       "01-quote-verification.json",
     );
     const withChips = fixture.cases.filter((tc) => tc.expected.chips);
     expect(withChips.length).toBeGreaterThan(0);
     for (const tc of withChips) {
-      const [evidence] = tc.expected.evidence ?? [];
-      const { container, unmount } = render(
-        <GenUiSurface agentName="설계 봇" block={storedChoiceBlock(evidence ?? {})} />,
-      );
-      for (const chip of tc.expected.chips ?? [])
-        expect(container.textContent, tc.id).toContain(`대화${chip}`);
-      unmount();
+      const items = tc.expected.evidence ?? [];
+      expect(items.length, tc.id).toBe(tc.expected.chips?.length);
+      items.forEach((evidence, idx) => {
+        const chip = render(<DecisionEvidenceItemView item={evidence as never} />);
+        expect(chip.container.firstElementChild?.textContent, tc.id).toBe(
+          `대화${tc.expected.chips?.[idx]}`,
+        );
+        chip.unmount();
+      });
     }
   });
 
@@ -2059,6 +2065,17 @@ describe("conversation_ref evidence chips (dc4-web)", () => {
 
   it("appends the fixture suffix after unverified claim text and omits unknown codes", () => {
     const fixture = loadConversationRefFixture<StoredChipFixture>("03-stored-evidence-chips.json");
+    for (const [code, suffix] of Object.entries(fixture.unverifiedLabels)) {
+      const { container, unmount } = render(
+        <DecisionUnverifiedSection
+          items={[{ text: "주장", code }]}
+          overflow={0}
+          optionLabelsById={new Map()}
+        />,
+      );
+      expect(container.querySelector("li")?.textContent, code).toBe(`주장${suffix}`);
+      unmount();
+    }
     for (const tc of fixture.unverifiedCases) {
       const { container, unmount } = render(
         <DecisionUnverifiedSection
