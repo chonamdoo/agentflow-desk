@@ -118,6 +118,7 @@ SERVER_TEST_TARGETS=(
   "pm_swarm_mcp_e2e"
   "room_skill_mcp_e2e"
   "agy_pm_sandbox_e2e"
+  "dc3_grounding_wiring_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
@@ -129,6 +130,9 @@ SERVER_LIB_TEST_FILTERS=(
   "turn_failover_history"
   "ensure_provider_supports_permission"
   "bot_workspace_write"
+  "decision_grounding"
+  "session_genui"
+  "file_line_check"
 )
 
 G1_SERVER_PKGS=(

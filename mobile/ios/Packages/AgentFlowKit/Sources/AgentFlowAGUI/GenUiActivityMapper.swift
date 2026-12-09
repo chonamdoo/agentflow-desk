@@ -7,8 +7,32 @@ import Foundation
 /// The server sends `messageId = "genui:<blockId>"` and the validated block as `content`, with
 /// its own `blockId` and `status` (`open` or `submitted`). The block id is the one the submit
 /// route takes.
+public struct CoreGenUiBlock: Identifiable, Sendable, Equatable {
+    public let fenceIndex: Int
+    public let block: GenUiBlock
+    public var id: String { block.id }
+
+    public init(fenceIndex: Int, block: GenUiBlock) {
+        self.fenceIndex = fenceIndex
+        self.block = block
+    }
+}
+
 public enum GenUiActivityMapper {
     public static let activityType = "genui"
+
+    public static func blocks(fromCoreGenuiBlocksJson json: String?, agentName: String) -> [CoreGenUiBlock] {
+        guard let json, let entries = try? JSONDecoder().decode(JsonValue.self, from: Data(json.utf8)) else { return [] }
+        return objects(entries).enumerated().compactMap { index, entry -> CoreGenUiBlock? in
+            guard case .object(var content)? = entry["block"] else { return nil }
+            let fenceIndex = number(entry["fenceIndex"]).map(Int.init) ?? index
+            let blockId = string(entry["blockId"]) ?? "core-fence-\(fenceIndex)"
+            content["blockId"] = .string(blockId)
+            content["status"] = .string("submitted")
+            let item = AgUiActivityItem(id: "\(activityType):\(blockId)", activityType: activityType, content: content, timestamp: 0)
+            return block(from: item, agentName: agentName).map { CoreGenUiBlock(fenceIndex: fenceIndex, block: $0) }
+        }
+    }
 
     public static func block(from item: AgUiActivityItem, agentName: String) -> GenUiBlock? {
         guard item.activityType.lowercased() == activityType else { return nil }
@@ -56,13 +80,19 @@ public enum GenUiActivityMapper {
         let container = resolveDecisionContainer(content: c, allowOptions: allowOptions)
         let rawOptions: [GenUiOption] = if allowOptions, let container {
             optionObjects(in: container).compactMap { o -> GenUiOption? in
-                guard let rawId = string(o["id"]), let t = string(o["title"]) ?? string(o["label"]) else { return nil }
+                guard let rawId = string(o["id"]) else { return nil }
                 let id = DecisionEvidenceValidator.cleanText(rawId, preserveNewlines: false)
                 guard !id.isEmpty else { return nil }
+                let name = ["title", "label"]
+                    .lazy.compactMap { string(o[$0]).map { DecisionEvidenceValidator.cleanText($0, preserveNewlines: false) } }
+                    .first(where: { !$0.isEmpty }) ?? id
+                let detail = ["subtitle", "detail"]
+                    .lazy.compactMap { string(o[$0]).map { DecisionEvidenceValidator.cleanText($0, preserveNewlines: false) } }
+                    .first(where: { !$0.isEmpty }) ?? ""
                 return GenUiOption(
                     id: id,
-                    title: DecisionEvidenceValidator.cleanText(t, preserveNewlines: false),
-                    subtitle: DecisionEvidenceValidator.cleanText(string(o["subtitle"]) ?? string(o["detail"]) ?? "", preserveNewlines: false),
+                    title: name,
+                    subtitle: detail,
                     selected: bool(o["selected"]),
                     claims: DecisionEvidenceJsonParser.parseOptionClaims(from: o)
                 )

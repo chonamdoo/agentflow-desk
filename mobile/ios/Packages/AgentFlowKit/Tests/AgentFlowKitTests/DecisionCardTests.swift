@@ -496,4 +496,65 @@ final class DecisionCardTests: XCTestCase {
         XCTAssertEqual(lineEndCard.decisionEvidence.unverified.map(\.text), ["문자열 끝줄", "소수 끝줄"])
         XCTAssertEqual(lineEndCard.decisionEvidence.unverified.map(\.code), ["invalid_evidence", "invalid_evidence"])
     }
+
+    func testCoreGenuiBlocksFixtureShowsGroundingCodesUnderUnverified() throws {
+        var url = URL(fileURLWithPath: #filePath)
+        for _ in 0..<7 { url.deleteLastPathComponent() }
+        url.appendPathComponent("design/fixtures/decision-cards/core-a2ui/01-grounding-choice-list.json")
+        let fixture = try JSONDecoder().decode([String: JsonValue].self, from: Data(contentsOf: url))
+        let genuiBlocks = try XCTUnwrap(fixture["expected"]?.objectValue?["genuiBlocks"])
+
+        let json = try XCTUnwrap(String(data: JSONEncoder().encode(genuiBlocks), encoding: .utf8))
+        let blocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "봇")
+        let coreBlock = try XCTUnwrap(blocks.first)
+        let block = coreBlock.block
+        XCTAssertEqual(blocks.count, 1)
+        XCTAssertEqual(coreBlock.fenceIndex, 0)
+        XCTAssertEqual(block.options.map(\.id), ["a", "b"])
+        XCTAssertEqual(block.decisionEvidence.unverified.map(\.code), ["file_not_found", "line_out_of_range"])
+
+        let texts = DecisionCardPresentation(block: block).allVisibleTexts
+        let header = try XCTUnwrap(texts.firstIndex(of: "[미확인]"))
+        let missing = try XCTUnwrap(texts.firstIndex(of: "(파일 없음)"))
+        let outOfRange = try XCTUnwrap(texts.firstIndex(of: "(줄 범위 밖)"))
+        XCTAssertLessThan(header, missing)
+        XCTAssertLessThan(missing, outOfRange)
+        XCTAssertTrue(texts.contains("없는 파일 근거"))
+        XCTAssertTrue(texts.contains("줄 초과 근거"))
+    }
+
+    func testFixtureAssistantTextStripsReplacedFenceAndKeepsSurroundingText() throws {
+        var url = URL(fileURLWithPath: #filePath)
+        for _ in 0..<7 { url.deleteLastPathComponent() }
+        url.appendPathComponent("design/fixtures/decision-cards/core-a2ui/01-grounding-choice-list.json")
+        let fixture = try JSONDecoder().decode([String: JsonValue].self, from: Data(contentsOf: url))
+        let text = try XCTUnwrap(fixture["assistantText"]?.stringValue)
+
+        XCTAssertEqual(
+            MarkdownBlockParser.splitting(text, replacingA2UiFences: [0]),
+            [.text("두 안 중 하나를 골라 주세요."), .fence(0)]
+        )
+        let untouched = MarkdownBlockParser.splitting(text, replacingA2UiFences: [])
+        XCTAssertEqual(untouched.count, 1)
+        guard case .text(let raw) = untouched[0] else { return XCTFail("expected text") }
+        XCTAssertTrue(raw.contains("```a2ui"))
+
+        let mixed = "앞\n```swift\nlet a = 1\n```\n중간\n```a2ui\n{}\n```\n```a2ui\n{}\n```\n뒤"
+        XCTAssertEqual(
+            MarkdownBlockParser.splitting(mixed, replacingA2UiFences: [1]),
+            [.text("앞\n```swift\nlet a = 1\n```\n중간\n```a2ui\n{}\n```"), .fence(1), .text("뒤")]
+        )
+    }
+
+    func testGenuiFenceCountsTowardFenceIndexCaseInsensitively() {
+        let text = "앞\n```GenUI\n{}\n```\n중간\n```a2ui\n{}\n```\n뒤"
+        XCTAssertEqual(
+            MarkdownBlockParser.splitting(text, replacingA2UiFences: [1]),
+            [.text("앞\n```GenUI\n{}\n```\n중간"), .fence(1), .text("뒤")]
+        )
+        XCTAssertEqual(
+            MarkdownBlockParser.splitting(text, replacingA2UiFences: [0]),
+            [.text("앞"), .fence(0), .text("중간\n```a2ui\n{}\n```\n뒤")]
+        )
+    }
 }

@@ -237,16 +237,22 @@ public struct DecisionUnverifiedSectionView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let items: [DecisionCardPresentation.UnverifiedDisplay]
     private let overflowText: String?
-    public init(items: [DecisionCardPresentation.UnverifiedDisplay], overflowText: String? = nil) {
-        self.items = items; self.overflowText = overflowText
+    private let skippedText: String?
+    public init(items: [DecisionCardPresentation.UnverifiedDisplay], overflowText: String? = nil, skippedText: String? = nil) {
+        self.items = items; self.overflowText = overflowText; self.skippedText = skippedText
     }
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        if !items.isEmpty || overflowText != nil {
+        if !items.isEmpty || overflowText != nil || skippedText != nil {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 Divider().overlay(palette.line)
-                DecisionDashedPill(glyph: "?", text: DecisionCardCopy.unverifiedHeader)
+                HStack(spacing: AgentFlowSpace.u2) {
+                    if !items.isEmpty || overflowText != nil {
+                        DecisionDashedPill(glyph: "?", text: DecisionCardCopy.unverifiedHeader)
+                    }
+                    if let skippedText { Text(skippedText).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3) }
+                }
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                         if let chip = item.contextChip { KindTag(chip) }

@@ -901,4 +901,130 @@ class ProjectSessionViewModelTest {
             runCurrent()
         }
     }
+
+    private fun choiceRepo(
+        status: String,
+        messages: List<ProjectSessionMessage>,
+        sent: MutableList<String>,
+        result: suspend () -> Result<String>,
+    ) = object : ProjectSessionRepository {
+        override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
+            ProjectSessionDetail(
+                session = ProjectSessionSummary(sessionId = sessionId, projectId = "p", title = "t", status = status),
+                messages = messages.toImmutableList(),
+            ),
+        )
+
+        override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> {
+            sent += text
+            return result()
+        }
+    }
+
+    private val assistantLast = listOf(
+        ProjectSessionMessage("m1", BotChatRole.USER, "질문"),
+        ProjectSessionMessage("m2", BotChatRole.ASSISTANT, "답"),
+    )
+
+    @Test
+    fun submitChoiceSendsOptionNameWithoutTouchingDraft() = runTest(testDispatcher) {
+        val sent = mutableListOf<String>()
+        val vm = ProjectSessionViewModel(choiceRepo("idle", assistantLast, sent) { Result.success("running") })
+        vm.openSession("s1")
+        runCurrent()
+        vm.editInput("작성 중인 초안")
+
+        vm.submitChoice("안 A")
+        runCurrent()
+
+        assertEquals(listOf("안 A"), sent)
+        assertEquals("작성 중인 초안", vm.state.value.inputText)
+        vm.closeSession()
+        runCurrent()
+    }
+
+    @Test
+    fun submitChoiceDoesNotClearADraftEqualToTheChoice() = runTest(testDispatcher) {
+        val sent = mutableListOf<String>()
+        val vm = ProjectSessionViewModel(choiceRepo("idle", assistantLast, sent) { Result.success("running") })
+        vm.openSession("s1")
+        runCurrent()
+        vm.editInput("안 A")
+
+        vm.submitChoice("안 A")
+        runCurrent()
+
+        assertEquals("안 A", vm.state.value.inputText)
+        vm.closeSession()
+        runCurrent()
+    }
+
+    @Test
+    fun submitChoiceIsIgnoredWhilePendingAndAllowedAgainAfterFailure() = runTest(testDispatcher) {
+        val sent = mutableListOf<String>()
+        val gate = CompletableDeferred<Result<String>>()
+        val vm = ProjectSessionViewModel(choiceRepo("idle", assistantLast, sent) { gate.await() })
+        vm.openSession("s1")
+        runCurrent()
+
+        vm.submitChoice("안 A")
+        runCurrent()
+        assertTrue(vm.state.value.isSending)
+        assertFalse(vm.state.value.canSubmitChoice)
+        vm.submitChoice("안 B")
+        runCurrent()
+        assertEquals(listOf("안 A"), sent)
+
+        gate.complete(Result.failure(IllegalStateException("네트워크 오류")))
+        runCurrent()
+
+        assertFalse(vm.state.value.isSending)
+        assertTrue(vm.state.value.canSubmitChoice)
+        vm.submitChoice("안 B")
+        runCurrent()
+        assertEquals(listOf("안 A", "안 B"), sent)
+        vm.closeSession()
+        runCurrent()
+    }
+
+    @Test
+    fun submitChoiceStaysClosedAfterSuccessUntilANewerMessageArrives() = runTest(testDispatcher) {
+        val sent = mutableListOf<String>()
+        val vm = ProjectSessionViewModel(choiceRepo("idle", assistantLast, sent) { Result.success("idle") })
+        vm.openSession("s1")
+        runCurrent()
+
+        vm.submitChoice("안 A")
+        runCurrent()
+        assertFalse(vm.state.value.canSubmitChoice)
+        vm.submitChoice("안 B")
+        runCurrent()
+
+        assertEquals(listOf("안 A"), sent)
+        vm.closeSession()
+        runCurrent()
+    }
+
+    @Test
+    fun submitChoiceIsIgnoredForArchivedActiveOrAnsweredSessions() = runTest(testDispatcher) {
+        val cases = mapOf(
+            "archived" to assistantLast,
+            "running" to assistantLast,
+            "idle" to assistantLast + ProjectSessionMessage("m3", BotChatRole.USER, "이미 답함"),
+        )
+        cases.forEach { (status, messages) ->
+            val sent = mutableListOf<String>()
+            val vm = ProjectSessionViewModel(choiceRepo(status, messages, sent) { Result.success("running") })
+            vm.openSession("s-$status")
+            runCurrent()
+
+            vm.submitChoice("안 A")
+            runCurrent()
+
+            assertTrue(status, sent.isEmpty())
+            assertFalse(status, vm.state.value.canSubmitChoice)
+            vm.closeSession()
+            runCurrent()
+        }
+    }
 }

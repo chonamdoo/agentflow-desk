@@ -819,6 +819,9 @@ data class ProjectSessionSummary(
     val isActiveTurn: Boolean
         get() = isActiveTurnStatus(status)
 
+    val isArchived: Boolean
+        get() = status.trim().equals("archived", ignoreCase = true)
+
     companion object {
         private val ACTIVE_TURN_STATUSES = setOf("running", "starting", "queued")
 
@@ -864,7 +867,80 @@ data class ProjectSessionMessage(
     val content: String,
     val createdAtEpochMs: Long = 0L,
     val isError: Boolean = false,
-)
+    val genuiBlocks: ImmutableList<GenUiGateResult> = persistentListOf(),
+    val renderedFenceIndices: ImmutableList<Int> = persistentListOf(),
+) {
+    val displayContent: String
+        get() = InlineA2UiFences.strip(content, renderedFenceIndices)
+}
+
+data class InlineA2UiFence(val index: Int, val json: String, val firstLine: Int, val lastLine: Int)
+
+object InlineA2UiFences {
+    private val lineBreak = Regex("\r\n|\n|\r")
+
+    private class Open(val char: Char, val length: Int, val isTarget: Boolean)
+
+    private fun parseOpen(trimmed: String): Open? {
+        val first = trimmed.firstOrNull() ?: return null
+        if (first != '`' && first != '~') return null
+        val length = trimmed.takeWhile { it == first }.length
+        if (length < 3) return null
+        val info = trimmed.substring(length)
+        if (first == '`' && info.contains('`')) return null
+        val lang = info.trim()
+        return Open(first, length, lang.equals("a2ui", ignoreCase = true) || lang.equals("genui", ignoreCase = true))
+    }
+
+    private fun isClose(trimmed: String, open: Open): Boolean {
+        val length = trimmed.takeWhile { it == open.char }.length
+        return length >= open.length && trimmed.substring(length).isBlank()
+    }
+
+    private fun splitLines(text: String): List<String> {
+        val lines = text.split(lineBreak)
+        return if (lines.size > 1 && lines.last().isEmpty()) lines.dropLast(1) else lines
+    }
+
+    private fun scan(lines: List<String>): List<InlineA2UiFence> {
+        val fences = mutableListOf<InlineA2UiFence>()
+        var open: Open? = null
+        var openLine = 0
+        val code = mutableListOf<String>()
+        lines.forEachIndexed { number, line ->
+            val trimmed = line.trimStart()
+            val current = open
+            if (current == null) {
+                parseOpen(trimmed)?.let {
+                    open = it
+                    openLine = number
+                    code.clear()
+                }
+            } else if (isClose(trimmed, current)) {
+                if (current.isTarget) fences += InlineA2UiFence(fences.size, code.joinToString("\n"), openLine, number)
+                open = null
+                code.clear()
+            } else {
+                code += line
+            }
+        }
+        val tail = open
+        if (tail != null && tail.isTarget) fences += InlineA2UiFence(fences.size, code.joinToString("\n"), openLine, lines.lastIndex)
+        return fences
+    }
+
+    fun extract(text: String): List<InlineA2UiFence> = scan(splitLines(text))
+
+    fun strip(text: String, indices: Collection<Int>): String {
+        if (indices.isEmpty()) return text
+        val lines = splitLines(text)
+        val removed = BooleanArray(lines.size)
+        scan(lines).forEach { fence ->
+            if (fence.index in indices) for (n in fence.firstLine..fence.lastLine) removed[n] = true
+        }
+        return lines.filterIndexed { n, _ -> !removed[n] }.joinToString("\n")
+    }
+}
 
 @Immutable
 data class ProjectSessionDetail(

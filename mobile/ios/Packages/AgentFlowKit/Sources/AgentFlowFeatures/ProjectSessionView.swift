@@ -1,3 +1,4 @@
+import AgentFlowAGUI
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
@@ -40,6 +41,9 @@ public struct ProjectSessionView: View {
         self.estopActive = estopActive
         self.hostMode = hostMode
     }
+
+    @State private var submittedChoiceBlockIds: Set<String> = []
+    @State private var pendingChoiceBlockId: String?
 
     private var canCompose: Bool {
         sessionScope != .readonly
@@ -100,8 +104,17 @@ public struct ProjectSessionView: View {
                     )
                 }
 
-                ForEach(state.messages) { message in
-                    messageCard(message, palette: palette)
+                let choiceSession = state.session ?? cachedSession
+                let choiceTurnInFlight = state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true)
+                let choiceBlocked = choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
+                let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
+                ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
+                    let isLatest = offset == lastAssistantOffset && !state.messages[(offset + 1)...].contains { $0.role == .user }
+                    messageCard(
+                        message,
+                        palette: palette,
+                        canChoose: isLatest && canCompose && !choiceBlocked
+                    )
                 }
 
                 let isTurnInFlight = state.isTurnInFlight
@@ -163,6 +176,10 @@ public struct ProjectSessionView: View {
         }
         .onAppear {
             store.send(.open(sessionId: sessionId, projectName: projectName, cachedSession: cachedSession))
+        }
+        .onChange(of: state.confirmedChoiceCount) { _, _ in
+            if let pending = pendingChoiceBlockId { submittedChoiceBlockIds.insert(pending) }
+            pendingChoiceBlockId = nil
         }
         .onChange(of: scenePhase) { oldPhase, newPhase in
             Self.handleScenePhaseChange(from: oldPhase, to: newPhase, store: store)
@@ -242,7 +259,7 @@ public struct ProjectSessionView: View {
     }
 
     @ViewBuilder
-    private func messageCard(_ message: ProjectSessionMessage, palette: AgentFlowPalette) -> some View {
+    private func messageCard(_ message: ProjectSessionMessage, palette: AgentFlowPalette, canChoose: Bool) -> some View {
         if message.role == .user {
             HStack {
                 Spacer(minLength: 32)
@@ -264,6 +281,8 @@ public struct ProjectSessionView: View {
         } else if message.isError {
             RefusalNoticeBanner(title: "실행 오류", detail: message.content)
         } else {
+            let coreBlocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
+            let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(coreBlocks.map(\.fenceIndex)))
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("어시스턴트")
@@ -274,18 +293,42 @@ public struct ProjectSessionView: View {
                         CopyTextButton(text: message.content)
                     }
                 }
-                MarkdownText(
-                    message.content,
-                    font: AgentFlowFont.ui,
-                    color: palette.fg,
-                    lineSpacing: 4
-                )
-                .textSelection(.enabled)
+                ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                    switch segment {
+                    case .text(let text):
+                        MarkdownText(
+                            text,
+                            font: AgentFlowFont.ui,
+                            color: palette.fg,
+                            lineSpacing: 4
+                        )
+                        .textSelection(.enabled)
+                    case .fence(let fenceIndex):
+                        if let core = coreBlocks.first(where: { $0.fenceIndex == fenceIndex }) {
+                            coreBlockView(core.block, canChoose: canChoose)
+                        }
+                    }
+                }
             }
             .padding(AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, alignment: .leading)
             .agentFlowCard()
         }
+    }
+
+    @ViewBuilder
+    private func coreBlockView(_ block: GenUiBlock, canChoose: Bool) -> some View {
+        let isChoice = block.rawKind == GenUiAllowedKind.choiceList.rawValue
+        let isSubmitted = submittedChoiceBlockIds.contains(block.id) || !isChoice
+        GenUiFrameView(
+            block: block,
+            isSubmitted: isSubmitted,
+            onSelectChoice: isChoice && canChoose ? { optionId in
+                guard let option = block.options.first(where: { $0.id == optionId }) else { return }
+                pendingChoiceBlockId = block.id
+                store.send(.submitChoice(option.title))
+            } : nil
+        )
     }
 
     @ViewBuilder

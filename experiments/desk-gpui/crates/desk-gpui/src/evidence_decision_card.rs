@@ -398,6 +398,8 @@ pub fn format_unverified_row(
         Some("invalid_evidence") => format!("{base} (근거 형식 오류)"),
         Some("option_mismatch") => format!("{base} (추천 대상 옵션 없음)"),
         Some("evidence_rejected") => format!("{base} (근거 구조 오류로 전체 제외)"),
+        Some("file_not_found") => format!("{base} (파일 없음)"),
+        Some("line_out_of_range") => format!("{base} (줄 범위 밖)"),
         _ => base,
     };
     Some(UnverifiedRowView { source_chip, text })
@@ -405,6 +407,10 @@ pub fn format_unverified_row(
 
 pub fn format_unverified_overflow(overflow: u32) -> Option<String> {
     (overflow > 0).then(|| format!("외 {overflow}건"))
+}
+
+pub fn format_grounding_skipped(skipped: u32) -> Option<String> {
+    (skipped > 0).then(|| format!("검사 생략 {skipped}건"))
 }
 
 pub fn format_triangulation_source_label(raw: &str) -> String {
@@ -968,15 +974,30 @@ fn render_recommendation_block(rec: &RecommendationView, p: &ThemePalette) -> Di
         .border_color(p.tint_border(p.ember))
         .child(head)
         .child(tbox(rec.reason.clone(), Tone::Ui, p.fg).w_full());
-    if !rec.evidence.is_empty() {
-        let ev = col(space::S1U).children(
-            rec.evidence
-                .iter()
-                .map(|c| render_evidence_chip(c, p, false)),
-        );
+    if let Some(ev) = render_recommendation_chip_views(&rec.evidence, p) {
         block = block.child(ev);
     }
     block
+}
+
+pub fn render_recommendation_chip_views(
+    chips: &[EvidenceChipView],
+    p: &ThemePalette,
+) -> Option<Div> {
+    (!chips.is_empty())
+        .then(|| col(space::S1U).children(chips.iter().map(|c| render_evidence_chip(c, p, false))))
+}
+
+pub fn recommendation_evidence_chips(
+    evidence: &CardEvidence,
+    labels: &HashMap<String, String>,
+) -> Vec<EvidenceChipView> {
+    evidence
+        .recommendation
+        .as_ref()
+        .and_then(|r| build_recommendation_view(r, labels))
+        .map(|rec| rec.evidence)
+        .unwrap_or_default()
 }
 
 pub fn render_room_evidence_header(
@@ -1000,6 +1021,16 @@ pub fn render_genui_evidence_header(
     labels: &HashMap<String, String>,
     p: &ThemePalette,
 ) -> Option<Div> {
+    render_evidence_header(evidence, has_evidence, true, labels, p)
+}
+
+pub fn render_evidence_header(
+    evidence: &CardEvidence,
+    has_evidence: bool,
+    include_recommendation: bool,
+    labels: &HashMap<String, String>,
+    p: &ThemePalette,
+) -> Option<Div> {
     if !has_evidence {
         return None;
     }
@@ -1007,10 +1038,11 @@ pub fn render_genui_evidence_header(
         .w_full()
         .mb(px(space::S1U));
     let mut header = div().w_full().flex().flex_col().child(notice);
-    if let Some(rec) = evidence
-        .recommendation
-        .as_ref()
-        .and_then(|r| build_recommendation_view(r, labels))
+    if include_recommendation
+        && let Some(rec) = evidence
+            .recommendation
+            .as_ref()
+            .and_then(|r| build_recommendation_view(r, labels))
     {
         header = header.child(render_recommendation_block(&rec, p));
     }
@@ -1077,20 +1109,35 @@ pub fn render_unverified_section(
     labels: &HashMap<String, String>,
     p: &ThemePalette,
 ) -> Option<Div> {
+    render_unverified_section_with_heading(evidence, labels, p, UNVERIFIED_HEADING_KO, 0)
+}
+
+pub fn render_unverified_section_with_heading(
+    evidence: &CardEvidence,
+    labels: &HashMap<String, String>,
+    p: &ThemePalette,
+    heading: &str,
+    grounding_skipped: u32,
+) -> Option<Div> {
+    let heading = heading.trim();
+    let skipped = format_grounding_skipped(grounding_skipped);
     let rows: Vec<_> = evidence
         .unverified
         .iter()
         .filter_map(|i| format_unverified_row(i, labels))
         .collect();
     let overflow = format_unverified_overflow(evidence.unverified_overflow);
-    if rows.is_empty() && overflow.is_none() {
+    let shows_heading = !heading.is_empty() && (!rows.is_empty() || overflow.is_some());
+    if !shows_heading && skipped.is_none() {
         return None;
     }
-    let head = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .child(dashed_unfilled_pill(p, "?", UNVERIFIED_HEADING_KO));
+    let mut head = wrap_row(space::S1_5U).w_full().items_center();
+    if shows_heading {
+        head = head.child(dashed_unfilled_pill(p, "?", heading.to_string()));
+    }
+    if let Some(note) = skipped {
+        head = head.child(tbox(note, Tone::Xs2, p.fg3));
+    }
     let mut sec = col(space::S1_5U)
         .mt(px(space::S3U))
         .pt(px(space::S2_5U))

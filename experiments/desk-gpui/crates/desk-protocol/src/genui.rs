@@ -588,35 +588,69 @@ impl GenUiField {
 }
 
 /// Selectable option entry inside a `choice_list` GenUI block.
+///
+/// The display name is the first non-blank of `title`, `label`, `id`; the subtitle is the first non-blank of `subtitle`, `detail`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "GenUiOptionWire")]
 pub struct GenUiOption {
-    #[serde(default, deserialize_with = "null_as_default")]
     pub id: String,
-    #[serde(default, alias = "label", deserialize_with = "null_as_default")]
     pub title: String,
-    #[serde(default, alias = "detail", deserialize_with = "null_as_default")]
     pub subtitle: String,
-    #[serde(default, deserialize_with = "null_as_default")]
     pub selected: bool,
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "deserialize_claims_lossy"
-    )]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub impact: Vec<EvidenceClaim>,
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "deserialize_claims_lossy"
-    )]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pros: Vec<EvidenceClaim>,
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "deserialize_claims_lossy"
-    )]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cons: Vec<EvidenceClaim>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GenUiOptionWire {
+    #[serde(default, deserialize_with = "null_as_default")]
+    id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    title: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    label: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    subtitle: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    detail: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    selected: bool,
+    #[serde(default, deserialize_with = "deserialize_claims_lossy")]
+    impact: Vec<EvidenceClaim>,
+    #[serde(default, deserialize_with = "deserialize_claims_lossy")]
+    pros: Vec<EvidenceClaim>,
+    #[serde(default, deserialize_with = "deserialize_claims_lossy")]
+    cons: Vec<EvidenceClaim>,
+}
+
+fn first_non_blank(candidates: [String; 2]) -> String {
+    let [first, second] = candidates;
+    if !first.trim().is_empty() {
+        first
+    } else {
+        second
+    }
+}
+
+impl From<GenUiOptionWire> for GenUiOption {
+    fn from(wire: GenUiOptionWire) -> Self {
+        let title = first_non_blank([wire.title, wire.label]);
+        let title = first_non_blank([title, wire.id.clone()]);
+        Self {
+            subtitle: first_non_blank([wire.subtitle, wire.detail]),
+            title,
+            id: wire.id,
+            selected: wire.selected,
+            impact: wire.impact,
+            pros: wire.pros,
+            cons: wire.cons,
+        }
+    }
 }
 
 /// Progress row inside a `progress_group` GenUI block.
@@ -1300,6 +1334,15 @@ impl GenUiBlock {
     pub fn decision_evidence(&self) -> CardEvidence {
         let (_, _, guarded_evidence) = self.resolve_stored_decision();
         guarded_evidence
+    }
+
+    /// Returns the number of `file_line` evidence items the core skipped checking (`groundingSkipped`).
+    pub fn grounding_skipped(&self) -> u32 {
+        self.decision_container()
+            .and_then(|container| container.get("groundingSkipped"))
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0)
     }
 
     fn decision_container(&self) -> Option<&serde_json::Map<String, Value>> {

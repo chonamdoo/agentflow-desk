@@ -1,0 +1,217 @@
+package com.agentflow.mobile
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
+import com.agentflow.mobile.core.network.dto.SessionItemDto
+import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.screens.SessionMessageRow
+import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w360dp-h800dp-xhdpi")
+class ProjectSessionChoiceRenderTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private val blocksJson = """[{"fenceIndex":0,"block":{"kind":"choice_list","title":"적용 방식","content":{
+        "options":[{"id":"a","title":"안 A"},{"id":"b","label":"안 B"},{"id":"c"}],
+        "unverified":[{"text":"없는 파일 근거","optionId":"a","field":"pros","origin":"host","code":"file_not_found"}],
+        "groundingSkipped":2
+    }}}]"""
+
+    private fun assistantMessage(id: String = "i1", blocks: String = blocksJson): ProjectSessionMessage {
+        val item = JsonObject(
+            mapOf(
+                "id" to JsonPrimitive(id),
+                "kind" to JsonPrimitive("assistant_message"),
+                "text" to JsonPrimitive("고르세요\n```a2ui\n{}\n```"),
+                "genuiBlocks" to Json.parseToJsonElement(blocks),
+            ),
+        )
+        val dto = SessionDetailResponseDto(items = listOf(SessionItemDto(sessionId = "s1", turnId = "t1", position = 1, item = item)))
+        return DeskMappers.mapSessionDetail(dto, "s1").messages.single()
+    }
+
+    private fun optionNode(name: String) = composeRule.onNode(hasText(name) and hasClickAction())
+
+    @Test
+    fun latestAssistantCardShowsGroundingNoticesAndNeedsConfirmButtonBeforeSending() {
+        val submitted = mutableListOf<String>()
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
+                    SessionMessageRow(assistantMessage(), onChoiceSubmit = { submitted += it })
+                }
+            }
+        }
+
+        composeRule.onNodeWithText("[미확인]").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("검사 생략 2건").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("없는 파일 근거 (파일 없음)", substring = true).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("선택").performScrollTo().assertIsNotEnabled()
+
+        optionNode("안 B").performScrollTo().performClick()
+
+        assertTrue(submitted.isEmpty())
+        composeRule.onNodeWithText("선택").performScrollTo().assertIsEnabled().performClick()
+        assertEquals(listOf("안 B"), submitted)
+    }
+
+    @Test
+    fun evidenceLessChoiceMarksTheChosenOptionAsSelected() {
+        val submitted = mutableListOf<String>()
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
+                    SessionMessageRow(assistantMessage(blocks = """[{"fenceIndex":0,"block":{"kind":"choice_list","title":"방식","content":{"options":[{"id":"a","title":"안 A"},{"id":"b","title":"안 B"}]}}}]"""), onChoiceSubmit = { submitted += it })
+                }
+            }
+        }
+
+        optionNode("안 A").performScrollTo().assertIsNotSelected()
+        optionNode("안 B").performScrollTo().performClick()
+
+        optionNode("안 B").assertIsSelected()
+        optionNode("안 A").assertIsNotSelected()
+        composeRule.onNodeWithText("선택").performScrollTo().performClick()
+        assertEquals(listOf("안 B"), submitted)
+    }
+
+    @Test
+    fun idOnlyOptionIsShownAndSentByItsId() {
+        val submitted = mutableListOf<String>()
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
+                    SessionMessageRow(assistantMessage(), onChoiceSubmit = { submitted += it })
+                }
+            }
+        }
+
+        optionNode("c").performScrollTo().performClick()
+        composeRule.onNodeWithText("선택").performScrollTo().performClick()
+
+        assertEquals(listOf("c"), submitted)
+    }
+
+    @Test
+    fun cardWithoutSubmitCallbackKeepsConfirmDisabledAndOptionsInert() {
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
+                    SessionMessageRow(assistantMessage(), onChoiceSubmit = null)
+                }
+            }
+        }
+
+        composeRule.onAllNodesWithText("안 A").assertCountEquals(1)
+        composeRule.onNodeWithText("안 A").performScrollTo().performClick()
+        composeRule.onNodeWithText("선택").performScrollTo().assertIsNotEnabled()
+    }
+
+    private fun setScreen(state: () -> ProjectSessionUiState, submitted: MutableList<String>) {
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).height(760.dp)) {
+                    ProjectSessionScreen(
+                        state = state(),
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        onEditInput = {},
+                        onSendMessage = {},
+                        onChoiceSelected = { submitted += it },
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = {},
+                        onBack = {},
+                    )
+                }
+            }
+        }
+    }
+
+    private fun screenState(status: String, messages: List<ProjectSessionMessage>, isSending: Boolean = false, draft: String = "") =
+        ProjectSessionUiState(
+            sessionId = "s1",
+            session = ProjectSessionSummary(sessionId = "s1", projectId = "p", title = "세션", status = status),
+            messages = messages.toImmutableList(),
+            isSending = isSending,
+            inputText = draft,
+        )
+
+    @Test
+    fun screenSubmitsTheChosenNameFromTheLastAssistantCard() {
+        val submitted = mutableListOf<String>()
+        setScreen({ screenState("idle", listOf(assistantMessage()), draft = "내 초안") }, submitted)
+
+        optionNode("안 A").performScrollTo().performClick()
+        composeRule.onNodeWithText("선택").performScrollTo().assertIsEnabled().performClick()
+
+        assertEquals(listOf("안 A"), submitted)
+    }
+
+    @Test
+    fun screenDisablesCardOnceAUserMessageFollowsItAndWhilePendingArchivedOrRunning() {
+        val answered = listOf(assistantMessage(), ProjectSessionMessage("u2", BotChatRole.USER, "답변 완료"))
+        val cases = listOf(
+            screenState("idle", answered),
+            screenState("idle", listOf(assistantMessage()), isSending = true),
+            screenState("archived", listOf(assistantMessage())),
+            screenState("running", listOf(assistantMessage())),
+        )
+        val submitted = mutableListOf<String>()
+        var current by mutableStateOf(cases.first())
+        setScreen({ current }, submitted)
+
+        cases.forEach { state ->
+            current = state
+            composeRule.waitForIdle()
+
+            composeRule.onNodeWithText("안 A").performScrollTo().performClick()
+            composeRule.onNodeWithText("선택").performScrollTo().assertIsNotEnabled()
+        }
+        assertTrue(submitted.isEmpty())
+    }
+}

@@ -999,7 +999,7 @@ fn check_swift_skipped_tests(
             continue;
         };
         let code = &view.code_no_strings;
-        if has_swift_skip_pattern(code) {
+        if has_swift_skip_pattern(code, is_test_path(path)) {
             violations.push(Violation {
                 rule: "ADR-0001-NO-SKIPPED-TESTS",
                 path: path.to_string(),
@@ -1010,12 +1010,15 @@ fn check_swift_skipped_tests(
     }
 }
 
-fn has_swift_skip_pattern(code: &str) -> bool {
+fn has_swift_skip_pattern(code: &str, is_test_file: bool) -> bool {
     if contains_word_prefix(code, "XCTSkip")
         || contains_word(code, "XCTExpectFailure")
         || contains_word(code, "withKnownIssue")
     {
         return true;
+    }
+    if !is_test_file {
+        return false;
     }
     if code.contains(".disabled(") || code.contains(".disabled)") || code.contains(".disabled,") {
         return true;

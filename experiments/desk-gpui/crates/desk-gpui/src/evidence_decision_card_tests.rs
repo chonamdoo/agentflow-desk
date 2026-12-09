@@ -618,3 +618,72 @@ fn dc2_triangulation_canonical_wire_mode_off_proposer_rule_and_split_diff() {
         let _ = render_genui_block(&choice_split, &gctx);
     }
 }
+
+#[test]
+fn core_grounding_codes_render_korean_labels() {
+    let labels = HashMap::from([("a".to_string(), "안 A".to_string())]);
+    for (code, suffix) in [
+        ("file_not_found", "(파일 없음)"),
+        ("line_out_of_range", "(줄 범위 밖)"),
+    ] {
+        let item: UnverifiedItem = de(&format!(
+            r#"{{"text":"근거","optionId":"a","field":"pros","origin":"host","code":"{code}"}}"#
+        ));
+        let row = format_unverified_row(&item, &labels).expect("row");
+        assert!(row.text.ends_with(suffix), "{}", row.text);
+    }
+}
+
+#[test]
+fn core_choice_surface_confirm_follows_selection_in_render() {
+    use crate::genui_view::{GenUiClickProbe, clear_form_draft_values, set_form_draft_field};
+    use desk_protocol::InlineGenUiBlock;
+
+    let fixture: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../../../design/fixtures/decision-cards/core-a2ui/01-grounding-choice-list.json",
+        ))
+        .expect("fixture"),
+    )
+    .expect("fixture json");
+    let entry = InlineGenUiBlock::list_from_item(
+        &serde_json::json!({ "genuiBlocks": fixture["expected"]["genuiBlocks"] }),
+    )
+    .remove(0);
+    let (scope, block_id) = ("sess-dc3", "item-dc3:a2ui:0");
+    clear_form_draft_values(scope, block_id);
+    let block = entry.to_genui_block(block_id).expect("block");
+    let surface = entry.choice_surface(block_id).expect("surface");
+    let callbacks = GenUiCallbacks {
+        on_select_choice: Some(Arc::new(|_, _| {})),
+        ..Default::default()
+    };
+    let render_keys = || {
+        let probe: GenUiClickProbe = Default::default();
+        let mut ctx = GenUiRenderContext::new("AgentFlow", &DARK_PALETTE, &callbacks);
+        ctx.scope_key = Some(scope);
+        ctx.core_choice_surface = Some(&surface);
+        ctx.click_probe = Some(Arc::clone(&probe));
+        let _ = render_genui_block(&block, &ctx);
+        let keys: Vec<String> = probe.lock().unwrap().keys().cloned().collect();
+        keys
+    };
+
+    let before = render_keys();
+    assert!(before.contains(&format!("genui-choice-pick:{block_id}:a")));
+    assert!(!before.iter().any(|k| k.starts_with("genui-choice-confirm")));
+
+    set_form_draft_field(scope, block_id, "selectedChoice", "a");
+    let after = render_keys();
+    assert!(after.contains(&format!("genui-choice-confirm:{block_id}")));
+    clear_form_draft_values(scope, block_id);
+}
+
+#[test]
+fn grounding_skipped_note_renders_only_when_positive() {
+    assert_eq!(format_grounding_skipped(0), None);
+    assert_eq!(
+        format_grounding_skipped(3).as_deref(),
+        Some("검사 생략 3건")
+    );
+}

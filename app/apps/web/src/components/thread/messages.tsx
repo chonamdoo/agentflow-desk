@@ -15,6 +15,11 @@ import { foldDigest } from "@/lib/orchestration";
 import { DigestDisclosure, WakeLine } from "./digest-fold";
 import { Markdown } from "./markdown";
 import { SenderMessage } from "./sender-message";
+import {
+  renderableDecisionEntries,
+  SessionDecisionSurfaces,
+  stripRenderedA2UiFences,
+} from "./session-decision-surface";
 
 /** A file (or an image shown by name): long names are cut with an ellipsis, full on hover. */
 const VIDEO_CHIP_MEDIA_TYPES = new Set(["video/mp4", "video/quicktime", "video/webm"]);
@@ -166,12 +171,31 @@ function AttachmentView({
   );
 }
 
+function attachmentKeys(id: string, attachments: readonly Attachment[]): string[] {
+  const seen = new Map<string, number>();
+  return attachments.map((a) => {
+    const src = a?.source;
+    const ref = !src
+      ? ""
+      : src.type === "artifact"
+        ? src.artifactId
+        : src.type === "path"
+          ? src.path
+          : `${src.data.length}:${src.data.slice(0, 24)}`;
+    const base = `${id}:${a?.type}:${a?.name ?? ""}:${src?.type ?? ""}:${ref}`;
+    const count = (seen.get(base) ?? 0) + 1;
+    seen.set(base, count);
+    return `${base}#${count}`;
+  });
+}
+
 function Attachments({ id, attachments }: { id: string; attachments: Attachment[] }) {
   const client = useClient();
   const { images, positions } = useMemo(
     () => attachmentGallery(attachments, client.artifactUrl),
     [attachments, client],
   );
+  const keys = useMemo(() => attachmentKeys(id, attachments), [id, attachments]);
   return (
     <ImageGallery images={images}>
       <div className="flex max-w-[80%] flex-wrap justify-end gap-1.5">
@@ -185,8 +209,7 @@ function Attachments({ id, attachments }: { id: string; attachments: Attachment[
               : undefined;
           return (
             <AttachmentView
-              // biome-ignore lint/suspicious/noArrayIndexKey: attachments have no ids and never reorder.
-              key={`${id}-${i}`}
+              key={keys[i]}
               attachment={a}
               image={image}
               src={images[image]?.src}
@@ -256,15 +279,30 @@ export function AssistantMessage({
   item,
   streaming,
   timestamp,
+  sessionId,
+  current = false,
 }: {
   item: ItemOf<"assistant_message">;
   streaming: boolean;
   timestamp?: string;
+  sessionId?: string;
+  current?: boolean;
 }) {
   const formatted = timestamp ? messageTimestamp(timestamp) : "";
+  const rendered = useMemo(
+    () => (sessionId ? renderableDecisionEntries(item.genuiBlocks) : []),
+    [sessionId, item.genuiBlocks],
+  );
   return (
     <div className="group relative">
-      <Markdown streaming={streaming}>{item.text}</Markdown>
+      <Markdown streaming={streaming}>{stripRenderedA2UiFences(item.text, rendered)}</Markdown>
+      {sessionId && rendered.length > 0 && (
+        <SessionDecisionSurfaces
+          sessionId={sessionId}
+          rendered={rendered}
+          current={current && !streaming}
+        />
+      )}
       {!streaming && (item.text || (formatted && timestamp)) && (
         <div className="absolute -bottom-5 left-0 flex items-center gap-2.5 text-3xs text-muted-foreground">
           {formatted && timestamp && (

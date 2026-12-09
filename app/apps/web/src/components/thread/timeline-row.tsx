@@ -86,6 +86,7 @@ export function TimelineRowView({
   showTimestamps = false,
   transcript,
   threadId,
+  currentAssistant = false,
 }: {
   row: Row;
   sessionId: string;
@@ -93,6 +94,7 @@ export function TimelineRowView({
   showTimestamps?: boolean;
   transcript?: TranscriptState;
   threadId?: string;
+  currentAssistant?: boolean;
 }) {
   switch (row.type) {
     case "user":
@@ -103,6 +105,8 @@ export function TimelineRowView({
           item={row.item}
           streaming={row.streaming}
           timestamp={showTimestamps ? row.timestamp : undefined}
+          sessionId={sessionId}
+          current={currentAssistant}
         />
       );
     case "work":

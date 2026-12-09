@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CopyTextButton
+import com.agentflow.mobile.core.designsystem.components.GenUiFrame
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.MarkdownText
@@ -49,7 +50,9 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.StatusTone
@@ -70,6 +73,7 @@ fun ProjectSessionScreen(
     onRemoveAttachment: (String) -> Unit = {},
     onAttachmentError: (String) -> Unit = {},
     onSendMessage: () -> Unit,
+    onChoiceSelected: (String) -> Unit = {},
     onInterrupt: () -> Unit = {},
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
     onSelectModel: (ChatModelOption?) -> Unit,
@@ -149,7 +153,10 @@ fun ProjectSessionScreen(
                 }
             }
             items(state.messages.size, key = { state.messages[it].messageId }) { index ->
-                SessionMessageRow(state.messages[index])
+                SessionMessageRow(
+                    state.messages[index],
+                    onChoiceSubmit = if (canSendRole && index == state.messages.lastIndex && state.canSubmitChoice) onChoiceSelected else null,
+                )
             }
             if (state.isSending) {
                 item(key = "uploading-turn-indicator") {
@@ -293,7 +300,7 @@ fun ProjectSessionScreen(
 }
 
 @Composable
-private fun SessionMessageRow(message: ProjectSessionMessage) {
+internal fun SessionMessageRow(message: ProjectSessionMessage, onChoiceSubmit: ((String) -> Unit)?) {
     val tokens = AgentFlowTokens.colors
     when {
         message.role == BotChatRole.USER -> {
@@ -349,12 +356,38 @@ private fun SessionMessageRow(message: ProjectSessionMessage) {
                 }
                 SelectionContainer {
                     MarkdownText(
-                        text = message.content,
+                        text = message.displayContent,
                         style = MaterialTheme.typography.bodyMedium,
                         color = tokens.fg,
                     )
                 }
+                message.genuiBlocks.forEach { block ->
+                    SessionChoiceBlock(block = block, onSubmit = onChoiceSubmit)
+                }
             }
         }
+    }
+}
+
+@Composable
+internal fun SessionChoiceBlock(block: GenUiGateResult, onSubmit: ((String) -> Unit)?) {
+    val allowed = block as? GenUiGateResult.Allowed
+    val selectable = allowed != null && allowed.kind == GenUiAllowedKind.SELECT_LIST
+    var selectedId by remember(allowed?.id) { mutableStateOf<String?>(null) }
+    val enabled = selectable && onSubmit != null
+    val selected = allowed?.payload?.options?.firstOrNull { it.id == selectedId }
+    GenUiFrame(
+        result = block,
+        selectedOptionId = selected?.id,
+        optionsEnabled = enabled,
+        onOptionSelected = { _, optionId -> if (enabled) selectedId = optionId },
+    )
+    if (selectable) {
+        PrimaryActionButton(
+            label = "선택",
+            onClick = { selected?.let { onSubmit?.invoke(it.displayName) } },
+            modifier = Modifier.fillMaxWidth(),
+            enabled = enabled && selected != null,
+        )
     }
 }

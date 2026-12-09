@@ -1713,7 +1713,8 @@ extension DtoMapper {
             model: dto.model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.model : nil,
             updatedAt: updatedAt,
             afRun: afRun,
-            linkedCardState: linkedCardState
+            linkedCardState: linkedCardState,
+            archivedAt: dto.archivedAt
         )
     }
 
@@ -1878,6 +1879,11 @@ extension DtoMapper {
         }
     }
 
+    private static func encodedJson(_ value: JsonValue?) -> String? {
+        guard let value, let data = try? JSONEncoder().encode(value) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
     private static func mapSessionItem(_ entry: SessionItemDTO) -> ProjectSessionMessage? {
         guard let obj = entry.item?.objectValue else { return nil }
         let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1906,7 +1912,7 @@ extension DtoMapper {
                 .first { !$0.isEmpty }
             let attachments = obj["attachments"] ?? obj["output"]?.objectValue?["attachments"]
             guard let content = formatSessionMessageContent(text, attachments: attachments) else { return nil }
-            return ProjectSessionMessage(id: id, role: .assistant, content: content, createdAt: createdAt)
+            return ProjectSessionMessage(id: id, role: .assistant, content: content, createdAt: createdAt, genuiBlocksJson: encodedJson(obj["genuiBlocks"]))
         case "error":
             let text = [
                 obj["error"]?.objectValue?["message"]?.stringValue,

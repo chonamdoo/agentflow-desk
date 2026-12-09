@@ -76,6 +76,14 @@ export function Transcript({
       ),
     [transcript, threadId],
   );
+  const currentAssistantKey = useMemo(() => {
+    const last = rows.findLastIndex((row) => row.type === "assistant");
+    if (last < 0) return null;
+    const settled = rows
+      .slice(last + 1)
+      .every((row) => row.type !== "user" && row.type !== "working");
+    return settled ? (rows[last]?.key ?? null) : null;
+  }, [rows]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [atBottom, setAtBottom] = useState(true);
   const stick = useRef(true);
@@ -262,6 +270,7 @@ export function Transcript({
                       showTimestamps={showTimestamps}
                       transcript={transcript}
                       threadId={threadId}
+                      currentAssistant={row.key === currentAssistantKey}
                     />
                   </div>
                 </div>

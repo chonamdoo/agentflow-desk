@@ -1,3 +1,4 @@
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, type Page, test } from "@playwright/test";
@@ -189,6 +190,19 @@ test("decision card web parity: vote source spoofing, form outer options, and no
     },
   ]);
 
+  const projectRes = await page.request.fetch(`${env("CODEDEN_E2E_URL")}/api/projects`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
+    data: { source: { type: "local", path: env("CODEDEN_E2E_REPO") } },
+  });
+  expect(projectRes.status()).toBeLessThan(300);
+  const formProjectId = ((await projectRes.json()) as { project: { id: string } }).project.id;
+  mkdirSync(join(env("CODEDEN_E2E_REPO"), "src"), { recursive: true });
+  writeFileSync(
+    join(env("CODEDEN_E2E_REPO"), "src", "form.rs"),
+    `${Array.from({ length: 12 }, (_, i) => `fn form_${i}() {}`).join("\n")}\n`,
+  );
+
   const genUiPostRes = await page.request.fetch(
     `${env("CODEDEN_E2E_URL")}/api/bots/${encodeURIComponent(botId as string)}/genui`,
     {
@@ -198,6 +212,7 @@ test("decision card web parity: vote source spoofing, form outer options, and no
         blockId: "blk-form-parity",
         content: {
           blockId: "blk-form-parity",
+          projectId: formProjectId,
           kind: "form",
           title: "폼 컨테이너 격리 검증",
           options: [{ id: "smuggled", title: "외부 밀수 선택지" }],

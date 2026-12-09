@@ -335,12 +335,16 @@ fun DecisionUnverifiedSection(
     modifier: Modifier = Modifier,
     unverifiedOverflow: Int = 0,
     optionLabels: ImmutableMap<String, String> = persistentMapOf(),
+    groundingSkipped: Int = 0,
 ) {
-    if (unverified.isEmpty() && unverifiedOverflow <= 0) return
+    if (unverified.isEmpty() && unverifiedOverflow <= 0 && groundingSkipped <= 0) return
     val tokens = AgentFlowTokens.colors
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
         HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
-        DecisionCardDefaults.DashedPill(DecisionCardCopy.UNVERIFIED_HEADER, tokens.fg3)
+        TagFlowRow(horizontalSpacing = AgentFlowSpacing.s1u) {
+            if (unverified.isNotEmpty() || unverifiedOverflow > 0) DecisionCardDefaults.DashedPill(DecisionCardCopy.UNVERIFIED_HEADER, tokens.fg3)
+            if (groundingSkipped > 0) Text(DecisionCardCopy.groundingSkippedLabel(groundingSkipped), style = MaterialTheme.typography.labelMedium, color = tokens.fg4)
+        }
         unverified.forEach { item ->
             val sourceTag = listOfNotNull(
                 item.optionId?.let { id ->
