@@ -9,6 +9,7 @@ ALLOW_LEGACY_TS=0
 ALLOW_POLICY_UPDATE=0
 STRICT_MODE=0
 PRINT_SSOT=0
+ONLY_STAGE=""
 
 if [ "${CI:-}" = "true" ]; then
   STRICT_MODE=1
@@ -40,8 +41,16 @@ while [ "$#" -gt 0 ]; do
       PRINT_SSOT=1
       shift
       ;;
+    --stage)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "check-adr-ci.sh: --stage requires a stage number or id" >&2
+        exit 2
+      fi
+      ONLY_STAGE="$2"
+      shift 2
+      ;;
     -h|--help)
-      echo "Usage: bash tools/check-adr-ci.sh [--base <git-ref>] [--allow-legacy-ts] [--allow-policy-update] [--strict] [--print-ssot]"
+      echo "Usage: bash tools/check-adr-ci.sh [--base <git-ref>] [--allow-legacy-ts] [--allow-policy-update] [--strict] [--print-ssot] [--stage <num|id>]"
       exit 0
       ;;
     *)
@@ -202,6 +211,7 @@ CI_STAGE_INVENTORY=(
   "9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|${SERVER_MANIFEST_REL}:${ARCH_LINT_PKG},${ARCH_RULES_REL}"
   "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${GENERATED_CONTRACTS_REL},${MODEL_MANIFEST_REL}:check_model_drift"
   "11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + bots write-scope real-server e2e|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${G1_WIRING_TEST_TARGET}+${DESK_TOOLS_PKG},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::${DESK_PROTOCOL_E2E_TEST_TARGET}"
+  "12|journeys_and_redlist|run_stage_12|Journeys (report-only) & red-list --expect-fail gate|${SERVER_MANIFEST_REL}:${JOURNEY_RUNNER_PKG}+${DESK_SERVER_PKG},tests/journeys,tests/journeys-redlist"
 )
 
 TOTAL_STAGES="${#CI_STAGE_INVENTORY[@]}"
@@ -447,6 +457,98 @@ run_stage_11() {
     cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" "${STAGE11_GPUI_TEST_ARGS[@]}"
 }
 
+run_stage_12() {
+  local target_dir desk_server_bin journey_runner_bin
+  target_dir="$(resolve_server_target_dir)"
+  desk_server_bin="$target_dir/release/$DESK_SERVER_PKG"
+  journey_runner_bin="$target_dir/release/$JOURNEY_RUNNER_PKG"
+  if [ ! -x "$desk_server_bin" ]; then
+    echo "check-adr-ci.sh: Stage 12 failed (missing executable $desk_server_bin; Stage 6 builds it)" >&2
+    exit 1
+  fi
+  if [ ! -x "$journey_runner_bin" ]; then
+    echo "check-adr-ci.sh: Stage 12 failed (missing executable $journey_runner_bin; Stage 6 builds it)" >&2
+    exit 1
+  fi
+
+  local journeys_raw=""
+  if [ -d "$REPO_ROOT/tests/journeys" ]; then
+    journeys_raw="$(cd "$REPO_ROOT" && find tests/journeys -type f -name '*.journey.json' ! -name 'TEMPLATE.journey.json' | LC_ALL=C sort)"
+  fi
+
+  local journey_total=0
+  local journey_pass=0
+  local journey_fail=0
+  local rel_path out rc
+  while IFS= read -r rel_path; do
+    [ -n "$rel_path" ] || continue
+    journey_total=$((journey_total + 1))
+    set +e
+    out="$(cd "$REPO_ROOT" && "$journey_runner_bin" run --tier fake --server-bin "$desk_server_bin" --only "$rel_path" 2>&1)"
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
+      journey_pass=$((journey_pass + 1))
+      echo "  [journey PASS rc=0] $rel_path"
+    else
+      journey_fail=$((journey_fail + 1))
+      echo "  [journey FAIL rc=${rc} (report-only)] $rel_path"
+      if [ -n "$out" ]; then
+        printf '%s\n' "$out" | sed 's/^/    /'
+      fi
+    fi
+  done <<EOF
+$journeys_raw
+EOF
+  echo "[stage 12/${TOTAL_STAGES}] journeys summary (report-only): total=${journey_total} pass=${journey_pass} fail=${journey_fail}"
+
+  local redlist_raw=""
+  if [ -d "$REPO_ROOT/tests/journeys-redlist" ]; then
+    redlist_raw="$(cd "$REPO_ROOT" && find tests/journeys-redlist -type f -name '*.journey.json' ! -name 'TEMPLATE.journey.json' | LC_ALL=C sort)"
+  fi
+
+  local redlist_total=0
+  local redlist_still_red=0
+  local redlist_unexpected_pass=0
+  local redlist_harness_error=0
+  while IFS= read -r rel_path; do
+    [ -n "$rel_path" ] || continue
+    redlist_total=$((redlist_total + 1))
+    set +e
+    out="$(cd "$REPO_ROOT" && "$journey_runner_bin" run --tier fake --server-bin "$desk_server_bin" --expect-fail --only "$rel_path" 2>&1)"
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
+      redlist_still_red=$((redlist_still_red + 1))
+      echo "  [redlist STILL_RED rc=0] $rel_path"
+    elif [ "$rc" -eq 1 ]; then
+      redlist_unexpected_pass=$((redlist_unexpected_pass + 1))
+      echo "  [redlist UNEXPECTED_PASS rc=1] $rel_path" >&2
+      if [ -n "$out" ]; then
+        printf '%s\n' "$out" | sed 's/^/    /' >&2
+      fi
+    else
+      redlist_harness_error=$((redlist_harness_error + 1))
+      echo "  [redlist HARNESS_ERROR rc=${rc}] $rel_path" >&2
+      if [ -n "$out" ]; then
+        printf '%s\n' "$out" | sed 's/^/    /' >&2
+      fi
+    fi
+  done <<EOF
+$redlist_raw
+EOF
+  echo "[stage 12/${TOTAL_STAGES}] redlist summary: total=${redlist_total} still_red=${redlist_still_red} unexpected_pass=${redlist_unexpected_pass} harness_error=${redlist_harness_error}"
+
+  if [ "$redlist_harness_error" -gt 0 ]; then
+    echo "check-adr-ci.sh: Stage 12 failed (red-list harness error count=${redlist_harness_error})" >&2
+    exit 2
+  fi
+  if [ "$redlist_unexpected_pass" -gt 0 ]; then
+    echo "check-adr-ci.sh: Stage 12 failed (red-list unexpected pass count=${redlist_unexpected_pass}; move passing red-list journeys to tests/journeys/regression/)" >&2
+    exit 1
+  fi
+}
+
 validate_ssot_inventory() {
   if [ "$TOTAL_STAGES" -eq 0 ]; then
     echo "check-adr-ci.sh: SSOT validation failed (CI_STAGE_INVENTORY is empty)" >&2
@@ -576,9 +678,14 @@ main() {
   fi
 
   local executed_stages=0
+  local matched_only=0
   local entry stage_num stage_id runner_fn stage_title stage_targets rendered_title
   for entry in "${CI_STAGE_INVENTORY[@]}"; do
     IFS='|' read -r stage_num stage_id runner_fn stage_title stage_targets <<< "$entry"
+    if [ -n "$ONLY_STAGE" ] && [ "$ONLY_STAGE" != "$stage_num" ] && [ "$ONLY_STAGE" != "$stage_id" ]; then
+      continue
+    fi
+    matched_only=1
     rendered_title="$stage_title"
     case "$stage_id" in
       adr_diff_lint|af_arch_lint)
@@ -588,7 +695,16 @@ main() {
     echo "[stage ${stage_num}/${TOTAL_STAGES}] ${rendered_title}"
     "$runner_fn"
     executed_stages=$((executed_stages + 1))
+    if [ -n "$ONLY_STAGE" ]; then
+      echo "check-adr-ci.sh: stage ${stage_num} (${stage_id}) passed"
+      return 0
+    fi
   done
+
+  if [ -n "$ONLY_STAGE" ] && [ "$matched_only" -eq 0 ]; then
+    echo "check-adr-ci.sh: unknown stage selector: ${ONLY_STAGE}" >&2
+    exit 2
+  fi
 
   if [ "$executed_stages" -ne "$TOTAL_STAGES" ]; then
     echo "check-adr-ci.sh: stage execution mismatch (executed=${executed_stages}, expected=${TOTAL_STAGES})" >&2
