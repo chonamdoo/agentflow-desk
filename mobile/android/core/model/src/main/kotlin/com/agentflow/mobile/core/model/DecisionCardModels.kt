@@ -28,6 +28,8 @@ object DecisionCardCopy {
     const val CODE_FILE_NOT_FOUND = "(파일 없음)"
     const val CODE_LINE_OUT_OF_RANGE = "(줄 범위 밖)"
     const val CODE_QUOTE_NOT_FOUND = "(대화에 없음)"
+    const val VOTE_REF_CONVERSATION = "대화 인용"
+    const val VOTE_REF_PURGED = "삭제된 인용"
     const val CODE_OPTION_MISMATCH = "(추천 대상 옵션 없음)"
     const val CODE_EVIDENCE_REJECTED = "(근거 구조 오류로 전체 제외)"
     fun groundingSkippedLabel(count: Int): String = "검사 생략 ${count}건"
@@ -43,7 +45,7 @@ object DecisionCardCopy {
     fun allStaticLabels(): List<String> = listOf(
         EVIDENCE_HEADER_NOTICE, MISSING_EVIDENCE_LABEL, IMPACT_LABEL, PROS_LABEL, CONS_LABEL,
         RECOMMENDATION_BADGE, UNVERIFIED_HEADER, SPLIT_CHOICE_BADGE, "파일 확인", "파일 불일치",
-        CODE_INVALID_EVIDENCE, CODE_FILE_NOT_FOUND, CODE_LINE_OUT_OF_RANGE, CODE_QUOTE_NOT_FOUND, CODE_OPTION_MISMATCH, CODE_EVIDENCE_REJECTED, "제안자", "재질의 확인", "확인자",
+        CODE_INVALID_EVIDENCE, CODE_FILE_NOT_FOUND, CODE_LINE_OUT_OF_RANGE, CODE_QUOTE_NOT_FOUND, VOTE_REF_CONVERSATION, VOTE_REF_PURGED, CODE_OPTION_MISMATCH, CODE_EVIDENCE_REJECTED, "제안자", "재질의 확인", "확인자",
     ) + DecisionEvidenceKind.entries.map { it.chipLabelKo } +
         TriangulationOutcome.entries.map { it.labelKo } + TriangulationIndependence.entries.map { it.labelKo }
 }
@@ -172,7 +174,7 @@ data class DecisionTriangulation(
     val splitDifferingEvidenceRefs: ImmutableSet<String>
         get() {
             if (!isRenderable || parsedOutcome != TriangulationOutcome.SPLIT || votes.size < 2) return persistentSetOf()
-            val refSets = votes.map { v -> v.evidenceRefs.map(DecisionEvidenceSanitizer::cleanText).filter(String::isNotEmpty).toSet() }
+            val refSets = votes.map { v -> DecisionEvidenceSanitizer.displayVoteRefs(v.evidenceRefs).toSet() }
             return refSets.flatten().filter { ref -> refSets.any { ref !in it } }.toImmutableSet()
         }
 }
@@ -217,6 +219,15 @@ object DecisionEvidenceSanitizer {
 
     fun cleanText(raw: String?, preserveNewlines: Boolean = false): String =
         raw?.let { stripUntrustedControlAndBidiChars(it, preserveNewlines).trim() }.orEmpty()
+
+    fun voteRefDisplay(raw: String): String = when {
+        raw == "conv:purged" -> DecisionCardCopy.VOTE_REF_PURGED
+        raw.startsWith("conv:") -> DecisionCardCopy.VOTE_REF_CONVERSATION
+        else -> raw
+    }
+
+    fun displayVoteRefs(refs: List<String>): List<String> =
+        refs.map(::cleanText).filter(String::isNotEmpty).map(::voteRefDisplay).distinct()
 
     fun cleanId(raw: String?): String =
         raw?.let { stripUntrustedControlAndBidiChars(it, false).trim(::isRustWhitespace) }.orEmpty()

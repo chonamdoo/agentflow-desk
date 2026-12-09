@@ -201,7 +201,7 @@ fun DecisionTriangulationSection(
                     val cleanOptId = DecisionEvidenceSanitizer.cleanText(vote.optionId)
                     val chosen = DecisionEvidenceSanitizer.cleanText(optionLabels[cleanOptId]).ifEmpty { cleanOptId }.ifEmpty { null }
                     val voteReason = DecisionEvidenceSanitizer.cleanText(vote.reason)
-                    val cleanRefs = vote.evidenceRefs.mapNotNull { DecisionEvidenceSanitizer.cleanText(it).takeIf(String::isNotEmpty) }
+                    val cleanRefs = DecisionEvidenceSanitizer.displayVoteRefs(vote.evidenceRefs)
                     BorderedSurfaceColumn(tokens.sunk, tokens.line, AgentFlowRadius.sm, AgentFlowSpacing.s2u, AgentFlowSpacing.s1u, AgentFlowSpacing.s1u, Modifier.fillMaxWidth()) {
                         TagFlowRow {
                             MonoTag(vote.sourceLabelKo)

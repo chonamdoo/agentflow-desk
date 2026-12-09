@@ -143,6 +143,38 @@ class DecisionCardConversationRefFixturesTest {
     }
 
     @Test
+    fun voteRefDisplayAndDedupMatchFixture() {
+        val fx = loadFixture("03-stored-evidence-chips.json")
+        val refCases = fx["voteRefCases"]!!.jsonArray
+        val dedupCases = fx["voteRefDedupCases"]!!.jsonArray
+        assertTrue(refCases.isNotEmpty() && dedupCases.isNotEmpty())
+        for (elem in refCases) {
+            val c = elem.jsonObject
+            assertEquals(c["id"]!!.jsonPrimitive.content, c["display"]!!.jsonPrimitive.content, DecisionEvidenceSanitizer.voteRefDisplay(c["ref"]!!.jsonPrimitive.content))
+        }
+        for (elem in dedupCases) {
+            val c = elem.jsonObject
+            val refs = c["refs"]!!.jsonArray.map { it.jsonPrimitive.content }
+            assertEquals(c["id"]!!.jsonPrimitive.content, c["display"]!!.jsonArray.map { it.jsonPrimitive.content }, DecisionEvidenceSanitizer.displayVoteRefs(refs))
+        }
+    }
+
+    @Test
+    fun splitHighlightComparesDisplayLabelsNotRawConversationRefs() {
+        fun vote(src: String, vararg refs: String) = TriangulationVote(src, "a", "", persistentListOf(*refs))
+        val sameLabel = DecisionTriangulation(
+            outcome = "split",
+            votes = persistentListOf(vote("proposer", "conv:verified:a", "file:x:1"), vote("paraphrase", "conv:verified:b", "file:x:1")),
+        )
+        assertEquals(emptySet<String>(), sameLabel.splitDifferingEvidenceRefs)
+        val differing = DecisionTriangulation(
+            outcome = "split",
+            votes = persistentListOf(vote("proposer", "conv:verified:a"), vote("paraphrase", "conv:purged")),
+        )
+        assertEquals(setOf("대화 인용", "삭제된 인용"), differing.splitDifferingEvidenceRefs)
+    }
+
+    @Test
     fun noticeNamesOriginalExistenceCheck() {
         assertEquals("에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인", DecisionCardCopy.EVIDENCE_HEADER_NOTICE)
     }
