@@ -11,7 +11,7 @@ use crate::agy_routing::ActionProposalSpec;
 use crate::codex_code_mode::is_class_b_disabled;
 use crate::decision_evidence::{
     CardEvidence, EvidenceClaim, EvidenceNormalizationSummary, GENUI_CONTAINER_PATHS,
-    RecommendationOutcome, genui_block_kind, resolve_genui_options_key,
+    RecommendationOutcome, evidence_rejected_card, genui_block_kind, resolve_genui_options_key,
 };
 use crate::decision_grounding::GroundingSummary;
 use crate::session_genui::SessionGenuiBlocks;
@@ -211,11 +211,7 @@ fn assemble(
 }
 
 fn is_rejected_container(evidence: &CardEvidence) -> bool {
-    evidence.recommendation.is_none()
-        && evidence
-            .unverified
-            .iter()
-            .any(|item| item.origin == "host" && item.code.as_deref() == Some("evidence_rejected"))
+    *evidence == evidence_rejected_card()
 }
 
 impl CardMetrics {
@@ -931,6 +927,26 @@ mod tests {
         );
         assert_eq!(metrics.recommendation_state, "none");
         assert_eq!(metrics.unverified_overflow, 0);
+    }
+
+    #[test]
+    fn t_met_select_preceding_item_query_uses_the_position_index_without_scans() {
+        let db = open_db();
+        let plan = db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(&format!(
+                    "EXPLAIN QUERY PLAN {PRECEDING_ASSISTANT_ITEM_SQL}"
+                ))?;
+                let rows = stmt
+                    .query_map(["s", "i"], |r| r.get::<_, String>(3))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows.join(" | "))
+            })
+            .expect("plan");
+        assert!(plan.contains("SEARCH items USING"), "{plan}");
+        assert!(plan.contains("items_session_position"), "{plan}");
+        assert!(!plan.contains("SCAN"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
     }
 
     #[test]

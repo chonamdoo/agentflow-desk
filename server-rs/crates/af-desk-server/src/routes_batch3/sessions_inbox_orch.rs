@@ -3528,8 +3528,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn t_met_select_only_owner_origin_text_counts_as_a_selection() {
+    async fn t_met_select_only_owner_input_counts_as_a_selection() {
+        struct TmpDir(PathBuf);
+        impl Drop for TmpDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
         let dir = std::env::temp_dir().join(format!("af-dc4-met-origin-{}", std::process::id()));
+        let _guard = TmpDir(dir.clone());
         fs::create_dir_all(&dir).expect("dir");
         let cli = dir.join("noop-cli.sh");
         fs::write(&cli, "#!/bin/sh\nexit 0\n").expect("cli");
@@ -3567,6 +3574,5 @@ mod tests {
         .await
         .expect("owner dispatch");
         assert_eq!(selected_cards(&db), 1, "owner text selects");
-        let _ = fs::remove_dir_all(&dir);
     }
 }
