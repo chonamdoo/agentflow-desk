@@ -1865,6 +1865,88 @@ async fn run_room_cli_pass(
             cwd: Some(params.cli.cwd.as_path()),
         })
     };
+    let shadow_db = Arc::clone(&params.runtime.db);
+    let shadow_data_dir = params.runtime.data_dir.clone();
+    let shadow_host_mode = params.runtime.state.current_host_mode();
+    let shadow_bot_id = params.bot_id.to_string();
+    let shadow_room_id = params.snapshot.room_id.clone();
+    let shadow_actual_provider = params.provider.id().to_string();
+    let shadow_actual_model = params.model.map(ToString::to_string);
+    let shadow_write_target = effective_permission
+        .is_workspace_writable()
+        .then(|| params.cli.cwd.clone());
+    let (shadow_autonomy, shadow_ask) = match effective_permission.policy() {
+        crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
+        | crate::session_runner::TurnPermissionPolicy::WorkspaceAutoEdit => (
+            af_protocol::policy::AutonomyLevel::WorkspaceAuto,
+            af_protocol::policy::ApprovalAskPolicy::Owner,
+        ),
+        crate::session_runner::TurnPermissionPolicy::FullBypass => (
+            af_protocol::policy::AutonomyLevel::Full,
+            af_protocol::policy::ApprovalAskPolicy::Owner,
+        ),
+        crate::session_runner::TurnPermissionPolicy::Supervised => (
+            af_protocol::policy::AutonomyLevel::Supervised,
+            af_protocol::policy::ApprovalAskPolicy::Owner,
+        ),
+        crate::session_runner::TurnPermissionPolicy::UnattendedReject => (
+            af_protocol::policy::AutonomyLevel::ReadOnly,
+            af_protocol::policy::ApprovalAskPolicy::Reject,
+        ),
+        crate::session_runner::TurnPermissionPolicy::ReadOnly => (
+            af_protocol::policy::AutonomyLevel::ReadOnly,
+            af_protocol::policy::ApprovalAskPolicy::Owner,
+        ),
+    };
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::policy_shadow::run_shadow_guarded("room_turn", || {
+            let (pref_harness, pref_model, pref_account, bot_paused) =
+                crate::policy_shadow::bot_requested_harness_and_model(&shadow_db, &shadow_bot_id);
+            let req_provider = pref_harness
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&shadow_actual_provider);
+            let req_model = pref_model.as_deref().or(shadow_actual_model.as_deref());
+            let _ = crate::policy_shadow::evaluate_provider_site_shadow(
+                crate::policy_shadow::ProviderShadowParams {
+                    db: &shadow_db,
+                    data_dir: &shadow_data_dir,
+                    host_mode: shadow_host_mode,
+                    site: "room_turn",
+                    session_id: None,
+                    ctx: crate::policy_shadow::ShadowContext {
+                        bot_id: Some(shadow_bot_id),
+                        project_id: None,
+                        reference_id: Some(shadow_room_id),
+                    },
+                    scope_paused: bot_paused,
+                    project_paused: false,
+                    requested_provider: req_provider,
+                    requested_model: req_model,
+                    requested_account: pref_account.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                    write_target: shadow_write_target.as_deref(),
+                    requested_autonomy: shadow_autonomy,
+                    shape_cap: shadow_autonomy,
+                    parent_cap: af_protocol::policy::AutonomyLevel::Full,
+                    grant: af_protocol::policy::ElevationGrant::Owner,
+                    attended: true,
+                    is_blackbox: false,
+                    actual: crate::policy_shadow::ActualExecution {
+                        will_start: true,
+                        deny_reason: None,
+                        provider: Some(shadow_actual_provider.clone()),
+                        model: shadow_actual_model.clone(),
+                        account: None,
+                        autonomy: Some(shadow_autonomy),
+                        ask: Some(shadow_ask),
+                    },
+                },
+            );
+        });
+    })
+    .await;
     let transport = match build_transport(params.model) {
         Ok(t) => t,
         Err(err) => {

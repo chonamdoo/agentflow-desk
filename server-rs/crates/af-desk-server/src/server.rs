@@ -540,6 +540,7 @@ impl ServerState {
         };
         let batch2_state = Arc::new(Batch2State::default());
         let batch3_state = Arc::new(Batch3State::default());
+        batch3_state.set_host_mode(Some(host_state.mode_handle()));
         let power_gate = Arc::new(crate::power_gate::PowerGate::new());
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));

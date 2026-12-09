@@ -4,6 +4,7 @@ pub mod bots;
 pub mod capabilities;
 pub mod delegation;
 pub mod host_mode;
+pub mod policy;
 pub mod settings;
 
 pub use bots::{BotDirectWriteScope, BotEffectiveWriteScope, BotWriteScopeReason};
@@ -14,6 +15,13 @@ pub use capabilities::{
 pub use delegation::{AF_DELEGATION_REQUEST_ID_NAMESPACE, af_delegation_request_id};
 pub use host_mode::{
     HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse, ParseHostModeError,
+};
+pub use policy::{
+    AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,
+    ElevationGrant, ModelResolutionInput, PolicyDecision, PolicyDenyReason, PolicyInput,
+    PolicyModelTarget, ProtectedPathInput, ResolvedModel, StopInput, effective_autonomy,
+    effective_policy, has_protected_write_target, is_protected_write_target,
+    normalize_provider_key, provider_decision, resolve_model, stop_decision,
 };
 pub use settings::{
     AF_ATTACH_DEFAULT_BACKOFF_MS, AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,

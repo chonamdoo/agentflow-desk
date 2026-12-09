@@ -616,6 +616,47 @@ async fn handle_agent_config(
                     Err(resp) => return Some(resp),
                 };
 
+                if root_name == "project" {
+                    let shadow_db = std::sync::Arc::clone(ctx.db);
+                    let shadow_data_dir = ctx.data_dir.to_path_buf();
+                    let shadow_host_mode = ctx.host_state.current_mode();
+                    let shadow_target = resolved.target_path.clone();
+                    let shadow_project = body_project_id.map(ToString::to_string);
+                    let shadow_rel = resolved.rel_display.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::policy_shadow::run_shadow_guarded("agent_config_write", || {
+                            let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
+                                crate::policy_shadow::AfStartShadowParams {
+                                    db: &shadow_db,
+                                    data_dir: &shadow_data_dir,
+                                    host_mode: shadow_host_mode,
+                                    site: "agent_config_write",
+                                    ctx: crate::policy_shadow::ShadowContext {
+                                        bot_id: None,
+                                        project_id: shadow_project,
+                                        reference_id: Some(shadow_rel),
+                                    },
+                                    scope_paused: false,
+                                    project_paused: false,
+                                    explicit_provider: None,
+                                    explicit_model: None,
+                                    write_target: Some(&shadow_target),
+                                    actual: crate::policy_shadow::ActualExecution {
+                                        will_start: true,
+                                        deny_reason: None,
+                                        provider: None,
+                                        model: None,
+                                        account: None,
+                                        autonomy: None,
+                                        ask: None,
+                                    },
+                                },
+                            );
+                        });
+                    })
+                    .await;
+                }
+
                 if *method == Method::POST && resolved.target_path.exists() {
                     return Some(json_error_opts(
                         StatusCode::CONFLICT,
