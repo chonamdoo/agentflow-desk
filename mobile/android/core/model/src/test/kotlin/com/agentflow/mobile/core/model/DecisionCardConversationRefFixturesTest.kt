@@ -10,6 +10,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -75,8 +76,10 @@ class DecisionCardConversationRefFixturesTest {
     fun stored03UnverifiedSuffixesMatchFixture() {
         val fx = loadFixture("03-stored-evidence-chips.json")
         val labels = fx["unverifiedLabels"]!!.jsonObject
-        assertEquals(labels["quote_not_found"]!!.jsonPrimitive.content, DecisionCardCopy.CODE_QUOTE_NOT_FOUND)
-        assertEquals(labels["invalid_evidence"]!!.jsonPrimitive.content, DecisionCardCopy.CODE_INVALID_EVIDENCE)
+        assertTrue(labels.size >= 4)
+        for ((code, label) in labels) {
+            assertEquals(code, label.jsonPrimitive.content, DecisionUnverifiedItem("x", code = code).codeNoteKo)
+        }
         for (elem in fx["unverifiedCases"]!!.jsonArray) {
             val case = elem.jsonObject
             val item = case["item"]!!.jsonObject
@@ -104,6 +107,39 @@ class DecisionCardConversationRefFixturesTest {
             checked++
         }
         assertTrue(checked > 0)
+    }
+
+    @Test
+    fun normalizeStoredDecisionKeepsCleanedConversationRefAndMovesInvalidToUnverified() {
+        val claims = DecisionOptionClaims(
+            impact = persistentListOf(
+                DecisionEvidenceClaim(
+                    "유효",
+                    persistentListOf(DecisionEvidenceItem(kind = "conversation_ref", quote = "a\u202Eb", messageId = "  u2\u200B ", note = "메모")),
+                ),
+                DecisionEvidenceClaim(
+                    "빈 id",
+                    persistentListOf(DecisionEvidenceItem(kind = "conversation_ref", quote = "무중단", messageId = "\u200B ")),
+                ),
+                DecisionEvidenceClaim(
+                    "무효",
+                    persistentListOf(DecisionEvidenceItem(kind = "conversation_ref", quote = "\u200B\uFEFF")),
+                ),
+            ),
+        )
+        val n = DecisionEvidenceSanitizer.normalizeStoredDecision(emptyList(), claims, DecisionCardEvidence())
+        val kept = n.blockClaims.impact
+        assertEquals(listOf("유효", "빈 id"), kept.map { it.text })
+        val first = kept[0].evidence.single()
+        assertEquals("ab", first.quote)
+        assertEquals("u2", first.messageId)
+        assertEquals("메모", first.note)
+        assertNull(kept[1].evidence.single().messageId)
+        assertEquals("무중단", kept[1].evidence.single().quote)
+        val moved = n.evidence.unverified.single()
+        assertEquals("무효", moved.text)
+        assertEquals("invalid_evidence", moved.code)
+        assertEquals("host", moved.origin)
     }
 
     @Test
