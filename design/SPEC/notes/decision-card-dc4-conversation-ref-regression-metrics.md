@@ -52,7 +52,7 @@
 | 30 | 룸 카드 확정은 요청 본문의 `optionId`·`actionKind`·`params`를 받는다. 1:1 봇 GenUI 제출은 `status = 'open'`인 블록을 `submitted`로 바꾸고 제출 값 객체를 `submitted_values_json`에 저장한다. GPUI는 서버 GenUI 블록에 `on_select_choice`를 연결하지 않는다 | `routes_batch3/bots_platform.rs:3143-3166`, `af-desk-db/src/bot_genui.rs:339-352`, `:429-437`, `desk-gpui/src/bots_pane.rs:10376-10410` |
 | 31 | 1:1 봇 GenUI 블록의 `conversationId`는 블록 최상위 선택 필드이며 없으면 `NULL`로 저장한다 | `af-desk-db/src/bot_genui.rs:215`, `routes_batch3/bot_genui_skills.rs:107-158` |
 | 32 | 모바일 푸시는 `bot_approvals`만 보내고 본문은 `"{봇 이름}: {승인 종류} 승인 필요"` 고정 문자열이라 카드 내용이 실리지 않는다 | `routes_batch3/mobile_parity.rs:245-266`, `:625-685` |
-| 33 | 2차 판정 프롬프트의 근거 참조는 종류 4개만 문자열로 바꾸고 모르는 종류는 버린다 | `af-desk-server/src/triangulation.rs:295-316` |
+| 33 | 2차 판정 프롬프트의 근거 참조는 종류 4개만 문자열로 바꾸고 모르는 종류는 버린다 | `af-desk-server/src/triangulation.rs:299-321` |
 | 34 | 로컬 DB에 결정 카드가 0건이라 실측 기준선이 없다 | `decision-card-core-grounding-a2ui.md` §1 관측 1 |
 | 35 | 클라이언트 실서버 시험이 있다: 웹 `app/apps/web/e2e/session-decision-card.spec.ts`, GPUI `desk-gpui/tests/genui_thread_g57_real_server.rs`·`bot_genui_skills_g66_g67_real_server.rs`, iOS `mobile/ios/Packages/AgentFlowKitRealServerTests/.../SessionDecisionCardRealServerTests.swift`. Android는 `mobile/android/app/src`에 `main`·`test`만 있고 계측 시험 폴더가 없어 자동 하네스가 없고 실서버 증거는 `dc3`와 같은 수동 에뮬레이터 절차로 낸다 | 같은 경로 |
 
@@ -521,7 +521,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 
 병렬 가능 묶음(서로 다른 파일 집합이라 동시에 작업할 수 있다):
 
-1. 먼저 병렬로 시작할 수 있는 것: `dc4-spec` / `dc4-reg-neg` / `dc4-reg-ground` / `dc4-reg-bot` / `dc4-db` / `dc4-gpui` / `dc4-web` / `dc4-android` / `dc4-ios` — 파일 겹침이 없고 서로의 병합을 기다리지 않는다. 클라이언트 칩 패키지 4개는 `dc4-spec`의 픽스처 `01`(`expected.chips`)·`03`을 입력으로 쓰고 서버 구현이 없어도 단위 시험으로 완결된다. `dc4-gpui`는 `desk-protocol`과 `desk-gpui` 두 크레이트(독립 워크스페이스)에 걸쳐도 서버 파일과 겹치지 않는다.
+1. 먼저 병렬로 시작할 수 있는 것: `dc4-spec` / `dc4-reg-neg` / `dc4-reg-ground` / `dc4-reg-bot` / `dc4-db` / `dc4-gpui` / `dc4-web` / `dc4-android` / `dc4-ios` — 파일 겹침이 없고 서로의 병합을 기다리지 않는다. 클라이언트 칩 패키지 4개는 `dc4-spec`의 픽스처 `01`(`expected.chips`)·`03`을 입력으로 쓰고 칩 단위 시험은 서버 구현 없이 완결되고, 새 안내 문구는 기존 실서버 시험(`T-notice-*`)으로 확인한다. `dc4-gpui`는 `desk-protocol`과 `desk-gpui` 두 크레이트(독립 워크스페이스)에 걸쳐도 서버 파일과 겹치지 않는다.
 2. 서버 순서: `dc4-db` → `dc4-core-ref` → `dc4-core-metrics` → `dc4-guidance`. `dc4-core-ref`는 `af-desk-db` 함수와 `TurnOrigin`을 쓰므로 `dc4-db`가 먼저 병합돼야 한다. 세 패키지는 `decision_evidence.rs`·`decision_grounding.rs`·`session_runner.rs`·`room_runner.rs`·`bot_genui_skills.rs`를 공유하고 `dc4-core-metrics`는 `sessions_inbox_orch.rs`도 만지므로(`dc4-db` 뒤) 병렬이 아니다.
 3. 클라이언트 칩 패키지는 각자 기존 실서버 시험에 새 고정 안내 문구 단언을 더해(`T-notice-*`) 서버 변경 없이 `main`에서 실서버 증거를 낸다(호스트가 만든 `file_line` 카드가 이미 있다, 안내 문구는 카드 종류와 무관하다). 대화 칩과 `(대화에 없음)`을 실서버에서 만드는 `dc4-e2e-*`(같은 시험 파일의 확장)는 서버가 `conversation_ref`를 받아야 하므로(현재 서버는 `quote`·`messageId` 키를 거부하고 모르는 종류를 버린다, `decision_evidence.rs:513`, `:631`) `dc4-db`·`dc4-core-ref`와 해당 칩 패키지가 병합된 뒤에만 착수·병합한다. 따라서 칩 패키지도 `REVIEW.md` §8 실서버 증거 없이 병합되지 않는다.
 4. 여정 파일 3개는 서로 다른 파일이라 동시에 작성할 수 있다. `r03`의 통과 시점만 `dc4-core-ref`에 묶인다.
