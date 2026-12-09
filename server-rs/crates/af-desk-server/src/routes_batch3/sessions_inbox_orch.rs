@@ -131,6 +131,9 @@ pub(crate) fn session_violates_agy_read_only(
     session: &SessionRecord,
     provider_override: Option<&str>,
 ) -> bool {
+    if crate::providers::read_only_supported(crate::providers::SupportedProvider::Agy) {
+        return false;
+    }
     let effective_autonomy =
         crate::session_runner::effective_session_autonomy_on_db(db, data_dir, session);
     let effective_provider = provider_override.unwrap_or(&session.provider);
@@ -364,10 +367,12 @@ async fn dispatch_session_turn_action_locked(
     (grant, mint_user_grant): (Option<&WakeGrant>, bool),
 ) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
+    let interrupts_queued = action_interrupts_queued_turns(&action, &body);
     env.state.bump_session_limit_retry_epoch(&sid);
 
     if is_control {
         cancel_active_turn(env.state, &sid);
+        env.state.clear_queued_turn_wakes(&sid);
     }
     let act = action.clone();
     let sid_c = sid.clone();
@@ -450,6 +455,9 @@ async fn dispatch_session_turn_action_locked(
     .await?;
 
     if val.get("duplicate").and_then(Value::as_bool) != Some(true) {
+        if interrupts_queued {
+            env.state.clear_queued_turn_wakes(&sid);
+        }
         if action == "compact" {
             crate::session_runner::invalidate_session_turn_context(&sid);
             let receipt_dir = env.data_dir.to_path_buf();
@@ -500,6 +508,18 @@ async fn dispatch_session_turn_action_locked(
         });
     }
     Ok(val)
+}
+
+fn action_interrupts_queued_turns(action: &str, body: &Value) -> bool {
+    match action {
+        "interrupt" | "stop" | "compact" | "message" | "send" | "respond" => true,
+        "messages" => body
+            .get("whenBusy")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|v| v.eq_ignore_ascii_case("interrupt")),
+        _ => false,
+    }
 }
 
 fn ungranted_role_turn(
@@ -1499,6 +1519,7 @@ pub async fn handle(
                 let _guard = lock.lock().await;
                 if archive {
                     cancel_active_turn(ctx.state, &sid);
+                    ctx.state.clear_queued_turn_wakes(&sid);
                     ctx.realtime.pty_sessions.kill_for_session(&sid).await;
                 }
                 let sid_c = sid.clone();
@@ -2310,6 +2331,7 @@ async fn handle_orchestration(
                 run_db(ctx.db, |db| db.active_role_session_id("orchestrator", None)).await
         {
             cancel_active_turn(ctx.state, &active_id);
+            ctx.state.clear_queued_turn_wakes(&active_id);
         }
         let data_dir = ctx.data_dir.to_path_buf();
         let is_post = *method == Method::POST;
@@ -2325,6 +2347,9 @@ async fn handle_orchestration(
             )
         })
         .await;
+        if let Ok((_, _, Some(archived_id))) = &res {
+            ctx.state.clear_queued_turn_wakes(archived_id);
+        }
         if let Ok((_, seq, _)) = &res
             && *seq > 0
         {
@@ -2399,6 +2424,7 @@ async fn handle_orchestration(
                 .await
                 {
                     cancel_active_turn(ctx.state, &active_id);
+                    ctx.state.clear_queued_turn_wakes(&active_id);
                 }
             }
             let data_dir = ctx.data_dir.to_path_buf();
@@ -2416,6 +2442,9 @@ async fn handle_orchestration(
                 )
             })
             .await;
+            if let Ok((_, _, Some(archived_id))) = &res {
+                ctx.state.clear_queued_turn_wakes(archived_id);
+            }
             if let Ok((_, seq, _)) = &res
                 && *seq > 0
             {

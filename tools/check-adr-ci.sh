@@ -117,6 +117,7 @@ SERVER_TEST_TARGETS=(
   "pm_swarm_home_routing_e2e"
   "pm_swarm_mcp_e2e"
   "room_skill_mcp_e2e"
+  "agy_pm_sandbox_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(

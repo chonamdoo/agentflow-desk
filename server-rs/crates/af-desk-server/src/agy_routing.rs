@@ -1381,6 +1381,10 @@ impl RoutingMcpServer {
         })
     }
 
+    pub(crate) fn port(&self) -> u16 {
+        self.shared.port
+    }
+
     pub(crate) fn acp_server_entry(&self) -> Value {
         json!({
             "type": "http",
