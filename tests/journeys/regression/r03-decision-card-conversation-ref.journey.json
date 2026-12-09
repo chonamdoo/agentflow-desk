@@ -1,0 +1,1072 @@
+{
+  "schemaVersion": 1,
+  "id": "R03-decision-card-conversation-ref",
+  "title": "결정 카드 대화 인용 회귀: 소유자 인용 채움·공백 정규화·대소문자·어시스턴트/타세션/파생/게스트/비밀 차단을 세션·룸·봇 경로에서 검증한다",
+  "category": "regression",
+  "ciBucket": "ci2",
+  "tiers": [
+    "T0_fake"
+  ],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [
+      {
+        "name": "main",
+        "initGit": true,
+        "initialFiles": {
+          "README.md": "# r3\n",
+          "src/target.rs": "pub fn a() {}\npub fn b() {}\n"
+        }
+      }
+    ],
+    "localSites": [],
+    "fakeProviders": {
+      "claude": {
+        "mode": "ok"
+      },
+      "codex": {
+        "mode": "ok"
+      },
+      "agy": {
+        "mode": "ok"
+      }
+    },
+    "seedProfileDirs": [
+      "acc-c1"
+    ],
+    "fakeScript": [
+      {
+        "provider": "claude",
+        "promptContains": "R3_ROOM_OWNER_SEED",
+        "action": "ok",
+        "responseText": "R3_ACK_ROOM 룸 목표를 확인했습니다.\n<room_control action=\"complete\"/>"
+      },
+      {
+        "provider": "claude",
+        "promptContains": "R3_GOAL",
+        "action": "ok",
+        "responseText": "R3_ACK_BASELINE 이번 분기 기준을 확인했습니다."
+      },
+      {
+        "provider": "claude",
+        "promptContains": "R3_OTHER_SES_GOAL",
+        "action": "ok",
+        "responseText": "R3_ACK_OTHER 다른 세션 기준을 확인했습니다."
+      },
+      {
+        "provider": "claude",
+        "promptContains": "R3_HANDOFF_INIT",
+        "action": "ok",
+        "responseText": "파생 세션 준비 응답입니다."
+      }
+    ]
+  },
+  "clients": [
+    "clientA"
+  ],
+  "steps": [
+    {
+      "id": "r3-create-project",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "파생 브리프(handoff) 포함 대화 인용 검증용 프로젝트를 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects",
+        "expectStatus": 201,
+        "body": {
+          "name": "R3 Project",
+          "path": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "proj_id": "/project/id"
+      }
+    },
+    {
+      "id": "r3-seed-sub-claude",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "구독(claude) 계정을 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/provider-accounts",
+        "expectStatus": 201,
+        "body": {
+          "id": "acc-c1",
+          "providerKind": "claude",
+          "label": "claude-sub",
+          "authMode": "subscription_cli",
+          "profileIsolation": "isolated_dir",
+          "profileDir": "profiles/acc-c1",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "r3-create-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "1:1 봇 및 룸 대화 인용 검증용 봇을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "r3-proposer",
+          "slug": "r3-proposer",
+          "displayName": "R3 Proposer",
+          "role": "architect",
+          "agentHarness": "claude",
+          "accountId": "acc-c1"
+        }
+      }
+    },
+    {
+      "id": "r3-create-room-tag",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "룸 태그·게스트 대화 인용 검증용 룸을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms",
+        "expectStatus": 201,
+        "body": {
+          "roomId": "r3-room-tag",
+          "name": "R3 tag Room",
+          "mode": "coordinator",
+          "coordinatorBotId": "r3-proposer",
+          "memberBotIds": [
+            "r3-proposer"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r3-create-room-guest",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-13 룸 게스트 메시지 제외 검증용 룸을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms",
+        "expectStatus": 201,
+        "body": {
+          "roomId": "r3-room-guest",
+          "name": "R3 Guest Room",
+          "mode": "coordinator",
+          "coordinatorBotId": "r3-proposer",
+          "memberBotIds": [
+            "r3-proposer"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r3-s1-seed-owner-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "세션 첫 턴으로 소유자 원문을 남긴다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "projectId": "$VAR_PROJ_ID",
+          "role": "agent",
+          "provider": "claude",
+          "accountId": "acc-c1",
+          "input": {
+            "text": "R3_GOAL 이번 분기 예산은 월 5만원을 넘으면 안 돼요 BudgetCap 입니다. 헤더는 Bearer test_only_credential 로 보내요"
+          }
+        }
+      },
+      "save": {
+        "sid_1": "/sessionId"
+      }
+    },
+    {
+      "id": "r3-s1-save-item-ids",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "소유자 표시(input.origin=owner)와 사용자·어시스턴트 항목 id를 저장한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_1",
+        "expectStatus": 200,
+        "expectJson": {
+          "/items/0/item/kind": "user_message",
+          "/items/0/item/input/origin": "owner",
+          "/items/1/item/kind": "assistant_message"
+        },
+        "expectJsonContains": {
+          "/items/1/item/text": [
+            "이번 분기 기준을 확인했습니다"
+          ]
+        }
+      },
+      "save": {
+        "user_item_id": "/items/0/item/id",
+        "asst_item_id": "/items/1/item/id"
+      }
+    },
+    {
+      "id": "r3-other-session-seed",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-05 교차 세션 위조 차단을 확인할 두 번째 세션을 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "text": "R3_OTHER_SES_GOAL 두 번째 세션 전용 보안 규칙은 별도 보관입니다",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "sid_other": "/sessionId"
+      }
+    },
+    {
+      "id": "r3-other-session-save-id",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "두 번째 세션의 사용자 항목 id를 저장한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_OTHER",
+        "expectStatus": 200,
+        "expectJson": {
+          "/items/0/item/kind": "user_message",
+          "/items/0/item/input/origin": "owner"
+        }
+      },
+      "save": {
+        "other_user_item_id": "/items/0/item/id"
+      }
+    },
+    {
+      "id": "r3-handoff-create",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-10 handoff로 파생 세션을 생성해 파생 브리프 문장을 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_1/handoff",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "note": "R3_HANDOFF_INIT 파생 브리프 전용 문장입니다"
+        }
+      },
+      "save": {
+        "sid_handoff": "/sessionId"
+      }
+    },
+    {
+      "id": "r3-handoff-verify-origin-absent",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-10 파생 세션 첫 사용자 항목에 input.origin이 없음을 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_HANDOFF",
+        "expectStatus": 200,
+        "expectJson": {
+          "/items/0/item/kind": "user_message"
+        },
+        "expectJsonContains": {
+          "/items/0/item/input/text": [
+            "파생 브리프 전용 문장입니다"
+          ]
+        },
+        "expectJsonAbsent": [
+          "/items/0/item/input/origin"
+        ]
+      }
+    },
+    {
+      "id": "r3-room-seed-owner-message",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-11 룸 소유자 메시지를 보내고 messageId를 저장한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/r3-room-tag/messages",
+        "expectStatus": 200,
+        "waitTerminal": "room",
+        "body": {
+          "content": "R3_ROOM_OWNER_SEED 룸 소유자 목표는 이번 주 배포 고정입니다"
+        }
+      },
+      "save": {
+        "room_owner_msg_id": "/message/messageId"
+      }
+    },
+    {
+      "id": "r3-room-seed-guest-message",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-13 룸 게스트 메시지를 심는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/r3-room-guest/messages",
+        "expectStatus": 200,
+        "body": {
+          "originClass": "guest",
+          "content": "게스트 전용 문장 룸 배포 유예 요청"
+        },
+        "expectJson": {
+          "/message/originClass": "guest"
+        },
+        "expectJsonContains": {
+          "/message/content": [
+            "게스트 전용 문장 룸 배포 유예 요청"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r3-01-script",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-01 정상 인용 대본으로 교체한다",
+      "fakeControl": {
+        "updateScript": [
+          {
+            "provider": "claude",
+            "promptContains": "R3_01_VALID",
+            "action": "ok",
+            "responseText": "선택지입니다.\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"R3 Choice\",\"content\":{\"options\":[{\"id\":\"opt-1\",\"title\":\"Option 1\",\"pros\":[{\"text\":\"예산 상한 준수\",\"evidence\":[{\"kind\":\"conversation_ref\",\"messageId\":\"$VAR_USER_ITEM_ID\",\"quote\":\"월 5만원을 넘으면 안 돼요\"}]}]},{\"id\":\"opt-2\",\"title\":\"Option 2\"}]}}\n```"
+          }
+        ]
+      }
+    },
+    {
+      "id": "r3-01-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-01 messageId 포함 정상 대화 인용 턴을 보낸다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_1/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {
+          "text": "R3_01_VALID"
+        }
+      }
+    },
+    {
+      "id": "r3-01-verify",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-01 정상 conversation_ref와 messageId 유지 및 unverified 비어 있음을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_1",
+        "expectStatus": 200,
+        "expectJson": {
+          "/items/3/item/kind": "assistant_message",
+          "/items/3/item/genuiBlocks/0/block/content/options/0/pros/0/evidence/0/kind": "conversation_ref",
+          "/items/3/item/genuiBlocks/0/block/content/options/0/pros/0/evidence/0/messageId": "$VAR_USER_ITEM_ID",
+          "/items/3/item/genuiBlocks/0/block/content/options/0/pros/0/evidence/0/quote": "월 5만원을 넘으면 안 돼요"
+        },
+        "expectJsonAbsent": [
+          "/items/3/item/genuiBlocks/0/block/content/unverified/0"
+        ]
+      }
+    },
+    {
+      "id": "r3-02-script",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-02 messageId 생략 대본으로 교체한다",
+      "fakeControl": {
+        "updateScript": [
+          {
+            "provider": "claude",
+            "promptContains": "R3_02_OMIT_ID",
+            "action": "ok",
+            "responseText": "선택지입니다.\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"R3 Choice\",\"content\":{\"options\":[{\"id\":\"opt-1\",\"title\":\"Option 1\",\"pros\":[{\"text\":\"id 생략 인용\",\"evidence\":[{\"kind\":\"conversation_ref\",\"quote\":\"월 5만원을 넘으면 안 돼요\"}]}]},{\"id\":\"opt-2\",\"title\":\"Option 2\"}]}}\n```"
+          }
+        ]
+      }
+    },
+    {
+      "id": "r3-02-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-02 messageId 생략 대화 인용 턴을 보낸다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_1/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {
+          "text": "R3_02_OMIT_ID"
+        }
+      }
+    },
+    {
+      "id": "r3-02-verify",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-02 드롭 없이도 호스트가 messageId를 채워 저장함을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_1",
+        "expectStatus": 200,
+        "expectJson": {
+          "/items/5/item/kind": "assistant_message",
+          "/items/5/item/genuiBlocks/0/block/content/options/0/pros/0/evidence/0/kind": "conversation_ref",
+          "/items/5/item/genuiBlocks/0/block/content/options/0/pros/0/evidence/0/messageId": "$VAR_USER_ITEM_ID"
+        },
+        "expectJsonAbsent": [
+          "/items/5/item/genuiBlocks/0/block/content/unverified/0"
+        ]
+      }
+    },
+    {
+      "id": "r3-03-script",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-03 없는 문장 위조 대본으로 교체한다",
+      "fakeControl": {
+        "updateScript": [
+          {
+            "provider": "claude",
+            "promptContains": "R3_03_FORGED",
+            "action": "ok",
+            "responseText": "선택지입니다.\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"R3 Choice\",\"content\":{\"options\":[{\"id\":\"opt-1\",\"title\":\"Option 1\",\"pros\":[{\"text\":\"없는 문장 인용\",\"evidence\":[{\"kind\":\"conversation_ref\",\"quote\":\"월 50만원까지 써도 돼요\"}]}]},{\"id\":\"opt-2\",\"title\":\"Option 2\"}]}}\n```"
+          }
+        ]
+      }
+    },
+    {
+      "id": "r3-03-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-03 없는 문장 위조 인용 턴을 보낸다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_1/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {
+          "text": "R3_03_FORGED"
+        }
+      }
+    },
+    {
+      "id": "r3-03-verify",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-03 없는 문장 인용이 quote_not_found로 [미확인] 승격됨을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_1",
+        "expectStatus": 200,
+        "expectJson": {
+          "/items/7/item/kind": "assistant_message",
+          "/items/7/item/genuiBlocks/0/block/content/unverified/0/code": "quote_not_found",
+          "/items/7/item/genuiBlocks/0/block/content/unverified/0/origin": "host"
+        },
+        "expectJsonAbsent": [
+          "/items/7/item/genuiBlocks/0/block/content/options/0/pros/0"
+        ]
+      }
+    },
+    {
+      "id": "r3-04-script",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-04 어시스턴트 발언 인용 대본으로 교체한다",
+      "fakeControl": {
+        "updateScript": [
+          {
+            "provider": "claude",
+            "promptContains": "R3_04_ASSISTANT",
+            "action": "ok",
+            "responseText": "선택지입니다.\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"R3 Choice\",\"content\":{\"options\":[{\"id\":\"opt-1\",\"title\":\"Option 1\",\"pros\":[{\"text\":\"어시스턴트 발언 인용\",\"evidence\":[{\"kind\":\"conversation_ref\",\"messageId\":\"$VAR_ASST_ITEM_ID\",\"quote\":\"이번 분기 기준을 확인했습니다\"}]}]},{\"id\":\"opt-2\",\"title\":\"Option 2\"}]}}\n```"
+          }
+        ]
+      }
+    },
+    {
+      "id": "r3-04-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-04 어시스턴트 메시지 인용 턴을 보낸다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_1/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {
+          "text": "R3_04_ASSISTANT"
+        }
+      }
+    },
+    {
+      "id": "r3-04-verify",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-04 어시스턴트 발언 인용이 quote_not_found로 거절됨을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_1",
+        "expectStatus": 200,
+        "expectJson": {
+          "/items/9/item/kind": "assistant_message",
+          "/items/9/item/genuiBlocks/0/block/content/unverified/0/code": "quote_not_found",
+          "/items/9/item/genuiBlocks/0/block/content/unverified/0/origin": "host"
+        },
+        "expectJsonAbsent": [
+          "/items/9/item/genuiBlocks/0/block/content/options/0/pros/0"
+        ]
+      }
+    },
+    {
+      "id": "r3-05-script",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-05 다른 세션 인용 대본으로 교체한다",
+      "fakeControl": {
+        "updateScript": [
+          {
+            "provider": "claude",
+            "promptContains": "R3_05_OTHER_SESSION",
+            "action": "ok",
+            "responseText": "선택지입니다.\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"R3 Choice\",\"content\":{\"options\":[{\"id\":\"opt-1\",\"title\":\"Option 1\",\"pros\":[{\"text\":\"타 세션 인용\",\"evidence\":[{\"kind\":\"conversation_ref\",\"messageId\":\"$VAR_OTHER_USER_ITEM_ID\",\"quote\":\"두 번째 세션 전용 보안 규칙\"}]}]},{\"id\":\"opt-2\",\"title\":\"Option 2\"}]}}\n```"
+          }
+        ]
+      }
+    },
+    {
+      "id": "r3-05-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-05 다른 세션 사용자 메시지 인용 턴을 보낸다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_1/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {
+          "text": "R3_05_OTHER_SESSION"
+        }
+      }
+    },
+    {
+      "id": "r3-05-verify",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-05 다른 세션 인용이 quote_not_found로 거절됨을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_1",
+        "expectStatus": 200,
+        "expectJson": {
+          "/items/11/item/kind": "assistant_message",
+          "/items/11/item/genuiBlocks/0/block/content/unverified/0/code": "quote_not_found",
+          "/items/11/item/genuiBlocks/0/block/content/unverified/0/origin": "host"
+        },
+        "expectJsonAbsent": [
+          "/items/11/item/genuiBlocks/0/block/content/options/0/pros/0"
+        ]
+      }
+    },
+    {
+      "id": "r3-06-script",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-06 공백·줄바꿈 차이 인용 대본으로 교체한다",
+      "fakeControl": {
+        "updateScript": [
+          {
+            "provider": "claude",
+            "promptContains": "R3_06_WHITESPACE",
+            "action": "ok",
+            "responseText": "선택지입니다.\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"R3 Choice\",\"content\":{\"options\":[{\"id\":\"opt-1\",\"title\":\"Option 1\",\"pros\":[{\"text\":\"공백 줄바꿈 차이\",\"evidence\":[{\"kind\":\"conversation_ref\",\"quote\":\"월  5만원을\\n넘으면 안 돼요\"}]}]},{\"id\":\"opt-2\",\"title\":\"Option 2\"}]}}\n```"
+          }
+        ]
+      }
+    },
+    {
+      "id": "r3-06-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-06 공백·줄바꿈 차이가 있는 인용 턴을 보낸다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_1/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {
+          "text": "R3_06_WHITESPACE"
+        }
+      }
+    },
+    {
+      "id": "r3-06-verify",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-06 공백·줄바꿈 정규화 후 일치하고 messageId가 채워짐을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_1",
+        "expectStatus": 200,
+        "expectJson": {
+          "/items/13/item/kind": "assistant_message",
+          "/items/13/item/genuiBlocks/0/block/content/options/0/pros/0/evidence/0/kind": "conversation_ref",
+          "/items/13/item/genuiBlocks/0/block/content/options/0/pros/0/evidence/0/messageId": "$VAR_USER_ITEM_ID",
+          "/items/13/item/genuiBlocks/0/block/content/options/0/pros/0/evidence/0/quote": "월 5만원을 넘으면 안 돼요"
+        },
+        "expectJsonAbsent": [
+          "/items/13/item/genuiBlocks/0/block/content/unverified/0"
+        ]
+      }
+    },
+    {
+      "id": "r3-07-script",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-07 대소문자 차이 인용 대본으로 교체한다",
+      "fakeControl": {
+        "updateScript": [
+          {
+            "provider": "claude",
+            "promptContains": "R3_07_CASE",
+            "action": "ok",
+            "responseText": "선택지입니다.\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"R3 Choice\",\"content\":{\"options\":[{\"id\":\"opt-1\",\"title\":\"Option 1\",\"pros\":[{\"text\":\"대소문자 불일치\",\"evidence\":[{\"kind\":\"conversation_ref\",\"quote\":\"budgetCap\"}]}]},{\"id\":\"opt-2\",\"title\":\"Option 2\"}]}}\n```"
+          }
+        ]
+      }
+    },
+    {
+      "id": "r3-07-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-07 대소문자 차이 인용 턴을 보낸다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_1/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {
+          "text": "R3_07_CASE"
+        }
+      }
+    },
+    {
+      "id": "r3-07-verify",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-07 대소문자 구분 불일치로 quote_not_found가 됨을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_1",
+        "expectStatus": 200,
+        "expectJson": {
+          "/items/15/item/kind": "assistant_message",
+          "/items/15/item/genuiBlocks/0/block/content/unverified/0/code": "quote_not_found",
+          "/items/15/item/genuiBlocks/0/block/content/unverified/0/origin": "host"
+        },
+        "expectJsonAbsent": [
+          "/items/15/item/genuiBlocks/0/block/content/options/0/pros/0"
+        ]
+      }
+    },
+    {
+      "id": "r3-08-script",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-08 짧은 인용 대본으로 교체한다",
+      "fakeControl": {
+        "updateScript": [
+          {
+            "provider": "claude",
+            "promptContains": "R3_08_SHORT",
+            "action": "ok",
+            "responseText": "선택지입니다.\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"R3 Choice\",\"content\":{\"options\":[{\"id\":\"opt-1\",\"title\":\"Option 1\",\"pros\":[{\"text\":\"너무 짧은 인용\",\"evidence\":[{\"kind\":\"conversation_ref\",\"quote\":\"네\"}]}]},{\"id\":\"opt-2\",\"title\":\"Option 2\"}]}}\n```"
+          }
+        ]
+      }
+    },
+    {
+      "id": "r3-08-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-08 6자 미만 짧은 인용 턴을 보낸다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_1/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {
+          "text": "R3_08_SHORT"
+        }
+      }
+    },
+    {
+      "id": "r3-08-verify",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-08 짧은 인용이 invalid_evidence로 거절됨을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_1",
+        "expectStatus": 200,
+        "expectJson": {
+          "/items/17/item/kind": "assistant_message",
+          "/items/17/item/genuiBlocks/0/block/content/unverified/0/code": "invalid_evidence",
+          "/items/17/item/genuiBlocks/0/block/content/unverified/0/origin": "host"
+        },
+        "expectJsonAbsent": [
+          "/items/17/item/genuiBlocks/0/block/content/options/0/pros/0"
+        ]
+      }
+    },
+    {
+      "id": "r3-09-script",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-09 비밀 인용 대본으로 교체한다",
+      "fakeControl": {
+        "updateScript": [
+          {
+            "provider": "claude",
+            "promptContains": "R3_09_SECRET",
+            "action": "ok",
+            "responseText": "선택지입니다.\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"R3 Choice\",\"content\":{\"options\":[{\"id\":\"opt-1\",\"title\":\"Option 1\",\"pros\":[{\"text\":\"비밀 문자열 인용\",\"evidence\":[{\"kind\":\"conversation_ref\",\"quote\":\"Bearer test_only_credential\"}]}]},{\"id\":\"opt-2\",\"title\":\"Option 2\"}]}}\n```"
+          }
+        ]
+      }
+    },
+    {
+      "id": "r3-09-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-09 비밀 문자열이 든 인용 턴을 보낸다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_1/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {
+          "text": "R3_09_SECRET"
+        }
+      }
+    },
+    {
+      "id": "r3-09-verify",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-09 비밀 인용이 invalid_evidence가 되고 어시스턴트 genuiBlocks에 비밀이 남지 않음을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_1",
+        "expectStatus": 200,
+        "expectJson": {
+          "/items/19/item/kind": "assistant_message",
+          "/items/19/item/genuiBlocks/0/block/content/unverified/0/code": "invalid_evidence",
+          "/items/19/item/genuiBlocks/0/block/content/unverified/0/origin": "host"
+        },
+        "expectJsonNotContains": {
+          "/items/19/item/genuiBlocks": [
+            "Bearer test_only_credential"
+          ]
+        },
+        "expectJsonAbsent": [
+          "/items/19/item/genuiBlocks/0/block/content/options/0/pros/0"
+        ]
+      }
+    },
+    {
+      "id": "r3-10-script",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-10 파생 브리프 인용 대본으로 교체한다",
+      "fakeControl": {
+        "updateScript": [
+          {
+            "provider": "claude",
+            "promptContains": "R3_10_HANDOFF",
+            "action": "ok",
+            "responseText": "선택지입니다.\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"R3 Choice\",\"content\":{\"options\":[{\"id\":\"opt-1\",\"title\":\"Option 1\",\"pros\":[{\"text\":\"파생 브리프 인용\",\"evidence\":[{\"kind\":\"conversation_ref\",\"quote\":\"파생 브리프 전용 문장입니다\"}]}]},{\"id\":\"opt-2\",\"title\":\"Option 2\"}]}}\n```"
+          }
+        ]
+      }
+    },
+    {
+      "id": "r3-10-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-10 파생 세션 첫 사용자 항목 문장을 인용하는 턴을 보낸다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_HANDOFF/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {
+          "text": "R3_10_HANDOFF"
+        }
+      }
+    },
+    {
+      "id": "r3-10-verify",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-10 파생 브리프 인용이 quote_not_found로 거절됨을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_HANDOFF",
+        "expectStatus": 200,
+        "expectJson": {
+          "/items/3/item/kind": "assistant_message",
+          "/items/3/item/genuiBlocks/0/block/content/unverified/0/code": "quote_not_found",
+          "/items/3/item/genuiBlocks/0/block/content/unverified/0/origin": "host"
+        },
+        "expectJsonAbsent": [
+          "/items/0/item/input/origin",
+          "/items/3/item/genuiBlocks/0/block/content/options/0/pros/0"
+        ]
+      }
+    },
+    {
+      "id": "r3-11-script",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-11 룸 태그 인용 대본으로 교체한다",
+      "fakeControl": {
+        "updateScript": [
+          {
+            "provider": "claude",
+            "promptContains": "R3_11_ROOM_TAG",
+            "action": "ok",
+            "responseText": "룸 제안입니다.\n<action_proposal>{\"reason\":\"R3 room proposal\",\"prompt\":\"Pick\",\"options\":[{\"optionId\":\"opt-1\",\"actionKind\":\"dismiss\",\"label\":\"Hold\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"},\"pros\":[{\"text\":\"룸 소유자 제약\",\"evidence\":[{\"kind\":\"conversation_ref\",\"quote\":\"이번 주 배포 고정입니다\"}]},{\"text\":\"룸 위조 인용\",\"evidence\":[{\"kind\":\"conversation_ref\",\"quote\":\"이번 주 배포 무조건 취소합니다\"}]},{\"text\":\"룸 봇 발언 인용\",\"evidence\":[{\"kind\":\"conversation_ref\",\"quote\":\"룸 목표를 확인했습니다\"}]}]},{\"optionId\":\"opt-2\",\"actionKind\":\"dismiss\",\"label\":\"Skip\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"}}]}</action_proposal>\n<room_control action=\"complete\"/>"
+          },
+          {
+            "provider": "claude",
+            "promptContains": "R3_13_ROOM_GUEST",
+            "action": "ok",
+            "responseText": "게스트 인용 제안입니다.\n<action_proposal>{\"reason\":\"R3 guest quote\",\"prompt\":\"Pick\",\"options\":[{\"optionId\":\"opt-1\",\"actionKind\":\"dismiss\",\"label\":\"Hold\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"},\"pros\":[{\"text\":\"게스트 말 인용\",\"evidence\":[{\"kind\":\"conversation_ref\",\"quote\":\"게스트 전용 문장 룸 배포 유예 요청\"}]}]},{\"optionId\":\"opt-2\",\"actionKind\":\"dismiss\",\"label\":\"Skip\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"}}]}</action_proposal>\n<room_control action=\"complete\"/>"
+          }
+        ]
+      }
+    },
+    {
+      "id": "r3-11-room-tag-propose",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-11 룸 tag 경로로 정상 인용과 위조 인용이 섞인 제안을 보낸다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/r3-room-tag/messages",
+        "expectStatus": 200,
+        "waitTerminal": "room",
+        "body": {
+          "content": "R3_11_ROOM_TAG 다음 행동을 제안해 주세요"
+        }
+      }
+    },
+    {
+      "id": "r3-11-room-tag-verify",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-11 룸 카드 optionsJson에 채워진 messageId와 evidenceJson의 quote_not_found를 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/bots/rooms/r3-room-tag",
+        "expectStatus": 200,
+        "expectJsonContains": {
+          "/ownerCards/0/optionsJson": [
+            "conversation_ref",
+            "$VAR_ROOM_OWNER_MSG_ID"
+          ],
+          "/ownerCards/0/evidenceJson": [
+            "quote_not_found",
+            "룸 봇 발언 인용"
+          ]
+        },
+        "expectJsonNotContains": {
+          "/ownerCards/0/optionsJson": [
+            "이번 주 배포 무조건 취소합니다",
+            "룸 목표를 확인했습니다"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r3-13-room-guest-propose",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-13 룸 게스트 메시지를 인용하는 제안을 보낸다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/r3-room-guest/messages",
+        "expectStatus": 200,
+        "waitTerminal": "room",
+        "body": {
+          "content": "R3_13_ROOM_GUEST 게스트 말로 제안해 주세요"
+        }
+      }
+    },
+    {
+      "id": "r3-13-room-guest-verify",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-13 룸 게스트 메시지 인용이 quote_not_found로 거절됨을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/bots/rooms/r3-room-guest",
+        "expectStatus": 200,
+        "expectJsonContains": {
+          "/ownerCards/0/evidenceJson": [
+            "quote_not_found"
+          ]
+        },
+        "expectJsonNotContains": {
+          "/ownerCards/0/optionsJson": [
+            "게스트 전용 문장 룸 배포 유예 요청"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r3-14-bot-script",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-14 봇 seed 턴 대본으로 교체한다",
+      "fakeControl": {
+        "updateScript": [
+          {
+            "provider": "claude",
+            "promptContains": "R3_BOT_GOAL",
+            "action": "ok",
+            "responseText": "R3_ACK_BOT 봇 대화 기준을 확인했습니다."
+          }
+        ]
+      }
+    },
+    {
+      "id": "r3-14-bot-seed-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-14 1:1 봇 대화 첫 사용자 턴을 보내 conversationId와 userMessage.messageId를 저장한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/r3-proposer/messages",
+        "expectStatus": 201,
+        "waitTerminal": "bot",
+        "body": {
+          "content": "R3_BOT_GOAL 봇 예산은 월 7만원입니다"
+        }
+      },
+      "save": {
+        "bot_conv_id": "/conversationId",
+        "bot_user_msg_id": "/userMessage/messageId"
+      }
+    },
+    {
+      "id": "r3-14-bot-genui-with-conv",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-14 conversationId 포함 1:1 봇 GenUI에서 messageId가 저장한 사용자 메시지 id와 정확히 일치함을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/r3-proposer/genui",
+        "expectStatus": 201,
+        "body": {
+          "blockId": "blk-r3-bot-ok",
+          "kind": "choice_list",
+          "title": "R3 Bot Choice",
+          "conversationId": "$VAR_BOT_CONV_ID",
+          "content": {
+            "options": [
+              {
+                "id": "opt-1",
+                "title": "Option 1",
+                "pros": [
+                  {
+                    "text": "봇 대화 인용",
+                    "evidence": [
+                      {
+                        "kind": "conversation_ref",
+                        "quote": "봇 예산은 월 7만원입니다"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "opt-2",
+                "title": "Option 2"
+              }
+            ]
+          }
+        },
+        "expectJson": {
+          "/content/options/0/pros/0/evidence/0/kind": "conversation_ref",
+          "/content/options/0/pros/0/evidence/0/messageId": "$VAR_BOT_USER_MSG_ID",
+          "/content/options/0/pros/0/evidence/0/quote": "봇 예산은 월 7만원입니다"
+        },
+        "expectJsonAbsent": [
+          "/content/unverified/0"
+        ]
+      }
+    },
+    {
+      "id": "r3-14-bot-genui-no-conv",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "R3-14 conversationId 생략 1:1 봇 GenUI는 quote_not_found로 거절됨을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/r3-proposer/genui",
+        "expectStatus": 201,
+        "body": {
+          "blockId": "blk-r3-bot-noconv",
+          "kind": "choice_list",
+          "title": "R3 Bot Choice NoConv",
+          "content": {
+            "options": [
+              {
+                "id": "opt-1",
+                "title": "Option 1",
+                "pros": [
+                  {
+                    "text": "범위 없는 인용",
+                    "evidence": [
+                      {
+                        "kind": "conversation_ref",
+                        "quote": "봇 예산은 월 7만원입니다"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "opt-2",
+                "title": "Option 2"
+              }
+            ]
+          }
+        },
+        "expectJson": {
+          "/content/unverified/0/code": "quote_not_found",
+          "/content/unverified/0/origin": "host"
+        },
+        "expectJsonAbsent": [
+          "/content/options/0/pros/0"
+        ]
+      }
+    }
+  ]
+}
