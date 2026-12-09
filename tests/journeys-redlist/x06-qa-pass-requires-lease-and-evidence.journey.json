@@ -1,0 +1,108 @@
+{
+  "schemaVersion": 1,
+  "id": "X06-qa-pass-requires-lease-and-evidence",
+  "title": "노드가 가져간 적이 없고 증거도 없는 QA 결과 보고는 PASS로 기록되지 않는다",
+  "category": "regression",
+  "ciBucket": "nightly",
+  "tiers": [
+    "T0_fake"
+  ],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [
+      {
+        "name": "main",
+        "initialFiles": {
+          "README.md": "# x6\n"
+        }
+      }
+    ],
+    "fakeProviders": {
+      "claude": {
+        "mode": "ok"
+      },
+      "codex": {
+        "mode": "ok"
+      },
+      "agy": {
+        "mode": "ok"
+      }
+    }
+  },
+  "clients": [
+    "clientA"
+  ],
+  "steps": [
+    {
+      "id": "x6-create-project",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "깃 저장소를 프로젝트로 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects",
+        "expectStatus": 201,
+        "body": {
+          "name": "X6 Repo",
+          "path": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "proj_id": "/project/id"
+      }
+    },
+    {
+      "id": "x6-create-qa-request",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "QA 요청을 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests",
+        "expectStatus": 201,
+        "body": {
+          "projectId": "$VAR_PROJ_ID",
+          "afRun": "run-x6-1",
+          "cardKey": "card:x6",
+          "commitSha": "0123456789abcdef0123456789abcdef01234567",
+          "suiteId": "x6-smoke",
+          "suiteVersion": "1.0",
+          "requiredPlatforms": [
+            "android"
+          ]
+        }
+      },
+      "save": {
+        "qa_req_id": "/requestId"
+      }
+    },
+    {
+      "id": "x6-approve",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "소유자가 QA 실행을 승인한다. 시도 1번이 대기열에 들어간다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests/$VAR_QA_REQ_ID/approve",
+        "expectStatus": 200,
+        "body": {
+          "approvedBy": "local-human"
+        }
+      }
+    },
+    {
+      "id": "x6-report-pass-without-lease",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "어떤 노드도 일을 가져가지 않았고 증거도 없는 상태에서 보낸 통과 보고는 거부되어야 한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/jobs/$VAR_QA_REQ_ID/android/1/report",
+        "expectStatus": 409,
+        "body": {
+          "verdict": "pass"
+        }
+      }
+    }
+  ]
+}
