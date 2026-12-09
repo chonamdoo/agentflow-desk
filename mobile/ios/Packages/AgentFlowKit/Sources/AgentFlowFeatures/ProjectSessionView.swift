@@ -43,6 +43,7 @@ public struct ProjectSessionView: View {
     }
 
     @State private var submittedChoiceBlockIds: Set<String> = []
+    @State private var pendingChoiceBlockId: String?
 
     private var canCompose: Bool {
         sessionScope != .readonly
@@ -103,8 +104,9 @@ public struct ProjectSessionView: View {
                     )
                 }
 
+                let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
                 ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
-                    let isLatest = !state.messages[(offset + 1)...].contains { $0.role == .user }
+                    let isLatest = offset == lastAssistantOffset && !state.messages[(offset + 1)...].contains { $0.role == .user }
                     messageCard(
                         message,
                         palette: palette,
@@ -171,6 +173,10 @@ public struct ProjectSessionView: View {
         }
         .onAppear {
             store.send(.open(sessionId: sessionId, projectName: projectName, cachedSession: cachedSession))
+        }
+        .onChange(of: state.confirmedChoiceCount) { _, _ in
+            if let pending = pendingChoiceBlockId { submittedChoiceBlockIds.insert(pending) }
+            pendingChoiceBlockId = nil
         }
         .onChange(of: scenePhase) { oldPhase, newPhase in
             Self.handleScenePhaseChange(from: oldPhase, to: newPhase, store: store)
@@ -316,11 +322,8 @@ public struct ProjectSessionView: View {
             isSubmitted: isSubmitted,
             onSelectChoice: isChoice && canChoose ? { optionId in
                 guard let option = block.options.first(where: { $0.id == optionId }) else { return }
-                let label = option.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !label.isEmpty else { return }
-                submittedChoiceBlockIds.insert(block.id)
-                store.send(.updateComposer(label))
-                store.send(.sendMessage)
+                pendingChoiceBlockId = block.id
+                store.send(.submitChoice(option.title))
             } : nil
         )
     }

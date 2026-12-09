@@ -80,13 +80,19 @@ public enum GenUiActivityMapper {
         let container = resolveDecisionContainer(content: c, allowOptions: allowOptions)
         let rawOptions: [GenUiOption] = if allowOptions, let container {
             optionObjects(in: container).compactMap { o -> GenUiOption? in
-                guard let rawId = string(o["id"]), let t = string(o["title"]) ?? string(o["label"]) else { return nil }
+                guard let rawId = string(o["id"]) else { return nil }
                 let id = DecisionEvidenceValidator.cleanText(rawId, preserveNewlines: false)
                 guard !id.isEmpty else { return nil }
+                let name = ["title", "label"]
+                    .lazy.compactMap { string(o[$0]).map { DecisionEvidenceValidator.cleanText($0, preserveNewlines: false) } }
+                    .first(where: { !$0.isEmpty }) ?? id
+                let detail = ["subtitle", "detail"]
+                    .lazy.compactMap { string(o[$0]).map { DecisionEvidenceValidator.cleanText($0, preserveNewlines: false) } }
+                    .first(where: { !$0.isEmpty }) ?? ""
                 return GenUiOption(
                     id: id,
-                    title: DecisionEvidenceValidator.cleanText(t, preserveNewlines: false),
-                    subtitle: DecisionEvidenceValidator.cleanText(string(o["subtitle"]) ?? string(o["detail"]) ?? "", preserveNewlines: false),
+                    title: name,
+                    subtitle: detail,
                     selected: bool(o["selected"]),
                     claims: DecisionEvidenceJsonParser.parseOptionClaims(from: o)
                 )

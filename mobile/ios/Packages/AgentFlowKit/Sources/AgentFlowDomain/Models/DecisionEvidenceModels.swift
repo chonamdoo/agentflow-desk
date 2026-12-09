@@ -195,18 +195,31 @@ public struct DecisionCardEvidence: Codable, Sendable, Equatable, Hashable {
     public let recommendation: DecisionRecommendation?
     public let unverified: [DecisionUnverifiedItem]
     public let unverifiedOverflow: Int
+    public let groundingSkipped: Int
     public let triangulation: DecisionCardTriangulation?
 
     public init(
         recommendation: DecisionRecommendation? = nil, unverified: [DecisionUnverifiedItem] = [],
-        unverifiedOverflow: Int = 0, triangulation: DecisionCardTriangulation? = nil
+        unverifiedOverflow: Int = 0, triangulation: DecisionCardTriangulation? = nil, groundingSkipped: Int = 0
     ) {
         self.recommendation = recommendation; self.unverified = unverified
         self.unverifiedOverflow = max(0, unverifiedOverflow); self.triangulation = triangulation
+        self.groundingSkipped = max(0, groundingSkipped)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            recommendation: try c.decodeIfPresent(DecisionRecommendation.self, forKey: .recommendation),
+            unverified: try c.decode([DecisionUnverifiedItem].self, forKey: .unverified),
+            unverifiedOverflow: try c.decode(Int.self, forKey: .unverifiedOverflow),
+            triangulation: try c.decodeIfPresent(DecisionCardTriangulation.self, forKey: .triangulation),
+            groundingSkipped: try c.decodeIfPresent(Int.self, forKey: .groundingSkipped) ?? 0
+        )
     }
 
     public var isEmpty: Bool {
-        recommendation == nil && unverified.isEmpty && unverifiedOverflow == 0 && triangulation == nil
+        recommendation == nil && unverified.isEmpty && unverifiedOverflow == 0 && groundingSkipped == 0 && triangulation == nil
     }
 }
 
@@ -233,6 +246,7 @@ public enum DecisionCardCopy {
     public static func verifiedEvidenceCountLabel(_ count: Int) -> String { "근거 확인 \(count)건" }
     public static func failedEvidenceCountLabel(_ count: Int) -> String { "확인 실패 \(count)건" }
     public static func overflowLabel(_ count: Int) -> String { "외 \(count)건" }
+    public static func groundingSkippedLabel(_ count: Int) -> String { "검사 생략 \(count)건" }
 
     public static var allStaticLabels: [String] {
         [
@@ -396,7 +410,8 @@ public enum DecisionEvidenceValidator {
         }
         return (outOptions, outBlock, DecisionCardEvidence(
             recommendation: recommendation, unverified: unverified,
-            unverifiedOverflow: overflow, triangulation: rawEvidence.triangulation.flatMap(sanitizeTriangulation)
+            unverifiedOverflow: overflow, triangulation: rawEvidence.triangulation.flatMap(sanitizeTriangulation),
+            groundingSkipped: rawEvidence.groundingSkipped
         ))
     }
 
@@ -536,7 +551,7 @@ public struct DecisionCardPresentation: Sendable, Equatable, Hashable {
     )
 
     public let showsMissingEvidenceNotice: Bool
-    public let evidenceNotice, unverifiedOverflowText: String?
+    public let evidenceNotice, unverifiedOverflowText, groundingSkippedText: String?
     public let recommendation: RecommendationDisplay?
     public let triangulation: TriangulationDisplay?
     public let blockClaims: DecisionOptionClaims?
@@ -576,12 +591,13 @@ public struct DecisionCardPresentation: Sendable, Equatable, Hashable {
         self.blockClaims = blockClaims; self.optionClaimsById = optionClaimsById
         self.unverifiedItems = evidence.unverified.map { UnverifiedDisplay(item: $0, optionLabelsById: optionLabelsById) }
         self.unverifiedOverflowText = evidence.unverifiedOverflow > 0 ? DecisionCardCopy.overflowLabel(evidence.unverifiedOverflow) : nil
+        self.groundingSkippedText = evidence.groundingSkipped > 0 ? DecisionCardCopy.groundingSkippedLabel(evidence.groundingSkipped) : nil
         self.evidenceNotice = (self.recommendation != nil || blockClaims != nil || !optionClaimsById.isEmpty) ? DecisionCardCopy.evidenceNotice : nil
     }
 
     public var isEmpty: Bool {
         !showsMissingEvidenceNotice && evidenceNotice == nil && recommendation == nil && triangulation == nil
-            && blockClaims == nil && optionClaimsById.isEmpty && unverifiedItems.isEmpty && unverifiedOverflowText == nil
+            && blockClaims == nil && optionClaimsById.isEmpty && unverifiedItems.isEmpty && unverifiedOverflowText == nil && groundingSkippedText == nil
     }
 
     public var allVisibleTexts: [String] {
@@ -605,8 +621,9 @@ public struct DecisionCardPresentation: Sendable, Equatable, Hashable {
         }
         if let blockClaims { appendClaims(blockClaims, to: &texts) }
         for key in optionClaimsById.keys.sorted() { if let c = optionClaimsById[key] { appendClaims(c, to: &texts) } }
-        if !unverifiedItems.isEmpty || unverifiedOverflowText != nil {
+        if !unverifiedItems.isEmpty || unverifiedOverflowText != nil || groundingSkippedText != nil {
             texts.append(DecisionCardCopy.unverifiedHeader)
+            if let skipped = groundingSkippedText { texts.append(skipped) }
             for item in unverifiedItems { texts += [item.contextChip, item.text, item.codeNote].compactMap { $0 } }
             if let overflow = unverifiedOverflowText { texts.append(overflow) }
         }

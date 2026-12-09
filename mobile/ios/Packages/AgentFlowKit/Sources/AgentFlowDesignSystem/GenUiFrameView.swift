@@ -251,7 +251,8 @@ public struct GenUiFrameView: View {
             if !decisionPresentation.isEmpty {
                 DecisionUnverifiedSectionView(
                     items: decisionPresentation.unverifiedItems,
-                    overflowText: decisionPresentation.unverifiedOverflowText
+                    overflowText: decisionPresentation.unverifiedOverflowText,
+                    skippedText: decisionPresentation.groundingSkippedText
                 )
             }
         }
@@ -314,7 +315,8 @@ public struct GenUiFrameView: View {
                 if !decisionPresentation.isEmpty {
                     DecisionUnverifiedSectionView(
                         items: decisionPresentation.unverifiedItems,
-                        overflowText: decisionPresentation.unverifiedOverflowText
+                        overflowText: decisionPresentation.unverifiedOverflowText,
+                        skippedText: decisionPresentation.groundingSkippedText
                     )
                 }
                 if let onSelectChoice {
