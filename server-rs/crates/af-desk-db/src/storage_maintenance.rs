@@ -22,48 +22,71 @@ const CONVERSATION_REF_TOMBSTONE_QUOTE: &str = "[삭제된 인용]";
 const CONVERSATION_REF_PREFIX: &str = "conv:";
 const CONVERSATION_REF_PURGED: &str = "conv:purged";
 
+fn is_conversation_ref_evidence(item: &Value) -> bool {
+    item.get("kind").and_then(Value::as_str) == Some(CONVERSATION_REF_KIND)
+}
+
+fn tombstone_evidence_item(item: &mut Value) -> bool {
+    let Some(map) = item.as_object_mut() else {
+        return false;
+    };
+    let already = map.len() == 2
+        && map.get("quote").and_then(Value::as_str) == Some(CONVERSATION_REF_TOMBSTONE_QUOTE);
+    if already {
+        return false;
+    }
+    map.clear();
+    map.insert("kind".to_string(), json!(CONVERSATION_REF_KIND));
+    map.insert("quote".to_string(), json!(CONVERSATION_REF_TOMBSTONE_QUOTE));
+    true
+}
+
+fn purge_triangulation_refs(triangulation: &mut Value) -> bool {
+    let mut changed = false;
+    let Some(votes) = triangulation.get_mut("votes").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    for vote in votes {
+        let Some(refs) = vote.get_mut("evidenceRefs").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for item in refs {
+            let rewrite = item.as_str().is_some_and(|r| {
+                r.starts_with(CONVERSATION_REF_PREFIX) && r != CONVERSATION_REF_PURGED
+            });
+            if rewrite {
+                *item = json!(CONVERSATION_REF_PURGED);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn tombstone_conversation_refs(value: &mut Value) -> bool {
     match value {
         Value::Array(items) => items.iter_mut().fold(false, |changed, item| {
             tombstone_conversation_refs(item) | changed
         }),
         Value::Object(map) => {
-            if map.get("kind").and_then(Value::as_str) == Some(CONVERSATION_REF_KIND) {
-                let already = map.len() == 2
-                    && map.get("quote").and_then(Value::as_str)
-                        == Some(CONVERSATION_REF_TOMBSTONE_QUOTE);
-                if already {
-                    return false;
-                }
-                map.clear();
-                map.insert("kind".to_string(), json!(CONVERSATION_REF_KIND));
-                map.insert("quote".to_string(), json!(CONVERSATION_REF_TOMBSTONE_QUOTE));
-                return true;
-            }
             let mut changed = false;
-            if let Some(votes) = map
-                .get_mut("triangulation")
-                .and_then(|t| t.get_mut("votes"))
-                .and_then(Value::as_array_mut)
-            {
-                for vote in votes {
-                    let Some(refs) = vote.get_mut("evidenceRefs").and_then(Value::as_array_mut)
-                    else {
-                        continue;
-                    };
-                    for item in refs {
-                        let rewrite = item.as_str().is_some_and(|r| {
-                            r.starts_with(CONVERSATION_REF_PREFIX) && r != CONVERSATION_REF_PURGED
-                        });
-                        if rewrite {
-                            *item = json!(CONVERSATION_REF_PURGED);
-                            changed = true;
+            for (key, child) in map.iter_mut() {
+                match (key.as_str(), child) {
+                    ("evidence", Value::Array(items)) => {
+                        for item in items.iter_mut() {
+                            if is_conversation_ref_evidence(item) {
+                                changed |= tombstone_evidence_item(item);
+                            } else {
+                                changed |= tombstone_conversation_refs(item);
+                            }
                         }
                     }
+                    ("triangulation", child) => {
+                        changed |= purge_triangulation_refs(child);
+                        changed |= tombstone_conversation_refs(child);
+                    }
+                    (_, child) => changed |= tombstone_conversation_refs(child),
                 }
-            }
-            for child in map.values_mut() {
-                changed |= tombstone_conversation_refs(child);
             }
             changed
         }
@@ -81,18 +104,39 @@ fn tombstone_json_text(raw: &str) -> Result<Option<String>, DbError> {
     Ok(Some(serde_json::to_string(&value)?))
 }
 
+pub const ROOM_CARDS_TOMBSTONE_SQL: &str =
+    "SELECT card_id, options_json, evidence_json FROM p4_room_owner_cards
+     WHERE room_id = ?1
+       AND (instr(COALESCE(options_json, ''), 'conv') > 0
+            OR instr(COALESCE(evidence_json, ''), 'conv') > 0)";
+
+pub const BOT_BLOCKS_TOMBSTONE_SQL: &str =
+    "SELECT bot_id, block_id, block_json FROM bot_genui_blocks
+     WHERE conversation_id = ?1 AND instr(block_json, 'conv') > 0";
+
+pub(crate) fn tombstone_if_bot_conversation_purging(
+    conn: &Connection,
+    conversation_id: &str,
+) -> Result<bool, DbError> {
+    let purging: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)
+             OR EXISTS(SELECT 1 FROM bot_conversations WHERE conversation_id = ?1 AND archived_at IS NOT NULL)",
+        [conversation_id],
+        |r| r.get(0),
+    )?;
+    if purging {
+        tombstone_conversation_refs_on_conn(conn, "bot_conversation", conversation_id)?;
+    }
+    Ok(purging)
+}
+
 fn tombstone_conversation_refs_on_conn(
     conn: &Connection,
     kind: &str,
     owner_id: &str,
 ) -> Result<(), DbError> {
     if kind == "room" {
-        let mut stmt = conn.prepare(
-            "SELECT card_id, options_json, evidence_json FROM p4_room_owner_cards
-             WHERE room_id = ?1
-               AND (instr(COALESCE(options_json, ''), 'conv') > 0
-                    OR instr(COALESCE(evidence_json, ''), 'conv') > 0)",
-        )?;
+        let mut stmt = conn.prepare(ROOM_CARDS_TOMBSTONE_SQL)?;
         let rows = stmt
             .query_map([owner_id], |r| {
                 Ok((
@@ -121,10 +165,7 @@ fn tombstone_conversation_refs_on_conn(
         }
         return Ok(());
     }
-    let mut stmt = conn.prepare(
-        "SELECT bot_id, block_id, block_json FROM bot_genui_blocks
-         WHERE conversation_id = ?1 AND instr(block_json, 'conv') > 0",
-    )?;
+    let mut stmt = conn.prepare(BOT_BLOCKS_TOMBSTONE_SQL)?;
     let rows = stmt
         .query_map([owner_id], |r| {
             Ok((

@@ -646,6 +646,9 @@ fn is_true(flag: &bool) -> bool {
     *flag
 }
 
+pub const NEXT_ITEM_POSITION_SQL: &str =
+    "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TurnOrigin {
     Owner,
@@ -2278,7 +2281,7 @@ impl DeskDb {
                     params![sid, turn_id, thread_id, turn_status, now, act],
                 )?;
                 let next_pos: i64 = tx.query_row(
-                    "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
+                    NEXT_ITEM_POSITION_SQL,
                     [&sid],
                     |r| r.get(0),
                 )?;
@@ -2291,7 +2294,7 @@ impl DeskDb {
                         "attachments": attachments
                     }
                 });
-                if origin == TurnOrigin::Owner && act != "compact" {
+                if origin == TurnOrigin::Owner {
                     item_json["input"]["origin"] = Value::String("owner".to_string());
                 }
                 if let Some(cmid) = client_message_id.as_deref() {

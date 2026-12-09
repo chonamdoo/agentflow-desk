@@ -708,6 +708,31 @@ async fn pm_turn_serves_five_tools_with_real_effects_and_strict_arguments() {
             .is_some_and(|s| s.iter().any(|n| n == "afdesk_pm")),
         "{delivered_turn}"
     );
+    let db = fx.db();
+    let delivered: Vec<(String, Option<String>)> = db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT session_id, json_extract(data, '$.input.origin') FROM items
+                 WHERE kind = 'user_message' AND json_extract(data, '$.input.text') = 'hello from the PM'",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .expect("delivered items");
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert_eq!(
+        delivered[0].1, None,
+        "a PM-authored message is host input, never owner input"
+    );
+    assert!(
+        db.session_owner_messages(&delivered[0].0)
+            .expect("corpus")
+            .iter()
+            .all(|m| !m.text.contains("hello from the PM")),
+        "the PM-delivered message is excluded from the quotable corpus"
+    );
 }
 
 #[tokio::test]

@@ -119,6 +119,7 @@ SERVER_TEST_TARGETS=(
   "room_skill_mcp_e2e"
   "agy_pm_sandbox_e2e"
   "dc3_grounding_wiring_e2e"
+  "dc4_session_turn_origin"
 )
 
 SERVER_LIB_TEST_FILTERS=(
@@ -145,7 +146,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "$DESK_TOOLS_PKG|"
   "$JOURNEY_RUNNER_PKG|--lib --bins"
   "$PROTOCOL_PKG|"
-  "af-desk-db|--test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read"
+  "af-desk-db|--test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs"
   "af-tamper-verdict|"
 )
 

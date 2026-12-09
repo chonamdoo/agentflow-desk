@@ -26,4 +26,6 @@ CREATE INDEX IF NOT EXISTS `idx_decision_card_metrics_surface_created` ON `decis
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS `idx_bot_genui_blocks_conversation` ON `bot_genui_blocks` (`conversation_id`);
 --> statement-breakpoint
-CREATE INDEX IF NOT EXISTS `items_user_message_position` ON `items` (`session_id`, `position`) WHERE `kind` = 'user_message';
+CREATE INDEX IF NOT EXISTS `items_session_position` ON `items` (`session_id`, `position`);
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS `p4_room_owner_cards_room_idx` ON `p4_room_owner_cards` (`room_id`);

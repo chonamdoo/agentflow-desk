@@ -312,7 +312,7 @@
 ### 4.7 영향 범위·계약 변경
 
 - `server-rs/af-desk-server`: `decision_evidence.rs`(허용 키·순수 규칙·저장 모드 검증·MCP 근거 스키마·요약 필드·상수), `decision_grounding.rs`(판정기 일반화·`filled`·`grounded` 순서), `session_genui.rs`(단계 순서), `session_runner.rs`(범위 정보), `routes_batch3/bot_genui_skills.rs`, `room_runner.rs`, `agy_routing.rs`(스키마 설명·MCP 경로), 신규 `conversation_grounding.rs`(Class B 경계, `UNSHIP_TRIGGER`), `triangulation.rs`(`format_evidence_ref`). `sessions_inbox_orch.rs`의 `TurnOrigin` 전달은 `dc4-db` 범위다(§4.3.1).
-- `server-rs/af-desk-db`: 말뭉치 읽기 함수 3종(신규 파일), `write_sessions.rs`(`TurnOrigin`·`input.origin`)와 그 호출자 전부(§4.3.1 표, 서버 호출 지점 포함), `storage_maintenance.rs`(묘비·완료 시 재적용), 신규 마이그레이션 없음(§5 마이그레이션과 별개).
+- `server-rs/af-desk-db`: 말뭉치 읽기 함수 3종(신규 파일), `write_sessions.rs`(`TurnOrigin`·`input.origin`)와 그 호출자 전부(§4.3.1 표, 서버 호출 지점 포함), `storage_maintenance.rs`(묘비·완료 시 재적용), 신규 마이그레이션 1개(`decision_card_metrics` 테이블 §5.2와 인덱스 `items(session_id, position)`·`p4_room_owner_cards(room_id)`·`bot_genui_blocks(conversation_id)`), 직전 항목 읽기 함수 `session_item_before`.
 - `experiments/desk-gpui/crates/desk-protocol/src/decision_evidence.rs`·`genui.rs`: `EvidenceItem`에 `messageId`·`quote`, 저장 규칙(§4.1의 저장 규칙, `:837-981`의 근거 검증 미러에 분기 추가), `AgentInput`의 `conversation_ref` 거부.
 - 클라이언트 4곳: 칩, 형식 검증, `quote_not_found` 접미사, 고정 안내 문구, iOS는 `DecisionEvidenceJsonParser.swift:13-25`의 필드 수동 파싱에 두 키 추가, GPUI는 `provenance`(`BlockProvenance`).
 - `CONTRACTS.md` §26.8: 2항 `conversation_ref`, 5항 `quote_not_found`, 11항 대조 규칙과 저장 규칙, 12항 지표. 변경 기록 3행(대조·지표)과 4행(저장 규칙 정리)이고 `DESIGN.md` §13에도 각각 행이 있다.
@@ -547,7 +547,7 @@ M1로 정한다. 사용자가 옵션 이름을 그대로 직접 쳐도 사실상
 
 - 가짜 프로바이더에서 `POST /api/sessions/:id/handoff`가 파생 세션을 만들어 첫 사용자 항목까지 내는지(R3-10). `r03` 작성자가 먼저 실행해 확인하고 불가하면 DB 시험(`T-ref-origin`)이 그 경로를 맡는다.
 - 4개 클라이언트가 보내는 한글 입력의 유니코드 정규화 형태(§4.3). 불일치는 `quote_not_found`로 닫힌다.
-- 세션 소유자 항목 읽기·선택 추정 쿼리의 실제 계획·비용(§4.3.1, §5.3). `dc4-db`가 `EXPLAIN QUERY PLAN`으로 확인한다.
+- 세션 소유자 항목 읽기·직전 항목 읽기·`MAX(position)`·퍼지 묘비 쿼리의 계획은 `dc4-db`가 `EXPLAIN QUERY PLAN` 시험으로 고정했다(인덱스 사용, 전체 스캔·임시 정렬 없음). 실제 소요 시간은 측정하지 않았다 `[미확인]`.
 - 확인 쌍 64개 × 1 MiB 최악 입력의 소요 시간(§4.3). `T-ref-limits`가 통과만 확인한다.
 - 룸 MCP 경로의 `ActionProposalSpec.evidence_summary`가 판정 요약을 제안과 함께 `room_runner.rs`의 카드 저장까지 나르는지(§5.3). 구현 시 필드 배선을 확인한다.
 - 룸 태그 경로 안내와 세션 PM·오케스트레이터 안내가 녹화의 `instructions`/`prompt` 중 어디에 실리는지(§6.3). `dc4-guidance`가 실측한다.

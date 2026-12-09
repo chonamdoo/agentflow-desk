@@ -2,11 +2,13 @@
 
 use af_desk_db::DeskDb;
 use af_desk_db::conversation_quotes::{
-    MAX_CONVERSATION_SCAN_BYTES, MAX_CONVERSATION_SCAN_MESSAGES,
+    MAX_CONVERSATION_SCAN_BYTES, MAX_CONVERSATION_SCAN_MESSAGES, SESSION_ITEM_BEFORE_SQL,
+    SESSION_OWNER_MESSAGES_SQL,
 };
 use af_desk_db::decision_metrics::DecisionCardMetricsRow;
 use af_desk_db::rooms::{RoomActionProposalInsert, RoomBotTurnCommit, RoomTurnNext};
-use af_desk_db::write_sessions::TurnOrigin;
+use af_desk_db::storage_maintenance::{BOT_BLOCKS_TOMBSTONE_SQL, ROOM_CARDS_TOMBSTONE_SQL};
+use af_desk_db::write_sessions::{NEXT_ITEM_POSITION_SQL, TurnOrigin};
 use rusqlite::params;
 use serde_json::{Value, json};
 
@@ -341,36 +343,92 @@ fn session_corpus_stops_at_message_and_byte_windows_newest_first() {
     );
 }
 
+fn plan_of(db: &DeskDb, sql: &str, arg_count: usize) -> String {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let args: Vec<rusqlite::types::Value> = (0..arg_count)
+            .map(|i| {
+                if i == 0 {
+                    rusqlite::types::Value::Text("s".to_string())
+                } else {
+                    rusqlite::types::Value::Integer(5)
+                }
+            })
+            .collect();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                r.get::<_, String>(3)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.join(" | "))
+    })
+    .expect("explain")
+}
+
 #[test]
-fn session_owner_read_uses_the_position_index_without_a_full_scan() {
+fn hot_queries_use_indexes_without_full_scans_or_temp_sorts() {
     let db = open_db();
-    let plan: Vec<String> = db
+    for (name, sql, args) in [
+        ("owner corpus", SESSION_OWNER_MESSAGES_SQL, 1),
+        ("previous item", SESSION_ITEM_BEFORE_SQL, 2),
+        ("next position", NEXT_ITEM_POSITION_SQL, 1),
+        ("room card tombstone", ROOM_CARDS_TOMBSTONE_SQL, 1),
+        ("bot block tombstone", BOT_BLOCKS_TOMBSTONE_SQL, 1),
+    ] {
+        let plan = plan_of(&db, sql, args);
+        assert!(plan.contains("USING"), "{name}: no index in plan: {plan}");
+        assert!(!plan.contains("SCAN"), "{name}: full scan: {plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{name}: temp sort: {plan}");
+        assert!(
+            plan.contains("(session_id=")
+                || plan.contains("room_id=")
+                || plan.contains("conversation_id="),
+            "{name}: {plan}"
+        );
+    }
+}
+
+#[test]
+fn session_item_before_returns_the_nearest_earlier_item_across_threads() {
+    let db = open_db();
+    let sid = new_session(&db);
+    let first = append(&db, &sid, "first", TurnOrigin::Owner);
+    let second = db
+        .append_session_turn_message(
+            &sid,
+            "messages",
+            &json!({ "text": "other thread", "threadId": "thread-b" }),
+            TurnOrigin::Owner,
+        )
+        .expect("append other thread");
+    let positions: Vec<(String, i64)> = db
         .with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "EXPLAIN QUERY PLAN
-                 SELECT id, json_extract(data, '$.input.text'),
-                        length(CAST(json_extract(data, '$.input.text') AS BLOB))
-                 FROM items
-                 WHERE session_id = ?1
-                   AND kind = 'user_message'
-                   AND json_extract(data, '$.input.origin') = 'owner'
-                   AND json_type(data, '$.input.text') = 'text'
-                 ORDER BY position DESC",
+                "SELECT id, position FROM items WHERE session_id = ?1 ORDER BY position",
             )?;
             let rows = stmt
-                .query_map(["s"], |r| r.get::<_, String>(3))?
+                .query_map([&sid], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
-        .expect("explain");
-    let joined = plan.join(" | ");
+        .expect("positions");
+    assert_eq!(positions.len(), 2);
+    let before = db
+        .session_item_before(&sid, positions[1].1)
+        .expect("before")
+        .expect("item");
+    assert_eq!(before.item_id, first["itemId"].as_str().expect("id"));
+    assert_eq!(before.item["input"]["text"], "first");
+    assert_eq!(positions[1].0, second["itemId"].as_str().expect("id"));
     assert!(
-        joined.contains("USING INDEX") && joined.contains("session_id=?"),
-        "plan must seek by session_id: {joined}"
+        db.session_item_before(&sid, positions[0].1)
+            .expect("none")
+            .is_none()
     );
     assert!(
-        !joined.contains("USE TEMP B-TREE FOR ORDER BY"),
-        "plan must not sort in a temp b-tree: {joined}"
+        db.session_item_before("other-session", 99)
+            .expect("other")
+            .is_none()
     );
 }
 
@@ -656,9 +714,7 @@ fn quotes_saved_after_purge_start_are_tombstoned_when_the_purge_completes() {
             .is_empty()
     );
 
-    seed_bot_ref_block(&db, "bot-q", "blk-late", "conv-race");
     let late_card = seed_room_ref_card(&db, "room-race", &chain);
-    assert_untouched(&bot_block_raw(&db, "bot-q", "blk-late"));
     assert_untouched(&room_card_raw(&db, &late_card).0);
 
     let mut completed = 0;
@@ -673,7 +729,6 @@ fn quotes_saved_after_purge_start_are_tombstoned_when_the_purge_completes() {
     }
     assert_eq!(completed, 2, "both purge jobs finish");
 
-    assert_tombstoned(&bot_block_raw(&db, "bot-q", "blk-late"));
     let (options, evidence) = room_card_raw(&db, &late_card);
     assert_tombstoned(&options);
     assert_tombstoned(&evidence);
@@ -917,5 +972,332 @@ fn decision_metrics_summary_aggregates_filters_and_rejects_bad_input() {
     assert!(
         db.record_decision_card_selection("a", 1, Some(-1), None)
             .is_err()
+    );
+}
+
+#[test]
+fn bot_block_saved_or_edited_after_purge_start_is_tombstoned_in_the_same_transaction() {
+    let db = open_db();
+    seed_bot(&db, "bot-q");
+    seed_conversation(&db, "bot-q", "conv-race");
+    seed_conversation(&db, "bot-q", "conv-live");
+
+    db.enqueue_bot_conversation_purge("bot-q", "conv-race")
+        .expect("enqueue bot purge");
+    let created = db
+        .create_bot_genui_block(
+            "bot-q",
+            &json!({
+                "blockId": "blk-late",
+                "kind": "choice_list",
+                "title": "Pick",
+                "conversationId": "conv-race",
+                "options": ref_card_options(),
+                "triangulation": ref_card_evidence()["triangulation"].clone()
+            }),
+        )
+        .expect("create after purge start");
+    assert_tombstoned(&created.to_string());
+    assert_eq!(created["blockId"], "blk-late");
+    assert_tombstoned(&bot_block_raw(&db, "bot-q", "blk-late"));
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_conversations SET archived_at = NULL WHERE conversation_id = 'conv-live'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("live conversation");
+    seed_bot_ref_block(&db, "bot-q", "blk-edit", "conv-live");
+    assert_untouched(&bot_block_raw(&db, "bot-q", "blk-edit"));
+    db.enqueue_bot_conversation_purge("bot-q", "conv-live")
+        .expect("enqueue second purge");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_genui_blocks SET block_json = replace(block_json, 'no_evidence', 'no_evidence')
+             WHERE block_id = 'blk-edit'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("touch");
+    let updated = db
+        .update_open_bot_genui_block_with("bot-q", "blk-edit", |block| {
+            block["options"] = ref_card_options();
+            block["subtitle"] = json!("edited");
+            true
+        })
+        .expect("update after purge start");
+    assert_tombstoned(&updated.to_string());
+    assert_eq!(updated["subtitle"], "edited");
+    assert_tombstoned(&bot_block_raw(&db, "bot-q", "blk-edit"));
+
+    seed_conversation(&db, "bot-q", "conv-other");
+    seed_bot_ref_block(&db, "bot-q", "blk-other", "conv-other");
+    assert_untouched(&bot_block_raw(&db, "bot-q", "blk-other"));
+}
+
+#[test]
+fn tombstone_replaces_only_conversation_ref_evidence_items() {
+    let db = open_db();
+    let chain = seed_room(&db, "room-scope");
+    let options = json!([{
+        "optionId": "conversation-option",
+        "kind": "conversation_ref",
+        "label": "keep me",
+        "impact": [{
+            "text": "claim",
+            "evidence": [
+                { "kind": "conversation_ref", "messageId": "m-1", "quote": SECRET_QUOTE, "note": "n" },
+                { "kind": "link", "url": "https://example.test/a" }
+            ]
+        }]
+    }]);
+    let card = db
+        .create_p4_room_action_proposal_card(
+            "room-scope",
+            Some(&chain),
+            Some("bot-a"),
+            &RoomActionProposalInsert {
+                reason: "r".to_string(),
+                prompt: None,
+                options_json: options.to_string(),
+                evidence_json: None,
+                expires_at: None,
+            },
+        )
+        .expect("card");
+    let card_id = card["cardId"].as_str().expect("id").to_string();
+    db.enqueue_history_purge("room", "room-scope")
+        .expect("purge");
+    let stored: Value =
+        serde_json::from_str(&room_card_raw_options(&db, &card_id)).expect("options json");
+    assert_eq!(stored[0]["optionId"], "conversation-option");
+    assert_eq!(stored[0]["kind"], "conversation_ref");
+    assert_eq!(stored[0]["label"], "keep me");
+    assert_eq!(
+        stored[0]["impact"][0]["evidence"][0],
+        json!({ "kind": "conversation_ref", "quote": TOMBSTONE })
+    );
+    assert_eq!(stored[0]["impact"][0]["evidence"][1]["kind"], "link");
+}
+
+#[test]
+fn corpus_window_counts_only_rows_that_pass_the_scope_filter() {
+    let db = open_db();
+    let sid = new_session(&db);
+    for i in 1..=MAX_CONVERSATION_SCAN_MESSAGES {
+        append(&db, &sid, &format!("owner {i}"), TurnOrigin::Owner);
+    }
+    for i in 0..5 {
+        append(&db, &sid, &format!("host {i}"), TurnOrigin::Host);
+    }
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+             SELECT session_id, 'big-assistant', thread_id, turn_id, MAX(position) + 1, 'assistant_message', 'completed',
+                    json_object('id', 'big-assistant', 'kind', 'assistant_message', 'text', printf('%.*c', ?2, 'x')), created_at, updated_at
+             FROM items WHERE session_id = ?1",
+            params![sid, MAX_CONVERSATION_SCAN_BYTES as i64 * 2],
+        )?;
+        Ok(())
+    })
+    .expect("big assistant item");
+    let corpus = db.session_owner_messages(&sid).expect("corpus");
+    assert_eq!(corpus.len(), MAX_CONVERSATION_SCAN_MESSAGES);
+    assert_eq!(
+        corpus[0].text,
+        format!("owner {MAX_CONVERSATION_SCAN_MESSAGES}")
+    );
+    assert_eq!(corpus[MAX_CONVERSATION_SCAN_MESSAGES - 1].text, "owner 1");
+
+    seed_bot(&db, "bot-q");
+    seed_conversation(&db, "bot-q", "conv-w");
+    seed_bot_message(&db, "bot-q", "conv-w", 1, "user", "bot owner", (None, None));
+    seed_bot_message(
+        &db,
+        "bot-q",
+        "conv-w",
+        2,
+        "assistant",
+        &"y".repeat(MAX_CONVERSATION_SCAN_BYTES * 2),
+        (None, None),
+    );
+    assert_eq!(
+        ids(&db
+            .bot_conversation_user_messages("bot-q", "conv-w")
+            .expect("bot")),
+        vec!["conv-w-m1"]
+    );
+    assert_eq!(
+        ids(&db
+            .bot_conversation_user_messages("bot-q", "  conv-w  ")
+            .expect("padded id")),
+        vec!["conv-w-m1"],
+        "the conversation id is trimmed like storage"
+    );
+
+    seed_room(&db, "room-w");
+    seed_room_message(&db, "room-w", "rw1", "owner", 0, 100, "room owner");
+    seed_room_message(
+        &db,
+        "room-w",
+        "rw2",
+        "bot",
+        0,
+        101,
+        &"z".repeat(MAX_CONVERSATION_SCAN_BYTES * 2),
+    );
+    let room = db.room_owner_messages("room-w").expect("room");
+    assert_eq!(room[0].message_id, "rw1");
+}
+
+#[test]
+fn byte_budget_accepts_exactly_one_mib_and_rejects_one_byte_more() {
+    let db = open_db();
+    let sid = new_session(&db);
+    append(&db, &sid, "older", TurnOrigin::Owner);
+    append(
+        &db,
+        &sid,
+        &"x".repeat(MAX_CONVERSATION_SCAN_BYTES - 5),
+        TurnOrigin::Owner,
+    );
+    append(&db, &sid, "tiny!", TurnOrigin::Owner);
+    let exact = db.session_owner_messages(&sid).expect("corpus");
+    assert_eq!(
+        exact.iter().map(|m| m.text.len()).sum::<usize>(),
+        MAX_CONVERSATION_SCAN_BYTES
+    );
+    assert_eq!(
+        exact.len(),
+        2,
+        "5 + (1 MiB - 5) bytes fit, the older one does not"
+    );
+
+    let single = open_db();
+    let ssid = new_session(&single);
+    append(
+        &single,
+        &ssid,
+        &"x".repeat(MAX_CONVERSATION_SCAN_BYTES),
+        TurnOrigin::Owner,
+    );
+    assert_eq!(
+        single.session_owner_messages(&ssid).expect("corpus").len(),
+        1
+    );
+}
+
+#[test]
+fn queued_purge_without_archive_and_archive_without_purge_both_empty_the_corpus() {
+    let db = open_db();
+    seed_bot(&db, "bot-q");
+    seed_conversation(&db, "bot-q", "conv-p");
+    seed_conversation(&db, "bot-q", "conv-a");
+    seed_bot_message(
+        &db,
+        "bot-q",
+        "conv-p",
+        1,
+        "user",
+        "purge only",
+        (None, None),
+    );
+    seed_bot_message(
+        &db,
+        "bot-q",
+        "conv-a",
+        1,
+        "user",
+        "archive only",
+        (None, None),
+    );
+    seed_room(&db, "room-p");
+    seed_room_message(&db, "room-p", "rp1", "owner", 0, 100, "room purge only");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO history_purge (kind, owner_id, cursor_seq, requested_ms, done, finished_ms)
+             VALUES ('bot_conversation', 'conv-p', -1, 1, 0, NULL), ('room', 'room-p', -1, 1, 0, NULL)",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE bot_conversations SET archived_at = 5 WHERE conversation_id = 'conv-a'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed purge rows");
+    assert!(
+        db.bot_conversation_user_messages("bot-q", "conv-p")
+            .expect("p")
+            .is_empty()
+    );
+    assert!(
+        db.bot_conversation_user_messages("bot-q", "conv-a")
+            .expect("a")
+            .is_empty()
+    );
+    assert!(db.room_owner_messages("room-p").expect("room").is_empty());
+}
+
+#[test]
+fn decision_metrics_reject_open_key_sets_and_contradictory_selection() {
+    let db = open_db();
+    let mut bad_code = metrics_row("k-code", "session", 1);
+    bad_code
+        .codes
+        .insert("a sentence the owner wrote".to_string(), 1);
+    assert!(db.insert_decision_card_metrics(&bad_code).is_err());
+    let mut bad_kind = metrics_row("k-kind", "session", 1);
+    bad_kind.kinds.insert("c:/private/path".to_string(), 1);
+    assert!(db.insert_decision_card_metrics(&bad_kind).is_err());
+    assert_eq!(
+        db.decision_metrics_summary(None, None)
+            .expect("summary")
+            .card_count,
+        0
+    );
+
+    db.insert_decision_card_metrics(&metrics_row("k1", "session", 1))
+        .expect("insert");
+    assert!(
+        db.record_decision_card_selection("k1", 5, None, Some(true))
+            .is_err(),
+        "a recommendation flag needs a known option index"
+    );
+    assert!(
+        db.record_decision_card_selection("k1", 5, None, None)
+            .expect("unknown index"),
+        "the rejected call must not have consumed the first selection"
+    );
+}
+
+#[test]
+fn interrupt_turns_create_no_user_message_item_even_for_the_owner() {
+    let db = open_db();
+    let sid = new_session(&db);
+    append(&db, &sid, "owner prompt", TurnOrigin::Owner);
+    let before = db.session_owner_messages(&sid).expect("corpus").len();
+    let count_items = || -> i64 {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM items WHERE session_id = ?1 AND kind = 'user_message'",
+                [&sid],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("count")
+    };
+    let items_before = count_items();
+    let reply = db
+        .append_session_turn_message(&sid, "interrupt", &json!({}), TurnOrigin::Owner)
+        .expect("interrupt");
+    assert!(reply["itemId"].is_null());
+    assert_eq!(count_items(), items_before);
+    assert_eq!(
+        db.session_owner_messages(&sid).expect("corpus").len(),
+        before
     );
 }

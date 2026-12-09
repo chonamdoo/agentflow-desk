@@ -4,8 +4,25 @@ use rusqlite::{Connection, params, params_from_iter, types::Value as SqlValue};
 
 use crate::migrate::{DbError, DeskDb};
 
-pub const DECISION_METRIC_SURFACES: [&str; 3] = ["session", "bot", "room"];
-pub const DECISION_METRIC_RECOMMENDATION_STATES: [&str; 3] = ["none", "kept", "removed"];
+const DECISION_METRIC_SURFACES: [&str; 3] = ["session", "bot", "room"];
+const DECISION_METRIC_RECOMMENDATION_STATES: [&str; 3] = ["none", "kept", "removed"];
+const DECISION_METRIC_CODES: [&str; 7] = [
+    "no_evidence",
+    "invalid_evidence",
+    "option_mismatch",
+    "evidence_rejected",
+    "file_not_found",
+    "line_out_of_range",
+    "quote_not_found",
+];
+const DECISION_METRIC_KINDS: [&str; 6] = [
+    "file_line",
+    "command_output",
+    "measured_value",
+    "link",
+    "conversation_ref",
+    "other",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionCardMetricsRow {
@@ -82,6 +99,26 @@ fn validate_row(row: &DecisionCardMetricsRow) -> Result<(), DbError> {
             "decision metric counts must not be negative".to_string(),
         ));
     }
+    if let Some(key) = row
+        .codes
+        .keys()
+        .find(|k| !DECISION_METRIC_CODES.contains(&k.as_str()))
+    {
+        return Err(invalid(
+            "invalid_metric_code",
+            format!("Unsupported decision metric code key: {key}"),
+        ));
+    }
+    if let Some(key) = row
+        .kinds
+        .keys()
+        .find(|k| !DECISION_METRIC_KINDS.contains(&k.as_str()))
+    {
+        return Err(invalid(
+            "invalid_metric_kind",
+            format!("Unsupported decision metric kind key: {key}"),
+        ));
+    }
     Ok(())
 }
 
@@ -116,11 +153,12 @@ impl DeskDb {
         let kinds_json = serde_json::to_string(&row.kinds)?;
         self.with_conn(|conn| {
             let inserted = conn.execute(
-                "INSERT OR IGNORE INTO decision_card_metrics (
+                "INSERT INTO decision_card_metrics (
                     card_key, surface, created_at, option_count, claims_total, claims_grounded,
                     unverified_count, unverified_overflow, evidence_dropped, grounding_skipped,
                     recommendation_state, codes_json, kinds_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(card_key) DO NOTHING",
                 params![
                     row.card_key,
                     row.surface,
@@ -148,6 +186,12 @@ impl DeskDb {
         selected_index: Option<i64>,
         selected_is_recommended: Option<bool>,
     ) -> Result<bool, DbError> {
+        if selected_index.is_none() && selected_is_recommended.is_some() {
+            return Err(invalid(
+                "invalid_selection",
+                "selected_is_recommended requires selected_index".to_string(),
+            ));
+        }
         if selected_index.is_some_and(|i| i < 0) {
             return Err(invalid(
                 "invalid_selected_index",

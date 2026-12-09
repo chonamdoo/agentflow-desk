@@ -626,11 +626,15 @@ impl RoleWakePort for RouteRoleWakePort<'_, '_> {
     ) -> impl Future<Output = Result<Value, Self::Error>> + Send {
         let ctx = self.ctx;
         let grant = grant.clone();
-        let origin = match grant.provenance() {
-            WakeProvenance::User => TurnOrigin::Owner,
-            WakeProvenance::TransitionNotice | WakeProvenance::Relay => TurnOrigin::Host,
-        };
+        let origin = wake_turn_origin(grant.provenance());
         async move { dispatch_granted_role_turn(ctx, session_id, &grant, body, origin).await }
+    }
+}
+
+fn wake_turn_origin(provenance: WakeProvenance) -> TurnOrigin {
+    match provenance {
+        WakeProvenance::User => TurnOrigin::Owner,
+        WakeProvenance::TransitionNotice | WakeProvenance::Relay => TurnOrigin::Host,
     }
 }
 
@@ -2788,7 +2792,15 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command as StdCommand;
 
-    use super::{TurnOrigin, remove_session_worktree_safely};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::{
+        EnvRoleWakePort, RoleTarget, RoleWakePort, TurnOrigin, WakeOrigin, WakeProvenance,
+        authorize_role_wake, remove_session_worktree_safely, wake_turn_origin,
+    };
 
     fn run_git_sync(dir: &Path, args: &[&str]) {
         let out = StdCommand::new("git")
@@ -3368,5 +3380,74 @@ mod tests {
         let (_, worker) =
             super::ungranted_role_turn(&db, "agent", Some(&project.id), true).expect("worker");
         assert!(worker.is_none());
+    }
+
+    #[test]
+    fn only_user_provenance_wakes_are_owner_input() {
+        assert_eq!(wake_turn_origin(WakeProvenance::User), TurnOrigin::Owner);
+        assert_eq!(
+            wake_turn_origin(WakeProvenance::TransitionNotice),
+            TurnOrigin::Host
+        );
+        assert_eq!(wake_turn_origin(WakeProvenance::Relay), TurnOrigin::Host);
+    }
+
+    #[tokio::test]
+    async fn env_role_wake_port_never_marks_fleet_wakes_as_owner_input() {
+        let dir = std::env::temp_dir().join(format!("af-dc4-env-wake-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("dir");
+        let cli = dir.join("noop-cli.sh");
+        fs::write(&cli, "#!/bin/sh\nexit 0\n").expect("cli");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let db = Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("db"),
+        );
+        let (project, _) = db
+            .create_project(&json!({ "name": "env-wake", "path": dir.to_string_lossy() }))
+            .expect("project");
+        db.ensure_role_session_with_archived("pm", Some(&project.id), false, &json!({}))
+            .expect("pm session");
+        let sid = db
+            .active_role_session_id("pm", Some(&project.id))
+            .expect("lookup")
+            .expect("pm session id");
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        let port = EnvRoleWakePort {
+            db: Arc::clone(&db),
+            state,
+            realtime: Arc::new(crate::event_hub::Batch4State::default()),
+            data_dir: dir.clone(),
+        };
+        for (provenance, text) in [
+            (WakeProvenance::TransitionNotice, "[Worker transition] r-1"),
+            (WakeProvenance::User, "user provenance through the env port"),
+        ] {
+            let grant = authorize_role_wake(
+                &db,
+                RoleTarget::Pm(project.id.clone()),
+                provenance,
+                WakeOrigin::Direct,
+            )
+            .expect("grant");
+            port.deliver_wake(sid.clone(), &grant, json!({ "input": { "text": text } }))
+                .await
+                .expect("deliver");
+        }
+        let items = db.list_items(&sid).expect("items");
+        let user_items: Vec<_> = items
+            .iter()
+            .filter(|it| it.item["kind"] == "user_message")
+            .collect();
+        assert_eq!(user_items.len(), 2);
+        assert!(
+            user_items
+                .iter()
+                .all(|it| it.item["input"].get("origin").is_none()),
+            "fleet wakes are host input"
+        );
+        assert!(db.session_owner_messages(&sid).expect("corpus").is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

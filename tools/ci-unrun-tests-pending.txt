@@ -32,7 +32,6 @@ server-rs/crates/af-desk-db/tests/codeden_678_685.rs
 server-rs/crates/af-desk-db/tests/db_batch2_writes.rs
 server-rs/crates/af-desk-db/tests/db_batch3_sessions_bots.rs
 server-rs/crates/af-desk-db/tests/db_migrations_and_reads.rs
-server-rs/crates/af-desk-db/tests/dc4_conversation_refs.rs
 server-rs/crates/af-desk-db/tests/desk_retention.rs
 server-rs/crates/af-desk-db/tests/doctor_probe.rs
 server-rs/crates/af-desk-db/tests/factory_schema.rs
@@ -93,7 +92,6 @@ server-rs/crates/af-desk-server/tests/codeden_679_provider_disable.rs
 server-rs/crates/af-desk-server/tests/codeden_684_project_config_http.rs
 server-rs/crates/af-desk-server/tests/combo_e2e_matrix.rs
 server-rs/crates/af-desk-server/tests/dark_factory_integration.rs
-server-rs/crates/af-desk-server/tests/dc4_session_turn_origin.rs
 server-rs/crates/af-desk-server/tests/decision_card_hostile_fixtures.rs
 server-rs/crates/af-desk-server/tests/decision_evidence_e2e.rs
 server-rs/crates/af-desk-server/tests/deep_drill_bot_e2e.rs

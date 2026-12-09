@@ -1,10 +1,49 @@
-use rusqlite::{Connection, Params, params};
+use rusqlite::{Connection, OptionalExtension, Params, params};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::read_bots::get_bot_on_conn;
 
 pub const MAX_CONVERSATION_SCAN_MESSAGES: usize = 200;
 pub const MAX_CONVERSATION_SCAN_BYTES: usize = 1024 * 1024;
+
+pub const SESSION_OWNER_MESSAGES_SQL: &str = "SELECT id,
+            json_extract(data, '$.input.text'),
+            length(CAST(json_extract(data, '$.input.text') AS BLOB))
+     FROM items INDEXED BY items_session_position
+     WHERE session_id = ?1
+       AND kind = 'user_message'
+       AND json_extract(data, '$.input.origin') = 'owner'
+       AND json_type(data, '$.input.text') = 'text'
+     ORDER BY position DESC";
+
+pub const BOT_USER_MESSAGES_SQL: &str = "SELECT message_id, content, length(CAST(content AS BLOB))
+     FROM bot_chat_messages
+     WHERE bot_id = ?1
+       AND conversation_id = ?2
+       AND role = 'user'
+       AND linked_approval_id IS NULL
+       AND linked_run_id IS NULL
+     ORDER BY seq DESC";
+
+pub const ROOM_OWNER_MESSAGES_SQL: &str =
+    "SELECT msg_id, body_text, length(CAST(body_text AS BLOB))
+     FROM p4_room_messages
+     WHERE room_id = ?1
+       AND origin_class = 'owner'
+       AND taint = 0
+     ORDER BY seq_order DESC";
+
+pub const SESSION_ITEM_BEFORE_SQL: &str = "SELECT id, position, data FROM items
+     WHERE session_id = ?1 AND position < ?2
+     ORDER BY position DESC
+     LIMIT 1";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrecedingSessionItem {
+    pub item_id: String,
+    pub position: i64,
+    pub item: serde_json::Value,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationMessage {
@@ -53,19 +92,7 @@ impl DeskDb {
         session_id: &str,
     ) -> Result<Vec<ConversationMessage>, DbError> {
         self.with_conn(|conn| {
-            collect_newest_first(
-                conn,
-                "SELECT id,
-                        json_extract(data, '$.input.text'),
-                        length(CAST(json_extract(data, '$.input.text') AS BLOB))
-                 FROM items
-                 WHERE session_id = ?1
-                   AND kind = 'user_message'
-                   AND json_extract(data, '$.input.origin') = 'owner'
-                   AND json_type(data, '$.input.text') = 'text'
-                 ORDER BY position DESC",
-                params![session_id],
-            )
+            collect_newest_first(conn, SESSION_OWNER_MESSAGES_SQL, params![session_id])
         })
     }
 
@@ -74,6 +101,7 @@ impl DeskDb {
         bot_id: &str,
         conversation_id: &str,
     ) -> Result<Vec<ConversationMessage>, DbError> {
+        let conversation_id = conversation_id.trim();
         self.with_conn(|conn| {
             let canonical = match get_bot_on_conn(conn, bot_id) {
                 Ok(bot) => bot["botId"].as_str().unwrap_or(bot_id).to_string(),
@@ -93,14 +121,7 @@ impl DeskDb {
             }
             collect_newest_first(
                 conn,
-                "SELECT message_id, content, length(CAST(content AS BLOB))
-                 FROM bot_chat_messages
-                 WHERE bot_id = ?1
-                   AND conversation_id = ?2
-                   AND role = 'user'
-                   AND linked_approval_id IS NULL
-                   AND linked_run_id IS NULL
-                 ORDER BY seq DESC",
+                BOT_USER_MESSAGES_SQL,
                 params![canonical, conversation_id],
             )
         })
@@ -118,16 +139,37 @@ impl DeskDb {
             if !active || purge_queued(conn, "room", room_id)? {
                 return Ok(Vec::new());
             }
-            collect_newest_first(
-                conn,
-                "SELECT msg_id, body_text, length(CAST(body_text AS BLOB))
-                 FROM p4_room_messages
-                 WHERE room_id = ?1
-                   AND origin_class = 'owner'
-                   AND taint = 0
-                 ORDER BY seq_order DESC",
-                params![room_id],
-            )
+            collect_newest_first(conn, ROOM_OWNER_MESSAGES_SQL, params![room_id])
+        })
+    }
+
+    pub fn session_item_before(
+        &self,
+        session_id: &str,
+        position: i64,
+    ) -> Result<Option<PrecedingSessionItem>, DbError> {
+        self.with_conn(|conn| {
+            let row = conn
+                .query_row(
+                    SESSION_ITEM_BEFORE_SQL,
+                    params![session_id, position],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            row.map(|(item_id, position, raw)| {
+                Ok::<_, DbError>(PrecedingSessionItem {
+                    item_id,
+                    position,
+                    item: serde_json::from_str(&raw)?,
+                })
+            })
+            .transpose()
         })
     }
 }
