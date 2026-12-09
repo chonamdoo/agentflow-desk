@@ -20,6 +20,7 @@ import {
   DecisionEvidenceItemView,
   DecisionOptionClaimsSection,
   DecisionTriangulationSummary,
+  DecisionUnverifiedSection,
   isSafeReadonlyWebUrl,
   parseRoomOwnerCardDecision,
   validateFileLinePath,
@@ -189,7 +190,7 @@ describe("Decision Card Web Rendering (dc1 + dc2 + ncp)", () => {
       <GenUiSurface agentName="설계 봇" block={block} onSelectChoice={onSelect} />,
     );
     expectAll(container.textContent, [
-      "에이전트 제시 근거 · 호스트는 형식만 확인",
+      "에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인",
       "영향 범위",
       "장점",
       "단점",
@@ -1929,5 +1930,124 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
       expect(hydrated?.cards[0]?.status).toBe("dismissed");
       expect(hydrated?.cards[0]?.committedAction).toBe("dismiss");
     });
+  });
+});
+
+const CONVERSATION_REF_DIR = resolve(
+  import.meta.dirname,
+  "../../../../design/fixtures/decision-cards/conversation-ref",
+);
+const loadConversationRefFixture = <T,>(name: string): T =>
+  JSON.parse(readFileSync(resolve(CONVERSATION_REF_DIR, name), "utf8")) as T;
+
+interface StoredChipCase {
+  id: string;
+  evidence: Record<string, unknown>;
+  expected: {
+    valid: boolean;
+    chip?: { label: string; primary: string; secondary: string | null };
+  };
+}
+interface StoredChipFixture {
+  cases: StoredChipCase[];
+  unverifiedLabels: Record<string, string>;
+  unverifiedCases: { id: string; item: { text: string; code: string }; expectedText: string }[];
+}
+interface QuoteVerificationFixture {
+  cases: {
+    id: string;
+    expected: { evidence?: Record<string, unknown>[]; chips?: string[] };
+  }[];
+}
+
+const storedChoiceBlock = (evidence: Record<string, unknown>) =>
+  normalizeServerGenUiBlock({
+    blockId: "blk-conv-ref",
+    kind: "choice_list",
+    title: "대화 근거",
+    content: {
+      options: [
+        { id: "a", title: "안 A", impact: [cl("사용자 제약을 지킨다", [evidence])] },
+        { id: "b", title: "안 B" },
+      ],
+    },
+  });
+
+describe("conversation_ref evidence chips (dc4-web)", () => {
+  it("renders every stored-evidence fixture case as the expected chip or invalid_evidence", () => {
+    const fixture = loadConversationRefFixture<StoredChipFixture>("03-stored-evidence-chips.json");
+    expect(fixture.cases.length).toBeGreaterThan(0);
+    for (const tc of fixture.cases) {
+      const { container, unmount } = render(
+        <GenUiSurface agentName="설계 봇" block={storedChoiceBlock(tc.evidence)} />,
+      );
+      const text = container.textContent ?? "";
+      if (tc.expected.valid && tc.expected.chip) {
+        const { label, primary, secondary } = tc.expected.chip;
+        expect(text, tc.id).toContain(`${label}${primary}${secondary ?? ""}`);
+        expect(text, tc.id).not.toContain("(근거 형식 오류)");
+      } else {
+        expect(text, tc.id).toContain("(근거 형식 오류)");
+        expect(text, tc.id).not.toContain("대화“");
+      }
+      unmount();
+    }
+  });
+
+  it("renders the expected chips for every host-stored conversation_ref in the verification fixture", () => {
+    const fixture = loadConversationRefFixture<QuoteVerificationFixture>(
+      "01-quote-verification.json",
+    );
+    const withChips = fixture.cases.filter((tc) => tc.expected.chips);
+    expect(withChips.length).toBeGreaterThan(0);
+    for (const tc of withChips) {
+      const [evidence] = tc.expected.evidence ?? [];
+      const { container, unmount } = render(
+        <GenUiSurface agentName="설계 봇" block={storedChoiceBlock(evidence ?? {})} />,
+      );
+      for (const chip of tc.expected.chips ?? [])
+        expect(container.textContent, tc.id).toContain(`대화${chip}`);
+      unmount();
+    }
+  });
+
+  it("keeps messageId and quote through the Zod wire schema", () => {
+    const parsed = DecisionEvidenceEnvelopeSchema.parse({
+      recommendation: {
+        optionId: "a",
+        reason: "r",
+        evidence: [{ kind: "conversation_ref", messageId: "u2", quote: "무중단으로 해 주세요" }],
+      },
+    });
+    expect(parsed.recommendation?.evidence[0]).toMatchObject({
+      messageId: "u2",
+      quote: "무중단으로 해 주세요",
+    });
+    for (const bad of [{ quote: 7 }, { messageId: 7 }])
+      expect(
+        DecisionEvidenceEnvelopeSchema.safeParse({
+          recommendation: {
+            optionId: "a",
+            reason: "r",
+            evidence: [{ kind: "conversation_ref", quote: "q", ...bad }],
+          },
+        }).success,
+      ).toBe(false);
+  });
+
+  it("appends the fixture suffix after unverified claim text and omits unknown codes", () => {
+    const fixture = loadConversationRefFixture<StoredChipFixture>("03-stored-evidence-chips.json");
+    for (const tc of fixture.unverifiedCases) {
+      const { container, unmount } = render(
+        <DecisionUnverifiedSection
+          items={[{ text: tc.item.text, code: tc.item.code, origin: "host" }]}
+          overflow={0}
+          optionLabelsById={new Map()}
+        />,
+      );
+      const li = container.querySelector("li");
+      expect(li?.textContent, tc.id).toBe(tc.expectedText.replace(" (", "("));
+      unmount();
+    }
   });
 });

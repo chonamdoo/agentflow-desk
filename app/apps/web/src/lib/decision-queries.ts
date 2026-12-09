@@ -86,6 +86,8 @@ const DecisionEvidenceItemWireSchema = z
     url: z.string().nullable().optional(),
     title: z.string().nullable().optional(),
     note: z.string().nullable().optional(),
+    messageId: z.string().nullable().optional(),
+    quote: z.string().nullable().optional(),
   })
   .passthrough();
 
