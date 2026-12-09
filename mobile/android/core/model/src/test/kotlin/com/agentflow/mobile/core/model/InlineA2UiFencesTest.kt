@@ -49,4 +49,13 @@ class InlineA2UiFencesTest {
         assertEquals("앞\n중간\n뒤", InlineA2UiFences.strip(text, listOf(0, 1)))
         assertEquals(text, InlineA2UiFences.strip(text, emptyList()))
     }
+
+    @Test
+    fun tagComparisonIsAsciiCaseInsensitiveOnly() {
+        assertEquals(1, InlineA2UiFences.extract("```A2UI\n{}\n```").size)
+        assertEquals(1, InlineA2UiFences.extract("```GenUI\n{}\n```").size)
+        assertTrue(InlineA2UiFences.extract("```a2u\u0131\n{}\n```").isEmpty())
+        assertTrue(InlineA2UiFences.extract("```gen\u0131ui\n{}\n```").isEmpty())
+        assertTrue(InlineA2UiFences.extract("```a2ui\u001f\n{}\n```").isEmpty())
+    }
 }

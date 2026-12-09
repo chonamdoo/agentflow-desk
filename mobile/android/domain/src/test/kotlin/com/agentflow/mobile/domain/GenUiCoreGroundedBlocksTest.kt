@@ -93,4 +93,28 @@ class GenUiCoreGroundedBlocksTest {
         assertEquals(listOf(1), GenUiActivityMapper.evaluateCoreBlocks("봇", "i", item, 1L).map { it.fenceIndex })
         assertTrue(GenUiActivityMapper.evaluateCoreBlocks("봇", "i", JsonObject(emptyMap()), 1L).isEmpty())
     }
+
+    @Test
+    fun optionIdIsOnlyTrimmedAndKeptVerbatimOtherwise() {
+        val block = Json.parseToJsonElement(
+            """{"kind":"choice_list","title":"T","content":{"options":[{"id":"  a  ","title":"A"},{"id":"b\u0007c","title":"B"},{"id":"   ","title":"X"}]}}""",
+        ).jsonObject
+
+        val result = GenUiActivityMapper.evaluateCoreBlocks("봇", "i", item(listOf(entry(0, block))), 1L).single().result as GenUiGateResult.Allowed
+
+        assertEquals(listOf("a", "b\u0007c"), result.payload.options.map { it.id })
+    }
+
+    @Test
+    fun rootSurfaceKeysAreStrippedOnlyForChoiceList() {
+        val options = """"content":{"options":[{"id":"a","title":"A"}]}"""
+        val choice = Json.parseToJsonElement("""{"kind":"choice_list","title":"T",$options,"components":[1],"messages":[2],"a2ui":{"components":[3]}}""").jsonObject
+        val form = Json.parseToJsonElement("""{"kind":"form","title":"T",$options,"a2ui":{"components":[3]}}""").jsonObject
+
+        val choiceResult = GenUiActivityMapper.evaluateCoreBlocks("봇", "i", item(listOf(entry(0, choice))), 1L).single().result
+        val formResult = GenUiActivityMapper.evaluateCoreBlocks("봇", "i", item(listOf(entry(0, form))), 1L).single().result
+
+        assertEquals(GenUiAllowedKind.SELECT_LIST, (choiceResult as GenUiGateResult.Allowed).kind)
+        assertTrue(formResult !is GenUiGateResult.Allowed)
+    }
 }
