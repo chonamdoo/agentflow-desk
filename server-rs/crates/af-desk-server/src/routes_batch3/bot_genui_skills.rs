@@ -517,48 +517,45 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
             let shadow_data_dir = data_dir.clone();
             let shadow_pid = pid.clone();
             let shadow_acc = account_id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::policy_shadow::run_shadow_guarded("bot_text_only_one_shot", || {
-                    let _ = crate::policy_shadow::evaluate_provider_site_shadow(
-                        crate::policy_shadow::ProviderShadowParams {
-                            db: &shadow_db,
-                            data_dir: &shadow_data_dir,
-                            host_mode: shadow_host_mode,
-                            site: "bot_text_only_one_shot",
-                            session_id: None,
-                            ctx: crate::policy_shadow::ShadowContext {
-                                bot_id: Some(shadow_bot_id),
-                                project_id: None,
-                                reference_id: None,
-                            },
-                            scope_paused: false,
-                            project_paused: false,
-                            requested_provider: &shadow_pid,
-                            requested_model: None,
-                            requested_account: shadow_acc.as_deref(),
-                            account_ready: true,
-                            backup_accounts: Vec::new(),
-                            write_target: None,
-                            requested_autonomy: af_protocol::policy::AutonomyLevel::ReadOnly,
-                            shape_cap: af_protocol::policy::AutonomyLevel::ReadOnly,
-                            parent_cap: af_protocol::policy::AutonomyLevel::Full,
-                            grant: af_protocol::policy::ElevationGrant::Owner,
-                            attended: false,
-                            is_blackbox: false,
-                            actual: crate::policy_shadow::ActualExecution {
-                                will_start: true,
-                                deny_reason: None,
-                                provider: Some(shadow_pid.clone()),
-                                model: None,
-                                account: shadow_acc.clone(),
-                                autonomy: Some(af_protocol::policy::AutonomyLevel::ReadOnly),
-                                ask: Some(af_protocol::policy::ApprovalAskPolicy::Reject),
-                            },
+            crate::policy_shadow::spawn_shadow_task("bot_text_only_one_shot", move || {
+                let _ = crate::policy_shadow::evaluate_provider_site_shadow(
+                    crate::policy_shadow::ProviderShadowParams {
+                        db: &shadow_db,
+                        data_dir: &shadow_data_dir,
+                        host_mode: shadow_host_mode,
+                        site: "bot_text_only_one_shot",
+                        session_id: None,
+                        ctx: crate::policy_shadow::ShadowContext {
+                            bot_id: Some(shadow_bot_id),
+                            project_id: None,
+                            reference_id: None,
                         },
-                    );
-                });
-            })
-            .await;
+                        scope_paused: false,
+                        project_paused: false,
+                        requested_provider: &shadow_pid,
+                        requested_model: None,
+                        requested_account: shadow_acc.as_deref(),
+                        account_ready: true,
+                        backup_accounts: Vec::new(),
+                        write_target: None,
+                        requested_autonomy: af_protocol::policy::AutonomyLevel::ReadOnly,
+                        shape_cap: af_protocol::policy::AutonomyLevel::ReadOnly,
+                        parent_cap: af_protocol::policy::AutonomyLevel::Full,
+                        grant: af_protocol::policy::ElevationGrant::Owner,
+                        attended: false,
+                        is_blackbox: false,
+                        actual: crate::policy_shadow::ActualExecution {
+                            will_start: true,
+                            deny_reason: None,
+                            provider: Some(shadow_pid.clone()),
+                            model: None,
+                            account: shadow_acc.clone(),
+                            autonomy: Some(af_protocol::policy::AutonomyLevel::ReadOnly),
+                            ask: Some(af_protocol::policy::ApprovalAskPolicy::Reject),
+                        },
+                    },
+                );
+            });
             let transport = provider
                 .try_launch(&TurnRequest {
                     prompt: &request.user_prompt,

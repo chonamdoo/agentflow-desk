@@ -1,7 +1,6 @@
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 
 use af_desk_db::{
     DeskDb, read_account_failover_settings, read_disabled_providers, read_settings_json,
@@ -10,7 +9,8 @@ use af_protocol::host_mode::HostMode;
 use af_protocol::policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,
     ElevationGrant, ModelResolutionInput, PolicyDecision, PolicyDenyReason, PolicyInput,
-    PolicyModelTarget, ProtectedPathInput, StopInput, effective_policy, normalize_provider_key,
+    PolicyModelTarget, ProtectedPathInput, StopInput, effective_policy, has_protected_write_target,
+    normalize_provider_key,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 pub const POLICY_SHADOW_MISMATCH_EVENT_TYPE: &str = "policy.shadow_mismatch";
 pub const IMPLICIT_DEFAULT_MODEL: &str = "__provider_default__";
 pub const IMPLICIT_DEFAULT_ACCOUNT: &str = "__default_account__";
+const MAX_SYMLINK_HOPS: usize = 16;
 
 #[derive(Debug, Clone, Default)]
 pub struct ShadowContext {
@@ -186,20 +187,25 @@ pub fn evaluate_and_record_shadow(
     input: &PolicyInput,
     actual: &ActualExecution,
 ) -> Option<ShadowDiff> {
-    let outcome = catch_unwind(AssertUnwindSafe(|| {
+    let computed = catch_unwind(AssertUnwindSafe(|| {
         let decision = effective_policy(input);
         let mismatches = compare_policy_vs_actual(&decision, actual);
-        if !mismatches.is_empty() {
-            let payload = build_mismatch_payload(site, &ctx, &decision, actual, &mismatches);
-            let _ = db.append_event(session_id, POLICY_SHADOW_MISMATCH_EVENT_TYPE, &payload);
-        }
-        ShadowDiff {
-            decision,
-            mismatches,
-        }
+        let payload = (!mismatches.is_empty())
+            .then(|| build_mismatch_payload(site, &ctx, &decision, actual, &mismatches));
+        (
+            ShadowDiff {
+                decision,
+                mismatches,
+            },
+            payload,
+        )
     }));
-    match outcome {
-        Ok(diff) => Some(diff),
+    match computed {
+        Ok((diff, Some(payload))) => {
+            let _ = db.append_event(session_id, POLICY_SHADOW_MISMATCH_EVENT_TYPE, &payload);
+            Some(diff)
+        }
+        Ok((diff, None)) => Some(diff),
         Err(_) => {
             eprintln!("policy shadow evaluation panicked at site={site}");
             None
@@ -216,23 +222,31 @@ where
     }
 }
 
-pub async fn evaluate_and_record_shadow_async(
-    db: Arc<DeskDb>,
-    site: &'static str,
-    session_id: Option<String>,
-    ctx: ShadowContext,
-    input: PolicyInput,
-    actual: ActualExecution,
-) {
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = evaluate_and_record_shadow(&db, site, session_id.as_deref(), ctx, &input, &actual);
-    })
-    .await;
+pub fn spawn_shadow_task<F>(site: &'static str, f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            let _ = handle.spawn_blocking(move || {
+                run_shadow_guarded(site, f);
+            });
+        }
+        Err(_) => {
+            run_shadow_guarded(site, f);
+        }
+    }
 }
 
 pub fn resolve_path_for_policy(path: &Path) -> String {
+    resolve_path_with_hops(path, 0)
+        .to_string_lossy()
+        .to_string()
+}
+
+fn resolve_path_with_hops(path: &Path, depth: usize) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
-        return canon.to_string_lossy().to_string();
+        return canon;
     }
     let mut current = PathBuf::new();
     for comp in path.components() {
@@ -250,11 +264,25 @@ pub fn resolve_path_for_policy(path: &Path) -> String {
                 current.push(seg);
                 if let Ok(canon) = fs::canonicalize(&current) {
                     current = canon;
+                } else if depth < MAX_SYMLINK_HOPS
+                    && let Ok(meta) = fs::symlink_metadata(&current)
+                    && meta.file_type().is_symlink()
+                    && let Ok(link_target) = fs::read_link(&current)
+                {
+                    let next = if link_target.is_absolute() {
+                        link_target
+                    } else {
+                        current
+                            .parent()
+                            .unwrap_or_else(|| Path::new("/"))
+                            .join(link_target)
+                    };
+                    current = resolve_path_with_hops(&next, depth + 1);
                 }
             }
         }
     }
-    current.to_string_lossy().to_string()
+    current
 }
 
 pub fn collect_protected_login_dirs(data_dir: &Path) -> Vec<String> {
@@ -279,69 +307,12 @@ pub fn read_estop_fail_closed(db: &DeskDb) -> bool {
     }
 }
 
-pub fn read_owner_autonomy_cap(settings: &Value) -> AutonomyLevel {
-    AutonomyLevel::from_str_lossy(
-        settings
-            .get("autonomy")
-            .and_then(|a| a.get("ownerCap"))
-            .and_then(Value::as_str),
-    )
-    .unwrap_or(AutonomyLevel::Full)
-}
-
-pub fn read_unattended_autonomy_cap(settings: &Value) -> AutonomyLevel {
-    AutonomyLevel::from_str_lossy(
-        settings
-            .get("autonomy")
-            .and_then(|a| a.get("unattendedCap"))
-            .and_then(Value::as_str),
-    )
-    .unwrap_or(AutonomyLevel::Supervised)
-}
-
 pub fn read_automations_globally_paused(settings: &Value) -> bool {
     settings
         .get("automations")
         .and_then(|a| a.get("enabled"))
         .and_then(Value::as_bool)
         == Some(false)
-}
-
-fn parse_configured_allowlist(settings: &Value) -> Option<Vec<AllowlistEntry>> {
-    let arr = settings
-        .get("providers")
-        .and_then(|p| p.get("allowlist"))
-        .and_then(Value::as_array)?;
-    let mut entries = Vec::with_capacity(arr.len());
-    for item in arr {
-        let Some(provider) = item.get("provider").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(model) = item.get("model").and_then(Value::as_str) else {
-            continue;
-        };
-        let account = item
-            .get("account")
-            .and_then(Value::as_str)
-            .unwrap_or(IMPLICIT_DEFAULT_ACCOUNT);
-        entries.push(AllowlistEntry {
-            provider: normalize_provider_key(provider),
-            model: model.trim().to_string(),
-            account: account.trim().to_string(),
-        });
-    }
-    Some(entries)
-}
-
-fn read_configured_default_model(settings: &Value, norm_provider: &str) -> Option<String> {
-    settings
-        .get("providers")
-        .and_then(|p| p.get("defaultModels"))
-        .and_then(|m| m.get(norm_provider))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
 }
 
 pub fn build_model_resolution_input(
@@ -361,41 +332,33 @@ pub fn build_model_resolution_input(
         .to_string();
     let req_model_clean = non_empty_trimmed(requested_model).map(ToString::to_string);
 
-    let (allowlist, default_model) = if let Some(explicit) = parse_configured_allowlist(settings) {
-        (
-            explicit,
-            read_configured_default_model(settings, &norm_provider),
-        )
-    } else {
-        let provider_disabled = disabled
-            .iter()
-            .any(|d| normalize_provider_key(d) == norm_provider);
-        let effective_model = req_model_clean
-            .clone()
-            .unwrap_or_else(|| IMPLICIT_DEFAULT_MODEL.to_string());
-        let mut initial = Vec::new();
-        if !provider_disabled && !norm_provider.is_empty() {
-            initial.push(AllowlistEntry {
-                provider: norm_provider.clone(),
-                model: effective_model.clone(),
-                account: req_account.clone(),
-            });
-            if backup_switch_enabled {
-                for b in &backup_accounts {
-                    initial.push(AllowlistEntry {
-                        provider: norm_provider.clone(),
-                        model: effective_model.clone(),
-                        account: b.account.clone(),
-                    });
-                }
+    let provider_disabled = disabled
+        .iter()
+        .any(|d| normalize_provider_key(d) == norm_provider);
+    let effective_model = req_model_clean
+        .clone()
+        .unwrap_or_else(|| IMPLICIT_DEFAULT_MODEL.to_string());
+    let mut allowlist = Vec::new();
+    if !provider_disabled && !norm_provider.is_empty() {
+        allowlist.push(AllowlistEntry {
+            provider: norm_provider.clone(),
+            model: effective_model.clone(),
+            account: req_account.clone(),
+        });
+        if backup_switch_enabled {
+            for b in &backup_accounts {
+                allowlist.push(AllowlistEntry {
+                    provider: norm_provider.clone(),
+                    model: effective_model.clone(),
+                    account: b.account.clone(),
+                });
             }
         }
-        let default_model = if req_model_clean.is_none() {
-            Some(IMPLICIT_DEFAULT_MODEL.to_string())
-        } else {
-            None
-        };
-        (initial, default_model)
+    }
+    let default_model = if req_model_clean.is_none() {
+        Some(IMPLICIT_DEFAULT_MODEL.to_string())
+    } else {
+        None
     };
 
     ModelResolutionInput {
@@ -439,13 +402,17 @@ pub struct ProviderShadowParams<'a> {
 pub fn evaluate_provider_site_shadow(params: ProviderShadowParams<'_>) -> Option<ShadowDiff> {
     let site = params.site;
     let outcome = catch_unwind(AssertUnwindSafe(move || {
+        let norm_provider = normalize_provider_key(params.requested_provider);
+        if norm_provider.is_empty() {
+            return None;
+        }
         let settings = read_settings_json(params.data_dir);
         let disabled = read_disabled_providers(params.data_dir);
         let estop = read_estop_fail_closed(params.db);
         let model_input = build_model_resolution_input(
             &settings,
             &disabled,
-            params.requested_provider,
+            &norm_provider,
             params.requested_model,
             params.requested_account,
             params.account_ready,
@@ -475,8 +442,8 @@ pub fn evaluate_provider_site_shadow(params: ProviderShadowParams<'_>) -> Option
             },
             autonomy: AutonomyInput {
                 requested: params.requested_autonomy,
-                owner_cap: read_owner_autonomy_cap(&settings),
-                unattended_cap: read_unattended_autonomy_cap(&settings),
+                owner_cap: AutonomyLevel::Full,
+                unattended_cap: AutonomyLevel::Full,
                 shape_cap: params.shape_cap,
                 parent_cap: params.parent_cap,
                 grant: params.grant,
@@ -526,15 +493,17 @@ pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<
             non_empty_trimmed(params.explicit_provider).map(normalize_provider_key);
         let explicit_model_str = non_empty_trimmed(params.explicit_model);
         let model = match (explicit_provider.as_deref(), explicit_model_str) {
-            (Some(prov), Some(model_str)) => Some(build_model_resolution_input(
-                &settings,
-                &disabled,
-                prov,
-                Some(model_str),
-                None,
-                true,
-                Vec::new(),
-            )),
+            (Some(prov), Some(model_str)) if !prov.is_empty() => {
+                Some(build_model_resolution_input(
+                    &settings,
+                    &disabled,
+                    prov,
+                    Some(model_str),
+                    None,
+                    true,
+                    Vec::new(),
+                ))
+            }
             _ => None,
         };
         let resolved_write_targets = params
@@ -555,7 +524,7 @@ pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<
             },
             disabled_providers: disabled,
             target: PolicyModelTarget::AfPinned {
-                provider: explicit_provider,
+                provider: explicit_provider.filter(|p| !p.is_empty()),
                 model,
             },
             protected_paths: ProtectedPathInput {
@@ -564,8 +533,8 @@ pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<
             },
             autonomy: AutonomyInput {
                 requested: AutonomyLevel::WorkspaceAuto,
-                owner_cap: read_owner_autonomy_cap(&settings),
-                unattended_cap: read_unattended_autonomy_cap(&settings),
+                owner_cap: AutonomyLevel::Full,
+                unattended_cap: AutonomyLevel::Full,
                 shape_cap: AutonomyLevel::Full,
                 parent_cap: AutonomyLevel::Full,
                 grant: ElevationGrant::Owner,
@@ -586,6 +555,61 @@ pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<
         Ok(diff) => diff,
         Err(_) => {
             eprintln!("policy shadow af_start evaluation panicked at site={site}");
+            None
+        }
+    }
+}
+
+pub fn evaluate_protected_path_shadow(
+    db: &DeskDb,
+    data_dir: &Path,
+    site: &'static str,
+    ctx: ShadowContext,
+    write_target: &Path,
+    actual_will_write: bool,
+) -> Option<ShadowDiff> {
+    let computed = catch_unwind(AssertUnwindSafe(|| {
+        let protected_input = ProtectedPathInput {
+            resolved_write_targets: vec![resolve_path_for_policy(write_target)],
+            protected_login_dirs: collect_protected_login_dirs(data_dir),
+        };
+        let decision = if has_protected_write_target(&protected_input) {
+            PolicyDecision::Deny(PolicyDenyReason::ProtectedPath)
+        } else {
+            PolicyDecision::Allow {
+                resolved_model: None,
+                autonomy: AutonomyLevel::WorkspaceAuto,
+                ask: ApprovalAskPolicy::Owner,
+            }
+        };
+        let actual = ActualExecution {
+            will_start: actual_will_write,
+            deny_reason: (!actual_will_write).then(|| "forbidden_file".to_string()),
+            provider: None,
+            model: None,
+            account: None,
+            autonomy: None,
+            ask: None,
+        };
+        let mismatches = compare_policy_vs_actual(&decision, &actual);
+        let payload = (!mismatches.is_empty())
+            .then(|| build_mismatch_payload(site, &ctx, &decision, &actual, &mismatches));
+        (
+            ShadowDiff {
+                decision,
+                mismatches,
+            },
+            payload,
+        )
+    }));
+    match computed {
+        Ok((diff, Some(payload))) => {
+            let _ = db.append_event(None, POLICY_SHADOW_MISMATCH_EVENT_TYPE, &payload);
+            Some(diff)
+        }
+        Ok((diff, None)) => Some(diff),
+        Err(_) => {
+            eprintln!("policy shadow protected_path evaluation panicked at site={site}");
             None
         }
     }
@@ -628,10 +652,6 @@ pub fn bot_requested_harness_and_model(
         Ok(Some(pref)) => (pref.harness, pref.model, pref.account_id, bot_paused),
         _ => (None, None, None, bot_paused),
     }
-}
-
-pub fn deny_reason_to_code(reason: PolicyDenyReason) -> &'static str {
-    reason.as_str()
 }
 
 #[cfg(test)]
@@ -767,5 +787,31 @@ mod tests {
         run_shadow_guarded("panic_test", || {
             panic!("simulated shadow bug");
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_path_shadow_follows_dangling_symlink_into_git_dir() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, db) = temp_db();
+        let link_path = dir.path.join("benign-link.txt");
+        let dangling_git_target = dir.path.join(".git").join("config");
+        symlink(&dangling_git_target, &link_path).expect("create dangling symlink");
+
+        let diff = evaluate_protected_path_shadow(
+            &db,
+            &dir.path,
+            "agent_config_write",
+            ShadowContext::default(),
+            &link_path,
+            true,
+        )
+        .expect("protected path shadow diff");
+        assert_eq!(
+            diff.decision,
+            PolicyDecision::Deny(PolicyDenyReason::ProtectedPath)
+        );
+        assert_eq!(diff.mismatches, vec!["policy_deny_but_actual_start"]);
     }
 }

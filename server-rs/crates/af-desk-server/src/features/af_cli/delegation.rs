@@ -1213,44 +1213,42 @@ async fn submit_persisted_delegation(
 
     let shadow_db = Arc::clone(db);
     let shadow_data_dir = data_dir.to_path_buf();
+    let shadow_host_mode = realtime.current_host_mode();
     let shadow_cwd = project_path.clone();
     let shadow_explicit_provider =
         crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
             .map(ToString::to_string);
     let shadow_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
     let shadow_origin = format!("{origin:?}");
-    let _ = tokio::task::spawn_blocking(move || {
-        crate::policy_shadow::run_shadow_guarded("af_start_delegation", || {
-            let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
-                crate::policy_shadow::AfStartShadowParams {
-                    db: &shadow_db,
-                    data_dir: &shadow_data_dir,
-                    host_mode: af_protocol::host_mode::HostMode::Normal,
-                    site: "af_start_delegation",
-                    ctx: crate::policy_shadow::ShadowContext {
-                        bot_id: None,
-                        project_id: None,
-                        reference_id: Some(shadow_origin),
-                    },
-                    scope_paused: false,
-                    project_paused: false,
-                    explicit_provider: shadow_explicit_provider.as_deref(),
-                    explicit_model: shadow_explicit_model.as_deref(),
-                    write_target: Some(&shadow_cwd),
-                    actual: crate::policy_shadow::ActualExecution {
-                        will_start: true,
-                        deny_reason: None,
-                        provider: shadow_explicit_provider.clone(),
-                        model: shadow_explicit_model.clone(),
-                        account: None,
-                        autonomy: None,
-                        ask: None,
-                    },
+    crate::policy_shadow::spawn_shadow_task("af_start_delegation", move || {
+        let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
+            crate::policy_shadow::AfStartShadowParams {
+                db: &shadow_db,
+                data_dir: &shadow_data_dir,
+                host_mode: shadow_host_mode,
+                site: "af_start_delegation",
+                ctx: crate::policy_shadow::ShadowContext {
+                    bot_id: None,
+                    project_id: None,
+                    reference_id: Some(shadow_origin),
                 },
-            );
-        });
-    })
-    .await;
+                scope_paused: false,
+                project_paused: false,
+                explicit_provider: shadow_explicit_provider.as_deref(),
+                explicit_model: shadow_explicit_model.as_deref(),
+                write_target: Some(&shadow_cwd),
+                actual: crate::policy_shadow::ActualExecution {
+                    will_start: true,
+                    deny_reason: None,
+                    provider: shadow_explicit_provider.clone(),
+                    model: shadow_explicit_model.clone(),
+                    account: None,
+                    autonomy: None,
+                    ask: None,
+                },
+            },
+        );
+    });
 
     let invoke_res = invoke_af_with_options(AfInvokeOptions {
         home_dir: data_dir,

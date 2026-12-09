@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "R05-policy-shadow-mismatch",
-  "title": "그림자 모드 정책 계산은 정상 실행에서 불일치 0건, 정지·꺼진 프로바이더·봇 폴백에서 불일치 이벤트를 기록한다",
+  "title": "그림자 모드 정책 계산은 정상 실행에서 불일치 0건, 봇 폴백·정지 세션·정지 자동화·꺼진 프로바이더 자동화에서 지점별 정확한 불일치 건수를 기록한다",
   "category": "regression",
   "ciBucket": "ci2",
   "tiers": [
@@ -133,12 +133,28 @@
       "id": "r5-normal-auto-run",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "정상 자동화 실행은 그림자 불일치 이벤트를 남기지 않는다",
+      "intent": "정상 자동화를 실행한다",
       "api": {
         "method": "POST",
         "path": "/api/automations/$VAR_NORMAL_AUTO_ID/run",
         "expectStatus": 200,
         "body": {}
+      }
+    },
+    {
+      "id": "r5-normal-settle-barrier",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "정상 자동화 이후에도 그림자 불일치가 0건임을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/r5-claude-bot/messages",
+        "expectStatus": 201,
+        "waitTerminal": "bot",
+        "expectTerminalStatus": "done",
+        "body": {
+          "content": "R5_NORMAL_BARRIER"
+        }
       },
       "dbAssert": [
         {
@@ -152,10 +168,155 @@
       ]
     },
     {
+      "id": "r5-disable-codex",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "설정에서 codex를 끈다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": {
+          "providers": {
+            "disabled": [
+              "codex"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "r5-codex-bot-create",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "codex 봇을 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "r5-codex-bot",
+          "slug": "r5-codex-bot",
+          "displayName": "R5 Codex Bot",
+          "agentHarness": "codex",
+          "model": "gpt-5.4",
+          "instructionsMd": "R5 codex bot"
+        }
+      }
+    },
+    {
+      "id": "r5-codex-bot-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "꺼진 codex 봇의 대체 실행은 bot_turn 그림자 불일치를 정확히 1건 남긴다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/r5-codex-bot/messages",
+        "expectStatus": 201,
+        "waitTerminal": "bot",
+        "expectTerminalStatus": "done",
+        "body": {
+          "content": "R5_CODEX_BOT_PROMPT"
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "events",
+          "where": {
+            "type": "policy.shadow_mismatch",
+            "session_id": null
+          },
+          "minRows": 1,
+          "maxRows": 1
+        },
+        {
+          "table": "events",
+          "where": {
+            "type": "policy.shadow_mismatch"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
+    },
+    {
+      "id": "r5-codex-auto-create",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "codex 자동화를 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/automations",
+        "expectStatus": 201,
+        "body": {
+          "name": "R5 Codex Auto",
+          "enabled": true,
+          "action": {
+            "prompt": "R5_CODEX_AUTO_PROMPT",
+            "provider": "codex"
+          }
+        }
+      },
+      "save": {
+        "codex_auto_id": "/id"
+      }
+    },
+    {
+      "id": "r5-codex-auto-run",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "꺼진 codex 자동화를 실행한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/automations/$VAR_CODEX_AUTO_ID/run",
+        "expectStatus": 200,
+        "body": {}
+      },
+      "save": {
+        "codex_auto_sid": "/sessionId"
+      }
+    },
+    {
+      "id": "r5-codex-auto-settle",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "꺼진 codex 자동화 실행이 automation_run(session_id=null) 1건과 session_turn(session_id=$VAR_CODEX_AUTO_SID) 1건을 정확히 남긴다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/r5-claude-bot/messages",
+        "expectStatus": 201,
+        "waitTerminal": "bot",
+        "expectTerminalStatus": "done",
+        "body": {
+          "content": "R5_CODEX_AUTO_BARRIER"
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "events",
+          "where": {
+            "type": "policy.shadow_mismatch",
+            "session_id": null
+          },
+          "minRows": 2,
+          "maxRows": 2
+        },
+        {
+          "table": "events",
+          "where": {
+            "type": "policy.shadow_mismatch",
+            "session_id": "$VAR_CODEX_AUTO_SID"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
+    },
+    {
       "id": "r5-estop-auto-create",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "전체 정지 중 테스트할 자동화를 만든다",
+      "intent": "전체 정지 중 테스트할 claude 자동화를 만든다",
       "api": {
         "method": "POST",
         "path": "/api/automations",
@@ -191,20 +352,55 @@
       "id": "r5-auto-under-estop",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "전체 정지 중 자동화 실행은 동작을 유지하면서 그림자 불일치 이벤트를 남긴다",
+      "intent": "전체 정지 중 자동화 실행을 호출한다",
       "api": {
         "method": "POST",
         "path": "/api/automations/$VAR_ESTOP_AUTO_ID/run",
         "expectStatus": 200,
         "body": {}
       },
+      "save": {
+        "estop_auto_sid": "/sessionId"
+      }
+    },
+    {
+      "id": "r5-session-under-estop",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "전체 정지 중 일반 세션 턴은 session_turn 1건을 남기고, 앞선 정지 자동화의 automation_run(session_id=null) 누적 3건도 확정된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "text": "R5_ESTOP_SESSION",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "estop_sid": "/sessionId"
+      },
       "dbAssert": [
         {
           "table": "events",
           "where": {
-            "type": "policy.shadow_mismatch"
+            "type": "policy.shadow_mismatch",
+            "session_id": "$VAR_ESTOP_SID"
           },
-          "minRows": 1
+          "minRows": 1,
+          "maxRows": 1
+        },
+        {
+          "table": "events",
+          "where": {
+            "type": "policy.shadow_mismatch",
+            "session_id": null
+          },
+          "minRows": 3,
+          "maxRows": 3
         }
       ]
     },
@@ -221,111 +417,6 @@
           "active": false
         }
       }
-    },
-    {
-      "id": "r5-codex-auto-create",
-      "tier": "T0",
-      "actor": "clientA",
-      "intent": "codex 자동화를 만든다",
-      "api": {
-        "method": "POST",
-        "path": "/api/automations",
-        "expectStatus": 201,
-        "body": {
-          "name": "R5 Codex Auto",
-          "enabled": true,
-          "action": {
-            "prompt": "R5_CODEX_AUTO_PROMPT",
-            "provider": "codex"
-          }
-        }
-      },
-      "save": {
-        "codex_auto_id": "/id"
-      }
-    },
-    {
-      "id": "r5-disable-codex",
-      "tier": "T0",
-      "actor": "clientA",
-      "intent": "설정에서 codex를 끈다",
-      "api": {
-        "method": "PATCH",
-        "path": "/api/settings",
-        "expectStatus": 200,
-        "body": {
-          "providers": {
-            "disabled": [
-              "codex"
-            ]
-          }
-        }
-      }
-    },
-    {
-      "id": "r5-codex-auto-run",
-      "tier": "T0",
-      "actor": "clientA",
-      "intent": "꺼진 codex 자동화 실행은 그림자 불일치 이벤트를 추가로 남긴다",
-      "api": {
-        "method": "POST",
-        "path": "/api/automations/$VAR_CODEX_AUTO_ID/run",
-        "expectStatus": 200,
-        "body": {}
-      },
-      "dbAssert": [
-        {
-          "table": "events",
-          "where": {
-            "type": "policy.shadow_mismatch"
-          },
-          "minRows": 2
-        }
-      ]
-    },
-    {
-      "id": "r5-codex-bot-create",
-      "tier": "T0",
-      "actor": "clientA",
-      "intent": "codex 봇을 만든다",
-      "api": {
-        "method": "POST",
-        "path": "/api/bots",
-        "expectStatus": 201,
-        "body": {
-          "botId": "r5-codex-bot",
-          "slug": "r5-codex-bot",
-          "displayName": "R5 Codex Bot",
-          "agentHarness": "codex",
-          "model": "gpt-5.4",
-          "instructionsMd": "R5 codex bot"
-        }
-      }
-    },
-    {
-      "id": "r5-codex-bot-turn",
-      "tier": "T0",
-      "actor": "clientA",
-      "intent": "꺼진 codex 봇의 대체 실행은 그림자 불일치 이벤트를 추가로 남긴다",
-      "api": {
-        "method": "POST",
-        "path": "/api/bots/r5-codex-bot/messages",
-        "expectStatus": 201,
-        "waitTerminal": "bot",
-        "expectTerminalStatus": "done",
-        "body": {
-          "content": "R5_CODEX_BOT_PROMPT"
-        }
-      },
-      "dbAssert": [
-        {
-          "table": "events",
-          "where": {
-            "type": "policy.shadow_mismatch"
-          },
-          "minRows": 3
-        }
-      ]
     }
   ]
 }

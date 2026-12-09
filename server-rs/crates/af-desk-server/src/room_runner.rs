@@ -1898,55 +1898,52 @@ async fn run_room_cli_pass(
             af_protocol::policy::ApprovalAskPolicy::Owner,
         ),
     };
-    let _ = tokio::task::spawn_blocking(move || {
-        crate::policy_shadow::run_shadow_guarded("room_turn", || {
-            let (pref_harness, pref_model, pref_account, bot_paused) =
-                crate::policy_shadow::bot_requested_harness_and_model(&shadow_db, &shadow_bot_id);
-            let req_provider = pref_harness
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&shadow_actual_provider);
-            let req_model = pref_model.as_deref().or(shadow_actual_model.as_deref());
-            let _ = crate::policy_shadow::evaluate_provider_site_shadow(
-                crate::policy_shadow::ProviderShadowParams {
-                    db: &shadow_db,
-                    data_dir: &shadow_data_dir,
-                    host_mode: shadow_host_mode,
-                    site: "room_turn",
-                    session_id: None,
-                    ctx: crate::policy_shadow::ShadowContext {
-                        bot_id: Some(shadow_bot_id),
-                        project_id: None,
-                        reference_id: Some(shadow_room_id),
-                    },
-                    scope_paused: bot_paused,
-                    project_paused: false,
-                    requested_provider: req_provider,
-                    requested_model: req_model,
-                    requested_account: pref_account.as_deref(),
-                    account_ready: true,
-                    backup_accounts: Vec::new(),
-                    write_target: shadow_write_target.as_deref(),
-                    requested_autonomy: shadow_autonomy,
-                    shape_cap: shadow_autonomy,
-                    parent_cap: af_protocol::policy::AutonomyLevel::Full,
-                    grant: af_protocol::policy::ElevationGrant::Owner,
-                    attended: true,
-                    is_blackbox: false,
-                    actual: crate::policy_shadow::ActualExecution {
-                        will_start: true,
-                        deny_reason: None,
-                        provider: Some(shadow_actual_provider.clone()),
-                        model: shadow_actual_model.clone(),
-                        account: None,
-                        autonomy: Some(shadow_autonomy),
-                        ask: Some(shadow_ask),
-                    },
+    crate::policy_shadow::spawn_shadow_task("room_turn", move || {
+        let (pref_harness, pref_model, pref_account, bot_paused) =
+            crate::policy_shadow::bot_requested_harness_and_model(&shadow_db, &shadow_bot_id);
+        let req_provider = pref_harness
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&shadow_actual_provider);
+        let req_model = pref_model.as_deref().or(shadow_actual_model.as_deref());
+        let _ = crate::policy_shadow::evaluate_provider_site_shadow(
+            crate::policy_shadow::ProviderShadowParams {
+                db: &shadow_db,
+                data_dir: &shadow_data_dir,
+                host_mode: shadow_host_mode,
+                site: "room_turn",
+                session_id: None,
+                ctx: crate::policy_shadow::ShadowContext {
+                    bot_id: Some(shadow_bot_id),
+                    project_id: None,
+                    reference_id: Some(shadow_room_id),
                 },
-            );
-        });
-    })
-    .await;
+                scope_paused: bot_paused,
+                project_paused: false,
+                requested_provider: req_provider,
+                requested_model: req_model,
+                requested_account: pref_account.as_deref(),
+                account_ready: true,
+                backup_accounts: Vec::new(),
+                write_target: shadow_write_target.as_deref(),
+                requested_autonomy: shadow_autonomy,
+                shape_cap: shadow_autonomy,
+                parent_cap: af_protocol::policy::AutonomyLevel::Full,
+                grant: af_protocol::policy::ElevationGrant::Owner,
+                attended: true,
+                is_blackbox: false,
+                actual: crate::policy_shadow::ActualExecution {
+                    will_start: true,
+                    deny_reason: None,
+                    provider: Some(shadow_actual_provider.clone()),
+                    model: shadow_actual_model.clone(),
+                    account: None,
+                    autonomy: Some(shadow_autonomy),
+                    ask: Some(shadow_ask),
+                },
+            },
+        );
+    });
     let transport = match build_transport(params.model) {
         Ok(t) => t,
         Err(err) => {
@@ -2126,6 +2123,60 @@ async fn run_room_cli_pass(
                 )
                 && let Ok(retry_transport) = build_transport(Some(fallback_model.as_str()))
             {
+                let fb_db = Arc::clone(&params.runtime.db);
+                let fb_data_dir = params.runtime.data_dir.clone();
+                let fb_host_mode = params.runtime.state.current_host_mode();
+                let fb_bot_id = params.bot_id.to_string();
+                let fb_room_id = params.snapshot.room_id.clone();
+                let fb_provider = provider_id.to_string();
+                let fb_req_model = params.model.map(ToString::to_string);
+                let fb_actual_model = fallback_model.clone();
+                crate::policy_shadow::spawn_shadow_task("room_turn_model_fallback", move || {
+                    let (pref_harness, pref_model, pref_account, bot_paused) =
+                        crate::policy_shadow::bot_requested_harness_and_model(&fb_db, &fb_bot_id);
+                    let req_provider = pref_harness
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&fb_provider);
+                    let req_model = pref_model.as_deref().or(fb_req_model.as_deref());
+                    let _ = crate::policy_shadow::evaluate_provider_site_shadow(
+                        crate::policy_shadow::ProviderShadowParams {
+                            db: &fb_db,
+                            data_dir: &fb_data_dir,
+                            host_mode: fb_host_mode,
+                            site: "room_turn_model_fallback",
+                            session_id: None,
+                            ctx: crate::policy_shadow::ShadowContext {
+                                bot_id: Some(fb_bot_id),
+                                project_id: None,
+                                reference_id: Some(fb_room_id),
+                            },
+                            scope_paused: bot_paused,
+                            project_paused: false,
+                            requested_provider: req_provider,
+                            requested_model: req_model,
+                            requested_account: pref_account.as_deref(),
+                            account_ready: true,
+                            backup_accounts: Vec::new(),
+                            write_target: None,
+                            requested_autonomy: shadow_autonomy,
+                            shape_cap: shadow_autonomy,
+                            parent_cap: af_protocol::policy::AutonomyLevel::Full,
+                            grant: af_protocol::policy::ElevationGrant::Owner,
+                            attended: true,
+                            is_blackbox: false,
+                            actual: crate::policy_shadow::ActualExecution {
+                                will_start: true,
+                                deny_reason: None,
+                                provider: Some(fb_provider.clone()),
+                                model: Some(fb_actual_model),
+                                account: None,
+                                autonomy: Some(shadow_autonomy),
+                                ask: Some(shadow_ask),
+                            },
+                        },
+                    );
+                });
                 let (retry_acp_cancel_tx, retry_acp_cancel_rx) = oneshot::channel::<()>();
                 let mut retry_acp_cancel_tx = Some(retry_acp_cancel_tx);
                 let activity_for_retry = Arc::clone(&activity_sink);

@@ -550,38 +550,35 @@ impl DeskPmBackend {
             crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
                 .map(ToString::to_string);
         let shadow_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::policy_shadow::run_shadow_guarded("af_start_pm_slice", || {
-                let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
-                    crate::policy_shadow::AfStartShadowParams {
-                        db: &shadow_db,
-                        data_dir: &shadow_data_dir,
-                        host_mode: shadow_host_mode,
-                        site: "af_start_pm_slice",
-                        ctx: crate::policy_shadow::ShadowContext {
-                            bot_id: None,
-                            project_id: Some(shadow_project_id),
-                            reference_id: Some("pm_slice".to_string()),
-                        },
-                        scope_paused: false,
-                        project_paused: false,
-                        explicit_provider: shadow_explicit_provider.as_deref(),
-                        explicit_model: shadow_explicit_model.as_deref(),
-                        write_target: Some(&shadow_cwd),
-                        actual: crate::policy_shadow::ActualExecution {
-                            will_start: true,
-                            deny_reason: None,
-                            provider: shadow_explicit_provider.clone(),
-                            model: shadow_explicit_model.clone(),
-                            account: None,
-                            autonomy: None,
-                            ask: None,
-                        },
+        crate::policy_shadow::spawn_shadow_task("af_start_pm_slice", move || {
+            let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
+                crate::policy_shadow::AfStartShadowParams {
+                    db: &shadow_db,
+                    data_dir: &shadow_data_dir,
+                    host_mode: shadow_host_mode,
+                    site: "af_start_pm_slice",
+                    ctx: crate::policy_shadow::ShadowContext {
+                        bot_id: None,
+                        project_id: Some(shadow_project_id),
+                        reference_id: Some("pm_slice".to_string()),
                     },
-                );
-            });
-        })
-        .await;
+                    scope_paused: false,
+                    project_paused: false,
+                    explicit_provider: shadow_explicit_provider.as_deref(),
+                    explicit_model: shadow_explicit_model.as_deref(),
+                    write_target: Some(&shadow_cwd),
+                    actual: crate::policy_shadow::ActualExecution {
+                        will_start: true,
+                        deny_reason: None,
+                        provider: shadow_explicit_provider.clone(),
+                        model: shadow_explicit_model.clone(),
+                        account: None,
+                        autonomy: None,
+                        ask: None,
+                    },
+                },
+            );
+        });
         let out = invoke_af_with_options(AfInvokeOptions {
             home_dir: &self.data_dir,
             cwd: &cwd,

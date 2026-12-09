@@ -31,15 +31,15 @@ impl PolicyDenyReason {
         }
     }
 
-    pub const fn http_status(self) -> u16 {
+    pub const fn http_status(self) -> Option<u16> {
         match self {
-            Self::EstopActive | Self::ProtectedPath => 403,
+            Self::EstopActive | Self::ProtectedPath => Some(403),
             Self::HostBootHold
             | Self::ScopePaused
             | Self::ProjectPaused
             | Self::ProviderDisabled
-            | Self::ModelNotAllowed
-            | Self::AccountUnavailable => 409,
+            | Self::ModelNotAllowed => Some(409),
+            Self::AccountUnavailable => None,
         }
     }
 }
@@ -505,7 +505,7 @@ mod tests {
         };
         assert_eq!(stop_decision(&all_on), Some(PolicyDenyReason::HostBootHold));
         assert_eq!(PolicyDenyReason::HostBootHold.as_str(), "host_boot_hold");
-        assert_eq!(PolicyDenyReason::HostBootHold.http_status(), 409);
+        assert_eq!(PolicyDenyReason::HostBootHold.http_status(), Some(409));
 
         let estop = StopInput {
             host_mode: HostMode::Normal,
@@ -513,7 +513,8 @@ mod tests {
         };
         assert_eq!(stop_decision(&estop), Some(PolicyDenyReason::EstopActive));
         assert_eq!(PolicyDenyReason::EstopActive.as_str(), "estop_active");
-        assert_eq!(PolicyDenyReason::EstopActive.http_status(), 403);
+        assert_eq!(PolicyDenyReason::EstopActive.http_status(), Some(403));
+        assert_eq!(PolicyDenyReason::AccountUnavailable.http_status(), None);
 
         let scope = StopInput {
             estop: false,

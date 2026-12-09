@@ -619,42 +619,23 @@ async fn handle_agent_config(
                 if root_name == "project" {
                     let shadow_db = std::sync::Arc::clone(ctx.db);
                     let shadow_data_dir = ctx.data_dir.to_path_buf();
-                    let shadow_host_mode = ctx.host_state.current_mode();
                     let shadow_target = resolved.target_path.clone();
                     let shadow_project = body_project_id.map(ToString::to_string);
                     let shadow_rel = resolved.rel_display.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        crate::policy_shadow::run_shadow_guarded("agent_config_write", || {
-                            let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
-                                crate::policy_shadow::AfStartShadowParams {
-                                    db: &shadow_db,
-                                    data_dir: &shadow_data_dir,
-                                    host_mode: shadow_host_mode,
-                                    site: "agent_config_write",
-                                    ctx: crate::policy_shadow::ShadowContext {
-                                        bot_id: None,
-                                        project_id: shadow_project,
-                                        reference_id: Some(shadow_rel),
-                                    },
-                                    scope_paused: false,
-                                    project_paused: false,
-                                    explicit_provider: None,
-                                    explicit_model: None,
-                                    write_target: Some(&shadow_target),
-                                    actual: crate::policy_shadow::ActualExecution {
-                                        will_start: true,
-                                        deny_reason: None,
-                                        provider: None,
-                                        model: None,
-                                        account: None,
-                                        autonomy: None,
-                                        ask: None,
-                                    },
-                                },
-                            );
-                        });
-                    })
-                    .await;
+                    crate::policy_shadow::spawn_shadow_task("agent_config_write", move || {
+                        let _ = crate::policy_shadow::evaluate_protected_path_shadow(
+                            &shadow_db,
+                            &shadow_data_dir,
+                            "agent_config_write",
+                            crate::policy_shadow::ShadowContext {
+                                bot_id: None,
+                                project_id: shadow_project,
+                                reference_id: Some(shadow_rel),
+                            },
+                            &shadow_target,
+                            true,
+                        );
+                    });
                 }
 
                 if *method == Method::POST && resolved.target_path.exists() {

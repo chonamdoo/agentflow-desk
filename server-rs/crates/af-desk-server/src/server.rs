@@ -568,6 +568,7 @@ impl ServerState {
             )));
         }
         let batch4_state = Arc::new(Batch4State::default());
+        batch4_state.set_host_mode(Some(host_state.mode_handle()));
         let computer_use = Arc::clone(&batch4_state.computer_use);
         let model_discovery = Arc::new(match isolated_discovery {
             Some((home, bin_dir, disable_live)) => ModelDiscoveryCache::new_with_isolation(

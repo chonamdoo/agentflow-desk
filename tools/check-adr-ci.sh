@@ -130,6 +130,7 @@ SERVER_TEST_TARGETS=(
   "dc3_grounding_wiring_e2e"
   "dc4_session_turn_origin"
   "dc4_decision_metrics_e2e"
+  "policy_shadow_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
@@ -147,6 +148,7 @@ SERVER_LIB_TEST_FILTERS=(
   "owner_input"
   "decision_metrics"
   "conversation_grounding"
+  "policy_shadow"
 )
 
 G1_SERVER_PKGS=(

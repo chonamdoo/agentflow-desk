@@ -408,38 +408,35 @@ pub async fn handle(
                 .get("project")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::policy_shadow::run_shadow_guarded("af_start_api", || {
-                    let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
-                        crate::policy_shadow::AfStartShadowParams {
-                            db: &shadow_db,
-                            data_dir: &shadow_data_dir,
-                            host_mode: shadow_host_mode,
-                            site: "af_start_api",
-                            ctx: crate::policy_shadow::ShadowContext {
-                                bot_id: None,
-                                project_id: shadow_project,
-                                reference_id: Some("POST /api/af/start".to_string()),
-                            },
-                            scope_paused: false,
-                            project_paused: false,
-                            explicit_provider: shadow_explicit_provider.as_deref(),
-                            explicit_model: shadow_explicit_model.as_deref(),
-                            write_target: Some(&shadow_cwd),
-                            actual: crate::policy_shadow::ActualExecution {
-                                will_start: true,
-                                deny_reason: None,
-                                provider: shadow_explicit_provider.clone(),
-                                model: shadow_explicit_model.clone(),
-                                account: None,
-                                autonomy: None,
-                                ask: None,
-                            },
+            crate::policy_shadow::spawn_shadow_task("af_start_api", move || {
+                let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
+                    crate::policy_shadow::AfStartShadowParams {
+                        db: &shadow_db,
+                        data_dir: &shadow_data_dir,
+                        host_mode: shadow_host_mode,
+                        site: "af_start_api",
+                        ctx: crate::policy_shadow::ShadowContext {
+                            bot_id: None,
+                            project_id: shadow_project,
+                            reference_id: Some("POST /api/af/start".to_string()),
                         },
-                    );
-                });
-            })
-            .await;
+                        scope_paused: false,
+                        project_paused: false,
+                        explicit_provider: shadow_explicit_provider.as_deref(),
+                        explicit_model: shadow_explicit_model.as_deref(),
+                        write_target: Some(&shadow_cwd),
+                        actual: crate::policy_shadow::ActualExecution {
+                            will_start: true,
+                            deny_reason: None,
+                            provider: shadow_explicit_provider.clone(),
+                            model: shadow_explicit_model.clone(),
+                            account: None,
+                            autonomy: None,
+                            ask: None,
+                        },
+                    },
+                );
+            });
         }
         let mut res = invoke_af_with_options(AfInvokeOptions {
             home_dir: ctx.data_dir,
