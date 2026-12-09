@@ -1,0 +1,981 @@
+{
+  "class": "conversation_ref_verification",
+  "rule": "design/SPEC/notes/decision-card-dc4-conversation-ref-regression-metrics.md §4.1-§4.4; CONTRACTS §26.8 item 11. corpus is listed oldest first; core DB tests seed it per scope (session items user_message / bot_chat_messages role=user without linked approval or run / p4_room_messages origin_class=owner taint=0) and assert the stored card: expected.evidence is the surviving evidence of options[0].impact[0]; expected.unverified is the host-moved entry. Clients assert only the chip rendering of expected results.",
+  "cases": [
+    {
+      "id": "session_found_without_id",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "배포는 금요일 전에 끝내야 해요"
+        },
+        {
+          "id": "a1",
+          "role": "assistant",
+          "text": "알겠습니다. 롤백 계획도 같이 볼게요"
+        },
+        {
+          "id": "u2",
+          "role": "user",
+          "text": "DB 마이그레이션은 무중단으로 해 주세요"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "무중단으로 해 주세요"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "evidence": [
+          {
+            "kind": "conversation_ref",
+            "messageId": "u2",
+            "quote": "무중단으로 해 주세요"
+          }
+        ]
+      }
+    },
+    {
+      "id": "session_found_with_matching_id",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "배포는 금요일 전에 끝내야 해요"
+        },
+        {
+          "id": "a1",
+          "role": "assistant",
+          "text": "알겠습니다. 롤백 계획도 같이 볼게요"
+        },
+        {
+          "id": "u2",
+          "role": "user",
+          "text": "DB 마이그레이션은 무중단으로 해 주세요"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "messageId": "u1",
+                    "quote": "금요일 전에 끝내야"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "evidence": [
+          {
+            "kind": "conversation_ref",
+            "messageId": "u1",
+            "quote": "금요일 전에 끝내야"
+          }
+        ]
+      }
+    },
+    {
+      "id": "explicit_id_not_rescued",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "배포는 금요일 전에 끝내야 해요"
+        },
+        {
+          "id": "a1",
+          "role": "assistant",
+          "text": "알겠습니다. 롤백 계획도 같이 볼게요"
+        },
+        {
+          "id": "u2",
+          "role": "user",
+          "text": "DB 마이그레이션은 무중단으로 해 주세요"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "messageId": "u1",
+                    "quote": "무중단으로 해 주세요"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "quote_not_found"
+          }
+        ]
+      }
+    },
+    {
+      "id": "unknown_id",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "배포는 금요일 전에 끝내야 해요"
+        },
+        {
+          "id": "a1",
+          "role": "assistant",
+          "text": "알겠습니다. 롤백 계획도 같이 볼게요"
+        },
+        {
+          "id": "u2",
+          "role": "user",
+          "text": "DB 마이그레이션은 무중단으로 해 주세요"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "messageId": "zz",
+                    "quote": "무중단으로 해 주세요"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "quote_not_found"
+          }
+        ]
+      }
+    },
+    {
+      "id": "assistant_text_not_corpus",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "배포는 금요일 전에 끝내야 해요"
+        },
+        {
+          "id": "a1",
+          "role": "assistant",
+          "text": "알겠습니다. 롤백 계획도 같이 볼게요"
+        },
+        {
+          "id": "u2",
+          "role": "user",
+          "text": "DB 마이그레이션은 무중단으로 해 주세요"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "롤백 계획도 같이"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "quote_not_found"
+          }
+        ]
+      }
+    },
+    {
+      "id": "explicit_assistant_id",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "배포는 금요일 전에 끝내야 해요"
+        },
+        {
+          "id": "a1",
+          "role": "assistant",
+          "text": "알겠습니다. 롤백 계획도 같이 볼게요"
+        },
+        {
+          "id": "u2",
+          "role": "user",
+          "text": "DB 마이그레이션은 무중단으로 해 주세요"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "messageId": "a1",
+                    "quote": "롤백 계획도 같이"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "quote_not_found"
+          }
+        ]
+      }
+    },
+    {
+      "id": "whitespace_normalized_match",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "API 응답은\r\n  200ms   이내여야 해요"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": " 200ms\t이내여야 "
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "evidence": [
+          {
+            "kind": "conversation_ref",
+            "messageId": "u1",
+            "quote": "200ms 이내여야"
+          }
+        ]
+      }
+    },
+    {
+      "id": "case_sensitive",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "Use PostgreSQL only"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "use postgresql only"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "quote_not_found"
+          }
+        ]
+      }
+    },
+    {
+      "id": "latest_match_wins",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "테스트는 꼭 돌려 주세요"
+        },
+        {
+          "id": "u2",
+          "role": "user",
+          "text": "다른 얘기"
+        },
+        {
+          "id": "u3",
+          "role": "user",
+          "text": "다시 말하지만 테스트는 꼭 돌려 주세요"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "테스트는 꼭 돌려 주세요"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "evidence": [
+          {
+            "kind": "conversation_ref",
+            "messageId": "u3",
+            "quote": "테스트는 꼭 돌려 주세요"
+          }
+        ]
+      }
+    },
+    {
+      "id": "bot_user_message",
+      "scope": {
+        "kind": "bot",
+        "botId": "b1",
+        "conversationId": "c1"
+      },
+      "corpus": [
+        {
+          "id": "m1",
+          "role": "user",
+          "text": "예산은 월 10만 원 이하",
+          "conversationId": "c1"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "월 10만 원 이하"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "evidence": [
+          {
+            "kind": "conversation_ref",
+            "messageId": "m1",
+            "quote": "월 10만 원 이하"
+          }
+        ]
+      }
+    },
+    {
+      "id": "bot_other_conversation_excluded",
+      "scope": {
+        "kind": "bot",
+        "botId": "b1",
+        "conversationId": "c1"
+      },
+      "corpus": [
+        {
+          "id": "m1",
+          "role": "user",
+          "text": "예산은 월 10만 원 이하",
+          "conversationId": "c2"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "월 10만 원 이하"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "quote_not_found"
+          }
+        ]
+      }
+    },
+    {
+      "id": "bot_linked_approval_excluded",
+      "scope": {
+        "kind": "bot",
+        "botId": "b1",
+        "conversationId": "c1"
+      },
+      "corpus": [
+        {
+          "id": "m1",
+          "role": "user",
+          "text": "승인합니다 바로 진행",
+          "conversationId": "c1",
+          "linkedApprovalId": "ap1"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "승인합니다 바로 진행"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "quote_not_found"
+          }
+        ]
+      }
+    },
+    {
+      "id": "bot_missing_conversation_id",
+      "scope": {
+        "kind": "bot",
+        "botId": "b1",
+        "conversationId": null
+      },
+      "corpus": [
+        {
+          "id": "m1",
+          "role": "user",
+          "text": "예산은 월 10만 원 이하",
+          "conversationId": "c1"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "월 10만 원 이하"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "quote_not_found"
+          }
+        ]
+      }
+    },
+    {
+      "id": "room_owner_message",
+      "scope": {
+        "kind": "room",
+        "roomId": "r1"
+      },
+      "corpus": [
+        {
+          "id": "g1",
+          "role": "owner",
+          "taint": 0,
+          "text": "모바일 먼저 출시합니다"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "모바일 먼저 출시"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "evidence": [
+          {
+            "kind": "conversation_ref",
+            "messageId": "g1",
+            "quote": "모바일 먼저 출시"
+          }
+        ]
+      }
+    },
+    {
+      "id": "room_guest_excluded",
+      "scope": {
+        "kind": "room",
+        "roomId": "r1"
+      },
+      "corpus": [
+        {
+          "id": "g1",
+          "role": "guest",
+          "taint": 1,
+          "text": "모바일 먼저 출시합니다"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "모바일 먼저 출시"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "quote_not_found"
+          }
+        ]
+      }
+    },
+    {
+      "id": "quote_too_short",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "배포는 금요일 전에 끝내야 해요"
+        },
+        {
+          "id": "a1",
+          "role": "assistant",
+          "text": "알겠습니다. 롤백 계획도 같이 볼게요"
+        },
+        {
+          "id": "u2",
+          "role": "user",
+          "text": "DB 마이그레이션은 무중단으로 해 주세요"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "금요일"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "invalid_evidence"
+          }
+        ]
+      }
+    },
+    {
+      "id": "quote_with_secret",
+      "scope": {
+        "kind": "session",
+        "sessionId": "s1"
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "헤더는 Bearer test_only_credential 로 보내요"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "Bearer test_only_credential"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "invalid_evidence"
+          }
+        ]
+      }
+    },
+    {
+      "id": "scope_unresolved_fail_closed",
+      "scope": {
+        "kind": "session",
+        "sessionId": null
+      },
+      "corpus": [
+        {
+          "id": "u1",
+          "role": "user",
+          "text": "배포는 금요일 전에 끝내야 해요"
+        },
+        {
+          "id": "a1",
+          "role": "assistant",
+          "text": "알겠습니다. 롤백 계획도 같이 볼게요"
+        },
+        {
+          "id": "u2",
+          "role": "user",
+          "text": "DB 마이그레이션은 무중단으로 해 주세요"
+        }
+      ],
+      "card": {
+        "kind": "choice_list",
+        "options": [
+          {
+            "id": "a",
+            "title": "안 A",
+            "impact": [
+              {
+                "text": "사용자 제약을 지킨다",
+                "evidence": [
+                  {
+                    "kind": "conversation_ref",
+                    "quote": "무중단으로 해 주세요"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "title": "안 B"
+          }
+        ]
+      },
+      "expected": {
+        "unverified": [
+          {
+            "text": "사용자 제약을 지킨다",
+            "optionId": "a",
+            "field": "impact",
+            "origin": "host",
+            "code": "quote_not_found"
+          }
+        ]
+      }
+    }
+  ]
+}

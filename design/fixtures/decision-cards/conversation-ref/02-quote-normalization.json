@@ -1,0 +1,78 @@
+{
+  "class": "conversation_ref_quote_normalization",
+  "rule": "§4.3 normalization: CRLF->LF, collapse runs of Unicode White_Space (Rust char::is_whitespace) into one ASCII space, trim; length counted in Unicode scalar values after normalization, valid iff 6..=200. No case folding, no NFC/NFD.",
+  "cases": [
+    {
+      "id": "collapse_spaces_tabs_newlines",
+      "input": "  a\t\tb\r\n\r\nc  ",
+      "expected": {
+        "normalized": "a b c",
+        "chars": 5,
+        "valid": false
+      }
+    },
+    {
+      "id": "nbsp_and_ideographic_space",
+      "input": "무중단 배포　필요",
+      "expected": {
+        "normalized": "무중단 배포 필요",
+        "chars": 9,
+        "valid": true
+      }
+    },
+    {
+      "id": "keeps_case",
+      "input": "Use PostgreSQL",
+      "expected": {
+        "normalized": "Use PostgreSQL",
+        "chars": 14,
+        "valid": true
+      }
+    },
+    {
+      "id": "exactly_6_chars",
+      "input": "가나다라마바",
+      "expected": {
+        "normalized": "가나다라마바",
+        "chars": 6,
+        "valid": true
+      }
+    },
+    {
+      "id": "five_chars_rejected",
+      "input": "가나다라마",
+      "expected": {
+        "normalized": "가나다라마",
+        "chars": 5,
+        "valid": false
+      }
+    },
+    {
+      "id": "exactly_200_chars",
+      "input": "가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가",
+      "expected": {
+        "normalized": "가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가",
+        "chars": 200,
+        "valid": true
+      }
+    },
+    {
+      "id": "201_chars_rejected",
+      "input": "가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가",
+      "expected": {
+        "normalized": "가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가",
+        "chars": 201,
+        "valid": false
+      }
+    },
+    {
+      "id": "whitespace_only_rejected",
+      "input": " \t\n ",
+      "expected": {
+        "normalized": "",
+        "chars": 0,
+        "valid": false
+      }
+    }
+  ]
+}
