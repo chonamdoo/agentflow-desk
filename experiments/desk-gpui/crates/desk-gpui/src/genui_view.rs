@@ -31,7 +31,7 @@ use crate::evidence_decision_card::{
     genui_form_has_evidence, recommendation_evidence_chips, render_evidence_header,
     render_genui_evidence_header, render_option_claims_section, render_option_decision_badges,
     render_recommendation_badge, render_recommendation_chip_views, render_room_evidence_header,
-    render_triangulation_action_row, render_unverified_section,
+    render_triangulation_action_row, render_unverified_section, render_unverified_section_probed,
     render_unverified_section_with_heading, sanitize_single_line_text, valid_recommended_option_id,
     valid_split_option_ids,
 };
@@ -2695,12 +2695,19 @@ impl CoreChoiceWalk<'_> {
                     .node("unv_head")
                     .map(|head| self.spec.surface.text(head, &self.data_model))
                     .unwrap_or_default();
-                match render_unverified_section_with_heading(
+                let heading_probe = self.ctx.layout_probe.clone().map(|probe| {
+                    (
+                        probe,
+                        format!("genui-unverified-heading:{}", self.spec.block_id),
+                    )
+                });
+                match render_unverified_section_probed(
                     self.evidence.evidence,
                     &self.option_labels,
                     palette,
                     &heading,
                     self.spec.grounding_skipped,
+                    heading_probe,
                 ) {
                     Some(section) if self.has_evidence || self.spec.grounding_skipped > 0 => {
                         container.child(section)

@@ -1335,6 +1335,19 @@ fn main() {
                 a2ui_probe.lock().expect("lp").clear();
                 a2ui_click_probe.lock().expect("cp").clear();
                 pump_draw(any_win, cx).await;
+                let unverified_key = format!("genui-unverified-heading:{block_id}");
+                let heading_bounds = a2ui_probe
+                    .lock()
+                    .expect("lp")
+                    .get(&unverified_key)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        panic!("[미확인] heading must be laid out: {unverified_key}")
+                    });
+                assert!(
+                    heading_bounds.size.width > px(0.0) && heading_bounds.size.height > px(0.0),
+                    "[미확인] heading must have a rendered size: {heading_bounds:?}"
+                );
                 let pick_key = format!("genui-choice-pick:{block_id}:{pick_id}");
                 let confirm_key = format!("genui-choice-confirm:{block_id}");
                 assert!(

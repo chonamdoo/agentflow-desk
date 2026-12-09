@@ -1537,3 +1537,53 @@ fn core_block_with_odd_root_scalars_still_builds_a_card_with_its_stored_decision
     assert_eq!(block.options().len(), 2);
     assert_eq!(block.decision_evidence().unverified.len(), 1);
 }
+
+#[test]
+fn core_block_ignores_model_root_a2ui_keys_and_nested_kind() {
+    let entry: desk_protocol::InlineGenUiBlock = serde_json::from_value(json!({
+        "blockId": "x",
+        "fenceIndex": 0,
+        "block": {
+            "kind": "choice_list",
+            "a2ui": null,
+            "components": 7,
+            "messages": "x",
+            "content": {
+                "kind": "form",
+                "options": [{"id": "a", "title": "A"}]
+            }
+        }
+    }))
+    .expect("entry");
+    let block = entry.to_genui_block("item:a2ui:0").expect("block");
+    assert_eq!(block.kind, desk_protocol::GenUiKind::ChoiceList);
+    assert_eq!(block.options().len(), 1);
+    let content = block
+        .content
+        .as_ref()
+        .and_then(|c| c.as_object())
+        .expect("content");
+    for key in ["a2ui", "components", "messages"] {
+        assert!(!content.contains_key(key), "{key}");
+    }
+}
+
+#[test]
+fn options_without_id_are_skipped() {
+    let block: desk_protocol::GenUiBlock = serde_json::from_value(json!({
+        "blockId": "b",
+        "botId": "",
+        "status": "open",
+        "content": {
+            "kind": "choice_list",
+            "options": [
+                {"title": "id 없음"},
+                {"id": "  ", "title": "공백 id"},
+                {"id": "ok", "title": "정상"}
+            ]
+        }
+    }))
+    .expect("block");
+    let ids: Vec<String> = block.options().into_iter().map(|o| o.id).collect();
+    assert_eq!(ids, vec!["ok".to_string()]);
+}

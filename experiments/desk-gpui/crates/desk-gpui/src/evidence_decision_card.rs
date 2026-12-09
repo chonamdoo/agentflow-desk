@@ -1119,6 +1119,17 @@ pub fn render_unverified_section_with_heading(
     heading: &str,
     grounding_skipped: u32,
 ) -> Option<Div> {
+    render_unverified_section_probed(evidence, labels, p, heading, grounding_skipped, None)
+}
+
+pub fn render_unverified_section_probed(
+    evidence: &CardEvidence,
+    labels: &HashMap<String, String>,
+    p: &ThemePalette,
+    heading: &str,
+    grounding_skipped: u32,
+    heading_probe: Option<(crate::genui_view::GenUiLayoutProbe, String)>,
+) -> Option<Div> {
     let heading = heading.trim();
     let skipped = format_grounding_skipped(grounding_skipped);
     let rows: Vec<_> = evidence
@@ -1134,6 +1145,15 @@ pub fn render_unverified_section_with_heading(
     let mut head = wrap_row(space::S1_5U).w_full().items_center();
     if shows_heading {
         head = head.child(dashed_unfilled_pill(p, "?", heading.to_string()));
+        if let Some((probe, key)) = heading_probe {
+            head = head.on_children_prepainted(move |children, _, _| {
+                if let Some(bounds) = children.first().copied()
+                    && let Ok(mut map) = probe.lock()
+                {
+                    map.insert(key.clone(), bounds);
+                }
+            });
+        }
     }
     if let Some(note) = skipped {
         head = head.child(tbox(note, Tone::Xs2, p.fg3));

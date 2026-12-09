@@ -53,7 +53,14 @@ impl InlineGenUiBlock {
     pub fn to_genui_block(&self, block_id: &str) -> Option<GenUiBlock> {
         let mut content = self.block.as_object()?.clone();
         if let Some(Value::Object(inner)) = content.remove("content") {
+            let canonical_kind = content.get("kind").cloned();
             content.extend(inner);
+            if let Some(kind) = canonical_kind {
+                content.insert("kind".into(), kind);
+            }
+        }
+        for key in ["a2ui", "components", "messages"] {
+            content.remove(key);
         }
         let mut wire = Map::new();
         wire.insert("blockId".into(), Value::String(block_id.to_string()));
