@@ -42,6 +42,8 @@ public struct ProjectSessionView: View {
         self.hostMode = hostMode
     }
 
+    @State private var submittedChoiceBlockIds: Set<String> = []
+
     private var canCompose: Bool {
         sessionScope != .readonly
             && !estopActive
@@ -101,8 +103,13 @@ public struct ProjectSessionView: View {
                     )
                 }
 
-                ForEach(state.messages) { message in
-                    messageCard(message, palette: palette)
+                ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
+                    let isLatest = !state.messages[(offset + 1)...].contains { $0.role == .user }
+                    messageCard(
+                        message,
+                        palette: palette,
+                        canChoose: isLatest && canCompose && !state.isSending && !state.isTurnInFlight && !state.isAwaitingReply
+                    )
                 }
 
                 let isTurnInFlight = state.isTurnInFlight
@@ -243,7 +250,7 @@ public struct ProjectSessionView: View {
     }
 
     @ViewBuilder
-    private func messageCard(_ message: ProjectSessionMessage, palette: AgentFlowPalette) -> some View {
+    private func messageCard(_ message: ProjectSessionMessage, palette: AgentFlowPalette, canChoose: Bool) -> some View {
         if message.role == .user {
             HStack {
                 Spacer(minLength: 32)
@@ -265,6 +272,8 @@ public struct ProjectSessionView: View {
         } else if message.isError {
             RefusalNoticeBanner(title: "실행 오류", detail: message.content)
         } else {
+            let coreBlocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
+            let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(coreBlocks.map(\.fenceIndex)))
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("어시스턴트")
@@ -275,21 +284,45 @@ public struct ProjectSessionView: View {
                         CopyTextButton(text: message.content)
                     }
                 }
-                MarkdownText(
-                    message.content,
-                    font: AgentFlowFont.ui,
-                    color: palette.fg,
-                    lineSpacing: 4
-                )
-                .textSelection(.enabled)
+                ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                    switch segment {
+                    case .text(let text):
+                        MarkdownText(
+                            text,
+                            font: AgentFlowFont.ui,
+                            color: palette.fg,
+                            lineSpacing: 4
+                        )
+                        .textSelection(.enabled)
+                    case .fence(let fenceIndex):
+                        if let core = coreBlocks.first(where: { $0.fenceIndex == fenceIndex }) {
+                            coreBlockView(core.block, canChoose: canChoose)
+                        }
+                    }
+                }
             }
             .padding(AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, alignment: .leading)
             .agentFlowCard()
-            ForEach(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")) { block in
-                GenUiFrameView(block: block, isSubmitted: true)
-            }
         }
+    }
+
+    @ViewBuilder
+    private func coreBlockView(_ block: GenUiBlock, canChoose: Bool) -> some View {
+        let isChoice = block.rawKind == GenUiAllowedKind.choiceList.rawValue
+        let isSubmitted = submittedChoiceBlockIds.contains(block.id) || !isChoice
+        GenUiFrameView(
+            block: block,
+            isSubmitted: isSubmitted,
+            onSelectChoice: isChoice && canChoose ? { optionId in
+                guard let option = block.options.first(where: { $0.id == optionId }) else { return }
+                let label = option.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !label.isEmpty else { return }
+                submittedChoiceBlockIds.insert(block.id)
+                store.send(.updateComposer(label))
+                store.send(.sendMessage)
+            } : nil
+        )
     }
 
     @ViewBuilder

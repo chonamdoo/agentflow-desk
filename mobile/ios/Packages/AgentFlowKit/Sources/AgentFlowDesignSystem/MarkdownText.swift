@@ -21,8 +21,54 @@ public enum MarkdownBlock: Sendable, Equatable {
     case code(String)
 }
 
+public enum InlineFenceSegment: Equatable, Sendable {
+    case text(String)
+    case fence(Int)
+}
+
 public enum MarkdownBlockParser {
     public static let bulletMarker = "•"
+
+    public static let a2uiFenceLanguage = "a2ui"
+
+    public static func splitting(_ text: String, replacingA2UiFences replaced: Set<Int>) -> [InlineFenceSegment] {
+        let lines = normalizedLines(text)
+        var segments: [InlineFenceSegment] = []
+        var pending: [String] = []
+        var fenceOrder = 0
+        var index = 0
+        func flush() {
+            let joined = pending.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty { segments.append(.text(joined)) }
+            pending = []
+        }
+        while index < lines.count {
+            let trimmed = lines[index].trimmingCharacters(in: .whitespaces)
+            guard isFence(trimmed) else {
+                pending.append(lines[index])
+                index += 1
+                continue
+            }
+            guard let close = ((index + 1)..<lines.count).first(where: { isFence(lines[$0].trimmingCharacters(in: .whitespaces)) }) else {
+                pending.append(contentsOf: lines[index...])
+                break
+            }
+            let language = trimmed.dropFirst(3).trimmingCharacters(in: .whitespaces).lowercased()
+            if language == a2uiFenceLanguage {
+                defer { fenceOrder += 1 }
+                if replaced.contains(fenceOrder) {
+                    flush()
+                    segments.append(.fence(fenceOrder))
+                    index = close + 1
+                    continue
+                }
+            }
+            pending.append(contentsOf: lines[index...close])
+            index = close + 1
+        }
+        flush()
+        return segments
+    }
 
     public static func parse(_ text: String) -> [MarkdownBlock] {
         let lines = normalizedLines(text)

@@ -12,6 +12,7 @@ public struct GenUiFrameView: View {
     private let isSubmitted: Bool
     private let isSending: Bool
     private let onSubmitForReview: ([String: String]) -> Void
+    private let onSelectChoice: ((String) -> Void)?
 
     @State private var fieldValues: [String: String]
     @State private var selectedOptionIds: Set<String>
@@ -22,8 +23,10 @@ public struct GenUiFrameView: View {
         block: GenUiBlock,
         isSubmitted: Bool = false,
         isSending: Bool = false,
-        onSubmitForReview: @escaping ([String: String]) -> Void = { _ in }
+        onSubmitForReview: @escaping ([String: String]) -> Void = { _ in },
+        onSelectChoice: ((String) -> Void)? = nil
     ) {
+        self.onSelectChoice = onSelectChoice
         self.block = block
         self.isSubmitted = isSubmitted
         self.isSending = isSending
@@ -313,6 +316,16 @@ public struct GenUiFrameView: View {
                         items: decisionPresentation.unverifiedItems,
                         overflowText: decisionPresentation.unverifiedOverflowText
                     )
+                }
+                if let onSelectChoice {
+                    ResultButton(title: block.submitLabel ?? "선택", phase: isSubmitted ? .accepted : (isSending ? .working("보내는 중") : .idle)) {
+                        if let chosen = block.options.first(where: { selectedOptionIds.contains($0.id) }) {
+                            onSelectChoice(chosen.id)
+                        }
+                    }
+                    .allowsHitTesting(!(isSubmitted || isSending || selectedOptionIds.isEmpty))
+                    .opacity(selectedOptionIds.isEmpty && !isSubmitted ? 0.5 : 1)
+                    .accessibilityIdentifier("choice-submit")
                 }
             }
 
