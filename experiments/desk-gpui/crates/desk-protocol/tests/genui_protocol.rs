@@ -1649,3 +1649,64 @@ fn room_card_evidence_carries_grounding_skipped() {
     .expect("card");
     assert_eq!(card.parsed_evidence().grounding_skipped, 3);
 }
+
+#[test]
+fn nested_content_wins_for_container_keys_and_root_wins_for_head_keys() {
+    let entry: desk_protocol::InlineGenUiBlock = serde_json::from_value(json!({
+        "blockId": "x",
+        "fenceIndex": 0,
+        "block": {
+            "kind": "choice_list",
+            "title": "루트 제목",
+            "options": [{"id": "root", "title": "루트 옵션"}],
+            "content": {
+                "title": "중첩 제목",
+                "options": [{"id": "nested", "title": "중첩 옵션"}]
+            }
+        }
+    }))
+    .expect("entry");
+    let block = entry.to_genui_block("item:a2ui:0").expect("block");
+    assert_eq!(block.title, "루트 제목");
+    let options = block.options();
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0].id, "nested");
+    assert_eq!(options[0].title, "중첩 옵션");
+}
+
+#[test]
+fn id_only_option_title_uses_cleaned_id() {
+    let block: desk_protocol::GenUiBlock = serde_json::from_value(json!({
+        "blockId": "b",
+        "botId": "",
+        "status": "open",
+        "content": {"kind": "choice_list", "options": [{"id": "\u{202e}ab\u{7}"}]}
+    }))
+    .expect("block");
+    assert_eq!(block.options()[0].title, "ab");
+}
+
+fn room_card_with_evidence(evidence: serde_json::Value) -> desk_protocol::RoomOwnerCard {
+    serde_json::from_value(json!({
+        "cardId": "c",
+        "kind": "action_proposal",
+        "roomId": "r",
+        "reason": "x",
+        "status": "pending",
+        "optionsJson": r#"[{"optionId":"o","actionKind":"dismiss","label":"닫기"}]"#,
+        "evidenceJson": evidence
+    }))
+    .expect("card")
+}
+
+#[test]
+fn room_card_grounding_skipped_only_is_present_and_zero_is_missing_evidence() {
+    assert_eq!(
+        room_card_with_evidence(json!({"groundingSkipped": 3})).evidence_state(),
+        desk_protocol::RoomCardEvidenceState::Present
+    );
+    assert_eq!(
+        room_card_with_evidence(json!({"groundingSkipped": 0})).evidence_state(),
+        desk_protocol::RoomCardEvidenceState::MissingEvidence
+    );
+}

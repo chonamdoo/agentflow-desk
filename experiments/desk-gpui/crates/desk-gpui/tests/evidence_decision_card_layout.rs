@@ -183,7 +183,14 @@ fn layout_checks(win: &mut Window, cx: &mut App) -> Vec<String> {
         if hdr(S::Legacy, &ee).is_some() {
             chk.out.push(format!("{theme:?}: Legacy must return None"));
         }
-        let u_cjk = render_unverified_section(&ev, &spaceless_labels, p).expect("u_cjk");
+        let u_cjk = render_unverified_section_with_heading(
+            &ev,
+            &spaceless_labels,
+            p,
+            UNVERIFIED_HEADING_KO,
+            0,
+        )
+        .expect("u_cjk");
         chk.run_k(&format!("{theme:?}@360/unv-spaceless-cjk"), 360.0, u_cjk, 5);
         let chip = format_unverified_row(&ev.unverified[0], &spaceless_labels)
             .and_then(|r| r.source_chip)
@@ -276,7 +283,9 @@ fn layout_checks(win: &mut Window, cx: &mut App) -> Vec<String> {
             chk.run(&format!("{tag}/ghdr"), w, g);
             let c = render_option_claims_section(&claims, p).expect("c");
             chk.run_k(&format!("{tag}/claims"), w, c, 3);
-            let u = render_unverified_section(&ev, &labels, p).expect("u");
+            let u =
+                render_unverified_section_with_heading(&ev, &labels, p, UNVERIFIED_HEADING_KO, 0)
+                    .expect("u");
             chk.run_k(&format!("{tag}/unv"), w, u, 5);
         }
     }

@@ -9618,6 +9618,28 @@ mod tests {
     }
 
     #[test]
+    fn choice_submit_label_matches_displayed_option_when_root_and_content_both_carry_options() {
+        let entry: desk_protocol::InlineGenUiBlock = serde_json::from_value(serde_json::json!({
+            "blockId": "b",
+            "fenceIndex": 0,
+            "block": {
+                "kind": "choice_list",
+                "options": [{"id": "r", "title": "루트"}],
+                "content": {"options": [{"id": "n", "title": "중첩"}]}
+            }
+        }))
+        .expect("entry");
+        let block = entry.to_genui_block("b").expect("block");
+        let options = block.options();
+        assert_eq!(options.len(), 1);
+        assert_eq!(
+            choice_submit_label(&options, &options[0].id),
+            options[0].title
+        );
+        assert_eq!(options[0].title, "중첩");
+    }
+
+    #[test]
     fn message_blocks_agree_with_shared_fence_fixture() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../../design/fixtures/decision-cards/core-a2ui/02-fence-extraction.json");

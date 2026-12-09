@@ -79,7 +79,7 @@ pub type GenUiTriangulateHandler = Arc<dyn Fn(String) + Send + Sync>;
 
 pub type GenUiFormFieldChangeHandler = Arc<dyn Fn(String, String, String) + Send + Sync>;
 
-pub type GenUiLayoutProbe = Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>;
+pub use crate::evidence_decision_card::GenUiLayoutProbe;
 
 pub type GenUiClickAction = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
 
