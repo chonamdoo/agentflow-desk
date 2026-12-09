@@ -147,6 +147,7 @@ use tokio::time::timeout;
 use crate::genui_view::{
     CoreInlineBlock, GenUiCallbacks, GenUiClickProbe, GenUiLayoutProbe, GenUiRenderContext,
     clear_form_draft_values, get_form_draft_values, parse_inline_a2ui_block, render_genui_block,
+    resolve_inline_a2ui_block,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::thread_pane::{
@@ -1324,6 +1325,18 @@ fn main() {
                     rows.iter()
                         .any(|t| t.contains("고스트 근거 주장") && t.ends_with("(파일 없음)")),
                     "unverified row must render the missing file claim: {rows:?}"
+                );
+                let core_blocks = vec![CoreInlineBlock::resolve(&asst_id, stored)];
+                let resolved =
+                    resolve_inline_a2ui_block(&block_id, "", &core_blocks, stored.fence_index)
+                        .expect("host-stored decision block resolves from core");
+                assert!(
+                    resolved.host_verified,
+                    "host-stored decision block must render as host verified"
+                );
+                assert_eq!(
+                    evidence_decision_card::evidence_provenance_notice_ko(resolved.host_verified),
+                    "에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인"
                 );
 
                 let _ = thread_pane.update(cx, |pane, cx| {

@@ -12,10 +12,11 @@ use gpui::{
 };
 
 use crate::evidence_decision_card::{
-    EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, ROOM_MISSING_EVIDENCE_NOTICE_KO,
-    SECTION_CONS_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, TRIANGULATION_CHECK_FAILED_CHIP_KO,
-    TRIANGULATION_DIFF_CHIP_KO, TRIANGULATION_SOURCE_PARAPHRASE_KO,
-    TRIANGULATION_SOURCE_PROPOSER_KO, TRIANGULATION_SPLIT_BADGE_KO, UNVERIFIED_HEADING_KO,
+    EVIDENCE_PROVENANCE_NOTICE_HOST_KO, EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO,
+    ROOM_MISSING_EVIDENCE_NOTICE_KO, SECTION_CONS_KO, SECTION_IMPACT_KO, SECTION_PROS_KO,
+    TRIANGULATION_CHECK_FAILED_CHIP_KO, TRIANGULATION_DIFF_CHIP_KO,
+    TRIANGULATION_SOURCE_PARAPHRASE_KO, TRIANGULATION_SOURCE_PROPOSER_KO,
+    TRIANGULATION_SPLIT_BADGE_KO, UNVERIFIED_HEADING_KO,
 };
 use crate::gallery::registry::{
     FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
@@ -56,26 +57,26 @@ macro_rules! entries {
 pub const ROOM_ENTRIES: &[GalleryEntry] = entries!(DecisionCardRoom;
     "legacy-empty", Empty, |fx| room_v(fx, "g-r-leg", card("c-leg", "다음 작업을 골라 주세요.", r#"[{"optionId":"opt-1","actionKind":"save_research_artifact","label":"문서 저장"},{"optionId":"opt-2","actionKind":"start_coding_new_branch","label":"코딩 시작"}]"#, None), false), || sv(&["다음 작업을 골라 주세요.", "시장조사 문서 저장"]);
     "missing-evidence", Empty, |fx| room_v(fx, "g-r-mis", card("c-mis", "근거 없이 올라온 신규 제안 카드입니다.", r#"[{"optionId":"opt-1","actionKind":"save_research_artifact","label":"문서 저장"}]"#, Some("{}")), false), || sv(&["근거 없이 올라온 신규 제안 카드입니다.", ROOM_MISSING_EVIDENCE_NOTICE_KO]);
-    "typical", Typical, |fx| room_v(fx, "g-r-typ", card("c-typ", "조사 결과를 바탕으로 다음 단계를 선택해 주세요.", TYPICAL_OPTS, Some(TYPICAL_EV)), false), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, SECTION_CONS_KO, UNVERIFIED_HEADING_KO, "파일", "명령", "실측", "링크"]);
-    "dense", Dense, room_dense, || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, UNVERIFIED_HEADING_KO, "외 5건"]);
-    "long-text", LongText, room_long, || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, "파일", "명령", "링크", UNVERIFIED_HEADING_KO]);
-    "blocked", Blocked, |fx| room_v(fx, "g-r-blk", card("c-blk", "유효한 근거가 없어 모든 주장이 [미확인]으로 분리된 카드입니다.", BLOCKED_OPTS, Some(BLOCKED_EV)), false), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, UNVERIFIED_HEADING_KO, "경로 형식이 잘못된 주장 (근거 형식 오류)", "존재하지 않는 옵션 추천 사유 (추천 대상 옵션 없음)"]);
-    "busy", Busy, |fx| room_v(fx, "g-r-busy", card("c-busy", "조사 결과를 바탕으로 다음 단계를 선택해 주세요.", TYPICAL_OPTS, Some(TYPICAL_EV)), true), || sv(&["실행 요청 중…", EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, UNVERIFIED_HEADING_KO]);
-    "tri-agree-cross", Typical, |fx| room_v(fx, "g-r-tri-ag", card("c-tri-ag", "다른 프로바이더 교차 확인에서 합의된 제안 카드입니다.", TYPICAL_OPTS, Some(TRI_AGREE_EV)), false), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, "합의", "다른 프로바이더 교차 확인", TRIANGULATION_SOURCE_PROPOSER_KO, "codex 확인", "파일 확인 2건"]);
-    "tri-split-same", Dense, |fx| room_v(fx, "g-r-tri-sp", card("c-tri-sp", "같은 프로바이더 재질의에서 의견이 갈린 제안 카드입니다.", TYPICAL_OPTS, Some(TRI_SPLIT_EV)), false), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, "갈림", "같은 프로바이더 확인", TRIANGULATION_SPLIT_BADGE_KO, TRIANGULATION_SOURCE_PROPOSER_KO, TRIANGULATION_SOURCE_PARAPHRASE_KO, TRIANGULATION_DIFF_CHIP_KO, "파일 확인 1건 · 파일 불일치 1건", TRIANGULATION_CHECK_FAILED_CHIP_KO]);
-    "tri-abstain", Blocked, |fx| room_tri_v(fx, "g-r-tri-ab", card("c-tri-ab", "교차 확인이 실패해 수동 재시도 버튼이 열린 카드입니다.", TYPICAL_OPTS, Some(TRI_ABSTAIN_EV))), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, "교차 확인 실패", "같은 프로바이더 확인", TRIANGULATION_SOURCE_PROPOSER_KO, TRIANGULATION_BUTTON_LABEL]);
-    "tri-off-hidden", Empty, |fx| room_v(fx, "g-r-tri-off", card("c-tri-off", "삼각검증이 꺼져 있어 결과 섹션이 숨겨진 카드입니다.", TYPICAL_OPTS, Some(TRI_OFF_EV)), false), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO]);
-    "tri-long-cjk", LongText, room_tri_long, || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, "갈림", "다른 프로바이더 교차 확인", TRIANGULATION_SPLIT_BADGE_KO, TRIANGULATION_DIFF_CHIP_KO, TRIANGULATION_CHECK_FAILED_CHIP_KO]);
+    "typical", Typical, |fx| room_v(fx, "g-r-typ", card("c-typ", "조사 결과를 바탕으로 다음 단계를 선택해 주세요.", TYPICAL_OPTS, Some(TYPICAL_EV)), false), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, SECTION_CONS_KO, UNVERIFIED_HEADING_KO, "파일", "명령", "실측", "링크"]);
+    "dense", Dense, room_dense, || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, UNVERIFIED_HEADING_KO, "외 5건"]);
+    "long-text", LongText, room_long, || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, "파일", "명령", "링크", UNVERIFIED_HEADING_KO]);
+    "blocked", Blocked, |fx| room_v(fx, "g-r-blk", card("c-blk", "유효한 근거가 없어 모든 주장이 [미확인]으로 분리된 카드입니다.", BLOCKED_OPTS, Some(BLOCKED_EV)), false), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, UNVERIFIED_HEADING_KO, "경로 형식이 잘못된 주장 (근거 형식 오류)", "존재하지 않는 옵션 추천 사유 (추천 대상 옵션 없음)"]);
+    "busy", Busy, |fx| room_v(fx, "g-r-busy", card("c-busy", "조사 결과를 바탕으로 다음 단계를 선택해 주세요.", TYPICAL_OPTS, Some(TYPICAL_EV)), true), || sv(&["실행 요청 중…", EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, UNVERIFIED_HEADING_KO]);
+    "tri-agree-cross", Typical, |fx| room_v(fx, "g-r-tri-ag", card("c-tri-ag", "다른 프로바이더 교차 확인에서 합의된 제안 카드입니다.", TYPICAL_OPTS, Some(TRI_AGREE_EV)), false), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, "합의", "다른 프로바이더 교차 확인", TRIANGULATION_SOURCE_PROPOSER_KO, "codex 확인", "파일 확인 2건"]);
+    "tri-split-same", Dense, |fx| room_v(fx, "g-r-tri-sp", card("c-tri-sp", "같은 프로바이더 재질의에서 의견이 갈린 제안 카드입니다.", TYPICAL_OPTS, Some(TRI_SPLIT_EV)), false), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, "갈림", "같은 프로바이더 확인", TRIANGULATION_SPLIT_BADGE_KO, TRIANGULATION_SOURCE_PROPOSER_KO, TRIANGULATION_SOURCE_PARAPHRASE_KO, TRIANGULATION_DIFF_CHIP_KO, "파일 확인 1건 · 파일 불일치 1건", TRIANGULATION_CHECK_FAILED_CHIP_KO]);
+    "tri-abstain", Blocked, |fx| room_tri_v(fx, "g-r-tri-ab", card("c-tri-ab", "교차 확인이 실패해 수동 재시도 버튼이 열린 카드입니다.", TYPICAL_OPTS, Some(TRI_ABSTAIN_EV))), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, "교차 확인 실패", "같은 프로바이더 확인", TRIANGULATION_SOURCE_PROPOSER_KO, TRIANGULATION_BUTTON_LABEL]);
+    "tri-off-hidden", Empty, |fx| room_v(fx, "g-r-tri-off", card("c-tri-off", "삼각검증이 꺼져 있어 결과 섹션이 숨겨진 카드입니다.", TYPICAL_OPTS, Some(TRI_OFF_EV)), false), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO]);
+    "tri-long-cjk", LongText, room_tri_long, || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, "갈림", "다른 프로바이더 교차 확인", TRIANGULATION_SPLIT_BADGE_KO, TRIANGULATION_DIFF_CHIP_KO, TRIANGULATION_CHECK_FAILED_CHIP_KO]);
 );
 
 pub const CHOICE_ENTRIES: &[GalleryEntry] = entries!(DecisionCardChoice;
-    "legacy-empty", Empty, |fx| genui_v(fx, "g-c-leg", serde_json::from_str(CHOICE_LEGACY).expect("cl")), || sv(&["배포 시점 선택", "지금 배포"]);
-    "typical", Typical, |fx| genui_v(fx, "g-c-typ", serde_json::from_str(CHOICE_TYPICAL).expect("ct")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, SECTION_CONS_KO, UNVERIFIED_HEADING_KO]);
-    "form-evidence", Dense, |fx| genui_v(fx, "g-f-ev", serde_json::from_str(FORM_EVIDENCE).expect("fe")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, UNVERIFIED_HEADING_KO]);
-    "long-text", LongText, choice_long, || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, "파일", "명령", "링크", UNVERIFIED_HEADING_KO]);
-    "blocked", Blocked, |fx| genui_v(fx, "g-c-blk", parse_inline_a2ui_block("blk-cb", CHOICE_BLOCKED).expect("cb")), || vec![EVIDENCE_PROVENANCE_NOTICE_KO.into(), UNVERIFIED_HEADING_KO.into(), format!("{EVIDENCE_REJECTED_TEXT} (근거 구조 오류로 전체 제외)")];
-    "tri-split-choice", Typical, |fx| genui_v(fx, "g-c-tri-sp", serde_json::from_str(CHOICE_TRI_SPLIT).expect("cts")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, "갈림", "다른 프로바이더 교차 확인", TRIANGULATION_SPLIT_BADGE_KO, TRIANGULATION_SOURCE_PROPOSER_KO, "claude 확인", TRIANGULATION_DIFF_CHIP_KO]);
-    "tri-manual-btn", Busy, |fx| genui_tri_v(fx, "g-c-tri-btn", serde_json::from_str(CHOICE_TYPICAL).expect("ctb")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_KO, RECOMMENDATION_BADGE_KO, TRIANGULATION_BUTTON_LABEL]);
+    "legacy-empty", Empty, |fx| genui_v(fx, true, "g-c-leg", serde_json::from_str(CHOICE_LEGACY).expect("cl")), || sv(&["배포 시점 선택", "지금 배포"]);
+    "typical", Typical, |fx| genui_v(fx, true, "g-c-typ", serde_json::from_str(CHOICE_TYPICAL).expect("ct")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, SECTION_CONS_KO, UNVERIFIED_HEADING_KO]);
+    "form-evidence", Dense, |fx| genui_v(fx, true, "g-f-ev", serde_json::from_str(FORM_EVIDENCE).expect("fe")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, UNVERIFIED_HEADING_KO]);
+    "long-text", LongText, choice_long, || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, "파일", "명령", "링크", UNVERIFIED_HEADING_KO]);
+    "blocked", Blocked, |fx| genui_v(fx, false, "g-c-blk", parse_inline_a2ui_block("blk-cb", CHOICE_BLOCKED).expect("cb")), || vec![EVIDENCE_PROVENANCE_NOTICE_KO.into(), UNVERIFIED_HEADING_KO.into(), format!("{EVIDENCE_REJECTED_TEXT} (근거 구조 오류로 전체 제외)")];
+    "tri-split-choice", Typical, |fx| genui_v(fx, true, "g-c-tri-sp", serde_json::from_str(CHOICE_TRI_SPLIT).expect("cts")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, "갈림", "다른 프로바이더 교차 확인", TRIANGULATION_SPLIT_BADGE_KO, TRIANGULATION_SOURCE_PROPOSER_KO, "claude 확인", TRIANGULATION_DIFF_CHIP_KO]);
+    "tri-manual-btn", Busy, |fx| genui_tri_v(fx, "g-c-tri-btn", serde_json::from_str(CHOICE_TYPICAL).expect("ctb")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, TRIANGULATION_BUTTON_LABEL]);
 );
 
 fn sv(items: &[&str]) -> Vec<String> {
@@ -122,11 +123,17 @@ fn room_v(fx: &mut FixtureCx, id: &'static str, c: RoomOwnerCard, in_flight: boo
     })
 }
 
-fn genui_v(fx: &mut FixtureCx, id: &'static str, block: GenUiBlock) -> GalleryView {
+fn genui_v(
+    fx: &mut FixtureCx,
+    host_verified: bool,
+    id: &'static str,
+    block: GenUiBlock,
+) -> GalleryView {
     let palette = ThemePalette::for_mode(fx.theme);
     Box::new(move || {
         let cb = GenUiCallbacks::default();
-        let ctx = GenUiRenderContext::new("설계 봇", palette, &cb);
+        let mut ctx = GenUiRenderContext::new("설계 봇", palette, &cb);
+        ctx.host_verified = host_verified;
         wrap(id, render_genui_block(&block, &ctx))
     })
 }
@@ -156,6 +163,7 @@ fn genui_tri_v(fx: &mut FixtureCx, id: &'static str, block: GenUiBlock) -> Galle
     Box::new(move || {
         let cb = GenUiCallbacks::default();
         let mut ctx = GenUiRenderContext::new("설계 봇", palette, &cb);
+        ctx.host_verified = true;
         ctx.on_triangulate = Some(Arc::new(|_: String| {}));
         wrap(id, render_genui_block(&block, &ctx))
     })
@@ -289,5 +297,10 @@ fn choice_long(fx: &mut FixtureCx) -> GalleryView {
     let raw = format!(
         r#"{{"blockId":"blk-clong","kind":"choice_list","title":{jt},"content":{{"options":[{{"id":"opt-long","title":{jo},"subtitle":{js},{cf}}}],"recommendation":{{"optionId":"opt-long","reason":{rr},"evidence":[{{"kind":"file_line","path":{jp},"line":42}}]}},"unverified":[{{"text":{uc},"optionId":"opt-long","field":"pros","origin":"agent"}}]}}}}"#
     );
-    genui_v(fx, "g-c-long", serde_json::from_str(&raw).expect("clong"))
+    genui_v(
+        fx,
+        true,
+        "g-c-long",
+        serde_json::from_str(&raw).expect("clong"),
+    )
 }

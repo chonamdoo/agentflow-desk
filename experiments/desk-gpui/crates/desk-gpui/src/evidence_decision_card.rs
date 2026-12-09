@@ -24,6 +24,9 @@ use crate::theme::{
 pub type GenUiLayoutProbe = Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>;
 
 pub const EVIDENCE_PROVENANCE_NOTICE_KO: &str = "에이전트 제시 근거 · 호스트는 형식만 확인";
+pub const EVIDENCE_PROVENANCE_NOTICE_HOST_KO: &str =
+    "에이전트 제시 근거 · 호스트는 형식과 원본 존재만 확인";
+const MAX_CONVERSATION_QUOTE_CHIP_CHARS: usize = 80;
 pub const ROOM_MISSING_EVIDENCE_NOTICE_KO: &str = "근거 미제시";
 pub const SECTION_IMPACT_KO: &str = "영향 범위";
 pub const SECTION_PROS_KO: &str = "장점";
@@ -268,6 +271,14 @@ fn label_for(labels: &HashMap<String, String>, id: String) -> String {
     opt_clean(labels.get(&id)).unwrap_or(id)
 }
 
+pub fn evidence_provenance_notice_ko(host_verified: bool) -> &'static str {
+    if host_verified {
+        EVIDENCE_PROVENANCE_NOTICE_HOST_KO
+    } else {
+        EVIDENCE_PROVENANCE_NOTICE_KO
+    }
+}
+
 pub fn is_safe_evidence_link_url(raw: &str) -> bool {
     validate_readonly_web_url(raw).is_ok()
 }
@@ -310,6 +321,15 @@ pub fn format_evidence_item(item: &EvidenceItem) -> Option<EvidenceChipView> {
             );
             c.kind_label = "실측".into();
             c.primary_line = format!("{m} = {v}");
+        }
+        "conversation_ref" => {
+            let quote = item
+                .quote
+                .as_deref()
+                .map(sanitize_single_line_text)
+                .filter(|q| !q.is_empty())?;
+            c.kind_label = "대화".into();
+            c.primary_line = format!("“{}”", trunc(&quote, MAX_CONVERSATION_QUOTE_CHIP_CHARS));
         }
         "link" => {
             let u = item
@@ -403,6 +423,7 @@ pub fn format_unverified_row(
         Some("evidence_rejected") => format!("{base} (근거 구조 오류로 전체 제외)"),
         Some("file_not_found") => format!("{base} (파일 없음)"),
         Some("line_out_of_range") => format!("{base} (줄 범위 밖)"),
+        Some("quote_not_found") => format!("{base} (대화에 없음)"),
         _ => base,
     };
     Some(UnverifiedRowView { source_chip, text })
@@ -1014,32 +1035,40 @@ pub fn render_room_evidence_header(
         RoomCardEvidenceState::MissingEvidence => Some(well_sm(p).child(clamp1(
             tbox(ROOM_MISSING_EVIDENCE_NOTICE_KO.into(), Tone::Xs2, p.fg3).w_full(),
         ))),
-        RoomCardEvidenceState::Present => render_genui_evidence_header(evidence, true, labels, p),
+        RoomCardEvidenceState::Present => {
+            render_genui_evidence_header(evidence, true, true, labels, p)
+        }
     }
 }
 
 pub fn render_genui_evidence_header(
     evidence: &CardEvidence,
     has_evidence: bool,
+    host_verified: bool,
     labels: &HashMap<String, String>,
     p: &ThemePalette,
 ) -> Option<Div> {
-    render_evidence_header(evidence, has_evidence, true, labels, p)
+    render_evidence_header(evidence, has_evidence, true, host_verified, labels, p)
 }
 
 pub fn render_evidence_header(
     evidence: &CardEvidence,
     has_evidence: bool,
     include_recommendation: bool,
+    host_verified: bool,
     labels: &HashMap<String, String>,
     p: &ThemePalette,
 ) -> Option<Div> {
     if !has_evidence {
         return None;
     }
-    let notice = tbox(EVIDENCE_PROVENANCE_NOTICE_KO.into(), Tone::Xs3, p.fg3)
-        .w_full()
-        .mb(px(space::S1U));
+    let notice = tbox(
+        evidence_provenance_notice_ko(host_verified).into(),
+        Tone::Xs3,
+        p.fg3,
+    )
+    .w_full()
+    .mb(px(space::S1U));
     let mut header = div().w_full().flex().flex_col().child(notice);
     if include_recommendation
         && let Some(rec) = evidence

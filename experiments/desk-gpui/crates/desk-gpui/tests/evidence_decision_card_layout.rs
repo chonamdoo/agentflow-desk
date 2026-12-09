@@ -279,7 +279,7 @@ fn layout_checks(win: &mut Window, cx: &mut App) -> Vec<String> {
                 want_b,
             );
             chk.run(&format!("{tag}/hdr"), w, hdr(S::Present, &ev).expect("h"));
-            let g = render_genui_evidence_header(&ev, true, &labels, p).expect("g");
+            let g = render_genui_evidence_header(&ev, true, true, &labels, p).expect("g");
             chk.run(&format!("{tag}/ghdr"), w, g);
             let c = render_option_claims_section(&claims, p).expect("c");
             chk.run_k(&format!("{tag}/claims"), w, c, 3);

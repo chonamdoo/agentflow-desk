@@ -116,6 +116,7 @@ pub struct GenUiRenderContext<'a> {
     pub banner_override: Option<&'a str>,
     pub layout_probe: Option<GenUiLayoutProbe>,
     pub click_probe: Option<GenUiClickProbe>,
+    pub host_verified: bool,
 }
 
 impl<'a> GenUiRenderContext<'a> {
@@ -145,6 +146,7 @@ impl<'a> GenUiRenderContext<'a> {
             banner_override: None,
             layout_probe: None,
             click_probe: None,
+            host_verified: false,
         }
     }
 }
@@ -1359,6 +1361,7 @@ pub fn inline_a2ui_block_id(item_id: &str, fence_index: usize) -> String {
 pub struct ResolvedInlineA2UiBlock<'a> {
     pub block: Cow<'a, GenUiBlock>,
     pub choice_surface: Option<&'a CoreChoiceSurface>,
+    pub host_verified: bool,
 }
 
 fn is_decision_fence(raw_json: &str) -> bool {
@@ -1403,11 +1406,13 @@ pub fn resolve_inline_a2ui_block<'a>(
         Some(entry) => Some(ResolvedInlineA2UiBlock {
             block: Cow::Borrowed(entry.block.as_ref()?),
             choice_surface: entry.choice_surface.as_ref(),
+            host_verified: true,
         }),
         None if is_decision_fence(raw_json) => None,
         None => parse_inline_a2ui_block(block_id, raw_json).map(|block| ResolvedInlineA2UiBlock {
             block: Cow::Owned(block),
             choice_surface: None,
+            host_verified: false,
         }),
     }
 }
@@ -2115,9 +2120,13 @@ fn render_form_body(
     let has_evidence = genui_form_has_evidence(evidence);
     if has_evidence {
         let empty_labels = HashMap::new();
-        if let Some(header) =
-            render_genui_evidence_header(evidence.evidence, true, &empty_labels, palette)
-        {
+        if let Some(header) = render_genui_evidence_header(
+            evidence.evidence,
+            true,
+            ctx.host_verified,
+            &empty_labels,
+            palette,
+        ) {
             container = container.child(header);
         }
         if let Some(claims_el) = render_option_claims_section(evidence.block_claims, palette) {
@@ -2400,8 +2409,13 @@ fn render_choice_list_body(
         HashSet::new()
     };
     if has_evidence
-        && let Some(header) =
-            render_genui_evidence_header(evidence.evidence, true, &option_labels, palette)
+        && let Some(header) = render_genui_evidence_header(
+            evidence.evidence,
+            true,
+            ctx.host_verified,
+            &option_labels,
+            palette,
+        )
     {
         container = container.child(header);
     }
@@ -2734,6 +2748,7 @@ impl CoreChoiceWalk<'_> {
                         self.evidence.evidence,
                         true,
                         false,
+                        self.ctx.host_verified,
                         &self.option_labels,
                         palette,
                     )
@@ -6260,6 +6275,11 @@ mod tests {
         let nested = r#"{"content":{"kind":" CHOICE_LIST ","options":[{"id":"a","title":"A"}]}}"#;
         let toggle = r#"{"kind":"toggle_group","toggles":[{"id":"t","label":"T","enabled":true}]}"#;
         assert!(resolve_inline_a2ui_block("item:a2ui:0", choice, &core, 0).is_some());
+        assert!(
+            resolve_inline_a2ui_block("item:a2ui:0", choice, &core, 0)
+                .expect("core")
+                .host_verified
+        );
         assert!(resolve_inline_a2ui_block("item:a2ui:1", choice, &core, 1).is_none());
         assert!(resolve_inline_a2ui_block("item:a2ui:1", form, &core, 1).is_none());
         assert!(resolve_inline_a2ui_block("item:a2ui:1", nested, &[], 1).is_none());

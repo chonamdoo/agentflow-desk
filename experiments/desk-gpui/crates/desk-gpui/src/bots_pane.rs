@@ -10411,6 +10411,7 @@ impl BotsPane {
             genui_ctx.scope_key = Some(&bot.bot_id);
             genui_ctx.on_submit_typed = on_submit_typed;
             genui_ctx.accent_hex = accent_hex;
+            genui_ctx.host_verified = true;
 
             for block in &visible_genui {
                 let block_el = render_genui_block(block, &genui_ctx);
