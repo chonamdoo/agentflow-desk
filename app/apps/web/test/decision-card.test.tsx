@@ -2011,6 +2011,28 @@ describe("conversation_ref evidence chips (dc4-web)", () => {
     }
   });
 
+  it("treats quotes that clean to empty as invalid and shows cleaned text for the rest", () => {
+    for (const quote of ["\u200B", "\uFEFF", "\u0007", "\u202E"]) {
+      const { container, unmount } = render(
+        <GenUiSurface
+          agentName="설계 봇"
+          block={storedChoiceBlock({ kind: "conversation_ref", quote })}
+        />,
+      );
+      expect(container.textContent, JSON.stringify(quote)).toContain("(근거 형식 오류)");
+      expect(container.textContent).not.toContain("대화“");
+      unmount();
+    }
+    const { container } = render(
+      <GenUiSurface
+        agentName="설계 봇"
+        block={storedChoiceBlock({ kind: "conversation_ref", quote: "a\u202Eb" })}
+      />,
+    );
+    expect(container.textContent).toContain("대화“ab”");
+    expect(container.textContent).not.toContain("(근거 형식 오류)");
+  });
+
   it("keeps messageId and quote through the Zod wire schema", () => {
     const parsed = DecisionEvidenceEnvelopeSchema.parse({
       recommendation: {

@@ -378,8 +378,7 @@ function isValidStoredEvidenceItem(item: EvidenceItem): boolean {
     return cleanText(item.metric).length > 0 && cleanText(item.value).length > 0;
   }
   if (kind === "link") return isSafeReadonlyWebUrl(item.url) !== null;
-  if (kind === "conversation_ref")
-    return typeof item.quote === "string" && item.quote.trim() !== "";
+  if (kind === "conversation_ref") return cleanText(item.quote) !== "";
   return true;
 }
 

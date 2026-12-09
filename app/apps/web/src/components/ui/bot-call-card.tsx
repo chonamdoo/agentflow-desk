@@ -94,8 +94,7 @@ function parseSingleBotCallEvent(
   }
   const modeLabel = mapBotCallModeLabel(obj.mode);
   const peer =
-    readStringField(obj, ["peerBotName", "peer_bot_name", "targetName", "senderName"]) ||
-    "다른 봇";
+    readStringField(obj, ["peerBotName", "peer_bot_name", "targetName", "senderName"]) || "다른 봇";
   const promptPreview = readStringField(obj, ["promptPreview", "prompt_preview", "preview"]);
   const replyPreview = readStringField(obj, ["replyPreview", "reply_preview"]);
   const id = `${kind}-${index}-${peer}`;
@@ -321,11 +320,7 @@ export interface MentionHighlightedTextProps {
   readonly className?: string;
 }
 
-export function MentionHighlightedText({
-  text,
-  botNames,
-  className,
-}: MentionHighlightedTextProps) {
+export function MentionHighlightedText({ text, botNames, className }: MentionHighlightedTextProps) {
   const parts = splitMentionParts(text, botNames);
   const hasMention = parts.some((p) => p.kind === "mention");
   if (!hasMention) {

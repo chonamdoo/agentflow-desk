@@ -183,9 +183,7 @@ describe("ResponseStyleSettingsSection", () => {
     const textarea = (await within(section).findByTestId(
       "response-style-custom-textarea",
     )) as HTMLTextAreaElement;
-    const saveBtn = within(section).getByTestId(
-      "response-style-save-button",
-    ) as HTMLButtonElement;
+    const saveBtn = within(section).getByTestId("response-style-save-button") as HTMLButtonElement;
     expect(saveBtn.disabled).toBe(true);
 
     fireEvent.change(textarea, {

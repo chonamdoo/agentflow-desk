@@ -3,9 +3,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import {
-  BotWorkspace,
-  type BotRosterItem,
   type BotRoomSummary,
+  type BotRosterItem,
+  BotWorkspace,
   formatOwnerCardKindKo,
   formatOwnerCardSettledSummaryKo,
   formatOwnerCardStatusKo,
@@ -69,9 +69,9 @@ describe("Web Group Room wire contract parity", () => {
     expect(resolveRoomChainMeta({ activeChainStatus: "completed" }).label).toBe("완료");
     expect(resolveRoomChainMeta({ activeChainStatus: "archived" }).label).toBe("보관됨");
     expect(resolveRoomChainMeta({ activeChainStatus: "halted" }).label).toBe("중단됨");
-    expect(
-      resolveRoomChainMeta({ activeChainStatus: "halted", state: "HALTED_LOOP" }).label,
-    ).toBe("반복 중단");
+    expect(resolveRoomChainMeta({ activeChainStatus: "halted", state: "HALTED_LOOP" }).label).toBe(
+      "반복 중단",
+    );
     expect(
       resolveRoomChainMeta({ activeChainStatus: "halted", state: "HALTED_BUDGET" }).label,
     ).toBe("예산 중단");
@@ -228,9 +228,15 @@ describe("Web Group Room wire contract parity", () => {
     expect(screen.getByTestId("room-owner-cards")).toBeTruthy();
     expect(screen.getByTestId("room-owner-card-card-ask-1").textContent).toContain("대기 중");
     expect(screen.getByTestId("room-owner-card-card-prop-done").textContent).toContain("실행됨");
-    expect(screen.getByTestId("room-owner-card-card-prop-done").textContent).toContain("문서 저장 완료");
-    expect(screen.getByTestId("room-owner-card-card-prop-done").textContent).not.toContain("artifact_42");
-    expect(screen.getByTestId("room-owner-card-card-prop-dismissed").textContent).toContain("취소됨");
+    expect(screen.getByTestId("room-owner-card-card-prop-done").textContent).toContain(
+      "문서 저장 완료",
+    );
+    expect(screen.getByTestId("room-owner-card-card-prop-done").textContent).not.toContain(
+      "artifact_42",
+    );
+    expect(screen.getByTestId("room-owner-card-card-prop-dismissed").textContent).toContain(
+      "취소됨",
+    );
     expect(screen.getByTestId("room-owner-card-card-prop-expired").textContent).toContain("만료됨");
   });
 });

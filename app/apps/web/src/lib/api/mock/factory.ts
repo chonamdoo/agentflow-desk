@@ -437,13 +437,20 @@ export function mockFactoryApi(world: MockWorld): FactoryApi {
     async setGlobalKillSwitch(command) {
       const factory = world.snapshot.settings.factory;
       const revision = factory.killSwitchRevision;
-      if (revision !== undefined && !("active" in command && (command.active || command.expectedRevision === revision))) {
+      if (
+        revision !== undefined &&
+        !("active" in command && (command.active || command.expectedRevision === revision))
+      ) {
         throw new Error("The global stop setting changed");
       }
       const on = "active" in command && command.active;
       const settings = {
         ...world.snapshot.settings,
-        factory: { ...factory, killSwitch: on, killSwitchRevision: revision === undefined ? undefined : revision + 1 },
+        factory: {
+          ...factory,
+          killSwitch: on,
+          killSwitchRevision: revision === undefined ? undefined : revision + 1,
+        },
       };
       world.emitDomain({ type: "settings.updated", sessionId: null, payload: { settings } });
       world.factory.clear();

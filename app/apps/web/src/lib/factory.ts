@@ -28,7 +28,8 @@ export function latestGlobalStopSetting(
   if (
     previous?.killSwitchRevision !== undefined &&
     (next.killSwitchRevision === undefined || previous.killSwitchRevision > next.killSwitchRevision)
-  ) return previous;
+  )
+    return previous;
   return next;
 }
 
