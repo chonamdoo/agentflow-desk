@@ -1376,7 +1376,59 @@ fn normalize_genui_container_in_place_with_options(
     }
 }
 
+fn canonical_option_id(raw: &str) -> String {
+    strip_untrusted_control_and_bidi_chars(raw, false)
+        .trim()
+        .to_string()
+}
+
+fn canonicalize_genui_option_ids(block: &mut Value) {
+    for path in GENUI_CONTAINER_PATHS {
+        let Some(container) = crate::decision_grounding::container_at(block, path) else {
+            continue;
+        };
+        for key in ["options", "items"] {
+            let Some(Value::Array(options)) = container.get_mut(key) else {
+                continue;
+            };
+            options.retain_mut(|option| {
+                let Some(obj) = option.as_object_mut() else {
+                    return false;
+                };
+                let id = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(canonical_option_id)
+                    .unwrap_or_default();
+                if id.is_empty() {
+                    return false;
+                }
+                if non_empty_str_field(obj, "title").is_none()
+                    && non_empty_str_field(obj, "label").is_none()
+                {
+                    obj.insert("title".to_string(), Value::String(id.clone()));
+                }
+                obj.insert("id".to_string(), Value::String(id));
+                true
+            });
+        }
+        if let Some(Value::Object(rec)) = container.get_mut("recommendation")
+            && let Some(Value::String(option_id)) = rec.get_mut("optionId")
+        {
+            *option_id = canonical_option_id(option_id);
+        }
+        if let Some(Value::Array(unverified)) = container.get_mut("unverified") {
+            for item in unverified.iter_mut().filter_map(Value::as_object_mut) {
+                if let Some(Value::String(option_id)) = item.get_mut("optionId") {
+                    *option_id = canonical_option_id(option_id);
+                }
+            }
+        }
+    }
+}
+
 pub fn normalize_genui_block_agent_input(block: &mut Value, clean_text: &impl Fn(&str) -> String) {
+    canonicalize_genui_option_ids(block);
     let Some(root) = block.as_object_mut() else {
         return;
     };
@@ -2289,6 +2341,39 @@ mod tests {
         for item in &ev.unverified {
             assert_eq!(item.code.as_deref(), Some("invalid_evidence"));
         }
+    }
+
+    #[test]
+    fn shared_normalizer_canonicalizes_and_drops_empty_option_ids_for_every_path() {
+        let mut block = json!({
+            "kind": "choice_list",
+            "content": {
+                "options": [
+                    { "id": " a\u{202e} " },
+                    { "id": "a", "title": "kept" },
+                    { "id": "\u{202e}", "title": "empty" },
+                    { "title": "no id" }
+                ],
+                "items": [{ "id": "b", "label": "B" }],
+                "unverified": [{ "text": "t", "optionId": " \u{202e}a " }]
+            }
+        });
+        normalize_genui_block_agent_input(&mut block, &redact_clean_text);
+        let content = &block["content"];
+        let options = content["options"].as_array().expect("options");
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0]["id"], "a");
+        assert_eq!(options[0]["title"], "a");
+        assert_eq!(options[1]["title"], "kept");
+        let items = content["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "b");
+        let unverified = content["unverified"].as_array().expect("unverified");
+        assert!(
+            unverified
+                .iter()
+                .all(|u| u["optionId"].is_null() || u["optionId"] == "a")
+        );
     }
 
     #[test]
