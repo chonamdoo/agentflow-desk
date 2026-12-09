@@ -56,9 +56,13 @@ C2는 요구(생성 시 실재 검증)를 충족할 수 없어 C1로 정한다.
 
 | 경로 | 지점 | 실행 루트 |
 |---|---|---|
-| G2 세션 인라인 | `session_runner.rs` `complete_turn_and_notify` 직전, assistant 텍스트에서 블록 추출 | 세션 `cwd` |
-| G1 봇 GenUI | `bot_genui_skills.rs:123` 정규화 직후 | `ensure_bot_workspace_dir(data_dir, bot_id)` |
-| R·R' 룸 카드 | `agy_routing.rs:910` 정규화 직후 | `ensure_room_workspace_dir(data_dir, room_id)` |
+| G2 세션 인라인 (봇 호출 턴 포함) | `session_runner.rs` 세션 잠금을 잡기 전, assistant 텍스트에서 블록 추출 | `resolve_session_read_workspace_dir`(`session_runner.rs:3322`: worktree 또는 등록 프로젝트 경로) |
+| G1 봇 GenUI | `bot_genui_skills.rs` 정규화 직후, 정식 `bot_id` 확인 뒤 | 봇에 프로젝트가 묶여 있으면 `resolve_bot_project_dir`, 아니면 `planned_bot_workspace_dir` |
+| R·R' 룸 카드 | `room_runner.rs` 제안 저장 직전(MCP·태그 두 경로가 모이는 지점) | 교차 확인 `evidenceCheck`와 같은 루트(`triangulation/runtime.rs:358-366` `registered_repo_root`), 없으면 `planned_room_workspace_dir` |
+
+- 루트는 `CONTRACTS.md` §26 8항 교차 확인과 같은 기준이다. 같은 근거가 두 검사에서 다르게 판정되지 않게 하기 위해서다(R1 리뷰 B1: PM 세션 cwd는 빈 리더 폴더 `session_runner.rs:3235-3243`, 프로젝트 봇은 `resolve_bot_project_dir`에서 실행 `bot_chat_runner.rs:1252-1256`).
+- 루트를 정하지 못하거나 IO 작업이 실패하면 검사를 건너뛰지 않고 `file_not_found`로 처리한다(fail-closed).
+- 응답 요약(MCP 도구 결과)은 저장 결과와 같은 판정을 돌려준다.
 
 순수 정규화(`AgentInput`, IO 없음)는 그대로 두고, 그 결과에 IO 단계 `ground_file_line_evidence(&mut card, root)`를 덧붙인다. 정규화의 멱등성(`evidence-decision-cards.md` §4.3)은 순수 단계에만 요구한다.
 
@@ -66,11 +70,15 @@ C2는 요구(생성 시 실재 검증)를 충족할 수 없어 C1로 정한다.
 
 각 `file_line` 근거에 대해 순서대로 검사하고, 처음 실패한 항목에서 그 근거를 버린다.
 
-1. `root.join(path)`을 `canonicalize`한다. 실패하면 `file_not_found`.
-2. 결과가 `canonicalize(root)` 아래가 아니면(심볼릭 링크 탈출 포함) `file_not_found`.
-3. 일반 파일이 아니거나 크기가 `MAX_GROUNDING_FILE_BYTES`(4 MiB)를 넘으면 `file_not_found`.
-4. 줄 수를 센다(마지막 줄바꿈 뒤 빈 줄은 세지 않는다). `line` 또는 `lineEnd`가 줄 수보다 크면 `line_out_of_range`.
+검사는 교차 확인의 기존 강화 검사기 `check_single_file_line`(`triangulation.rs:435`)을 공용 모듈로 옮겨 재사용한다. 두 번째 구현을 두지 않는다. 그 검사기는 `O_NOFOLLOW`·열린 fd 기준 메타데이터·금지 경로(`.env*`, `*.pem`, `*.key`, `credentials*`, `.git`)·크기 상한을 이미 적용한다. 결과 매핑은 다음과 같다.
 
+| 기존 결과 | dc3 `code` |
+|---|---|
+| 통과 | 근거 유지 |
+| `line_out_of_range` | `line_out_of_range` |
+| `not_found`, `path_escape`, `forbidden_path`, `too_large`, `invalid_format`, `no_repo_root` | `file_not_found` |
+
+- 같은 경로는 한 번만 연다(경로별 캐시).
 - 한 턴의 검사 파일 수 상한 `MAX_GROUNDING_FILES_PER_TURN`은 32다. 33번째 파일부터는 검사하지 않고 근거를 그대로 둔 채 요약 `groundingSkipped`에 센다. 검사하지 못한 근거를 거짓으로 판정하지 않기 위해서다.
 - 근거가 버려져 주장의 유효 근거가 0개가 되면 기존 N4 규칙대로 `unverified`로 옮긴다. 이때 `code`는 그 주장에서 마지막으로 버린 사유(`file_not_found` 또는 `line_out_of_range`)다.
 - 추천의 근거가 모두 버려지면 기존 N5 규칙대로 추천을 제거하고 `code: "invalid_evidence"`로 옮긴다.
@@ -78,7 +86,14 @@ C2는 요구(생성 시 실재 검증)를 충족할 수 없어 C1로 정한다.
 
 ### 3.3 세션 인라인 블록 저장
 
-- 추출 규칙은 GPUI와 같다: 언어 태그가 `a2ui` 또는 `genui`(대소문자 무시)인 펜스(`thread_pane.rs:7786`), JSON 객체 또는 배열. `fenceIndex`는 텍스트 앞에서부터 이 두 태그 펜스만 0부터 센 순번이다(결정 블록이 아닌 펜스도 센다). 네 화면이 같은 규칙으로 센다.
+- 펜스 추출은 코어 `session_genui.rs` `extract_a2ui_fences`와 GPUI `thread_pane.rs`의 줄 단위 상태 기계와 같다. 네 화면이 같은 알고리즘을 쓴다.
+  1. 줄 단위로 읽고 앞 공백을 무시한다.
+  2. 여는 줄: `` ` `` 또는 `~` 3개 이상. 나머지(정보 문자열)를 trim해서 `a2ui` 또는 `genui`와 대소문자 무시로 **정확히** 같을 때만 대상 펜스다(`a2ui json`은 대상 아님).
+  3. 펜스 안에서는 닫는 줄 말고는 아무것도 해석하지 않는다(다른 언어 펜스 안의 예시 `a2ui` 펜스는 세지 않는다).
+  4. 닫는 줄: 여는 줄과 같은 문자, 길이가 여는 줄 이상, 그 뒤에 공백만.
+  5. 닫히지 않은 채 텍스트가 끝난 대상 펜스도 센다.
+  6. `fenceIndex`는 대상 펜스만 0부터 센 순번이다(결정 블록이 아니어도 센다).
+- 공용 픽스처 `design/fixtures/decision-cards/core-a2ui/02-fence-extraction.json`의 모든 케이스를 네 화면과 코어가 같은 결과로 통과해야 한다.
 - 결정 블록(`choice_list`, 옵션 없는 `form`)만 정규화·검증한다. 그 밖의 블록은 손대지 않는다.
 - assistant 항목 `data`에 `genuiBlocks` 배열을 더한다. 원문 `text`는 바꾸지 않는다(롤백 시 구 클라이언트는 원문을 파싱).
 
@@ -112,7 +127,7 @@ C2는 요구(생성 시 실재 검증)를 충족할 수 없어 C1로 정한다.
 | `list` | `List` | `children`: 옵션 id 순서 |
 | `<optionId>` | `Row` | `children: ["c_<optionId>", "pick_<optionId>"]` |
 | `c_<optionId>` | `Column` | `children`: `t_<optionId>`, (`s_<optionId>`), 주장 `cl_<optionId>_<field>_<n>` |
-| `t_<optionId>` / `s_<optionId>` | `Text` | 옵션 `title` / `subtitle` |
+| `t_<optionId>` / `s_<optionId>` | `Text` | 옵션 표시 이름 / 부제목(아래 규칙) |
 | `cl_<optionId>_<field>_<n>` | `Text` | `text: "<영향 범위·장점·단점>: <주장 text>"` (정적 문자열) |
 | `pick_<optionId>` | `ChoicePicker` | `optionId: "<optionId>"`, `value: {"@path": "/selectedChoice"}` |
 | `unv_head` | `Text` | `text: {"@call": "if", "args": {"condition": {"@call": "length", "args": {"value": {"@path": "/unverified"}, "min": 1}}, "then": "[미확인]", "else": ""}}` |
@@ -124,7 +139,28 @@ C2는 요구(생성 시 실재 검증)를 충족할 수 없어 C1로 정한다.
 - 주장 라벨: `impact` → `영향 범위`, `pros` → `장점`, `cons` → `단점`. 주장 순서는 `impact`, `pros`, `cons`, 각 배열 인덱스 순서다.
 - 픽스처 비교에서 `blockId`·`surfaceId`는 항목 id에 따라 달라지므로 제외한다.
 - 근거 칩(파일·명령·실측·링크)은 surface에 넣지 않고 `block`에서 렌더한다. A2UI 카탈로그에 칩 컴포넌트가 없고, `LinkCard`·`Citation`은 금지 목록이다(`desk-protocol/src/a2ui.rs:45-47`).
-- 선택 확정 `choice.submit`은 기존 세션 인라인 선택 경로를 그대로 쓴다: 고른 옵션의 `title`(비면 `id`)을 세션의 다음 사용자 메시지로 보낸다(`desk-gpui/src/thread_pane.rs:7887-7900` `A2UiThreadAction::SelectChoice`). 네 화면이 같은 문자열을 보낸다.
+- 옵션 표시 이름은 `title` → `label` → `id` 순, 부제목은 `subtitle` → `detail` 순으로 정한다. 네 화면과 코어가 같은 규칙으로 표시하고 전송한다. 제목이 없는 옵션도 버리지 않는다.
+- 선택 확정 `choice.submit`은 기존 세션 인라인 선택 경로를 그대로 쓴다: 고른 옵션의 표시 이름을 세션의 다음 사용자 메시지로 보낸다(`desk-gpui/src/thread_pane.rs:7887-7900` `A2UiThreadAction::SelectChoice`). 네 화면이 같은 문자열을 보낸다.
+
+### 3.5 저장 상한과 정리
+
+- 코어는 저장 전에 블록의 루트 `kind`를 표준화한다: `content.kind` 또는 `payload.kind`만 있으면 루트 `kind`로 올린다. 클라이언트는 루트 `kind`만 본다.
+- 코어는 `block` 전체 문자열 값(옵션 `title`·`subtitle`·`label`·`detail`, 블록 `title`, `form` 필드 포함)에 `af_redact`의 비밀 가림을 적용한 뒤 surface를 만든다. 근거 필드만 가리던 기존 정규화를 넓힌다.
+- 한 assistant 항목의 결정 블록은 최대 `MAX_GENUI_BLOCKS_PER_ITEM`(8)개다. 넘는 펜스는 `genuiBlocks`에 넣지 않고 원문으로 남긴다. `genuiBlocks` 직렬화 크기는 `MAX_GENUI_BLOCKS_BYTES`(256 KiB) 이하이며, 넘으면 뒤에서부터 항목을 뺀다.
+- `dataModel.unverifiedText`는 A2UI 평가기의 문자열 상한(4,096자, `a2ui-expressions.ts:256`, `a2ui_expressions.rs`)보다 작게 4,000자에서 자르고 끝에 `…`를 붙인다. 목록 전체는 `block`의 `unverified`에 그대로 있다.
+- `groundingSkipped`가 1 이상이면 블록 결정 컨테이너에 `groundingSkipped`(정수)를 싣고, 네 화면이 `검사 생략 N건`을 `[미확인]` 머리말 옆에 표시한다.
+
+### 3.6 선택 상호작용
+
+네 화면이 같은 규칙을 따른다.
+
+- 선택할 수 있는 카드는 세션의 마지막 assistant 항목에 있고, 그 뒤에 사용자 메시지가 없을 때뿐이다. 세션이 보관됐거나 턴이 진행 중이면 비활성이다.
+- 옵션을 고른 뒤 확정 버튼을 눌러야 전송한다(바로 전송하지 않는다).
+- 전송은 작성 중인 초안과 대기 첨부를 건드리지 않는 별도 경로로 한다.
+- 전송 중에는 다시 누를 수 없다. 전송이 성공해야 제출 완료로 표시하고, 실패하면 다시 고를 수 있다.
+- 루트 블록이 `a2ui` 없이 온 `choice_list`(예: 옵션 id가 템플릿 id와 충돌)도 같은 규칙으로 고를 수 있다. 옵션 없는 `form`은 세션에서는 읽기 전용이다.
+- Desk와 웹의 surface 렌더는 코어 템플릿 전용 렌더러로 한다. 범용 A2UI 분류기는 바꾸지 않는다(모델이 직접 쓴 A2UI의 기존 동작 보존).
+- `[미확인]` 머리말과 확정 버튼 활성은 surface의 익스프레션 결과로 정한다. 렌더러가 따로 계산해 덮어쓰지 않는다.
 
 ## 4. 계약 변경 (`CONTRACTS.md` §26)
 
@@ -142,6 +178,10 @@ C2는 요구(생성 시 실재 검증)를 충족할 수 없어 C1로 정한다.
 | T4 | 공용 픽스처 | `design/fixtures/decision-cards/core-a2ui/*.json`의 기대 `block`·`a2ui`와 코어 출력이 JSON 값으로 같다(키 순서 무시) |
 | T5 | GPUI·웹 | 픽스처 `a2ui`를 렌더: 선택 전 `confirm` 비활성, 선택 후 활성, `unverified` 비면 `[미확인]` 머리말 없음 |
 | T6 | Android·iOS | 픽스처 `block`의 `file_not_found`·`line_out_of_range` 항목이 `[미확인]`에 표시 |
+| T7 | 펜스 추출 | `02-fence-extraction.json`의 모든 케이스(`~~~`, 4개 백틱, 다른 언어 펜스 안 예시, 닫히지 않은 펜스, `a2ui json` 정보 문자열, 본문 속 언급)에서 코어·GPUI·웹·Android·iOS의 `fenceIndex`와 남는 텍스트가 같다 |
+| T8 | 배선 | 룸 제안 경로·봇 GenUI HTTP 경로·세션 봇 호출 경로의 검증 호출을 지우면 실패하는 통합 시험 |
+| T9 | 실서버 여정 (`REVIEW.md` §8) | 실제 `af-desk-server`와 가짜 프로바이더로 결정 카드 세션 턴을 만들고, 웹 Playwright(`app/apps/web/e2e/`)와 GPUI 실서버 시험(`genui_thread_g57_real_server.rs`)에서 카드 표시·`[미확인]`·선택 전송을 확인한다. Android·iOS는 DTO 매핑과 화면 렌더 시험(보조 증거) |
+| T10 | 상한 | 24건 × 200자 미확인에서 surface가 웹·GPUI 평가기를 통과, 비밀 문자열이 든 옵션 제목이 저장본에서 가려짐, 9번째 블록 미저장 |
 
 ## 6. 로컬 배선 검증 (ADR-0029)
 
