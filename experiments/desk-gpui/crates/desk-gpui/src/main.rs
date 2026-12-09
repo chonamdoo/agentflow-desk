@@ -12166,6 +12166,7 @@ fn bot_chat_msg_to_view(msg: BotChatMessage) -> BotChatMessageView {
         tool_output_blob_id: msg.tool_output_blob_id,
         truncated: msg.truncated,
         local_stream_active: false,
+        genui_blocks: msg.genui_blocks,
     }
 }
 

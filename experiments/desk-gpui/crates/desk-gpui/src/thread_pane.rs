@@ -40,8 +40,8 @@ use crate::composer::{
 };
 use crate::genui_view::{
     GenUiCallbacks, GenUiChoiceHandler, GenUiClickProbe, GenUiFormSubmitHandler, GenUiLayoutProbe,
-    GenUiRenderContext, GenUiToggleHandler, clear_form_draft_values, parse_inline_a2ui_block,
-    render_genui_block,
+    GenUiRenderContext, GenUiToggleHandler, ResolvedInlineA2UiBlock, clear_form_draft_values,
+    render_genui_block, resolve_inline_a2ui_block,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::inbox_pane::{ApproveHandler, InboxItemView};
@@ -161,6 +161,7 @@ pub struct ThreadItemView {
     pub meta: Option<String>,
     pub error_summary: Option<String>,
     pub file_evidence: Option<Arc<desk_protocol::file_evidence::FileEvidence>>,
+    pub genui_blocks: Option<Arc<Vec<desk_protocol::InlineGenUiBlock>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7716,6 +7717,12 @@ fn render_assistant_message(
         on_click_link: Some(on_click_link.clone()),
     };
 
+    let core_genui_blocks: &[desk_protocol::InlineGenUiBlock] = item
+        .genui_blocks
+        .as_deref()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut a2ui_fence_seen = 0usize;
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
             MessageBlock::Prose(prose) => {
@@ -7782,6 +7789,13 @@ fn render_assistant_message(
                 content: code,
                 closed,
             } => {
+                let fence_index = lang
+                    .as_deref()
+                    .is_some_and(|l| l.eq_ignore_ascii_case("a2ui"))
+                    .then(|| {
+                        a2ui_fence_seen += 1;
+                        a2ui_fence_seen - 1
+                    });
                 if lang.as_deref().is_some_and(|l| {
                     l.eq_ignore_ascii_case("a2ui") || l.eq_ignore_ascii_case("genui")
                 }) {
@@ -7849,7 +7863,13 @@ fn render_assistant_message(
                         );
                         continue;
                     }
-                    if let Some(a2ui_block) = parse_inline_a2ui_block(&block_id, &code) {
+                    if let Some(resolved) =
+                        resolve_inline_a2ui_block(&block_id, &code, core_genui_blocks, fence_index)
+                    {
+                        let ResolvedInlineA2UiBlock {
+                            block: a2ui_block,
+                            choice_surface,
+                        } = resolved;
                         let on_toggle = if a2ui_ctx.can_toggle {
                             let toggle_tx = a2ui_ctx.tx.clone();
                             let toggle_session_id = a2ui_ctx.session_id.clone();
@@ -7910,6 +7930,7 @@ fn render_assistant_message(
                         };
                         let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
                         ctx.scope_key = Some(&a2ui_ctx.scope_key);
+                        ctx.core_choice_surface = choice_surface.as_ref();
                         ctx.banner_override = Some(match a2ui_block.kind {
                             GenUiKind::Form => {
                                 "모델이 제안한 입력 카드 · 보내면 대화 메시지로 전송됩니다"
@@ -9476,6 +9497,7 @@ fn thread_now_epoch_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::genui_view::parse_inline_a2ui_block;
 
     #[test]
     fn parses_fenced_code_blocks_and_prose_paragraphs() {
@@ -9740,6 +9762,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "t-1".to_string(),
@@ -9749,6 +9772,7 @@ mod tests {
                 meta: Some("142줄".to_string()),
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "t-2".to_string(),
@@ -9758,6 +9782,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
         ];
 
@@ -9848,6 +9873,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "a-plain".to_string(),
@@ -9857,6 +9883,7 @@ mod tests {
                 meta: Some("작성 중…".to_string()),
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
         ];
         let streaming = build_thread_working_card_data(
@@ -9938,6 +9965,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "h-1".to_string(),
@@ -9947,6 +9975,7 @@ mod tests {
                 meta: Some("12ms".to_string()),
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "t-1".to_string(),
@@ -9956,6 +9985,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "h-2".to_string(),
@@ -9965,6 +9995,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "a-1".to_string(),
@@ -9974,6 +10005,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
         ];
 
@@ -10061,6 +10093,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "t-fail-1".to_string(),
@@ -10070,6 +10103,7 @@ mod tests {
                 meta: Some("실패".to_string()),
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "t-fail-exit".to_string(),
@@ -10079,6 +10113,7 @@ mod tests {
                 meta: Some("실패 (exit 1)".to_string()),
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "t-cancel".to_string(),
@@ -10088,6 +10123,7 @@ mod tests {
                 meta: Some("취소됨".to_string()),
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "t-run".to_string(),
@@ -10097,6 +10133,7 @@ mod tests {
                 meta: Some("실행 중".to_string()),
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
         ];
 
@@ -10137,6 +10174,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "m-1".to_string(),
@@ -10146,6 +10184,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "m-2".to_string(),
@@ -10155,6 +10194,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "m-3".to_string(),
@@ -10164,6 +10204,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "m-4".to_string(),
@@ -10173,6 +10214,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "m-5".to_string(),
@@ -10182,6 +10224,7 @@ mod tests {
                 meta: Some("실행 중".to_string()),
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
         ];
         assert_eq!(visible_thread_item_count(&mcp_items), 1);
@@ -10294,6 +10337,7 @@ mod tests {
                     meta: None,
                     error_summary: None,
                     file_evidence: None,
+                    genui_blocks: None,
                 })
                 .collect::<Vec<_>>()
         };
@@ -11860,6 +11904,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "item-2".to_string(),
@@ -11869,6 +11914,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
             ThreadItemView {
                 id: "item-3".to_string(),
@@ -11878,6 +11924,7 @@ mod tests {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             },
         ];
         let mut thread_ids = HashMap::new();
@@ -12036,6 +12083,7 @@ mod tests {
             meta: Some("실패 (exit 101)".to_string()),
             error_summary: Some("error[E0425]: cannot find value `x`".to_string()),
             file_evidence: None,
+            genui_blocks: None,
         };
         assert_eq!(
             tool_row_error_state(&with_summary),
@@ -12050,6 +12098,7 @@ mod tests {
             meta: Some("실패".to_string()),
             error_summary: Some("   ".to_string()),
             file_evidence: None,
+            genui_blocks: None,
         };
         assert_eq!(tool_row_error_state(&failed_meta_only), (true, None));
 
@@ -12061,6 +12110,7 @@ mod tests {
             meta: Some("12ms".to_string()),
             error_summary: None,
             file_evidence: None,
+            genui_blocks: None,
         };
         assert_eq!(tool_row_error_state(&ok), (false, None));
     }

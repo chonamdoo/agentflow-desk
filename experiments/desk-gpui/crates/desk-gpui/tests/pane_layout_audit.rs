@@ -2145,6 +2145,7 @@ fn sample_audit_thread_messages(count: usize) -> Vec<ThreadItemView> {
             meta: None,
             error_summary: None,
             file_evidence: None,
+            genui_blocks: None,
         })
         .collect()
 }
@@ -2439,6 +2440,7 @@ fn measure_thread_continuity(
         meta: None,
         error_summary: None,
         file_evidence: None,
+        genui_blocks: None,
     };
     let mut rows: Vec<_> = (0..30).map(message).collect();
     let refresh = |cx: &mut App, rows: &[ThreadItemView]| {
@@ -2638,6 +2640,7 @@ fn measure_turn_diff(window: &mut Window, cx: &mut App, failures: &mut Vec<Strin
                         meta: None,
                         error_summary: None,
                         file_evidence: message.file_evidence,
+                        genui_blocks: None,
                     }],
                 );
                 pane
@@ -6936,6 +6939,7 @@ fn measure_w7c_thread_memory_soak(window: &mut Window, cx: &mut App, failures: &
                     meta: None,
                     error_summary: None,
                     file_evidence: None,
+                    genui_blocks: None,
                 })
                 .collect::<Vec<_>>();
             p.set_items(sid.clone(), items);

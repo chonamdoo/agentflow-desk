@@ -566,6 +566,7 @@ fn snapshot_to_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             }),
             Item::AssistantMessage(msg) => views.push(ThreadItemView {
                 id,
@@ -575,6 +576,7 @@ fn snapshot_to_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
+                genui_blocks: None,
             }),
             _ => {}
         }

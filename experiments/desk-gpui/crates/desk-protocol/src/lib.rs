@@ -32,6 +32,7 @@ pub mod file_evidence;
 pub mod genui;
 pub mod health_studio;
 pub mod inbox;
+pub mod inline_genui;
 pub mod liveness;
 pub mod mcp;
 pub mod mcp_marketplace;
@@ -209,6 +210,9 @@ pub use health_studio::{
 pub use inbox::{
     AF_INBOX_READ_ONLY_CODE, ApprovalDecider, ApprovalDecision, DismissInboxResponse, InboxItem,
     InboxItemKind, InboxItemStatus, InboxNotify, InboxPriority, RuntimeResponse,
+};
+pub use inline_genui::{
+    CHOICE_SELECTED_POINTER, CHOICE_SUBMIT_ACTION, CoreChoiceSurface, InlineGenUiBlock,
 };
 pub use liveness::{
     BotWorkloadScope, BrokenStreamKind, NON_CODING_MAX_RECOVERY_ATTEMPTS, PROBE_INTERVAL_MS,

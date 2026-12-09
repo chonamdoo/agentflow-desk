@@ -398,6 +398,8 @@ pub fn format_unverified_row(
         Some("invalid_evidence") => format!("{base} (근거 형식 오류)"),
         Some("option_mismatch") => format!("{base} (추천 대상 옵션 없음)"),
         Some("evidence_rejected") => format!("{base} (근거 구조 오류로 전체 제외)"),
+        Some("file_not_found") => format!("{base} (파일 없음)"),
+        Some("line_out_of_range") => format!("{base} (줄 범위 밖)"),
         _ => base,
     };
     Some(UnverifiedRowView { source_chip, text })
@@ -1077,6 +1079,19 @@ pub fn render_unverified_section(
     labels: &HashMap<String, String>,
     p: &ThemePalette,
 ) -> Option<Div> {
+    render_unverified_section_with_heading(evidence, labels, p, UNVERIFIED_HEADING_KO)
+}
+
+pub fn render_unverified_section_with_heading(
+    evidence: &CardEvidence,
+    labels: &HashMap<String, String>,
+    p: &ThemePalette,
+    heading: &str,
+) -> Option<Div> {
+    let heading = match heading.trim() {
+        "" => UNVERIFIED_HEADING_KO,
+        trimmed => trimmed,
+    };
     let rows: Vec<_> = evidence
         .unverified
         .iter()
@@ -1090,7 +1105,7 @@ pub fn render_unverified_section(
         .w_full()
         .flex()
         .items_center()
-        .child(dashed_unfilled_pill(p, "?", UNVERIFIED_HEADING_KO));
+        .child(dashed_unfilled_pill(p, "?", heading.to_string()));
     let mut sec = col(space::S1_5U)
         .mt(px(space::S3U))
         .pt(px(space::S2_5U))

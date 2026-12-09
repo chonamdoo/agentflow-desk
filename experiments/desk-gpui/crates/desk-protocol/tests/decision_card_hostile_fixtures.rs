@@ -6,7 +6,10 @@ use desk_protocol::decision_evidence::{
     is_valid_stored_evidence_item, normalize_genui_block_agent_input,
     normalize_room_evidence_agent_input, validate_file_line_path, validate_readonly_web_url,
 };
-use desk_protocol::{GenUiBlock, RoomCardEvidenceState, RoomOwnerCard};
+use desk_protocol::{
+    CHOICE_SELECTED_POINTER, CHOICE_SUBMIT_ACTION, GenUiBlock, InlineGenUiBlock, Item,
+    RoomCardEvidenceState, RoomOwnerCard, set_json_pointer,
+};
 use serde_json::{Map, Value, json};
 
 fn hostile_dir() -> PathBuf {
@@ -584,4 +587,100 @@ fn hostile_07_malformed_line_end_and_envelope() {
         "desk-protocol 07-malformed-line-end-and-envelope failures:\n{}",
         failures.join("\n")
     );
+}
+
+fn load_core_a2ui_fixture() -> Value {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../design/fixtures/decision-cards/core-a2ui/01-grounding-choice-list.json");
+    let raw = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
+}
+
+fn fixture_entry() -> InlineGenUiBlock {
+    let fixture = load_core_a2ui_fixture();
+    let item = json!({ "genuiBlocks": fixture["expected"]["genuiBlocks"] });
+    InlineGenUiBlock::list_from_item(&item)
+        .into_iter()
+        .next()
+        .expect("fixture genuiBlocks[0]")
+}
+
+#[test]
+fn fixture_surface_gates_confirm_on_selection_and_heading_on_unverified() {
+    let entry = fixture_entry();
+    let surface = entry
+        .choice_surface("item-1:0")
+        .expect("fixture surface validates");
+    let confirm = surface.node("confirm").expect("confirm");
+    let heading = surface.node("unv_head").expect("unv_head");
+
+    let before = surface.data_model(None);
+    assert!(!surface.button_enabled(confirm, &before));
+    assert_eq!(surface.text(heading, &before), "[미확인]");
+    assert_eq!(surface.button_action(confirm), Some(CHOICE_SUBMIT_ACTION));
+
+    let after = surface.data_model(Some("a"));
+    assert_eq!(after.pointer(CHOICE_SELECTED_POINTER), Some(&json!("a")));
+    assert!(surface.button_enabled(confirm, &after));
+
+    let cleared = set_json_pointer(&before, "/unverified", json!([]));
+    assert_eq!(surface.text(heading, &cleared), "");
+}
+
+#[test]
+fn fixture_surface_text_expressions_resolve_against_data_model() {
+    let entry = fixture_entry();
+    let surface = entry.choice_surface("item-1:0").expect("surface");
+    let model = surface.data_model(None);
+    let text = |id: &str| surface.text(surface.node(id).expect(id), &model);
+    assert_eq!(text("title"), "적용 방식");
+    assert_eq!(text("unv_list"), "없는 파일 근거\n줄 초과 근거");
+    assert_eq!(text("rec"), "추천: 안 A — 범위가 작다");
+    assert_eq!(text("cl_a_impact_0"), "영향 범위: lib.rs 한 곳");
+}
+
+#[test]
+fn fixture_block_renders_core_unverified_codes() {
+    let entry = fixture_entry();
+    let block = entry.to_genui_block("item-1:0").expect("block");
+    assert_eq!(block.options().len(), 2);
+    let codes: Vec<_> = block
+        .decision_evidence()
+        .unverified
+        .iter()
+        .map(|u| u.code.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(codes, ["file_not_found", "line_out_of_range"]);
+}
+
+#[test]
+fn assistant_item_carries_genui_blocks_and_drops_malformed_entries() {
+    let fixture = load_core_a2ui_fixture();
+    let mut blocks = fixture["expected"]["genuiBlocks"].clone();
+    blocks
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "fenceIndex": "x" }));
+    let item: Item = serde_json::from_value(json!({
+        "kind": "assistant_message",
+        "id": "a-1",
+        "status": "completed",
+        "text": "본문",
+        "genuiBlocks": blocks,
+    }))
+    .unwrap();
+    let Item::AssistantMessage(fields) = item else {
+        panic!("assistant item");
+    };
+    assert_eq!(fields.genui_blocks.len(), 1);
+    assert_eq!(fields.genui_blocks[0].fence_index, 0);
+
+    let legacy: Item = serde_json::from_value(json!({
+        "kind": "assistant_message", "id": "a-2", "status": "completed", "text": "본문"
+    }))
+    .unwrap();
+    let Item::AssistantMessage(legacy_fields) = legacy else {
+        panic!("assistant item");
+    };
+    assert!(legacy_fields.genui_blocks.is_empty());
 }

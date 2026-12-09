@@ -59,9 +59,9 @@ use crate::features::qa::state::{
 };
 use crate::genui_view::{
     GenUiCallbacks, GenUiChoiceHandler, GenUiFormSubmitHandler, GenUiRenderContext,
-    GenUiToggleHandler, RoomActionProposalClick, RoomActionProposalClickHandler,
-    RoomActionProposalRenderCtx, parse_inline_a2ui_block, render_genui_block,
-    render_room_action_proposal_card,
+    GenUiToggleHandler, ResolvedInlineA2UiBlock, RoomActionProposalClick,
+    RoomActionProposalClickHandler, RoomActionProposalRenderCtx, render_genui_block,
+    render_room_action_proposal_card, resolve_inline_a2ui_block,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::media_preview::{
@@ -1254,6 +1254,7 @@ pub struct BotChatMessageView {
     pub tool_output_blob_id: Option<String>,
     pub truncated: bool,
     pub local_stream_active: bool,
+    pub genui_blocks: Vec<desk_protocol::InlineGenUiBlock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11176,6 +11177,7 @@ impl BotsPane {
                 has_later_user_message,
                 can_submit_a2ui: !disabled,
                 content: &msg.content,
+                genui_blocks: &[],
                 palette,
                 base_color: rgb(palette.fg),
                 code_bg: rgb(palette.s2),
@@ -17009,6 +17011,7 @@ struct RoomAssistantMarkdownParams<'a> {
     has_later_user_message: bool,
     can_submit_a2ui: bool,
     content: &'a str,
+    genui_blocks: &'a [desk_protocol::InlineGenUiBlock],
     palette: &'static ThemePalette,
     base_color: gpui::Rgba,
     code_bg: gpui::Rgba,
@@ -17255,6 +17258,7 @@ fn render_assistant_markdown_blocks_with_params(
         );
     }
 
+    let mut a2ui_fence_seen = 0usize;
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
             MessageBlock::Prose(prose) => {
@@ -17314,6 +17318,13 @@ fn render_assistant_markdown_blocks_with_params(
                 content: code,
                 closed,
             } => {
+                let fence_index = lang
+                    .as_deref()
+                    .is_some_and(|l| l.eq_ignore_ascii_case("a2ui"))
+                    .then(|| {
+                        a2ui_fence_seen += 1;
+                        a2ui_fence_seen - 1
+                    });
                 if lang.as_deref().is_some_and(|l| {
                     l.eq_ignore_ascii_case("a2ui") || l.eq_ignore_ascii_case("genui")
                 }) {
@@ -17378,7 +17389,16 @@ fn render_assistant_markdown_blocks_with_params(
                         );
                         continue;
                     }
-                    if let Some(a2ui_block) = parse_inline_a2ui_block(&block_id, &code) {
+                    if let Some(resolved) = resolve_inline_a2ui_block(
+                        &block_id,
+                        &code,
+                        params.genui_blocks,
+                        fence_index,
+                    ) {
+                        let ResolvedInlineA2UiBlock {
+                            block: a2ui_block,
+                            choice_surface,
+                        } = resolved;
                         let callbacks = if params.can_submit_a2ui {
                             let form_tx = params.a2ui_tx.clone();
                             let form_bot_id = params.bot_id.to_string();
@@ -17450,6 +17470,7 @@ fn render_assistant_markdown_blocks_with_params(
                         let mut ctx =
                             GenUiRenderContext::new(params.bot_title, palette, &callbacks);
                         ctx.scope_key = Some(params.room_id.unwrap_or(params.bot_id));
+                        ctx.core_choice_surface = choice_surface.as_ref();
                         ctx.banner_override =
                             Some("봇이 제안한 선택 카드 · 누르면 대화 메시지로 전송됩니다");
                         ctx.toggle_overrides = params.toggle_overrides.get(&block_id);
@@ -19026,6 +19047,7 @@ fn render_chat_message_bubble(
                     has_later_user_message,
                     can_submit_a2ui,
                     content: &effective_prose,
+                    genui_blocks: &msg.genui_blocks,
                     palette,
                     base_color: rgb(palette.fg),
                     code_bg: rgb(palette.s2),
