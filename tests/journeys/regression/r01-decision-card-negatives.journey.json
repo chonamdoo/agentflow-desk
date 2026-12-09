@@ -610,7 +610,9 @@
         "expectArrayAny": {
           "/items": {
             "item": {
-              "genuiBlocks": {}
+              "genuiBlocks": {
+                "/0/block/kind": "choice_list"
+              }
             }
           }
         }
