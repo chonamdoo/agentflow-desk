@@ -189,8 +189,13 @@
           "/items/1/item/kind": "assistant_message",
           "/items/1/item/genuiBlocks/0/block/content/options/0/pros/0/evidence/0/kind": "file_line",
           "/items/1/item/genuiBlocks/0/block/content/unverified/0/origin": "host",
-          "/items/1/item/genuiBlocks/0/block/content/unverified/0/code": "no_evidence"
-        }
+          "/items/1/item/genuiBlocks/0/block/content/unverified/0/code": "no_evidence",
+          "/items/1/item/genuiBlocks/0/block/content/options/0/pros/0/evidence/0/path": "src/target.rs",
+          "/items/1/item/genuiBlocks/0/block/content/options/0/pros/0/evidence/0/line": 2
+        },
+        "expectJsonAbsent": [
+          "/items/1/item/genuiBlocks/0/block/content/options/0/cons/0"
+        ]
       }
     },
     {
