@@ -1575,6 +1575,10 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
         "server-rs/target/release/af-desk-server",
         "#!/bin/sh\nexit 0\n",
     );
+    sandbox.write(
+        "server-rs/target/release/af-journey-runner",
+        "#!/bin/sh\nexit 0\n",
+    );
     sandbox.write("bin/cargo", "#!/bin/sh\necho mock_test: test\nexit 0\n");
     sandbox.write("bin/rustfmt", "#!/bin/sh\nexit 0\n");
     sandbox.write(
@@ -1590,6 +1594,7 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
             "tools/lint-diff.sh",
             "server-rs/target/release/af-desk-tools",
             "server-rs/target/release/af-desk-server",
+            "server-rs/target/release/af-journey-runner",
             "bin/cargo",
             "bin/rustfmt",
             "bin/git",
@@ -1612,8 +1617,8 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
         .expect("run check-adr-ci with CI=true without vitest");
     assert_eq!(ci_ok.status.code(), Some(0));
     let ci_stdout = String::from_utf8_lossy(&ci_ok.stdout);
-    assert!(ci_stdout.contains("[stage 7/11] Rust repo guards"));
-    assert!(ci_stdout.contains("all 11 stages passed"));
+    assert!(ci_stdout.contains("[stage 7/12] Rust repo guards"));
+    assert!(ci_stdout.contains("all 12 stages passed"));
 
     let guards_fail = Command::new("bash")
         .arg(&script_path)
@@ -1625,7 +1630,7 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
         .output()
         .expect("run check-adr-ci when Stage 7 repo guards fail");
     assert_eq!(guards_fail.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&guards_fail.stdout).contains("[stage 7/11]"));
+    assert!(String::from_utf8_lossy(&guards_fail.stdout).contains("[stage 7/12]"));
     assert!(String::from_utf8_lossy(&guards_fail.stderr).contains("mock repo guards failure"));
 }
 
@@ -3786,7 +3791,7 @@ fn check_adr_ci_stage2_runs_design_token_baseline_check() {
         .output()
         .expect("run check-adr-ci");
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("[stage 2/11]"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("[stage 2/12]"));
     let args = fs::read_to_string(&args_file).expect("stage 2 invoked lint-diff.sh");
     let args: Vec<&str> = args.split_whitespace().collect();
     assert_eq!(

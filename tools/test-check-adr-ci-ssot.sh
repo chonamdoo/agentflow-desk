@@ -21,7 +21,7 @@ echo "==> [1/4] Declarative SSOT parity & live repo target check"
 for shell_bin in bash /bin/bash; do
   SSOT_OUT="$("$shell_bin" "$CI_SCRIPT" --print-ssot)"
   EXPECTED_SSOT=$(cat <<'EOF'
-SSOT_TOTAL_STAGES=11
+SSOT_TOTAL_STAGES=12
 STAGE|1|af_adr_lint|run_stage_1|af-adr-lint Rust self-test suite|server-rs/Cargo.toml:af-adr-lint
 STAGE|2|adr_diff_lint|run_stage_2|ADR diff + manifest lint|tools/lint-diff.sh
 STAGE|3|rustfmt_changed|run_stage_3|rustfmt --edition 2024 --check on changed .rs files|rustfmt
@@ -33,6 +33,7 @@ STAGE|8|provider_conformance|run_stage_8|provider conformance + bot permission e
 STAGE|9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|server-rs/Cargo.toml:af-arch-lint,.agent-flow/arch-rules.toml
 STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner+af-protocol+af-desk-db+af-tamper-verdict,app/apps/web/src/generated/contracts,design/model/Cargo.toml:check_model_drift
 STAGE|11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + bots write-scope real-server e2e|server-rs/Cargo.toml:af-desk-server::g1_wiring_gate+af-desk-tools,experiments/desk-gpui/Cargo.toml:desk-protocol::bots_write_scope_real_server_e2e
+STAGE|12|journeys_and_redlist|run_stage_12|Journeys (report-only) & red-list --expect-fail gate|server-rs/Cargo.toml:af-journey-runner+af-desk-server,tests/journeys,tests/journeys-redlist
 TEST|server-rs/Cargo.toml|af-adr-lint|flags:
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+provider_conformance+--test+agy_ro_failclosed_e2e+--test+bot_resume_reseed_e2e+--test+bot_write_scope_e2e+--test+af_delegation_and_room_reply_target_e2e+--test+af_delegation_completion_seal+--test+fix_rust_sessions_audit+--test+mcp_codemode_contract_e2e+--test+pm_swarm_home_routing_e2e+--test+pm_swarm_mcp_e2e+--test+room_skill_mcp_e2e+--test+agy_pm_sandbox_e2e+--test+dc3_grounding_wiring_e2e+--test+dc4_session_turn_origin+--test+dc4_decision_metrics_e2e
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--lib+--+resolve_bot_turn_permission+resolved_permission_for_bot_turn+classify_bot_cwd+classify_executed_cwd+repo_cwd+turn_failover_history+ensure_provider_supports_permission+bot_workspace_write+decision_grounding+session_genui+file_line_check+owner_input+decision_metrics+conversation_grounding
@@ -156,11 +157,16 @@ build_sandbox() {
     "$box/src" \
     "$box/server-rs/target/release" \
     "$box/.agent-flow" \
-    "$box/app/apps/web/src/generated/contracts"
+    "$box/app/apps/web/src/generated/contracts" \
+    "$box/tests/journeys/smoke" \
+    "$box/tests/journeys-redlist"
 
   cp "$CI_SCRIPT" "$box/tools/check-adr-ci.sh"
   printf '// sample\n' > "$box/src/sample.rs"
   printf '# rules\n' > "$box/.agent-flow/arch-rules.toml"
+  printf '{}\n' > "$box/tests/journeys/smoke/s01.journey.json"
+  printf '{}\n' > "$box/tests/journeys/TEMPLATE.journey.json"
+  printf '{}\n' > "$box/tests/journeys-redlist/x01.journey.json"
 
   cat > "$box/tools/lint-diff.sh" <<'EOF'
 #!/bin/sh
@@ -189,6 +195,35 @@ EOF
 
   printf '#!/bin/sh\nexit 0\n' > "$box/server-rs/target/release/af-desk-server"
   chmod +x "$box/server-rs/target/release/af-desk-server"
+
+  cat > "$box/server-rs/target/release/af-journey-runner" <<'EOF'
+#!/bin/sh
+set -eu
+echo "journey-runner:$*" >> "${MOCK_LOG:?}"
+case " $* " in
+  *" --expect-fail "*)
+    if [ "${MOCK_FAIL_STAGE:-}" = "12_redlist_pass" ]; then
+      echo "ERROR: unexpected pass: mock" >&2
+      exit 1
+    fi
+    if [ "${MOCK_FAIL_STAGE:-}" = "12_redlist_harness" ]; then
+      echo "ERROR: harness error: mock" >&2
+      exit 2
+    fi
+    echo "still red (expected): mock"
+    exit 0
+    ;;
+  *)
+    if [ "${MOCK_FAIL_STAGE:-}" = "12_journey" ]; then
+      echo "ERROR: mock journey failure" >&2
+      exit 1
+    fi
+    echo '{"t0":"pass"}'
+    exit 0
+    ;;
+esac
+EOF
+  chmod +x "$box/server-rs/target/release/af-journey-runner"
 
   cat > "$box/server-rs/target/release/af-desk-tools" <<'EOF'
 #!/bin/sh
@@ -373,7 +408,7 @@ EOF
     "$box/bin/git"
 }
 
-echo "==> [2/4] Full 11-stage mocked positive execution (bash + /bin/bash)"
+echo "==> [2/4] Full 12-stage mocked positive execution (bash + /bin/bash)"
 POS_BOX="$TMP_DIR/pos"
 build_sandbox "$POS_BOX"
 for shell_bin in bash /bin/bash; do
@@ -388,11 +423,11 @@ for shell_bin in bash /bin/bash; do
     "$shell_bin" "$POS_BOX/tools/check-adr-ci.sh" --base main
   )"
 
-  for s in 1 2 3 4 5 6 7 8 9 10 11; do
+  for s in 1 2 3 4 5 6 7 8 9 10 11 12; do
     case "$POS_OUT" in
-      *"[stage ${s}/11]"*) ;;
+      *"[stage ${s}/12]"*) ;;
       *)
-        echo "FAIL ($shell_bin): positive run missing [stage ${s}/11]" >&2
+        echo "FAIL ($shell_bin): positive run missing [stage ${s}/12]" >&2
         printf '%s\n' "$POS_OUT" >&2
         exit 1
         ;;
@@ -400,7 +435,7 @@ for shell_bin in bash /bin/bash; do
   done
 
   case "$POS_OUT" in
-    *"check-adr-ci.sh: all 11 stages passed"*) ;;
+    *"check-adr-ci.sh: all 12 stages passed"*) ;;
     *)
       echo "FAIL ($shell_bin): positive run missing final pass banner" >&2
       printf '%s\n' "$POS_OUT" >&2
@@ -440,19 +475,45 @@ for shell_bin in bash /bin/bash; do
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- settings-effect-gate --repo-root $POS_BOX" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- release-audit-gate --repo-root $POS_BOX --release" \
     "env:AF_DESK_SERVER_BIN=$POS_BOX/server-rs/target/release/af-desk-server" \
-    "cargo:test --locked --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --test bots_write_scope_real_server_e2e"; do
+    "cargo:test --locked --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --test bots_write_scope_real_server_e2e" \
+    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/release/af-desk-server --only tests/journeys/smoke/s01.journey.json" \
+    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/release/af-desk-server --expect-fail --only tests/journeys-redlist/x01.journey.json"; do
     if ! grep -Fqx "$expected_call" "$POS_LOG"; then
       echo "FAIL ($shell_bin): positive run missing expected target execution: $expected_call" >&2
       cat "$POS_LOG" >&2
       exit 1
     fi
   done
+  if grep -q 'TEMPLATE.journey.json' "$POS_LOG"; then
+    echo "FAIL ($shell_bin): Stage 12 unexpectedly executed TEMPLATE.journey.json" >&2
+    cat "$POS_LOG" >&2
+    exit 1
+  fi
   if grep -q '^node:' "$POS_LOG"; then
     echo "FAIL ($shell_bin): Stage 7 unexpectedly invoked node:" >&2
     cat "$POS_LOG" >&2
     exit 1
   fi
 done
+
+REPORT_ONLY_LOG="$TMP_DIR/report-only.log"
+: > "$REPORT_ONLY_LOG"
+REPORT_ONLY_OUT="$(
+  PATH="$POS_BOX/bin:/usr/bin:/bin" \
+  CI=true \
+  MOCK_LOG="$REPORT_ONLY_LOG" \
+  MOCK_FAIL_STAGE="12_journey" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$POS_BOX/tools/check-adr-ci.sh" --stage 12
+)"
+case "$REPORT_ONLY_OUT" in
+  *"[journey FAIL rc=1 (report-only)] tests/journeys/smoke/s01.journey.json"*"journeys summary (report-only): total=1 pass=0 fail=1"*"check-adr-ci.sh: stage 12 (journeys_and_redlist) passed"*) ;;
+  *)
+    echo "FAIL: Stage 12 should report regular journey failures without blocking" >&2
+    printf '%s\n' "$REPORT_ONLY_OUT" >&2
+    exit 1
+    ;;
+esac
 
 echo "==> [3/4] Negative controls: SSOT mutations & missing targets"
 NEG_COUNT=0
@@ -487,7 +548,7 @@ assert_fails() {
     exit 1
   fi
   case "$out" in
-    *"all 11 stages passed"*)
+    *"all 12 stages passed"*)
       echo "FAIL ($label): emitted success banner on failure" >&2
       printf '%s\n' "$out" >&2
       exit 1
@@ -505,9 +566,9 @@ assert_fails() {
   fi
   if [ -n "$reached_stage" ]; then
     case "$out" in
-      *"[stage ${reached_stage}/11]"*) ;;
+      *"[stage ${reached_stage}/12]"*) ;;
       *)
-        echo "FAIL ($label): did not reach [stage ${reached_stage}/11]" >&2
+        echo "FAIL ($label): did not reach [stage ${reached_stage}/12]" >&2
         printf '%s\n' "$out" >&2
         exit 1
         ;;
@@ -515,8 +576,8 @@ assert_fails() {
   fi
   if [ -n "$stop_before_stage" ]; then
     case "$out" in
-      *"[stage ${stop_before_stage}/11]"*)
-        echo "FAIL ($label): did not stop before [stage ${stop_before_stage}/11]" >&2
+      *"[stage ${stop_before_stage}/12]"*)
+        echo "FAIL ($label): did not stop before [stage ${stop_before_stage}/12]" >&2
         printf '%s\n' "$out" >&2
         exit 1
         ;;
@@ -538,11 +599,11 @@ mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
 assert_fails "neg_duplicate_stage_entry" "$MUT_BOX" "" "" "1" "expected stage 2, got 1" --print-ssot
 
 build_sandbox "$MUT_BOX"
-awk '/^main "\$@"$/ { print "run_stage_12() {\n  :\n}" } { print }' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
+awk '/^main "\$@"$/ { print "run_stage_13() {\n  :\n}" } { print }' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
 mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
 printf '#!/bin/sh\nexit 127\n' > "$MUT_BOX/bin/awk"
 chmod +x "$MUT_BOX/bin/awk"
-assert_fails "neg_orphan_stage_fn_with_broken_awk" "$MUT_BOX" "" "" "1" "orphan stage function not in CI_STAGE_INVENTORY: run_stage_12" --print-ssot
+assert_fails "neg_orphan_stage_fn_with_broken_awk" "$MUT_BOX" "" "" "1" "orphan stage function not in CI_STAGE_INVENTORY: run_stage_13" --print-ssot
 
 build_sandbox "$MUT_BOX"
 sed 's/|run_stage_5|/|run_stage_missing|/' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
@@ -615,35 +676,44 @@ build_sandbox "$MUT_BOX"
 rm -f "$MUT_BOX/server-rs/target/release/af-desk-tools"
 assert_fails "neg_missing_gate_bin" "$MUT_BOX" "" "6" "7" "Stage 6 failed (missing executable" --base main
 
-echo "==> [4/4] Negative controls: per-stage failure propagation (stages 1..11)"
 build_sandbox "$MUT_BOX"
-assert_fails "neg_stage_1" "$MUT_BOX" "1" "1" "2" "[stage 1/11]" --base main
-assert_fails "neg_stage_2" "$MUT_BOX" "2" "2" "3" "[stage 2/11]" --base main
+rm -f "$MUT_BOX/server-rs/target/release/af-journey-runner"
+assert_fails "neg_missing_journey_runner_bin" "$MUT_BOX" "" "12" "" "Stage 12 failed (missing executable" --base main
+
+build_sandbox "$MUT_BOX"
+assert_fails "neg_unknown_stage_selector" "$MUT_BOX" "" "" "1" "unknown stage selector: nonexistent" --stage nonexistent
+
+echo "==> [4/4] Negative controls: per-stage failure propagation (stages 1..12)"
+build_sandbox "$MUT_BOX"
+assert_fails "neg_stage_1" "$MUT_BOX" "1" "1" "2" "[stage 1/12]" --base main
+assert_fails "neg_stage_2" "$MUT_BOX" "2" "2" "3" "[stage 2/12]" --base main
 assert_fails "neg_stage_3" "$MUT_BOX" "3" "3" "4" "Diff in sample.rs at line 1:" --base main
-assert_fails "neg_stage_4" "$MUT_BOX" "4" "4" "5" "[stage 4/11]" --base main
-assert_fails "neg_stage_5" "$MUT_BOX" "5" "5" "6" "[stage 5/11]" --base main
-assert_fails "neg_stage_6_gate" "$MUT_BOX" "6" "6" "7" "[stage 6/11]" --base main
-assert_fails "neg_stage_7_guards" "$MUT_BOX" "7_guards" "7" "8" "[stage 7/11]" --base main
+assert_fails "neg_stage_4" "$MUT_BOX" "4" "4" "5" "[stage 4/12]" --base main
+assert_fails "neg_stage_5" "$MUT_BOX" "5" "5" "6" "[stage 5/12]" --base main
+assert_fails "neg_stage_6_gate" "$MUT_BOX" "6" "6" "7" "[stage 6/12]" --base main
+assert_fails "neg_stage_7_guards" "$MUT_BOX" "7_guards" "7" "8" "[stage 7/12]" --base main
 for t in provider_conformance agy_ro_failclosed_e2e bot_resume_reseed_e2e bot_write_scope_e2e af_delegation_and_room_reply_target_e2e af_delegation_completion_seal fix_rust_sessions_audit mcp_codemode_contract_e2e pm_swarm_home_routing_e2e pm_swarm_mcp_e2e room_skill_mcp_e2e agy_pm_sandbox_e2e dc3_grounding_wiring_e2e dc4_session_turn_origin dc4_decision_metrics_e2e; do
-  assert_fails "neg_stage_8_$t" "$MUT_BOX" "8_$t" "8" "9" "[stage 8/11]" --base main
+  assert_fails "neg_stage_8_$t" "$MUT_BOX" "8_$t" "8" "9" "[stage 8/12]" --base main
 done
-assert_fails "neg_stage_8_lib" "$MUT_BOX" "8_lib" "8" "9" "[stage 8/11]" --base main
+assert_fails "neg_stage_8_lib" "$MUT_BOX" "8_lib" "8" "9" "[stage 8/12]" --base main
 assert_fails "neg_stage_8_empty_list" "$MUT_BOX" "8_empty_list" "8" "9" "lib test filter matches no test" --base main
-assert_fails "neg_stage_9" "$MUT_BOX" "9" "9" "10" "[stage 9/11]" --base main
+assert_fails "neg_stage_9" "$MUT_BOX" "9" "9" "10" "[stage 9/12]" --base main
 assert_fails "neg_stage_9_badref" "$MUT_BOX" "9_badref" "9" "10" "Stage 9 failed (invalid --base ref" --base main
 assert_fails "neg_stage_10_contracts" "$MUT_BOX" "10" "10" "11" "generated TS contracts drifted" --base main
-assert_fails "neg_stage_10_desk_tools" "$MUT_BOX" "10_desk_tools" "10" "11" "[stage 10/11]" --base main
-assert_fails "neg_stage_10_journey" "$MUT_BOX" "10_journey" "10" "11" "[stage 10/11]" --base main
-assert_fails "neg_stage_10_protocol" "$MUT_BOX" "10_protocol" "10" "11" "[stage 10/11]" --base main
-assert_fails "neg_stage_10_desk_db" "$MUT_BOX" "10_desk_db" "10" "11" "[stage 10/11]" --base main
-assert_fails "neg_stage_10_tamper" "$MUT_BOX" "10_tamper" "10" "11" "[stage 10/11]" --base main
-assert_fails "neg_stage_10_parity" "$MUT_BOX" "10_parity" "10" "11" "[stage 10/11]" --base main
-assert_fails "neg_stage_10_drift" "$MUT_BOX" "10_drift" "10" "11" "[stage 10/11]" --base main
+assert_fails "neg_stage_10_desk_tools" "$MUT_BOX" "10_desk_tools" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_journey" "$MUT_BOX" "10_journey" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_protocol" "$MUT_BOX" "10_protocol" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_desk_db" "$MUT_BOX" "10_desk_db" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_tamper" "$MUT_BOX" "10_tamper" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_parity" "$MUT_BOX" "10_parity" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_drift" "$MUT_BOX" "10_drift" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_python" "$MUT_BOX" "10_py" "10" "11" "tracked Python files found" --base main
 assert_fails "neg_stage_10_untracked" "$MUT_BOX" "10_untracked" "10" "11" "untracked generated contract files detected" --base main
-assert_fails "neg_stage_11_g1" "$MUT_BOX" "11_g1" "11" "" "[stage 11/11]" --base main
-assert_fails "neg_stage_11_g3" "$MUT_BOX" "11_g3" "11" "" "[stage 11/11]" --base main
-assert_fails "neg_stage_11_g5" "$MUT_BOX" "11_g5" "11" "" "[stage 11/11]" --base main
-assert_fails "neg_stage_11_e2e" "$MUT_BOX" "11_e2e" "11" "" "[stage 11/11]" --base main
+assert_fails "neg_stage_11_g1" "$MUT_BOX" "11_g1" "11" "12" "[stage 11/12]" --base main
+assert_fails "neg_stage_11_g3" "$MUT_BOX" "11_g3" "11" "12" "[stage 11/12]" --base main
+assert_fails "neg_stage_11_g5" "$MUT_BOX" "11_g5" "11" "12" "[stage 11/12]" --base main
+assert_fails "neg_stage_11_e2e" "$MUT_BOX" "11_e2e" "11" "12" "[stage 11/12]" --base main
+assert_fails "neg_stage_12_redlist_pass" "$MUT_BOX" "12_redlist_pass" "12" "" "red-list unexpected pass" --base main
+assert_fails "neg_stage_12_redlist_harness" "$MUT_BOX" "12_redlist_harness" "12" "" "red-list harness error" --base main
 
-echo "check-adr-ci-ssot-test PASS: parity=11/11 positive=ok negative_controls=${NEG_COUNT}/52"
+echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT}/59"
