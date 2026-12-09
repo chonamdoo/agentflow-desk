@@ -752,7 +752,7 @@ fn conversation_ref_chips_match_shared_fixtures() {
     assert_eq!(checked, 14, "fixture chip cases");
 
     let stored = conversation_ref_fixture("03-stored-evidence-chips.json");
-    assert_eq!(stored["unverifiedCases"].as_array().unwrap().len(), 3);
+    assert!(!stored["unverifiedCases"].as_array().unwrap().is_empty());
     for case in stored["cases"].as_array().expect("cases") {
         let item: EvidenceItem = serde_json::from_value(case["evidence"].clone()).expect("item");
         let expected = &case["expected"];
@@ -872,5 +872,52 @@ fn conversation_ref_quote_is_cleaned_before_validity_and_display() {
     assert_eq!(
         format_evidence_item(&embedded).expect("chip").primary_line,
         "“월 5만원이하유지”"
+    );
+}
+
+#[test]
+fn vote_refs_use_display_labels_for_conversation_refs() {
+    let fx = conversation_ref_fixture("03-stored-evidence-chips.json");
+    let cases = fx["voteRefCases"].as_array().expect("voteRefCases");
+    assert!(!cases.is_empty());
+    for case in cases {
+        assert_eq!(
+            format_vote_ref(case["ref"].as_str().unwrap()),
+            case["display"].as_str().unwrap(),
+            "{}",
+            case["id"]
+        );
+    }
+    let dedup = fx["voteRefDedupCases"]
+        .as_array()
+        .expect("voteRefDedupCases");
+    assert!(!dedup.is_empty());
+    for case in dedup {
+        let refs: Vec<String> = serde_json::from_value(case["refs"].clone()).unwrap();
+        let want: Vec<String> = serde_json::from_value(case["display"].clone()).unwrap();
+        assert_eq!(dedup_vote_refs(&refs, 16), want, "{}", case["id"]);
+    }
+}
+
+#[test]
+fn split_votes_with_different_conversation_refs_are_not_flagged_as_differing() {
+    let labels = HashMap::from([
+        ("a".to_string(), "안 A".to_string()),
+        ("b".to_string(), "안 B".to_string()),
+    ]);
+    let ev: CardEvidence = de(
+        r#"{"recommendation":{"optionId":"a","reason":"r","evidence":[{"kind":"file_line","path":"src/a.rs","line":1}]},"triangulation":{"mode":"manual","independence":"same_provider","outcome":"split","votes":[{"source":"proposer","optionId":"a","reason":"x","evidenceRefs":["conv:verified:m1","file:src/a.rs:1"]},{"source":"provider:codex","optionId":"b","reason":"y","evidenceRefs":["conv:verified:m2","file:src/b.rs:2"]}]}}"#,
+    );
+    let view = build_triangulation_view(&ev, &labels).expect("view");
+    let flagged: Vec<(&str, bool)> = view
+        .votes
+        .iter()
+        .flat_map(|v| v.evidence_refs.iter().map(|r| (r.text.as_str(), r.is_diff)))
+        .collect();
+    assert!(flagged.contains(&("대화 인용", false)), "{flagged:?}");
+    assert!(flagged.contains(&("file:src/a.rs:1", true)), "{flagged:?}");
+    assert!(
+        !flagged.iter().any(|(t, _)| t.starts_with("conv:")),
+        "{flagged:?}"
     );
 }

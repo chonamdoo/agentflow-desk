@@ -499,14 +499,36 @@ pub fn format_evidence_check_summary(verified: usize, failed: usize) -> Option<S
     }
 }
 
+pub const VOTE_REF_PURGED_CONVERSATION_KO: &str = "삭제된 인용";
+pub const VOTE_REF_CONVERSATION_KO: &str = "대화 인용";
+
+pub fn format_vote_ref(raw: &str) -> String {
+    let clean = sanitize_single_line_text(raw);
+    if clean == "conv:purged" {
+        VOTE_REF_PURGED_CONVERSATION_KO.to_string()
+    } else if clean.starts_with("conv:") {
+        VOTE_REF_CONVERSATION_KO.to_string()
+    } else {
+        clean
+    }
+}
+
+pub fn dedup_vote_refs(items: &[String], max_items: usize) -> Vec<String> {
+    dedup_refs_with(items, max_items, format_vote_ref)
+}
+
 fn dedup_clean_refs(items: &[String], max_items: usize) -> Vec<String> {
+    dedup_refs_with(items, max_items, sanitize_single_line_text)
+}
+
+fn dedup_refs_with(items: &[String], max_items: usize, display: fn(&str) -> String) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for raw in items {
         if out.len() >= max_items {
             break;
         }
-        let clean = sanitize_single_line_text(raw);
+        let clean = display(raw);
         if !clean.is_empty() && seen.insert(clean.clone()) {
             out.push(clean);
         }
@@ -551,7 +573,7 @@ pub fn build_triangulation_view(
             has_verifier_vote = true;
         }
         let reason = sanitize_single_line_text(&vote.reason);
-        let refs = dedup_clean_refs(&vote.evidence_refs, MAX_TRIANGULATION_EVIDENCE_REFS);
+        let refs = dedup_vote_refs(&vote.evidence_refs, MAX_TRIANGULATION_EVIDENCE_REFS);
         filtered.push((vote, opt_id, reason, refs));
     }
 
