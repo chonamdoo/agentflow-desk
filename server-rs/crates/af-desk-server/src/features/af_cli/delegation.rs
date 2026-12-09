@@ -1365,15 +1365,27 @@ pub async fn abort_af_delegation_best_effort(
         tamper_verdict_sha256: None,
         receipt_json: Some(Value::Object(receipt_obj)),
     };
-    let cancelled = matches!(
-        run_db(db, move |d| d.update_af_delegation_status(&upd)).await,
-        Ok((_, true))
-    );
+    let transition = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
     sync_db_events_and_notify(db, realtime).await;
-    if !cancelled {
+    if matches!(transition, Ok((_, false))) {
         return;
     }
+    send_af_abort_and_record(
+        db,
+        realtime,
+        data_dir,
+        project_path,
+        delegation_id,
+        af_run_id,
+    )
+    .await;
+}
 
+async fn invoke_user_abort(
+    data_dir: &Path,
+    project_path: &Path,
+    af_run_id: &str,
+) -> Option<&'static str> {
     let abort_argv = vec![
         "abort".to_string(),
         "--run".to_string(),
@@ -1393,12 +1405,23 @@ pub async fn abort_af_delegation_best_effort(
         publish_credential: None,
     })
     .await;
-    let abort_failure = match abort_result {
+    match abort_result {
         Ok(out) if out.timed_out => Some("af_abort_timeout"),
         Ok(out) if out.code != Some(0) => Some("af_abort_failed"),
         Ok(_) => None,
         Err(_) => Some("af_abort_unavailable"),
-    };
+    }
+}
+
+async fn send_af_abort_and_record(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    project_path: &Path,
+    delegation_id: &str,
+    af_run_id: &str,
+) {
+    let abort_failure = invoke_user_abort(data_dir, project_path, af_run_id).await;
     let did = delegation_id.to_string();
     let _ = run_db(db, move |d| match abort_failure {
         Some(code) => d.record_af_abort_outcome(&did, "failed", Some(code)),
@@ -1406,6 +1429,41 @@ pub async fn abort_af_delegation_best_effort(
     })
     .await;
     sync_db_events_and_notify(db, realtime).await;
+}
+
+async fn retry_pending_abort_on_boot(
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+    data_dir: PathBuf,
+    rec: AfDelegationRecord,
+) {
+    let did = rec.delegation_id.clone();
+    let af_run_id = rec
+        .af_run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let repo_id = rec.repo_id.clone();
+    let project = run_db(&db, move |d| d.get_project(&repo_id)).await.ok();
+    let (Some(af_run_id), Some(project)) = (af_run_id, project) else {
+        let _ = run_db(&db, move |d| {
+            d.record_af_abort_outcome(&did, "unknown", Some("af_abort_target_unavailable"))
+        })
+        .await;
+        sync_db_events_and_notify(&db, &realtime).await;
+        return;
+    };
+    let project_path = PathBuf::from(&project.path);
+    if !project_path.is_dir() {
+        let _ = run_db(&db, move |d| {
+            d.record_af_abort_outcome(&did, "unknown", Some("project_path_unavailable"))
+        })
+        .await;
+        sync_db_events_and_notify(&db, &realtime).await;
+        return;
+    }
+    send_af_abort_and_record(&db, &realtime, &data_dir, &project_path, &did, &af_run_id).await;
 }
 
 pub struct AfDelegationPollContext {
@@ -1530,6 +1588,16 @@ pub fn resume_active_af_delegations_on_boot(
         Ok(list) => list,
         Err(_) => return 0,
     };
+    if let Ok(pending) = db.list_af_delegations_pending_abort() {
+        for rec in pending {
+            tokio::spawn(retry_pending_abort_on_boot(
+                Arc::clone(&db),
+                Arc::clone(&realtime),
+                data_dir.clone(),
+                rec,
+            ));
+        }
+    }
     let mut resumed = 0usize;
     for (idx, rec) in active.into_iter().enumerate() {
         let origin = reconstruct_delegation_origin(&rec);
@@ -1809,7 +1877,7 @@ pub async fn poll_af_delegation_until_terminal(
     macro_rules! settle {
         ($outcome:expr, $poll:lifetime) => {
             match $outcome {
-                FinalizeOutcome::Settled => return,
+                FinalizeOutcome::Settled | FinalizeOutcome::Gone => return,
                 FinalizeOutcome::Interrupted => continue $poll,
                 FinalizeOutcome::Unrecorded => {
                     consecutive_unobservable = consecutive_unobservable.saturating_add(1);
@@ -1820,7 +1888,7 @@ pub async fn poll_af_delegation_until_terminal(
         };
         ($outcome:expr, $poll:lifetime, $label:lifetime) => {
             match $outcome {
-                FinalizeOutcome::Settled => return,
+                FinalizeOutcome::Settled | FinalizeOutcome::Gone => return,
                 FinalizeOutcome::Interrupted => continue $poll,
                 FinalizeOutcome::Unrecorded => {
                     consecutive_unobservable = consecutive_unobservable.saturating_add(1);
@@ -1883,7 +1951,10 @@ pub async fn poll_af_delegation_until_terminal(
                 &ctx.request_id,
                 &ctx.project_id,
             ) {
-                if !matches!(polled, PolledAfRunStatus::Done { .. }) {
+                if matches!(
+                    polled,
+                    PolledAfRunStatus::Running | PolledAfRunStatus::NeedsYou
+                ) {
                     consecutive_unobservable = 0;
                     unobservable_since = None;
                 }
@@ -1953,6 +2024,7 @@ pub async fn poll_af_delegation_until_terminal(
                                 .await;
                                 let (verdict, base_commit, step_id) = match tamper {
                                     TamperCondition::Interrupted => continue 'poll,
+                                    TamperCondition::Gone => return,
                                     TamperCondition::Retry(reason) => {
                                         consecutive_unobservable =
                                             consecutive_unobservable.saturating_add(1);
@@ -2282,6 +2354,7 @@ enum TamperCondition {
     },
     Interrupted,
     Retry(&'static str),
+    Gone,
 }
 
 async fn evaluate_tamper_condition(
@@ -2298,8 +2371,10 @@ async fn evaluate_tamper_condition(
         return TamperCondition::Interrupted;
     }
     let did = ctx.delegation_id.clone();
-    let Ok(record) = run_db(&ctx.db, move |d| d.get_af_delegation(&did)).await else {
-        return TamperCondition::Retry("delegation_persist_failed");
+    let record = match run_db(&ctx.db, move |d| d.get_af_delegation(&did)).await {
+        Ok(record) => record,
+        Err(DbError::NotFound { .. }) => return TamperCondition::Gone,
+        Err(_) => return TamperCondition::Retry("delegation_persist_failed"),
     };
     let Some(base_commit) = base_oid.map(ToString::to_string) else {
         return failed("tamper_base_unavailable");
@@ -2336,6 +2411,7 @@ enum FinalizeOutcome {
     Settled,
     Interrupted,
     Unrecorded,
+    Gone,
 }
 
 const FINALIZE_DB_ATTEMPTS: u32 = 3;
@@ -2370,6 +2446,9 @@ async fn finalize_delegation(
     };
     let mut transitioned = None;
     for attempt in 0..FINALIZE_DB_ATTEMPTS {
+        if attempt > 0 && poll_interrupted(ctx).await {
+            return FinalizeOutcome::Interrupted;
+        }
         let result = match completion.clone() {
             Some(completion) => {
                 run_db(&ctx.db, move |d| {
@@ -2382,9 +2461,13 @@ async fn finalize_delegation(
                 run_db(&ctx.db, move |d| d.update_af_delegation_status(&upd)).await
             }
         };
-        if let Ok((_, changed)) = result {
-            transitioned = Some(changed);
-            break;
+        match result {
+            Ok((_, changed)) => {
+                transitioned = Some(changed);
+                break;
+            }
+            Err(DbError::NotFound { .. }) => return FinalizeOutcome::Gone,
+            Err(_) => {}
         }
         if attempt + 1 < FINALIZE_DB_ATTEMPTS {
             tokio::time::sleep(Duration::from_millis(100 * u64::from(attempt + 1))).await;

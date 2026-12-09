@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -103,39 +104,83 @@ fn parse_name_status(raw: &[u8]) -> Result<Vec<ChangedFile>, GitDiffError> {
     let mut files = Vec::new();
     while let Some(code) = tokens.next() {
         let path = tokens.next().ok_or(GitDiffError::Malformed)?;
-        let (status, previous_path, path) = match code.as_bytes().first() {
-            Some(b'A') => (ChangedFileStatus::Added, None, path),
-            Some(b'M') => (ChangedFileStatus::Modified, None, path),
-            Some(b'D') => (ChangedFileStatus::Deleted, None, path),
-            Some(b'T') => (ChangedFileStatus::TypeChanged, None, path),
-            Some(b'R') => {
-                let new_path = tokens.next().ok_or(GitDiffError::Malformed)?;
-                (ChangedFileStatus::Renamed, Some(path.to_string()), new_path)
-            }
+        let status = match code.as_bytes().first() {
+            Some(b'A') => ChangedFileStatus::Added,
+            Some(b'M') => ChangedFileStatus::Modified,
+            Some(b'D') => ChangedFileStatus::Deleted,
+            Some(b'T') => ChangedFileStatus::TypeChanged,
             _ => return Err(GitDiffError::Malformed),
         };
         files.push(ChangedFile {
             path: path.to_string(),
             status,
-            previous_path,
+            previous_path: None,
         });
     }
     Ok(files)
 }
 
+const GIT_FIXED_PATH: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
+
+static ORIGINAL_PATH: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+static GIT_PROGRAM: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn capture_original_path() {
+    ORIGINAL_PATH.get_or_init(|| std::env::var_os("PATH"));
+}
+
+pub fn resolve_git_program(
+    fixed_path: &str,
+    original_path: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let fixed = std::env::split_paths(fixed_path);
+    let original = original_path
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten();
+    fixed
+        .chain(original)
+        .map(|dir| dir.join("git"))
+        .find(|candidate| {
+            candidate
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
+fn git_program() -> &'static Path {
+    GIT_PROGRAM.get_or_init(|| {
+        let original = ORIGINAL_PATH.get_or_init(|| std::env::var_os("PATH"));
+        resolve_git_program(GIT_FIXED_PATH, original.as_deref())
+            .unwrap_or_else(|| PathBuf::from("git"))
+    })
+}
+
+pub fn worktree_root(path: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+        .unwrap_or(canonical)
+}
+
 async fn run_git(repo: &Path, args: &[&str], cap: usize) -> Result<Vec<u8>, GitDiffError> {
-    let mut command = Command::new("git");
+    let mut command = Command::new(git_program());
+    let safe_directory = format!("safe.directory={}", worktree_root(repo).display());
     command
         .arg("-C")
         .arg(repo)
         .args([
             "--no-pager",
             "-c",
+            safe_directory.as_str(),
+            "-c",
             "core.quotepath=false",
             "-c",
             "diff.context=3",
             "-c",
-            "diff.renames=true",
+            "diff.renames=false",
             "-c",
             "diff.ignoreSubmodules=none",
             "-c",
@@ -149,7 +194,7 @@ async fn run_git(repo: &Path, args: &[&str], cap: usize) -> Result<Vec<u8>, GitD
         ])
         .args(args)
         .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+        .env("PATH", GIT_FIXED_PATH)
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -213,7 +258,7 @@ pub async fn commit_diff(
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
-            "--find-renames=50%",
+            "--no-renames",
             "--unified=3",
             "--ignore-submodules=none",
             "--submodule=short",
@@ -235,7 +280,7 @@ pub async fn commit_diff(
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
-            "--find-renames=50%",
+            "--no-renames",
             "--ignore-submodules=none",
             base_commit,
             head_commit,

@@ -1500,6 +1500,7 @@ async fn spawn_server_inner(
     trust_anchors: TrustAnchorsArg,
     extras: SpawnServerExtras,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    crate::features::af_cli::tamper_verdict_gate::capture_original_path();
     let listener = bind_listener(&config.host, config.port).await?;
     let local_addr = listener.local_addr()?;
     let mut inner_state = ServerState::from_config_inner(

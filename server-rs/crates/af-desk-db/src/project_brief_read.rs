@@ -72,6 +72,69 @@ pub struct SealedAfRunReceiptInfo {
     pub sealed_at: Option<String>,
 }
 
+fn table_exists(conn: &Connection, name: &str) -> Result<bool, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+            [name],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn append_af_run_seal_receipts(
+    conn: &Connection,
+    project_id: &str,
+    wanted: &BTreeSet<String>,
+    out: &mut BTreeMap<String, SealedAfRunReceiptInfo>,
+) -> Result<(), DbError> {
+    let unsealed: Vec<&String> = wanted.iter().filter(|id| !out.contains_key(*id)).collect();
+    if unsealed.is_empty()
+        || !table_exists(conn, "af_run_seals")?
+        || !table_exists(conn, "af_delegations")?
+    {
+        return Ok(());
+    }
+    let seal_placeholders: String = (0..unsealed.len())
+        .map(|idx| format!("?{}", idx + 2))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let seal_sql = format!(
+        "SELECT s.delegation_id, s.af_run_id, s.artifact_sha256, s.sealed_at \
+         FROM af_run_seals s \
+         INNER JOIN af_delegations del ON del.delegation_id = s.delegation_id \
+         WHERE del.repo_id = ?1 \
+           AND del.status = 'DONE_VERIFIED' \
+           AND s.af_run_id IN ({seal_placeholders}) \
+         ORDER BY s.sealed_at DESC, s.delegation_id DESC"
+    );
+    let mut seal_params: Vec<&dyn ToSql> = Vec::with_capacity(unsealed.len() + 1);
+    seal_params.push(&project_id as &dyn ToSql);
+    for id in &unsealed {
+        seal_params.push(*id as &dyn ToSql);
+    }
+    let mut seal_stmt = conn.prepare(&seal_sql)?;
+    let seal_rows = seal_stmt.query_map(rusqlite::params_from_iter(seal_params), |r| {
+        let delegation_id: String = r.get(0)?;
+        let af_run_id: String = r.get(1)?;
+        let artifact_sha256: String = r.get(2)?;
+        let sealed_at_raw: SqlValue = r.get(3)?;
+        Ok(SealedAfRunReceiptInfo {
+            deliverable_id: format!("af_run_seal:{delegation_id}"),
+            af_run_id,
+            sealed_sha256: artifact_sha256.clone(),
+            artifact_sha256: Some(artifact_sha256),
+            sealed_at: format_sealed_at(sealed_at_raw),
+        })
+    })?;
+    for row in seal_rows {
+        let receipt = row?;
+        out.entry(receipt.af_run_id.clone()).or_insert(receipt);
+    }
+    Ok(())
+}
+
 /// Computes `(capability = 'project.read' scope) intersect (registered non-archived projects)` on every call.
 pub fn resolve_bot_project_readable_ids(
     conn: &Connection,
@@ -428,7 +491,9 @@ impl DeskDb {
                 )
                 .optional()?;
             if has_table.is_none() {
-                return Ok(BTreeMap::new());
+                let mut out = BTreeMap::new();
+                append_af_run_seal_receipts(conn, project_id, &wanted, &mut out)?;
+                return Ok(out);
             }
 
             let has_delegations = conn
@@ -589,50 +654,7 @@ impl DeskDb {
                 }
             }
 
-            let unsealed: Vec<String> = wanted
-                .iter()
-                .filter(|id| !out.contains_key(*id))
-                .cloned()
-                .collect();
-            if !unsealed.is_empty() && has_delegations {
-                let seal_placeholders: String = (0..unsealed.len())
-                    .map(|idx| format!("?{}", idx + 2))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let seal_sql = format!(
-                    "SELECT s.delegation_id, s.af_run_id, s.artifact_sha256, s.sealed_at \
-                     FROM af_run_seals s \
-                     INNER JOIN af_delegations del ON del.delegation_id = s.delegation_id \
-                     WHERE del.repo_id = ?1 \
-                       AND del.status = 'DONE_VERIFIED' \
-                       AND s.af_run_id IN ({seal_placeholders}) \
-                     ORDER BY s.sealed_at DESC, s.delegation_id DESC"
-                );
-                let mut seal_params: Vec<&dyn ToSql> = Vec::with_capacity(unsealed.len() + 1);
-                seal_params.push(&project_id as &dyn ToSql);
-                for id in &unsealed {
-                    seal_params.push(id as &dyn ToSql);
-                }
-                let mut seal_stmt = conn.prepare(&seal_sql)?;
-                let seal_rows =
-                    seal_stmt.query_map(rusqlite::params_from_iter(seal_params), |r| {
-                        let delegation_id: String = r.get(0)?;
-                        let af_run_id: String = r.get(1)?;
-                        let artifact_sha256: String = r.get(2)?;
-                        let sealed_at_raw: SqlValue = r.get(3)?;
-                        Ok(SealedAfRunReceiptInfo {
-                            deliverable_id: format!("af_run_seal:{delegation_id}"),
-                            af_run_id,
-                            sealed_sha256: artifact_sha256.clone(),
-                            artifact_sha256: Some(artifact_sha256),
-                            sealed_at: format_sealed_at(sealed_at_raw),
-                        })
-                    })?;
-                for row in seal_rows {
-                    let receipt = row?;
-                    out.entry(receipt.af_run_id.clone()).or_insert(receipt);
-                }
-            }
+            append_af_run_seal_receipts(conn, project_id, &wanted, &mut out)?;
             Ok(out)
         })
     }

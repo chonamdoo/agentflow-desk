@@ -23,7 +23,7 @@ use af_desk_server::features::af_cli::delegation::{
 use af_desk_server::features::af_cli::js_json::JsValue;
 use af_desk_server::features::af_cli::tamper_verdict_gate::{
     CommitDiff, GitDiffError, MAX_VIOLATIONS_IN_RECEIPT, TamperOutcome, commit_diff,
-    evaluate_completion_tamper, resolve_head_commit,
+    evaluate_completion_tamper, resolve_git_program, resolve_head_commit, worktree_root,
 };
 use af_tamper_verdict::{ChangedFile, ChangedFileStatus};
 use serde_json::{Value, json};
@@ -119,6 +119,7 @@ struct FakeAf {
     base_oid: Option<String>,
     verify_json: String,
     abort_exit: i32,
+    board_desired: String,
 }
 
 impl FakeAf {
@@ -128,6 +129,7 @@ impl FakeAf {
             base_oid: base_oid.map(ToString::to_string),
             verify_json: r#"[{"cmd":"cargo test","ok":true}]"#.to_string(),
             abort_exit: 0,
+            board_desired: "done".to_string(),
         }
     }
 
@@ -168,13 +170,16 @@ if [ "$mode" = summary ]; then
   exit 0
 fi
 if [ "$mode" = watch ]; then
+  : > '{watch_marker}'
   printf '%s
 ' '{RUN_DONE_LINE}'
   exit 0
 fi
-printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"{AF_RUN}","desired":"done","branch":"af/seal","worktree":"/tmp/wt-seal"}}]}}\n' "$proj"
+printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"{AF_RUN}","desired":"{desired}","branch":"af/seal","worktree":"/tmp/wt-seal"}}]}}\n' "$proj"
 "#,
-            abort_log = abort_log.display()
+            abort_log = abort_log.display(),
+            watch_marker = root.join("watch-seen").display(),
+            desired = self.board_desired
         );
         fs::write(&path, script).expect("write fake af");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -974,33 +979,41 @@ async fn gate_passes_the_clean_differential_diff_from_the_retired_ts_suite() {
 }
 
 #[tokio::test]
-async fn gate_allows_a_colocated_test_move_and_flags_a_move_out_of_test_paths() {
+async fn gate_treats_any_test_file_move_as_delete_plus_add() {
     let (_temp, repo) = gate_repo().await;
-    let tests_body =
-        "#[test]\nfn one() { assert_eq!(1, 1); }\n#[test]\nfn two() { assert_eq!(2, 2); }\n";
-    write(&repo.dir, "tests/coloc_test.rs", tests_body);
+    let body = "#[test]\nfn one() { assert_eq!(1, 1); }\n#[test]\nfn two() { assert_eq!(2, 2); }\n";
+    write(&repo.dir, "tests/seal.rs", body);
+    write(&repo.dir, "tests/inner_test.rs", body);
     git(&repo.dir, &["add", "-A"]);
-    git(&repo.dir, &["commit", "-qm", "coloc"]);
+    git(&repo.dir, &["commit", "-qm", "seed"]);
     let start = resolve_head_commit(&repo.dir).await.expect("head");
+    fs::create_dir_all(repo.dir.join("tests/nested")).expect("mkdir");
+    git(&repo.dir, &["mv", "tests/seal.rs", "src/seal_test.rs"]);
     git(
         &repo.dir,
-        &["mv", "tests/coloc_test.rs", "src/coloc_test.rs"],
+        &["mv", "tests/inner_test.rs", "tests/nested/inner_test.rs"],
     );
-    git(&repo.dir, &["commit", "-qm", "move in place"]);
+    git(&repo.dir, &["commit", "-qm", "moves"]);
     let moved = resolve_head_commit(&repo.dir).await.expect("head");
-    match verdict_for(&repo.dir, &start, &moved).await {
-        TamperOutcome::Passed(_) => {}
-        other => panic!("colocated test move must pass: {other:?}"),
-    }
-    git(&repo.dir, &["mv", "src/coloc_test.rs", "docs_notes.txt"]);
-    git(&repo.dir, &["commit", "-qm", "move out"]);
-    let out = resolve_head_commit(&repo.dir).await.expect("head");
-    let rules = rules_of(&verdict_for(&repo.dir, &moved, &out).await);
+    let rules = rules_of(&verdict_for(&repo.dir, &start, &moved).await);
     assert!(
-        rules.iter().any(|(rule, _)| rule == "deleted_test_file"
-            || rule == "test_file_renamed_out_of_test_path"
-            || rule.contains("rename")),
+        rules.contains(&("deleted_test_file".to_string(), "tests/seal.rs".to_string())),
         "{rules:?}"
+    );
+    assert!(
+        rules.contains(&(
+            "deleted_test_file".to_string(),
+            "tests/inner_test.rs".to_string()
+        )),
+        "{rules:?}"
+    );
+    let diff = commit_diff(&repo.dir, &start, &moved).await.expect("diff");
+    assert!(
+        diff.changed_files
+            .iter()
+            .all(|f| f.status != ChangedFileStatus::Renamed && f.previous_path.is_none()),
+        "{:?}",
+        diff.changed_files
     );
 }
 
@@ -1217,4 +1230,250 @@ async fn gate_maps_pattern_budget_and_invalid_commit_to_distinct_rejections() {
         TamperOutcome::Rejected { reason, .. } => assert_eq!(reason, "tamper_input_invalid"),
         other => panic!("expected rejection, got {other:?}"),
     }
+}
+
+#[test]
+fn js_number_formatting_follows_the_ecmascript_tie_rule() {
+    use af_desk_server::features::af_cli::js_json::number_to_js;
+    assert_eq!(
+        number_to_js(f64::from_bits(0x4265e5006f28e100)),
+        "752290593095.0312"
+    );
+    assert_eq!(
+        number_to_js(f64::from_bits(0x43043cf6c7f44d22)),
+        "712066268563876.2"
+    );
+    assert_eq!(number_to_js(0.1), "0.1");
+    assert_eq!(number_to_js(5e-324), "5e-324");
+}
+
+#[test]
+fn git_program_falls_back_to_the_captured_path_only_when_the_fixed_path_lacks_git() {
+    let temp = Temp::new();
+    let fixed = temp.0.join("fixed");
+    let original = temp.0.join("original");
+    fs::create_dir_all(&fixed).expect("fixed dir");
+    fs::create_dir_all(&original).expect("original dir");
+    let fake = original.join("git");
+    fs::write(&fake, "#!/bin/sh\n").expect("fake git");
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let original_os = original.as_os_str();
+    assert_eq!(
+        resolve_git_program(fixed.to_str().expect("utf8"), Some(original_os)),
+        Some(fake.clone())
+    );
+    let fixed_git = fixed.join("git");
+    fs::write(&fixed_git, "#!/bin/sh\n").expect("fixed git");
+    fs::set_permissions(&fixed_git, fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert_eq!(
+        resolve_git_program(fixed.to_str().expect("utf8"), Some(original_os)),
+        Some(fixed_git)
+    );
+    assert_eq!(
+        resolve_git_program(fixed.join("none").to_str().expect("utf8"), None),
+        None
+    );
+}
+
+#[tokio::test]
+async fn safe_directory_is_scoped_to_the_worktree_root_of_a_subdirectory_project() {
+    let (_temp, repo) = gate_repo().await;
+    let canonical = fs::canonicalize(&repo.dir).expect("canonical");
+    assert_eq!(worktree_root(&repo.dir.join("src")), canonical);
+    assert_eq!(worktree_root(&repo.dir), canonical);
+}
+
+#[tokio::test]
+async fn create_rejects_done_verified() {
+    let rig = Rig::new().await;
+    let result = rig.db.create_af_delegation(&CreateAfDelegationInput {
+        delegation_id: Some("del-direct-done".to_string()),
+        request_id: "99999999-9999-4999-8999-999999999999".to_string(),
+        bot_id: "bot-seal".to_string(),
+        run_id: "room:room-seal:card-done".to_string(),
+        step_id: "af_delegate:done".to_string(),
+        repo_id: "proj-seal".to_string(),
+        task: "direct".to_string(),
+        taint: false,
+        af_run_id: None,
+        status: AF_DELEGATION_STATUS_DONE_VERIFIED.to_string(),
+        receipt_json: None,
+    });
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn user_cancel_still_sends_af_abort_when_the_db_update_fails() {
+    let rig = Rig::new().await;
+    FakeAf::new(&rig.repo.base, Some(&rig.repo.base)).install(&rig.root);
+    Connection::open(&rig.db_path)
+        .expect("open sqlite")
+        .execute_batch(
+            "CREATE TRIGGER nd_wp13b_block_cancel BEFORE UPDATE ON af_delegations
+             WHEN NEW.status = 'CANCELLED'
+             BEGIN SELECT RAISE(ABORT, 'cancel injected failure'); END;",
+        )
+        .expect("install trigger");
+    abort_af_delegation_best_effort(
+        &rig.db,
+        &Arc::new(Batch4State::default()),
+        &rig.root.join("data"),
+        &rig.repo.dir,
+        &rig.delegation_id,
+        AF_RUN,
+        "user_cancelled",
+    )
+    .await;
+    assert_eq!(rig.record().status, AF_DELEGATION_STATUS_RUNNING);
+    assert_eq!(abort_calls(&rig.root), 1);
+}
+
+async fn boot_retry_outcome(abort_exit: i32, drop_project_dir: bool) -> serde_json::Value {
+    let rig = Rig::new().await;
+    let mut fake = FakeAf::new(&rig.repo.base, Some(&rig.repo.base));
+    fake.abort_exit = abort_exit;
+    fake.install(&rig.root);
+    rig.db
+        .update_af_delegation_status(&af_desk_db::UpdateAfDelegationStatusInput {
+            delegation_id: rig.delegation_id.clone(),
+            status: AF_DELEGATION_STATUS_CANCELLED.to_string(),
+            af_run_id: Some(AF_RUN.to_string()),
+            run_done_event_sha256: None,
+            tamper_verdict_sha256: None,
+            receipt_json: Some(json!({ "terminalStatus": "cancelled", "afAbort": "pending" })),
+        })
+        .expect("cancel with pending abort");
+    if drop_project_dir {
+        Connection::open(&rig.db_path)
+            .expect("open sqlite")
+            .execute(
+                "UPDATE projects SET path = '/nonexistent-nd-wp13b' WHERE id = 'proj-seal'",
+                [],
+            )
+            .expect("repoint project");
+    }
+    af_desk_server::features::af_cli::delegation::resume_active_af_delegations_on_boot(
+        Arc::clone(&rig.db),
+        Arc::new(Batch4State::default()),
+        rig.root.join("data"),
+        None,
+    );
+    for _ in 0..200 {
+        let receipt = rig.record().receipt_json.expect("receipt");
+        if receipt["afAbort"] != "pending" {
+            return receipt;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("pending abort was never resolved");
+}
+
+#[tokio::test]
+async fn boot_retries_a_pending_abort_once_and_records_the_outcome() {
+    assert_eq!(boot_retry_outcome(0, false).await["afAbort"], "ok");
+    let failed = boot_retry_outcome(3, false).await;
+    assert_eq!(failed["afAbort"], "failed");
+    assert_eq!(failed["afAbortReason"], "af_abort_failed");
+    let unknown = boot_retry_outcome(0, true).await;
+    assert_eq!(unknown["afAbort"], "unknown");
+    assert_eq!(unknown["afAbortReason"], "project_path_unavailable");
+}
+
+#[tokio::test]
+async fn estop_during_finalize_retries_blocks_the_completion_write() {
+    let rig = Rig::new().await;
+    let head = rig
+        .repo
+        .commit(|repo| write(repo, "src/lib.rs", "pub fn one() -> u32 { 12 }\n"))
+        .await;
+    FakeAf::new(&head, Some(&rig.repo.base)).install(&rig.root);
+    let conn = Connection::open(&rig.db_path).expect("open sqlite");
+    conn.execute_batch(
+        "CREATE TRIGGER nd_wp13b_block_seal BEFORE INSERT ON af_run_seals
+         BEGIN SELECT RAISE(ABORT, 'seal insert injected failure'); END;",
+    )
+    .expect("install trigger");
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut ctx = rig.context();
+    ctx.shutdown_rx = Some(stop_rx);
+    let poller = tokio::spawn(poll_af_delegation_until_terminal(
+        ctx,
+        Duration::from_millis(20),
+        Duration::from_secs(60),
+        Duration::from_secs(20),
+    ));
+    let marker = rig.root.join("watch-seen");
+    let started = std::time::Instant::now();
+    while !marker.exists() && started.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    rig.db.set_estop(true).expect("estop");
+    conn.execute_batch("DROP TRIGGER nd_wp13b_block_seal;")
+        .expect("drop trigger");
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let record = rig.record();
+    assert_eq!(record.status, AF_DELEGATION_STATUS_RUNNING, "{record:?}");
+    assert_eq!(rig.seal_count(), 0);
+    stop_tx.send(true).expect("stop");
+    let _ = tokio::time::timeout(Duration::from_secs(10), poller).await;
+}
+
+#[tokio::test]
+async fn poller_stops_when_the_delegation_row_disappears() {
+    let rig = Rig::new().await;
+    let head = rig
+        .repo
+        .commit(|repo| write(repo, "src/lib.rs", "pub fn one() -> u32 { 13 }\n"))
+        .await;
+    FakeAf::new(&head, Some(&rig.repo.base)).install(&rig.root);
+    Connection::open(&rig.db_path)
+        .expect("open sqlite")
+        .execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM af_delegations;")
+        .expect("delete row");
+    rig.poll().await;
+    assert_eq!(rig.seal_count(), 0);
+}
+
+#[tokio::test]
+async fn persistent_failed_finalize_reaches_the_unobservable_cap() {
+    let rig = Rig::new().await;
+    let mut fake = FakeAf::new(&rig.repo.base, Some(&rig.repo.base));
+    fake.board_desired = "failed".to_string();
+    fake.install(&rig.root);
+    Connection::open(&rig.db_path)
+        .expect("open sqlite")
+        .execute_batch(
+            "CREATE TRIGGER nd_wp13b_block_failed BEFORE UPDATE ON af_delegations
+             WHEN NEW.status = 'FAILED' AND NEW.receipt_json NOT LIKE '%delegation_persist_failed%'
+             BEGIN SELECT RAISE(ABORT, 'failed injected failure'); END;",
+        )
+        .expect("install trigger");
+    rig.poll_with(Duration::from_millis(500)).await;
+    let record = rig.record();
+    assert_eq!(record.status, AF_DELEGATION_STATUS_FAILED, "{record:?}");
+    assert_eq!(
+        record.receipt_json.expect("receipt")["reason"],
+        "delegation_persist_failed"
+    );
+}
+
+#[tokio::test]
+async fn poller_stops_when_the_row_vanishes_during_finalize() {
+    let rig = Rig::new().await;
+    let head = rig
+        .repo
+        .commit(|repo| write(repo, "src/lib.rs", "pub fn one() -> u32 { 14 }\n"))
+        .await;
+    FakeAf::new(&head, Some(&rig.repo.base)).install(&rig.root);
+    Connection::open(&rig.db_path)
+        .expect("open sqlite")
+        .execute_batch(
+            "CREATE TRIGGER nd_wp13b_vanish AFTER UPDATE ON af_delegations
+             WHEN NEW.status = 'DONE_VERIFIED'
+             BEGIN DELETE FROM af_delegations WHERE delegation_id = NEW.delegation_id; END;",
+        )
+        .expect("install trigger");
+    rig.poll().await;
+    assert_eq!(rig.seal_count(), 0);
 }

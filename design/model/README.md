@@ -297,7 +297,7 @@ L1의 공정성 가정(명시): (1) 서버는 결국 살아 있고 estop은 결�
 
 **WP-13 의무.** `af_delegations`의 `DONE_VERIFIED`와 `af_run_seals`(코딩 위임 `type = 'af_run'` 봉인, 저장소 결정은 CONTRACTS 변경 기록 2026-12-09) 행은 한 트랜잭션이다(R2). 모델은 둘을 한 걸음으로 본다.
 
-**현재 코드와 다른 점.** request-id 결정적 UUIDv5, 승인 CAS·위임 행·request-id 한 트랜잭션, estop 깃발·epoch 재확인(호스트 id 조회 전과 `af start` 직전), start-attempted 표지, 폴러·부팅 재개의 estop 대기는 WP-11에서 구현됐다.
+**현재 코드와 다른 점.** request-id 결정적 UUIDv5, 승인 CAS·위임 행·request-id 한 트랜잭션, estop 깃발·epoch 재확인(호스트 id 조회 전과 `af start` 직전), start-attempted 표지, 폴러·부팅 재개의 estop 대기는 WP-11에서 구현됐다. 조건 1·2는 WP-12가, 조건 3·영수증·봉인·사용자 취소 뒤 `af abort` 결과 기록(부팅 재시도 포함)은 WP-13 2부가 구현했다.
 - `NEEDS_YOU`는 코드에서 `af` 쪽 `waiting_on`이고, 모델에서는 소유자 예외 대기다.
 - 폴링 기한 실패(`FAILED`, `delegation_poll_timeout`)는 모델에 없다. 이 행을 나중에 `DONE_VERIFIED`로 바꾸던 조정 경로는 WP-13 2부에서 지웠다(끝 상태 행은 다시 쓰지 않는다, R1).
 - 조건 3(서버가 계산한 `git diff --text`의 변조 판정), 영수증 8필드, `tamper_verdict_sha256`, `af_run_seals` 봉인(`DONE_VERIFIED`와 한 트랜잭션), 사용자 취소 뒤 `af abort` 실패 기록(`afAbort`)은 WP-13 2부가 구현했다. 모델이 `NEEDS_YOU`로 그리는 소유자 예외 대기와 1회용 예외 CAS 소비는 코드에 없다(예외 연결 보류, CONTRACTS 변경 기록). 그래서 코드는 예외 가능 규칙도 `FAILED`로 닫는다. `af start`의 시간 초과·거절·`af_run_id_missing`·`PolledAfRunStatus::Failed`는 코드가 실패로 끝내지만 사유 문구와 orphan 기록은 모델(O1, O2)과 다를 수 있다.

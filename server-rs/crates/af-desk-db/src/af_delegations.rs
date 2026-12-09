@@ -352,6 +352,13 @@ impl DeskDb {
                 message: format!("Unsupported af_delegations status: {status}"),
             });
         }
+        if status == AF_DELEGATION_STATUS_DONE_VERIFIED {
+            return Err(DbError::InvalidInput {
+                code: "done_verified_requires_seal",
+                message: "DONE_VERIFIED is written only by complete_af_delegation_verified"
+                    .to_string(),
+            });
+        }
         let delegation_id = input
             .delegation_id
             .as_deref()
@@ -603,7 +610,7 @@ impl DeskDb {
         outcome: &str,
         reason: Option<&str>,
     ) -> Result<bool, DbError> {
-        if !matches!(outcome, "ok" | "failed") {
+        if !matches!(outcome, "ok" | "failed" | "unknown") {
             return Err(DbError::InvalidInput {
                 code: "invalid_af_abort_outcome",
                 message: format!("Unsupported afAbort outcome: {outcome}"),
@@ -685,6 +692,24 @@ impl DeskDb {
                         observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json
                  FROM af_delegations
                  WHERE status IN ('PENDING', 'SUBMITTED', 'RUNNING', 'NEEDS_YOU')
+                 ORDER BY COALESCE(observed_at, 0) ASC, delegation_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], map_af_delegation_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn list_af_delegations_pending_abort(&self) -> Result<Vec<AfDelegationRecord>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT delegation_id, request_id, bot_id, run_id, step_id, repo_id,
+                        task_sha256, repeat_failed_task_key, taint, af_run_id, status,
+                        observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json
+                 FROM af_delegations
+                 WHERE status = 'CANCELLED'
+                   AND json_extract(receipt_json, '$.afAbort') = 'pending'
                  ORDER BY COALESCE(observed_at, 0) ASC, delegation_id ASC",
             )?;
             let rows = stmt

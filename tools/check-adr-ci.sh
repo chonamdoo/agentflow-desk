@@ -112,6 +112,7 @@ SERVER_TEST_TARGETS=(
   "bot_write_scope_e2e"
   "af_delegation_and_room_reply_target_e2e"
   "af_delegation_completion_seal"
+  "fix_rust_sessions_audit"
   "mcp_codemode_contract_e2e"
   "pm_swarm_home_routing_e2e"
   "pm_swarm_mcp_e2e"
@@ -139,7 +140,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "$DESK_TOOLS_PKG|"
   "$JOURNEY_RUNNER_PKG|--lib --bins"
   "$PROTOCOL_PKG|"
-  "af-desk-db|--test pm_swarm_db --test af_delegate_tool_gate"
+  "af-desk-db|--test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read"
   "af-tamper-verdict|"
 )
 

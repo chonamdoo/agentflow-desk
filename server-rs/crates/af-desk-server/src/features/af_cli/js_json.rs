@@ -191,7 +191,20 @@ pub fn number_to_js(n: f64) -> String {
         return "null".to_string();
     }
     let sign = if n < 0.0 { "-" } else { "" };
-    let sci = format!("{:e}", n.abs());
+    let magnitude = n.abs();
+    let shortest = format!("{:e}", magnitude);
+    let precision = shortest
+        .split_once('e')
+        .map_or(0, |(mantissa, _)| {
+            mantissa.chars().filter(|c| c.is_ascii_digit()).count()
+        })
+        .saturating_sub(1);
+    let closest = format!("{:.*e}", precision, magnitude);
+    let sci = if closest.parse::<f64>().is_ok_and(|v| v == magnitude) {
+        closest
+    } else {
+        shortest
+    };
     let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
     let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
