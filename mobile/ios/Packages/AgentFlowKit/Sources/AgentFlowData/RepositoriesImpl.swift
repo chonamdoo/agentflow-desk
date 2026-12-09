@@ -1396,9 +1396,11 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         }
         let cleanBinding = bindingId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanBinding.isEmpty,
+              cleanBinding != ".",
               !cleanBinding.contains("/"),
               !cleanBinding.contains("\\"),
-              !cleanBinding.contains("..") else {
+              !cleanBinding.contains(".."),
+              !cleanBinding.contains(where: { $0.isWhitespace || $0 == "\0" }) else {
             throw DomainError.invalidInput("잘못된 bindingId입니다.")
         }
         let encodedBinding = try encodedSegment(cleanBinding, field: "bindingId")
@@ -1454,7 +1456,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
                 candidates: candidates,
                 wakes: dto.wakes ?? 0
             )
-        case "delivered", "direct_routed", "":
+        case "delivered":
             guard let projectId = dto.projectId?.trimmingCharacters(in: .whitespacesAndNewlines), !projectId.isEmpty,
                   let sessionId = dto.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sessionId.isEmpty else {
                 throw DomainError.serverRefused(code: "invalid_response", message: "전달 응답에 프로젝트 또는 세션 ID가 없습니다.")

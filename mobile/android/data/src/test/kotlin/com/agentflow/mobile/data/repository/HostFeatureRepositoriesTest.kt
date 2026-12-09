@@ -230,7 +230,12 @@ class HostFeatureRepositoriesTest {
                 ),
             )
             server.enqueue(
-                MockResponse().setResponseCode(409).setBody("""{"error":{"code":"stale","message":"이미 처리됨"}}"""),
+                MockResponse().setResponseCode(409).setBody("""{"error":{"code":"binding_already_consumed","message":"already consumed"}}"""),
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"kind":"direct_routed","bindingId":"bind-2","homeMessageId":"hm-2","projectId":"p1","sessionId":"pm-1"}""",
+                ),
             )
 
             val registry = ActiveHostRegistry().apply { update(server.url("/").toString().trimEnd('/'), "test-token") }
@@ -267,7 +272,15 @@ class HostFeatureRepositoriesTest {
                 ),
             )
             assertTrue(conflict.isFailure)
-            assertTrue(conflict.exceptionOrNull()!!.message!!.contains("이미 처리됨"))
+            assertTrue(conflict.exceptionOrNull()!!.message!!.contains("이미 처리된 요청이에요"))
+
+            val legacyKind = repo.sendHomeProjectRequest(
+                com.agentflow.mobile.core.model.HomeProjectRequestInput(
+                    content = "Check kind",
+                    targetProjectId = "p1",
+                ),
+            )
+            assertTrue(legacyKind.isFailure)
 
             val traversal = repo.confirmHomeProjectRequest(
                 "../bad",
@@ -278,6 +291,16 @@ class HostFeatureRepositoriesTest {
                 ),
             )
             assertTrue(traversal.isFailure)
+
+            val dotBinding = repo.confirmHomeProjectRequest(
+                ".",
+                com.agentflow.mobile.core.model.ConfirmHomeProjectRequestInput(
+                    content = "Run CI",
+                    targetProjectId = "p1",
+                    targetEpoch = "11",
+                ),
+            )
+            assertTrue(dotBinding.isFailure)
 
             val firstReq = server.takeRequest()
             assertEquals("/api/orchestration/home/project-request", firstReq.path)

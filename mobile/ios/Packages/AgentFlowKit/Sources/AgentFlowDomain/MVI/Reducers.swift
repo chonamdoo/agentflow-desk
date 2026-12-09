@@ -1144,7 +1144,7 @@ public enum OrchestratorIntent: Sendable, Equatable {
     case promptAccepted(sessionId: String?, status: String?, sentText: String, sendToken: Int)
     case sendFailed(message: String, sentText: String, sendToken: Int)
     case projectRequestResolved(HomeProjectRequestResult, content: String, fallbackTargetName: String, sendToken: Int)
-    case projectRequestFailed(targetLabel: String, content: String, message: String, sendToken: Int)
+    case projectRequestFailed(targetLabel: String, rawInput: String, content: String, message: String, sendToken: Int)
     case confirmProjectCandidate(HomeProjectCandidate)
     case projectCandidateConfirmed(HomeProjectRequestResult, chosenProjectName: String, bindingId: String)
     case projectCandidateConfirmFailed(bindingId: String, message: String)
@@ -1155,7 +1155,7 @@ public enum OrchestratorIntent: Sendable, Equatable {
 public enum OrchestratorEffect: Sendable, Equatable {
     case fetchSession(knownSessionId: String?, resolveSession: Bool, generation: Int)
     case sendPrompt(text: String, model: ComposerModel?, sendToken: Int)
-    case sendHomeProjectRequest(input: HomeProjectRequestInput, fallbackTargetName: String, sendToken: Int)
+    case sendHomeProjectRequest(input: HomeProjectRequestInput, rawInput: String, fallbackTargetName: String, sendToken: Int)
     case confirmHomeProjectRequest(bindingId: String, input: ConfirmHomeProjectRequestInput, chosenProjectName: String)
 }
 
@@ -1262,23 +1262,8 @@ public struct OrchestratorReducer: MviReducer {
             next.nextSendToken += 1
             let token = next.nextSendToken
             next.activeSendToken = token
-            if let directive = parseHomeProjectDirective(trimmed) {
-                next.composerText = ""
-                next.isSending = true
-                next.errorMessage = nil
-                next.projectRequestState = .sending(targetLabel: directive.projectName, content: directive.content)
-                return ReduceResult(
-                    state: next,
-                    effects: [
-                        .sendHomeProjectRequest(
-                            input: HomeProjectRequestInput(content: directive.content, projectName: directive.projectName),
-                            fallbackTargetName: directive.projectName,
-                            sendToken: token
-                        )
-                    ]
-                )
-            }
-            if let targetProjectId = next.selectedProjectId {
+            if let targetProjectId = next.selectedProjectId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !targetProjectId.isEmpty {
                 let targetLabel = next.selectedProjectName ?? targetProjectId
                 next.composerText = ""
                 next.isSending = true
@@ -1289,7 +1274,25 @@ public struct OrchestratorReducer: MviReducer {
                     effects: [
                         .sendHomeProjectRequest(
                             input: HomeProjectRequestInput(content: trimmed, targetProjectId: targetProjectId),
+                            rawInput: trimmed,
                             fallbackTargetName: targetLabel,
+                            sendToken: token
+                        )
+                    ]
+                )
+            }
+            if let directive = parseHomeProjectDirective(trimmed) {
+                next.composerText = ""
+                next.isSending = true
+                next.errorMessage = nil
+                next.projectRequestState = .sending(targetLabel: directive.projectName, content: directive.content)
+                return ReduceResult(
+                    state: next,
+                    effects: [
+                        .sendHomeProjectRequest(
+                            input: HomeProjectRequestInput(content: directive.content, projectName: directive.projectName),
+                            rawInput: trimmed,
+                            fallbackTargetName: directive.projectName,
                             sendToken: token
                         )
                     ]
@@ -1372,12 +1375,12 @@ public struct OrchestratorReducer: MviReducer {
             }
             return ReduceResult(state: next)
 
-        case .projectRequestFailed(let targetLabel, let content, let message, let sendToken):
+        case .projectRequestFailed(let targetLabel, let rawInput, let content, let message, let sendToken):
             guard next.activeSendToken == sendToken else { return ReduceResult(state: next) }
             next.activeSendToken = nil
             next.isSending = false
             if next.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                next.composerText = content
+                next.composerText = rawInput
             }
             next.projectRequestState = .error(targetLabel: targetLabel, content: content, message: message)
             return ReduceResult(state: next)

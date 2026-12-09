@@ -618,42 +618,81 @@ class AppViewModelsTest {
             }
         }
 
+        var normalCalls = 0
+        val repoWithNormal = object : QuickInstructionRepository by repo {
+            override suspend fun send(sessionId: String?, text: String, selection: ChatModelOption?): Result<HomeInstructionReceipt> {
+                normalCalls += 1
+                return Result.success(HomeInstructionReceipt(sessionId = sessionId ?: "orch-1", status = "sent"))
+            }
+        }
+        val vmNormal = BriefingViewModel(repoWithNormal)
         val vm = BriefingViewModel(repo)
-        vm.syncSession(connected = true, snapshotSessionId = null)
-        vm.selectProjectTarget("p-a")
-        vm.edit("/pm Alpha Fix flaky test")
-        vm.send(
-            sessionId = null,
-            projects = listOf(RegisteredProject(projectId = "p-a", name = "Alpha A")),
-        )
-        runCurrent()
+        try {
+            vmNormal.syncSession(connected = true, snapshotSessionId = "orch-1")
+            vmNormal.edit("일반 질문입니다")
+            vmNormal.send(sessionId = "orch-1", projects = listOf(RegisteredProject(projectId = "p-a", name = "Alpha A")))
+            runCurrent()
+            assertEquals(1, normalCalls)
+            assertTrue(sentInputs.isEmpty())
+            assertEquals(HomeProjectRequestUiState.Idle, vmNormal.state.value.projectRequestState)
 
-        assertEquals(listOf(HomeProjectRequestInput(content = "Fix flaky test", projectName = "Alpha")), sentInputs)
-        assertEquals("", vm.state.value.input)
-        val card = vm.state.value.projectRequestState as HomeProjectRequestUiState.Ambiguous
-        assertEquals(2, card.candidates.size)
+            vm.syncSession(connected = true, snapshotSessionId = null)
+            vm.selectProjectTarget("p-a")
+            vm.edit("/pm Beta Fix flaky test")
+            vm.send(
+                sessionId = null,
+                projects = listOf(RegisteredProject(projectId = "p-a", name = "Alpha A")),
+            )
+            runCurrent()
 
-        vm.confirmProjectCandidate(card.candidates[0])
-        vm.confirmProjectCandidate(card.candidates[1])
-        runCurrent()
-        assertEquals(listOf("p-a"), confirmedIds)
+            assertEquals(1, sentInputs.size)
+            assertEquals("p-a", sentInputs[0].targetProjectId)
+            assertEquals(null, sentInputs[0].projectName)
+            assertEquals("/pm Beta Fix flaky test", sentInputs[0].content)
+            assertTrue(!sentInputs[0].requestId.isNullOrBlank())
+            assertEquals("", vm.state.value.input)
+            val card = vm.state.value.projectRequestState as HomeProjectRequestUiState.Ambiguous
+            assertEquals(2, card.candidates.size)
 
-        confirmGate.complete(
-            Result.success(
-                HomeProjectRequestResult.Delivered(
-                    bindingId = "bind-1",
-                    homeMessageId = "hm-1",
-                    projectId = "p-a",
-                    sessionId = "pm-sess-a",
+            vm.confirmProjectCandidate(card.candidates[0])
+            vm.confirmProjectCandidate(card.candidates[1])
+            runCurrent()
+            assertEquals(listOf("p-a"), confirmedIds)
+
+            confirmGate.complete(
+                Result.success(
+                    HomeProjectRequestResult.Delivered(
+                        bindingId = "bind-1",
+                        homeMessageId = "hm-1",
+                        projectId = "p-a",
+                        sessionId = "pm-sess-a",
+                    ),
                 ),
-            ),
-        )
-        runCurrent()
+            )
+            runCurrent()
 
-        val delivered = vm.state.value.projectRequestState as HomeProjectRequestUiState.Delivered
-        assertEquals("Alpha A", delivered.projectName)
-        assertEquals("pm-sess-a", delivered.sessionId)
-        vm.dismissProjectRequestCard()
-        assertEquals(HomeProjectRequestUiState.Idle, vm.state.value.projectRequestState)
+            val delivered = vm.state.value.projectRequestState as HomeProjectRequestUiState.Delivered
+            assertEquals("Alpha A", delivered.projectName)
+            assertEquals("pm-sess-a", delivered.sessionId)
+            vm.dismissProjectRequestCard()
+            assertEquals(HomeProjectRequestUiState.Idle, vm.state.value.projectRequestState)
+
+            vm.selectProjectTarget("p-a")
+            vm.syncAvailableProjects(listOf(RegisteredProject(projectId = "p-b", name = "Alpha B")))
+            assertEquals(null, vm.state.value.selectedProjectId)
+
+            vm.edit("/pm Alpha Run checks")
+            vm.send(sessionId = null, projects = emptyList())
+            runCurrent()
+            assertEquals(2, sentInputs.size)
+            assertEquals(null, sentInputs[1].targetProjectId)
+            assertEquals("Alpha", sentInputs[1].projectName)
+            assertEquals("Run checks", sentInputs[1].content)
+            assertTrue(!sentInputs[1].requestId.isNullOrBlank())
+        } finally {
+            vmNormal.setVisible(false)
+            vm.setVisible(false)
+            runCurrent()
+        }
     }
 }

@@ -621,11 +621,6 @@ final class BotPowerGateRealServerTests: XCTestCase {
             serverBinPath: rawServerBin,
             migrationsDir: migrationsDir
         )
-        let repoRootA = server.homeDir.appendingPathComponent("repo-alpha-1", isDirectory: true)
-        let repoRootB = server.homeDir.appendingPathComponent("repo-alpha-2", isDirectory: true)
-        try FileManager.default.createDirectory(at: repoRootA, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: repoRootB, withIntermediateDirectories: true)
-
         let tokenStore = RealServerTokenStore()
         let profileStore = RemoteProfileStore(tokenStore: tokenStore)
         let profile = RemoteHostProfile(
@@ -635,7 +630,13 @@ final class BotPowerGateRealServerTests: XCTestCase {
             scope: .standard
         )
 
+        var caughtError: Error?
         do {
+            let repoRootA = server.homeDir.appendingPathComponent("repo-alpha-1", isDirectory: true)
+            let repoRootB = server.homeDir.appendingPathComponent("repo-alpha-2", isDirectory: true)
+            try FileManager.default.createDirectory(at: repoRootA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: repoRootB, withIntermediateDirectories: true)
+
             try await profileStore.saveProfile(profile, bearerToken: server.token)
             _ = try await profileStore.selectProfile(id: profile.id)
 
@@ -664,41 +665,69 @@ final class BotPowerGateRealServerTests: XCTestCase {
                 signer: RealServerStubSigner()
             )
 
-            let firstResult = try await projectRepo.sendHomeProjectRequest(
-                HomeProjectRequestInput(content: "상태 점검", projectName: "Alpha")
-            )
-            guard case let .ambiguous(bindingId, _, reason, candidates, _) = firstResult else {
-                XCTFail("Expected ambiguous result from real server, got \(firstResult)")
-                await server.stop()
-                return
-            }
-            XCTAssertEqual(reason, "multiple_matches")
-            XCTAssertEqual(candidates.count, 2)
-
-            let chosen = try XCTUnwrap(candidates.first(where: { $0.projectId == id1 }))
-            let confirmResult = try await projectRepo.confirmHomeProjectRequest(
-                bindingId: bindingId,
-                input: ConfirmHomeProjectRequestInput(
-                    content: "상태 점검",
-                    targetProjectId: chosen.projectId,
-                    targetEpoch: chosen.targetEpoch
+            let directResult = try await projectRepo.sendHomeProjectRequest(
+                HomeProjectRequestInput(
+                    content: "/pm Other 직접 지정 우선",
+                    targetProjectId: id2,
+                    requestId: UUID().uuidString
                 )
             )
-            guard case let .delivered(_, _, deliveredProjectId, sessionId) = confirmResult else {
-                XCTFail("Expected delivered result after confirm, got \(confirmResult)")
-                await server.stop()
-                return
+            if case let .delivered(_, _, deliveredPid, deliveredSid) = directResult {
+                XCTAssertEqual(deliveredPid, id2)
+                XCTAssertFalse(deliveredSid.isEmpty)
+            } else {
+                XCTFail("Expected delivered result for explicit targetProjectId, got \(directResult)")
             }
-            XCTAssertEqual(deliveredProjectId, chosen.projectId)
-            XCTAssertFalse(sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+            let firstResult = try await projectRepo.sendHomeProjectRequest(
+                HomeProjectRequestInput(content: "상태 점검", projectName: "Alpha", requestId: UUID().uuidString)
+            )
+            if case let .ambiguous(bindingId, _, reason, candidates, _) = firstResult {
+                XCTAssertEqual(reason, "multiple_matches")
+                XCTAssertEqual(candidates.count, 2)
+
+                let chosen = try XCTUnwrap(candidates.first(where: { $0.projectId == id1 }))
+                let confirmResult = try await projectRepo.confirmHomeProjectRequest(
+                    bindingId: bindingId,
+                    input: ConfirmHomeProjectRequestInput(
+                        content: "상태 점검",
+                        targetProjectId: chosen.projectId,
+                        targetEpoch: chosen.targetEpoch
+                    )
+                )
+                if case let .delivered(_, _, deliveredProjectId, sessionId) = confirmResult {
+                    XCTAssertEqual(deliveredProjectId, chosen.projectId)
+                    XCTAssertFalse(sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } else {
+                    XCTFail("Expected delivered result after confirm, got \(confirmResult)")
+                }
+
+                do {
+                    _ = try await projectRepo.confirmHomeProjectRequest(
+                        bindingId: bindingId,
+                        input: ConfirmHomeProjectRequestInput(
+                            content: "상태 점검",
+                            targetProjectId: chosen.projectId,
+                            targetEpoch: chosen.targetEpoch
+                        )
+                    )
+                    XCTFail("Expected duplicate confirm to fail on real server")
+                } catch let DomainError.serverRefused(code, message) {
+                    let ko = UserFacingCopy.homeProjectRequestErrorKo(code: code, fallback: message)
+                    XCTAssertEqual(ko, "이미 처리된 요청이에요. 새 요청을 다시 보내 주세요.")
+                }
+            } else {
+                XCTFail("Expected ambiguous result from real server, got \(firstResult)")
+            }
         } catch {
-            await server.stop()
-            try? await profileStore.deleteProfile(id: profile.id)
-            throw error
+            caughtError = error
         }
 
         await server.stop()
         try? await profileStore.deleteProfile(id: profile.id)
+        if let caughtError {
+            throw caughtError
+        }
     }
 }
 #endif

@@ -147,6 +147,50 @@ public enum UserFacingCopy {
         }
     }
 
+    public static func homeProjectRequestErrorKo(code: String?, fallback: String) -> String {
+        let cleanCode = code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if cleanCode == "estop_active" || cleanCode == "e_estop" || lower.contains("estop_active") {
+            return "전체 정지가 켜져 있어 요청을 전달할 수 없어요. 정지를 해제한 뒤 다시 시도해 주세요."
+        }
+        if cleanCode == "target_epoch_mismatch" || lower.contains("target_epoch_mismatch") {
+            return "프로젝트 상태가 바뀌어 요청을 전달하지 못했어요. 목록을 확인한 뒤 다시 시도해 주세요."
+        }
+        if cleanCode == "binding_already_consumed"
+            || cleanCode == "binding_not_pending"
+            || cleanCode == "request_id_reused"
+            || cleanCode == "home_message_already_bound"
+            || lower.contains("binding_already_consumed")
+            || lower.contains("binding_not_pending")
+            || lower.contains("request_id_reused")
+            || lower.contains("home_message_already_bound") {
+            return "이미 처리된 요청이에요. 새 요청을 다시 보내 주세요."
+        }
+        if cleanCode == "binding_not_found" || lower.contains("binding_not_found") {
+            return "요청 정보를 찾지 못했어요. 새 요청을 다시 보내 주세요."
+        }
+        if cleanCode == "raw_sha256_mismatch" || lower.contains("raw_sha256_mismatch") {
+            return "원래 요청 내용과 달라 확인하지 못했어요. 다시 요청해 주세요."
+        }
+        if cleanCode == "target_not_candidate" || lower.contains("target_not_candidate") {
+            return "선택한 프로젝트가 후보 목록에 없어요. 후보 중에서 다시 선택해 주세요."
+        }
+        if cleanCode == "target_required" || lower.contains("target_required") {
+            return "요청을 보낼 프로젝트를 선택하거나 이름을 입력해 주세요."
+        }
+        if cleanCode == "turn_budget_exhausted" || lower.contains("turn_budget_exhausted") {
+            return "이 요청의 자동 전달 한도에 도달했어요. 프로젝트 PM 대화에서 이어서 진행해 주세요."
+        }
+        if cleanCode == "project_not_found" || lower.contains("project_not_found") {
+            return "대상 프로젝트를 찾지 못했어요. 활성 프로젝트인지 확인해 주세요."
+        }
+        if cleanCode == "mobile_readonly" || cleanCode == "mobile_scope_denied" {
+            return "보기 전용으로 연결된 기기에서는 요청을 보내거나 확정할 수 없어요."
+        }
+        return trimmed.isEmpty ? "요청을 처리하지 못했어요." : trimmed
+    }
+
     public static let globalHaltLabel = "전체 봇 멈춤"
     public static let pauseThisBotLabel = "이 봇 멈추기"
     public static let resumeBotLabel = "다시 켜기"

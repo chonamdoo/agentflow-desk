@@ -2028,22 +2028,28 @@ class BriefingViewModel internal constructor(
         val targetSessionId = current.sessionId ?: sessionId
         if (!BriefingReducer.canSend(current, targetSessionId)) return
         val trimmedInput = current.input.trim()
-        val directive = parseHomeProjectDirective(trimmedInput)
-        val explicitProjectId = current.selectedProjectId
-        if (directive != null || explicitProjectId != null) {
-            val content = directive?.content ?: trimmedInput
+        val explicitProjectId = current.selectedProjectId?.trim()?.takeIf { it.isNotEmpty() }
+        val directive = if (explicitProjectId == null) parseHomeProjectDirective(trimmedInput) else null
+        if (explicitProjectId != null || directive != null) {
+            val content = if (explicitProjectId != null) trimmedInput else directive!!.content
             val matchedProject = explicitProjectId?.let { id -> projects.firstOrNull { it.projectId == id } }
-            val targetLabel = directive?.projectName ?: matchedProject?.name ?: explicitProjectId.orEmpty()
+            val targetLabel = if (explicitProjectId != null) {
+                matchedProject?.name ?: explicitProjectId
+            } else {
+                directive!!.projectName
+            }
             val projectIdLookup = projects.associate { it.projectId to it.name }
-            val request = if (directive != null) {
+            val request = if (explicitProjectId != null) {
                 HomeProjectRequestInput(
                     content = content,
-                    projectName = directive.projectName,
+                    targetProjectId = explicitProjectId,
+                    requestId = java.util.UUID.randomUUID().toString(),
                 )
             } else {
                 HomeProjectRequestInput(
                     content = content,
-                    targetProjectId = explicitProjectId,
+                    projectName = directive!!.projectName,
+                    requestId = java.util.UUID.randomUUID().toString(),
                 )
             }
             val sendId = ++nextSendId
@@ -2171,9 +2177,11 @@ class BriefingViewModel internal constructor(
                             content = content,
                         )
                         is HomeProjectRequestResult.Ambiguous -> latestCard.copy(
+                            bindingId = result.bindingId,
                             confirmingProjectId = null,
                             candidates = result.candidates,
                             reason = result.reason,
+                            error = null,
                         )
                     }
                     mutableState.value = mutableState.value.copy(projectRequestState = nextCard)

@@ -246,9 +246,11 @@ class QuickInstructionRepositoryImpl @Inject constructor(
         val cleanBindingId = bindingId.trim()
         require(
             cleanBindingId.isNotEmpty() &&
+                cleanBindingId != "." &&
                 !cleanBindingId.contains('/') &&
                 !cleanBindingId.contains('\\') &&
-                !cleanBindingId.contains(".."),
+                !cleanBindingId.contains("..") &&
+                cleanBindingId.none { it.isWhitespace() || it == '\u0000' },
         ) { "올바르지 않은 요청 식별자입니다" }
         val content = input.content.trim()
         val targetProjectId = input.targetProjectId.trim()
@@ -443,8 +445,11 @@ private fun decodeHomeProjectResponse(
     if (!response.isSuccessful || body == null) {
         val err = parseApiError(response.errorBody()?.string())
         throw IllegalStateException(
-            err?.message?.takeIf { it.isNotBlank() }
-                ?: "$fallbackError (HTTP ${response.code()})",
+            com.agentflow.mobile.core.model.formatHomeProjectRequestErrorKo(
+                code = err?.code,
+                rawMessage = err?.message,
+                fallback = "$fallbackError (HTTP ${response.code()})",
+            ),
         )
     }
     return when (body.kind.trim()) {
@@ -472,7 +477,7 @@ private fun decodeHomeProjectResponse(
                 wakes = body.wakes,
             )
         }
-        "delivered", "direct_routed", "" -> {
+        "delivered" -> {
             val projectId = body.projectId?.trim().orEmpty()
             val sessionId = body.sessionId?.trim().orEmpty()
             require(projectId.isNotEmpty() && sessionId.isNotEmpty()) {

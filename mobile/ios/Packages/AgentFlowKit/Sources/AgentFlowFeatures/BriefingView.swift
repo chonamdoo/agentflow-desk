@@ -428,78 +428,96 @@ private struct HomeProjectTargetPickerBar: View {
             ?? selectedProjectId.map { "\(selectedProjectName ?? $0) · PM 직접 요청" }
             ?? "홈 전체"
 
+        let pickerPill = HStack(spacing: AgentFlowSpace.u1) {
+            Image(systemName: "folder")
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg3)
+            Text(label)
+                .font(AgentFlowFont.xxs.weight(.medium))
+                .foregroundStyle(isDisabled ? palette.fg3 : palette.fg)
+                .lineLimit(1)
+            Image(systemName: "chevron.down")
+                .font(AgentFlowFont.xxxs.weight(.semibold))
+                .foregroundStyle(palette.fg3)
+        }
+        .padding(.horizontal, AgentFlowSpace.u3)
+        .padding(.vertical, AgentFlowSpace.u1)
+        .background(Capsule(style: .continuous).fill(palette.s2))
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(selectedProjectId != nil ? palette.line2 : palette.line, lineWidth: 1)
+        )
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
+
         HStack(spacing: AgentFlowSpace.u1) {
-            Menu {
-                Button {
-                    onSelect(nil, nil)
-                } label: {
-                    if selectedProjectId == nil {
-                        Label("홈 전체", systemImage: "checkmark")
-                    } else {
-                        Text("홈 전체")
-                    }
-                }
-                ForEach(projects) { project in
+            if isDisabled {
+                pickerPill
+                    .opacity(0.55)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("프로젝트 대상 선택")
+                    .accessibilityIdentifier("home-project-target-picker")
+            } else {
+                Menu {
                     Button {
-                        onSelect(project.id, project.name)
+                        guard !isDisabled else { return }
+                        onSelect(nil, nil)
                     } label: {
-                        if selectedProjectId == project.id {
-                            Label("\(project.name) · PM 직접 요청", systemImage: "checkmark")
+                        if selectedProjectId == nil {
+                            Label("홈 전체", systemImage: "checkmark")
                         } else {
-                            Text("\(project.name) · PM 직접 요청")
+                            Text("홈 전체")
                         }
                     }
+                    ForEach(projects) { project in
+                        Button {
+                            guard !isDisabled else { return }
+                            onSelect(project.id, project.name)
+                        } label: {
+                            if selectedProjectId == project.id {
+                                Label("\(project.name) · PM 직접 요청", systemImage: "checkmark")
+                            } else {
+                                Text("\(project.name) · PM 직접 요청")
+                            }
+                        }
+                    }
+                } label: {
+                    pickerPill
                 }
-            } label: {
-                HStack(spacing: AgentFlowSpace.u1) {
-                    Image(systemName: "folder")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
-                    Text(label)
-                        .font(AgentFlowFont.xxs.weight(.medium))
-                        .foregroundStyle(isDisabled ? palette.fg3 : palette.fg)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.down")
-                        .font(AgentFlowFont.xxxs.weight(.semibold))
-                        .foregroundStyle(palette.fg3)
-                }
-                .padding(.horizontal, AgentFlowSpace.u2 + 2)
-                .frame(minHeight: 30)
-                .background(Capsule(style: .continuous).fill(palette.s2))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(selectedProjectId != nil ? palette.line2 : palette.line, lineWidth: 1)
-                )
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
+                .accessibilityLabel("프로젝트 대상 선택")
+                .accessibilityIdentifier("home-project-target-picker")
             }
-            .allowsHitTesting(!isDisabled)
-            .opacity(isDisabled ? 0.55 : 1.0)
-            .accessibilityLabel("프로젝트 대상 선택")
-            .accessibilityIdentifier("home-project-target-picker")
 
             if selectedProjectId != nil {
-                Button {
-                    guard !isDisabled else { return }
-                    onSelect(nil, nil)
-                } label: {
-                    Circle()
-                        .fill(palette.s2)
-                        .overlay(Circle().strokeBorder(palette.line, lineWidth: 1))
-                        .frame(width: 28, height: 28)
-                        .overlay {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(palette.fg3)
-                        }
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
+                let clearLabel = Circle()
+                    .fill(palette.s2)
+                    .overlay(Circle().strokeBorder(palette.line, lineWidth: 1))
+                    .frame(width: 28, height: 28)
+                    .overlay {
+                        Image(systemName: "xmark")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg3)
+                    }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+
+                if isDisabled {
+                    clearLabel
+                        .opacity(0.55)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("프로젝트 지정 해제")
+                        .accessibilityIdentifier("home-project-target-clear")
+                } else {
+                    Button {
+                        guard !isDisabled else { return }
+                        onSelect(nil, nil)
+                    } label: {
+                        clearLabel
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("프로젝트 지정 해제")
+                    .accessibilityIdentifier("home-project-target-clear")
                 }
-                .buttonStyle(.plain)
-                .allowsHitTesting(!isDisabled)
-                .opacity(isDisabled ? 0.55 : 1.0)
-                .accessibilityLabel("프로젝트 지정 해제")
-                .accessibilityIdentifier("home-project-target-clear")
             }
 
             Spacer(minLength: 0)
@@ -543,6 +561,7 @@ private struct HomeProjectRequestCardView: View {
             .background(cardShape.fill(palette.s1))
             .overlay(cardShape.strokeBorder(palette.line, lineWidth: 1))
             .padding(.horizontal, AgentFlowSpace.u4)
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home-project-request-sending")
         case .ambiguous(_, let reason, let content, let candidates, let confirmingProjectId, let error):
             let busy = confirmingProjectId != nil
@@ -550,12 +569,7 @@ private struct HomeProjectRequestCardView: View {
                 HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                         HStack(spacing: AgentFlowSpace.u2) {
-                            Text("프로젝트 선택 필요")
-                                .font(AgentFlowFont.xxxs.weight(.semibold))
-                                .foregroundStyle(palette.needs)
-                                .padding(.horizontal, AgentFlowSpace.u2)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(palette.needs.opacity(0.14)))
+                            StatusPill(text: "프로젝트 선택 필요", tone: .needs)
                             Text(content)
                                 .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg3)
@@ -566,20 +580,26 @@ private struct HomeProjectRequestCardView: View {
                             .foregroundStyle(palette.fg)
                     }
                     Spacer(minLength: 0)
-                    Button {
-                        guard !busy else { return }
-                        onDismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(palette.fg3)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
+                    let dismissIcon = Image(systemName: "xmark")
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                    if busy {
+                        dismissIcon
+                            .opacity(0.55)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityLabel("선택 취소")
+                    } else {
+                        Button {
+                            guard !busy else { return }
+                            onDismiss()
+                        } label: {
+                            dismissIcon
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("선택 취소")
                     }
-                    .buttonStyle(.plain)
-                    .allowsHitTesting(!busy)
-                    .opacity(busy ? 0.55 : 1.0)
-                    .accessibilityLabel("선택 취소")
                 }
 
                 if candidates.isEmpty {
@@ -591,37 +611,47 @@ private struct HomeProjectRequestCardView: View {
                         HStack(spacing: AgentFlowSpace.u2) {
                             ForEach(candidates) { candidate in
                                 let isSelected = confirmingProjectId == candidate.projectId
-                                Button {
-                                    guard !busy else { return }
-                                    onConfirmCandidate(candidate)
-                                } label: {
-                                    HStack(spacing: AgentFlowSpace.u1) {
-                                        if isSelected {
-                                            ProgressView().controlSize(.mini)
-                                        }
-                                        Text(candidate.projectName)
-                                            .font(AgentFlowFont.ui.weight(.medium))
-                                            .foregroundStyle(busy && !isSelected ? palette.fg3 : palette.fg)
+                                let chipLabel = HStack(spacing: AgentFlowSpace.u1) {
+                                    if isSelected {
+                                        ProgressView().controlSize(.mini)
                                     }
-                                    .padding(.horizontal, AgentFlowSpace.u3)
-                                    .padding(.vertical, 7)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                            .fill(palette.s2)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                            .strokeBorder(palette.line2, lineWidth: 1)
-                                    )
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Rectangle())
+                                    Text(candidate.projectName)
+                                        .font(AgentFlowFont.ui.weight(.medium))
+                                        .foregroundStyle(busy && !isSelected ? palette.fg3 : palette.fg)
                                 }
-                                .buttonStyle(.plain)
-                                .allowsHitTesting(!busy)
-                                .accessibilityIdentifier("home-project-candidate-\(candidate.projectId)")
+                                .padding(.horizontal, AgentFlowSpace.u3)
+                                .padding(.vertical, AgentFlowSpace.u2)
+                                .background(
+                                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                        .fill(palette.s2)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                        .strokeBorder(palette.line2, lineWidth: 1)
+                                )
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+
+                                if busy {
+                                    chipLabel
+                                        .opacity(isSelected ? 1.0 : 0.55)
+                                        .accessibilityElement(children: .combine)
+                                        .accessibilityLabel(candidate.projectName)
+                                        .accessibilityIdentifier("home-project-candidate-\(candidate.projectId)")
+                                } else {
+                                    Button {
+                                        guard !busy else { return }
+                                        onConfirmCandidate(candidate)
+                                    } label: {
+                                        chipLabel
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityIdentifier("home-project-candidate-\(candidate.projectId)")
+                                }
                             }
                         }
                     }
+                    .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("home-project-ambiguity-candidates")
                 }
 
@@ -636,11 +666,12 @@ private struct HomeProjectRequestCardView: View {
             .background(cardShape.fill(palette.s1))
             .overlay(cardShape.strokeBorder(palette.needs.opacity(0.42), lineWidth: 1))
             .padding(.horizontal, AgentFlowSpace.u4)
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home-project-ambiguity-card")
         case .delivered(_, let projectId, let projectName, let sessionId, let content):
             HStack(spacing: AgentFlowSpace.u2) {
                 Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 16))
+                    .font(AgentFlowFont.title)
                     .foregroundStyle(palette.done)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(projectName) PM에게 요청을 전달했어요")
@@ -662,11 +693,12 @@ private struct HomeProjectRequestCardView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("home-project-open-session")
                 Button {
                     onDismiss()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg3)
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
@@ -679,11 +711,12 @@ private struct HomeProjectRequestCardView: View {
             .background(cardShape.fill(palette.s1))
             .overlay(cardShape.strokeBorder(palette.done.opacity(0.38), lineWidth: 1))
             .padding(.horizontal, AgentFlowSpace.u4)
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home-project-request-delivered")
         case .error(let targetLabel, _, let message):
             HStack(spacing: AgentFlowSpace.u2) {
                 Image(systemName: "exclamationmark.circle.fill")
-                    .font(.system(size: 16))
+                    .font(AgentFlowFont.title)
                     .foregroundStyle(palette.failed)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(targetLabel) 요청을 전달하지 못했어요")
@@ -698,7 +731,7 @@ private struct HomeProjectRequestCardView: View {
                     onDismiss()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg3)
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
@@ -711,6 +744,7 @@ private struct HomeProjectRequestCardView: View {
             .background(cardShape.fill(palette.s1))
             .overlay(cardShape.strokeBorder(palette.failed.opacity(0.40), lineWidth: 1))
             .padding(.horizontal, AgentFlowSpace.u4)
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home-project-request-error")
         }
     }

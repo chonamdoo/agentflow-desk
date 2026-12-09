@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -233,11 +234,11 @@ fun BriefingScreen(
             onOpenSession = onOpenProjectSession,
         )
 
-        if (projects.isNotEmpty()) {
+        if (isConnected && projects.isNotEmpty()) {
             HomeProjectTargetPickerBar(
                 projects = projects,
                 selectedProjectId = state.selectedProjectId,
-                disabled = state.isSending || !isConnected,
+                disabled = state.isSending,
                 onSelect = onSelectProjectTarget,
             )
         }
@@ -1123,7 +1124,7 @@ private fun HomeProjectTargetPickerBar(
         Box {
             Row(
                 modifier = Modifier
-                    .heightIn(min = 44.dp)
+                    .heightIn(min = 48.dp)
                     .clip(pillShape)
                     .background(tokens.s2, pillShape)
                     .border(1.dp, if (selected != null) tokens.line2 else tokens.line, pillShape)
@@ -1193,7 +1194,7 @@ private fun HomeProjectTargetPickerBar(
         if (selected != null) {
             Box(
                 modifier = Modifier
-                    .size(44.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
                     .clickable(enabled = !disabled, role = Role.Button, onClickLabel = "프로젝트 지정 해제") {
                         onSelect(null)
@@ -1309,7 +1310,7 @@ private fun HomeProjectRequestCard(
                     }
                     Box(
                         modifier = Modifier
-                            .size(44.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
                             .clickable(enabled = !busy, role = Role.Button, onClickLabel = "선택 취소", onClick = onDismiss),
                         contentAlignment = Alignment.Center,
@@ -1334,7 +1335,7 @@ private fun HomeProjectRequestCard(
                             val btnShape = RoundedCornerShape(AgentFlowRadius.md)
                             Row(
                                 modifier = Modifier
-                                    .heightIn(min = 44.dp)
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                     .clip(btnShape)
                                     .background(tokens.s2, btnShape)
                                     .border(1.dp, tokens.line2, btnShape)
@@ -1417,14 +1418,15 @@ private fun HomeProjectRequestCard(
                     val actionShape = RoundedCornerShape(AgentFlowRadius.md)
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 44.dp)
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             .clip(actionShape)
                             .background(tokens.s2, actionShape)
                             .border(1.dp, tokens.line, actionShape)
                             .clickable(role = Role.Button) {
                                 onOpenSession(state.projectId, state.projectName, state.sessionId)
                             }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("home-project-open-session"),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -1435,7 +1437,7 @@ private fun HomeProjectRequestCard(
                     }
                     Box(
                         modifier = Modifier
-                            .size(44.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
                             .clickable(role = Role.Button, onClickLabel = "결과 닫기", onClick = onDismiss),
                         contentAlignment = Alignment.Center,
@@ -1480,7 +1482,7 @@ private fun HomeProjectRequestCard(
                 }
                 Box(
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .clickable(role = Role.Button, onClickLabel = "오류 닫기", onClick = onDismiss),
                     contentAlignment = Alignment.Center,

@@ -653,9 +653,18 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.sendFailed(message: Self.errorMessage(error), sentText: text, sendToken: sendToken))
                     }
-                case .sendHomeProjectRequest(let input, let fallbackTargetName, let sendToken):
+                case .sendHomeProjectRequest(let input, let rawInput, let fallbackTargetName, let sendToken):
                     do {
-                        let result = try await projectRepo.sendHomeProjectRequest(input)
+                        let requestInput = HomeProjectRequestInput(
+                            content: input.content,
+                            targetProjectId: input.targetProjectId,
+                            projectName: input.projectName,
+                            targetEpoch: input.targetEpoch,
+                            homeMessageId: input.homeMessageId,
+                            requestId: input.requestId ?? UUID().uuidString,
+                            whenBusy: input.whenBusy
+                        )
+                        let result = try await projectRepo.sendHomeProjectRequest(requestInput)
                         let resolvedName: String = switch result {
                         case .delivered(_, _, let projectId, _):
                             projectsStore.state.projects.first(where: { $0.id == projectId })?.name ?? fallbackTargetName
@@ -675,8 +684,9 @@ public final class AppStores {
                         dispatch(
                             .projectRequestFailed(
                                 targetLabel: fallbackTargetName,
+                                rawInput: rawInput,
                                 content: input.content,
-                                message: Self.errorMessage(error),
+                                message: Self.homeProjectRequestErrorMessage(error),
                                 sendToken: sendToken
                             )
                         )
@@ -696,7 +706,7 @@ public final class AppStores {
                         dispatch(
                             .projectCandidateConfirmFailed(
                                 bindingId: bindingId,
-                                message: Self.errorMessage(error)
+                                message: Self.homeProjectRequestErrorMessage(error)
                             )
                         )
                     }
@@ -982,6 +992,18 @@ public final class AppStores {
     private static func errorMessage(_ error: Error) -> String {
         if let domainError = error as? DomainError {
             return domainError.userFacingMessageKo
+        }
+        return error.localizedDescription
+    }
+
+    private static func homeProjectRequestErrorMessage(_ error: Error) -> String {
+        if let domainError = error as? DomainError {
+            switch domainError {
+            case .serverRefused(let code, let message):
+                return UserFacingCopy.homeProjectRequestErrorKo(code: code, fallback: message)
+            default:
+                return domainError.userFacingMessageKo
+            }
         }
         return error.localizedDescription
     }

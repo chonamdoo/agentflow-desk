@@ -1734,5 +1734,27 @@ extension LiveRepositoryContractTests {
         } catch let DomainError.invalidInput(msg) {
             XCTAssertFalse(msg.isEmpty)
         }
+
+        do {
+            _ = try await repo.confirmHomeProjectRequest(
+                bindingId: ".",
+                input: ConfirmHomeProjectRequestInput(content: "Fix CI", targetProjectId: "p1", targetEpoch: "10")
+            )
+            XCTFail("Expected single-dot rejection")
+        } catch let DomainError.invalidInput(msg) {
+            XCTAssertFalse(msg.isEmpty)
+        }
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let json = #"{"kind":"direct_routed","bindingId":"bind-1","homeMessageId":"hm-1","projectId":"p1","sessionId":"pm-1"}"#
+            return (try self.response(url), Data(json.utf8))
+        }
+        do {
+            _ = try await repo.sendHomeProjectRequest(HomeProjectRequestInput(content: "Fix CI", targetProjectId: "p1"))
+            XCTFail("Expected strict kind rejection")
+        } catch let DomainError.serverRefused(code, _) {
+            XCTAssertEqual(code, "invalid_response")
+        }
     }
 }

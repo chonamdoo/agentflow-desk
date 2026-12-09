@@ -34,7 +34,11 @@ const GPUI_ORCHESTRATION_PROTOCOL_PATH: &str =
     "experiments/desk-gpui/crates/desk-protocol/src/orchestration.rs";
 const WEB_ORCHESTRATION_API_PATH: &str = "app/apps/web/src/lib/api/http-orchestration.ts";
 const ANDROID_API_SERVICE_PATH: &str = "mobile/android/core/network/src/main/kotlin/com/agentflow/mobile/core/network/api/AgentFlowApiService.kt";
+const ANDROID_DTOS_PATH: &str =
+    "mobile/android/core/network/src/main/kotlin/com/agentflow/mobile/core/network/dto/ApiDtos.kt";
 const ANDROID_ORCHESTRATION_REPO_PATH: &str = "mobile/android/data/src/main/kotlin/com/agentflow/mobile/data/repository/ReadOnlyRepositoriesImpl.kt";
+const IOS_DTOS_PATH: &str =
+    "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowData/SurfaceDtos.swift";
 const IOS_ORCHESTRATION_REPO_PATH: &str =
     "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowData/RepositoriesImpl.swift";
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -761,10 +765,48 @@ fn verify_home_project_request_decoder_parity(
     Ok(())
 }
 
+fn extract_struct_or_class_block<'a>(src: &'a str, marker: &str) -> Result<&'a str, String> {
+    let start = src
+        .find(marker)
+        .ok_or_else(|| format!("missing type declaration `{marker}`"))?;
+    let tail = &src[start..];
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut seen_delimiter = false;
+    for (idx, ch) in tail.char_indices() {
+        match ch {
+            '(' => {
+                paren_depth += 1;
+                seen_delimiter = true;
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                if seen_delimiter && paren_depth == 0 && brace_depth == 0 {
+                    return Ok(&tail[..=idx]);
+                }
+            }
+            '{' => {
+                brace_depth += 1;
+                seen_delimiter = true;
+            }
+            '}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if seen_delimiter && paren_depth == 0 && brace_depth == 0 {
+                    return Ok(&tail[..=idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(format!("unclosed type declaration `{marker}`"))
+}
+
 fn verify_mobile_home_project_request_wiring_sources(
     android_api_src: &str,
     android_repo_src: &str,
+    android_dtos_src: &str,
     ios_repo_src: &str,
+    ios_dtos_src: &str,
 ) -> Result<(), String> {
     if !android_api_src.contains("@POST(\"/api/orchestration/home/project-request\")") {
         return Err("missing Android @POST /api/orchestration/home/project-request".to_string());
@@ -788,12 +830,91 @@ fn verify_mobile_home_project_request_wiring_sources(
         );
     }
     for (name, repo_src) in [("Android", android_repo_src), ("iOS", ios_repo_src)] {
-        for needle in ["ambiguous_project_target", "delivered"] {
+        for needle in ["ambiguous_project_target", "\"delivered\""] {
             if !repo_src.contains(needle) {
                 return Err(format!(
                     "{name} HomeProjectRequest decoder missing variant tag `{needle}`"
                 ));
             }
+        }
+    }
+    let android_req_block =
+        extract_struct_or_class_block(android_dtos_src, "data class HomeProjectRequestDto")?;
+    let android_cand_block =
+        extract_struct_or_class_block(android_dtos_src, "data class HomeProjectCandidateDto")?;
+    let android_resp_block = extract_struct_or_class_block(
+        android_dtos_src,
+        "data class HomeProjectRequestResponseDto",
+    )?;
+    for field in [
+        "content",
+        "targetProjectId",
+        "projectName",
+        "targetEpoch",
+        "requestId",
+    ] {
+        if !android_req_block.contains(field) {
+            return Err(format!("Android HomeProjectRequestDto missing `{field}`"));
+        }
+    }
+    for field in ["projectId", "projectName", "name", "targetEpoch"] {
+        if !android_cand_block.contains(field) {
+            return Err(format!("Android HomeProjectCandidateDto missing `{field}`"));
+        }
+    }
+    for field in [
+        "kind",
+        "bindingId",
+        "homeMessageId",
+        "projectId",
+        "sessionId",
+        "reason",
+        "candidates",
+        "wakes",
+    ] {
+        if !android_resp_block.contains(field) {
+            return Err(format!(
+                "Android HomeProjectRequestResponseDto missing `{field}`"
+            ));
+        }
+    }
+
+    let ios_req_block =
+        extract_struct_or_class_block(ios_dtos_src, "public struct HomeProjectRequestBodyDTO")?;
+    let ios_cand_block =
+        extract_struct_or_class_block(ios_dtos_src, "public struct HomeProjectCandidateDTO")?;
+    let ios_resp_block =
+        extract_struct_or_class_block(ios_dtos_src, "public struct HomeProjectRequestResponseDTO")?;
+    for field in [
+        "content",
+        "targetProjectId",
+        "projectName",
+        "targetEpoch",
+        "requestId",
+    ] {
+        if !ios_req_block.contains(field) {
+            return Err(format!("iOS HomeProjectRequestBodyDTO missing `{field}`"));
+        }
+    }
+    for field in ["projectId", "projectName", "name", "targetEpoch"] {
+        if !ios_cand_block.contains(field) {
+            return Err(format!("iOS HomeProjectCandidateDTO missing `{field}`"));
+        }
+    }
+    for field in [
+        "kind",
+        "bindingId",
+        "homeMessageId",
+        "projectId",
+        "sessionId",
+        "reason",
+        "candidates",
+        "wakes",
+    ] {
+        if !ios_resp_block.contains(field) {
+            return Err(format!(
+                "iOS HomeProjectRequestResponseDTO missing `{field}`"
+            ));
         }
     }
     Ok(())
@@ -811,12 +932,18 @@ fn verify_repo_home_project_request_decoder_parity(repo_root: &Path) -> Result<(
         .map_err(|err| format!("read {ANDROID_API_SERVICE_PATH}: {err}"))?;
     let android_repo_src = fs::read_to_string(repo_root.join(ANDROID_ORCHESTRATION_REPO_PATH))
         .map_err(|err| format!("read {ANDROID_ORCHESTRATION_REPO_PATH}: {err}"))?;
+    let android_dtos_src = fs::read_to_string(repo_root.join(ANDROID_DTOS_PATH))
+        .map_err(|err| format!("read {ANDROID_DTOS_PATH}: {err}"))?;
     let ios_repo_src = fs::read_to_string(repo_root.join(IOS_ORCHESTRATION_REPO_PATH))
         .map_err(|err| format!("read {IOS_ORCHESTRATION_REPO_PATH}: {err}"))?;
+    let ios_dtos_src = fs::read_to_string(repo_root.join(IOS_DTOS_PATH))
+        .map_err(|err| format!("read {IOS_DTOS_PATH}: {err}"))?;
     verify_mobile_home_project_request_wiring_sources(
         &android_api_src,
         &android_repo_src,
+        &android_dtos_src,
         &ios_repo_src,
+        &ios_dtos_src,
     )
 }
 
@@ -1767,12 +1894,17 @@ export function Updates() {
         fs::read_to_string(root.join(ANDROID_API_SERVICE_PATH)).expect("read Android API service");
     let android_repo_src = fs::read_to_string(root.join(ANDROID_ORCHESTRATION_REPO_PATH))
         .expect("read Android orchestration repo");
+    let android_dtos_src =
+        fs::read_to_string(root.join(ANDROID_DTOS_PATH)).expect("read Android DTOs");
     let ios_repo_src = fs::read_to_string(root.join(IOS_ORCHESTRATION_REPO_PATH))
         .expect("read iOS orchestration repo");
+    let ios_dtos_src = fs::read_to_string(root.join(IOS_DTOS_PATH)).expect("read iOS DTOs");
     verify_mobile_home_project_request_wiring_sources(
         &android_api_src,
         &android_repo_src,
+        &android_dtos_src,
         &ios_repo_src,
+        &ios_dtos_src,
     )
     .expect("clean Android/iOS home project-request wiring must pass");
     let broken_android = android_api_src.replacen(
@@ -1784,20 +1916,48 @@ export function Updates() {
         verify_mobile_home_project_request_wiring_sources(
             &broken_android,
             &android_repo_src,
+            &android_dtos_src,
             &ios_repo_src,
+            &ios_dtos_src,
         )
         .is_err(),
         "mutated Android route must fail G1 wiring check"
+    );
+    let broken_android_dto = android_dtos_src.replacen("val targetEpoch:", "val epoch:", 1);
+    assert!(
+        verify_mobile_home_project_request_wiring_sources(
+            &android_api_src,
+            &android_repo_src,
+            &broken_android_dto,
+            &ios_repo_src,
+            &ios_dtos_src,
+        )
+        .is_err(),
+        "mutated Android DTO field must fail G1 wiring check"
     );
     let broken_ios = ios_repo_src.replacen("ambiguous_project_target", "ambiguous_target", 1);
     assert!(
         verify_mobile_home_project_request_wiring_sources(
             &android_api_src,
             &android_repo_src,
+            &android_dtos_src,
             &broken_ios,
+            &ios_dtos_src,
         )
         .is_err(),
         "mutated iOS decoder tag must fail G1 wiring check"
+    );
+    let broken_ios_dto = ios_dtos_src.replacen("let wakes:", "let wakeCount:", 1);
+    assert!(
+        verify_mobile_home_project_request_wiring_sources(
+            &android_api_src,
+            &android_repo_src,
+            &android_dtos_src,
+            &ios_repo_src,
+            &broken_ios_dto,
+        )
+        .is_err(),
+        "mutated iOS DTO field must fail G1 wiring check"
     );
 
     let mutated_mirror_field =

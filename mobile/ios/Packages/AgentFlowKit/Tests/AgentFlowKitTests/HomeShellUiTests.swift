@@ -348,7 +348,7 @@ final class HomeShellUiTests: XCTestCase {
         XCTAssertEqual(selected.state.selectedProjectName, "Alpha")
 
         var state = selected.state
-        state.composerText = "Build release"
+        state.composerText = "/pm Beta Build release"
         let submitted = reducer.reduce(state: state, intent: .submitPrompt)
         XCTAssertTrue(submitted.state.isSending)
         XCTAssertEqual(submitted.state.composerText, "")
@@ -356,12 +356,47 @@ final class HomeShellUiTests: XCTestCase {
             submitted.effects,
             [
                 .sendHomeProjectRequest(
-                    input: HomeProjectRequestInput(content: "Build release", targetProjectId: "p1"),
+                    input: HomeProjectRequestInput(content: "/pm Beta Build release", targetProjectId: "p1"),
+                    rawInput: "/pm Beta Build release",
                     fallbackTargetName: "Alpha",
                     sendToken: 1
                 )
             ]
         )
+
+        var unpinned = OrchestratorState()
+        unpinned.composerText = "/pm Alpha Fix CI"
+        let directiveSubmit = reducer.reduce(state: unpinned, intent: .submitPrompt)
+        XCTAssertEqual(
+            directiveSubmit.effects,
+            [
+                .sendHomeProjectRequest(
+                    input: HomeProjectRequestInput(content: "Fix CI", projectName: "Alpha"),
+                    rawInput: "/pm Alpha Fix CI",
+                    fallbackTargetName: "Alpha",
+                    sendToken: 1
+                )
+            ]
+        )
+        let failedDirective = reducer.reduce(
+            state: directiveSubmit.state,
+            intent: .projectRequestFailed(
+                targetLabel: "Alpha",
+                rawInput: "/pm Alpha Fix CI",
+                content: "Fix CI",
+                message: "요청을 처리하지 못했어요.",
+                sendToken: 1
+            )
+        )
+        XCTAssertEqual(failedDirective.state.composerText, "/pm Alpha Fix CI")
+
+        var plain = OrchestratorState()
+        plain.composerText = "일반 질문입니다"
+        let normalSubmit = reducer.reduce(state: plain, intent: .submitPrompt)
+        XCTAssertEqual(normalSubmit.effects, [.sendPrompt(text: "일반 질문입니다", model: nil, sendToken: 1)])
+
+        let clearedSelected = reducer.reduce(state: selected.state, intent: .syncAvailableProjects([]))
+        XCTAssertNil(clearedSelected.state.selectedProjectId)
 
         let candA = HomeProjectCandidate(projectId: "p-a", projectName: "Alpha A", targetEpoch: "10")
         let candB = HomeProjectCandidate(projectId: "p-b", projectName: "Alpha B", targetEpoch: "20")
@@ -369,7 +404,7 @@ final class HomeShellUiTests: XCTestCase {
             state: submitted.state,
             intent: .projectRequestResolved(
                 .ambiguous(bindingId: "bind-1", homeMessageId: "hm-1", reason: "multiple_matches", candidates: [candA, candB], wakes: 0),
-                content: "Build release",
+                content: "/pm Beta Build release",
                 fallbackTargetName: "Alpha",
                 sendToken: 1
             )
@@ -402,7 +437,7 @@ final class HomeShellUiTests: XCTestCase {
             XCTAssertEqual(pid, "p-a")
             XCTAssertEqual(pname, "Alpha A")
             XCTAssertEqual(sid, "sess-a")
-            XCTAssertEqual(content, "Build release")
+            XCTAssertEqual(content, "/pm Beta Build release")
         } else {
             XCTFail("Expected delivered card state")
         }
