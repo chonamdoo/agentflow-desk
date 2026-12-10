@@ -167,6 +167,31 @@ pub(super) const ROWS: &[Row] = &[
         routes: &[],
         state: providers_agy_read_only,
     },
+    Row {
+        capability: Capability::AutomationsExtendedGuards,
+        routes: &[],
+        state: disabled,
+    },
+    Row {
+        capability: Capability::AfStageModels,
+        routes: &[],
+        state: disabled,
+    },
+    Row {
+        capability: Capability::AfParallelReview,
+        routes: &[],
+        state: disabled,
+    },
+    Row {
+        capability: Capability::AfEffortMax,
+        routes: &[],
+        state: disabled,
+    },
+    Row {
+        capability: Capability::SettingsUtilityModel,
+        routes: &[],
+        state: disabled,
+    },
 ];
 
 #[cfg(test)]

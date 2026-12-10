@@ -41,9 +41,10 @@ import { UpdateCheck } from "@/components/settings/update-check";
 import { Logo } from "@/components/shell/logo";
 import { Button } from "@/components/ui/button";
 import { isMockMode } from "@/lib/api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
-import { useSnapshot, useSnapshotData } from "@/lib/queries";
+import { useOptionalSnapshotData, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { PageHeader } from "./page-header";
 
@@ -226,7 +227,12 @@ const SECTIONS: { id: string; labelKey: MessageKey; icon: LucideIcon; render: ()
   ];
 
 export function SettingsPage({ section }: { section: string }) {
-  const active = SECTIONS.find((s) => s.id === section) ?? SECTIONS[0];
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const utilityModelAvailable = isCapabilityAvailable(capabilities, "settings.utility_model");
+  const visibleSections = utilityModelAvailable
+    ? SECTIONS
+    : SECTIONS.filter((s) => s.id !== "utility");
+  const active = visibleSections.find((s) => s.id === section) ?? visibleSections[0];
   const navigate = useNavigate();
   const router = useRouter({ warn: false });
   const { t } = useI18n();
@@ -255,7 +261,7 @@ export function SettingsPage({ section }: { section: string }) {
           }
           data-testid="settings-section-picker"
         >
-          {SECTIONS.map((s) => (
+          {visibleSections.map((s) => (
             <option key={s.id} value={s.id}>
               {t(s.labelKey)}
             </option>
@@ -268,7 +274,7 @@ export function SettingsPage({ section }: { section: string }) {
           className="set-rail hidden space-y-0.5 md:block"
           data-testid="settings-rail"
         >
-          {SECTIONS.slice(0, 2).map((s) => {
+          {visibleSections.slice(0, 2).map((s) => {
             const current = s.id === active?.id;
             return (
               <Link
@@ -321,7 +327,7 @@ export function SettingsPage({ section }: { section: string }) {
             <span>{t("settings.nav.safety")}</span>
           </Link>
           <hr className="hr my-2.5 mx-2" />
-          {SECTIONS.slice(2).map((s) => {
+          {visibleSections.slice(2).map((s) => {
             const current = s.id === active?.id;
             return (
               <Link

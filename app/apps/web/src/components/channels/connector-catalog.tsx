@@ -19,7 +19,9 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { serverOrigin, useClient } from "@/lib/api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
+import { useOptionalSnapshotData } from "@/lib/queries";
 import { type CatalogCopy, getCatalogCopy } from "./catalog-i18n";
 import {
   type ChannelIngressSummaryResponse,
@@ -175,6 +177,8 @@ export function ConnectorCatalog() {
 
   const webhook = ingress?.webhookIngress;
   const email = ingress?.inboundEmail;
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const webhookBotWakeAvailable = isCapabilityAvailable(capabilities, "channels.webhook_bot_wake");
   const webhookEndpointUrl = `${serverOrigin}${webhook?.endpointBasePath ?? "/api/webhooks"}/:provider`;
 
   const handleCopyWebhook = async () => {
@@ -315,92 +319,94 @@ export function ConnectorCatalog() {
       ) : null}
 
       <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
-        <div className="card flex flex-col gap-3 p-4" data-testid="catalog-webhook-ingress-card">
-          <div className="flex items-start justify-between gap-2">
-            <div className="flex flex-col gap-1">
-              <div className="flex items-center gap-2">
-                <Webhook className="size-4 text-fg3" />
-                <h2 className="t-ui font-semibold text-fg">{copy.webhookTitle}</h2>
-                <Badge
-                  data-testid="catalog-webhook-status"
-                  tone={webhook?.configured ? "done" : "idle"}
-                  icon={webhook?.configured ? "check" : "idle"}
-                >
-                  {webhook?.configured ? copy.webhookConfigured : copy.webhookUnconfigured}
-                </Badge>
-              </div>
-              <p className="text-xs text-fg3">{copy.webhookSubtitle}</p>
-            </div>
-          </div>
-
-          <div className="well flex flex-col gap-2 p-3 text-xs">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-fg3">{copy.webhookEndpointLabel}</span>
-              <div className="flex items-center gap-1.5">
-                <code
-                  className="font-mono text-2xs text-fg2"
-                  data-testid="catalog-webhook-endpoint"
-                >
-                  {webhookEndpointUrl}
-                </code>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="ghost"
-                  onClick={() => void handleCopyWebhook()}
-                  aria-label={copy.copyLabel}
-                >
-                  {copiedWebhook ? (
-                    <CheckCircle2 className="size-3 text-[var(--done)]" />
-                  ) : (
-                    <Copy className="size-3" />
-                  )}
-                </Button>
-              </div>
-            </div>
-            <div className="flex items-center justify-between gap-2 border-t border-line pt-2">
-              <span className="text-fg3">{copy.webhookSignatureLabel}</span>
-              <span className="font-mono text-2xs text-fg2">
-                {webhook?.signatureHeader ?? "x-webhook-signature"} ·{" "}
-                {webhook?.signatureAlgorithm ?? "HMAC-SHA256"}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2 border-t border-line pt-2">
-              <span className="text-fg3">{copy.webhookLimitsLabel}</span>
-              <span className="font-mono text-2xs text-fg2">
-                {formatByteSize(webhook?.maxBodyBytes ?? 262_144)} ·{" "}
-                {`${webhook?.maxReplaySkewSeconds ?? 300}s`}
-              </span>
-            </div>
-          </div>
-
-          <div className="flex flex-col gap-2 text-xs">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-2xs text-fg4">{copy.webhookProvidersLabel}:</span>
-              {(webhook?.supportedProviders ?? []).map((provider) => {
-                const isActive = webhook?.configuredProviders.includes(provider) ?? false;
-                return (
-                  <Chip key={provider} className={isActive ? "border-[var(--done)] text-fg" : ""}>
-                    {provider}
-                  </Chip>
-                );
-              })}
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-2xs text-fg4">{copy.webhookAllowedActionsLabel}:</span>
-              {(webhook?.allowedActions ?? ["inbox_proposal", "board_read", "record_signal"]).map(
-                (action) => (
-                  <code
-                    key={action}
-                    className="rounded bg-s2 px-1.5 py-0.5 font-mono text-3xs text-fg2"
+        {webhookBotWakeAvailable ? (
+          <div className="card flex flex-col gap-3 p-4" data-testid="catalog-webhook-ingress-card">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex flex-col gap-1">
+                <div className="flex items-center gap-2">
+                  <Webhook className="size-4 text-fg3" />
+                  <h2 className="t-ui font-semibold text-fg">{copy.webhookTitle}</h2>
+                  <Badge
+                    data-testid="catalog-webhook-status"
+                    tone={webhook?.configured ? "done" : "idle"}
+                    icon={webhook?.configured ? "check" : "idle"}
                   >
-                    {action}
+                    {webhook?.configured ? copy.webhookConfigured : copy.webhookUnconfigured}
+                  </Badge>
+                </div>
+                <p className="text-xs text-fg3">{copy.webhookSubtitle}</p>
+              </div>
+            </div>
+
+            <div className="well flex flex-col gap-2 p-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-fg3">{copy.webhookEndpointLabel}</span>
+                <div className="flex items-center gap-1.5">
+                  <code
+                    className="font-mono text-2xs text-fg2"
+                    data-testid="catalog-webhook-endpoint"
+                  >
+                    {webhookEndpointUrl}
                   </code>
-                ),
-              )}
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => void handleCopyWebhook()}
+                    aria-label={copy.copyLabel}
+                  >
+                    {copiedWebhook ? (
+                      <CheckCircle2 className="size-3 text-[var(--done)]" />
+                    ) : (
+                      <Copy className="size-3" />
+                    )}
+                  </Button>
+                </div>
+              </div>
+              <div className="flex items-center justify-between gap-2 border-t border-line pt-2">
+                <span className="text-fg3">{copy.webhookSignatureLabel}</span>
+                <span className="font-mono text-2xs text-fg2">
+                  {webhook?.signatureHeader ?? "x-webhook-signature"} ·{" "}
+                  {webhook?.signatureAlgorithm ?? "HMAC-SHA256"}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 border-t border-line pt-2">
+                <span className="text-fg3">{copy.webhookLimitsLabel}</span>
+                <span className="font-mono text-2xs text-fg2">
+                  {formatByteSize(webhook?.maxBodyBytes ?? 262_144)} ·{" "}
+                  {`${webhook?.maxReplaySkewSeconds ?? 300}s`}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-2xs text-fg4">{copy.webhookProvidersLabel}:</span>
+                {(webhook?.supportedProviders ?? []).map((provider) => {
+                  const isActive = webhook?.configuredProviders.includes(provider) ?? false;
+                  return (
+                    <Chip key={provider} className={isActive ? "border-[var(--done)] text-fg" : ""}>
+                      {provider}
+                    </Chip>
+                  );
+                })}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-2xs text-fg4">{copy.webhookAllowedActionsLabel}:</span>
+                {(webhook?.allowedActions ?? ["inbox_proposal", "board_read", "record_signal"]).map(
+                  (action) => (
+                    <code
+                      key={action}
+                      className="rounded bg-s2 px-1.5 py-0.5 font-mono text-3xs text-fg2"
+                    >
+                      {action}
+                    </code>
+                  ),
+                )}
+              </div>
             </div>
           </div>
-        </div>
+        ) : null}
 
         <div className="card flex flex-col gap-3 p-4" data-testid="catalog-inbound-email-card">
           <div className="flex items-start justify-between gap-2">

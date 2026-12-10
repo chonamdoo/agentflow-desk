@@ -9,9 +9,15 @@ import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { KillSwitchButton } from "@/components/factory/kill-switch";
 import { AUTONOMY } from "@/components/thread/autonomy";
 import { Switch } from "@/components/ui/switch";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useGlobalStopSetting } from "@/lib/factory";
 import { useI18n } from "@/lib/i18n";
-import { useEnabledProviders, useSetupStatus, useSnapshotData } from "@/lib/queries";
+import {
+  useEnabledProviders,
+  useOptionalSnapshotData,
+  useSetupStatus,
+  useSnapshotData,
+} from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { type ThemePreference, useThemeStore } from "@/stores/theme";
 import { AgentEnvironmentSettings } from "./agent-environment";
@@ -33,11 +39,19 @@ function GlobalStopSettingRow() {
     <SettingRow
       label={t("settings.general.killSwitch")}
       help={t(
-        !state ? "settings.general.killSwitchUnknownHelp" :
-          state.killSwitch ? "settings.general.killSwitchOnHelp" : "settings.general.killSwitchOffHelp",
+        !state
+          ? "settings.general.killSwitchUnknownHelp"
+          : state.killSwitch
+            ? "settings.general.killSwitchOnHelp"
+            : "settings.general.killSwitchOffHelp",
       )}
     >
-      <KillSwitchButton scope="global" on={state?.killSwitch === true} revision={state?.killSwitchRevision} size="xs" />
+      <KillSwitchButton
+        scope="global"
+        on={state?.killSwitch === true}
+        revision={state?.killSwitchRevision}
+        size="xs"
+      />
     </SettingRow>
   );
 }
@@ -45,6 +59,8 @@ function GlobalStopSettingRow() {
 export function GeneralSettings() {
   const { settings, update } = useSettings();
   const afState = useSnapshotData((s) => s.af, undefined);
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const showPrFeedback = isCapabilityAvailable(capabilities, "sessions.pr_feedback");
   const preference = useThemeStore((s) => s.preference);
   const setPreference = useThemeStore((s) => s.setPreference);
   const { lang, setLanguage, t } = useI18n();
@@ -107,15 +123,19 @@ export function GeneralSettings() {
         title={t("settings.general.sessionsTitle")}
         description={t("settings.general.sessionsDesc")}
       >
-        <SettingRow
-          label={t("settings.general.prFeedback")}
-          help={t("settings.general.prFeedbackHelp")}
-        >
-          <Switch
-            checked={settings.sessions.prFeedback}
-            onCheckedChange={(v) => update({ sessions: { prFeedback: v } })}
-          />
-        </SettingRow>
+        {showPrFeedback && (
+          <div data-testid="settings-pr-feedback-row">
+            <SettingRow
+              label={t("settings.general.prFeedback")}
+              help={t("settings.general.prFeedbackHelp")}
+            >
+              <Switch
+                checked={settings.sessions.prFeedback}
+                onCheckedChange={(v) => update({ sessions: { prFeedback: v } })}
+              />
+            </SettingRow>
+          </div>
+        )}
         <SettingRow
           label={t("settings.general.autoRetry")}
           help={t("settings.general.autoRetryHelp")}
@@ -388,8 +408,12 @@ export function AutonomySettings() {
 }
 
 export function UtilitySettings() {
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const { settings, update } = useSettings();
   const providers = useEnabledProviders();
+  if (!isCapabilityAvailable(capabilities, "settings.utility_model")) {
+    return null;
+  }
   const jobs = [
     ["followups", "Follow-up suggestions", "When the agent didn't suggest any itself."],
     ["sessionTitles", "Session titles", "Short titles from the first message."],
@@ -402,51 +426,53 @@ export function UtilitySettings() {
   ] as const;
   const utilityAuto = settings.utilityModel.provider === "auto";
   return (
-    <SettingsSection
-      title="Utility model"
-      description="One small, cheap model for side jobs. Runs through an installed provider, no extra API key. It also writes read-aloud TL;DRs, chosen in Voice."
-    >
-      <SettingRow label="Model">
-        <div className="rounded-lg border border-border px-1 py-0.5">
-          <ModelPicker
-            providers={providers}
-            align="end"
-            effort={false}
-            placeholder="Auto (smallest available)"
-            value={
-              utilityAuto
-                ? null
-                : {
-                    provider: settings.utilityModel.provider,
-                    model: settings.utilityModel.model,
-                    effort: null,
-                  }
-            }
-            onChange={(next) =>
-              update({ utilityModel: { provider: next.provider, model: next.model } })
-            }
-            footer={(close) => (
-              <PickerFooterChoice
-                active={utilityAuto}
-                onClick={() => {
-                  update({ utilityModel: { provider: "auto", model: null } });
-                  close();
-                }}
-              >
-                Auto: the smallest available model
-              </PickerFooterChoice>
-            )}
-          />
-        </div>
-      </SettingRow>
-      {jobs.map(([key, label, help]) => (
-        <SettingRow key={key} label={label} help={help}>
-          <Switch
-            checked={settings.utilityModel.jobs[key]}
-            onCheckedChange={(v) => update({ utilityModel: { jobs: { [key]: v } } })}
-          />
+    <div data-testid="settings-utility-model-section">
+      <SettingsSection
+        title="Utility model"
+        description="One small, cheap model for side jobs. Runs through an installed provider, no extra API key. It also writes read-aloud TL;DRs, chosen in Voice."
+      >
+        <SettingRow label="Model">
+          <div className="rounded-lg border border-border px-1 py-0.5">
+            <ModelPicker
+              providers={providers}
+              align="end"
+              effort={false}
+              placeholder="Auto (smallest available)"
+              value={
+                utilityAuto
+                  ? null
+                  : {
+                      provider: settings.utilityModel.provider,
+                      model: settings.utilityModel.model,
+                      effort: null,
+                    }
+              }
+              onChange={(next) =>
+                update({ utilityModel: { provider: next.provider, model: next.model } })
+              }
+              footer={(close) => (
+                <PickerFooterChoice
+                  active={utilityAuto}
+                  onClick={() => {
+                    update({ utilityModel: { provider: "auto", model: null } });
+                    close();
+                  }}
+                >
+                  Auto: the smallest available model
+                </PickerFooterChoice>
+              )}
+            />
+          </div>
         </SettingRow>
-      ))}
-    </SettingsSection>
+        {jobs.map(([key, label, help]) => (
+          <SettingRow key={key} label={label} help={help}>
+            <Switch
+              checked={settings.utilityModel.jobs[key]}
+              onCheckedChange={(v) => update({ utilityModel: { jobs: { [key]: v } } })}
+            />
+          </SettingRow>
+        ))}
+      </SettingsSection>
+    </div>
   );
 }

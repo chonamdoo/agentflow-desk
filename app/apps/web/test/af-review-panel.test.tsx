@@ -172,7 +172,7 @@ describe("AfReviewPanel", () => {
     );
   });
 
-  it("renders board review slots and single-review badge independently of config (T-D5)", () => {
+  it("renders board review slots and single-review badge independently of config (T-D5)", async () => {
     const review: AfBoardRunReview = {
       floor: "single",
       required: 1,
@@ -198,7 +198,9 @@ describe("AfReviewPanel", () => {
       ],
     };
     renderWithClient(<AfRunReviewersView review={review} />);
-    expect(screen.getByTestId("af-run-review-independence").textContent).toContain("단일 리뷰");
+    expect((await screen.findByTestId("af-run-review-independence")).textContent).toContain(
+      "단일 리뷰",
+    );
     expect(screen.getByTestId("af-run-reviewers").textContent).toContain(
       "codex gpt-5.4 (medium): unavailable",
     );

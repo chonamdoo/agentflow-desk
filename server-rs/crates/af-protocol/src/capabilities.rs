@@ -72,6 +72,16 @@ define_capability_ids!(
     OncallRepro => "oncall.repro",
     AfGcRun => "af.gc_run",
     ProvidersAgyReadOnly => "providers.agy_read_only",
+    BotsWorkflowHandoffSteps => "bots.workflow_handoff_steps",
+    BotsWorkflowTriggersSkills => "bots.workflow_triggers_skills",
+    BotsRoutineRunOnceOnWake => "bots.routine_run_once_on_wake",
+    AutomationsExtendedGuards => "automations.extended_guards",
+    AfStageModels => "af.stage_models",
+    AfParallelReview => "af.parallel_review",
+    AfEffortMax => "af.effort_max",
+    SessionsPrFeedback => "sessions.pr_feedback",
+    SettingsUtilityModel => "settings.utility_model",
+    ChannelsWebhookBotWake => "channels.webhook_bot_wake",
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

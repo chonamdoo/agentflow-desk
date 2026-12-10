@@ -54,7 +54,8 @@ import {
 } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiRequestError, useClient } from "@/lib/api";
-import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import { snapshotKey, useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { buildBuiltinCompositionItems, useAfKitUpgrade } from "./af-composition-helpers";
 import { AfReviewPanel, formatAfReviewStageSummary } from "./af-review-panel";
@@ -143,6 +144,10 @@ export function AfWorkflowDialog({
 }: AfWorkflowDialogProps) {
   const client = useClient();
   const queryClient = useQueryClient();
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const stageModelsAvailable = isCapabilityAvailable(capabilities, "af.stage_models");
+  const parallelReviewAvailable = isCapabilityAvailable(capabilities, "af.parallel_review");
+  const effortMaxAvailable = isCapabilityAvailable(capabilities, "af.effort_max");
   const runnerProviders = useSnapshotData((s) => s.runner.providers, []);
   const roleDefaults = useSnapshotData((s) => s.settings.providers, FALLBACK_SETTINGS.providers);
   const workflowDefaults = useSnapshotData(
@@ -171,14 +176,16 @@ export function AfWorkflowDialog({
   const reviewStatusQuery = useQuery({
     queryKey: ["af-review-status", projectId],
     queryFn: () => client.getAfReviewStatus(projectId),
-    enabled: open && projectId.length > 0 && supportsReviewConfig,
+    enabled: parallelReviewAvailable && open && projectId.length > 0 && supportsReviewConfig,
     retry: false,
   });
   const [overrideReviewStatus, setOverrideReviewStatus] = useState<AfReviewStatusResponse | null>(
     null,
   );
   const reviewStatus = overrideReviewStatus ?? reviewStatusQuery.data ?? null;
-  const reviewStageSummary = formatAfReviewStageSummary(reviewStatus);
+  const reviewStageSummary = parallelReviewAvailable
+    ? formatAfReviewStageSummary(reviewStatus)
+    : "";
 
   const builtins = compositionsQuery.data?.builtins ?? FALLBACK_BUILTINS;
   const customs = compositionsQuery.data?.customs ?? [];
@@ -324,9 +331,9 @@ export function AfWorkflowDialog({
     const matched = defaultModelOptions.find(
       (m) => m.id === defaultModelId || m.resolvedId === defaultModelId,
     );
-    if (matched) return matched.efforts;
-    return ["low", "medium", "high", "xhigh", "max"] as const;
-  }, [defaultModelOptions, defaultModelId]);
+    const raw = matched ? matched.efforts : (["low", "medium", "high", "xhigh", "max"] as const);
+    return effortMaxAvailable ? raw : raw.filter((level) => level !== "max");
+  }, [defaultModelOptions, defaultModelId, effortMaxAvailable]);
 
   const allFlowKeys = useMemo(() => {
     const keys = new Set<string>();
@@ -799,7 +806,7 @@ export function AfWorkflowDialog({
                     >
                       <span className="truncate">{item.label}</span>
                       <span className="flex shrink-0 items-center gap-1">
-                        {modelBadge && (
+                        {stageModelsAvailable && modelBadge && (
                           <Badge tone="done" data-testid={`af-workflow-item-model-${item.id}`}>
                             {modelBadge}
                           </Badge>
@@ -840,7 +847,7 @@ export function AfWorkflowDialog({
                       >
                         <span className="truncate font-mono">{item.id}</span>
                         <span className="flex shrink-0 items-center gap-1">
-                          {modelBadge && (
+                          {stageModelsAvailable && modelBadge && (
                             <Badge tone="done" data-testid={`af-workflow-item-model-${item.id}`}>
                               {modelBadge}
                             </Badge>
@@ -1472,290 +1479,292 @@ export function AfWorkflowDialog({
                       )}
                     </div>
 
-                    <div
-                      data-testid="af-workflow-model-summary"
-                      className="space-y-3 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--sunk)] p-3"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span
-                            data-testid="af-wf-default-title"
-                            className="text-xs font-semibold text-[var(--fg)]"
-                          >
-                            {draft.isNew
-                              ? draft.id.trim() || "새 흐름"
-                              : (activeItem?.label ?? draft.id)}{" "}
-                            기본 모델
-                          </span>
-                          {formatWorkflowDefaultBadge(savedFlowDefault) ? (
-                            <Badge tone="done" data-testid="af-wf-default-active-badge">
-                              {formatWorkflowDefaultBadge(savedFlowDefault)}
-                            </Badge>
-                          ) : (
-                            <Badge tone="idle" data-testid="af-wf-default-active-badge">
-                              기본값 따름
-                            </Badge>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            disabled={!selectedFlowKey || modelDefaultMutation.isPending}
-                            data-testid="af-wf-default-reset"
-                            className="h-7 px-2 text-2xs"
-                            onClick={() => {
-                              if (!selectedFlowKey) return;
-                              modelDefaultMutation.mutate({
-                                entries: { [selectedFlowKey]: null },
-                                scope: "single",
-                              });
-                            }}
-                          >
-                            <RotateCcw className="mr-1 size-3" />
-                            초기화
-                          </Button>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            disabled={allFlowKeys.length === 0 || modelDefaultMutation.isPending}
-                            data-testid="af-wf-default-apply-all"
-                            className="h-7 px-2 text-2xs"
-                            onClick={() => {
-                              if (allFlowKeys.length === 0) return;
-                              const payload = buildDraftModelDefaultPayload();
-                              const entries: Record<string, AfWorkflowModelDefault | null> = {};
-                              for (const key of allFlowKeys) {
-                                entries[key] = payload;
-                              }
-                              modelDefaultMutation.mutate({ entries, scope: "all" });
-                            }}
-                          >
-                            모든 흐름에 적용
-                          </Button>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="default"
-                            disabled={!selectedFlowKey || modelDefaultMutation.isPending}
-                            data-testid="af-wf-default-save"
-                            className="h-7 bg-[var(--action)] px-2.5 text-2xs text-[var(--action-ink)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
-                            onClick={() => {
-                              if (!selectedFlowKey) return;
-                              modelDefaultMutation.mutate({
-                                entries: { [selectedFlowKey]: buildDraftModelDefaultPayload() },
-                                scope: "single",
-                              });
-                            }}
-                          >
-                            <Save className="mr-1 size-3" />이 흐름만 저장
-                          </Button>
-                        </div>
-                      </div>
-
-                      <p
-                        data-testid="af-wf-model-priority-summary"
-                        className="text-[11px] text-[var(--fg3)]"
+                    {stageModelsAvailable && (
+                      <div
+                        data-testid="af-workflow-model-summary"
+                        className="space-y-3 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--sunk)] p-3"
                       >
-                        {AF_MODEL_PRIORITY_SUMMARY}
-                      </p>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span
+                              data-testid="af-wf-default-title"
+                              className="text-xs font-semibold text-[var(--fg)]"
+                            >
+                              {draft.isNew
+                                ? draft.id.trim() || "새 흐름"
+                                : (activeItem?.label ?? draft.id)}{" "}
+                              기본 모델
+                            </span>
+                            {formatWorkflowDefaultBadge(savedFlowDefault) ? (
+                              <Badge tone="done" data-testid="af-wf-default-active-badge">
+                                {formatWorkflowDefaultBadge(savedFlowDefault)}
+                              </Badge>
+                            ) : (
+                              <Badge tone="idle" data-testid="af-wf-default-active-badge">
+                                기본값 따름
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={!selectedFlowKey || modelDefaultMutation.isPending}
+                              data-testid="af-wf-default-reset"
+                              className="h-7 px-2 text-2xs"
+                              onClick={() => {
+                                if (!selectedFlowKey) return;
+                                modelDefaultMutation.mutate({
+                                  entries: { [selectedFlowKey]: null },
+                                  scope: "single",
+                                });
+                              }}
+                            >
+                              <RotateCcw className="mr-1 size-3" />
+                              초기화
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={allFlowKeys.length === 0 || modelDefaultMutation.isPending}
+                              data-testid="af-wf-default-apply-all"
+                              className="h-7 px-2 text-2xs"
+                              onClick={() => {
+                                if (allFlowKeys.length === 0) return;
+                                const payload = buildDraftModelDefaultPayload();
+                                const entries: Record<string, AfWorkflowModelDefault | null> = {};
+                                for (const key of allFlowKeys) {
+                                  entries[key] = payload;
+                                }
+                                modelDefaultMutation.mutate({ entries, scope: "all" });
+                              }}
+                            >
+                              모든 흐름에 적용
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="default"
+                              disabled={!selectedFlowKey || modelDefaultMutation.isPending}
+                              data-testid="af-wf-default-save"
+                              className="h-7 bg-[var(--action)] px-2.5 text-2xs text-[var(--action-ink)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
+                              onClick={() => {
+                                if (!selectedFlowKey) return;
+                                modelDefaultMutation.mutate({
+                                  entries: { [selectedFlowKey]: buildDraftModelDefaultPayload() },
+                                  scope: "single",
+                                });
+                              }}
+                            >
+                              <Save className="mr-1 size-3" />이 흐름만 저장
+                            </Button>
+                          </div>
+                        </div>
 
-                      <div className="space-y-2">
-                        <div className="space-y-1">
-                          <span className="text-[11px] font-medium text-[var(--fg2)]">
-                            프로바이더
-                          </span>
+                        <p
+                          data-testid="af-wf-model-priority-summary"
+                          className="text-[11px] text-[var(--fg3)]"
+                        >
+                          {AF_MODEL_PRIORITY_SUMMARY}
+                        </p>
+
+                        <div className="space-y-2">
+                          <div className="space-y-1">
+                            <span className="text-[11px] font-medium text-[var(--fg2)]">
+                              프로바이더
+                            </span>
+                            <div className="flex flex-wrap gap-1.5">
+                              {(
+                                [
+                                  { id: "follow", label: "기본값 따름" },
+                                  { id: "claude", label: "Claude" },
+                                  { id: "codex", label: "Codex" },
+                                ] as const
+                              ).map((opt) => {
+                                const active = defaultProviderChoice === opt.id;
+                                return (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    data-testid={`af-wf-default-provider-${opt.id}`}
+                                    onClick={() => {
+                                      const nextEffective =
+                                        opt.id === "codex"
+                                          ? "codex"
+                                          : opt.id === "claude"
+                                            ? "claude"
+                                            : projectDefaultProvider === "codex"
+                                              ? "codex"
+                                              : "claude";
+                                      setDefaultProviderChoice(opt.id);
+                                      if (nextEffective !== effectiveDefaultProviderId) {
+                                        setDefaultModelId("");
+                                        setDefaultEffort("");
+                                      }
+                                      setModelDefaultDirty(true);
+                                    }}
+                                    className={cn(
+                                      "rounded-[var(--r-md)] border px-2.5 py-1 text-xs transition-colors",
+                                      active
+                                        ? "border-[var(--ember)] bg-[var(--s2)] font-medium text-[var(--fg)]"
+                                        : "border-[var(--line)] bg-[var(--s1)] text-[var(--fg2)] hover:bg-[var(--s2)]/70",
+                                    )}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <p
+                              data-testid="af-wf-provider-scope-hint"
+                              className="text-[11px] text-[var(--fg3)]"
+                            >
+                              코딩 작업 흐름(af)은 격리 실행이 검증된 Claude·Codex만 지원합니다.
+                              (Antigravity는 홈·봇 대화에서 사용)
+                            </p>
+                          </div>
+
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                            <div className="space-y-1">
+                              <label
+                                htmlFor="af-wf-default-model"
+                                className="text-[11px] font-medium text-[var(--fg2)]"
+                              >
+                                기본 모델
+                              </label>
+                              <select
+                                id="af-wf-default-model"
+                                data-testid="af-wf-default-model-select"
+                                value={defaultModelId}
+                                onChange={(e) => {
+                                  const next = e.target.value;
+                                  setDefaultModelId(next);
+                                  setDefaultEffort(
+                                    next
+                                      ? clampAfEffortForModel(
+                                          defaultModelOptions,
+                                          next,
+                                          defaultEffort,
+                                        )
+                                      : "",
+                                  );
+                                  setModelDefaultDirty(true);
+                                }}
+                                className="in h-8 w-full px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
+                              >
+                                <option value="">기본값 따름</option>
+                                {hasCustomDefaultModel && (
+                                  <option value={defaultModelId}>{defaultModelId}</option>
+                                )}
+                                {defaultModelOptions.map((model) => (
+                                  <option key={model.id} value={model.id}>
+                                    {model.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div className="space-y-1">
+                              <label
+                                htmlFor="af-wf-default-effort"
+                                className="text-[11px] font-medium text-[var(--fg2)]"
+                              >
+                                추론 강도
+                              </label>
+                              <select
+                                id="af-wf-default-effort"
+                                data-testid="af-wf-default-effort-select"
+                                disabled={!defaultModelId || defaultEffortOptions.length === 0}
+                                value={defaultEffort}
+                                onChange={(e) => {
+                                  setDefaultEffort(e.target.value);
+                                  setModelDefaultDirty(true);
+                                }}
+                                className="in h-8 w-full px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)] disabled:opacity-50"
+                              >
+                                <option value="">
+                                  {defaultModelId ? "기본값 따름" : "모델 선택 시 지정 가능"}
+                                </option>
+                                {defaultEffortOptions.map((effort) => (
+                                  <option key={effort} value={effort}>
+                                    {EFFORT_LABELS[effort] ?? effort}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div
+                          data-testid="af-wf-defaults-overview"
+                          className="space-y-1.5 rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)]/70 p-2.5"
+                        >
+                          <div className="text-[11px] font-medium text-[var(--fg2)]">
+                            흐름별 적용 현황
+                          </div>
                           <div className="flex flex-wrap gap-1.5">
-                            {(
-                              [
-                                { id: "follow", label: "기본값 따름" },
-                                { id: "claude", label: "Claude" },
-                                { id: "codex", label: "Codex" },
-                              ] as const
-                            ).map((opt) => {
-                              const active = defaultProviderChoice === opt.id;
+                            {allItems.map((item) => {
+                              const itemBadge = formatWorkflowDefaultBadge(
+                                lookupWorkflowDefault(workflowDefaults, item.selector),
+                              );
+                              const active = draft.id === item.id && !draft.isNew;
                               return (
                                 <button
-                                  key={opt.id}
+                                  key={`overview-${item.id}`}
                                   type="button"
-                                  data-testid={`af-wf-default-provider-${opt.id}`}
-                                  onClick={() => {
-                                    const nextEffective =
-                                      opt.id === "codex"
-                                        ? "codex"
-                                        : opt.id === "claude"
-                                          ? "claude"
-                                          : projectDefaultProvider === "codex"
-                                            ? "codex"
-                                            : "claude";
-                                    setDefaultProviderChoice(opt.id);
-                                    if (nextEffective !== effectiveDefaultProviderId) {
-                                      setDefaultModelId("");
-                                      setDefaultEffort("");
-                                    }
-                                    setModelDefaultDirty(true);
-                                  }}
+                                  data-testid={`af-wf-overview-item-${item.id}`}
+                                  onClick={() => selectExistingItem(item)}
                                   className={cn(
-                                    "rounded-[var(--r-md)] border px-2.5 py-1 text-xs transition-colors",
+                                    "inline-flex items-center gap-1.5 rounded-[var(--r-md)] border px-2 py-1 text-[11px] transition-colors",
                                     active
                                       ? "border-[var(--ember)] bg-[var(--s2)] font-medium text-[var(--fg)]"
                                       : "border-[var(--line)] bg-[var(--s1)] text-[var(--fg2)] hover:bg-[var(--s2)]/70",
                                   )}
                                 >
-                                  {opt.label}
+                                  <span>{item.label}</span>
+                                  <Badge
+                                    tone={itemBadge ? "done" : "idle"}
+                                    data-testid={`af-wf-overview-badge-${item.id}`}
+                                  >
+                                    {itemBadge ?? "기본값 따름"}
+                                  </Badge>
                                 </button>
                               );
                             })}
                           </div>
-                          <p
-                            data-testid="af-wf-provider-scope-hint"
-                            className="text-[11px] text-[var(--fg3)]"
-                          >
-                            코딩 작업 흐름(af)은 격리 실행이 검증된 Claude·Codex만 지원합니다.
-                            (Antigravity는 홈·봇 대화에서 사용)
-                          </p>
                         </div>
 
-                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                          <div className="space-y-1">
-                            <label
-                              htmlFor="af-wf-default-model"
-                              className="text-[11px] font-medium text-[var(--fg2)]"
-                            >
-                              기본 모델
-                            </label>
-                            <select
-                              id="af-wf-default-model"
-                              data-testid="af-wf-default-model-select"
-                              value={defaultModelId}
-                              onChange={(e) => {
-                                const next = e.target.value;
-                                setDefaultModelId(next);
-                                setDefaultEffort(
-                                  next
-                                    ? clampAfEffortForModel(
-                                        defaultModelOptions,
-                                        next,
-                                        defaultEffort,
-                                      )
-                                    : "",
-                                );
-                                setModelDefaultDirty(true);
-                              }}
-                              className="in h-8 w-full px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
-                            >
-                              <option value="">기본값 따름</option>
-                              {hasCustomDefaultModel && (
-                                <option value={defaultModelId}>{defaultModelId}</option>
-                              )}
-                              {defaultModelOptions.map((model) => (
-                                <option key={model.id} value={model.id}>
-                                  {model.label}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-
-                          <div className="space-y-1">
-                            <label
-                              htmlFor="af-wf-default-effort"
-                              className="text-[11px] font-medium text-[var(--fg2)]"
-                            >
-                              추론 강도
-                            </label>
-                            <select
-                              id="af-wf-default-effort"
-                              data-testid="af-wf-default-effort-select"
-                              disabled={!defaultModelId || defaultEffortOptions.length === 0}
-                              value={defaultEffort}
-                              onChange={(e) => {
-                                setDefaultEffort(e.target.value);
-                                setModelDefaultDirty(true);
-                              }}
-                              className="in h-8 w-full px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)] disabled:opacity-50"
-                            >
-                              <option value="">
-                                {defaultModelId ? "기본값 따름" : "모델 선택 시 지정 가능"}
-                              </option>
-                              {defaultEffortOptions.map((effort) => (
-                                <option key={effort} value={effort}>
-                                  {EFFORT_LABELS[effort] ?? effort}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div
-                        data-testid="af-wf-defaults-overview"
-                        className="space-y-1.5 rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)]/70 p-2.5"
-                      >
-                        <div className="text-[11px] font-medium text-[var(--fg2)]">
-                          흐름별 적용 현황
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {allItems.map((item) => {
-                            const itemBadge = formatWorkflowDefaultBadge(
-                              lookupWorkflowDefault(workflowDefaults, item.selector),
-                            );
-                            const active = draft.id === item.id && !draft.isNew;
-                            return (
-                              <button
-                                key={`overview-${item.id}`}
-                                type="button"
-                                data-testid={`af-wf-overview-item-${item.id}`}
-                                onClick={() => selectExistingItem(item)}
-                                className={cn(
-                                  "inline-flex items-center gap-1.5 rounded-[var(--r-md)] border px-2 py-1 text-[11px] transition-colors",
-                                  active
-                                    ? "border-[var(--ember)] bg-[var(--s2)] font-medium text-[var(--fg)]"
-                                    : "border-[var(--line)] bg-[var(--s1)] text-[var(--fg2)] hover:bg-[var(--s2)]/70",
-                                )}
-                              >
-                                <span>{item.label}</span>
-                                <Badge
-                                  tone={itemBadge ? "done" : "idle"}
-                                  data-testid={`af-wf-overview-badge-${item.id}`}
-                                >
-                                  {itemBadge ?? "기본값 따름"}
-                                </Badge>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      <details className="rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)]/70 px-2.5 py-2 text-xs">
-                        <summary className="cursor-pointer select-none font-medium text-[var(--fg3)] hover:text-[var(--fg)]">
-                          역할별 폴백 우선순위 요약
-                        </summary>
-                        <div className="mt-2">
-                          <Table>
-                            <TableHeader>
-                              <TableRow>
-                                <TableHead>프로바이더</TableHead>
-                                <TableHead>모델</TableHead>
-                                <TableHead>역할</TableHead>
-                              </TableRow>
-                            </TableHeader>
-                            <TableBody>
-                              {modelSummaryRows.map((row) => (
-                                <TableRow key={`${row.role}:${row.provider}:${row.model}`}>
-                                  <TableCell className="text-xs">{row.provider}</TableCell>
-                                  <TableCell className="font-mono text-xs">{row.model}</TableCell>
-                                  <TableCell className="text-xs text-[var(--fg2)]">
-                                    {row.role}
-                                  </TableCell>
+                        <details className="rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)]/70 px-2.5 py-2 text-xs">
+                          <summary className="cursor-pointer select-none font-medium text-[var(--fg3)] hover:text-[var(--fg)]">
+                            역할별 폴백 우선순위 요약
+                          </summary>
+                          <div className="mt-2">
+                            <Table>
+                              <TableHeader>
+                                <TableRow>
+                                  <TableHead>프로바이더</TableHead>
+                                  <TableHead>모델</TableHead>
+                                  <TableHead>역할</TableHead>
                                 </TableRow>
-                              ))}
-                            </TableBody>
-                          </Table>
-                        </div>
-                      </details>
-                    </div>
+                              </TableHeader>
+                              <TableBody>
+                                {modelSummaryRows.map((row) => (
+                                  <TableRow key={`${row.role}:${row.provider}:${row.model}`}>
+                                    <TableCell className="text-xs">{row.provider}</TableCell>
+                                    <TableCell className="font-mono text-xs">{row.model}</TableCell>
+                                    <TableCell className="text-xs text-[var(--fg2)]">
+                                      {row.role}
+                                    </TableCell>
+                                  </TableRow>
+                                ))}
+                              </TableBody>
+                            </Table>
+                          </div>
+                        </details>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="flex flex-col overflow-hidden rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--sunk)]">

@@ -31,7 +31,8 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
-import { useSnapshotData } from "@/lib/queries";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import type { ExecuteAf } from "./af-card-actions";
 import { buildBuiltinCompositionItems, useAfKitUpgrade } from "./af-composition-helpers";
@@ -201,6 +202,10 @@ export function AfStartDialog({
   executeAf: ExecuteAf;
 }) {
   const client = useClient();
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const stageModelsAvailable = isCapabilityAvailable(capabilities, "af.stage_models");
+  const parallelReviewAvailable = isCapabilityAvailable(capabilities, "af.parallel_review");
+  const effortMaxAvailable = isCapabilityAvailable(capabilities, "af.effort_max");
   const runnerProviders = useSnapshotData((s) => s.runner.providers, []);
   const workflowDefaults = useSnapshotData(
     (s) => s.settings?.af?.workflowDefaults ?? EMPTY_WORKFLOW_DEFAULTS,
@@ -223,10 +228,12 @@ export function AfStartDialog({
   const reviewPreflightQuery = useQuery({
     queryKey: ["af-review-status-preflight", projectId],
     queryFn: () => client.getAfReviewStatus(projectId, { refresh: true }),
-    enabled: projectId.length > 0 && supportsReviewConfig,
+    enabled: parallelReviewAvailable && projectId.length > 0 && supportsReviewConfig,
     retry: false,
   });
-  const reviewPreflightBanner = formatAfReviewPreflightText(reviewPreflightQuery.data);
+  const reviewPreflightBanner = parallelReviewAvailable
+    ? formatAfReviewPreflightText(reviewPreflightQuery.data)
+    : null;
 
   const builtins = compositionsQuery.data?.builtins ?? FALLBACK_COMPOSITIONS;
   const customs = compositionsQuery.data?.customs ?? [];
@@ -352,9 +359,14 @@ export function AfStartDialog({
     const matched = modelOptions.find(
       (m) => m.id === selectedModel || m.resolvedId === selectedModel,
     );
-    if (matched) return matched.efforts;
-    return ["low", "medium", "high", "xhigh", "max"] as const;
-  }, [modelOptions, selectedModel]);
+    const raw = matched ? matched.efforts : (["low", "medium", "high", "xhigh", "max"] as const);
+    return effortMaxAvailable ? raw : raw.filter((level) => level !== "max");
+  }, [modelOptions, selectedModel, effortMaxAvailable]);
+
+  const effectiveSelectedEffort =
+    selectedEffort && effortOptions.includes(selectedEffort as ReasoningEffort)
+      ? selectedEffort
+      : "";
 
   const upgradeKitMutation = useAfKitUpgrade(projectId);
 
@@ -401,8 +413,8 @@ export function AfStartDialog({
     if (normalizedModel) {
       payload.model = `worker=${normalizedModel}`;
       payload.managed = true;
-      if (selectedEffort) {
-        payload.effort = `worker=${selectedEffort}`;
+      if (effectiveSelectedEffort) {
+        payload.effort = `worker=${effectiveSelectedEffort}`;
       }
     }
 
@@ -646,7 +658,7 @@ export function AfStartDialog({
                     )}
                   >
                     <span>{item.label}</span>
-                    {badge && (
+                    {stageModelsAvailable && badge && (
                       <Badge tone="idle" data-testid={`af-start-flow-badge-${item.id}`}>
                         {badge}
                       </Badge>
@@ -683,12 +695,12 @@ export function AfStartDialog({
               <label htmlFor="af-task-provider" className="text-xs font-medium text-[var(--fg2)]">
                 프로바이더 / 프리셋
               </label>
-              {modelSource === "workflow" && (
+              {stageModelsAvailable && modelSource === "workflow" && (
                 <Badge tone="done" data-testid="af-start-model-source-badge">
                   흐름 기본값 적용됨
                 </Badge>
               )}
-              {modelSource === "manual" && (
+              {stageModelsAvailable && modelSource === "manual" && (
                 <Badge tone="needs" data-testid="af-start-model-source-badge">
                   이 실행에서 직접 변경됨
                 </Badge>
@@ -757,7 +769,7 @@ export function AfStartDialog({
                 id="af-task-effort"
                 data-testid="af-task-effort-select"
                 disabled={!selectedModel || effortOptions.length === 0}
-                value={selectedEffort}
+                value={effectiveSelectedEffort}
                 onChange={(e) => {
                   setSelectedEffort(e.target.value);
                   setModelSource("manual");

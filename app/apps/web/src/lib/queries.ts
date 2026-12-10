@@ -19,10 +19,10 @@ import {
 import { useContext, useEffect, useMemo } from "react";
 import { toast } from "sonner";
 import { useTranscriptsStore } from "@/stores/transcripts";
-import { type CodeDenClient, useClient } from "./api";
+import { type CodeDenClient, useClient, useOptionalClient } from "./api";
 import { onLiveEvent } from "./realtime";
 import { sessionLoader } from "./session-batch";
-import { snapshotQueryOptions } from "./snapshot-inbox";
+import { snapshotKey, snapshotQueryOptions } from "./snapshot-inbox";
 import {
   hasEarlierTurns,
   type TranscriptState,
@@ -60,12 +60,18 @@ export function useSnapshotData<T>(select: (s: Snapshot) => T, fallback: T): T {
 
 export function useOptionalSnapshotData<T>(select: (s: Snapshot) => T, fallback: T): T {
   const queryClient = useContext(QueryClientContext);
-  const client = useClient();
+  const client = useOptionalClient();
   const activeClient = queryClient ?? fallbackSnapshotQueryClient;
-  const { data } = useQuery(
+  const { data } = useQuery<Snapshot>(
     {
-      ...snapshotQueryOptions(client, activeClient),
-      enabled: Boolean(queryClient),
+      queryKey: snapshotKey,
+      queryFn: () => {
+        if (!client) {
+          throw new Error("ClientProvider unavailable");
+        }
+        return client.getSnapshot();
+      },
+      enabled: Boolean(queryClient && client),
       staleTime: Infinity,
     },
     activeClient,

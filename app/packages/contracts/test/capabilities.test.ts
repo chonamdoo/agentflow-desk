@@ -55,6 +55,21 @@ describe("capability contract", () => {
     const known = Capabilities.parse({ schema: 1, items: {} });
     expect(capabilityState(known, "voice.speech")).toEqual(closed);
     expect(capabilityState(undefined, "voice.speech")).toEqual(closed);
+    for (const id of [
+      "bots.workflow_handoff_steps",
+      "bots.workflow_triggers_skills",
+      "bots.routine_run_once_on_wake",
+      "automations.extended_guards",
+      "af.stage_models",
+      "af.parallel_review",
+      "af.effort_max",
+      "sessions.pr_feedback",
+      "settings.utility_model",
+      "channels.webhook_bot_wake",
+    ] as const) {
+      expect(capabilityState(known, id)).toEqual(closed);
+      expect(capabilityState(undefined, id)).toEqual(closed);
+    }
     const future = Capabilities.parse({
       schema: 2,
       items: { "voice.speech": { state: "available" } },
