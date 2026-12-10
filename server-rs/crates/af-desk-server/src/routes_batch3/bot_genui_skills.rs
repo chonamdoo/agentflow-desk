@@ -492,7 +492,7 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
                 requested_account: self.account_id.as_deref(),
                 account_ready: true,
                 backup_accounts: Vec::new(),
-                write_targets: Vec::new(),
+                write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
                 autonomy: one_shot_autonomy,
             },
         )

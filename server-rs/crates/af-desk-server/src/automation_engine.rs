@@ -1140,7 +1140,7 @@ pub async fn execute_manual_automation_run(
                         &resolved_provider,
                         requested_model.as_deref(),
                     );
-                let auto_write_targets = crate::policy_shadow::resolve_write_targets_on_db(
+                let auto_write_targets = crate::policy_shadow::resolve_write_targets_input_on_db(
                     db,
                     eff.as_deref(),
                     None,
@@ -1374,7 +1374,7 @@ async fn execute_automation_run_inner(
                 &resolved_provider,
                 requested_model.as_deref(),
             );
-        let auto_write_targets = crate::policy_shadow::resolve_write_targets_on_db(
+        let auto_write_targets = crate::policy_shadow::resolve_write_targets_input_on_db(
             &db,
             eff_pid.as_deref(),
             None,

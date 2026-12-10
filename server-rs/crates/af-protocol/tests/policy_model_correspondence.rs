@@ -132,6 +132,7 @@ mod canonical_model {
                 protected_paths: ProtectedPathInput {
                     resolved_write_targets,
                     protected_login_dirs: vec!["/Users/alice/.claude".to_string()],
+                    resolution_failed: false,
                 },
                 autonomy: to_autonomy_input(g, k),
             }

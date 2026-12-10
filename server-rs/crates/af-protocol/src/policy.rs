@@ -278,6 +278,8 @@ pub struct ResolvedModel {
 pub struct ProtectedPathInput {
     pub resolved_write_targets: Vec<String>,
     pub protected_login_dirs: Vec<String>,
+    #[serde(default)]
+    pub resolution_failed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -795,10 +797,11 @@ pub fn is_protected_config_write_target(input: &ConfigWritePolicyInput<'_>) -> b
 }
 
 pub fn has_protected_write_target(input: &ProtectedPathInput) -> bool {
-    input
-        .resolved_write_targets
-        .iter()
-        .any(|target| is_protected_write_target(target, &input.protected_login_dirs))
+    input.resolution_failed
+        || input
+            .resolved_write_targets
+            .iter()
+            .any(|target| is_protected_write_target(target, &input.protected_login_dirs))
 }
 
 pub fn effective_autonomy(input: &AutonomyInput) -> (AutonomyLevel, ApprovalAskPolicy) {
@@ -1178,6 +1181,7 @@ mod tests {
             protected_paths: ProtectedPathInput {
                 resolved_write_targets: vec!["/repo/.git/config".to_string()],
                 protected_login_dirs: Vec::new(),
+                resolution_failed: false,
             },
             autonomy: sample_autonomy_input(),
         };
@@ -1263,7 +1267,11 @@ mod tests {
                 .iter()
                 .any(|d| d.ends_with("/.gemini/antigravity-cli"))
         );
-        assert!(login_dirs.iter().any(|d| d == "/policy-test-root/custom-agy"));
+        assert!(
+            login_dirs
+                .iter()
+                .any(|d| d == "/policy-test-root/custom-agy")
+        );
         assert!(login_dirs.iter().any(|d| d.ends_with("/vault")));
 
         assert!(!is_protected_config_write_target(&ConfigWritePolicyInput {

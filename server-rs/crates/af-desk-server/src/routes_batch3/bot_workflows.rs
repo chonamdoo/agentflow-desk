@@ -182,7 +182,7 @@ pub async fn handle_bot_workflows_subroute(
                     requested_account: pref_account.as_deref(),
                     account_ready: true,
                     backup_accounts: Vec::new(),
-                    write_targets: Vec::new(),
+                    write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
                     autonomy: wf_autonomy,
                 },
             )
@@ -362,7 +362,7 @@ pub async fn handle_workflow_handoff_complete(
                 requested_account: pref_account.as_deref(),
                 account_ready: true,
                 backup_accounts: Vec::new(),
-                write_targets: Vec::new(),
+                write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
                 autonomy: wf_autonomy,
             },
         )

@@ -340,6 +340,57 @@ async fn p8_protected_paths_block_agent_config_write_and_execution_starts() {
         "G3 GET /api/agent-config/file .git/config: {read_cfg_git}"
     );
 
+    for (method, path, body) in [
+        (
+            Method::GET,
+            "/api/agent-config/file?root=home&path=.ssh/id_rsa",
+            None,
+        ),
+        (
+            Method::PUT,
+            "/api/agent-config/file",
+            Some(json!({
+                "root": "home",
+                "path": ".ssh/id_rsa",
+                "content": "NOPE\n"
+            })),
+        ),
+        (
+            Method::PUT,
+            "/api/agent-config/file",
+            Some(json!({
+                "root": "agentflow",
+                "path": ".env",
+                "content": "SECRET=1\n"
+            })),
+        ),
+        (
+            Method::GET,
+            "/api/agent-config/file?root=project&path=.env",
+            None,
+        ),
+        (
+            Method::PUT,
+            "/api/agent-config/file",
+            Some(json!({
+                "root": "project",
+                "path": ".env",
+                "content": "SECRET=1\n"
+            })),
+        ),
+    ] {
+        let (st, resp) = http_req(port, method.clone(), path, body).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "R2 early guard {method} {path}: {resp}"
+        );
+        assert_eq!(
+            resp["error"]["code"], "forbidden_file",
+            "R2 early guard {method} {path}: {resp}"
+        );
+    }
+
     #[cfg(unix)]
     {
         let loop_path = repo_dir.join("loop_a").display().to_string();

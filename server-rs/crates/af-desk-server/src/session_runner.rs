@@ -6445,9 +6445,8 @@ async fn run_gated_session_turn_attempt(
         if af_protocol::policy::effective_autonomy(&fresh_autonomy).0
             != af_protocol::policy::AutonomyLevel::ReadOnly
             && !gate_cli_cwd.as_os_str().is_empty()
-            && !write_targets.contains(&gate_cli_cwd)
         {
-            write_targets.push(gate_cli_cwd);
+            write_targets.push_path(gate_cli_cwd);
         }
         Ok(crate::policy_shadow::enforce_provider_policy(
             crate::policy_shadow::ProviderPolicyParams {

@@ -2100,11 +2100,11 @@ async fn run_room_cli_pass(
         let stop_provider = provider_id.to_string();
         let stop_model = params.model.map(ToString::to_string);
         let stop_account = params.account_id.map(ToString::to_string);
-        let stop_write_targets: Vec<PathBuf> = effective_permission
-            .is_workspace_writable()
-            .then(|| params.cli.cwd.clone())
-            .into_iter()
-            .collect();
+        let stop_write_targets = crate::policy_shadow::WriteTargetsInput::from_option(
+            effective_permission
+                .is_workspace_writable()
+                .then_some(params.cli.cwd.as_path()),
+        );
         let stop_res = run_db(&stop_db, move |db| {
             let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &stop_bot_id);
             Ok(crate::policy_shadow::enforce_provider_policy(
@@ -3142,7 +3142,7 @@ async fn run_room_deep_drill_entry_pass1(
                 requested_account: ctx.account_id.as_deref(),
                 account_ready: true,
                 backup_accounts: Vec::new(),
-                write_targets: Vec::new(),
+                write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
                 autonomy: dd_autonomy,
             },
         );

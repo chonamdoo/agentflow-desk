@@ -12,10 +12,10 @@ use af_protocol::host_mode::HostMode;
 use af_protocol::policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,
     ConfigWritePolicyInput, ConfigWriteRoot, ElevationGrant, ModelResolutionInput, PolicyDecision,
-    PolicyDenyReason, PolicyInput, PolicyModelTarget, ProtectedPathInput, ResolvedModel, StopInput,
-    collect_protected_login_dirs_from_env, effective_autonomy, effective_policy,
-    has_protected_write_target, is_protected_config_write_target, normalize_provider_key,
-    resolve_path_for_policy, resolve_path_for_policy_strict,
+    PolicyDenyReason, PolicyInput, PolicyModelTarget, ProtectedPathInput, ResolvedModel,
+    STANDARD_PROVIDER_HOME_ENV_VARS, StopInput, collect_protected_login_dirs_from_env,
+    effective_autonomy, effective_policy, has_protected_write_target,
+    is_protected_config_write_target, normalize_provider_key, resolve_path_for_policy_strict,
 };
 use bytes::Bytes;
 use http::StatusCode;
@@ -23,8 +23,6 @@ use http_body_util::Full;
 use hyper::Response;
 use serde::Serialize;
 use serde_json::{Value, json};
-
-use crate::providers::{ProfileDirEnv, SupportedProvider};
 
 pub const POLICY_SHADOW_MISMATCH_EVENT_TYPE: &str = "policy.shadow_mismatch";
 pub use af_desk_db::{DefaultProviderKind, resolve_default_provider_for_kind};
@@ -1227,19 +1225,49 @@ where
     }
 }
 
-fn provider_home_env_specs() -> Vec<(&'static str, bool)> {
-    SupportedProvider::ALL
-        .iter()
-        .map(|provider| {
-            let env = provider.descriptor().account_env.profile_dir;
-            (env.env_var_name(), env != ProfileDirEnv::AgyHome)
-        })
-        .collect()
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteTargetsInput {
+    Targets(Vec<PathBuf>),
+    FailClosed,
+}
+
+impl Default for WriteTargetsInput {
+    fn default() -> Self {
+        Self::Targets(Vec::new())
+    }
+}
+
+impl WriteTargetsInput {
+    pub fn empty() -> Self {
+        Self::Targets(Vec::new())
+    }
+
+    pub fn from_paths(paths: Vec<PathBuf>) -> Self {
+        Self::Targets(paths)
+    }
+
+    pub fn from_option(path: Option<&Path>) -> Self {
+        Self::Targets(path.map(Path::to_path_buf).into_iter().collect())
+    }
+
+    pub fn from_db_result(res: Result<Vec<PathBuf>, DbError>) -> Self {
+        match res {
+            Ok(paths) => Self::Targets(paths),
+            Err(_) => Self::FailClosed,
+        }
+    }
+
+    pub fn push_path(&mut self, path: PathBuf) {
+        if let Self::Targets(paths) = self
+            && !paths.contains(&path)
+        {
+            paths.push(path);
+        }
+    }
 }
 
 pub fn collect_protected_login_dirs_with_home(data_dir: &Path, home: Option<&str>) -> Vec<String> {
-    let env_specs = provider_home_env_specs();
-    collect_protected_login_dirs_from_env(Some(data_dir), home, &env_specs)
+    collect_protected_login_dirs_from_env(Some(data_dir), home, STANDARD_PROVIDER_HOME_ENV_VARS)
 }
 
 pub fn collect_protected_login_dirs(data_dir: &Path) -> Vec<String> {
@@ -1249,18 +1277,36 @@ pub fn collect_protected_login_dirs(data_dir: &Path) -> Vec<String> {
 
 pub fn build_protected_path_input(
     data_dir: &Path,
-    write_targets: &[PathBuf],
+    write_targets: &WriteTargetsInput,
 ) -> ProtectedPathInput {
-    if write_targets.is_empty() {
+    let paths = match write_targets {
+        WriteTargetsInput::FailClosed => {
+            return ProtectedPathInput {
+                resolved_write_targets: Vec::new(),
+                protected_login_dirs: Vec::new(),
+                resolution_failed: true,
+            };
+        }
+        WriteTargetsInput::Targets(paths) => paths,
+    };
+    if paths.is_empty() {
         return ProtectedPathInput::default();
     }
-    let resolved_write_targets = write_targets
-        .iter()
-        .map(|target| resolve_path_for_policy(target))
-        .collect();
+    let mut resolved_write_targets = Vec::with_capacity(paths.len());
+    for target in paths {
+        let Some(resolved) = resolve_path_for_policy_strict(target) else {
+            return ProtectedPathInput {
+                resolved_write_targets: Vec::new(),
+                protected_login_dirs: Vec::new(),
+                resolution_failed: true,
+            };
+        };
+        resolved_write_targets.push(resolved.to_string_lossy().to_string());
+    }
     ProtectedPathInput {
         resolved_write_targets,
         protected_login_dirs: collect_protected_login_dirs(data_dir),
+        resolution_failed: false,
     }
 }
 
@@ -1315,10 +1361,10 @@ pub fn resolve_write_targets_on_db(
     worktree_path: Option<&str>,
     cwd: Option<&str>,
     autonomy: &AutonomyInput,
-) -> Vec<PathBuf> {
+) -> Result<Vec<PathBuf>, DbError> {
     let (eff, _) = effective_autonomy(autonomy);
     if eff == AutonomyLevel::ReadOnly {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut targets = Vec::new();
     if let Some(wt) = worktree_path
@@ -1348,23 +1394,34 @@ pub fn resolve_write_targets_on_db(
                 }
             }
             Err(DbError::NotFound { .. }) => {}
-            Err(_) => {
-                let fail_closed = PathBuf::from("..");
-                if !targets.contains(&fail_closed) {
-                    targets.push(fail_closed);
-                }
-            }
+            Err(err) => return Err(err),
         }
     }
-    targets
+    Ok(targets)
+}
+
+pub fn resolve_write_targets_input_on_db(
+    db: &DeskDb,
+    project_id: Option<&str>,
+    worktree_path: Option<&str>,
+    cwd: Option<&str>,
+    autonomy: &AutonomyInput,
+) -> WriteTargetsInput {
+    WriteTargetsInput::from_db_result(resolve_write_targets_on_db(
+        db,
+        project_id,
+        worktree_path,
+        cwd,
+        autonomy,
+    ))
 }
 
 pub fn resolve_session_write_targets_on_db(
     db: &DeskDb,
     session: &SessionRecord,
     autonomy: &AutonomyInput,
-) -> Vec<PathBuf> {
-    resolve_write_targets_on_db(
+) -> WriteTargetsInput {
+    resolve_write_targets_input_on_db(
         db,
         session.project_id.as_deref(),
         session.worktree_path.as_deref(),
@@ -1377,7 +1434,7 @@ pub fn resolve_session_body_write_targets_on_db(
     db: &DeskDb,
     body: &Value,
     autonomy: &AutonomyInput,
-) -> Vec<PathBuf> {
+) -> WriteTargetsInput {
     let project_id = body
         .get("projectId")
         .or_else(|| body.get("project_id"))
@@ -1387,7 +1444,7 @@ pub fn resolve_session_body_write_targets_on_db(
         .or_else(|| body.get("worktree_path"))
         .and_then(Value::as_str);
     let cwd = body.get("cwd").and_then(Value::as_str);
-    resolve_write_targets_on_db(db, project_id, worktree_path, cwd, autonomy)
+    resolve_write_targets_input_on_db(db, project_id, worktree_path, cwd, autonomy)
 }
 
 pub fn read_estop_fail_closed(db: &DeskDb) -> bool {
@@ -1541,15 +1598,10 @@ pub fn evaluate_provider_site_shadow(params: ProviderShadowParams<'_>) -> Option
             params.account_ready,
             params.backup_accounts,
         );
-        let resolved_write_targets = params
-            .write_target
-            .map(|p| vec![resolve_path_for_policy(p)])
-            .unwrap_or_default();
-        let protected_login_dirs = if resolved_write_targets.is_empty() {
-            Vec::new()
-        } else {
-            collect_protected_login_dirs(params.data_dir)
-        };
+        let protected_paths = build_protected_path_input(
+            params.data_dir,
+            &WriteTargetsInput::from_option(params.write_target),
+        );
         let input = PolicyInput {
             stop: StopInput {
                 host_mode: params.host_mode,
@@ -1559,10 +1611,7 @@ pub fn evaluate_provider_site_shadow(params: ProviderShadowParams<'_>) -> Option
             },
             disabled_providers: disabled,
             target: PolicyModelTarget::Provider(model_input),
-            protected_paths: ProtectedPathInput {
-                resolved_write_targets,
-                protected_login_dirs,
-            },
+            protected_paths,
             autonomy: AutonomyInput {
                 requested: params.requested_autonomy,
                 owner_cap: read_owner_cap_level(&settings),
@@ -1631,15 +1680,10 @@ pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<
             }
             _ => None,
         };
-        let resolved_write_targets = params
-            .write_target
-            .map(|p| vec![resolve_path_for_policy(p)])
-            .unwrap_or_default();
-        let protected_login_dirs = if resolved_write_targets.is_empty() {
-            Vec::new()
-        } else {
-            collect_protected_login_dirs(params.data_dir)
-        };
+        let protected_paths = build_protected_path_input(
+            params.data_dir,
+            &WriteTargetsInput::from_option(params.write_target),
+        );
         let input = PolicyInput {
             stop: StopInput {
                 host_mode: params.host_mode,
@@ -1652,10 +1696,7 @@ pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<
                 provider: explicit_provider.filter(|p| !p.is_empty()),
                 model,
             },
-            protected_paths: ProtectedPathInput {
-                resolved_write_targets,
-                protected_login_dirs,
-            },
+            protected_paths,
             autonomy: AutonomyInput {
                 requested: AutonomyLevel::WorkspaceAuto,
                 owner_cap: AutonomyLevel::Full,
@@ -1694,10 +1735,10 @@ pub fn evaluate_protected_path_shadow(
     actual_will_write: bool,
 ) -> Option<ShadowDiff> {
     let computed = catch_unwind(AssertUnwindSafe(|| {
-        let protected_input = ProtectedPathInput {
-            resolved_write_targets: vec![resolve_path_for_policy(write_target)],
-            protected_login_dirs: collect_protected_login_dirs(data_dir),
-        };
+        let protected_input = build_protected_path_input(
+            data_dir,
+            &WriteTargetsInput::from_option(Some(write_target)),
+        );
         let decision = if has_protected_write_target(&protected_input) {
             PolicyDecision::Deny(PolicyDenyReason::ProtectedPath)
         } else {
@@ -1883,7 +1924,7 @@ pub struct ProviderPolicyParams<'a> {
     pub requested_account: Option<&'a str>,
     pub account_ready: bool,
     pub backup_accounts: Vec<AccountCandidate>,
-    pub write_targets: Vec<PathBuf>,
+    pub write_targets: WriteTargetsInput,
     pub autonomy: AutonomyInput,
 }
 
@@ -1895,7 +1936,7 @@ pub struct ProviderPolicyStopParams<'a> {
     pub requested_account: Option<&'a str>,
     pub account_ready: bool,
     pub backup_accounts: Vec<AccountCandidate>,
-    pub write_targets: Vec<PathBuf>,
+    pub write_targets: WriteTargetsInput,
     pub autonomy: AutonomyInput,
 }
 
@@ -2017,7 +2058,7 @@ pub fn enforce_af_start_policy_with_stop(
         )),
         _ => None,
     };
-    let write_targets: Vec<PathBuf> = write_target.map(Path::to_path_buf).into_iter().collect();
+    let write_targets = WriteTargetsInput::from_option(write_target);
     let protected_paths = build_protected_path_input(data_dir, &write_targets);
     let input = PolicyInput {
         stop,
@@ -2564,7 +2605,7 @@ mod tests {
             requested_account: None,
             account_ready: true,
             backup_accounts: Vec::new(),
-            write_targets: vec![repo.join(".GIT")],
+            write_targets: WriteTargetsInput::from_paths(vec![repo.join(".GIT")]),
             autonomy: AutonomyInput {
                 requested: AutonomyLevel::WorkspaceAuto,
                 owner_cap: AutonomyLevel::Full,
@@ -2623,5 +2664,80 @@ mod tests {
         })
         .expect_err("af start into symlinked .git must be denied");
         assert_eq!(err, PolicyDenyReason::ProtectedPath);
+    }
+
+    #[test]
+    fn db_project_read_error_fails_closed_as_protected_path_without_fs_fallback() {
+        let (dir, db) = temp_db();
+        let safe_repo = dir.path.join("safe-repo");
+        std::fs::create_dir_all(&safe_repo).expect("mkdir safe repo");
+        db.ensure_initial_provider_policy_seeded(&dir.path)
+            .expect("seed allowlist");
+
+        let autonomy = AutonomyInput {
+            requested: AutonomyLevel::WorkspaceAuto,
+            owner_cap: AutonomyLevel::Full,
+            unattended_cap: AutonomyLevel::Full,
+            shape_cap: AutonomyLevel::Full,
+            parent_cap: AutonomyLevel::Full,
+            grant: ElevationGrant::Owner,
+            attended: true,
+            is_blackbox: false,
+        };
+
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TABLE projects;")?;
+            Ok(())
+        })
+        .expect("drop projects table to force DB read error");
+
+        let raw_res =
+            resolve_write_targets_on_db(&db, Some("proj-any"), None, safe_repo.to_str(), &autonomy);
+        assert!(raw_res.is_err(), "expected DB read error: {raw_res:?}");
+
+        let write_targets = resolve_write_targets_input_on_db(
+            &db,
+            Some("proj-any"),
+            None,
+            safe_repo.to_str(),
+            &autonomy,
+        );
+        assert_eq!(write_targets, WriteTargetsInput::FailClosed);
+
+        let protected_input = build_protected_path_input(&dir.path, &write_targets);
+        assert!(protected_input.resolution_failed);
+        assert!(protected_input.resolved_write_targets.is_empty());
+
+        let err = enforce_provider_policy(ProviderPolicyParams {
+            db: &db,
+            data_dir: &dir.path,
+            host_mode: HostMode::Normal,
+            scope_paused: false,
+            project_paused: false,
+            requested_provider: "claude",
+            requested_model: None,
+            requested_account: None,
+            account_ready: true,
+            backup_accounts: Vec::new(),
+            write_targets,
+            autonomy,
+        })
+        .expect_err("DB read error during project path lookup must fail closed");
+        assert_eq!(err, PolicyDenyReason::ProtectedPath);
+        assert_eq!(err.http_status(), Some(403));
+    }
+
+    #[test]
+    fn provider_home_env_vars_match_provider_descriptors() {
+        use crate::providers::{ProfileDirEnv, SupportedProvider};
+
+        let expected: Vec<(&'static str, bool)> = SupportedProvider::ALL
+            .iter()
+            .map(|provider| {
+                let env = provider.descriptor().account_env.profile_dir;
+                (env.env_var_name(), env != ProfileDirEnv::AgyHome)
+            })
+            .collect();
+        assert_eq!(STANDARD_PROVIDER_HOME_ENV_VARS, expected.as_slice());
     }
 }

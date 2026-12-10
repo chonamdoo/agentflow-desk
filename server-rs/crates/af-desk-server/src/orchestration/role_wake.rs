@@ -341,7 +341,7 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
             requested_account: session.account_id.as_deref(),
             account_ready: true,
             backup_accounts: Vec::new(),
-            write_targets: Vec::new(),
+            write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
             autonomy: wake_autonomy,
         })
         .map_err(crate::policy_shadow::stop_deny_db_error)?;

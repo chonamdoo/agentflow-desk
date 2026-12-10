@@ -196,7 +196,7 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                         requested_account: Some(&tri_account),
                         account_ready: true,
                         backup_accounts: Vec::new(),
-                        write_targets: Vec::new(),
+                        write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
                         autonomy: tri_autonomy,
                     },
                 ))

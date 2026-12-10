@@ -2421,7 +2421,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
                     requested_account: source.account_id.as_deref(),
                     account_ready: true,
                     backup_accounts: Vec::new(),
-                    write_targets: Vec::new(),
+                    write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
                     autonomy: side_autonomy,
                 },
             )

@@ -1482,16 +1482,16 @@ async fn resolve_agent_config_file_target(
             ctx.skip_csp,
         ));
     }
+    if is_forbidden_config_relative_path(Path::new(&normalized_rel)) {
+        return Err(json_error_opts(
+            StatusCode::FORBIDDEN,
+            "forbidden_file",
+            forbidden_msg,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
     if root_name == "agentflow" {
-        if !is_write && is_forbidden_config_relative_path(Path::new(&normalized_rel)) {
-            return Err(json_error_opts(
-                StatusCode::FORBIDDEN,
-                "forbidden_file",
-                forbidden_msg,
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
         return resolve_agentflow_config_target(
             rel,
             normalized_rel,
