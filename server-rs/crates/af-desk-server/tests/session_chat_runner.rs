@@ -3187,3 +3187,134 @@ async fn worktree_subdir_cwd_preserved_and_root_subdir_writes_serialized_e2e() {
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn agy_resume_fallback_without_resume_or_load_capability_sends_one_user_message_marker() {
+    let root = unique_temp_dir("agy-fallback-marker");
+    let lock_dir = root.join("lock");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(&repo_dir).expect("repo");
+
+    let prompts_file = root.join("agy_prompts.jsonl");
+    let fake_cli = root.join("fake-agy");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+if [ "$1" != "acp" ]; then
+  exit 64
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}
+' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-conv-1"}}}}
+' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '%s
+' "$line" >> "{prompts}"
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-conv-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"AGY 응답"}}}}}}}}
+'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}
+' "$id" ;;
+    *'"method":"session/close"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}
+' "$id"
+      exit 0 ;;
+  esac
+done
+"#,
+        prompts = prompts_file.display()
+    );
+    write_executable(&fake_cli, &script);
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "agy-fallback-inst".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "agy",
+            "text": "첫 질문",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await
+    .expect("create agy session");
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    let snap = wait_for_session_idle(port, &sid, 1).await;
+    assert_eq!(snap["session"]["resumeToken"], "agy-conv-1");
+
+    let (st, sent) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "후속 질문" })),
+    )
+    .await
+    .expect("send follow-up");
+    assert!(st.is_success(), "{st} {sent}");
+    wait_for_session_idle(port, &sid, 2).await;
+
+    let prompts: Vec<String> = fs::read_to_string(&prompts_file)
+        .expect("read agy prompts")
+        .lines()
+        .map(|line| {
+            let msg: Value = serde_json::from_str(line).expect("prompt json");
+            msg["params"]["prompt"][0]["text"]
+                .as_str()
+                .expect("prompt text")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    let fallback = &prompts[1];
+    assert!(
+        fallback.contains("[Previous Conversation Handoff]"),
+        "{fallback}"
+    );
+    assert_eq!(
+        fallback.matches("[User Message]\n").count(),
+        1,
+        "{fallback}"
+    );
+    assert!(
+        fallback.ends_with("[User Message]\n후속 질문"),
+        "{fallback}"
+    );
+    assert_eq!(
+        prompts[0].matches("[User Message]\n").count(),
+        1,
+        "{}",
+        prompts[0]
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
