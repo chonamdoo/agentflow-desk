@@ -339,6 +339,7 @@ pub fn is_retryable_failure_code(error_code: &str) -> bool {
             | "provider_disabled"
             | "model_not_allowed"
             | "protected_path"
+            | "account_unavailable"
     )
 }
 
