@@ -9096,10 +9096,7 @@ impl DeskApp {
                 let picker_providers = self.enabled_picker_providers();
                 let af_wf_defaults = self.af_workflow_defaults.clone();
                 let caps = self.capabilities.clone();
-                let parallel_review_available = desk_protocol::is_capability_available(
-                    caps.as_ref(),
-                    desk_protocol::CapabilityId::AfParallelReview,
-                );
+                let parallel_review_available = should_load_af_review_status(caps.as_ref());
                 self.show_af_workflow_modal = true;
                 self.pending_af_workflow_focus = true;
                 self.af_workflow_modal.update(cx, |modal, cx| {
@@ -9410,10 +9407,7 @@ impl DeskApp {
                 let af_wf_defaults = self.af_workflow_defaults.clone();
                 let af_registry = self.provider_registry.clone();
                 let caps = self.capabilities.clone();
-                let parallel_review_available = desk_protocol::is_capability_available(
-                    caps.as_ref(),
-                    desk_protocol::CapabilityId::AfParallelReview,
-                );
+                let parallel_review_available = should_load_af_review_status(caps.as_ref());
                 self.show_af_start_modal = true;
                 self.pending_af_start_focus = true;
                 self.pending_af_start_open_tasks_pr
@@ -17765,9 +17759,45 @@ fn resolve_af_start_close_navigation(
     }
 }
 
+fn should_load_af_review_status(capabilities: Option<&desk_protocol::Capabilities>) -> bool {
+    desk_protocol::is_capability_available(
+        capabilities,
+        desk_protocol::CapabilityId::AfParallelReview,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adr35_pr10_main_skips_af_review_status_load_when_capability_disabled() {
+        use desk_protocol::{
+            CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
+            CapabilityUnavailableReason,
+        };
+        use std::collections::BTreeMap;
+
+        assert!(!should_load_af_review_status(None));
+        let disabled = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([(
+                CapabilityId::AfParallelReview.id().to_string(),
+                CapabilityState::Unavailable {
+                    reason: CapabilityUnavailableReason::Disabled,
+                },
+            )]),
+        };
+        assert!(!should_load_af_review_status(Some(&disabled)));
+        let enabled = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([(
+                CapabilityId::AfParallelReview.id().to_string(),
+                CapabilityState::Available,
+            )]),
+        };
+        assert!(should_load_af_review_status(Some(&enabled)));
+    }
 
     #[test]
     fn filters_session_pending_approvals_to_active_session_only() {

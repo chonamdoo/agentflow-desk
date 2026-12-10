@@ -19,7 +19,12 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: &["settings_pane.rs"],
-        expect: Some(|| super::sv(&["id:settings-pr-feedback-row"])),
+        expect: Some(|| {
+            super::sv(&[
+                "id:settings-pr-feedback-row",
+                "PR 검사 실패 · 리뷰 자동 전달",
+            ])
+        }),
         min_nodes: None,
     },
     GalleryEntry {
@@ -30,7 +35,12 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: &["settings_pane.rs"],
-        expect: Some(|| super::sv(&["!id:settings-pr-feedback-row", "!text:PR 검사 실패"])),
+        expect: Some(|| {
+            super::sv(&[
+                "!id:settings-pr-feedback-row",
+                "!text:PR 검사 실패 · 리뷰 자동 전달",
+            ])
+        }),
         min_nodes: None,
     },
     GalleryEntry {
@@ -57,7 +67,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: &["settings_pane.rs"],
-        expect: Some(|| super::sv(&["id:settings-utility-model-section"])),
+        expect: Some(|| super::sv(&["id:settings-utility-model-section", "보조(Utility) 모델"])),
         min_nodes: None,
     },
 ];
