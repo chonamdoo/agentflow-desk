@@ -540,6 +540,7 @@ impl DeskPmBackend {
         let estop_epoch = run.estop_epoch;
         let pm_host_mode = self.state.current_host_mode();
         let pm_data_dir = self.data_dir.clone();
+        let pm_cwd = cwd.clone();
         let pm_explicit_provider =
             crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
                 .map(ToString::to_string);
@@ -554,6 +555,7 @@ impl DeskPmBackend {
                     project_paused: false,
                     explicit_provider: pm_explicit_provider.as_deref(),
                     explicit_model: pm_explicit_model.as_deref(),
+                    write_target: Some(&pm_cwd),
                 },
             ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));

@@ -445,6 +445,8 @@ async fn dispatch_session_turn_action_locked(
                 req_model,
                 Some(turn_provenance),
             );
+            let write_targets =
+                crate::policy_shadow::resolve_session_write_targets_on_db(db, &current, &autonomy);
             if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
                     db,
@@ -457,6 +459,7 @@ async fn dispatch_session_turn_action_locked(
                     requested_account: req_account,
                     account_ready: true,
                     backup_accounts: Vec::new(),
+                    write_targets,
                     autonomy,
                 },
             ) {
@@ -1174,6 +1177,11 @@ pub async fn handle(
                     .unwrap_or("");
                 let req_model = resolved.get("model").and_then(Value::as_str);
                 let req_account = resolved.get("accountId").and_then(Value::as_str);
+                let write_targets = crate::policy_shadow::resolve_session_body_write_targets_on_db(
+                    db,
+                    &resolved,
+                    &autonomy_input,
+                );
                 let policy_enforced = crate::policy_shadow::enforce_provider_policy(
                     crate::policy_shadow::ProviderPolicyParams {
                         db,
@@ -1186,6 +1194,7 @@ pub async fn handle(
                         requested_account: req_account,
                         account_ready: true,
                         backup_accounts: Vec::new(),
+                        write_targets,
                         autonomy: autonomy_input,
                     },
                 )
@@ -1655,6 +1664,9 @@ pub async fn handle(
                         current.model.as_deref(),
                         Some(preview_eff_prov),
                     );
+                    let write_targets = crate::policy_shadow::resolve_session_write_targets_on_db(
+                        db, &current, &autonomy,
+                    );
                     if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
                         crate::policy_shadow::ProviderPolicyParams {
                             db,
@@ -1667,6 +1679,7 @@ pub async fn handle(
                             requested_account: current.account_id.as_deref(),
                             account_ready: true,
                             backup_accounts: Vec::new(),
+                            write_targets,
                             autonomy,
                         },
                     ) {
@@ -2264,6 +2277,8 @@ async fn handle_session_switch_account(
                 target_model,
                 Some(switch_provenance),
             );
+            let write_targets =
+                crate::policy_shadow::resolve_session_write_targets_on_db(db, &current, &autonomy);
             if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
                     db,
@@ -2276,6 +2291,7 @@ async fn handle_session_switch_account(
                     requested_account: target_account,
                     account_ready: true,
                     backup_accounts: Vec::new(),
+                    write_targets,
                     autonomy,
                 },
             ) {
@@ -2405,6 +2421,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
                     requested_account: source.account_id.as_deref(),
                     account_ready: true,
                     backup_accounts: Vec::new(),
+                    write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
                     autonomy: side_autonomy,
                 },
             )
@@ -2616,6 +2633,8 @@ async fn handle_queue(
                 current.model.as_deref(),
                 Some(send_now_provenance),
             );
+            let write_targets =
+                crate::policy_shadow::resolve_session_write_targets_on_db(db, &current, &autonomy);
             if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
                     db,
@@ -2628,6 +2647,7 @@ async fn handle_queue(
                     requested_account: current.account_id.as_deref(),
                     account_ready: true,
                     backup_accounts: Vec::new(),
+                    write_targets,
                     autonomy,
                 },
             ) {

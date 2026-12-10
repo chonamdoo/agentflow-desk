@@ -182,6 +182,7 @@ pub async fn handle_bot_workflows_subroute(
                     requested_account: pref_account.as_deref(),
                     account_ready: true,
                     backup_accounts: Vec::new(),
+                    write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
                     autonomy: wf_autonomy,
                 },
             )
@@ -297,11 +298,28 @@ pub async fn handle_workflow_handoff_complete(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let (out, rid, hid) = (
-        body.get("output").cloned().unwrap_or(body),
-        run_id.to_string(),
-        handoff_id.to_string(),
-    );
+    if let (Some(top_approved), Some(out_approved)) = (
+        body.get("approved").and_then(Value::as_bool),
+        body.get("output")
+            .and_then(|v| v.get("approved"))
+            .and_then(Value::as_bool),
+    ) && top_approved != out_approved
+    {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_workflow_handoff",
+            "Conflicting `approved` values in request body",
+        );
+    }
+    let out = body.get("output").cloned().unwrap_or(body);
+    if out.get("approved").and_then(Value::as_bool).is_none() {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_workflow_handoff",
+            "Field `approved` (boolean) is required",
+        );
+    }
+    let (rid, hid) = (run_id.to_string(), handoff_id.to_string());
     let host_mode_adv = ctx.host_state.current_mode();
     let rid_stop = rid.clone();
     let data_dir_adv = ctx.data_dir.to_path_buf();
@@ -344,6 +362,7 @@ pub async fn handle_workflow_handoff_complete(
                 requested_account: pref_account.as_deref(),
                 account_ready: true,
                 backup_accounts: Vec::new(),
+                write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
                 autonomy: wf_autonomy,
             },
         )

@@ -1439,7 +1439,7 @@ fn extract_worker_pin_from_exec_args(
                     f if CLAUDE_VALUE_FLAGS.contains(&f) => {
                         let _ = take_flag_value(exec_args, &mut idx, f, inline)?;
                     }
-                    "--dangerously-skip-permissions" => {}
+                    f if f.strip_prefix(DANGEROUS_FLAG_PREFIX) == Some("skip-permissions") => {}
                     _ => return Err(format!("unexpected claude --exec-arg: {raw}")),
                 }
                 idx += 1;

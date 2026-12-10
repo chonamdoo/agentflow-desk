@@ -413,6 +413,7 @@ pub async fn handle(
         if op == "start" || op == "pm-start" {
             let start_host_mode = ctx.host_state.current_mode();
             let start_data_dir = ctx.data_dir.to_path_buf();
+            let start_cwd = cwd.clone();
             let start_explicit_provider =
                 crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
                     .map(ToString::to_string);
@@ -427,6 +428,7 @@ pub async fn handle(
                         project_paused: false,
                         explicit_provider: start_explicit_provider.as_deref(),
                         explicit_model: start_explicit_model.as_deref(),
+                        write_target: Some(&start_cwd),
                     },
                 )
                 .map(|_| ()))

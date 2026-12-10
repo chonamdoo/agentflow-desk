@@ -25,7 +25,7 @@ use crate::agy_account::resolve_user_home_dir;
 use crate::auth::IngressMode;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::system_fs::{
-    is_forbidden_config_relative_path, is_forbidden_config_target, resolve_path_for_guard,
+    is_forbidden_config_relative_path, is_forbidden_read_config_target, resolve_path_for_guard,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{
@@ -38,6 +38,7 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::DeviceExchangeInput;
 use crate::static_web::resolve_environment_id;
 use crate::tailscale_serve::{DEFAULT_TAILSCALE_SERVE_PORT, write_json_atomic_durable};
+use af_protocol::policy::ConfigWriteRoot;
 
 pub async fn handle(
     method: &Method,
@@ -502,6 +503,7 @@ async fn handle_agent_config(
                     &home,
                     ctx,
                     "Credential or daemon state files cannot be read",
+                    false,
                 )
                 .await
                 {
@@ -609,6 +611,7 @@ async fn handle_agent_config(
                     &home,
                     ctx,
                     "Credential or daemon state files cannot be modified",
+                    true,
                 )
                 .await
                 {
@@ -751,6 +754,7 @@ async fn handle_agent_config(
                     &home,
                     ctx,
                     "Credential or daemon state files cannot be deleted",
+                    true,
                 )
                 .await
                 {
@@ -983,6 +987,7 @@ async fn handle_agent_config(
                 &home,
                 ctx,
                 "Credential or daemon state files cannot be accessed",
+                false,
             )
             .await
             {
@@ -1244,8 +1249,10 @@ async fn resolve_agentflow_config_target(
     rel: &str,
     normalized_rel: String,
     project_id: Option<&str>,
+    home: &str,
     ctx: &Batch2Context<'_>,
     forbidden_msg: &str,
+    is_write: bool,
 ) -> Result<ResolvedAgentConfigTarget, Response<Full<Bytes>>> {
     if normalized_rel != AGENTFLOW_INSTRUCTIONS_FILENAME {
         return Err(json_error_opts(
@@ -1257,7 +1264,7 @@ async fn resolve_agentflow_config_target(
         ));
     }
     let resolved_proj = resolve_optional_project_dir(project_id, ctx).await?;
-    let target = if let Some((_, proj_dir)) = resolved_proj {
+    let (base_dir, target) = if let Some((_, proj_dir)) = resolved_proj {
         if is_symlink_path_flag(&proj_dir) {
             return Err(json_error_opts(
                 StatusCode::BAD_REQUEST,
@@ -1270,8 +1277,22 @@ async fn resolve_agentflow_config_target(
         let af_dir = proj_dir.join(".agent-flow");
         if let Ok(meta) = fs::symlink_metadata(&af_dir) {
             if meta.file_type().is_symlink() {
-                let resolved_sym = resolve_path_for_guard(&af_dir.join(&normalized_rel));
-                if is_forbidden_resolved_target(&resolved_sym, ctx.data_dir) {
+                let sym_target = af_dir.join(&normalized_rel);
+                let is_forbidden = if is_write {
+                    crate::policy_shadow::is_protected_config_write_target_for_policy(
+                        ConfigWriteRoot::Agentflow,
+                        &proj_dir,
+                        &normalized_rel,
+                        &sym_target,
+                        ctx.data_dir,
+                        Some(home),
+                    )
+                } else {
+                    resolve_path_for_guard(&sym_target).is_none_or(|resolved_sym| {
+                        is_forbidden_read_resolved_target(&resolved_sym, ctx.data_dir)
+                    })
+                };
+                if is_forbidden {
                     return Err(json_error_opts(
                         StatusCode::FORBIDDEN,
                         "forbidden_file",
@@ -1297,8 +1318,24 @@ async fn resolve_agentflow_config_target(
                     ctx.skip_csp,
                 ));
             }
-            let canon_proj = resolve_path_for_guard(&proj_dir);
-            let canon_af = resolve_path_for_guard(&af_dir);
+            let Some(canon_proj) = resolve_path_for_guard(&proj_dir) else {
+                return Err(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    "Path escapes project directory",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            let Some(canon_af) = resolve_path_for_guard(&af_dir) else {
+                return Err(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    "Path escapes project directory",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
             if !canon_af.starts_with(&canon_proj) {
                 return Err(json_error_opts(
                     StatusCode::BAD_REQUEST,
@@ -1309,7 +1346,8 @@ async fn resolve_agentflow_config_target(
                 ));
             }
         }
-        project_instructions_path(&proj_dir)
+        let target = project_instructions_path(&proj_dir);
+        (proj_dir, target)
     } else {
         if is_symlink_path_flag(ctx.data_dir) {
             return Err(json_error_opts(
@@ -1320,13 +1358,29 @@ async fn resolve_agentflow_config_target(
                 ctx.skip_csp,
             ));
         }
-        global_instructions_path(ctx.data_dir)
+        (
+            ctx.data_dir.to_path_buf(),
+            global_instructions_path(ctx.data_dir),
+        )
     };
 
     if let Ok(meta) = fs::symlink_metadata(&target) {
         if meta.file_type().is_symlink() {
-            let resolved_sym = resolve_path_for_guard(&target);
-            if is_forbidden_resolved_target(&resolved_sym, ctx.data_dir) {
+            let is_forbidden = if is_write {
+                crate::policy_shadow::is_protected_config_write_target_for_policy(
+                    ConfigWriteRoot::Agentflow,
+                    &base_dir,
+                    &normalized_rel,
+                    &target,
+                    ctx.data_dir,
+                    Some(home),
+                )
+            } else {
+                resolve_path_for_guard(&target).is_none_or(|resolved_sym| {
+                    is_forbidden_read_resolved_target(&resolved_sym, ctx.data_dir)
+                })
+            };
+            if is_forbidden {
                 return Err(json_error_opts(
                     StatusCode::FORBIDDEN,
                     "forbidden_file",
@@ -1353,9 +1407,43 @@ async fn resolve_agentflow_config_target(
             ));
         }
     }
+    if is_write
+        && crate::policy_shadow::is_protected_config_write_target_for_policy(
+            ConfigWriteRoot::Agentflow,
+            &base_dir,
+            &normalized_rel,
+            &target,
+            ctx.data_dir,
+            Some(home),
+        )
+    {
+        return Err(json_error_opts(
+            StatusCode::FORBIDDEN,
+            "forbidden_file",
+            forbidden_msg,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
     let parent_dir = target.parent().unwrap_or(ctx.data_dir);
-    let canon_parent = resolve_path_for_guard(parent_dir);
-    let resolved_target = resolve_path_for_guard(&target);
+    let Some(canon_parent) = resolve_path_for_guard(parent_dir) else {
+        return Err(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Path escapes instructions directory",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    };
+    let Some(resolved_target) = resolve_path_for_guard(&target) else {
+        return Err(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Path escapes instructions directory",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    };
     if resolved_target != canon_parent.join(AGENTFLOW_INSTRUCTIONS_FILENAME) {
         return Err(json_error_opts(
             StatusCode::BAD_REQUEST,
@@ -1382,6 +1470,7 @@ async fn resolve_agent_config_file_target(
     home: &str,
     ctx: &Batch2Context<'_>,
     forbidden_msg: &str,
+    is_write: bool,
 ) -> Result<ResolvedAgentConfigTarget, Response<Full<Bytes>>> {
     let normalized_rel = rel.trim_start_matches(['/', '\\']).replace('\\', "/");
     if normalized_rel.is_empty() || normalized_rel == "." || normalized_rel.contains('\0') {
@@ -1402,19 +1491,20 @@ async fn resolve_agent_config_file_target(
             ctx.skip_csp,
         ));
     }
-
     if root_name == "agentflow" {
         return resolve_agentflow_config_target(
             rel,
             normalized_rel,
             project_id,
+            home,
             ctx,
             forbidden_msg,
+            is_write,
         )
         .await;
     }
 
-    let base = if root_name == "project" {
+    let (base, config_root): (PathBuf, ConfigWriteRoot) = if root_name == "project" {
         let Some((_, proj_dir)) = resolve_optional_project_dir(project_id, ctx).await? else {
             return Err(json_error_opts(
                 StatusCode::BAD_REQUEST,
@@ -1424,12 +1514,16 @@ async fn resolve_agent_config_file_target(
                 ctx.skip_csp,
             ));
         };
-        proj_dir
+        (proj_dir, ConfigWriteRoot::Project)
     } else if root_name == "home" {
-        let allowed_home_prefix = normalized_rel.starts_with(".claude/")
-            || normalized_rel.starts_with(".codex/")
-            || normalized_rel.starts_with(".gemini/antigravity-cli/")
-            || normalized_rel.starts_with(".agents/");
+        let allowed_home_prefix = [
+            ".claude/",
+            ".codex/",
+            ".gemini/antigravity-cli/",
+            ".agents/",
+        ]
+        .iter()
+        .any(|prefix| normalized_rel.starts_with(prefix));
         if !allowed_home_prefix {
             return Err(json_error_opts(
                 StatusCode::BAD_REQUEST,
@@ -1439,7 +1533,7 @@ async fn resolve_agent_config_file_target(
                 ctx.skip_csp,
             ));
         }
-        PathBuf::from(home)
+        (PathBuf::from(home), ConfigWriteRoot::Home)
     } else if root_name == "auto_memory" {
         let Some((_, proj_dir)) = resolve_optional_project_dir(project_id, ctx).await? else {
             return Err(json_error_opts(
@@ -1462,9 +1556,14 @@ async fn resolve_agent_config_file_target(
                 ctx.skip_csp,
             ));
         };
-        PathBuf::from(mem_dir)
-    } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_name) {
-        PathBuf::from(home).join(cr.dir)
+        (PathBuf::from(mem_dir), ConfigWriteRoot::AutoMemory)
+    } else if let Some((provider, cr)) = SupportedProvider::by_config_root(root_name) {
+        let root_enum = match provider {
+            SupportedProvider::Claude => ConfigWriteRoot::Claude,
+            SupportedProvider::Codex => ConfigWriteRoot::Codex,
+            SupportedProvider::Agy => ConfigWriteRoot::Agy,
+        };
+        (PathBuf::from(home).join(cr.dir), root_enum)
     } else {
         return Err(json_error_opts(
             StatusCode::BAD_REQUEST,
@@ -1475,7 +1574,19 @@ async fn resolve_agent_config_file_target(
         ));
     };
 
-    if is_forbidden_config_target(&base, &normalized_rel, ctx.data_dir, home) {
+    let is_forbidden = if is_write {
+        crate::policy_shadow::is_protected_config_write_target_for_policy(
+            config_root,
+            &base,
+            &normalized_rel,
+            &base.join(&normalized_rel),
+            ctx.data_dir,
+            Some(home),
+        )
+    } else {
+        is_forbidden_read_config_target(&base, &normalized_rel, ctx.data_dir, home)
+    };
+    if is_forbidden {
         return Err(json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
@@ -1521,8 +1632,20 @@ fn finalize_contained_agent_config_target(
         return Err((StatusCode::BAD_REQUEST, "invalid_path", msg));
     }
 
-    let canon_base = resolve_path_for_guard(base);
-    let resolved_target = resolve_path_for_guard(&base.join(normalized_rel));
+    let Some(canon_base) = resolve_path_for_guard(base) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Path escapes root directory".to_string(),
+        ));
+    };
+    let Some(resolved_target) = resolve_path_for_guard(&base.join(normalized_rel)) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Path escapes root directory".to_string(),
+        ));
+    };
     if !resolved_target.starts_with(&canon_base) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1589,8 +1712,10 @@ fn is_symlink_path_flag(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn is_forbidden_resolved_target(resolved: &Path, data_dir: &Path) -> bool {
-    let canon_data = resolve_path_for_guard(data_dir);
+fn is_forbidden_read_resolved_target(resolved: &Path, data_dir: &Path) -> bool {
+    let Some(canon_data) = resolve_path_for_guard(data_dir) else {
+        return true;
+    };
     if resolved.starts_with(&canon_data)
         && resolved != canon_data.join(AGENTFLOW_INSTRUCTIONS_FILENAME)
     {

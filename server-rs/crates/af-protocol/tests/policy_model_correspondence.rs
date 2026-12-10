@@ -132,6 +132,7 @@ mod canonical_model {
                 protected_paths: ProtectedPathInput {
                     resolved_write_targets,
                     protected_login_dirs: vec!["/Users/alice/.claude".to_string()],
+                    resolution_failed: false,
                 },
                 autonomy: to_autonomy_input(g, k),
             }
@@ -434,6 +435,24 @@ mod canonical_model {
                         );
                     }
                 }
+            }
+        }
+
+        #[test]
+        fn step_approval_decision_matches_policy_model() {
+            let cfg = Cfg::default();
+            for approved in [false, true] {
+                let model_advances = super::step_advances(&cfg, approved);
+                let prod_decision = af_protocol::policy::step_approval_decision(approved);
+                assert_eq!(
+                    prod_decision.advances(),
+                    model_advances,
+                    "P7 mismatch for approved={approved}"
+                );
+                assert_eq!(
+                    prod_decision.step_status(),
+                    if approved { "succeeded" } else { "rejected" }
+                );
             }
         }
     }

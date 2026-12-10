@@ -1183,6 +1183,7 @@ async fn submit_persisted_delegation(
 
     let deleg_host_mode = realtime.current_host_mode();
     let deleg_data_dir = data_dir.to_path_buf();
+    let deleg_project_path = project_path.clone();
     let deleg_explicit_provider =
         crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
             .map(ToString::to_string);
@@ -1202,6 +1203,7 @@ async fn submit_persisted_delegation(
             &deleg_data_dir,
             deleg_explicit_provider.as_deref(),
             deleg_explicit_model.as_deref(),
+            Some(&deleg_project_path),
         )
         .map(|_| ()))
     })
@@ -1225,6 +1227,7 @@ async fn submit_persisted_delegation(
 
     let deleg_host_mode = realtime.current_host_mode();
     let deleg_data_dir = data_dir.to_path_buf();
+    let deleg_project_path = project_path.clone();
     let deleg_explicit_provider =
         crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
             .map(ToString::to_string);
@@ -1244,6 +1247,7 @@ async fn submit_persisted_delegation(
             &deleg_data_dir,
             deleg_explicit_provider.as_deref(),
             deleg_explicit_model.as_deref(),
+            Some(&deleg_project_path),
         )
         .map(|_| ()))
     })

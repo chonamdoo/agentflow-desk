@@ -134,12 +134,8 @@ fn valid_id(raw: &str, l: &str, max: usize, run: bool) -> Result<String, DbError
 fn valid_rel_path(raw: &str, l: &str) -> Result<String, DbError> {
     let (t, b) = (raw.trim(), raw.trim().as_bytes());
     let drv = b.get(1) == Some(&b':') && b.first().is_some_and(u8::is_ascii_alphabetic);
-    let dot = t.split('/').any(|p| {
-        matches!(
-            p.to_ascii_lowercase().as_str(),
-            ".git" | ".agent-flow" | "agent-flow" | ".."
-        )
-    });
+    let dot = af_protocol::policy::is_protected_write_target(t, &[])
+        || t.split('/').any(|p| p.eq_ignore_ascii_case("agent-flow"));
     if t.is_empty() || t.starts_with('/') || t.contains(['\\', '\0']) || t.len() > 256 || drv || dot
     {
         return Err(bd(&format!("{l} unsafe")));
@@ -552,6 +548,16 @@ fn exec_file_step(
     step: &Value,
     rs: &mut RunState,
 ) -> Result<Value, (String, &'static str)> {
+    let home = std::env::var("HOME").ok();
+    exec_file_step_with_home(dir, home.as_deref(), step, rs)
+}
+
+fn exec_file_step_with_home(
+    dir: Option<&Path>,
+    home: Option<&str>,
+    step: &Value,
+    rs: &mut RunState,
+) -> Result<Value, (String, &'static str)> {
     let mode = jstr(step, "mode");
     if mode == "write" && (rs.taint == 1 || rs.ceil <= 1) {
         return Err(("E_POLICY_ASK_CEILING".into(), "NEEDS_YOU"));
@@ -559,12 +565,35 @@ fn exec_file_step(
     let root = dir.ok_or_else(|| sf("E_WF_WORKSPACE_UNAVAILABLE"))?;
     let rel =
         valid_rel_path(jstr(step, "relPath"), "relPath").map_err(|_| sf("E_WF_UNSAFE_PATH"))?;
-    let mut target: PathBuf = root.join("bots").join(&rs.bot_id).join("workspace");
+    let workspace_root: PathBuf = root.join("bots").join(&rs.bot_id).join("workspace");
+    let mut target: PathBuf = workspace_root.clone();
     for c in Path::new(&rel).components() {
         match c {
             Component::Normal(s) => target.push(s),
             _ => return Err(sf("E_WF_UNSAFE_PATH")),
         }
+    }
+    let Some(resolved_workspace) =
+        af_protocol::policy::resolve_path_for_policy_strict(&workspace_root)
+    else {
+        return Err(sf("E_WF_UNSAFE_PATH"));
+    };
+    let Some(resolved_target) = af_protocol::policy::resolve_path_for_policy_strict(&target) else {
+        return Err(sf("E_WF_UNSAFE_PATH"));
+    };
+    let login_dirs = af_protocol::policy::collect_protected_login_dirs_from_env(
+        Some(root),
+        home,
+        af_protocol::policy::STANDARD_PROVIDER_HOME_ENV_VARS,
+    );
+    if af_protocol::policy::is_protected_write_target(&target.to_string_lossy(), &login_dirs)
+        || af_protocol::policy::is_protected_write_target(
+            &resolved_target.to_string_lossy(),
+            &login_dirs,
+        )
+        || !resolved_target.starts_with(&resolved_workspace)
+    {
+        return Err(sf("E_WF_UNSAFE_PATH"));
     }
     let ok = jstr(step, "outputKey").to_string();
     if mode == "read" {
@@ -1109,6 +1138,13 @@ impl DeskDb {
         handoff_id: &str,
         output: &Value,
     ) -> Result<Value, DbError> {
+        let Some(approved) = output.get("approved").and_then(Value::as_bool) else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_workflow_handoff",
+                message: "Field `approved` (boolean) is required".into(),
+            });
+        };
+        let decision = af_protocol::policy::step_approval_decision(approved);
         let (now, dir) = (now_millis(), self.data_dir().map(Path::to_path_buf));
         let (capped, _, _) = cap_value(output.clone(), MAX_HANDED_INPUT_BYTES);
         let os = serde_json::to_string(&capped)?;
@@ -1123,25 +1159,149 @@ impl DeskDb {
             let uq = "UPDATE workflow_handoffs SET state='consumed',result_json=?3,updated_at=?4 WHERE handoff_id=?1 AND workflow_run_id=?2 AND state IN ('queued','dispatched')";
             tx.execute(uq, params![handoff_id, run_id, os, now])?;
             rs.state.insert("lastHandoffOutput".into(), capped.clone());
-            if let Some(steps) = get_definition_steps_on_conn(tx, &rs.wf_id)? {
+            let steps_opt = get_definition_steps_on_conn(tx, &rs.wf_id)?;
+            let step_idx = usize::try_from(s_idx).unwrap_or(rs.cur);
+            if !decision.advances() {
+                let sname = steps_opt
+                    .as_deref()
+                    .and_then(|steps| steps.get(step_idx))
+                    .map(|s| jstr(s, "stepName"))
+                    .unwrap_or("");
+                let okey = steps_opt
+                    .as_deref()
+                    .and_then(|steps| steps.get(step_idx))
+                    .and_then(|s| s["outputKey"].as_str())
+                    .map(str::to_string);
+                if let Some(ok) = &okey {
+                    rs.state.insert(ok.clone(), capped.clone());
+                }
+                let out = json!({ "stepName": sname, "outputKey": okey, "approved": false, "result": capped });
+                rs.rec(tx, step_idx, &kind, decision.step_status(), &out, (0, h_cr, now))?;
+                rs.save(tx, "CANCELLED", rs.comp, rs.cur, now)?;
+            } else if let Some(steps) = steps_opt {
                 let sname = steps.get(rs.cur).map(|s| jstr(s, "stepName")).unwrap_or("");
                 let okey = steps.get(rs.cur).and_then(|s| s["outputKey"].as_str()).map(str::to_string);
                 if let Some(ok) = &okey { rs.state.insert(ok.clone(), capped.clone()); }
                 let out = json!({ "stepName": sname, "outputKey": okey, "result": capped });
-                rs.rec(tx, rs.cur, &kind, "succeeded", &out, (i64::from(matches!(kind.as_str(), "ai" | "review")), h_cr, now))?;
+                rs.rec(tx, rs.cur, &kind, decision.step_status(), &out, (i64::from(matches!(kind.as_str(), "ai" | "review")), h_cr, now))?;
                 let (ni, nc) = (rs.cur + 1, (rs.comp + 1).min(steps.len()));
                 let done = ni >= steps.len() && nc == steps.len();
                 rs.save(tx, if done { "SUCCEEDED" } else { "RUNNING" }, nc, ni, now)?;
-                if !done { let _ = execute_steps(tx, dir.as_deref(), run_id, &steps, now)?; }
+                if !done {
+                    execute_steps(tx, dir.as_deref(), run_id, &steps, now)?;
+                }
             } else {
                 let ms = rs.count.max(1) as usize;
                 let nc = (rs.comp + 1).min(ms);
                 rs.save(tx, if nc >= ms { "SUCCEEDED" } else { "RUNNING" }, nc, (rs.cur + 1).min(ms), now)?;
             }
-            let ev = json!({ "workflowRunId": run_id, "handoffId": handoff_id, "stepIndex": s_idx, "generation": gen_n, "kind": kind });
+            let ev = json!({
+                "workflowRunId": run_id,
+                "handoffId": handoff_id,
+                "stepIndex": s_idx,
+                "generation": gen_n,
+                "kind": kind,
+                "approved": approved,
+                "stepStatus": decision.step_status(),
+            });
             append_event_on_conn(tx, None, "workflow.handoff.completed", &ev)?;
             Ok(())
         }))?;
         self.list_workflow_steps(run_id)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod exec_file_step_tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    fn test_run_state(bot_id: &str) -> RunState {
+        let mut state = Map::new();
+        state.insert("body".into(), Value::String("payload".into()));
+        RunState {
+            run_id: "wfr_test".into(),
+            bot_id: bot_id.into(),
+            wf_id: "wf_test".into(),
+            count: 1,
+            comp: 0,
+            cur: 0,
+            seq: 0,
+            state,
+            taint: 0,
+            ceil: 3,
+        }
+    }
+
+    #[test]
+    fn exec_file_step_blocks_nested_symlinks_into_git_and_login_dirs() {
+        let root = std::env::temp_dir().join(format!("af-db-p8-file-step-{}", new_uuid()));
+        let data_dir = root.join("data");
+        let bot_id = "bot-p8";
+        let workspace = data_dir.join("bots").join(bot_id).join("workspace");
+        let fake_git = root.join("repo").join(".git");
+        let fake_home = root.join("home");
+        let fake_claude = fake_home.join(".claude");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&fake_git).expect("fake git");
+        fs::create_dir_all(&fake_claude).expect("fake claude");
+
+        symlink(&fake_git, workspace.join("gl")).expect("symlink gl");
+        symlink(&fake_claude, workspace.join("cl")).expect("symlink cl");
+        symlink(workspace.join("hop2"), workspace.join("hop1")).expect("symlink hop1");
+        symlink(fake_git.join("future"), workspace.join("hop2")).expect("symlink hop2");
+
+        for rel in ["gl/newdir/payload", "cl/settings.json", "hop1/sub/payload"] {
+            let mut rs = test_run_state(bot_id);
+            let step = json!({
+                "mode": "write",
+                "relPath": rel,
+                "contentFromStateKey": "body",
+                "outputKey": "out"
+            });
+            let err = exec_file_step_with_home(Some(&data_dir), fake_home.to_str(), &step, &mut rs)
+                .expect_err(&format!("expected E_WF_UNSAFE_PATH for {rel}"));
+            assert_eq!(err.0, "E_WF_UNSAFE_PATH", "rel={rel}");
+        }
+        assert!(!fake_git.join("newdir").exists());
+        assert!(!fake_claude.join("settings.json").exists());
+        assert!(!fake_git.join("future").exists());
+
+        let in_ws_home = workspace.join("subhome");
+        let in_ws_claude = in_ws_home.join(".claude");
+        fs::create_dir_all(&in_ws_claude).expect("in_ws_claude");
+        symlink(&in_ws_claude, workspace.join("cl_in_ws")).expect("symlink cl_in_ws");
+        let mut rs_in_ws = test_run_state(bot_id);
+        let in_ws_step = json!({
+            "mode": "write",
+            "relPath": "cl_in_ws/settings.json",
+            "contentFromStateKey": "body",
+            "outputKey": "out"
+        });
+        let err_in_ws = exec_file_step_with_home(
+            Some(&data_dir),
+            in_ws_home.to_str(),
+            &in_ws_step,
+            &mut rs_in_ws,
+        )
+        .expect_err("expected E_WF_UNSAFE_PATH for in-workspace login dir");
+        assert_eq!(err_in_ws.0, "E_WF_UNSAFE_PATH");
+        assert!(!in_ws_claude.join("settings.json").exists());
+
+        let mut rs = test_run_state(bot_id);
+        let ok_step = json!({
+            "mode": "write",
+            "relPath": "notes/ok.txt",
+            "contentFromStateKey": "body",
+            "outputKey": "out"
+        });
+        exec_file_step_with_home(Some(&data_dir), fake_home.to_str(), &ok_step, &mut rs)
+            .expect("normal workspace write should succeed");
+        assert_eq!(
+            fs::read_to_string(workspace.join("notes/ok.txt")).expect("read ok"),
+            "payload"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

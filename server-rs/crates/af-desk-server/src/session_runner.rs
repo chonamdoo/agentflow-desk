@@ -6424,6 +6424,7 @@ async fn run_gated_session_turn_attempt(
     let gate_account = ctx.requested_account.map(ToString::to_string);
     let gate_sid = ctx.session_id.to_string();
     let gate_provenance = ctx.provenance;
+    let gate_cli_cwd = cli.cwd.clone();
     let policy_check = run_db(ctx.db, move |d| {
         let fresh_session = d.get_session(&gate_sid)?;
         let fresh_settings = read_settings_json(&gate_data_dir);
@@ -6436,6 +6437,17 @@ async fn run_gated_session_turn_attempt(
             gate_model.as_deref(),
             Some(gate_provenance),
         );
+        let mut write_targets = crate::policy_shadow::resolve_session_write_targets_on_db(
+            d,
+            &fresh_session,
+            &fresh_autonomy,
+        );
+        if af_protocol::policy::effective_autonomy(&fresh_autonomy).0
+            != af_protocol::policy::AutonomyLevel::ReadOnly
+            && !gate_cli_cwd.as_os_str().is_empty()
+        {
+            write_targets.push_path(gate_cli_cwd);
+        }
         Ok(crate::policy_shadow::enforce_provider_policy(
             crate::policy_shadow::ProviderPolicyParams {
                 db: d,
@@ -6448,6 +6460,7 @@ async fn run_gated_session_turn_attempt(
                 requested_account: gate_account.as_deref(),
                 account_ready: true,
                 backup_accounts: Vec::new(),
+                write_targets,
                 autonomy: fresh_autonomy,
             },
         ))
@@ -6795,6 +6808,11 @@ pub fn spawn_session_turn_with_provenance(
                 policy_session.model.as_deref(),
                 Some(provenance),
             );
+            let write_targets = crate::policy_shadow::resolve_session_write_targets_on_db(
+                d,
+                &policy_session,
+                &autonomy_input,
+            );
             let enforced = crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
                     db: d,
@@ -6807,6 +6825,7 @@ pub fn spawn_session_turn_with_provenance(
                     requested_account: policy_session.account_id.as_deref(),
                     account_ready: true,
                     backup_accounts: Vec::new(),
+                    write_targets,
                     autonomy: autonomy_input,
                 },
             );
@@ -8666,6 +8685,8 @@ async fn maybe_schedule_usage_limit_auto_retry(
                 current.model.as_deref(),
                 Some(retry_provenance),
             );
+            let write_targets =
+                crate::policy_shadow::resolve_session_write_targets_on_db(d, &current, &autonomy);
             Ok(crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
                     db: d,
@@ -8678,6 +8699,7 @@ async fn maybe_schedule_usage_limit_auto_retry(
                     requested_account: current.account_id.as_deref(),
                     account_ready: true,
                     backup_accounts: Vec::new(),
+                    write_targets,
                     autonomy,
                 },
             ))
@@ -8968,6 +8990,11 @@ async fn execute_session_failover_attempt(
     } else {
         (attempt_session.account_id.as_deref(), true, Vec::new())
     };
+    let failover_write_targets = crate::policy_shadow::resolve_session_write_targets_on_db(
+        ctx.db,
+        &attempt_session,
+        &ctx.autonomy_input,
+    );
     let enforced_failover = match crate::policy_shadow::enforce_provider_policy(
         crate::policy_shadow::ProviderPolicyParams {
             db: ctx.db,
@@ -8980,6 +9007,7 @@ async fn execute_session_failover_attempt(
             requested_account: shadow_req_account,
             account_ready: shadow_account_ready,
             backup_accounts: shadow_backups.clone(),
+            write_targets: failover_write_targets,
             autonomy: ctx.autonomy_input,
         },
     ) {
@@ -9378,7 +9406,13 @@ async fn run_session_account_failover(
         let precheck_from_acct = failed_acct.clone();
         let precheck_next_id = next_backup.id.clone();
         let precheck_autonomy = ctx.autonomy_input;
+        let precheck_session = session.clone();
         let precheck = run_db(ctx.db, move |d| {
+            let write_targets = crate::policy_shadow::resolve_session_write_targets_on_db(
+                d,
+                &precheck_session,
+                &precheck_autonomy,
+            );
             Ok(crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
                     db: d,
@@ -9394,6 +9428,7 @@ async fn run_session_account_failover(
                         account: precheck_next_id,
                         ready: true,
                     }],
+                    write_targets,
                     autonomy: precheck_autonomy,
                 },
             ))

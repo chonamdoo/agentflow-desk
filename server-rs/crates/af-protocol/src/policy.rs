@@ -1,8 +1,70 @@
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 use crate::host_mode::HostMode;
 
 const PROTECTED_DIR_SEGMENTS: &[&str] = &[".git", ".agent-flow", ".ssh", ".aws"];
+const ALWAYS_FORBIDDEN_CONFIG_DIR_SEGMENTS: &[&str] = &[".git", ".ssh", ".aws"];
+pub const MAX_POLICY_SYMLINK_HOPS: usize = 16;
+
+pub const FORBIDDEN_CONFIG_FILENAMES: &[&str] = &[
+    ".credentials.json",
+    "auth.json",
+    "credentials.json",
+    "oauth_creds.json",
+    "secrets.json",
+    "remote-access.json",
+    ".env",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+];
+
+pub const FORBIDDEN_CONFIG_EXTENSIONS: &[&str] =
+    &[".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"];
+
+pub const STANDARD_PROVIDER_HOME_ENV_VARS: &[(&str, bool)] = &[
+    ("CLAUDE_CONFIG_DIR", true),
+    ("CODEX_HOME", true),
+    ("AGY_HOME", false),
+];
+
+const HOME_CONFIG_ALLOWED_PREFIXES: &[&str] = &[
+    ".claude/",
+    ".codex/",
+    ".gemini/antigravity-cli/",
+    ".agents/",
+];
+
+const AGENTFLOW_INSTRUCTIONS_FILE: &str = "INSTRUCTIONS.md";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigWriteRoot {
+    Project,
+    Agentflow,
+    Home,
+    Claude,
+    Codex,
+    Agy,
+    AutoMemory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigWritePolicyInput<'a> {
+    pub root: ConfigWriteRoot,
+    pub resolved_base_dir: &'a str,
+    pub normalized_rel: &'a str,
+    pub resolved_target: &'a str,
+    pub resolved_data_dir: &'a str,
+    pub resolved_home_dir: Option<&'a str>,
+    pub protected_login_dirs: &'a [String],
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,6 +125,34 @@ pub const fn stop_sweep(estop: bool, af_bound: bool) -> StopSweepDecision {
         StopSweepDecision::Leave
     } else {
         StopSweepDecision::Interrupt
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepApprovalDecision {
+    Advance,
+    Reject,
+}
+
+impl StepApprovalDecision {
+    pub const fn advances(self) -> bool {
+        matches!(self, Self::Advance)
+    }
+
+    pub const fn step_status(self) -> &'static str {
+        match self {
+            Self::Advance => "succeeded",
+            Self::Reject => "rejected",
+        }
+    }
+}
+
+pub const fn step_approval_decision(approved: bool) -> StepApprovalDecision {
+    if approved {
+        StepApprovalDecision::Advance
+    } else {
+        StepApprovalDecision::Reject
     }
 }
 
@@ -188,6 +278,8 @@ pub struct ResolvedModel {
 pub struct ProtectedPathInput {
     pub resolved_write_targets: Vec<String>,
     pub protected_login_dirs: Vec<String>,
+    #[serde(default)]
+    pub resolution_failed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,6 +449,212 @@ fn normalize_slash_path(raw: &str) -> String {
     }
 }
 
+fn fold_path_case(raw: &str) -> String {
+    raw.to_lowercase()
+}
+
+fn join_normalized_path(base: &str, rel: &str) -> String {
+    let norm_base = normalize_slash_path(base);
+    let norm_rel = normalize_slash_path(rel);
+    let trimmed_rel = norm_rel.trim_start_matches('/');
+    if norm_base.is_empty() {
+        trimmed_rel.to_string()
+    } else if trimmed_rel.is_empty() {
+        norm_base
+    } else if norm_base == "/" {
+        format!("/{trimmed_rel}")
+    } else {
+        format!("{norm_base}/{trimmed_rel}")
+    }
+}
+
+fn path_equals_or_under_folded(target_folded: &str, dir_folded: &str) -> bool {
+    if dir_folded.is_empty() || dir_folded == "/" {
+        return false;
+    }
+    if target_folded == dir_folded {
+        return true;
+    }
+    target_folded
+        .strip_prefix(dir_folded)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn path_strictly_under_folded(target_folded: &str, dir_folded: &str) -> bool {
+    if dir_folded.is_empty() || dir_folded == "/" {
+        return false;
+    }
+    target_folded
+        .strip_prefix(dir_folded)
+        .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+}
+
+pub fn normalize_lexical_path(path: &Path) -> String {
+    let mut current = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => current.push(p.as_os_str()),
+            Component::RootDir => current.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => match current.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    current.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => {
+                    current.push(Component::ParentDir);
+                }
+            },
+            Component::Normal(seg) => current.push(seg),
+        }
+    }
+    normalize_slash_path(&current.to_string_lossy())
+}
+
+pub fn resolve_path_for_policy_strict(path: &Path) -> Option<PathBuf> {
+    resolve_path_with_hops_strict(path, 0)
+}
+
+pub fn resolve_path_for_policy(path: &Path) -> String {
+    resolve_path_for_policy_strict(path)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| "..".to_string())
+}
+
+fn resolve_path_with_hops_strict(path: &Path, depth: usize) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut current = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => current.push(p.as_os_str()),
+            Component::RootDir => current.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = fs::canonicalize(&current) {
+                    current = canon;
+                }
+                match current.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        current.pop();
+                    }
+                    Some(Component::RootDir | Component::Prefix(_)) => {}
+                    None | Some(Component::ParentDir | Component::CurDir) => {
+                        current.push(Component::ParentDir);
+                    }
+                }
+            }
+            Component::Normal(seg) => {
+                current.push(seg);
+                if let Ok(canon) = fs::canonicalize(&current) {
+                    current = canon;
+                } else if let Ok(meta) = fs::symlink_metadata(&current)
+                    && meta.file_type().is_symlink()
+                {
+                    if depth >= MAX_POLICY_SYMLINK_HOPS {
+                        return None;
+                    }
+                    let link_target = fs::read_link(&current).ok()?;
+                    let next = if link_target.is_absolute() {
+                        link_target
+                    } else {
+                        current
+                            .parent()
+                            .unwrap_or_else(|| Path::new("/"))
+                            .join(link_target)
+                    };
+                    current = resolve_path_with_hops_strict(&next, depth + 1)?;
+                }
+            }
+        }
+    }
+    Some(current)
+}
+
+fn push_unique_dir(dirs: &mut Vec<String>, candidate: String) {
+    let norm = normalize_slash_path(&candidate);
+    if !norm.is_empty() && norm != "/" && !dirs.contains(&norm) {
+        dirs.push(norm);
+    }
+}
+
+pub fn collect_protected_login_dirs_with_env(
+    data_dir: Option<&Path>,
+    home: Option<&str>,
+    provider_home_env_values: &[(&str, bool)],
+) -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Some(home_raw) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        let home_path = PathBuf::from(home_raw);
+        for rel in [".claude", ".codex"] {
+            push_unique_dir(&mut dirs, resolve_path_for_policy(&home_path.join(rel)));
+        }
+        let resolved_home = resolve_path_for_policy(&home_path);
+        push_unique_dir(
+            &mut dirs,
+            join_normalized_path(&resolved_home, ".gemini/antigravity-cli"),
+        );
+    }
+    for (raw_val, probe_fs) in provider_home_env_values {
+        let trimmed = raw_val.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if *probe_fs {
+            push_unique_dir(&mut dirs, resolve_path_for_policy(Path::new(trimmed)));
+        } else {
+            let lex = normalize_lexical_path(Path::new(trimmed));
+            if cfg!(target_os = "macos")
+                && let Some(rest) = lex.strip_prefix("/var/")
+            {
+                push_unique_dir(&mut dirs, format!("/private/var/{rest}"));
+            }
+            push_unique_dir(&mut dirs, lex);
+        }
+    }
+    if let Some(dd) = data_dir {
+        push_unique_dir(&mut dirs, resolve_path_for_policy(&dd.join("vault")));
+    }
+    dirs
+}
+
+pub fn collect_protected_login_dirs_from_env(
+    data_dir: Option<&Path>,
+    home: Option<&str>,
+    env_vars: &[(&str, bool)],
+) -> Vec<String> {
+    let owned: Vec<(String, bool)> = env_vars
+        .iter()
+        .filter_map(|(key, probe_fs)| {
+            std::env::var(key)
+                .ok()
+                .map(|val| val.trim().to_string())
+                .filter(|val| !val.is_empty())
+                .map(|val| (val, *probe_fs))
+        })
+        .collect();
+    let refs: Vec<(&str, bool)> = owned
+        .iter()
+        .map(|(val, probe_fs)| (val.as_str(), *probe_fs))
+        .collect();
+    collect_protected_login_dirs_with_env(data_dir, home, &refs)
+}
+
+pub fn is_forbidden_config_filename(path: &str) -> bool {
+    let norm = normalize_slash_path(path);
+    let Some(file_name) = norm.rsplit('/').next().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = fold_path_case(file_name);
+    if FORBIDDEN_CONFIG_FILENAMES.contains(&lower.as_str()) || lower.starts_with(".env.") {
+        return true;
+    }
+    FORBIDDEN_CONFIG_EXTENSIONS
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
 pub fn is_protected_write_target(path: &str, protected_login_dirs: &[String]) -> bool {
     let norm = normalize_slash_path(path);
     if norm.is_empty() {
@@ -366,26 +664,132 @@ pub fn is_protected_write_target(path: &str, protected_login_dirs: &[String]) ->
         if segment == ".." {
             return true;
         }
+        let seg_lower = fold_path_case(segment);
         if PROTECTED_DIR_SEGMENTS
             .iter()
-            .any(|protected| segment.eq_ignore_ascii_case(protected))
+            .any(|protected| seg_lower == *protected)
         {
             return true;
         }
     }
-    let norm_lower = norm.to_ascii_lowercase();
+    let norm_lower = fold_path_case(&norm);
     for dir in protected_login_dirs {
         let norm_dir = normalize_slash_path(dir);
-        if norm_dir.is_empty() || norm_dir == "/" {
-            continue;
-        }
-        let dir_lower = norm_dir.to_ascii_lowercase();
-        if norm_lower == dir_lower {
+        let dir_lower = fold_path_case(&norm_dir);
+        if path_equals_or_under_folded(&norm_lower, &dir_lower) {
             return true;
         }
-        if let Some(rest) = norm_lower.strip_prefix(&dir_lower)
-            && rest.starts_with('/')
-        {
+    }
+    false
+}
+
+pub fn is_protected_config_write_target(input: &ConfigWritePolicyInput<'_>) -> bool {
+    let norm_rel = normalize_slash_path(input.normalized_rel);
+    let norm_target = normalize_slash_path(input.resolved_target);
+    if norm_rel.is_empty() || norm_target.is_empty() {
+        return true;
+    }
+    if is_forbidden_config_filename(&norm_rel) || is_forbidden_config_filename(&norm_target) {
+        return true;
+    }
+    for candidate in [&norm_rel, &norm_target] {
+        for segment in candidate.split('/') {
+            if segment == ".." {
+                return true;
+            }
+            let seg_lower = fold_path_case(segment);
+            if ALWAYS_FORBIDDEN_CONFIG_DIR_SEGMENTS
+                .iter()
+                .any(|protected| seg_lower == *protected)
+            {
+                return true;
+            }
+        }
+    }
+    let target_folded = fold_path_case(&norm_target);
+    let norm_data = normalize_slash_path(input.resolved_data_dir);
+    let data_folded = fold_path_case(&norm_data);
+    let vault_folded = fold_path_case(&join_normalized_path(&norm_data, "vault"));
+    if path_equals_or_under_folded(&target_folded, &vault_folded) {
+        return true;
+    }
+
+    let target_has_agent_flow = norm_target
+        .split('/')
+        .any(|seg| fold_path_case(seg) == ".agent-flow")
+        || norm_rel
+            .split('/')
+            .any(|seg| fold_path_case(seg) == ".agent-flow");
+    let target_in_data_dir = path_equals_or_under_folded(&target_folded, &data_folded);
+    if target_has_agent_flow || target_in_data_dir {
+        let is_allowed_agentflow_instructions = input.root == ConfigWriteRoot::Agentflow
+            && norm_rel == AGENTFLOW_INSTRUCTIONS_FILE
+            && (target_folded
+                == fold_path_case(&join_normalized_path(
+                    input.resolved_base_dir,
+                    &format!(".agent-flow/{AGENTFLOW_INSTRUCTIONS_FILE}"),
+                ))
+                || target_folded
+                    == fold_path_case(&join_normalized_path(
+                        &norm_data,
+                        AGENTFLOW_INSTRUCTIONS_FILE,
+                    )));
+        if !is_allowed_agentflow_instructions {
+            return true;
+        }
+    }
+
+    let resolve_home_provider_dir = |home_dir: &str, rel: &str| -> String {
+        if rel == ".gemini/antigravity-cli" {
+            fold_path_case(&join_normalized_path(home_dir, rel))
+        } else {
+            fold_path_case(&normalize_slash_path(&resolve_path_for_policy(
+                &PathBuf::from(home_dir).join(rel),
+            )))
+        }
+    };
+
+    let allowed_login_dir_folded: Option<String> = match input.root {
+        ConfigWriteRoot::Project | ConfigWriteRoot::Agentflow => None,
+        ConfigWriteRoot::Claude => input
+            .resolved_home_dir
+            .map(|h| resolve_home_provider_dir(h, ".claude")),
+        ConfigWriteRoot::Codex => input
+            .resolved_home_dir
+            .map(|h| resolve_home_provider_dir(h, ".codex")),
+        ConfigWriteRoot::Agy => input
+            .resolved_home_dir
+            .map(|h| resolve_home_provider_dir(h, ".gemini/antigravity-cli")),
+        ConfigWriteRoot::AutoMemory => {
+            let base_folded = fold_path_case(&normalize_slash_path(input.resolved_base_dir));
+            input.resolved_home_dir.and_then(|h| {
+                let claude_dir = resolve_home_provider_dir(h, ".claude");
+                if path_strictly_under_folded(&target_folded, &base_folded)
+                    && path_strictly_under_folded(&target_folded, &claude_dir)
+                {
+                    Some(claude_dir)
+                } else {
+                    None
+                }
+            })
+        }
+        ConfigWriteRoot::Home => input.resolved_home_dir.and_then(|h| {
+            HOME_CONFIG_ALLOWED_PREFIXES
+                .iter()
+                .find(|prefix| norm_rel.starts_with(*prefix))
+                .map(|prefix| resolve_home_provider_dir(h, prefix.trim_end_matches('/')))
+        }),
+    };
+
+    for dir in input.protected_login_dirs {
+        let dir_folded = fold_path_case(&normalize_slash_path(dir));
+        if !path_equals_or_under_folded(&target_folded, &dir_folded) {
+            continue;
+        }
+        let exempted = allowed_login_dir_folded.as_deref().is_some_and(|allowed| {
+            allowed == dir_folded && path_strictly_under_folded(&target_folded, allowed)
+        });
+        if !exempted {
             return true;
         }
     }
@@ -393,10 +797,11 @@ pub fn is_protected_write_target(path: &str, protected_login_dirs: &[String]) ->
 }
 
 pub fn has_protected_write_target(input: &ProtectedPathInput) -> bool {
-    input
-        .resolved_write_targets
-        .iter()
-        .any(|target| is_protected_write_target(target, &input.protected_login_dirs))
+    input.resolution_failed
+        || input
+            .resolved_write_targets
+            .iter()
+            .any(|target| is_protected_write_target(target, &input.protected_login_dirs))
 }
 
 pub fn effective_autonomy(input: &AutonomyInput) -> (AutonomyLevel, ApprovalAskPolicy) {
@@ -661,8 +1066,18 @@ mod tests {
         ];
         assert!(is_protected_write_target("/repo/.git/config", &login_dirs));
         assert!(is_protected_write_target("/repo/.GIT/HEAD", &login_dirs));
+        assert!(is_protected_write_target("/repo/.Git/Config", &login_dirs));
+        assert!(is_protected_write_target(
+            "/repo/a/../.git/config",
+            &login_dirs
+        ));
+        assert!(is_protected_write_target("a/../.git/config", &login_dirs));
         assert!(is_protected_write_target(
             "/repo/.agent-flow/ledger.jsonl",
+            &login_dirs
+        ));
+        assert!(is_protected_write_target(
+            "/repo/.Agent-Flow/state.json",
             &login_dirs
         ));
         assert!(is_protected_write_target(
@@ -670,19 +1085,49 @@ mod tests {
             &login_dirs
         ));
         assert!(is_protected_write_target(
+            "/Users/alice/.SSH/authorized_keys",
+            &login_dirs
+        ));
+        assert!(is_protected_write_target(
             "/Users/alice/.aws/credentials",
+            &login_dirs
+        ));
+        assert!(is_protected_write_target(
+            "/Users/alice/.AWS/config",
             &login_dirs
         ));
         assert!(is_protected_write_target(
             "/Users/alice/.claude/.credentials.json",
             &login_dirs
         ));
+        assert!(is_protected_write_target(
+            "/Users/alice/.CLAUDE/settings.json",
+            &login_dirs
+        ));
         assert!(is_protected_write_target("/repo/../escape", &login_dirs));
         assert!(!is_protected_write_target("/repo/src/main.rs", &login_dirs));
+        assert!(!is_protected_write_target("/repo/.gitignore", &login_dirs));
+        assert!(!is_protected_write_target(
+            "/repo/.github/workflows/ci.yml",
+            &login_dirs
+        ));
         assert!(!is_protected_write_target(
             "/Users/alice/.claude-notes/a.md",
             &login_dirs
         ));
+    }
+
+    #[test]
+    fn step_approval_decision_blocks_rejection_and_advances_approval() {
+        let rej = step_approval_decision(false);
+        assert_eq!(rej, StepApprovalDecision::Reject);
+        assert!(!rej.advances());
+        assert_eq!(rej.step_status(), "rejected");
+
+        let ok = step_approval_decision(true);
+        assert_eq!(ok, StepApprovalDecision::Advance);
+        assert!(ok.advances());
+        assert_eq!(ok.step_status(), "succeeded");
     }
 
     #[test]
@@ -736,6 +1181,7 @@ mod tests {
             protected_paths: ProtectedPathInput {
                 resolved_write_targets: vec!["/repo/.git/config".to_string()],
                 protected_login_dirs: Vec::new(),
+                resolution_failed: false,
             },
             autonomy: sample_autonomy_input(),
         };
@@ -801,5 +1247,108 @@ mod tests {
             effective_policy(&af_pinned_disabled),
             PolicyDecision::Deny(PolicyDenyReason::ProviderDisabled)
         );
+    }
+
+    #[test]
+    fn config_write_policy_centralizes_allowed_roots_and_blocks_protected_targets() {
+        let login_dirs = collect_protected_login_dirs_with_env(
+            Some(Path::new("/policy-test-root/data")),
+            Some("/policy-test-root/home"),
+            &[
+                ("/policy-test-root/custom-claude", true),
+                ("/policy-test-root/custom-codex", true),
+                ("/policy-test-root/custom-agy", false),
+            ],
+        );
+        assert!(login_dirs.iter().any(|d| d.ends_with("/.claude")));
+        assert!(login_dirs.iter().any(|d| d.ends_with("/.codex")));
+        assert!(
+            login_dirs
+                .iter()
+                .any(|d| d.ends_with("/.gemini/antigravity-cli"))
+        );
+        assert!(
+            login_dirs
+                .iter()
+                .any(|d| d == "/policy-test-root/custom-agy")
+        );
+        assert!(login_dirs.iter().any(|d| d.ends_with("/vault")));
+
+        assert!(!is_protected_config_write_target(&ConfigWritePolicyInput {
+            root: ConfigWriteRoot::Agentflow,
+            resolved_base_dir: "/policy-test-root/repo",
+            normalized_rel: "INSTRUCTIONS.md",
+            resolved_target: "/policy-test-root/repo/.agent-flow/INSTRUCTIONS.md",
+            resolved_data_dir: "/policy-test-root/data",
+            resolved_home_dir: Some("/policy-test-root/home"),
+            protected_login_dirs: &login_dirs,
+        }));
+        assert!(!is_protected_config_write_target(&ConfigWritePolicyInput {
+            root: ConfigWriteRoot::Agentflow,
+            resolved_base_dir: "/policy-test-root/data",
+            normalized_rel: "INSTRUCTIONS.md",
+            resolved_target: "/policy-test-root/data/INSTRUCTIONS.md",
+            resolved_data_dir: "/policy-test-root/data",
+            resolved_home_dir: Some("/policy-test-root/home"),
+            protected_login_dirs: &login_dirs,
+        }));
+        assert!(is_protected_config_write_target(&ConfigWritePolicyInput {
+            root: ConfigWriteRoot::Project,
+            resolved_base_dir: "/policy-test-root/repo",
+            normalized_rel: ".agent-flow/INSTRUCTIONS.md",
+            resolved_target: "/policy-test-root/repo/.agent-flow/INSTRUCTIONS.md",
+            resolved_data_dir: "/policy-test-root/data",
+            resolved_home_dir: Some("/policy-test-root/home"),
+            protected_login_dirs: &login_dirs,
+        }));
+        assert!(is_protected_config_write_target(&ConfigWritePolicyInput {
+            root: ConfigWriteRoot::Project,
+            resolved_base_dir: "/policy-test-root/repo",
+            normalized_rel: ".git/config",
+            resolved_target: "/policy-test-root/repo/.git/config",
+            resolved_data_dir: "/policy-test-root/data",
+            resolved_home_dir: Some("/policy-test-root/home"),
+            protected_login_dirs: &login_dirs,
+        }));
+        assert!(!is_protected_config_write_target(&ConfigWritePolicyInput {
+            root: ConfigWriteRoot::Claude,
+            resolved_base_dir: "/policy-test-root/home/.claude",
+            normalized_rel: "CLAUDE.md",
+            resolved_target: "/policy-test-root/home/.claude/CLAUDE.md",
+            resolved_data_dir: "/policy-test-root/data",
+            resolved_home_dir: Some("/policy-test-root/home"),
+            protected_login_dirs: &login_dirs,
+        }));
+        assert!(is_protected_config_write_target(&ConfigWritePolicyInput {
+            root: ConfigWriteRoot::Claude,
+            resolved_base_dir: "/policy-test-root/home/.claude",
+            normalized_rel: ".credentials.json",
+            resolved_target: "/policy-test-root/home/.claude/.credentials.json",
+            resolved_data_dir: "/policy-test-root/data",
+            resolved_home_dir: Some("/policy-test-root/home"),
+            protected_login_dirs: &login_dirs,
+        }));
+        assert!(is_protected_config_write_target(&ConfigWritePolicyInput {
+            root: ConfigWriteRoot::Home,
+            resolved_base_dir: "/policy-test-root/home",
+            normalized_rel: ".claude/escape",
+            resolved_target: "/policy-test-root/home/.codex/config.toml",
+            resolved_data_dir: "/policy-test-root/data",
+            resolved_home_dir: Some("/policy-test-root/home"),
+            protected_login_dirs: &login_dirs,
+        }));
+        assert!(is_protected_config_write_target(&ConfigWritePolicyInput {
+            root: ConfigWriteRoot::Project,
+            resolved_base_dir: "/policy-test-root/repo",
+            normalized_rel: "escape",
+            resolved_target: "/policy-test-root/custom-agy/settings.json",
+            resolved_data_dir: "/policy-test-root/data",
+            resolved_home_dir: Some("/policy-test-root/home"),
+            protected_login_dirs: &login_dirs,
+        }));
+        assert!(is_protected_write_target(
+            "/policy-test-root/HOME/ÜBER/secret",
+            &["/policy-test-root/home/über".to_string()],
+        ));
     }
 }

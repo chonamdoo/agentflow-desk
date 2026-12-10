@@ -479,7 +479,7 @@ export const WorkflowStepExecutionRecordSchema = z.strictObject({
   stepIndex: z.number().int().min(0),
   attempt: z.number().int().min(1),
   kind: WorkflowStepKindSchema,
-  status: z.enum(["succeeded", "failed", "waiting_handoff", "skipped"]),
+  status: z.enum(["succeeded", "failed", "waiting_handoff", "skipped", "rejected"]),
   llmCalls: z.number().int().min(0),
   outputJson: z.string(),
   startedAt: z.number().int().min(0),
