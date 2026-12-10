@@ -78,6 +78,7 @@ export function AfReviewPanel({
   const client = useClient();
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const parallelReviewAvailable = isCapabilityAvailable(capabilities, "af.parallel_review");
+  const effortMaxAvailable = isCapabilityAvailable(capabilities, "af.effort_max");
   const [internalStatus, setInternalStatus] = useState<AfReviewStatusResponse | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -270,9 +271,12 @@ export function AfReviewPanel({
               const cur = draftSlots[unit.provider] ?? { model: "", effort: "" };
               const showEffort =
                 unit.supportsEffort && (status.supportsEffort[unit.provider] ?? true);
-              const effortList = models.find((m) => m.id === cur.model)?.efforts.length
+              const rawEffortList = models.find((m) => m.id === cur.model)?.efforts.length
                 ? (models.find((m) => m.id === cur.model)?.efforts ?? EFFORT_OPTIONS)
                 : EFFORT_OPTIONS;
+              const effortList = effortMaxAvailable
+                ? rawEffortList
+                : rawEffortList.filter((level) => level !== "max");
               return (
                 <div
                   key={unit.provider}

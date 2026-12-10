@@ -1556,7 +1556,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **사유(닫힌 집합).** `not_built`, `unsupported_platform`은 501, `missing_dependency`, `disabled`는 503이다. 클라이언트는 상태 코드가 아니라 `code`로 가른다.
 - **알림.** `GET /api/snapshot`의 `"capabilities":{"schema":1,"items":{"<id>":{"state":"available"}|{"state":"unavailable","reason":…}}}`. 거절과 알림은 같은 상태 값을 읽는다. `features`는 사용자 설정값이므로 그대로 둔다.
 - **클라이언트 규칙.** `items`에 id가 없거나 `schema`를 모르면 "없음"으로 본다.
-- **ADR-0035 §5 UI 숨김 표지(알림 전용, 기본 `disabled`, `routes: []`).** 연결·실행기가 완성되기 전까지 클라이언트(웹·GPUI·모바일)가 화면에서 가리는 데 쓰는 표지 10종을 `CapabilityId`에 둔다(ADR-0027 `NotBuilt == 0` 래칫 준수): `bots.workflow_handoff_steps`, `bots.workflow_triggers_skills`, `bots.routine_run_once_on_wake`, `automations.extended_guards`, `af.stage_models`, `af.parallel_review`, `af.effort_max`, `sessions.pr_feedback`, `settings.utility_model`, `channels.webhook_bot_wake`. 서버 라우트 동작과 저장 값은 바꾸지 않으며, `bots.routine_run_once_on_wake`가 꺼진 상태에서 웹 새 루틴 편집기의 기본 누락 실행 정책은 `"skip"`이다(기존 저장 루틴의 `"run_once_on_wake"` 값은 보존·유지).
+- **ADR-0035 §5·§9.1 UI 숨김 표지(알림 전용, 기본 `disabled`, `routes: []`).** 연결·실행기가 완성되기 전까지 클라이언트(웹·GPUI·모바일)가 화면에서 가리는 데 쓰는 표지 12종을 `CapabilityId`에 둔다(ADR-0027 `NotBuilt == 0` 래칫 준수): `bots.workflow_handoff_steps`, `bots.workflow_triggers_skills`, `bots.routine_run_once_on_wake`, `automations.extended_guards`, `af.stage_models`, `af.parallel_review`, `af.effort_max`, `af.unverified_start_models`, `sessions.pr_feedback`, `settings.utility_model`, `channels.webhook_bot_wake`, `qa.remote_pr_verification`. 서버 라우트 동작과 저장 값은 바꾸지 않으며, `bots.routine_run_once_on_wake`가 꺼진 상태에서 웹 새 루틴 편집기의 기본 누락 실행 정책은 `"skip"`이다(기존 저장 루틴의 `"run_once_on_wake"` 값은 보존·유지).
 
 ---
 
@@ -1648,11 +1648,11 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ## 변경 기록
 
-### 2026-12-10, 설계 변경 (ADR-0035 §5 웹 숨김 능력 표지 10종 신설 및 루틴 새 항목 기본 누락 정책 `skip` 전환, ADR-0035 PR9, 소유자 결정 1–4, #687)
+### 2026-12-10, 설계 변경 (ADR-0035 §5·§9.1 웹 숨김 능력 표지 12종 신설 및 루틴 새 항목 기본 누락 정책 `skip` 전환, ADR-0035 PR9, 소유자 결정 1–4, #687)
 
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
-| 1 | `§28`에 ADR-0035 §5 미연결 UI 숨김용 알림 전용 능력 표지 10종(`bots.workflow_handoff_steps`, `bots.workflow_triggers_skills`, `bots.routine_run_once_on_wake`, `automations.extended_guards`, `af.stage_models`, `af.parallel_review`, `af.effort_max`, `sessions.pr_feedback`, `settings.utility_model`, `channels.webhook_bot_wake`)을 기본 `Unavailable(NotBuilt)`·`routes: []`로 추가했다 | 코드·저장 값·DB 열·설정 키를 삭제하지 않고(ADR-0035 결정 3) 서버 정본 `capabilities`로 웹(PR9)·Mac(PR10)·모바일(PR11)의 미연결 화면 진입점을 동일 표지 이름으로 fail-closed 숨기기 위함(#687, 소유자 결정 2) | `af-protocol`, `af-desk-server`, `app/packages/contracts`, `app/apps/web`, `docs/qa/desk-feature-map.md` |
+| 1 | `§28`에 ADR-0035 §5·§9.1 미연결 UI 숨김용 알림 전용 능력 표지 12종(`bots.workflow_handoff_steps`, `bots.workflow_triggers_skills`, `bots.routine_run_once_on_wake`, `automations.extended_guards`, `af.stage_models`, `af.parallel_review`, `af.effort_max`, `af.unverified_start_models`, `sessions.pr_feedback`, `settings.utility_model`, `channels.webhook_bot_wake`, `qa.remote_pr_verification`)을 기본 `Unavailable(Disabled)`(`disabled`, ADR-0027 `NotBuilt == 0` 래칫/`no-capability-not-built` 준수)·`routes: []`로 추가했다 | 코드·저장 값·DB 열·설정 키를 삭제하지 않고(ADR-0035 결정 3) 서버 정본 `capabilities`로 웹(PR9)·Mac(PR10)·모바일(PR11)의 미연결 화면 진입점을 동일 표지 이름으로 fail-closed 숨기기 위함(#687, 소유자 결정 2; `NotBuilt == 0` 래칫에 따라 서버 상태는 `Disabled`로 등록) | `af-protocol`, `af-desk-server`, `app/packages/contracts`, `app/apps/web`, `docs/qa/desk-feature-map.md` |
 | 2 | `bots.routine_run_once_on_wake` 표지가 꺼진 상태에서 웹 새 루틴 편집기의 기본 누락 실행 정책을 `"run_once_on_wake"`에서 `"skip"`으로 바꾸고 해당 선택지를 숨겼다(기존 저장 루틴의 `"run_once_on_wake"` 값은 보존하며 편집 시 유지) | 미구현 `"run_once_on_wake"` 선택지를 숨기면서 새 루틴이 숨긴 값을 기본 전송하지 않도록 하고 기존 저장 데이터는 깨지 않기 위함(#687, 소유자 결정 3) | `app/apps/web` (`components/bots/routine-editor.tsx`) |
 
 ### 2026-12-10, 설계 변경 및 알려진 공백 기록 (모바일 QA 승인자 라벨·종류 분리 및 투영 커밋 SHA 운영 공백, ADR-0035 PR8-QA, 소유자 결정 K1·K2·K3, #681)

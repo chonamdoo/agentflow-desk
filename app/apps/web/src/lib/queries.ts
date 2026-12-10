@@ -11,6 +11,7 @@ import {
 import {
   QueryClient,
   QueryClientContext,
+  skipToken,
   useMutation,
   useQueries,
   useQuery,
@@ -58,20 +59,25 @@ export function useSnapshotData<T>(select: (s: Snapshot) => T, fallback: T): T {
   return data ? select(data) : fallback;
 }
 
+const DISABLED_OPTIONAL_SNAPSHOT_KEY = ["__optional_snapshot_disabled__"] as const;
+
 export function useOptionalSnapshotData<T>(select: (s: Snapshot) => T, fallback: T): T {
   const queryClient = useContext(QueryClientContext);
   const client = useOptionalClient();
   const activeClient = queryClient ?? fallbackSnapshotQueryClient;
+  const liveOptions = client ? snapshotQueryOptions(client, activeClient) : null;
   const { data } = useQuery<Snapshot>(
     {
-      queryKey: snapshotKey,
-      queryFn: () => {
-        if (!client) {
-          throw new Error("ClientProvider unavailable");
-        }
-        return client.getSnapshot();
-      },
-      enabled: Boolean(queryClient && client),
+      queryKey: liveOptions ? liveOptions.queryKey : DISABLED_OPTIONAL_SNAPSHOT_KEY,
+      queryFn: liveOptions
+        ? (ctx) => {
+            if (typeof liveOptions.queryFn !== "function") {
+              throw new Error("snapshot queryFn unavailable");
+            }
+            return liveOptions.queryFn(ctx as never);
+          }
+        : skipToken,
+      enabled: Boolean(queryClient && liveOptions),
       staleTime: Infinity,
     },
     activeClient,

@@ -15,6 +15,8 @@ import {
 } from "lucide-react";
 import { type CSSProperties, useMemo, useState } from "react";
 import { useClient } from "@/lib/api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useOptionalSnapshotData } from "@/lib/queries";
 import { QaEvidenceViewer, type SelectedEvidenceTarget } from "./qa-evidence-viewer";
 import {
   canMutateQaSession,
@@ -234,7 +236,13 @@ export function TaskQaTab({
 }: TaskQaTabProps) {
   const client = useClient();
   const queryClient = useQueryClient();
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const remotePrVerificationAvailable = isCapabilityAvailable(
+    capabilities,
+    "qa.remote_pr_verification",
+  );
   const canMutate = canMutateQaSession(sessionScope);
+  const canCreateRequest = canMutate && remotePrVerificationAvailable;
   const prCommit = resolveRunPrCommit(afRun, prs);
 
   const [selectedRequestId, setSelectedRequestId] = useState<string | null>(null);
@@ -476,13 +484,13 @@ export function TaskQaTab({
           onSelectSuite={setSelectedSuiteId}
           selectedPlatforms={selectedPlatforms}
           onTogglePlatform={togglePlatform}
-          canMutate={canMutate}
+          canMutate={canCreateRequest}
           pendingCreate={pendingAction === "create"}
           onCreate={() => createMutation.mutate()}
         />
       ) : (
         <div className="space-y-4">
-          {(requests.length > 1 || canMutate) && (
+          {(requests.length > 1 || canCreateRequest) && (
             <div className="flex flex-wrap items-center justify-between gap-2">
               {requests.length > 1 ? (
                 <div
@@ -508,7 +516,7 @@ export function TaskQaTab({
               ) : (
                 <span />
               )}
-              {canMutate && (
+              {canCreateRequest && (
                 <button
                   type="button"
                   className="btn"
@@ -522,7 +530,7 @@ export function TaskQaTab({
             </div>
           )}
 
-          {showCreateRequest && (
+          {canCreateRequest && showCreateRequest && (
             <QaRequestCreateCard
               title="새 모바일 QA 요청 만들기"
               testId="qa-new-request-card"
@@ -531,7 +539,7 @@ export function TaskQaTab({
               onSelectSuite={setSelectedSuiteId}
               selectedPlatforms={selectedPlatforms}
               onTogglePlatform={togglePlatform}
-              canMutate={canMutate}
+              canMutate={canCreateRequest}
               pendingCreate={pendingAction === "create"}
               onCreate={() => createMutation.mutate()}
               onCancel={() => setShowCreateRequest(false)}

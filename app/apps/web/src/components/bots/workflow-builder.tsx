@@ -685,7 +685,8 @@ export function WorkflowBuilder({
                   </ToneBadge>
                 </div>
                 <p className="mt-0.5 text-[11px] text-muted-foreground">
-                  {def.definition.steps.length}단계 · v{def.version} · {def.trigger.type}
+                  {def.definition.steps.length}단계 · v{def.version}
+                  {triggersSkillsAvailable ? ` · ${def.trigger.type}` : ""}
                 </p>
               </div>
               <div className="flex flex-wrap gap-1">

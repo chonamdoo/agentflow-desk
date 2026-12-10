@@ -206,6 +206,10 @@ export function RoutineEditor({
   const [missedPolicy, setMissedPolicy] = useState<"skip" | "run_once_on_wake" | "catch_up">(
     defaultMissedPolicy,
   );
+  const effectiveMissedPolicy: "skip" | "run_once_on_wake" | "catch_up" =
+    !runOnceOnWakeAvailable && editingId === null && missedPolicy === "run_once_on_wake"
+      ? "skip"
+      : missedPolicy;
   const [overlapPolicy, setOverlapPolicy] = useState<"skip" | "queue" | "run_anyway">("skip");
   const [quietEnabled, setQuietEnabled] = useState(false);
   const [quietStart, setQuietStart] = useState("22:00");
@@ -334,7 +338,7 @@ export function RoutineEditor({
         : { intervalHours: intervalValue }
       : {}),
     ...(scheduleMode === "custom" ? { cron: customCron.trim() } : {}),
-    missedPolicy,
+    missedPolicy: effectiveMissedPolicy,
     overlapPolicy,
     quietHours: quietEnabled ? { start: quietStart, end: quietEnd, timezone: timezoneDraft } : null,
     workflowId: workflowId.trim() || null,
@@ -601,7 +605,7 @@ export function RoutineEditor({
           <span className="font-semibold text-muted-foreground">누락 실행 정책</span>
           <select
             data-testid="routine-missed-policy-select"
-            value={missedPolicy}
+            value={effectiveMissedPolicy}
             onChange={(e) =>
               setMissedPolicy(e.target.value as "skip" | "run_once_on_wake" | "catch_up")
             }
@@ -609,7 +613,10 @@ export function RoutineEditor({
           >
             <option value="skip">건너뛰기</option>
             {runOnceOnWakeAvailable ||
-            (editingId !== null && missedPolicy === "run_once_on_wake") ? (
+            (editingId !== null &&
+              (missedPolicy === "run_once_on_wake" ||
+                routines.find((r) => r.routineId === editingId)?.missedPolicy ===
+                  "run_once_on_wake")) ? (
               <option value="run_once_on_wake">깨어날 때 1회</option>
             ) : null}
             <option value="catch_up">누락 실행</option>

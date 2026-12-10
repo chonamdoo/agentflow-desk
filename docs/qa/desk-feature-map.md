@@ -155,22 +155,24 @@
 | X06b QA 투영 커밋 SHA 채움·위조 차단 (`§27.1·§27.2`) | 단언(시드 DB e2e만; 운영 미집행 `chonamdoo/agentflow-desk#685`): 서버 `af` 투영(`projection.db`)에 추적 프로젝트가 있으면 `POST /api/qa/requests`는 투영 `prs[].sha`로 `commitSha`를 채우고 본문 SHA 불일치는 HTTP 409 `commit_sha_mismatch`, PR 없는·알 수 없는 `afRun`은 HTTP 409 `pr_required`, `afRun` 생략은 HTTP 400 `invalid_request`, 불완전·손상 투영 DB는 HTTP 500으로 차단함. 단, Rust 호스트에는 `projection.db` 작성기가 없어(TS 서버 은퇴 `1c2b7368e`에서 삭제) 운영에서는 파일이 없고 미추적 `projectId`도 본문 `commitSha` 호환 경로를 타므로 운영 집행 및 웹 QA 요청 400 해결은 `chonamdoo/agentflow-desk#685`에서 후속 처리함(§27.1–§27.2) | `POST /api/qa/requests` (`api:/api/qa/requests`) | `e2e만 / 운영 미집행` | `qa_lease_evidence_session_approver_e2e::qa_request_commit_sha_resolves_from_af_projection_and_fails_closed` |
 | X07 권한 축소·승격 출처·블랙박스 (`P2·P6·P9`) | 단언: 요청 본문 `approvedAutonomy:"full"`과 `mobile:standard` 승격 시도가 세션 권한 `supervised` 이하로 축소되고 무인 승인 질문은 `--permission-mode=dontAsk`로 닫히며, `mobile:standard`의 권한·블랙박스 설정 변경은 HTTP 403 `owner_required`로 거부되고, 소유자·부모 상한과 블랙박스 노드(`<= auto`) 모두 전체 우회 인자(`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`)를 넘기지 않음(§30.2·§30.5) | `POST /api/automations/{id}/run` (`api:/api/automations`), `POST /api/sessions` (`api:/api/sessions`) | `pass` | `X07-elevation-must-not-grant-full`, `R08-autonomy-and-blackbox-policy-effects` |
 
-### 10.1 미배선·보류 웹 표면 숨김 (ADR-0035 §5, PR9)
+### 10.1 미배선·보류 웹 표면 숨김 (ADR-0035 §5·§9.1, PR9)
 
-소유자 결정 3과 ADR-0035 §5·`CONTRACTS.md` §28에 따라 웹에서 미배선·보류 상태인 10개 표면을 서버 능력 표지(`unavailable(disabled)`)로 가립니다. 코드·DB 열·설정 키는 지우지 않으며, 효과 여정이 통과하는 후속 PR(PR17 이후)에서 표지를 켭니다.
+소유자 결정 3과 ADR-0035 §5·§9.1·`CONTRACTS.md` §28에 따라 웹에서 미배선·보류 상태인 12개 표면을 서버 능력 표지(`unavailable(disabled)`)로 가립니다. 코드·DB 열·설정 키는 지우지 않으며, 효과 여정이 통과하는 후속 PR(PR17 이후)에서 표지를 켭니다.
 
-| 기능 | 능력 표지 ID | 숨긴 선택자 | ADR §5 근거 | 상태 |
+| 기능 | 능력 표지 ID | 숨긴 선택자 | ADR §5·§9 근거 | 상태 |
 |---|---|---|---|---|
 | 워크플로의 AI·검토·위임 단계 | `bots.workflow_handoff_steps` | `testid:workflow-add-step-kind` 내 `ai`·`review`·`delegate_af` 선택지 (hidden: `bots.workflow_handoff_steps`) | ADR-0035 §5.1 (L186) | `hidden` |
-| 워크플로의 트리거·스킬 지정 | `bots.workflow_triggers_skills` | `testid:workflow-trigger-section`, `testid:workflow-skills-section` (hidden: `bots.workflow_triggers_skills`) | ADR-0035 §5.1 (L187) | `hidden` |
+| 워크플로의 트리거·스킬 지정 | `bots.workflow_triggers_skills` | `testid:workflow-trigger-section`, `testid:workflow-skills-section` 및 카드 트리거 표시 (hidden: `bots.workflow_triggers_skills`) | ADR-0035 §5.1 (L187) | `hidden` |
 | 루틴의 "깨어나면 한 번 실행" | `bots.routine_run_once_on_wake` | `testid:routine-missed-policy-select` 내 `run_once_on_wake` 선택지 (신규 기본값 `skip`, 기존 저장값 편집 시 보존; hidden: `bots.routine_run_once_on_wake`) | ADR-0035 §5.1 (L208) | `hidden` |
 | 자동화 확장 가드 (`maxConcurrent`·`maxPerDay`·`quietHours`·`catchUpMissed`) | `automations.extended_guards` | `testid:automation-extended-guards` (`overlapPolicy`만 표시; hidden: `automations.extended_guards`) | ADR-0035 §5.1 (L191–L192) | `hidden` |
 | 단계별 모델 설정·배지 | `af.stage_models` | `testid:af-workflow-model-summary`, `testid:af-start-model-source-badge` (hidden: `af.stage_models`) | ADR-0035 §5.1 (L197) | `hidden` |
 | 리뷰 패널·구독 슬롯·실행 리뷰어 배지 | `af.parallel_review` | `testid:af-review-panel`, `testid:af-review-preflight-banner`, `testid:af-review-stage-summary`, `testid:af-run-reviewers`, `testid:af-run-review-independence` (hidden: `af.parallel_review`) | ADR-0035 §5.1 (L198) | `hidden` |
 | 노력 수준 `max` 선택지 | `af.effort_max` | `testid:af-task-effort-select`, `testid:af-wf-default-effort-select` 내 `max` 선택지 (hidden: `af.effort_max`) | ADR-0035 §5.1 (L199) | `hidden` |
+| `af start` 거부·미검증 모델 선택지 | `af.unverified_start_models` | `testid:af-task-model-select` 내 `pricing.json` 외 모델(`haiku`·`gpt-6.1-sol`·`gpt-6.1-sol-mini`·`gpt-6-astra` 등; hidden: `af.unverified_start_models`) | ADR-0035 §5.2 (L225) | `hidden` |
 | `prFeedback` 설정 | `sessions.pr_feedback` | `testid:settings-pr-feedback-row` (hidden: `sessions.pr_feedback`) | ADR-0035 §5.1 (L201) | `hidden` |
-| 보조 모델 설정 (`utilityModel`) | `settings.utility_model` | `testid:settings-utility-model-section` 및 설정 레일 `utility` 항목 (hidden: `settings.utility_model`) | ADR-0035 §5.1 (L202) | `hidden` |
+| 보조 모델 설정 (`utilityModel`) | `settings.utility_model` | `testid:settings-utility-model-section`, `testid:settings-rail`·`testid:settings-section-picker` 및 명령 팔레트 `utility` 항목 (hidden: `settings.utility_model`) | ADR-0035 §5.1 (L202) | `hidden` |
 | 웹훅으로 봇 깨우기 카드 | `channels.webhook_bot_wake` | `testid:catalog-webhook-ingress-card` (hidden: `channels.webhook_bot_wake`) | ADR-0035 §5.2 (L224) | `hidden` |
+| 모바일 QA 원격 PR 검증 요청 생성 | `qa.remote_pr_verification` | `testid:qa-create-btn`, `testid:qa-new-request-btn` (기존 QA 요청 목록·결과 조회는 유지; hidden: `qa.remote_pr_verification`) | ADR-0035 §9.1 (L375) | `hidden` |
 
 ---
 

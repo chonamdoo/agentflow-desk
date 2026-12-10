@@ -335,6 +335,9 @@ export function AfWorkflowDialog({
     return effortMaxAvailable ? raw : raw.filter((level) => level !== "max");
   }, [defaultModelOptions, defaultModelId, effortMaxAvailable]);
 
+  const effectiveDefaultEffort =
+    !effortMaxAvailable && defaultEffort === "max" ? "" : defaultEffort;
+
   const allFlowKeys = useMemo(() => {
     const keys = new Set<string>();
     for (const item of allItems) {
@@ -350,7 +353,8 @@ export function AfWorkflowDialog({
   const buildDraftModelDefaultPayload = (): AfWorkflowModelDefault | null => {
     const provider = defaultProviderChoice === "follow" ? null : defaultProviderChoice;
     const model = normalizeAfModelId(defaultModelId) || null;
-    const effort = model && defaultEffort ? (defaultEffort as ReasoningEffort) : null;
+    const effort =
+      model && effectiveDefaultEffort ? (effectiveDefaultEffort as ReasoningEffort) : null;
     return provider === null && model === null ? null : { provider, model, effort };
   };
 
@@ -1677,7 +1681,7 @@ export function AfWorkflowDialog({
                                 id="af-wf-default-effort"
                                 data-testid="af-wf-default-effort-select"
                                 disabled={!defaultModelId || defaultEffortOptions.length === 0}
-                                value={defaultEffort}
+                                value={effectiveDefaultEffort}
                                 onChange={(e) => {
                                   setDefaultEffort(e.target.value);
                                   setModelDefaultDirty(true);

@@ -550,7 +550,7 @@ describe("TaskQaTab UI", () => {
 
     expect(await screen.findByTestId("qa-no-pr-notice")).toBeTruthy();
     expect(screen.queryByTestId("qa-commit-input")).toBeNull();
-    const disabledCreate = screen.getByTestId<HTMLButtonElement>("qa-create-btn");
+    const disabledCreate = await screen.findByTestId<HTMLButtonElement>("qa-create-btn");
     expect(disabledCreate.disabled).toBe(true);
     unmount();
 

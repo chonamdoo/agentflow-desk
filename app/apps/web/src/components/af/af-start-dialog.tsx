@@ -94,6 +94,34 @@ export const EFFORT_LABELS: Readonly<Record<string, string>> = {
 
 const EMPTY_WORKFLOW_DEFAULTS: Readonly<Record<string, AfWorkflowModelDefault>> = {};
 
+const AF_START_ACCEPTED_MODELS: ReadonlySet<string> = new Set([
+  "claude-fable-5-1",
+  "claude-opus-5-5",
+  "claude-sonnet-5-5",
+  "fable",
+  "opus",
+  "sonnet",
+]);
+
+function isAfStartAcceptedModel(modelId: string): boolean {
+  const normalized = normalizeAfModelId(modelId);
+  if (!normalized) return false;
+  if (AF_START_ACCEPTED_MODELS.has(normalized)) return true;
+  const colonIdx = normalized.indexOf(":");
+  if (colonIdx > 0) {
+    const provider = normalized.slice(0, colonIdx);
+    const full = normalized.slice(colonIdx + 1);
+    return (
+      (provider === "claude" || provider === "codex") &&
+      full.length >= 3 &&
+      full.length <= 128 &&
+      full.includes("-") &&
+      /\d/.test(full)
+    );
+  }
+  return false;
+}
+
 export function normalizeAfModelId(model: string | null | undefined): string {
   const trimmed = model?.trim() ?? "";
   if (!trimmed || trimmed.toLowerCase() === "default") return "";
@@ -206,6 +234,10 @@ export function AfStartDialog({
   const stageModelsAvailable = isCapabilityAvailable(capabilities, "af.stage_models");
   const parallelReviewAvailable = isCapabilityAvailable(capabilities, "af.parallel_review");
   const effortMaxAvailable = isCapabilityAvailable(capabilities, "af.effort_max");
+  const unverifiedStartModelsAvailable = isCapabilityAvailable(
+    capabilities,
+    "af.unverified_start_models",
+  );
   const runnerProviders = useSnapshotData((s) => s.runner.providers, []);
   const workflowDefaults = useSnapshotData(
     (s) => s.settings?.af?.workflowDefaults ?? EMPTY_WORKFLOW_DEFAULTS,
@@ -255,6 +287,14 @@ export function AfStartDialog({
 
   const [selectedComposition, setSelectedComposition] = useState<string>("core-stage1");
   const initialDefault = useMemo(() => {
+    if (!stageModelsAvailable) {
+      return {
+        provider: initialProvider,
+        model: "",
+        effort: "",
+        source: "none" as const,
+      };
+    }
     const saved = lookupWorkflowDefault(workflowDefaults, "core-stage1");
     const model = normalizeAfModelId(saved?.model);
     if (!saved || (!saved.provider && !model)) {
@@ -275,7 +315,7 @@ export function AfStartDialog({
       effort,
       source: "workflow" as const,
     };
-  }, [workflowDefaults, runnerProviders, initialProvider]);
+  }, [stageModelsAvailable, workflowDefaults, runnerProviders, initialProvider]);
 
   const [startProvider, setStartProvider] = useState<string>(initialDefault.provider);
   const [selectedModel, setSelectedModel] = useState<string>(initialDefault.model);
@@ -285,6 +325,13 @@ export function AfStartDialog({
   );
 
   const applyWorkflowDefaultForSelector = (selector: string) => {
+    if (!stageModelsAvailable) {
+      setStartProvider(initialProvider);
+      setSelectedModel("");
+      setSelectedEffort("");
+      setModelSource("none");
+      return;
+    }
     const saved = lookupWorkflowDefault(workflowDefaults, selector);
     const model = normalizeAfModelId(saved?.model);
     if (!saved || (!saved.provider && !model)) {
@@ -306,6 +353,13 @@ export function AfStartDialog({
 
   useEffect(() => {
     if (modelSource === "manual") return;
+    if (!stageModelsAvailable) {
+      setStartProvider(initialProvider);
+      setSelectedModel("");
+      setSelectedEffort("");
+      setModelSource("none");
+      return;
+    }
     const saved = lookupWorkflowDefault(workflowDefaults, selectedComposition);
     const model = normalizeAfModelId(saved?.model);
     if (!saved || (!saved.provider && !model)) {
@@ -323,7 +377,14 @@ export function AfStartDialog({
     setSelectedModel(model);
     setSelectedEffort(effort);
     setModelSource("workflow");
-  }, [modelSource, workflowDefaults, selectedComposition, runnerProviders, initialProvider]);
+  }, [
+    stageModelsAvailable,
+    modelSource,
+    workflowDefaults,
+    selectedComposition,
+    runnerProviders,
+    initialProvider,
+  ]);
 
   const activeCompositionItem = useMemo(
     () =>
@@ -340,10 +401,12 @@ export function AfStartDialog({
     return matchedPreset?.provider === "codex" ? "codex" : "claude";
   }, [startProvider, presets]);
 
-  const modelOptions = useMemo(
-    () => resolveAfProviderModels(runnerProviders, resolvedProviderId),
-    [runnerProviders, resolvedProviderId],
-  );
+  const modelOptions = useMemo(() => {
+    const resolved = resolveAfProviderModels(runnerProviders, resolvedProviderId);
+    return unverifiedStartModelsAvailable
+      ? resolved
+      : resolved.filter((m) => isAfStartAcceptedModel(m.id));
+  }, [runnerProviders, resolvedProviderId, unverifiedStartModelsAvailable]);
 
   const hasCustomSelectedModel = useMemo(
     () =>
@@ -364,9 +427,7 @@ export function AfStartDialog({
   }, [modelOptions, selectedModel, effortMaxAvailable]);
 
   const effectiveSelectedEffort =
-    selectedEffort && effortOptions.includes(selectedEffort as ReasoningEffort)
-      ? selectedEffort
-      : "";
+    !effortMaxAvailable && selectedEffort === "max" ? "" : selectedEffort;
 
   const upgradeKitMutation = useAfKitUpgrade(projectId);
 

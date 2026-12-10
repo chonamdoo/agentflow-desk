@@ -318,7 +318,13 @@ export function ConnectorCatalog() {
         </div>
       ) : null}
 
-      <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
+      <div
+        className={
+          webhookBotWakeAvailable
+            ? "grid grid-cols-1 gap-3.5 lg:grid-cols-2"
+            : "grid grid-cols-1 gap-3.5"
+        }
+      >
         {webhookBotWakeAvailable ? (
           <div className="card flex flex-col gap-3 p-4" data-testid="catalog-webhook-ingress-card">
             <div className="flex items-start justify-between gap-2">
