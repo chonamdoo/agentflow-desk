@@ -448,16 +448,27 @@ fn unit_reason_label(unit: &AfReviewUnit) -> &'static str {
     }
 }
 
+pub struct ReviewPanelRenderInput<'a> {
+    pub state: &'a ReviewSlotsState,
+    pub connection: u64,
+    pub project_id: String,
+    pub callbacks: Option<&'a ReviewPanelCallbacks>,
+    pub palette: &'static ThemePalette,
+}
+
 pub fn render_review_panel<T: 'static>(
-    state: &ReviewSlotsState,
-    connection: u64,
-    project_id: String,
-    callbacks: Option<&ReviewPanelCallbacks>,
-    palette: &'static ThemePalette,
+    input: ReviewPanelRenderInput<'_>,
     cx: &mut Context<T>,
     access_state: impl Fn(&mut T) -> &mut ReviewSlotsState + Copy + 'static,
     allow_effort_max: impl Fn(&T) -> bool + Copy + 'static,
 ) -> AnyElement {
+    let ReviewPanelRenderInput {
+        state,
+        connection,
+        project_id,
+        callbacks,
+        palette,
+    } = input;
     let mut card = div()
         .id("af-review-panel")
         .w_full()
@@ -786,15 +797,15 @@ pub fn render_review_panel<T: 'static>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
-    use desk_protocol::{AfReviewDeclaredConfig, AfReviewModelOption};
-
-    use super::*;
-
     #[test]
     fn adr35_pr10_r1_review_slot_effort_cycle_excludes_max_when_disabled_and_preserves_stored_max()
     {
+        use std::collections::HashMap;
+
+        use desk_protocol::{AfReviewDeclaredConfig, AfReviewModelOption};
+
+        use super::*;
+
         let mut available_models = HashMap::new();
         available_models.insert(
             "claude".to_string(),

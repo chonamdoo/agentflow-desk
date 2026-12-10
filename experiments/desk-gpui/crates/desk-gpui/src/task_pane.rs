@@ -1718,11 +1718,6 @@ impl Render for TaskListPane {
                             count,
                             cx.processor(
                                 move |this: &mut Self, range: Range<usize>, _window, cx| {
-                                    let probe = this.layout_probe.clone();
-                                    let show_run_reviewers = is_capability_available(
-                                        this.capabilities.as_ref(),
-                                        CapabilityId::AfParallelReview,
-                                    );
                                     let mut out = Vec::with_capacity(range.len());
                                     for ix in range {
                                         let Some(entry) = entries.get(ix) else {
@@ -1730,13 +1725,12 @@ impl Render for TaskListPane {
                                         };
                                         let is_selected = ix == selected_ix;
                                         out.push(render_task_row(
+                                            this,
                                             ix,
                                             entry,
                                             is_selected,
                                             active_sid.as_deref(),
-                                            show_run_reviewers,
                                             palette,
-                                            if ix == 0 { probe.clone() } else { None },
                                             cx,
                                         ));
                                     }
@@ -3601,15 +3595,21 @@ fn render_empty_sidebar(
 }
 
 fn render_task_row(
+    this: &TaskListPane,
     ix: usize,
     entry: &TaskEntry,
     is_selected: bool,
     active_sid: Option<&str>,
-    show_run_reviewers: bool,
     palette: &'static ThemePalette,
-    probe: Option<crate::bots_pane::LayoutProbe>,
     cx: &mut Context<TaskListPane>,
 ) -> gpui::Stateful<gpui::Div> {
+    let show_run_reviewers =
+        is_capability_available(this.capabilities.as_ref(), CapabilityId::AfParallelReview);
+    let probe = if ix == 0 {
+        this.layout_probe.clone()
+    } else {
+        None
+    };
     let (title, subtitle, spec, qa_verdict, review_info, is_active, is_run) = match entry {
         TaskEntry::Run(run) => (
             run.run_id.clone(),

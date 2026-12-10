@@ -6517,8 +6517,6 @@ pub fn measure_settings_pane_layout_in_window(
 
 #[cfg(test)]
 mod tests {
-    use desk_protocol::{CAPABILITIES_SCHEMA, CapabilityUnavailableReason};
-
     use super::*;
 
     #[test]
@@ -6944,6 +6942,8 @@ mod tests {
     fn settings_pane_gates_voice_images_and_updates_capabilities_honestly() {
         use std::collections::BTreeMap;
 
+        use desk_protocol::{CAPABILITIES_SCHEMA, CapabilityUnavailableReason};
+
         assert_eq!(
             resolve_pane_capability_state(None, CapabilityId::ImagesConnectionTest),
             None
@@ -7045,6 +7045,8 @@ mod tests {
     #[test]
     fn adr35_pr10_settings_pane_gates_pr_feedback_and_utility_model() {
         use std::collections::BTreeMap;
+
+        use desk_protocol::{CAPABILITIES_SCHEMA, CapabilityUnavailableReason};
 
         let providers = crate::model_picker::parse_picker_providers(&[ProviderInfo {
             id: "claude".to_string(),

@@ -33,7 +33,9 @@ use super::af_workflow_codec::{
     parse_v2_composition_yaml, resolve_af_models_for_provider,
     resolve_effective_step_model_with_registry, serialize_v2_composition_yaml,
 };
-use super::review_slots_panel::{ReviewPanelCallbacks, ReviewSlotsState, render_review_panel};
+use super::review_slots_panel::{
+    ReviewPanelCallbacks, ReviewPanelRenderInput, ReviewSlotsState, render_review_panel,
+};
 
 const YAML_GUTTER_WIDTH_PX: f32 = 40.0;
 const YAML_TEXT_PAD_X_PX: f32 = 10.0;
@@ -4707,11 +4709,13 @@ impl AfWorkflowModal {
                                     self.state.parallel_review_available(),
                                     |d| {
                                         d.child(render_review_panel(
-                                            &self.state.review,
-                                            self.state.connection,
-                                            self.state.project_id.clone(),
-                                            self.review_callbacks.as_ref(),
-                                            palette,
+                                            ReviewPanelRenderInput {
+                                                state: &self.state.review,
+                                                connection: self.state.connection,
+                                                project_id: self.state.project_id.clone(),
+                                                callbacks: self.review_callbacks.as_ref(),
+                                                palette,
+                                            },
                                             cx,
                                             |this| &mut this.state.review,
                                             |this| this.state.effort_max_available(),
