@@ -795,6 +795,28 @@ fn assemble_session_turn_prompt(
     }
 }
 
+fn resumed_response_style_section(
+    delivery: crate::providers::ResponseStyleDelivery,
+    style_body: Option<&str>,
+) -> Option<String> {
+    use crate::agent_instructions::{
+        RESPONSE_STYLE_CLEARED_LINE, RESPONSE_STYLE_SECTION_HEADER, RESPONSE_STYLE_SUPERSEDES_LINE,
+    };
+    use crate::providers::ResponseStyleDelivery;
+    match (delivery, style_body) {
+        (ResponseStyleDelivery::Repeat, Some(body)) => {
+            Some(format!("{RESPONSE_STYLE_SECTION_HEADER}\n{body}"))
+        }
+        (ResponseStyleDelivery::Supersede, Some(body)) => Some(format!(
+            "{RESPONSE_STYLE_SECTION_HEADER}\n{RESPONSE_STYLE_SUPERSEDES_LINE}\n\n{body}"
+        )),
+        (ResponseStyleDelivery::Clear, _) => Some(format!(
+            "{RESPONSE_STYLE_SECTION_HEADER}\n{RESPONSE_STYLE_CLEARED_LINE}"
+        )),
+        _ => None,
+    }
+}
+
 fn resumed_skill_reminder_section(
     injection: &crate::agent_instructions::AutoSkillsInjection,
 ) -> String {
@@ -3978,6 +4000,63 @@ mod turn_context_dedup {
         entries: HashMap<String, Entry>,
         token_saver_entries:
             HashMap<String, (String, String, af_desk_db::settings::TokenSaverLevel)>,
+        response_style_entries: HashMap<String, (String, String, Option<String>)>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PendingResponseStyleDelivery {
+        session_id: String,
+        provider: String,
+        style_sha256: Option<String>,
+    }
+
+    impl PendingResponseStyleDelivery {
+        pub fn commit_delivered(self, delivered_resume_token: Option<&str>) {
+            let Ok(mut guard) = global_dedup().lock() else {
+                return;
+            };
+            match normalize_resume_token(delivered_resume_token) {
+                Some(resume) => {
+                    guard.response_style_entries.insert(
+                        self.session_id,
+                        (
+                            normalize_provider(&self.provider),
+                            resume,
+                            self.style_sha256,
+                        ),
+                    );
+                }
+                None => {
+                    guard.response_style_entries.remove(&self.session_id);
+                }
+            }
+        }
+    }
+
+    pub(super) fn pending_response_style_delivery(
+        session_id: &str,
+        provider: &str,
+        style_sha256: Option<String>,
+    ) -> PendingResponseStyleDelivery {
+        PendingResponseStyleDelivery {
+            session_id: session_id.to_string(),
+            provider: normalize_provider(provider),
+            style_sha256,
+        }
+    }
+
+    pub(super) fn delivered_response_style(
+        session_id: &str,
+        provider: &str,
+        resume_token: Option<&str>,
+    ) -> Option<Option<String>> {
+        let normalized_resume = normalize_resume_token(resume_token)?;
+        let normalized_provider = normalize_provider(provider);
+        let guard = global_dedup().lock().ok()?;
+        let (prev_provider, prev_resume, style_sha256) =
+            guard.response_style_entries.get(session_id)?;
+        (prev_provider == &normalized_provider && prev_resume == &normalized_resume)
+            .then(|| style_sha256.clone())
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4103,6 +4182,7 @@ mod turn_context_dedup {
         pub(super) fn invalidate(&mut self, session_id: &str) {
             self.entries.remove(session_id);
             self.token_saver_entries.remove(session_id);
+            self.response_style_entries.remove(session_id);
         }
     }
 
@@ -4197,8 +4277,8 @@ mod turn_context_dedup {
 }
 
 pub use turn_context_dedup::{
-    PendingTokenSaverDelivery, PendingTurnContextDelivery, UNCHANGED_TURN_CONTEXT_MARKER,
-    invalidate_session_turn_context,
+    PendingResponseStyleDelivery, PendingTokenSaverDelivery, PendingTurnContextDelivery,
+    UNCHANGED_TURN_CONTEXT_MARKER, invalidate_session_turn_context,
 };
 
 fn is_compacted_turn(session: &SessionRecord, prompt: &str) -> bool {
@@ -4242,6 +4322,7 @@ pub struct PreparedSessionTurnContext {
     pub persist_loaded_receipt: bool,
     pub turn_context_delivery: Option<PendingTurnContextDelivery>,
     pub token_saver_delivery: Option<PendingTokenSaverDelivery>,
+    pub response_style_delivery: Option<PendingResponseStyleDelivery>,
     pub project_path: Option<PathBuf>,
     pub staged_skills_dir: Option<PathBuf>,
     pub skill_mcp: Option<Arc<crate::skill_mcp::ActiveSkillMcpSession>>,
@@ -4255,6 +4336,9 @@ impl PreparedSessionTurnContext {
         }
         if let Some(ts_delivery) = self.token_saver_delivery {
             ts_delivery.commit_delivered(delivered_resume_token);
+        }
+        if let Some(style_delivery) = self.response_style_delivery {
+            style_delivery.commit_delivered(delivered_resume_token);
         }
     }
 }
@@ -4400,6 +4484,7 @@ async fn prepare_session_turn_context_with_options(
             persist_loaded_receipt: false,
             turn_context_delivery: None,
             token_saver_delivery: None,
+            response_style_delivery: None,
             project_path: None,
             staged_skills_dir: None,
             skill_mcp: None,
@@ -4630,6 +4715,44 @@ async fn prepare_session_turn_context_with_options(
         }
     };
 
+    let (_, active_style_prompt) = crate::agent_instructions::load_active_response_style(data_dir);
+    let active_style_body = active_style_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|body| !body.is_empty());
+    let active_style_sha256 =
+        active_style_body.map(|body| af_desk_db::write::sha256_lower_hex(body.as_bytes()));
+    let delivered_style = turn_context_dedup::delivered_response_style(
+        &session.id,
+        &session.provider,
+        session.resume_token.as_deref(),
+    );
+    let style_delivery =
+        inst_policy.response_style_delivery(crate::providers::ResponseStyleTurnInput {
+            has_resume,
+            compacted: is_compacted_turn(session, prompt),
+            delivered: match &delivered_style {
+                None => crate::providers::DeliveredResponseStyle::Unknown,
+                Some(None) => crate::providers::DeliveredResponseStyle::Absent,
+                Some(Some(sha256)) => crate::providers::DeliveredResponseStyle::Sha256(sha256),
+            },
+            current_sha256: active_style_sha256.as_deref(),
+        });
+    let response_style_delivery = Some(turn_context_dedup::pending_response_style_delivery(
+        &session.id,
+        &session.provider,
+        active_style_sha256,
+    ));
+    let resumed_instruction_prefix = [
+        resumed_response_style_section(style_delivery, active_style_body),
+        resumed_token_saver_prefix,
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    let resumed_instruction_prefix =
+        (!resumed_instruction_prefix.is_empty()).then(|| resumed_instruction_prefix.join("\n\n"));
+
     let project_path = project_meta.project_path;
     let Some(mut injection) = auto_injection else {
         return PreparedSessionTurnContext {
@@ -4637,13 +4760,14 @@ async fn prepare_session_turn_context_with_options(
             effective_prompt: assemble_session_turn_prompt(
                 prompt,
                 turn_context.as_deref(),
-                resumed_token_saver_prefix.as_deref(),
+                resumed_instruction_prefix.as_deref(),
                 None,
             ),
             loaded_receipt: Vec::new(),
             persist_loaded_receipt: false,
             turn_context_delivery,
             token_saver_delivery,
+            response_style_delivery,
             project_path,
             staged_skills_dir: None,
             skill_mcp: None,
@@ -4722,13 +4846,14 @@ async fn prepare_session_turn_context_with_options(
             effective_prompt: assemble_session_turn_prompt(
                 prompt,
                 turn_context.as_deref(),
-                resumed_token_saver_prefix.as_deref(),
+                resumed_instruction_prefix.as_deref(),
                 skill_prefix,
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
             token_saver_delivery,
+            response_style_delivery,
             project_path,
             staged_skills_dir,
             skill_mcp,
@@ -4748,6 +4873,7 @@ async fn prepare_session_turn_context_with_options(
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
             token_saver_delivery,
+            response_style_delivery,
             project_path,
             staged_skills_dir,
             skill_mcp,
@@ -4771,13 +4897,14 @@ async fn prepare_session_turn_context_with_options(
             effective_prompt: assemble_session_turn_prompt(
                 prompt,
                 turn_context.as_deref(),
-                resumed_token_saver_prefix.as_deref(),
+                resumed_instruction_prefix.as_deref(),
                 skill_prefix,
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
             token_saver_delivery,
+            response_style_delivery,
             project_path,
             staged_skills_dir,
             skill_mcp,
@@ -7103,6 +7230,7 @@ pub fn spawn_session_turn_with_provenance(
         let mut prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
         let mut turn_context_delivery = prepared_turn.turn_context_delivery;
         let mut token_saver_delivery = prepared_turn.token_saver_delivery;
+        let mut response_style_delivery = prepared_turn.response_style_delivery;
         let (work_items_block, mut work_items_delivery) =
             crate::work_items::build_open_work_items_block(
                 &db,
@@ -7949,6 +8077,7 @@ pub fn spawn_session_turn_with_provenance(
                     compute_static_prefix_sha256(switched.prepared.instructions.as_deref());
                 turn_context_delivery = switched.prepared.turn_context_delivery;
                 token_saver_delivery = switched.prepared.token_saver_delivery;
+                response_style_delivery = switched.prepared.response_style_delivery;
                 loaded_receipt = switched.prepared.loaded_receipt;
                 persist_loaded_receipt = switched.prepared.persist_loaded_receipt;
                 work_items_delivery = switched.work_items_delivery;
@@ -8113,6 +8242,9 @@ pub fn spawn_session_turn_with_provenance(
                 }
                 if let Some(ts_delivery) = token_saver_delivery {
                     ts_delivery.commit_delivered(delivered_resume_token);
+                }
+                if let Some(style_delivery) = response_style_delivery {
+                    style_delivery.commit_delivered(delivered_resume_token);
                 }
                 if let Some(delivery) = work_items_delivery {
                     delivery.commit_delivered(delivered_resume_token);

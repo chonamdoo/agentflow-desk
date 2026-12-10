@@ -734,6 +734,58 @@ pub enum LoginVerification {
 pub struct InstructionPolicy {
     pub channel: InstructionChannel,
     pub handoff_on_resume: bool,
+    pub reports_compaction: bool,
+}
+
+/// What Desk last delivered as the response style for a resumed conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveredResponseStyle<'a> {
+    Unknown,
+    Absent,
+    Sha256(&'a str),
+}
+
+/// Inputs that decide how the response style reaches one turn.
+#[derive(Debug, Clone, Copy)]
+pub struct ResponseStyleTurnInput<'a> {
+    pub has_resume: bool,
+    pub compacted: bool,
+    pub delivered: DeliveredResponseStyle<'a>,
+    pub current_sha256: Option<&'a str>,
+}
+
+/// How the response style reaches one turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseStyleDelivery {
+    CarriedByInstructions,
+    Omit,
+    Repeat,
+    Supersede,
+    Clear,
+}
+
+impl InstructionPolicy {
+    /// Decides the response style delivery for one turn from provider data and delivery state only.
+    pub fn response_style_delivery(
+        self,
+        input: ResponseStyleTurnInput<'_>,
+    ) -> ResponseStyleDelivery {
+        if self.channel.needs_role_prompt(input.has_resume) {
+            return ResponseStyleDelivery::CarriedByInstructions;
+        }
+        match (input.delivered, input.current_sha256) {
+            (DeliveredResponseStyle::Absent, None) => ResponseStyleDelivery::Omit,
+            (_, None) => ResponseStyleDelivery::Clear,
+            (DeliveredResponseStyle::Sha256(prev), Some(current)) if prev == current => {
+                if self.reports_compaction && !input.compacted {
+                    ResponseStyleDelivery::Omit
+                } else {
+                    ResponseStyleDelivery::Repeat
+                }
+            }
+            _ => ResponseStyleDelivery::Supersede,
+        }
+    }
 }
 
 /// Transport channel used to pass instructions to the provider.
@@ -1991,6 +2043,71 @@ impl SupportedProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_style_delivery_table_covers_every_provider_resume_and_style_state() {
+        use DeliveredResponseStyle::{Absent, Sha256, Unknown};
+        use ResponseStyleDelivery::{CarriedByInstructions, Clear, Omit, Repeat, Supersede};
+        let states: [(DeliveredResponseStyle<'_>, Option<&str>, bool); 9] = [
+            (Unknown, Some("a"), false),
+            (Unknown, None, false),
+            (Absent, None, false),
+            (Absent, Some("a"), false),
+            (Sha256("a"), Some("a"), false),
+            (Sha256("a"), Some("a"), true),
+            (Sha256("a"), Some("b"), false),
+            (Sha256("a"), Some("b"), true),
+            (Sha256("a"), None, false),
+        ];
+        let resumed_without_compaction_report = [
+            Supersede, Clear, Omit, Supersede, Repeat, Repeat, Supersede, Supersede, Clear,
+        ];
+        let resumed_with_compaction_report = [
+            Supersede, Clear, Omit, Supersede, Omit, Repeat, Supersede, Supersede, Clear,
+        ];
+        for provider in SupportedProvider::ALL {
+            let policy = provider.descriptor().instructions;
+            for (index, (delivered, current_sha256, compacted)) in states.into_iter().enumerate() {
+                for has_resume in [false, true] {
+                    let got = policy.response_style_delivery(ResponseStyleTurnInput {
+                        has_resume,
+                        compacted,
+                        delivered,
+                        current_sha256,
+                    });
+                    let want = match (provider, has_resume) {
+                        (SupportedProvider::Claude, _) | (_, false) => CarriedByInstructions,
+                        (SupportedProvider::Codex | SupportedProvider::Agy, true) => {
+                            resumed_without_compaction_report[index]
+                        }
+                    };
+                    assert_eq!(
+                        got, want,
+                        "{provider:?} resume={has_resume} state={:?}",
+                        states[index]
+                    );
+                }
+            }
+        }
+        let reporting = InstructionPolicy {
+            channel: InstructionChannel::FirstTurnPrompt,
+            handoff_on_resume: false,
+            reports_compaction: true,
+        };
+        for (index, (delivered, current_sha256, compacted)) in states.into_iter().enumerate() {
+            let got = reporting.response_style_delivery(ResponseStyleTurnInput {
+                has_resume: true,
+                compacted,
+                delivered,
+                current_sha256,
+            });
+            assert_eq!(
+                got, resumed_with_compaction_report[index],
+                "state={:?}",
+                states[index]
+            );
+        }
+    }
 
     #[test]
     fn mcp_attachment_debug_redacts_bearer_token() {

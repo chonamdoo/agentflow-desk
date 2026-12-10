@@ -204,6 +204,7 @@ impl ProviderAdapter for CodexAdapter {
         instructions: InstructionPolicy {
             channel: InstructionChannel::FirstTurnPrompt,
             handoff_on_resume: false,
+            reports_compaction: false,
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::BackgroundStale,

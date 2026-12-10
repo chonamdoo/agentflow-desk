@@ -786,6 +786,7 @@ impl ProviderAdapter for ClaudeAdapter {
         instructions: InstructionPolicy {
             channel: InstructionChannel::SystemPromptEveryTurn,
             handoff_on_resume: false,
+            reports_compaction: true,
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::BackgroundStale,

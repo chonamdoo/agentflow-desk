@@ -15,9 +15,10 @@ use af_desk_server::agent_instructions::{
     AutoSkillsPolicy, DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, DEFAULT_RESPONSE_STYLE_PROMPT_MD,
     MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES, MAX_AUTO_SKILLS_PROMPT_BYTES,
     MAX_RESUMED_SKILL_REMINDER_BYTES, READONLY_STAGED_SKILLS_DIR_NAME,
-    RESPONSE_STYLE_SECTION_HEADER, discover_skills_readonly, ensure_readonly_staged_skills_dir,
-    persist_session_skill_receipts, resolve_workspace_auto_skills_injection,
-    session_skill_receipts_path, skill_receipt_set_fingerprint,
+    RESPONSE_STYLE_SECTION_HEADER, RESPONSE_STYLE_SUPERSEDES_LINE, discover_skills_readonly,
+    ensure_readonly_staged_skills_dir, persist_session_skill_receipts,
+    resolve_workspace_auto_skills_injection, session_skill_receipts_path,
+    skill_receipt_set_fingerprint,
 };
 use af_desk_server::agy_acp::permission_outcome_for_policy_with_context;
 use af_desk_server::config::{Config, HostMode};
@@ -772,6 +773,9 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
             .split("\n\n[User Message]\n")
             .next()
             .expect("prefix");
+        let reminder_prefix = &reminder_prefix[reminder_prefix
+            .find(AUTO_SKILLS_REMINDER_HEADER)
+            .expect("reminder header")..];
         assert!(
             reminder_prefix.len() <= MAX_RESUMED_SKILL_REMINDER_BYTES,
             "M5: reminder exceeded 512 B ({} B)",
@@ -783,6 +787,77 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
                 .contains(AUTO_SKILLS_SECTION_HEADER),
             "M5: unchanged live resumed turn should not repeat full 24 KiB block"
         );
+    }
+
+    for provider in ALL_PROVIDERS {
+        let (mut session, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": provider,
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+            }))
+            .expect("session");
+        let t1 = prepare_session_turn_context(&db, &env.data_dir, &session, &session.cwd, "Turn 1")
+            .await;
+        persist_session_skill_receipts(&env.data_dir, &session.id, &t1.loaded_receipt)
+            .expect("persist t1 receipts");
+        let tok = format!("{provider}-tok-delivered");
+        t1.commit_turn_context_delivered(Some(&tok));
+        session.resume_token = Some(tok);
+
+        let resumed = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Continue normal edit",
+        )
+        .await;
+        let prefix = resumed
+            .effective_prompt
+            .split("\n\n[User Message]\n")
+            .next()
+            .expect("prefix");
+        let style_sections: Vec<&str> = prefix
+            .match_indices(RESPONSE_STYLE_SECTION_HEADER)
+            .map(|(start, _)| {
+                let rest = &prefix[start..];
+                rest.find("\n\n[").map_or(rest, |end| &rest[..end])
+            })
+            .collect();
+        let reports_compaction = SupportedProvider::from_id(provider)
+            .expect("provider")
+            .descriptor()
+            .instructions
+            .reports_compaction;
+        if reports_compaction {
+            assert!(
+                style_sections.is_empty(),
+                "M5: {provider} reports compaction, so a delivered unchanged style is not resent: {prefix}"
+            );
+            assert!(
+                prefix.len() <= MAX_RESUMED_SKILL_REMINDER_BYTES,
+                "M5: {provider} resumed prefix exceeded 512 B ({} B)",
+                prefix.len()
+            );
+        } else {
+            assert_eq!(
+                style_sections.len(),
+                1,
+                "M5: {provider} does not report compaction, so exactly one style section repeats: {prefix}"
+            );
+            let section = style_sections[0];
+            assert!(
+                !section.contains(RESPONSE_STYLE_SUPERSEDES_LINE),
+                "M5: {provider} unchanged delivered style must not carry the supersede line: {section}"
+            );
+            let rest_len = prefix.len() - section.len();
+            assert!(
+                rest_len <= MAX_RESUMED_SKILL_REMINDER_BYTES,
+                "M5: {provider} resumed prefix without the style section exceeded 512 B ({rest_len} B)"
+            );
+        }
     }
 }
 
