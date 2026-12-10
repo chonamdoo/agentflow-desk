@@ -138,6 +138,7 @@ SERVER_TEST_TARGETS=(
   "qa_lease_evidence_session_approver_e2e"
   "response_style_redelivery_e2e"
   "turn_error_retryable_e2e"
+  "setup_status_auth_invalidation_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
