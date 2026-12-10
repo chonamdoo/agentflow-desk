@@ -2,13 +2,11 @@ import {
   AF_BUILTIN_COMPOSITION_SEEDS,
   type AfBoardRunReview,
   type AfCompositionListResponse,
-  type AfPr,
   type AfWorkflowModelDefault,
   type AutomationGuards,
   type CapabilityId,
   type CapabilityState,
   type ProviderInfo,
-  type QaRequest,
 } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -20,7 +18,6 @@ import { GuardsEditor } from "@/components/automations/guards-editor";
 import { RoutineEditor } from "@/components/bots/routine-editor";
 import { WorkflowBuilder } from "@/components/bots/workflow-builder";
 import { ConnectorCatalog } from "@/components/channels/connector-catalog";
-import { TaskQaTab } from "@/components/qa/task-qa-tab";
 import { GeneralSettings, UtilitySettings } from "@/components/settings/sections-core";
 import { CommandPalette } from "@/components/shell/command-palette";
 import { ClientProvider } from "@/lib/api";
@@ -43,7 +40,6 @@ const PR9_CAPABILITY_IDS: readonly CapabilityId[] = [
   "sessions.pr_feedback",
   "settings.utility_model",
   "channels.webhook_bot_wake",
-  "qa.remote_pr_verification",
 ];
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -194,35 +190,6 @@ function makeBoardReview(): AfBoardRunReview {
         seq: 1,
       },
     ],
-  };
-}
-
-function makeQaRequest(): QaRequest {
-  return {
-    requestId: "qa-req-1",
-    projectId: "proj-1",
-    afRun: "run-91c4",
-    cardKey: "card:142",
-    afRequestId: null,
-    commitSha: "abcdef1234567890abcdef1234567890abcdef12",
-    suiteId: "p0-smoke",
-    suiteVersion: "v4",
-    requiredPlatforms: ["android", "ios"],
-    payloadSha256: "d".repeat(64),
-    state: "draft",
-    approvedBy: null,
-    approvedAt: null,
-    attempts: [],
-    isAfRunDone: false,
-  };
-}
-
-function makeQaPr(): AfPr {
-  return {
-    run: "run-91c4",
-    sha: "abcdef1234567890abcdef1234567890abcdef12",
-    url: "https://example.com/pr/1",
-    merged: false,
   };
 }
 
@@ -751,57 +718,5 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     const enabledRail = await screen.findByTestId("settings-rail");
     expect(enabledRail.textContent).toContain("유틸리티 모델");
     enabledPage.unmount();
-  });
-
-  it("hides QA request creation buttons while preserving existing QA request viewing when qa.remote_pr_verification is disabled", async () => {
-    const disabled = makeClientWithPr9Capabilities(false);
-    vi.spyOn(disabled.client.qa, "listRequests").mockResolvedValue({ requests: [] });
-
-    const emptyView = renderWithClient(
-      <TaskQaTab
-        projectId="proj-1"
-        afRun="run-91c4"
-        prs={[makeQaPr()]}
-        sessionScope="local_owner"
-      />,
-      disabled.client,
-    );
-    await disabled.waitLoaded();
-    expect(await screen.findByTestId("qa-empty-state")).toBeTruthy();
-    expect(screen.queryByTestId("qa-create-btn")).toBeNull();
-    emptyView.unmount();
-
-    vi.spyOn(disabled.client.qa, "listRequests").mockResolvedValue({
-      requests: [makeQaRequest()],
-    });
-    const populatedView = renderWithClient(
-      <TaskQaTab
-        projectId="proj-1"
-        afRun="run-91c4"
-        prs={[makeQaPr()]}
-        sessionScope="local_owner"
-      />,
-      disabled.client,
-    );
-    await disabled.waitLoaded();
-    expect(await screen.findByTestId("qa-draft-card")).toBeTruthy();
-    expect(screen.queryByTestId("qa-new-request-btn")).toBeNull();
-    populatedView.unmount();
-
-    const enabled = makeClientWithPr9Capabilities(true);
-    vi.spyOn(enabled.client.qa, "listRequests").mockResolvedValue({
-      requests: [makeQaRequest()],
-    });
-    renderWithClient(
-      <TaskQaTab
-        projectId="proj-1"
-        afRun="run-91c4"
-        prs={[makeQaPr()]}
-        sessionScope="local_owner"
-      />,
-      enabled.client,
-    );
-    await enabled.waitLoaded();
-    expect(await screen.findByTestId("qa-new-request-btn")).toBeTruthy();
   });
 });

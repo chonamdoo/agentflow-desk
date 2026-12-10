@@ -15,7 +15,6 @@ const PR9_CAPABILITY_IDS = [
   "sessions.pr_feedback",
   "settings.utility_model",
   "channels.webhook_bot_wake",
-  "qa.remote_pr_verification",
 ] as const;
 
 async function api<T>(server: E2eServer, page: Page, method: string, path: string, body?: unknown) {
@@ -29,7 +28,7 @@ async function api<T>(server: E2eServer, page: Page, method: string, path: strin
   return json;
 }
 
-test("ADR-0035 PR9: real af-desk-server disables 12 capability flags and web hides those surfaces", async ({
+test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hides those surfaces", async ({
   page,
 }) => {
   test.setTimeout(120_000);
@@ -273,7 +272,7 @@ test("ADR-0035 PR9: real af-desk-server disables 12 capability flags and web hid
       }
     });
 
-    await test.step("AF Start dialog and Task QA tab hide stage model badges, unverified models, review panels, max effort, and QA create button", async () => {
+    await test.step("AF Start dialog hides stage model badges, unverified models, review panels, and max effort", async () => {
       await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}?tab=work`);
       await expect(page.getByTestId("project-work-view")).toBeVisible();
       await expect(page.getByTestId("af-run-reviewers")).toHaveCount(0);
@@ -314,18 +313,6 @@ test("ADR-0035 PR9: real af-desk-server disables 12 capability flags and web hid
         const runPanel = page.getByTestId("af-run-panel");
         await expect(runPanel).toBeVisible();
         await expect(runPanel.getByTestId("af-run-reviewers")).toHaveCount(0);
-        const qaTab = runPanel.getByRole("tab", { name: /QA/ });
-        if (await qaTab.isVisible().catch(() => false)) {
-          await qaTab.click();
-          await expect(page.getByTestId("task-qa-tab")).toBeVisible();
-          await expect(page.getByTestId("qa-create-btn")).toHaveCount(0);
-          if (screenshotDir) {
-            await page.screenshot({
-              path: join(screenshotDir, "af-adr35-pr9-qa.png"),
-              fullPage: true,
-            });
-          }
-        }
       }
     });
   } finally {

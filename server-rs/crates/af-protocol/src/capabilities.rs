@@ -82,7 +82,6 @@ define_capability_ids!(
     SessionsPrFeedback => "sessions.pr_feedback",
     SettingsUtilityModel => "settings.utility_model",
     ChannelsWebhookBotWake => "channels.webhook_bot_wake",
-    QaRemotePrVerification => "qa.remote_pr_verification",
     AfUnverifiedStartModels => "af.unverified_start_models",
 );
 

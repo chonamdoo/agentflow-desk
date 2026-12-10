@@ -193,11 +193,6 @@ pub(super) const ROWS: &[Row] = &[
         state: disabled,
     },
     Row {
-        capability: Capability::QaRemotePrVerification,
-        routes: &[],
-        state: disabled,
-    },
-    Row {
         capability: Capability::AfUnverifiedStartModels,
         routes: &[],
         state: disabled,
