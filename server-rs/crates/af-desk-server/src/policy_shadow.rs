@@ -5,15 +5,16 @@ use std::sync::Arc;
 
 use af_desk_db::write_sessions::TurnOrigin;
 use af_desk_db::{
-    DbError, DeskDb, read_account_failover_settings, read_disabled_providers,
-    read_provider_allowlist, read_provider_default_model, read_settings_json,
+    DbError, DeskDb, SessionRecord, read_account_failover_settings, read_blackbox_models,
+    read_disabled_providers, read_owner_autonomy_cap, read_provider_allowlist,
+    read_provider_default_model, read_settings_json, read_unattended_autonomy_cap,
 };
 use af_protocol::host_mode::HostMode;
 use af_protocol::policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,
     ElevationGrant, ModelResolutionInput, PolicyDecision, PolicyDenyReason, PolicyInput,
-    PolicyModelTarget, ProtectedPathInput, ResolvedModel, StopInput, effective_policy,
-    has_protected_write_target, normalize_provider_key,
+    PolicyModelTarget, ProtectedPathInput, ResolvedModel, StopInput, effective_autonomy,
+    effective_policy, has_protected_write_target, normalize_provider_key,
 };
 use bytes::Bytes;
 use http::StatusCode;
@@ -28,6 +29,364 @@ pub use af_desk_db::{DefaultProviderKind, resolve_default_provider_for_kind};
 pub const IMPLICIT_DEFAULT_MODEL: &str = "__provider_default__";
 pub const IMPLICIT_DEFAULT_ACCOUNT: &str = "__default_account__";
 const MAX_SYMLINK_HOPS: usize = 16;
+const MAX_PARENT_SESSION_HOPS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionAutonomyKind {
+    SessionTurn,
+    Automation,
+    BotTurn,
+    RoomTurn,
+    Routine,
+    WorkflowStep,
+    BotOneShot,
+    CodexTestImage,
+    RoleWake,
+    Triangulation,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ExecutionAutonomyDefaults {
+    kind: ExecutionAutonomyKind,
+    default_requested: AutonomyLevel,
+    default_shape_cap: AutonomyLevel,
+    default_attended: bool,
+}
+
+const EXECUTION_AUTONOMY_DEFAULTS: &[ExecutionAutonomyDefaults] = &[
+    ExecutionAutonomyDefaults {
+        kind: ExecutionAutonomyKind::SessionTurn,
+        default_requested: AutonomyLevel::WorkspaceAuto,
+        default_shape_cap: AutonomyLevel::Full,
+        default_attended: true,
+    },
+    ExecutionAutonomyDefaults {
+        kind: ExecutionAutonomyKind::Automation,
+        default_requested: AutonomyLevel::Supervised,
+        default_shape_cap: AutonomyLevel::Full,
+        default_attended: false,
+    },
+    ExecutionAutonomyDefaults {
+        kind: ExecutionAutonomyKind::BotTurn,
+        default_requested: AutonomyLevel::ReadOnly,
+        default_shape_cap: AutonomyLevel::ReadOnly,
+        default_attended: true,
+    },
+    ExecutionAutonomyDefaults {
+        kind: ExecutionAutonomyKind::RoomTurn,
+        default_requested: AutonomyLevel::ReadOnly,
+        default_shape_cap: AutonomyLevel::ReadOnly,
+        default_attended: true,
+    },
+    ExecutionAutonomyDefaults {
+        kind: ExecutionAutonomyKind::Routine,
+        default_requested: AutonomyLevel::ReadOnly,
+        default_shape_cap: AutonomyLevel::ReadOnly,
+        default_attended: false,
+    },
+    ExecutionAutonomyDefaults {
+        kind: ExecutionAutonomyKind::WorkflowStep,
+        default_requested: AutonomyLevel::ReadOnly,
+        default_shape_cap: AutonomyLevel::ReadOnly,
+        default_attended: false,
+    },
+    ExecutionAutonomyDefaults {
+        kind: ExecutionAutonomyKind::BotOneShot,
+        default_requested: AutonomyLevel::ReadOnly,
+        default_shape_cap: AutonomyLevel::ReadOnly,
+        default_attended: false,
+    },
+    ExecutionAutonomyDefaults {
+        kind: ExecutionAutonomyKind::CodexTestImage,
+        default_requested: AutonomyLevel::ReadOnly,
+        default_shape_cap: AutonomyLevel::ReadOnly,
+        default_attended: true,
+    },
+    ExecutionAutonomyDefaults {
+        kind: ExecutionAutonomyKind::RoleWake,
+        default_requested: AutonomyLevel::ReadOnly,
+        default_shape_cap: AutonomyLevel::ReadOnly,
+        default_attended: false,
+    },
+    ExecutionAutonomyDefaults {
+        kind: ExecutionAutonomyKind::Triangulation,
+        default_requested: AutonomyLevel::ReadOnly,
+        default_shape_cap: AutonomyLevel::ReadOnly,
+        default_attended: false,
+    },
+];
+
+pub fn autonomy_input_for_kind(
+    kind: ExecutionAutonomyKind,
+    settings: &Value,
+    grant: ElevationGrant,
+    is_blackbox: bool,
+) -> AutonomyInput {
+    let entry = EXECUTION_AUTONOMY_DEFAULTS
+        .iter()
+        .find(|row| row.kind == kind)
+        .unwrap_or(&EXECUTION_AUTONOMY_DEFAULTS[0]);
+    AutonomyInput {
+        requested: entry.default_requested,
+        owner_cap: read_owner_cap_level(settings),
+        unattended_cap: read_unattended_cap_level(settings),
+        shape_cap: entry.default_shape_cap,
+        parent_cap: AutonomyLevel::Full,
+        grant,
+        attended: entry.default_attended,
+        is_blackbox,
+    }
+}
+
+pub fn elevation_grant_for_actor(actor: &str) -> ElevationGrant {
+    let trimmed = actor.trim();
+    if crate::oncall_repro::is_owner_approval_actor(trimmed) {
+        ElevationGrant::Owner
+    } else if trimmed == "mobile:standard" || trimmed.starts_with("mobile:") {
+        ElevationGrant::MobileStandard
+    } else if trimmed.starts_with("bot:") || trimmed.starts_with("session:") {
+        ElevationGrant::BotOrSessionToken
+    } else {
+        ElevationGrant::Absent
+    }
+}
+
+pub const fn elevation_grant_as_str(grant: ElevationGrant) -> &'static str {
+    match grant {
+        ElevationGrant::Absent => "absent",
+        ElevationGrant::RequestBody => "request_body",
+        ElevationGrant::MobileStandard => "mobile_standard",
+        ElevationGrant::BotOrSessionToken => "bot_or_session_token",
+        ElevationGrant::Owner => "owner",
+    }
+}
+
+pub fn elevation_grant_from_str(raw: Option<&str>) -> Option<ElevationGrant> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "absent" => Some(ElevationGrant::Absent),
+        "request_body" => Some(ElevationGrant::RequestBody),
+        "mobile_standard" => Some(ElevationGrant::MobileStandard),
+        "bot_or_session_token" => Some(ElevationGrant::BotOrSessionToken),
+        "owner" => Some(ElevationGrant::Owner),
+        _ => None,
+    }
+}
+
+pub const fn narrow_elevation_grant(a: ElevationGrant, b: ElevationGrant) -> ElevationGrant {
+    match (a, b) {
+        (ElevationGrant::Owner, other) => other,
+        (other, _) => other,
+    }
+}
+
+pub fn read_owner_cap_level(settings: &Value) -> AutonomyLevel {
+    AutonomyLevel::from_str_lossy(read_owner_autonomy_cap(settings)).unwrap_or(AutonomyLevel::Full)
+}
+
+pub fn read_unattended_cap_level(settings: &Value) -> AutonomyLevel {
+    AutonomyLevel::from_str_lossy(read_unattended_autonomy_cap(settings))
+        .unwrap_or(AutonomyLevel::Supervised)
+}
+
+pub fn is_blackbox_model(settings: &Value, provider: &str, model: Option<&str>) -> bool {
+    let Some(clean_model) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let norm_provider = normalize_provider_key(provider);
+    let qualified = format!("{norm_provider}:{clean_model}");
+    read_blackbox_models(settings).iter().any(|entry| {
+        let trimmed = entry.trim();
+        trimmed.eq_ignore_ascii_case(clean_model) || trimmed.eq_ignore_ascii_case(&qualified)
+    })
+}
+
+pub fn is_blackbox_start_meta(start_meta: Option<&Value>) -> bool {
+    let Some(obj) = start_meta.and_then(Value::as_object) else {
+        return false;
+    };
+    if obj.get("blackbox").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    for key in ["nodeKind", "node_kind", "executionKind", "execution_kind"] {
+        if obj
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("blackbox"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_blackbox_session_fields(
+    role: &str,
+    start_meta: Option<&Value>,
+    settings: &Value,
+    provider: &str,
+    model: Option<&str>,
+) -> bool {
+    role.trim().eq_ignore_ascii_case("blackbox")
+        || is_blackbox_start_meta(start_meta)
+        || is_blackbox_model(settings, provider, model)
+}
+
+pub fn session_stored_elevation_grant(session: &SessionRecord) -> ElevationGrant {
+    let stored = session
+        .start_meta
+        .as_ref()
+        .and_then(|meta| meta.get("elevationGrant"))
+        .and_then(Value::as_str);
+    let parsed = elevation_grant_from_str(stored);
+    if crate::session_runner::is_unattended_session(session) {
+        match parsed {
+            Some(ElevationGrant::Owner) | None => {
+                if session
+                    .start_meta
+                    .as_ref()
+                    .and_then(|meta| meta.get("autonomyExplicit"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    ElevationGrant::RequestBody
+                } else {
+                    ElevationGrant::Absent
+                }
+            }
+            Some(other) => other,
+        }
+    } else {
+        parsed.unwrap_or(ElevationGrant::Owner)
+    }
+}
+
+fn parent_session_id_of(session: &SessionRecord) -> Option<&str> {
+    session
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            session
+                .forked_from
+                .as_ref()
+                .and_then(|v| v.get("sessionId").or_else(|| v.get("session_id")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+pub fn resolve_parent_cap_by_id(
+    db: &DeskDb,
+    settings: &Value,
+    parent_id: Option<&str>,
+) -> AutonomyLevel {
+    let mut visited = std::collections::HashSet::new();
+    let mut current_id = parent_id.map(ToString::to_string);
+    let mut cap = AutonomyLevel::Full;
+    for _ in 0..MAX_PARENT_SESSION_HOPS {
+        let Some(pid) = current_id else {
+            break;
+        };
+        if !visited.insert(pid.clone()) {
+            break;
+        }
+        let Ok(parent) = db.get_session(&pid) else {
+            break;
+        };
+        let parent_req =
+            crate::session_runner::resolve_raw_session_autonomy_on_db(db, settings, &parent);
+        let parent_default_model = read_provider_default_model(settings, &parent.provider);
+        let parent_input = AutonomyInput {
+            requested: AutonomyLevel::from_str_lossy(Some(&parent_req))
+                .unwrap_or(AutonomyLevel::WorkspaceAuto),
+            owner_cap: read_owner_cap_level(settings),
+            unattended_cap: read_unattended_cap_level(settings),
+            shape_cap: if crate::session_runner::tool_profile_for_session_role(&parent.role)
+                != crate::session_runner::ToolProfile::WriteWorker
+                || parent.plan_mode
+            {
+                AutonomyLevel::ReadOnly
+            } else {
+                AutonomyLevel::Full
+            },
+            parent_cap: AutonomyLevel::Full,
+            grant: session_stored_elevation_grant(&parent),
+            attended: !crate::session_runner::is_unattended_session(&parent),
+            is_blackbox: is_blackbox_session_fields(
+                &parent.role,
+                parent.start_meta.as_ref(),
+                settings,
+                &parent.provider,
+                parent.model.as_deref().or(parent_default_model.as_deref()),
+            ),
+        };
+        let (parent_eff, _) = effective_autonomy(&parent_input);
+        cap = cap.min(parent_eff);
+        current_id = parent_session_id_of(&parent).map(ToString::to_string);
+    }
+    cap
+}
+
+pub fn build_session_autonomy_input(
+    db: &DeskDb,
+    settings: &Value,
+    session: &SessionRecord,
+    requested_raw: &str,
+    effective_model: Option<&str>,
+    turn_grant: Option<ElevationGrant>,
+) -> AutonomyInput {
+    let stored_grant = session_stored_elevation_grant(session);
+    let grant = match turn_grant {
+        Some(tg) => narrow_elevation_grant(stored_grant, tg),
+        None => stored_grant,
+    };
+    let attended = !crate::session_runner::is_unattended_session(session);
+    let shape_cap = if crate::session_runner::tool_profile_for_session_role(&session.role)
+        != crate::session_runner::ToolProfile::WriteWorker
+        || session.plan_mode
+    {
+        AutonomyLevel::ReadOnly
+    } else {
+        AutonomyLevel::Full
+    };
+    let parent_cap = resolve_parent_cap_by_id(db, settings, parent_session_id_of(session));
+    let default_model = read_provider_default_model(settings, &session.provider);
+    let is_blackbox = is_blackbox_session_fields(
+        &session.role,
+        session.start_meta.as_ref(),
+        settings,
+        &session.provider,
+        effective_model
+            .or(session.model.as_deref())
+            .or(default_model.as_deref()),
+    );
+    AutonomyInput {
+        requested: AutonomyLevel::from_str_lossy(Some(requested_raw))
+            .unwrap_or(AutonomyLevel::WorkspaceAuto),
+        owner_cap: read_owner_cap_level(settings),
+        unattended_cap: read_unattended_cap_level(settings),
+        shape_cap,
+        parent_cap,
+        grant,
+        attended,
+        is_blackbox,
+    }
+}
+
+pub fn evaluate_session_autonomy_on_db(
+    db: &DeskDb,
+    settings: &Value,
+    session: &SessionRecord,
+    effective_model: Option<&str>,
+    turn_grant: Option<ElevationGrant>,
+) -> (AutonomyLevel, ApprovalAskPolicy) {
+    let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(db, settings, session);
+    let input =
+        build_session_autonomy_input(db, settings, session, &raw, effective_model, turn_grant);
+    effective_autonomy(&input)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ShadowContext {
@@ -495,8 +854,8 @@ pub fn evaluate_provider_site_shadow(params: ProviderShadowParams<'_>) -> Option
             },
             autonomy: AutonomyInput {
                 requested: params.requested_autonomy,
-                owner_cap: AutonomyLevel::Full,
-                unattended_cap: AutonomyLevel::Full,
+                owner_cap: read_owner_cap_level(&settings),
+                unattended_cap: read_unattended_cap_level(&settings),
                 shape_cap: params.shape_cap,
                 parent_cap: params.parent_cap,
                 grant: params.grant,
@@ -795,6 +1154,13 @@ pub fn enforce_stop_with_input(stop: StopInput) -> Result<(), PolicyDenyReason> 
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnforcedProviderPolicy {
+    pub resolved_model: ResolvedModel,
+    pub autonomy: AutonomyLevel,
+    pub ask: ApprovalAskPolicy,
+}
+
 pub struct ProviderPolicyParams<'a> {
     pub db: &'a DeskDb,
     pub data_dir: &'a Path,
@@ -806,48 +1172,70 @@ pub struct ProviderPolicyParams<'a> {
     pub requested_account: Option<&'a str>,
     pub account_ready: bool,
     pub backup_accounts: Vec<AccountCandidate>,
+    pub autonomy: AutonomyInput,
+}
+
+pub struct ProviderPolicyStopParams<'a> {
+    pub stop: StopInput,
+    pub data_dir: &'a Path,
+    pub requested_provider: &'a str,
+    pub requested_model: Option<&'a str>,
+    pub requested_account: Option<&'a str>,
+    pub account_ready: bool,
+    pub backup_accounts: Vec<AccountCandidate>,
+    pub autonomy: AutonomyInput,
 }
 
 pub fn enforce_provider_policy_with_stop(
-    stop: StopInput,
-    data_dir: &Path,
-    requested_provider: &str,
-    requested_model: Option<&str>,
-    requested_account: Option<&str>,
-    account_ready: bool,
-    backup_accounts: Vec<AccountCandidate>,
-) -> Result<ResolvedModel, PolicyDenyReason> {
-    let settings = read_settings_json(data_dir);
-    let disabled = read_disabled_providers(data_dir);
+    params: ProviderPolicyStopParams<'_>,
+) -> Result<EnforcedProviderPolicy, PolicyDenyReason> {
+    let settings = read_settings_json(params.data_dir);
+    let disabled = read_disabled_providers(params.data_dir);
     let model_input = build_model_resolution_input(
         &settings,
-        requested_provider,
-        requested_model,
-        requested_account,
-        account_ready,
-        backup_accounts,
+        params.requested_provider,
+        params.requested_model,
+        params.requested_account,
+        params.account_ready,
+        params.backup_accounts,
     );
+    let enforced_autonomy = AutonomyInput {
+        owner_cap: params
+            .autonomy
+            .owner_cap
+            .min(read_owner_cap_level(&settings)),
+        unattended_cap: params
+            .autonomy
+            .unattended_cap
+            .min(read_unattended_cap_level(&settings)),
+        is_blackbox: params.autonomy.is_blackbox
+            || is_blackbox_model(
+                &settings,
+                &model_input.provider,
+                model_input
+                    .requested_model
+                    .as_deref()
+                    .or(model_input.default_model.as_deref()),
+            ),
+        ..params.autonomy
+    };
     let input = PolicyInput {
-        stop,
+        stop: params.stop,
         disabled_providers: disabled,
         target: PolicyModelTarget::Provider(model_input),
         protected_paths: ProtectedPathInput::default(),
-        autonomy: AutonomyInput {
-            requested: AutonomyLevel::ReadOnly,
-            owner_cap: AutonomyLevel::Full,
-            unattended_cap: AutonomyLevel::Full,
-            shape_cap: AutonomyLevel::Full,
-            parent_cap: AutonomyLevel::Full,
-            grant: ElevationGrant::Owner,
-            attended: true,
-            is_blackbox: false,
-        },
+        autonomy: enforced_autonomy,
     };
     match effective_policy(&input) {
         PolicyDecision::Allow {
-            resolved_model: Some(resolved),
-            ..
-        } => Ok(resolved),
+            resolved_model: Some(resolved_model),
+            autonomy,
+            ask,
+        } => Ok(EnforcedProviderPolicy {
+            resolved_model,
+            autonomy,
+            ask,
+        }),
         PolicyDecision::Deny(reason) => Err(reason),
         PolicyDecision::Allow {
             resolved_model: None,
@@ -858,24 +1246,25 @@ pub fn enforce_provider_policy_with_stop(
 
 pub fn enforce_provider_policy(
     params: ProviderPolicyParams<'_>,
-) -> Result<ResolvedModel, PolicyDenyReason> {
+) -> Result<EnforcedProviderPolicy, PolicyDenyReason> {
     let _ = params
         .db
         .ensure_initial_provider_policy_seeded(params.data_dir);
-    enforce_provider_policy_with_stop(
-        StopInput {
+    enforce_provider_policy_with_stop(ProviderPolicyStopParams {
+        stop: StopInput {
             host_mode: params.host_mode,
             estop: read_estop_fail_closed(params.db),
             scope_paused: params.scope_paused,
             project_paused: params.project_paused,
         },
-        params.data_dir,
-        params.requested_provider,
-        params.requested_model,
-        params.requested_account,
-        params.account_ready,
-        params.backup_accounts,
-    )
+        data_dir: params.data_dir,
+        requested_provider: params.requested_provider,
+        requested_model: params.requested_model,
+        requested_account: params.requested_account,
+        account_ready: params.account_ready,
+        backup_accounts: params.backup_accounts,
+        autonomy: params.autonomy,
+    })
 }
 
 pub struct AfStartPolicyParams<'a> {

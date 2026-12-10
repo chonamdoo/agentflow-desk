@@ -502,8 +502,16 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let img_host_mode = ctx.host_state.current_mode();
     let img_data_dir = ctx.data_dir.to_path_buf();
     let img_is_codex = matches!(engine, ImageEngineKind::Codex);
+    let img_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
     let img_policy_check = run_db(ctx.db, move |db| {
         if img_is_codex {
+            let img_settings = af_desk_db::read_settings_json(&img_data_dir);
+            let img_autonomy = crate::policy_shadow::autonomy_input_for_kind(
+                crate::policy_shadow::ExecutionAutonomyKind::CodexTestImage,
+                &img_settings,
+                img_actor_grant,
+                false,
+            );
             Ok(crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
                     db,
@@ -516,9 +524,10 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
                     requested_account: None,
                     account_ready: true,
                     backup_accounts: Vec::new(),
+                    autonomy: img_autonomy,
                 },
             )
-            .map(|resolved| crate::policy_shadow::resolved_model_for_cli(&resolved)))
+            .map(|enforced| crate::policy_shadow::resolved_model_for_cli(&enforced.resolved_model)))
         } else {
             Ok(
                 crate::policy_shadow::enforce_stop_policy(db, img_host_mode, false, false)

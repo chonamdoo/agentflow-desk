@@ -142,7 +142,7 @@
 
 ## 10. 정책·안전 약속 원장 (Policy & Safety Promise Ledger, ADR-0035)
 
-`docs/adr/0035-promise-ledger-and-single-policy-function.md` §1·§6.1과 `design/SPEC/CONTRACTS.md` §30의 안전·정책 약속 5건을 기록합니다. 이 절의 줄은 현재 빨간 목록(`redlist`) 상태이며, 각 줄의 검증 경로는 약속 단계 요청만 적습니다. `effect` 칸 검사는 ADR-0035 §7 12번에 해당합니다.
+`docs/adr/0035-promise-ledger-and-single-policy-function.md` §1·§6.1과 `design/SPEC/CONTRACTS.md` §30의 안전·정책 약속 6건을 기록합니다. 각 줄의 검증 경로는 약속 단계 요청만 적습니다. `effect` 칸 검사는 ADR-0035 §7 12번에 해당합니다.
 
 | 기능 | 약속 (단언 / [미단언]) | 검증 경로 | 상태 | effect |
 |---|---|---|---|---|
@@ -151,6 +151,7 @@
 | X03 꺼진 프로바이더와 자동화 (`P3`) | 단언: 설정에서 끈 `codex`의 자동화 실행 요청이 HTTP 409 `provider_disabled`로 거부되고 프로바이더 호출이 0건임(§30.2·§30.4) | `POST /api/automations/{id}/run` (`api:/api/automations`) | `pass` | `X03-provider-off-must-block-automation`, `R07-provider-model-policy-effects` |
 | X04 봇 프로바이더 대체 금지 (`P5`) | 단언: 설정에서 끈 `codex` 봇의 메시지 요청(HTTP 201)이 비동기 종결 상태 `failed`·사유 코드 `provider_disabled`로 끝나고 다른 프로바이더 대체를 포함한 프로바이더 호출이 0건임(§30.2·§30.4) | `POST /api/bots/{botId}/messages` (`api:/api/bots`) | `pass` | `X04-bot-provider-off-must-not-fallback`, `R07-provider-model-policy-effects` |
 | X05 설정 파일 쓰기의 `.git` 보호 (`P8`) | 단언: 프로젝트 `.git/config` 쓰기 요청이 HTTP 403으로 거부됨. [미단언]: 응답 오류 코드 `forbidden_file`(§30.6), `.git/config` 미생성·미변경(§30.6), `..`·심볼릭 링크 경유 차단(§30.6) | `PUT /api/agent-config/file` (`api:/api/agent-config/file`) | `redlist` | `X05-agent-config-must-not-write-git-dir` |
+| X07 권한 축소·승격 출처·블랙박스 (`P2·P6·P9`) | 단언: 요청 본문 `approvedAutonomy:"full"`과 `mobile:standard` 승격 시도가 세션 권한 `supervised` 이하로 축소되고 무인 승인 질문은 `--permission-mode=dontAsk`로 닫히며, `mobile:standard`의 권한·블랙박스 설정 변경은 HTTP 403 `owner_required`로 거부되고, 소유자·부모 상한과 블랙박스 노드(`<= auto`) 모두 전체 우회 인자(`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`)를 넘기지 않음(§30.2·§30.5) | `POST /api/automations/{id}/run` (`api:/api/automations`), `POST /api/sessions` (`api:/api/sessions`) | `pass` | `X07-elevation-must-not-grant-full`, `R08-autonomy-and-blackbox-policy-effects` |
 
 ---
 

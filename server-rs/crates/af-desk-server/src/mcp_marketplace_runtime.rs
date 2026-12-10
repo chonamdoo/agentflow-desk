@@ -2923,6 +2923,13 @@ pub fn build_external_mcp_servers_from_installs_with_class_b_off(
         if !install_matches_target_allowlist(install, provider, bot_id) {
             continue;
         }
+        let risk_tier = install
+            .get("riskTier")
+            .and_then(Value::as_str)
+            .unwrap_or("mutating_requires_approval");
+        if !permission.allows_external_mcp_server(isolation, risk_tier) {
+            continue;
+        }
         if let Some(srv) =
             build_external_server_from_install(install, vault, &mut seen_names, class_b_off)
         {

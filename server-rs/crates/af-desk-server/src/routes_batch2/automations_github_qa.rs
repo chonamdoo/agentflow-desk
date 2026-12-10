@@ -1660,6 +1660,7 @@ async fn handle_automations(
                             conflict.as_ref(),
                             force,
                             context.as_ref(),
+                            ctx.actor,
                         )
                         .await
                         {

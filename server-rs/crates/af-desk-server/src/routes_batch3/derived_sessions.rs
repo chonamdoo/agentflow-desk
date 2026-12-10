@@ -36,7 +36,7 @@ use crate::routes_batch3::studios_workbench_factory::{
 };
 use crate::routes_batch3::{Batch3Context, validate_and_normalize_session_create_effort};
 use crate::routes_wave0::json_response_opts;
-use crate::session_runner::{SpawnTurnParams, is_everyday_session_record, spawn_session_turn};
+use crate::session_runner::{SpawnTurnParams, is_everyday_session_record};
 use crate::workspace_isolation::sibling_workspace_root;
 
 const CHECKPOINT_ROOT: &str = "refs/codeden/checkpoints";
@@ -1132,28 +1132,66 @@ async fn run_handoff_or_review(
     let brief_clone = brief.clone();
     let host_mode_derived = ctx.host_state.current_mode();
     let data_dir_derived = ctx.data_dir.to_path_buf();
+    let derived_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+    let source_id_for_cap = source.id.clone();
     let (created, turn_info) = run_db(ctx.db, move |db| {
+        let mut create_input = create_input;
         let req_provider = create_input
             .get("provider")
             .and_then(Value::as_str)
-            .unwrap_or("");
-        let req_model = create_input.get("model").and_then(Value::as_str);
-        let req_account = create_input.get("accountId").and_then(Value::as_str);
-        if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
+            .unwrap_or("")
+            .to_string();
+        let req_model = create_input
+            .get("model")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let req_account = create_input
+            .get("accountId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let settings = af_desk_db::read_settings_json(&data_dir_derived);
+        let mut derived_autonomy = crate::policy_shadow::autonomy_input_for_kind(
+            crate::policy_shadow::ExecutionAutonomyKind::SessionTurn,
+            &settings,
+            derived_actor_grant,
+            crate::policy_shadow::is_blackbox_model(&settings, &req_provider, req_model.as_deref()),
+        );
+        derived_autonomy.requested = af_protocol::policy::AutonomyLevel::from_str_lossy(
+            create_input.get("autonomy").and_then(Value::as_str),
+        )
+        .unwrap_or(af_protocol::policy::AutonomyLevel::WorkspaceAuto);
+        derived_autonomy.parent_cap =
+            crate::policy_shadow::resolve_parent_cap_by_id(db, &settings, Some(&source_id_for_cap));
+        let policy_enforced = crate::policy_shadow::enforce_provider_policy(
             crate::policy_shadow::ProviderPolicyParams {
                 db,
                 data_dir: &data_dir_derived,
                 host_mode: host_mode_derived,
                 scope_paused: false,
                 project_paused: false,
-                requested_provider: req_provider,
-                requested_model: req_model,
-                requested_account: req_account,
+                requested_provider: &req_provider,
+                requested_model: req_model.as_deref(),
+                requested_account: req_account.as_deref(),
                 account_ready: true,
                 backup_accounts: Vec::new(),
+                autonomy: derived_autonomy,
             },
-        ) {
-            return Err(crate::policy_shadow::stop_deny_db_error(reason));
+        )
+        .map_err(crate::policy_shadow::stop_deny_db_error)?;
+        if let Some(obj) = create_input.as_object_mut() {
+            obj.insert(
+                "autonomy".to_string(),
+                Value::String(policy_enforced.autonomy.as_str().to_string()),
+            );
+            if let Some(meta) = obj.get_mut("startMeta").and_then(Value::as_object_mut) {
+                meta.insert(
+                    "elevationGrant".to_string(),
+                    Value::String(
+                        crate::policy_shadow::elevation_grant_as_str(derived_actor_grant)
+                            .to_string(),
+                    ),
+                );
+            }
         }
         let (created, _) = db.create_session(&create_input)?;
         let turn_info = db.append_session_turn_message(
@@ -1183,19 +1221,22 @@ async fn run_handoff_or_review(
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        spawn_session_turn(SpawnTurnParams {
-            db: Arc::clone(ctx.db),
-            state: Arc::clone(ctx.state),
-            realtime: Arc::clone(ctx.realtime),
-            data_dir: ctx.data_dir.to_path_buf(),
-            session: created.clone(),
-            thread_id: thread_id.to_string(),
-            turn_id: turn_id.to_string(),
-            prompt: brief,
-            attachments: Vec::new(),
-            is_queued_recovery: false,
-            turn_wake: None,
-        });
+        crate::session_runner::spawn_session_turn_with_grant(
+            SpawnTurnParams {
+                db: Arc::clone(ctx.db),
+                state: Arc::clone(ctx.state),
+                realtime: Arc::clone(ctx.realtime),
+                data_dir: ctx.data_dir.to_path_buf(),
+                session: created.clone(),
+                thread_id: thread_id.to_string(),
+                turn_id: turn_id.to_string(),
+                prompt: brief,
+                attachments: Vec::new(),
+                is_queued_recovery: false,
+                turn_wake: None,
+            },
+            derived_actor_grant,
+        );
     }
 
     Ok(json_response_opts(

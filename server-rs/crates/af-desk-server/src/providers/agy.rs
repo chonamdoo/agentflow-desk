@@ -38,11 +38,11 @@ use crate::providers::drivers::{
 };
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, DiscoveryContext,
-    InstallHint, InstructionChannel, InstructionPolicy, IsolationScope, LoginVerification,
-    ModelDiscoverer, ModelPolicy, ModelRefreshPolicy, PermissionMapping, ProcessSpec,
-    ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy,
-    ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout, SupportedProvider, TurnLauncher,
-    TurnRequest, TurnSpec, TurnTransport, UsageMode,
+    ExternalMcpAttachment, InstallHint, InstructionChannel, InstructionPolicy, IsolationScope,
+    LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy, PermissionMapping,
+    ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
+    QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout,
+    SupportedProvider, TurnLauncher, TurnRequest, TurnSpec, TurnTransport, UsageMode,
 };
 use crate::publish_credential::{
     is_publish_credential_isolation_active_in_env, is_stripped_publish_credential_env_key,
@@ -239,7 +239,26 @@ impl TurnLauncher for AgyAdapter {
             ) && request
                 .permission
                 .allows_external_mcp_installs(request.isolation))
-            .then(|| request.external_mcp.clone().map(Box::new))
+            .then(|| {
+                request.external_mcp.as_ref().and_then(|ext| {
+                    let servers: Vec<_> = ext
+                        .servers
+                        .iter()
+                        .filter(|srv| {
+                            request
+                                .permission
+                                .allows_external_mcp_server(request.isolation, &srv.risk_tier)
+                        })
+                        .cloned()
+                        .collect();
+                    (!servers.is_empty()).then(|| {
+                        Box::new(ExternalMcpAttachment {
+                            servers,
+                            mcp_config_path: ext.mcp_config_path.clone(),
+                        })
+                    })
+                })
+            })
             .flatten(),
             attachments: request.attachments.to_vec(),
             extra_readable_dirs: request.extra_readable_dirs.to_vec(),

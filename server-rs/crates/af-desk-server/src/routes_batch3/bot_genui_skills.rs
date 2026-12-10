@@ -468,6 +468,13 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
         }
         let shadow_host_mode = self.state.current_host_mode();
         let bot_paused = crate::policy_shadow::is_bot_scope_paused(&self.db, &self.bot_id);
+        let one_shot_settings = af_desk_db::read_settings_json(&self.data_dir);
+        let one_shot_autonomy = crate::policy_shadow::autonomy_input_for_kind(
+            crate::policy_shadow::ExecutionAutonomyKind::BotOneShot,
+            &one_shot_settings,
+            af_protocol::policy::ElevationGrant::Absent,
+            false,
+        );
         let policy_resolved = crate::policy_shadow::enforce_provider_policy(
             crate::policy_shadow::ProviderPolicyParams {
                 db: &self.db,
@@ -480,10 +487,12 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
                 requested_account: self.account_id.as_deref(),
                 account_ready: true,
                 backup_accounts: Vec::new(),
+                autonomy: one_shot_autonomy,
             },
         )
         .map_err(|reason| reason.as_str())?;
-        let resolved_model = crate::policy_shadow::resolved_model_for_cli(&policy_resolved);
+        let resolved_model =
+            crate::policy_shadow::resolved_model_for_cli(&policy_resolved.resolved_model);
 
         let cwd = ensure_bot_workspace_dir(&self.data_dir, &self.bot_id)
             .map_err(|_| "model_unreachable")?;

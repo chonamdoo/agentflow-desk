@@ -1785,13 +1785,49 @@ async fn run_room_cli_pass(
     params: &RoomCliRunParams<'_>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> TurnExecutionResult {
-    let turn =
+    let mut turn =
         crate::providers::resolve_bot_turn_permission(crate::providers::BotTurnPermissionInput {
             profile: params.tool_profile,
             write_mode: params.write_mode,
             context: params.turn_context,
             cwd_kind: params.cwd_kind,
         });
+    let room_settings = af_desk_db::read_settings_json(&params.runtime.data_dir);
+    let room_requested = match turn.permission.policy() {
+        crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
+        | crate::session_runner::TurnPermissionPolicy::WorkspaceAutoEdit => {
+            af_protocol::policy::AutonomyLevel::WorkspaceAuto
+        }
+        crate::session_runner::TurnPermissionPolicy::FullBypass => {
+            af_protocol::policy::AutonomyLevel::Full
+        }
+        crate::session_runner::TurnPermissionPolicy::Supervised => {
+            af_protocol::policy::AutonomyLevel::Supervised
+        }
+        crate::session_runner::TurnPermissionPolicy::ReadOnly
+        | crate::session_runner::TurnPermissionPolicy::UnattendedReject => {
+            af_protocol::policy::AutonomyLevel::ReadOnly
+        }
+    };
+    let room_autonomy_input = af_protocol::policy::AutonomyInput {
+        requested: room_requested,
+        owner_cap: crate::policy_shadow::read_owner_cap_level(&room_settings),
+        unattended_cap: crate::policy_shadow::read_unattended_cap_level(&room_settings),
+        shape_cap: room_requested,
+        parent_cap: af_protocol::policy::AutonomyLevel::Full,
+        grant: af_protocol::policy::ElevationGrant::Owner,
+        attended: true,
+        is_blackbox: crate::policy_shadow::is_blackbox_model(
+            &room_settings,
+            params.provider.id(),
+            params.model,
+        ),
+    };
+    let (enforced_room_autonomy, enforced_room_ask) =
+        af_protocol::policy::effective_autonomy(&room_autonomy_input);
+    turn.permission = turn
+        .permission
+        .clamp_bot_turn_with_policy(enforced_room_autonomy, enforced_room_ask);
     let effective_permission = turn.permission;
     if let Err(err) = crate::providers::ensure_provider_supports_bot_turn(params.provider, &turn) {
         return TurnExecutionResult::Failed(BotTurnFailure {
@@ -1925,29 +1961,6 @@ async fn run_room_cli_pass(
     let shadow_write_target = effective_permission
         .is_workspace_writable()
         .then(|| params.cli.cwd.clone());
-    let (shadow_autonomy, shadow_ask) = match effective_permission.policy() {
-        crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
-        | crate::session_runner::TurnPermissionPolicy::WorkspaceAutoEdit => (
-            af_protocol::policy::AutonomyLevel::WorkspaceAuto,
-            af_protocol::policy::ApprovalAskPolicy::Owner,
-        ),
-        crate::session_runner::TurnPermissionPolicy::FullBypass => (
-            af_protocol::policy::AutonomyLevel::Full,
-            af_protocol::policy::ApprovalAskPolicy::Owner,
-        ),
-        crate::session_runner::TurnPermissionPolicy::Supervised => (
-            af_protocol::policy::AutonomyLevel::Supervised,
-            af_protocol::policy::ApprovalAskPolicy::Owner,
-        ),
-        crate::session_runner::TurnPermissionPolicy::UnattendedReject => (
-            af_protocol::policy::AutonomyLevel::ReadOnly,
-            af_protocol::policy::ApprovalAskPolicy::Reject,
-        ),
-        crate::session_runner::TurnPermissionPolicy::ReadOnly => (
-            af_protocol::policy::AutonomyLevel::ReadOnly,
-            af_protocol::policy::ApprovalAskPolicy::Owner,
-        ),
-    };
     crate::policy_shadow::spawn_shadow_task("room_turn", move || {
         let (pref_harness, pref_model, pref_account, bot_paused) =
             crate::policy_shadow::bot_requested_harness_and_model(&shadow_db, &shadow_bot_id);
@@ -1976,20 +1989,20 @@ async fn run_room_cli_pass(
                 account_ready: true,
                 backup_accounts: Vec::new(),
                 write_target: shadow_write_target.as_deref(),
-                requested_autonomy: shadow_autonomy,
-                shape_cap: shadow_autonomy,
-                parent_cap: af_protocol::policy::AutonomyLevel::Full,
-                grant: af_protocol::policy::ElevationGrant::Owner,
-                attended: true,
-                is_blackbox: false,
+                requested_autonomy: room_autonomy_input.requested,
+                shape_cap: room_autonomy_input.shape_cap,
+                parent_cap: room_autonomy_input.parent_cap,
+                grant: room_autonomy_input.grant,
+                attended: room_autonomy_input.attended,
+                is_blackbox: room_autonomy_input.is_blackbox,
                 actual: crate::policy_shadow::ActualExecution {
                     will_start: true,
                     deny_reason: None,
                     provider: Some(shadow_actual_provider.clone()),
                     model: shadow_actual_model.clone(),
                     account: None,
-                    autonomy: Some(shadow_autonomy),
-                    ask: Some(shadow_ask),
+                    autonomy: Some(enforced_room_autonomy),
+                    ask: Some(enforced_room_ask),
                 },
             },
         );
@@ -2112,6 +2125,7 @@ async fn run_room_cli_pass(
                     requested_account: stop_account.as_deref(),
                     account_ready: true,
                     backup_accounts: Vec::new(),
+                    autonomy: room_autonomy_input,
                 },
             )
             .map(|_| ()))
@@ -3102,6 +3116,17 @@ async fn run_room_deep_drill_entry_pass1(
     let dd_resolved = run_db(&runtime.db, move |db| {
         let ctx = resolve_room_bot_execution_context(db, &bot_id_for_db)?;
         let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bot_id_for_db);
+        let dd_settings = af_desk_db::read_settings_json(&dd_data_dir);
+        let dd_autonomy = crate::policy_shadow::autonomy_input_for_kind(
+            crate::policy_shadow::ExecutionAutonomyKind::RoomTurn,
+            &dd_settings,
+            af_protocol::policy::ElevationGrant::Owner,
+            crate::policy_shadow::is_blackbox_model(
+                &dd_settings,
+                &ctx.provider,
+                ctx.model.as_deref(),
+            ),
+        );
         let policy_result = crate::policy_shadow::enforce_provider_policy(
             crate::policy_shadow::ProviderPolicyParams {
                 db,
@@ -3114,6 +3139,7 @@ async fn run_room_deep_drill_entry_pass1(
                 requested_account: ctx.account_id.as_deref(),
                 account_ready: true,
                 backup_accounts: Vec::new(),
+                autonomy: dd_autonomy,
             },
         );
         Ok((ctx, policy_result))
@@ -3136,7 +3162,7 @@ async fn run_room_deep_drill_entry_pass1(
         };
     };
     let model = match policy_result {
-        Ok(resolved) => crate::policy_shadow::resolved_model_for_cli(&resolved),
+        Ok(enforced) => crate::policy_shadow::resolved_model_for_cli(&enforced.resolved_model),
         Err(reason) => {
             return DeepDrillEntryOutcome::Stopped(StopTrigger::Policy(reason));
         }

@@ -2658,6 +2658,17 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                 .as_str()
                 .unwrap_or(&rid_req)
                 .to_string();
+            let settings_dispatch = af_desk_db::read_settings_json(&data_dir_dispatch);
+            let routine_autonomy = crate::policy_shadow::autonomy_input_for_kind(
+                crate::policy_shadow::ExecutionAutonomyKind::Routine,
+                &settings_dispatch,
+                af_protocol::policy::ElevationGrant::Absent,
+                crate::policy_shadow::is_blackbox_model(
+                    &settings_dispatch,
+                    &req_provider,
+                    pref_model.as_deref(),
+                ),
+            );
             if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
                     db,
@@ -2670,6 +2681,7 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                     requested_account: pref_account.as_deref(),
                     account_ready: true,
                     backup_accounts: Vec::new(),
+                    autonomy: routine_autonomy,
                 },
             ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));

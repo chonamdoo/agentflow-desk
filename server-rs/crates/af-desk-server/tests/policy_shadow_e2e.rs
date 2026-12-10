@@ -233,6 +233,25 @@ impl ShadowFx {
             srv.shutdown().await;
         }
     }
+
+    async fn assert_no_shadow_events_after(&self, label: &str, after_seq: i64, window: Duration) {
+        let deadline = Instant::now() + window;
+        loop {
+            let events: Vec<_> = self
+                .shadow_events()
+                .into_iter()
+                .filter(|ev| ev.seq > after_seq)
+                .collect();
+            assert!(
+                events.is_empty(),
+                "{label}: expected 0 shadow mismatches after seq {after_seq}, got: {events:?}"
+            );
+            if Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
 }
 
 impl Drop for ShadowFx {
@@ -522,16 +541,20 @@ async fn policy_shadow_records_exact_mismatch_payloads_and_stays_silent_on_norma
     assert_eq!(st, StatusCode::OK, "{full_run}");
     let full_auto_sid = full_run["sessionId"].as_str().expect("full auto sessionId");
     fx.wait_session_done(full_auto_sid).await;
-    let elev_ev = fx
-        .wait_for_shadow_event("automation_run autonomy_mismatch", |ev| {
-            ev.payload["site"].as_str() == Some("automation_run")
-                && ev.payload["referenceId"].as_str() == Some(full_auto_id)
-        })
+    let (st, full_auto_session) = fx
+        .req(Method::GET, &format!("/api/sessions/{full_auto_sid}"), None)
         .await;
-    assert_eq!(elev_ev.payload["policyDecision"], "allow");
-    assert_eq!(elev_ev.payload["policyAutonomy"], "supervised");
-    assert_eq!(elev_ev.payload["actualAutonomy"], "full");
-    assert_eq!(elev_ev.payload["mismatches"], json!(["autonomy_mismatch"]));
+    assert_eq!(st, StatusCode::OK, "{full_auto_session}");
+    assert_eq!(
+        full_auto_session["session"]["autonomy"], "supervised",
+        "{full_auto_session}"
+    );
+    fx.assert_no_shadow_events_after(
+        "automation_run autonomy enforced with zero autonomy mismatches",
+        git_ev.seq,
+        QUIET_WINDOW,
+    )
+    .await;
 
     fx.shutdown().await;
 }

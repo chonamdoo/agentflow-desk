@@ -1061,6 +1061,103 @@ impl ResolvedPermission {
         Self::from_parts(tool_profile, requested_policy, unattended_non_full)
     }
 
+    /// Resolves permission for a session directly from `effective_policy` autonomy and ask outputs.
+    pub fn from_session_policy(
+        session: &SessionRecord,
+        autonomy: af_protocol::policy::AutonomyLevel,
+        ask: af_protocol::policy::ApprovalAskPolicy,
+    ) -> Self {
+        use af_protocol::policy::{ApprovalAskPolicy, AutonomyLevel};
+        let base_profile = crate::session_runner::tool_profile_for_session_role(&session.role);
+        let rejects_asks = ask == ApprovalAskPolicy::Reject;
+        match base_profile {
+            ToolProfile::ReadOnlyExplorer => Self::from_parts(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+                rejects_asks,
+            ),
+            ToolProfile::NoTools => Self::from_parts(
+                ToolProfile::NoTools,
+                TurnPermissionPolicy::UnattendedReject,
+                true,
+            ),
+            ToolProfile::WriteWorker => {
+                if session.plan_mode {
+                    return Self::from_parts(
+                        ToolProfile::ReadOnlyExplorer,
+                        TurnPermissionPolicy::ReadOnly,
+                        rejects_asks,
+                    );
+                }
+                if rejects_asks && autonomy != AutonomyLevel::Full {
+                    return match autonomy {
+                        AutonomyLevel::WorkspaceAuto => Self::from_parts(
+                            ToolProfile::WriteWorker,
+                            TurnPermissionPolicy::WorkspaceAutoEdit,
+                            true,
+                        ),
+                        AutonomyLevel::ReadOnly | AutonomyLevel::Supervised => Self::from_parts(
+                            ToolProfile::NoTools,
+                            TurnPermissionPolicy::UnattendedReject,
+                            true,
+                        ),
+                        AutonomyLevel::Full => Self::from_parts(
+                            ToolProfile::WriteWorker,
+                            TurnPermissionPolicy::FullBypass,
+                            true,
+                        ),
+                    };
+                }
+                match autonomy {
+                    AutonomyLevel::ReadOnly => Self::from_parts(
+                        ToolProfile::ReadOnlyExplorer,
+                        TurnPermissionPolicy::ReadOnly,
+                        rejects_asks,
+                    ),
+                    AutonomyLevel::Supervised => Self::from_parts(
+                        ToolProfile::WriteWorker,
+                        TurnPermissionPolicy::Supervised,
+                        rejects_asks,
+                    ),
+                    AutonomyLevel::WorkspaceAuto => Self::from_parts(
+                        ToolProfile::WriteWorker,
+                        TurnPermissionPolicy::WorkspaceAutoEdit,
+                        rejects_asks,
+                    ),
+                    AutonomyLevel::Full => Self::from_parts(
+                        ToolProfile::WriteWorker,
+                        TurnPermissionPolicy::FullBypass,
+                        rejects_asks,
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Narrows a bot turn permission according to `effective_policy` autonomy and ask outputs.
+    pub fn clamp_bot_turn_with_policy(
+        self,
+        autonomy: af_protocol::policy::AutonomyLevel,
+        ask: af_protocol::policy::ApprovalAskPolicy,
+    ) -> Self {
+        use af_protocol::policy::{ApprovalAskPolicy, AutonomyLevel};
+        let rejects_asks = self.unattended_non_full || ask == ApprovalAskPolicy::Reject;
+        if self.policy == TurnPermissionPolicy::BotWorkspaceWrite
+            && (rejects_asks || autonomy < AutonomyLevel::WorkspaceAuto)
+        {
+            Self {
+                policy: TurnPermissionPolicy::ReadOnly,
+                profile: ToolProfile::ReadOnlyExplorer,
+                unattended_non_full: rejects_asks,
+            }
+        } else {
+            Self {
+                unattended_non_full: rejects_asks,
+                ..self
+            }
+        }
+    }
+
     /// Resolves read-only permission for bot and room passes, clamping `WriteWorker` to `NoTools`.
     pub fn for_bot(profile: ToolProfile) -> Self {
         let clamped_profile = match profile {
@@ -1203,6 +1300,23 @@ impl ResolvedPermission {
                     && !self.unattended_non_full
             }
         }
+    }
+
+    /// Returns `true` when an external MCP server with `risk_tier` may attach under this policy-enforced permission.
+    pub fn allows_external_mcp_server(self, isolation: IsolationScope, risk_tier: &str) -> bool {
+        if !self.allows_external_mcp_installs(isolation) {
+            return false;
+        }
+        if isolation == IsolationScope::Session
+            && matches!(
+                self.policy,
+                TurnPermissionPolicy::WorkspaceAutoEdit | TurnPermissionPolicy::FullBypass
+            )
+            && !risk_tier.trim().eq_ignore_ascii_case("read_only")
+        {
+            return false;
+        }
+        true
     }
 }
 

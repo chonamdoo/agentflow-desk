@@ -317,6 +317,19 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
                 message: "Policy evaluation requires data directory.".to_string(),
             })?;
         let session = db.get_session(&gate_sid)?;
+        let wake_settings = af_desk_db::read_settings_json(&data_dir);
+        let wake_autonomy = crate::policy_shadow::autonomy_input_for_kind(
+            crate::policy_shadow::ExecutionAutonomyKind::RoleWake,
+            &wake_settings,
+            af_protocol::policy::ElevationGrant::Absent,
+            crate::policy_shadow::is_blackbox_session_fields(
+                &session.role,
+                session.start_meta.as_ref(),
+                &wake_settings,
+                &session.provider,
+                session.model.as_deref(),
+            ),
+        );
         crate::policy_shadow::enforce_provider_policy(crate::policy_shadow::ProviderPolicyParams {
             db,
             data_dir: &data_dir,
@@ -328,6 +341,7 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
             requested_account: session.account_id.as_deref(),
             account_ready: true,
             backup_accounts: Vec::new(),
+            autonomy: wake_autonomy,
         })
         .map_err(crate::policy_shadow::stop_deny_db_error)?;
         Ok(())

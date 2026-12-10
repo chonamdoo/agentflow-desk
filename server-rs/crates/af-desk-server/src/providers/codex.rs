@@ -21,11 +21,12 @@ use crate::providers::drivers::{
 };
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec,
-    ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy,
-    IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy,
-    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
-    QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout, StreamDialect,
-    SupportedProvider, TurnLauncher, TurnRequest, TurnSpec, TurnTransport, UsageMode,
+    ConfigRootSpec, DiscoveryContext, ExternalMcpAttachment, InstallHint, InstructionChannel,
+    InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy,
+    ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
+    ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
+    StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher, TurnRequest, TurnSpec,
+    TurnTransport, UsageMode,
 };
 use crate::readonly_brief_mcp::READONLY_BRIEF_TOKEN_ENV_VAR;
 use crate::session_runner::{
@@ -622,7 +623,23 @@ impl TurnLauncher for CodexAdapter {
                     .allows_external_mcp_installs(IsolationScope::Session)
                     && let Some(ext) = &request.external_mcp
                 {
-                    append_codex_external_mcp_servers(&mut args, &mut env, ext);
+                    let filtered = ExternalMcpAttachment {
+                        servers: ext
+                            .servers
+                            .iter()
+                            .filter(|srv| {
+                                request.permission.allows_external_mcp_server(
+                                    IsolationScope::Session,
+                                    &srv.risk_tier,
+                                )
+                            })
+                            .cloned()
+                            .collect(),
+                        mcp_config_path: ext.mcp_config_path.clone(),
+                    };
+                    if !filtered.servers.is_empty() {
+                        append_codex_external_mcp_servers(&mut args, &mut env, &filtered);
+                    }
                 }
             }
             IsolationScope::Bot => {

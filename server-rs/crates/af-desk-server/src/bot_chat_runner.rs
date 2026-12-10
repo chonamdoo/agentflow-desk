@@ -2563,6 +2563,17 @@ impl BotCliTurn {
                         (provider, model, account_id, effort_override)
                     }
                 };
+                let policy_settings = af_desk_db::read_settings_json(&policy_data_dir);
+                let bot_autonomy = crate::policy_shadow::autonomy_input_for_kind(
+                    crate::policy_shadow::ExecutionAutonomyKind::BotTurn,
+                    &policy_settings,
+                    af_protocol::policy::ElevationGrant::Owner,
+                    crate::policy_shadow::is_blackbox_model(
+                        &policy_settings,
+                        &provider,
+                        raw_model.as_deref(),
+                    ),
+                );
                 let resolved = crate::policy_shadow::enforce_provider_policy(
                     crate::policy_shadow::ProviderPolicyParams {
                         db,
@@ -2575,10 +2586,11 @@ impl BotCliTurn {
                         requested_account: account_id.as_deref(),
                         account_ready: true,
                         backup_accounts: Vec::new(),
+                        autonomy: bot_autonomy,
                     },
                 )
                 .map_err(crate::policy_shadow::stop_deny_db_error)?;
-                let model = crate::policy_shadow::resolved_model_for_cli(&resolved);
+                let model = crate::policy_shadow::resolved_model_for_cli(&resolved.resolved_model);
                 let mut skill_events = Vec::new();
                 collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
                 let base_instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
@@ -2599,7 +2611,7 @@ impl BotCliTurn {
                     None => base_instructions,
                 };
                 Ok((
-                    resolved.provider,
+                    resolved.resolved_model.provider,
                     model,
                     account_id,
                     effort,
@@ -2895,7 +2907,7 @@ impl BotCliTurn {
                 }
             }
         }
-        let turn = crate::providers::resolve_bot_turn_permission(
+        let mut turn = crate::providers::resolve_bot_turn_permission(
             crate::providers::BotTurnPermissionInput {
                 profile: tool_profile,
                 write_mode: self.write_mode,
@@ -2903,6 +2915,63 @@ impl BotCliTurn {
                 cwd_kind: self.cwd_kind,
             },
         );
+        let bot_settings = af_desk_db::read_settings_json(&cancel_ctx.runtime.data_dir);
+        let bot_attended = !matches!(
+            pass.pass_context,
+            crate::providers::BotTurnContext::Routine
+                | crate::providers::BotTurnContext::DeepDrillPass1
+                | crate::providers::BotTurnContext::DeepDrillPass2
+                | crate::providers::BotTurnContext::Subagent
+        );
+        let bot_requested = match turn.permission.policy() {
+            TurnPermissionPolicy::BotWorkspaceWrite | TurnPermissionPolicy::WorkspaceAutoEdit => {
+                af_protocol::policy::AutonomyLevel::WorkspaceAuto
+            }
+            TurnPermissionPolicy::FullBypass => af_protocol::policy::AutonomyLevel::Full,
+            TurnPermissionPolicy::Supervised => af_protocol::policy::AutonomyLevel::Supervised,
+            TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::UnattendedReject => {
+                af_protocol::policy::AutonomyLevel::ReadOnly
+            }
+        };
+        let bot_parent_cap = match pass.pass_context {
+            crate::providers::BotTurnContext::Session {
+                session_permission, ..
+            } => match session_permission.policy() {
+                TurnPermissionPolicy::FullBypass => af_protocol::policy::AutonomyLevel::Full,
+                TurnPermissionPolicy::WorkspaceAutoEdit
+                | TurnPermissionPolicy::BotWorkspaceWrite => {
+                    af_protocol::policy::AutonomyLevel::WorkspaceAuto
+                }
+                TurnPermissionPolicy::Supervised => af_protocol::policy::AutonomyLevel::Supervised,
+                TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::UnattendedReject => {
+                    af_protocol::policy::AutonomyLevel::ReadOnly
+                }
+            },
+            _ => af_protocol::policy::AutonomyLevel::Full,
+        };
+        let bot_autonomy_input = af_protocol::policy::AutonomyInput {
+            requested: bot_requested,
+            owner_cap: crate::policy_shadow::read_owner_cap_level(&bot_settings),
+            unattended_cap: crate::policy_shadow::read_unattended_cap_level(&bot_settings),
+            shape_cap: bot_requested,
+            parent_cap: bot_parent_cap,
+            grant: if bot_attended {
+                af_protocol::policy::ElevationGrant::Owner
+            } else {
+                af_protocol::policy::ElevationGrant::Absent
+            },
+            attended: bot_attended,
+            is_blackbox: crate::policy_shadow::is_blackbox_model(
+                &bot_settings,
+                &self.provider,
+                effective_model,
+            ),
+        };
+        let (enforced_bot_autonomy, enforced_bot_ask) =
+            af_protocol::policy::effective_autonomy(&bot_autonomy_input);
+        turn.permission = turn
+            .permission
+            .clamp_bot_turn_with_policy(enforced_bot_autonomy, enforced_bot_ask);
         let effective_permission = turn.permission;
         if let Ok(provider) = SupportedProvider::from_id(&self.provider)
             && let Err(err) = crate::providers::ensure_provider_supports_bot_turn(provider, &turn)
@@ -3174,37 +3243,9 @@ impl BotCliTurn {
             let shadow_actual_provider = self.provider.clone();
             let shadow_actual_model = effective_model.map(ToString::to_string);
             let shadow_actual_account = self.account_id.clone();
-            let shadow_attended = !matches!(pass.pass_context, BotTurnContext::Routine);
             let shadow_write_target = effective_permission
                 .is_workspace_writable()
                 .then(|| self.cli.cwd.clone());
-            let (shadow_autonomy, shadow_ask) = match effective_permission.policy() {
-                TurnPermissionPolicy::BotWorkspaceWrite
-                | TurnPermissionPolicy::WorkspaceAutoEdit => (
-                    af_protocol::policy::AutonomyLevel::WorkspaceAuto,
-                    af_protocol::policy::ApprovalAskPolicy::Owner,
-                ),
-                TurnPermissionPolicy::FullBypass => (
-                    af_protocol::policy::AutonomyLevel::Full,
-                    af_protocol::policy::ApprovalAskPolicy::Owner,
-                ),
-                TurnPermissionPolicy::Supervised => (
-                    af_protocol::policy::AutonomyLevel::Supervised,
-                    af_protocol::policy::ApprovalAskPolicy::Owner,
-                ),
-                TurnPermissionPolicy::UnattendedReject => (
-                    af_protocol::policy::AutonomyLevel::ReadOnly,
-                    af_protocol::policy::ApprovalAskPolicy::Reject,
-                ),
-                TurnPermissionPolicy::ReadOnly => (
-                    af_protocol::policy::AutonomyLevel::ReadOnly,
-                    if shadow_attended {
-                        af_protocol::policy::ApprovalAskPolicy::Owner
-                    } else {
-                        af_protocol::policy::ApprovalAskPolicy::Reject
-                    },
-                ),
-            };
             crate::policy_shadow::spawn_shadow_task("bot_turn", move || {
                 let (pref_harness, pref_model, pref_account, bot_paused) =
                     crate::policy_shadow::bot_requested_harness_and_model(
@@ -3237,20 +3278,20 @@ impl BotCliTurn {
                         account_ready: true,
                         backup_accounts: Vec::new(),
                         write_target: shadow_write_target.as_deref(),
-                        requested_autonomy: shadow_autonomy,
-                        shape_cap: shadow_autonomy,
-                        parent_cap: af_protocol::policy::AutonomyLevel::Full,
-                        grant: af_protocol::policy::ElevationGrant::Owner,
-                        attended: shadow_attended,
-                        is_blackbox: false,
+                        requested_autonomy: bot_autonomy_input.requested,
+                        shape_cap: bot_autonomy_input.shape_cap,
+                        parent_cap: bot_autonomy_input.parent_cap,
+                        grant: bot_autonomy_input.grant,
+                        attended: bot_autonomy_input.attended,
+                        is_blackbox: bot_autonomy_input.is_blackbox,
                         actual: crate::policy_shadow::ActualExecution {
                             will_start: true,
                             deny_reason: None,
                             provider: Some(shadow_actual_provider.clone()),
                             model: shadow_actual_model.clone(),
                             account: shadow_actual_account.clone(),
-                            autonomy: Some(shadow_autonomy),
-                            ask: Some(shadow_ask),
+                            autonomy: Some(enforced_bot_autonomy),
+                            ask: Some(enforced_bot_ask),
                         },
                     },
                 );
@@ -3278,6 +3319,7 @@ impl BotCliTurn {
                         requested_account: stop_account.as_deref(),
                         account_ready: true,
                         backup_accounts: Vec::new(),
+                        autonomy: bot_autonomy_input,
                     },
                 )
                 .map(|_| ()))
@@ -5483,6 +5525,17 @@ async fn run_pass_with_failover_and_evidence(
         let policy_backup_acc = backup_acc_id.clone();
         let backup_policy = run_db(&runtime.db, move |db| {
             let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &policy_bot_id);
+            let settings = af_desk_db::read_settings_json(&policy_data_dir);
+            let autonomy = crate::policy_shadow::autonomy_input_for_kind(
+                crate::policy_shadow::ExecutionAutonomyKind::BotTurn,
+                &settings,
+                af_protocol::policy::ElevationGrant::Owner,
+                crate::policy_shadow::is_blackbox_model(
+                    &settings,
+                    &policy_provider,
+                    policy_model.as_deref(),
+                ),
+            );
             Ok(crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
                     db,
@@ -5498,6 +5551,7 @@ async fn run_pass_with_failover_and_evidence(
                         account: policy_backup_acc,
                         ready: true,
                     }],
+                    autonomy,
                 },
             ))
         })
@@ -5838,6 +5892,17 @@ async fn run_single_subagent_task(
                     let backup_policy = run_db(&runtime.db, move |db| {
                         let bot_paused =
                             crate::policy_shadow::is_bot_scope_paused(db, &policy_bot_id);
+                        let settings = af_desk_db::read_settings_json(&policy_data_dir);
+                        let autonomy = crate::policy_shadow::autonomy_input_for_kind(
+                            crate::policy_shadow::ExecutionAutonomyKind::BotTurn,
+                            &settings,
+                            af_protocol::policy::ElevationGrant::Owner,
+                            crate::policy_shadow::is_blackbox_model(
+                                &settings,
+                                &policy_provider,
+                                policy_model.as_deref(),
+                            ),
+                        );
                         Ok(crate::policy_shadow::enforce_provider_policy(
                             crate::policy_shadow::ProviderPolicyParams {
                                 db,
@@ -5853,6 +5918,7 @@ async fn run_single_subagent_task(
                                     account: policy_backup_acc,
                                     ready: true,
                                 }],
+                                autonomy,
                             },
                         ))
                     })
@@ -6393,6 +6459,17 @@ async fn run_bot_passes(
             let policy_primary_acc = effective_primary.clone();
             let backup_policy = run_db(&runtime.db, move |db| {
                 let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &policy_bot_id);
+                let settings = af_desk_db::read_settings_json(&policy_data_dir);
+                let autonomy = crate::policy_shadow::autonomy_input_for_kind(
+                    crate::policy_shadow::ExecutionAutonomyKind::BotTurn,
+                    &settings,
+                    af_protocol::policy::ElevationGrant::Owner,
+                    crate::policy_shadow::is_blackbox_model(
+                        &settings,
+                        &policy_provider,
+                        policy_model.as_deref(),
+                    ),
+                );
                 Ok(crate::policy_shadow::enforce_provider_policy(
                     crate::policy_shadow::ProviderPolicyParams {
                         db,
@@ -6408,6 +6485,7 @@ async fn run_bot_passes(
                             account: backup_acc_id,
                             ready: true,
                         }],
+                        autonomy,
                     },
                 ))
             })

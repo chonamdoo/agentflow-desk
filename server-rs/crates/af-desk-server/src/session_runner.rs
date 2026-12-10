@@ -2775,19 +2775,25 @@ async fn drain_next_queued_turn(
     else {
         return;
     };
-    spawn_session_turn(SpawnTurnParams {
-        db: Arc::clone(db),
-        state: Arc::clone(state),
-        realtime: Arc::clone(realtime),
-        data_dir: data_dir.to_path_buf(),
-        session,
-        thread_id,
-        turn_id,
-        prompt,
-        attachments,
-        is_queued_recovery: true,
-        turn_wake: None,
-    });
+    let parked_grant = state.take_queued_turn_grant(session_id, &turn_id);
+    let effective_grant = parked_grant
+        .unwrap_or_else(|| crate::policy_shadow::session_stored_elevation_grant(&session));
+    spawn_session_turn_with_grant(
+        SpawnTurnParams {
+            db: Arc::clone(db),
+            state: Arc::clone(state),
+            realtime: Arc::clone(realtime),
+            data_dir: data_dir.to_path_buf(),
+            session,
+            thread_id,
+            turn_id,
+            prompt,
+            attachments,
+            is_queued_recovery: true,
+            turn_wake: None,
+        },
+        effective_grant,
+    );
 }
 
 /// Cancels and removes any active turn handle registered for `session_id`.
@@ -3606,16 +3612,15 @@ async fn resolve_session_project_metadata(
     }
 }
 
-pub(crate) fn effective_session_autonomy_on_db(
+pub(crate) fn resolve_raw_session_autonomy_on_db(
     db: &DeskDb,
-    data_dir: &Path,
+    settings: &Value,
     session: &SessionRecord,
 ) -> String {
     let project = session
         .project_id
         .as_deref()
         .and_then(|pid| db.get_project(pid).ok());
-    let settings = read_settings_json(data_dir);
     let settings_autonomy = settings
         .get("autonomy")
         .and_then(|a| a.get("default"))
@@ -3628,29 +3633,95 @@ pub(crate) fn effective_session_autonomy_on_db(
     )
 }
 
+pub(crate) fn effective_session_autonomy_on_db(
+    db: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+) -> String {
+    let settings = read_settings_json(data_dir);
+    let (autonomy, _) =
+        crate::policy_shadow::evaluate_session_autonomy_on_db(db, &settings, session, None, None);
+    autonomy.as_str().to_string()
+}
+
+async fn load_session_policy_autonomy(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+    effective_model: Option<&str>,
+    turn_grant: Option<af_protocol::policy::ElevationGrant>,
+) -> (
+    af_protocol::policy::AutonomyInput,
+    af_protocol::policy::AutonomyLevel,
+    af_protocol::policy::ApprovalAskPolicy,
+) {
+    let settings = read_settings_json(data_dir);
+    let session_clone = session.clone();
+    let model_clone = effective_model.map(ToString::to_string);
+    let input = run_db(db, move |d| {
+        let raw = resolve_raw_session_autonomy_on_db(d, &settings, &session_clone);
+        Ok(crate::policy_shadow::build_session_autonomy_input(
+            d,
+            &settings,
+            &session_clone,
+            &raw,
+            model_clone.as_deref(),
+            turn_grant,
+        ))
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let settings_fb = read_settings_json(data_dir);
+        let raw = resolve_effective_session_autonomy(
+            session,
+            None,
+            None,
+            settings_fb
+                .get("autonomy")
+                .and_then(|a| a.get("default"))
+                .and_then(Value::as_str),
+        );
+        let stored_grant = crate::policy_shadow::session_stored_elevation_grant(session);
+        let grant = match turn_grant {
+            Some(tg) => crate::policy_shadow::narrow_elevation_grant(stored_grant, tg),
+            None => stored_grant,
+        };
+        af_protocol::policy::AutonomyInput {
+            requested: af_protocol::policy::AutonomyLevel::from_str_lossy(Some(&raw))
+                .unwrap_or(af_protocol::policy::AutonomyLevel::WorkspaceAuto),
+            owner_cap: crate::policy_shadow::read_owner_cap_level(&settings_fb),
+            unattended_cap: crate::policy_shadow::read_unattended_cap_level(&settings_fb),
+            shape_cap: if tool_profile_for_session_role(&session.role) != ToolProfile::WriteWorker
+                || session.plan_mode
+            {
+                af_protocol::policy::AutonomyLevel::ReadOnly
+            } else {
+                af_protocol::policy::AutonomyLevel::Full
+            },
+            parent_cap: af_protocol::policy::AutonomyLevel::Full,
+            grant,
+            attended: !is_unattended_session(session),
+            is_blackbox: crate::policy_shadow::is_blackbox_session_fields(
+                &session.role,
+                session.start_meta.as_ref(),
+                &settings_fb,
+                &session.provider,
+                effective_model.or(session.model.as_deref()),
+            ),
+        }
+    });
+    let (autonomy, ask) = af_protocol::policy::effective_autonomy(&input);
+    (input, autonomy, ask)
+}
+
+#[cfg(test)]
 async fn load_effective_session_autonomy(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
 ) -> String {
-    let project = match session.project_id.as_deref() {
-        Some(pid) => {
-            let pid = pid.to_string();
-            run_db(db, move |db| db.get_project(&pid)).await.ok()
-        }
-        None => None,
-    };
-    let settings = read_settings_json(data_dir);
-    let settings_autonomy = settings
-        .get("autonomy")
-        .and_then(|a| a.get("default"))
-        .and_then(Value::as_str);
-    resolve_effective_session_autonomy(
-        session,
-        project.as_ref().and_then(|p| p.autonomy.as_deref()),
-        project.as_ref().map(|p| p.autonomy_mode.as_str()),
-        settings_autonomy,
-    )
+    let (_, autonomy, _) = load_session_policy_autonomy(db, data_dir, session, None, None).await;
+    autonomy.as_str().to_string()
 }
 
 fn text_indicates_code_review(text: &str) -> bool {
@@ -5604,10 +5675,11 @@ async fn run_session_bot_handoff(
     task: String,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<(String, Option<Value>), CliTurnError> {
-    let effective_autonomy =
-        load_effective_session_autonomy(&runtime.db, &runtime.data_dir, turn.session).await;
+    let (_, enforced_autonomy, enforced_ask) =
+        load_session_policy_autonomy(&runtime.db, &runtime.data_dir, turn.session, None, None)
+            .await;
     let session_permission =
-        ResolvedPermission::for_session_with_effective(turn.session, &effective_autonomy);
+        ResolvedPermission::from_session_policy(turn.session, enforced_autonomy, enforced_ask);
     let plan_mode = turn.session.plan_mode;
     let cwd_str = resolve_effective_session_cwd(&runtime.db, &runtime.data_dir, turn.session)
         .await
@@ -6239,46 +6311,15 @@ async fn persist_session_turn_usage(
     persist_usage_snapshot(db, target, Some(snapshot)).await;
 }
 
-fn permission_to_shadow_autonomy(
-    permission: ResolvedPermission,
-    attended: bool,
-) -> (
-    af_protocol::policy::AutonomyLevel,
-    af_protocol::policy::ApprovalAskPolicy,
-) {
-    use af_protocol::policy::{ApprovalAskPolicy, AutonomyLevel};
-    match permission.policy() {
-        TurnPermissionPolicy::ReadOnly => (
-            AutonomyLevel::ReadOnly,
-            if attended {
-                ApprovalAskPolicy::Owner
-            } else {
-                ApprovalAskPolicy::Reject
-            },
-        ),
-        TurnPermissionPolicy::UnattendedReject => (
-            if permission.profile() == ToolProfile::WriteWorker {
-                AutonomyLevel::Supervised
-            } else {
-                AutonomyLevel::ReadOnly
-            },
-            ApprovalAskPolicy::Reject,
-        ),
-        TurnPermissionPolicy::Supervised => (AutonomyLevel::Supervised, ApprovalAskPolicy::Owner),
-        TurnPermissionPolicy::WorkspaceAutoEdit | TurnPermissionPolicy::BotWorkspaceWrite => {
-            (AutonomyLevel::WorkspaceAuto, ApprovalAskPolicy::Owner)
-        }
-        TurnPermissionPolicy::FullBypass => (AutonomyLevel::Full, ApprovalAskPolicy::Owner),
-    }
-}
-
 struct SessionTurnShadowArgs<'a> {
     db: &'a Arc<DeskDb>,
     state: &'a Arc<Batch3State>,
     data_dir: &'a Path,
     site: &'static str,
     session: &'a SessionRecord,
-    effective_autonomy: &'a str,
+    autonomy_input: af_protocol::policy::AutonomyInput,
+    enforced_autonomy: af_protocol::policy::AutonomyLevel,
+    enforced_ask: af_protocol::policy::ApprovalAskPolicy,
     permission: ResolvedPermission,
     requested_provider: &'a str,
     requested_model: Option<&'a str>,
@@ -6294,7 +6335,6 @@ struct SessionTurnShadowArgs<'a> {
 }
 
 fn spawn_session_turn_shadow(args: SessionTurnShadowArgs<'_>) {
-    use af_protocol::policy::{AutonomyLevel, ElevationGrant};
     let db = Arc::clone(args.db);
     let data_dir = args.data_dir.to_path_buf();
     let host_mode = args.state.current_host_mode();
@@ -6302,23 +6342,9 @@ fn spawn_session_turn_shadow(args: SessionTurnShadowArgs<'_>) {
     let session_id = args.session.id.clone();
     let project_id = args.session.project_id.clone();
     let role = args.session.role.clone();
-    let attended = !is_unattended_session(args.session);
-    let requested_autonomy = AutonomyLevel::from_str_lossy(Some(args.effective_autonomy))
-        .unwrap_or(AutonomyLevel::WorkspaceAuto);
-    let shape_cap = if is_pm_or_orchestrator_role(&args.session.role)
-        || args.session.plan_mode
-        || args.permission.profile() != ToolProfile::WriteWorker
-    {
-        AutonomyLevel::ReadOnly
-    } else {
-        AutonomyLevel::Full
-    };
-    let grant = if attended {
-        ElevationGrant::Owner
-    } else {
-        ElevationGrant::Absent
-    };
-    let (actual_autonomy, actual_ask) = permission_to_shadow_autonomy(args.permission, attended);
+    let autonomy_input = args.autonomy_input;
+    let actual_autonomy = args.enforced_autonomy;
+    let actual_ask = args.enforced_ask;
     let write_target = args
         .permission
         .is_workspace_writable()
@@ -6355,12 +6381,12 @@ fn spawn_session_turn_shadow(args: SessionTurnShadowArgs<'_>) {
                 account_ready,
                 backup_accounts,
                 write_target: write_target.as_deref(),
-                requested_autonomy,
-                shape_cap,
-                parent_cap: AutonomyLevel::Full,
-                grant,
-                attended,
-                is_blackbox: false,
+                requested_autonomy: autonomy_input.requested,
+                shape_cap: autonomy_input.shape_cap,
+                parent_cap: autonomy_input.parent_cap,
+                grant: autonomy_input.grant,
+                attended: autonomy_input.attended,
+                is_blackbox: autonomy_input.is_blackbox,
                 actual: crate::policy_shadow::ActualExecution {
                     will_start,
                     deny_reason,
@@ -6385,6 +6411,7 @@ struct GatedSessionAttemptCtx<'a> {
     provider_label: &'a str,
     requested_model: Option<&'a str>,
     requested_account: Option<&'a str>,
+    autonomy_input: af_protocol::policy::AutonomyInput,
     heartbeat_interval: Duration,
     cancel_timeout: Duration,
     usage_sink: &'a UsageSnapshotSink,
@@ -6412,6 +6439,7 @@ async fn run_gated_session_turn_attempt(
     let gate_provider = ctx.provider_label.to_string();
     let gate_model = ctx.requested_model.map(ToString::to_string);
     let gate_account = ctx.requested_account.map(ToString::to_string);
+    let gate_autonomy = ctx.autonomy_input;
     let policy_check = run_db(ctx.db, move |d| {
         Ok(crate::policy_shadow::enforce_provider_policy(
             crate::policy_shadow::ProviderPolicyParams {
@@ -6425,6 +6453,7 @@ async fn run_gated_session_turn_attempt(
                 requested_account: gate_account.as_deref(),
                 account_ready: true,
                 backup_accounts: Vec::new(),
+                autonomy: gate_autonomy,
             },
         )
         .map(|_| ()))
@@ -6487,7 +6516,16 @@ async fn run_gated_session_turn_attempt(
 }
 
 /// Spawns a background provider CLI task for a session turn, racing completion against cancellation and timeout.
-pub fn spawn_session_turn(mut params: SpawnTurnParams) {
+pub fn spawn_session_turn(params: SpawnTurnParams) {
+    let grant = crate::policy_shadow::session_stored_elevation_grant(&params.session);
+    spawn_session_turn_with_grant(params, grant);
+}
+
+/// Spawns a background provider CLI task for a session turn with an explicit caller elevation grant.
+pub fn spawn_session_turn_with_grant(
+    mut params: SpawnTurnParams,
+    mut elevation_grant: af_protocol::policy::ElevationGrant,
+) {
     if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
         &params.db,
         params.state.current_host_mode(),
@@ -6527,14 +6565,19 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(active) = active_guard.get(&params.session.id) {
-                if active.turn_id != params.turn_id
-                    && let Some(wake) = params.turn_wake.take()
-                {
-                    params.state.park_queued_turn_wake(
+                if active.turn_id != params.turn_id {
+                    params.state.park_queued_turn_grant(
                         &params.session.id,
                         params.turn_id.clone(),
-                        wake,
+                        elevation_grant,
                     );
+                    if let Some(wake) = params.turn_wake.take() {
+                        params.state.park_queued_turn_wake(
+                            &params.session.id,
+                            params.turn_id.clone(),
+                            wake,
+                        );
+                    }
                 }
                 return;
             }
@@ -6543,6 +6586,17 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             .db
             .next_queued_session_turn_with_attachments(&params.session.id)
         {
+            params.state.park_queued_turn_grant(
+                &params.session.id,
+                params.turn_id.clone(),
+                elevation_grant,
+            );
+            elevation_grant = params
+                .state
+                .take_queued_turn_grant(&params.session.id, &turn_id)
+                .unwrap_or_else(|| {
+                    crate::policy_shadow::session_stored_elevation_grant(&params.session)
+                });
             params.turn_wake = params.state.exchange_queued_turn_wake(
                 &params.session.id,
                 params.turn_id.clone(),
@@ -6692,9 +6746,18 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             }
         };
 
-        let effective_autonomy = load_effective_session_autonomy(&db, &data_dir, &session).await;
+        let (session_autonomy_input, enforced_autonomy, enforced_ask) =
+            load_session_policy_autonomy(
+                &db,
+                &data_dir,
+                &session,
+                session.model.as_deref(),
+                Some(elevation_grant),
+            )
+            .await;
+        let effective_autonomy = enforced_autonomy.as_str().to_string();
         let permission =
-            ResolvedPermission::for_session_with_effective(&session, &effective_autonomy);
+            ResolvedPermission::from_session_policy(&session, enforced_autonomy, enforced_ask);
         if let Err(err) = crate::providers::ensure_provider_supports_permission(
             provider, permission,
         )
@@ -7076,7 +7139,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             data_dir: &data_dir,
             site: initial_shadow_site,
             session: &session,
-            effective_autonomy: &effective_autonomy,
+            autonomy_input: session_autonomy_input,
+            enforced_autonomy,
+            enforced_ask,
             permission,
             requested_provider: provider.id(),
             requested_model: effective_session_model.as_deref(),
@@ -7231,18 +7296,17 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         } else {
             None
         };
-        let tool_approval_ctx =
-            (permission.policy() == TurnPermissionPolicy::Supervised).then(|| {
-                crate::tool_approvals::TurnToolApprovalContext {
-                    broker: Arc::clone(&state.tool_approvals),
-                    db: Arc::clone(&db),
-                    realtime: Arc::clone(&realtime),
-                    session_id: session.id.clone(),
-                    turn_id: turn_id.clone(),
-                    provider: provider.id().to_string(),
-                    cwd: Some(cli.cwd.clone()),
-                }
-            });
+        let tool_approval_ctx = (permission.policy() == TurnPermissionPolicy::Supervised
+            && !permission.rejects_interactive_prompts())
+        .then(|| crate::tool_approvals::TurnToolApprovalContext {
+            broker: Arc::clone(&state.tool_approvals),
+            db: Arc::clone(&db),
+            realtime: Arc::clone(&realtime),
+            session_id: session.id.clone(),
+            turn_id: turn_id.clone(),
+            provider: provider.id().to_string(),
+            cwd: Some(cli.cwd.clone()),
+        });
         let attempt_ctx = GatedSessionAttemptCtx {
             db: &db,
             state: &state,
@@ -7253,6 +7317,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             provider_label: provider.id(),
             requested_model: effective_session_model.as_deref(),
             requested_account: resolved_account_id.as_deref(),
+            autonomy_input: session_autonomy_input,
             heartbeat_interval,
             cancel_timeout,
             usage_sink: &usage_sink,
@@ -7298,7 +7363,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                             data_dir: &data_dir,
                             site: "session_turn_claude_auto_fallback",
                             session: &session,
-                            effective_autonomy: &effective_autonomy,
+                            autonomy_input: session_autonomy_input,
+                            enforced_autonomy,
+                            enforced_ask,
                             permission,
                             requested_provider: provider.id(),
                             requested_model: effective_session_model.as_deref(),
@@ -7405,7 +7472,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     data_dir: &data_dir,
                     site: "session_turn_reseed",
                     session: &reseed_session,
-                    effective_autonomy: &effective_autonomy,
+                    autonomy_input: session_autonomy_input,
+                    enforced_autonomy,
+                    enforced_ask,
                     permission,
                     requested_provider: provider.id(),
                     requested_model: effective_session_model.as_deref(),
@@ -7512,7 +7581,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     data_dir: &data_dir,
                     site: "session_turn_auto_retry",
                     session: &session,
-                    effective_autonomy: &effective_autonomy,
+                    autonomy_input: session_autonomy_input,
+                    enforced_autonomy,
+                    enforced_ask,
                     permission,
                     requested_provider: provider.id(),
                     requested_model: effective_session_model.as_deref(),
@@ -7696,6 +7767,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 extra_readable_dirs: &extra_readable_dirs,
                 trace: &trace,
                 permission,
+                autonomy_input: session_autonomy_input,
                 heartbeat_interval,
                 cancel_timeout,
                 effective_model: model_executed.as_deref(),
@@ -8462,6 +8534,16 @@ async fn maybe_schedule_usage_limit_auto_retry(
         let retry_data_dir = data_dir_c.clone();
         let stop_check = run_db(&db_c, move |d| {
             let current = d.get_session(&retry_sid_for_gate)?;
+            let settings = read_settings_json(&retry_data_dir);
+            let raw = resolve_raw_session_autonomy_on_db(d, &settings, &current);
+            let autonomy = crate::policy_shadow::build_session_autonomy_input(
+                d,
+                &settings,
+                &current,
+                &raw,
+                current.model.as_deref(),
+                None,
+            );
             Ok(crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
                     db: d,
@@ -8474,6 +8556,7 @@ async fn maybe_schedule_usage_limit_auto_retry(
                     requested_account: current.account_id.as_deref(),
                     account_ready: true,
                     backup_accounts: Vec::new(),
+                    autonomy,
                 },
             )
             .map(|_| ()))
@@ -8592,6 +8675,7 @@ struct SessionFailoverContext<'a> {
     extra_readable_dirs: &'a [PathBuf],
     trace: &'a InvocationTrace,
     permission: ResolvedPermission,
+    autonomy_input: af_protocol::policy::AutonomyInput,
     heartbeat_interval: Duration,
     cancel_timeout: Duration,
     effective_model: Option<&'a str>,
@@ -8838,8 +8922,8 @@ async fn execute_session_failover_attempt(
     } else {
         (attempt_session.account_id.as_deref(), true, Vec::new())
     };
-    if let Err(reason) =
-        crate::policy_shadow::enforce_provider_policy(crate::policy_shadow::ProviderPolicyParams {
+    let enforced_failover = match crate::policy_shadow::enforce_provider_policy(
+        crate::policy_shadow::ProviderPolicyParams {
             db: ctx.db,
             data_dir: ctx.data_dir,
             host_mode: ctx.state.current_host_mode(),
@@ -8850,27 +8934,38 @@ async fn execute_session_failover_attempt(
             requested_account: shadow_req_account,
             account_ready: shadow_account_ready,
             backup_accounts: shadow_backups.clone(),
-        })
-    {
-        if let Some(m) = mcp {
-            m.close().await;
+            autonomy: ctx.autonomy_input,
+        },
+    ) {
+        Ok(enforced) => enforced,
+        Err(reason) => {
+            if let Some(m) = mcp {
+                m.close().await;
+            }
+            return FailoverAttemptOutcome::OtherError {
+                err: CliTurnError::new(
+                    reason.as_str(),
+                    crate::policy_shadow::stop_deny_message(reason),
+                ),
+                files: None,
+            };
         }
-        return FailoverAttemptOutcome::OtherError {
-            err: CliTurnError::new(
-                reason.as_str(),
-                crate::policy_shadow::stop_deny_message(reason),
-            ),
-            files: None,
-        };
-    }
+    };
+    let attempt_permission = ResolvedPermission::from_session_policy(
+        &attempt_session,
+        enforced_failover.autonomy,
+        enforced_failover.ask,
+    );
     spawn_session_turn_shadow(SessionTurnShadowArgs {
         db: ctx.db,
         state: ctx.state,
         data_dir: ctx.data_dir,
         site: "session_turn_failover",
         session: &attempt_session,
-        effective_autonomy: &attempt_session.autonomy,
-        permission: ctx.permission,
+        autonomy_input: ctx.autonomy_input,
+        enforced_autonomy: enforced_failover.autonomy,
+        enforced_ask: enforced_failover.ask,
+        permission: attempt_permission,
         requested_provider: ctx.provider.id(),
         requested_model: ctx.effective_model,
         requested_account: shadow_req_account,
@@ -8890,7 +8985,7 @@ async fn execute_session_failover_attempt(
         effort: attempt_session.effort.as_deref(),
         instructions: &prepared.instructions,
         handoff_context: handoff_context.as_deref(),
-        permission: ctx.permission,
+        permission: attempt_permission,
         isolation: IsolationScope::Session,
         account_env: &runtime_account_env,
         routing: None,
@@ -8960,45 +9055,45 @@ async fn execute_session_failover_attempt(
     } else {
         None
     };
-    let maybe_out =
-        {
-            let handles = TurnHandles {
-                provider_label: ctx.provider.id(),
-                heartbeat_interval: ctx.heartbeat_interval,
-                usage_sink: Some(Arc::clone(&usage_sink)),
-                file_sink: Some(Arc::clone(&file_sink)),
-                activity_sink: None,
-                cancel_rx: Some(acp_rx),
-            };
-            let fo_tool_approval = (ctx.permission.policy() == TurnPermissionPolicy::Supervised)
-                .then(|| crate::tool_approvals::TurnToolApprovalContext {
-                    broker: Arc::clone(&ctx.state.tool_approvals),
-                    db: Arc::clone(ctx.db),
-                    realtime: Arc::clone(ctx.realtime),
-                    session_id: attempt_session.id.clone(),
-                    turn_id: ctx.turn_id.to_string(),
-                    provider: ctx.provider.id().to_string(),
-                    cwd: Some(ctx.cli.cwd.clone()),
-                });
-            let (fut_cli, fut_transport) = ctx.role_extras.exec_target(ctx.cli, &transport);
-            let mut fut = std::pin::pin!(run_turn_with_evidence_and_approval(
-                &fut_cli,
-                &fut_transport,
-                handles,
-                Some(Arc::clone(&backup_evidence_sink)),
-                fo_tool_approval,
-                |_| {}
-            ));
-            tokio::select! {
-                biased;
-                _ = &mut *cancel_rx => {
-                    if let Some(tx) = acp_tx.take() { let _ = tx.send(()); }
-                    let _ = tokio::time::timeout(ctx.cancel_timeout, &mut fut).await;
-                    None
-                }
-                res = &mut fut => Some(res),
-            }
+    let maybe_out = {
+        let handles = TurnHandles {
+            provider_label: ctx.provider.id(),
+            heartbeat_interval: ctx.heartbeat_interval,
+            usage_sink: Some(Arc::clone(&usage_sink)),
+            file_sink: Some(Arc::clone(&file_sink)),
+            activity_sink: None,
+            cancel_rx: Some(acp_rx),
         };
+        let fo_tool_approval = (attempt_permission.policy() == TurnPermissionPolicy::Supervised
+            && !attempt_permission.rejects_interactive_prompts())
+        .then(|| crate::tool_approvals::TurnToolApprovalContext {
+            broker: Arc::clone(&ctx.state.tool_approvals),
+            db: Arc::clone(ctx.db),
+            realtime: Arc::clone(ctx.realtime),
+            session_id: attempt_session.id.clone(),
+            turn_id: ctx.turn_id.to_string(),
+            provider: ctx.provider.id().to_string(),
+            cwd: Some(ctx.cli.cwd.clone()),
+        });
+        let (fut_cli, fut_transport) = ctx.role_extras.exec_target(ctx.cli, &transport);
+        let mut fut = std::pin::pin!(run_turn_with_evidence_and_approval(
+            &fut_cli,
+            &fut_transport,
+            handles,
+            Some(Arc::clone(&backup_evidence_sink)),
+            fo_tool_approval,
+            |_| {}
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut *cancel_rx => {
+                if let Some(tx) = acp_tx.take() { let _ = tx.send(()); }
+                let _ = tokio::time::timeout(ctx.cancel_timeout, &mut fut).await;
+                None
+            }
+            res = &mut fut => Some(res),
+        }
+    };
     drop(_lease);
     if let Some(m) = mcp {
         m.close().await;
@@ -9158,6 +9253,7 @@ async fn run_session_account_failover(
         let precheck_model = ctx.effective_model.map(str::to_string);
         let precheck_from_acct = failed_acct.clone();
         let precheck_next_id = next_backup.id.clone();
+        let precheck_autonomy = ctx.autonomy_input;
         let precheck = run_db(ctx.db, move |d| {
             Ok(crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
@@ -9174,6 +9270,7 @@ async fn run_session_account_failover(
                         account: precheck_next_id,
                         ready: true,
                     }],
+                    autonomy: precheck_autonomy,
                 },
             ))
         })
@@ -14957,6 +15054,16 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 extra_readable_dirs: &[],
                 trace: &trace,
                 permission,
+                autonomy_input: af_protocol::policy::AutonomyInput {
+                    requested: af_protocol::policy::AutonomyLevel::WorkspaceAuto,
+                    owner_cap: af_protocol::policy::AutonomyLevel::Full,
+                    unattended_cap: af_protocol::policy::AutonomyLevel::Supervised,
+                    shape_cap: af_protocol::policy::AutonomyLevel::Full,
+                    parent_cap: af_protocol::policy::AutonomyLevel::Full,
+                    grant: af_protocol::policy::ElevationGrant::Owner,
+                    attended: true,
+                    is_blackbox: false,
+                },
                 heartbeat_interval: std::time::Duration::from_secs(1),
                 cancel_timeout: std::time::Duration::from_secs(1),
                 effective_model: None,
@@ -15720,6 +15827,16 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 extra_readable_dirs: &[],
                 trace: &trace,
                 permission,
+                autonomy_input: af_protocol::policy::AutonomyInput {
+                    requested: af_protocol::policy::AutonomyLevel::WorkspaceAuto,
+                    owner_cap: af_protocol::policy::AutonomyLevel::Full,
+                    unattended_cap: af_protocol::policy::AutonomyLevel::Supervised,
+                    shape_cap: af_protocol::policy::AutonomyLevel::Full,
+                    parent_cap: af_protocol::policy::AutonomyLevel::Full,
+                    grant: af_protocol::policy::ElevationGrant::Owner,
+                    attended: true,
+                    is_blackbox: false,
+                },
                 heartbeat_interval: std::time::Duration::from_secs(1),
                 cancel_timeout: std::time::Duration::from_secs(1),
                 effective_model: None,

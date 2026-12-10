@@ -413,6 +413,29 @@ pub(crate) fn validate_provider_policy_patch(patch: &Value) -> Result<(), DbErro
             }
         }
     }
+    if let Some(blackbox_val) = providers.get("blackboxModels")
+        && !blackbox_val.is_null()
+    {
+        let arr = blackbox_val.as_array().ok_or_else(|| {
+            invalid_account_failover("providers.blackboxModels must be an array or null")
+        })?;
+        if arr.len() > 128 {
+            return Err(invalid_account_failover(
+                "providers.blackboxModels must have <= 128 entries",
+            ));
+        }
+        for item in arr {
+            if item
+                .as_str()
+                .map(str::trim)
+                .is_none_or(|s| s.is_empty() || s.len() > 160)
+            {
+                return Err(invalid_account_failover(
+                    "providers.blackboxModels entries must be non-empty strings",
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1411,6 +1434,22 @@ fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
             ));
         }
     }
+    if let Some(autonomy) = patch.get("autonomy") {
+        let obj = require_settings_object(autonomy, "autonomy")?;
+        for field in ["default", "ownerCap", "unattendedCap"] {
+            if let Some(val) = obj.get(field)
+                && !val.is_null()
+                && val
+                    .as_str()
+                    .and_then(|s| normalize_autonomy_level(Some(s)))
+                    .is_none()
+            {
+                return Err(invalid_settings_patch(format!(
+                    "autonomy.{field} must be read_only, supervised, auto, full, or null"
+                )));
+            }
+        }
+    }
     if let Some(projects) = patch.get("projects") {
         let map = require_settings_object(projects, "projects")?;
         for (pid, entry) in map {
@@ -1637,6 +1676,40 @@ pub fn normalize_autonomy_level(raw: Option<&str>) -> Option<&'static str> {
         Some("full") => Some("full"),
         _ => None,
     }
+}
+
+pub fn read_owner_autonomy_cap(settings: &Value) -> Option<&'static str> {
+    normalize_autonomy_level(
+        settings
+            .get("autonomy")
+            .and_then(|a| a.get("ownerCap"))
+            .and_then(Value::as_str),
+    )
+}
+
+pub fn read_unattended_autonomy_cap(settings: &Value) -> Option<&'static str> {
+    normalize_autonomy_level(
+        settings
+            .get("autonomy")
+            .and_then(|a| a.get("unattendedCap"))
+            .and_then(Value::as_str),
+    )
+}
+
+pub fn read_blackbox_models(settings: &Value) -> Vec<String> {
+    settings
+        .get("providers")
+        .and_then(|p| p.get("blackboxModels"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn is_unattended_started_by(started_by: &Value) -> bool {
