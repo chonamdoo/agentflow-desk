@@ -906,3 +906,135 @@ mod codex_code_mode_class_b_tests {
         }
     }
 }
+
+fn normalize_codex_turn_argv(argv: &[String], cwd: &Path) -> Vec<String> {
+    let cwd_str = cwd.to_str().unwrap_or_default();
+    argv.iter()
+        .map(|arg| {
+            let mut s = if cwd_str.is_empty() {
+                arg.clone()
+            } else {
+                arg.replace(cwd_str, "<CWD>")
+            };
+            if let Some(prefix_idx) = s.find("http://127.0.0.1:")
+                && let Some(slash_rel) = s[prefix_idx + "http://127.0.0.1:".len()..].find('/')
+            {
+                let start = prefix_idx + "http://127.0.0.1:".len();
+                let end = start + slash_rel;
+                s.replace_range(start..end, "<PORT>");
+            }
+            s
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn codex_turn_argv_matches_baseline_regardless_of_removed_code_mode_env() {
+    let env_key = ["AFDESK", "CODEX", "CODE", "MODE"].join("_");
+    let mut captured: Vec<(Option<&str>, Vec<String>)> = Vec::new();
+    for env_val in [None, Some("code_mode"), Some("code_mode_only")] {
+        let tag = env_val.unwrap_or("unset");
+        let root = unique_temp_dir(&format!("p5-unship-{tag}"));
+        let (fake_codex, args_file) = write_recording_fake_codex(&root);
+        let extra = [(env_key.as_str(), env_val)];
+        let srv = spawn_server_subprocess(&root, Some(&fake_codex), &extra).await;
+
+        let (st_sess, sess) = http_req_with_bearer(
+            srv.port,
+            Method::POST,
+            "/api/sessions",
+            TEST_TOKEN,
+            Some(json!({
+                "provider": "codex",
+                "role": "worker",
+                "cwd": root.to_str().expect("utf8 root"),
+            })),
+        )
+        .await
+        .expect("create codex session");
+        assert_eq!(st_sess, StatusCode::CREATED, "sess={sess}");
+        let sid = sess["sessionId"].as_str().expect("sid");
+
+        let (st_msg, msg) = http_req_with_bearer(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            TEST_TOKEN,
+            Some(json!({ "text": "Check open work items" })),
+        )
+        .await
+        .expect("send message");
+        assert!(st_msg.is_success(), "send message failed: {st_msg} {msg}");
+        let argv = wait_for_args_file(&args_file).await;
+        assert!(
+            argv.iter()
+                .any(|a| a.starts_with("mcp_servers.afdesk_work_items.url=")),
+            "expected afdesk_work_items MCP attachment for {tag}: {argv:?}"
+        );
+        captured.push((env_val, normalize_codex_turn_argv(&argv, &root)));
+        drop(srv);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    let baseline = &captured[0].1;
+    assert!(!baseline.iter().any(|a| a == "--no-daemon"), "{baseline:?}");
+    assert!(
+        !baseline
+            .iter()
+            .any(|a| a == "code_mode" || a == "code_mode_only"),
+        "{baseline:?}"
+    );
+    for (env_val, argv) in &captured[1..] {
+        assert_eq!(
+            argv, baseline,
+            "codex argv with {env_key}={env_val:?} must equal unset baseline"
+        );
+    }
+
+    let root_off = unique_temp_dir("p5-class-b-off");
+    let (fake_codex_off, args_file_off) = write_recording_fake_codex(&root_off);
+    let srv_off = spawn_server_subprocess(
+        &root_off,
+        Some(&fake_codex_off),
+        &[
+            (env_key.as_str(), Some("code_mode")),
+            (
+                af_desk_server::mcp_schema_compat::CLASS_B_OFF_ENV,
+                Some("1"),
+            ),
+        ],
+    )
+    .await;
+    let (st_sess_off, sess_off) = http_req_with_bearer(
+        srv_off.port,
+        Method::POST,
+        "/api/sessions",
+        TEST_TOKEN,
+        Some(json!({
+            "provider": "codex",
+            "role": "worker",
+            "cwd": root_off.to_str().expect("utf8 root"),
+        })),
+    )
+    .await
+    .expect("create codex session off");
+    assert_eq!(st_sess_off, StatusCode::CREATED, "sess_off={sess_off}");
+    let sid_off = sess_off["sessionId"].as_str().expect("sid_off");
+    let (st_msg_off, msg_off) = http_req_with_bearer(
+        srv_off.port,
+        Method::POST,
+        &format!("/api/sessions/{sid_off}/messages"),
+        TEST_TOKEN,
+        Some(json!({ "text": "Check open work items" })),
+    )
+    .await
+    .expect("send message off");
+    assert!(
+        st_msg_off.is_success(),
+        "send message off failed: {st_msg_off} {msg_off}"
+    );
+    let argv_off = wait_for_args_file(&args_file_off).await;
+    assert_eq!(normalize_codex_turn_argv(&argv_off, &root_off), *baseline);
+    drop(srv_off);
+    let _ = fs::remove_dir_all(&root_off);
+}
