@@ -401,6 +401,7 @@ pub fn is_async_execution_path(path: &str) -> bool {
     let base = path.split('?').next().unwrap_or(path).trim_end_matches('/');
     base == "/api/sessions"
         || base == "/api/rooms"
+        || base == "/api/bots/rooms"
         || (base.starts_with("/api/sessions/") && base.ends_with("/messages"))
         || (base.starts_with("/api/bots/")
             && (base.ends_with("/messages")
@@ -1074,5 +1075,55 @@ mod tests {
         });
         get_same_step["steps"][0]["fakeAssert"] = json!({ "noInvocations": {} });
         assert!(chk(get_same_step).is_ok());
+    }
+
+    #[test]
+    fn rejects_no_invocations_after_unsettled_bots_rooms_post() {
+        let chk = |d: Value| parse_and_validate_journey(&d.to_string());
+
+        let mut unsettled = base_doc();
+        unsettled["steps"] = json!([
+            {
+                "id": "s1",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "create bot room without waiting",
+                "api": { "method": "POST", "path": "/api/bots/rooms", "expectStatus": 201 }
+            },
+            {
+                "id": "s2",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "check noInvocations without settling s1",
+                "fakeAssert": { "noInvocations": {} }
+            }
+        ]);
+        let err = chk(unsettled)
+            .expect_err("noInvocations after unsettled POST /api/bots/rooms must be rejected");
+        assert!(err.contains("unsettled async step 's1'"), "{err}");
+
+        let mut settled = base_doc();
+        settled["steps"] = json!([
+            {
+                "id": "s1",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "create bot room and wait terminal",
+                "api": {
+                    "method": "POST",
+                    "path": "/api/bots/rooms",
+                    "expectStatus": 201,
+                    "waitTerminal": "room"
+                }
+            },
+            {
+                "id": "s2",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "check noInvocations after settled room",
+                "fakeAssert": { "noInvocations": {} }
+            }
+        ]);
+        assert!(chk(settled).is_ok());
     }
 }
