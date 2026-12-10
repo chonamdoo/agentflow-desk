@@ -330,7 +330,15 @@ pub fn is_resume_poisoning_failure_code(error_code: Option<&str>) -> bool {
 pub fn is_retryable_failure_code(error_code: &str) -> bool {
     !matches!(
         error_code.trim(),
-        "auth_required" | "usage_limit_reached" | "aborted" | "endpoint_host_not_allowed"
+        "auth_required"
+            | "usage_limit_reached"
+            | "aborted"
+            | "endpoint_host_not_allowed"
+            | "unsupported_model"
+            | "unsupported_provider"
+            | "provider_disabled"
+            | "model_not_allowed"
+            | "protected_path"
     )
 }
 
