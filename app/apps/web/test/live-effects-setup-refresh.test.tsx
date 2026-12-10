@@ -49,6 +49,7 @@ function setup() {
   const queryClient = new QueryClient();
   queryClient.setQueryData(["snapshot"], live.snap);
   queryClient.setQueryData(["setup"], { ready: true, checks: [] });
+  queryClient.setQueryData(["setup", "claude-sdk"], { installed: true });
   render(
     <QueryClientProvider client={queryClient}>
       <LiveEffects />
@@ -58,6 +59,8 @@ function setup() {
     queryClient,
     emit: (env: EventEnvelope) => act(() => live.listener?.(env)),
     setupInvalidated: () => queryClient.getQueryState(["setup"])?.isInvalidated ?? false,
+    sdkInvalidated: () =>
+      queryClient.getQueryState(["setup", "claude-sdk"])?.isInvalidated ?? false,
   };
 }
 
@@ -69,5 +72,11 @@ describe("setup status after a provider login expires (#672 A2)", () => {
     expect(setupInvalidated()).toBe(false);
     emit(turnFailed(4, "auth_required"));
     expect(setupInvalidated()).toBe(true);
+  });
+
+  it("does not refetch other setup queries that only share the prefix", () => {
+    const { emit, sdkInvalidated } = setup();
+    emit(turnFailed(2, "auth_required"));
+    expect(sdkInvalidated()).toBe(false);
   });
 });

@@ -938,6 +938,7 @@ fn parse_gh_auth_text(code: Option<i32>, output: &str) -> GhAuth {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
@@ -1401,5 +1402,107 @@ mod tests {
                 "run_cli_command leaked {forbidden}: {keys:?}"
             );
         }
+    }
+
+    fn write_claude_and_codex(bin_dir: &Path, root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let claude_hits = root.join("claude.hits");
+        let claude_slow = root.join("claude.slow");
+        let codex_state = root.join("codex.state");
+        fs::write(&codex_state, "in").expect("codex in");
+        write_fake_bin(
+            bin_dir,
+            "claude",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo '2.1.300 (Claude Code)'\n  exit 0\nfi\necho hit >> '{}'\nif [ -e '{}' ]; then\n  /bin/sleep 1\nfi\necho '{{\"loggedIn\":true,\"authMethod\":\"oauth\",\"email\":\"dev@example.com\"}}'\n",
+                claude_hits.display(),
+                claude_slow.display()
+            ),
+        );
+        write_fake_bin(
+            bin_dir,
+            "codex",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'codex-cli 0.160.0'\n  exit 0\nfi\nread -r state < '{}'\nif [ \"$state\" = \"in\" ]; then\n  echo 'Logged in using ChatGPT'\n  exit 0\nfi\necho 'Not logged in'\nexit 1\n",
+                codex_state.display()
+            ),
+        );
+        (claude_hits, claude_slow, codex_state)
+    }
+
+    fn isolated_cache(root: &Path) -> (SetupStatusCache, PathBuf) {
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        fs::create_dir_all(&bin_dir).expect("bin");
+        fs::create_dir_all(&home_dir).expect("home");
+        let cache = SetupStatusCache::default();
+        cache.configure_for_test(
+            Some(SetupProbeEnv::for_isolated_path(
+                bin_dir.clone(),
+                home_dir,
+                Duration::from_secs(5),
+            )),
+            Some(Duration::from_secs(600)),
+        );
+        (cache, bin_dir)
+    }
+
+    fn hit_count(path: &Path) -> usize {
+        fs::read_to_string(path)
+            .map(|raw| raw.lines().count())
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn refreshing_one_stale_provider_keeps_other_providers_cached_warnings() {
+        let root = temp_dir("stale-keeps-warnings");
+        let (cache, bin_dir) = isolated_cache(&root);
+        let (_, _, codex_state) = write_claude_and_codex(&bin_dir, &root);
+
+        cache.get_status(&root, false, false).await;
+        fs::write(&codex_state, "out").expect("codex out");
+        let refreshed = cache.get_status(&root, false, true).await;
+        assert!(
+            refreshed.warnings.iter().any(|w| w.id == "codex"),
+            "codex going ok to missing raises a warning: {:?}",
+            refreshed.warnings
+        );
+
+        cache.invalidate_provider("claude");
+        let partial = cache.get_status(&root, false, false).await;
+        assert!(
+            partial.warnings.iter().any(|w| w.id == "codex"),
+            "refreshing only claude must keep codex's cached warning: {:?}",
+            partial.warnings
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn invalidation_during_a_running_probe_is_not_lost() {
+        let root = temp_dir("stale-during-probe");
+        let (cache, bin_dir) = isolated_cache(&root);
+        let cache = Arc::new(cache);
+        let (claude_hits, claude_slow, _) = write_claude_and_codex(&bin_dir, &root);
+
+        cache.get_status(&root, false, false).await;
+        cache.invalidate_provider("claude");
+        fs::write(&claude_slow, "1").expect("slow");
+        let probing = {
+            let cache = Arc::clone(&cache);
+            let root = root.clone();
+            tokio::spawn(async move { cache.get_status(&root, false, false).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cache.invalidate_provider("claude");
+        probing.await.expect("probe task");
+        fs::remove_file(&claude_slow).expect("fast");
+
+        let hits_before = hit_count(&claude_hits);
+        cache.get_status(&root, false, false).await;
+        assert!(
+            hit_count(&claude_hits) > hits_before,
+            "a second auth failure that arrived mid-probe must trigger another claude probe"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
