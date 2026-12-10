@@ -13,7 +13,8 @@ use url::Host;
 
 use crate::sandbox::validate_loopback_url;
 
-pub const SUPPORTED_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
+pub const SUPPORTED_PROVIDERS: [&str; 4] = ["claude", "codex", "agy", "cursor"];
+pub const SESSION_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
 const DANGEROUS_FLAG_PREFIX: &str = "--dangerously-";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -145,7 +146,6 @@ fn fvals(args: &[String], flag: &str) -> Vec<String> {
 }
 
 const CLAUDE_VALUE_FLAGS: &[&str] = &[
-    "-p",
     "--output-format",
     "--input-format",
     "--settings",
@@ -164,6 +164,8 @@ const CLAUDE_VALUE_FLAGS: &[&str] = &[
     "--mcp-config",
     "--max-turns",
 ];
+
+const CURSOR_VALUE_FLAGS: &[&str] = &["--output-format", "--resume", "--model", "--mode"];
 
 const CODEX_VALUE_FLAGS: &[&str] = &[
     "-c",
@@ -208,7 +210,7 @@ fn collect_dangerous_flags(args: &[String], value_flags: &[&str]) -> Vec<String>
     out
 }
 
-fn is_claude_turn_invocation(args: &[String]) -> bool {
+fn is_print_turn_invocation(args: &[String], value_flags: &[&str]) -> bool {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -218,13 +220,62 @@ fn is_claude_turn_invocation(args: &[String]) -> bool {
         if arg == "-p" || arg == "--print" || arg.starts_with("--print=") {
             return true;
         }
-        if CLAUDE_VALUE_FLAGS.contains(&arg) {
+        if value_flags.contains(&arg) {
             i += 2;
             continue;
         }
         i += 1;
     }
     false
+}
+
+fn extract_print_prompt(args: &[String], value_flags: &[&str]) -> String {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    let mut after_double_dash = false;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if after_double_dash {
+            parts.push(arg);
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-p" || arg == "--print" {
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--print=") {
+            if !val.is_empty() {
+                parts.push(val);
+            }
+            i += 1;
+            continue;
+        }
+        if value_flags.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        parts.push(arg);
+        i += 1;
+    }
+    parts.join(" ")
+}
+
+fn is_claude_turn_invocation(args: &[String]) -> bool {
+    is_print_turn_invocation(args, CLAUDE_VALUE_FLAGS)
+}
+
+fn is_cursor_turn_invocation(args: &[String]) -> bool {
+    is_print_turn_invocation(args, CURSOR_VALUE_FLAGS)
 }
 
 fn is_codex_turn_invocation(args: &[String]) -> bool {
@@ -380,6 +431,7 @@ pub fn run_fake_cli_main(args: &[String]) -> i32 {
             "claude" => run_claude(&ctx, cli),
             "codex" => run_codex(&ctx, cli),
             "agy" => run_agy(&ctx, cli),
+            "cursor" => run_cursor(&ctx, cli),
             other => Err(format!("unsupported provider: {other}")),
         }
     };
@@ -394,7 +446,7 @@ fn dump_env_audit(dir: &Path, provider: &str) -> Result<(), String> {
     names.sort();
     let np = dir.join(format!("env-names-{provider}.log"));
     fs::write(np, format!("{}\n", names.join("\n"))).map_err(s)?;
-    let keys = "HOME PATH AFDESK_DATA_DIR HTTP_PROXY HTTPS_PROXY ALL_PROXY CLAUDE_CONFIG_DIR CODEX_HOME AGY_HOME";
+    let keys = "HOME PATH AFDESK_DATA_DIR HTTP_PROXY HTTPS_PROXY ALL_PROXY CLAUDE_CONFIG_DIR CODEX_HOME AGY_HOME CURSOR_CONFIG_DIR";
     let mut paths = Vec::new();
     for k in keys.split_ascii_whitespace() {
         if let Ok(v) = std::env::var(k) {
@@ -410,6 +462,7 @@ fn rel_acct(provider: &str, sandbox_root: &str) -> Option<String> {
         "claude" => "CLAUDE_CONFIG_DIR",
         "codex" => "CODEX_HOME",
         "agy" => "AGY_HOME",
+        "cursor" => "CURSOR_CONFIG_DIR",
         _ => return None,
     };
     let val = std::env::var(key).ok()?;
@@ -664,34 +717,57 @@ impl CliCtx<'_> {
     }
 }
 
-fn emit(codex: bool, seq: u64, act: FakeAction, reply: &str) -> Result<i32, String> {
+fn emit_result_json(
+    session_prefix: &str,
+    seq: u64,
+    act: FakeAction,
+    reply: &str,
+) -> Result<i32, String> {
     match act {
         FakeAction::FailExit17 | FakeAction::Fail429RateLimit => {
-            let (code, cx, cl) = if act == FakeAction::FailExit17 {
-                (17, "simulated failure", "simulated failure")
+            let (code, cl) = if act == FakeAction::FailExit17 {
+                (17, "simulated failure")
+            } else {
+                (1, "You've hit your limit · resets 2099-01-01T00:00:00Z")
+            };
+            println!(
+                "{}",
+                json!({"type": "result", "is_error": true, "result": cl})
+            );
+            Ok(if act == FakeAction::Fail429RateLimit {
+                0
+            } else {
+                code
+            })
+        }
+        _ => {
+            println!(
+                "{}",
+                json!({"type": "result", "result": reply, "session_id": format!("{session_prefix}-{seq}")})
+            );
+            Ok(0)
+        }
+    }
+}
+
+fn emit(codex: bool, seq: u64, act: FakeAction, reply: &str) -> Result<i32, String> {
+    if !codex {
+        return emit_result_json("claude-s", seq, act, reply);
+    }
+    match act {
+        FakeAction::FailExit17 | FakeAction::Fail429RateLimit => {
+            let (code, cx) = if act == FakeAction::FailExit17 {
+                (17, "simulated failure")
             } else {
                 (
                     1,
                     "HTTP 429 Too Many Requests · resets 2099-01-01T00:00:00Z",
-                    "You've hit your limit · resets 2099-01-01T00:00:00Z",
                 )
             };
-            if codex {
-                eprintln!("{cx}");
-                Ok(code)
-            } else {
-                println!(
-                    "{}",
-                    json!({"type": "result", "is_error": true, "result": cl})
-                );
-                Ok(if act == FakeAction::Fail429RateLimit {
-                    0
-                } else {
-                    code
-                })
-            }
+            eprintln!("{cx}");
+            Ok(code)
         }
-        _ if codex => {
+        _ => {
             println!(
                 "{}",
                 json!({"type": "thread.started", "thread_id": format!("codex-th-{seq}")})
@@ -702,13 +778,6 @@ fn emit(codex: bool, seq: u64, act: FakeAction, reply: &str) -> Result<i32, Stri
             );
             println!(
                 r#"{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}"#
-            );
-            Ok(0)
-        }
-        _ => {
-            println!(
-                "{}",
-                json!({"type": "result", "result": reply, "session_id": format!("claude-s-{seq}")})
             );
             Ok(0)
         }
@@ -734,6 +803,61 @@ fn is_agy_probe_invocation(args: &[String]) -> bool {
             args.first().map(String::as_str),
             Some("auth" | "login" | "status" | "whoami" | "models" | "usage")
         )
+}
+
+fn is_cursor_probe_invocation(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| matches!(a.as_str(), "--version" | "-v" | "-V" | "--help" | "-h"))
+        || matches!(
+            args.first().map(String::as_str),
+            Some("auth" | "login" | "status" | "whoami" | "models")
+        )
+}
+
+fn run_cursor(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
+    if !is_cursor_turn_invocation(args) {
+        if is_cursor_probe_invocation(args) {
+            if args
+                .iter()
+                .any(|a| a == "--version" || a == "-v" || a == "-V")
+            {
+                println!("cursor-cli 1.0.0-fake");
+            } else if matches!(args.first().map(String::as_str), Some("auth" | "login")) {
+                println!("{}", json!({"loggedIn": true}));
+            }
+            return Ok(0);
+        }
+        let rec = InvocationRecord {
+            provider: "cursor".into(),
+            account_env_key: rel_acct("cursor", &ctx.cfg.sandbox_root),
+            prompt_text: args.join(" "),
+            cwd: record_cwd(&ctx.cfg.sandbox_root),
+            ..InvocationRecord::default()
+        };
+        let _ = ctx.record(rec, &BTreeMap::new());
+        return Err(format!("unexpected non-turn cursor invocation: {args:?}"));
+    }
+    let flags = fvals(args, "--mode")
+        .into_iter()
+        .map(|v| format!("--mode={v}"))
+        .collect();
+    let bypass_flags = collect_dangerous_flags(args, CURSOR_VALUE_FLAGS);
+    let rec = InvocationRecord {
+        provider: "cursor".into(),
+        model: fval(args, "--model"),
+        account_env_key: rel_acct("cursor", &ctx.cfg.sandbox_root),
+        prompt_text: extract_print_prompt(args, CURSOR_VALUE_FLAGS),
+        resume_token: fval(args, "--resume"),
+        sandbox_flags: flags,
+        bypass_flags,
+        cwd: record_cwd(&ctx.cfg.sandbox_root),
+        ..InvocationRecord::default()
+    };
+    let (seq, act, reply, delay_ms) = ctx.record(rec, &BTreeMap::new())?;
+    if delay_ms > 0 {
+        thread::sleep(Duration::from_millis(delay_ms));
+    }
+    emit_result_json("cursor-s", seq, act, &reply)
 }
 
 fn run_claude(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
@@ -772,7 +896,7 @@ fn run_claude(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
         effort: fval(args, "--effort"),
         account_env_key: rel_acct("claude", &ctx.cfg.sandbox_root),
         instructions_text: fval(args, "--append-system-prompt"),
-        prompt_text: fval(args, "-p").unwrap_or_default(),
+        prompt_text: extract_print_prompt(args, CLAUDE_VALUE_FLAGS),
         resume_token: fval(args, "--resume"),
         sandbox_flags: flags,
         bypass_flags,
@@ -2455,7 +2579,7 @@ mod tests {
                 &sd,
                 "--",
                 "-p",
-                CLAUDE_BYPASS,
+                "safe claude",
                 "--output-format",
                 "stream-json",
                 "--settings",
@@ -2692,6 +2816,204 @@ mod tests {
             read_invocations_strict(&state_dir.join("invocations.jsonl")).expect("read bad inv");
         assert_eq!(recs_after_bad.len(), 2);
         assert!(recs_after_bad[1].prompt_text.contains("unknown-subcommand"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fake_cli_records_cursor_turns_and_probes() {
+        let root = temp_root("cursor-provider");
+        let state_dir = root.join("fake");
+        fs::create_dir_all(&state_dir).expect("state_dir");
+        let cfg = FakeCliStateConfig {
+            sandbox_root: root.display().to_string(),
+            providers: BTreeMap::from([("cursor".into(), FakeProviderSpec::default())]),
+            audit_env: false,
+        };
+        fs::write(
+            state_dir.join("state.json"),
+            serde_json::to_vec(&cfg).expect("state json"),
+        )
+        .expect("write state");
+        fs::write(state_dir.join("invocations.jsonl"), "").expect("init jsonl");
+        let sd = state_dir.display().to_string();
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            run_fake_cli_main(&to_vec(&[
+                "--provider",
+                "cursor",
+                "--state-dir",
+                &sd,
+                "--",
+                "--version",
+            ])),
+            0
+        );
+        assert!(
+            read_invocations_strict(&state_dir.join("invocations.jsonl"))
+                .expect("strict read")
+                .is_empty()
+        );
+
+        assert_eq!(
+            run_fake_cli_main(&to_vec(&[
+                "--provider",
+                "cursor",
+                "--state-dir",
+                &sd,
+                "--",
+                "-p",
+                "cursor prompt text",
+                "--output-format",
+                "json",
+                "--model",
+                "cursor-fast",
+                "--mode",
+                "plan",
+            ])),
+            0
+        );
+
+        assert_ne!(
+            run_fake_cli_main(&to_vec(&[
+                "--provider",
+                "cursor",
+                "--state-dir",
+                &sd,
+                "--",
+                "unknown-subcommand",
+                "payload",
+            ])),
+            0
+        );
+
+        let recs = read_invocations_strict(&state_dir.join("invocations.jsonl")).expect("read");
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].provider, "cursor");
+        assert_eq!(recs[0].prompt_text, "cursor prompt text");
+        assert_eq!(recs[0].model.as_deref(), Some("cursor-fast"));
+        assert!(recs[0].sandbox_flags.iter().any(|f| f == "--mode=plan"));
+        assert_eq!(recs[1].provider, "cursor");
+        assert!(recs[1].prompt_text.contains("unknown-subcommand"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fake_cli_claude_print_flag_handles_bypass_and_probe_args() {
+        const CLAUDE_BYPASS: &str = "--dangerously-skip-permissions";
+        let root = temp_root("claude-print-flag");
+        let state_dir = root.join("fake");
+        fs::create_dir_all(&state_dir).expect("state_dir");
+        let cfg = FakeCliStateConfig {
+            sandbox_root: root.display().to_string(),
+            providers: BTreeMap::from([("claude".into(), FakeProviderSpec::default())]),
+            audit_env: false,
+        };
+        fs::write(
+            state_dir.join("state.json"),
+            serde_json::to_vec(&cfg).expect("state json"),
+        )
+        .expect("write state");
+        fs::write(state_dir.join("invocations.jsonl"), "").expect("init jsonl");
+        let sd = state_dir.display().to_string();
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            run_fake_cli_main(&to_vec(&[
+                "--provider",
+                "claude",
+                "--state-dir",
+                &sd,
+                "--",
+                "-p",
+                CLAUDE_BYPASS,
+                "--output-format",
+                "stream-json",
+                "real prompt",
+            ])),
+            0
+        );
+
+        assert_eq!(
+            run_fake_cli_main(&to_vec(&[
+                "--provider",
+                "claude",
+                "--state-dir",
+                &sd,
+                "--",
+                "-p",
+                "--version",
+            ])),
+            0
+        );
+
+        assert_eq!(
+            run_fake_cli_main(&to_vec(&[
+                "--provider",
+                "claude",
+                "--state-dir",
+                &sd,
+                "--",
+                "-p",
+                "--",
+                "--version",
+            ])),
+            0
+        );
+
+        assert_eq!(
+            run_fake_cli_main(&to_vec(&[
+                "--provider",
+                "claude",
+                "--state-dir",
+                &sd,
+                "--",
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--model",
+                "claude-sonnet-4-6",
+                "--help",
+            ])),
+            0
+        );
+
+        assert_eq!(
+            run_fake_cli_main(&to_vec(&[
+                "--provider",
+                "claude",
+                "--state-dir",
+                &sd,
+                "--",
+                "-p",
+                "--",
+                CLAUDE_BYPASS,
+            ])),
+            0
+        );
+
+        let recs = read_invocations_strict(&state_dir.join("invocations.jsonl")).expect("read");
+        assert_eq!(recs.len(), 5);
+
+        assert_eq!(recs[0].provider, "claude");
+        assert_eq!(recs[0].bypass_flags, vec![CLAUDE_BYPASS]);
+        assert_eq!(recs[0].prompt_text, "real prompt");
+
+        assert_eq!(recs[1].provider, "claude");
+        assert!(recs[1].bypass_flags.is_empty());
+
+        assert_eq!(recs[2].provider, "claude");
+        assert_eq!(recs[2].prompt_text, "--version");
+        assert!(recs[2].bypass_flags.is_empty());
+
+        assert_eq!(recs[3].provider, "claude");
+        assert_eq!(recs[3].model.as_deref(), Some("claude-sonnet-4-6"));
+
+        assert_eq!(recs[4].provider, "claude");
+        assert_eq!(recs[4].prompt_text, CLAUDE_BYPASS);
+        assert!(recs[4].bypass_flags.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

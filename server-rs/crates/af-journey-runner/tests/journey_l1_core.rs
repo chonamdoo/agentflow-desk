@@ -447,6 +447,42 @@ async fn expect_fail_cli_distinguishes_assertion_failure_pass_and_harness_errors
         "{prereq_stderr}"
     );
 
+    let last_step_404_path = dir.join("last-step-404.journey.json");
+    fs::write(
+        &last_step_404_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "EF-last-step-404",
+            "title": "last step 404 precondition failure must exit 2 not 0",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [{
+                "id": "s1-final-404",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "broken final route returns 404",
+                "api": { "method": "GET", "path": "/api/nonexistent-final-endpoint", "expectStatus": 403 }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write last step 404");
+    let last_404_out = run_ef(&last_step_404_path, &p.server_bin);
+    let last_404_stderr = String::from_utf8_lossy(&last_404_out.stderr);
+    assert_eq!(
+        last_404_out.status.code(),
+        Some(2),
+        "stdout={} stderr={last_404_stderr}",
+        String::from_utf8_lossy(&last_404_out.stdout)
+    );
+    assert!(
+        last_404_stderr.contains("precondition failed"),
+        "{last_404_stderr}"
+    );
+
     let unresolved_var_path = dir.join("unresolved-var.journey.json");
     fs::write(
         &unresolved_var_path,
@@ -478,10 +514,20 @@ async fn expect_fail_cli_distinguishes_assertion_failure_pass_and_harness_errors
         String::from_utf8_lossy(&unres_out.stderr)
     );
 
-    let bad_schema_path = dir.join("bad-schema.journey.json");
+    let bad_schema_dir =
+        std::env::temp_dir().join(format!("af-expect-fail-bad-schema-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&bad_schema_dir);
+    fs::create_dir_all(&bad_schema_dir).expect("mkdir bad schema");
+    let bad_schema_path = bad_schema_dir.join("bad-schema.journey.json");
     fs::write(&bad_schema_path, r#"{"schemaVersion": 99}"#).expect("write bad schema");
     let schema_out = run_ef(&bad_schema_path, &p.server_bin);
-    assert_eq!(schema_out.status.code(), Some(2));
+    let schema_stderr = String::from_utf8_lossy(&schema_out.stderr);
+    assert_eq!(schema_out.status.code(), Some(2), "stderr={schema_stderr}");
+    assert!(
+        schema_stderr.contains("unsupported schemaVersion 99"),
+        "stderr={schema_stderr}"
+    );
+    let _ = fs::remove_dir_all(&bad_schema_dir);
 
     let missing_srv = dir.join("nonexistent-af-desk-server");
     let srv_out = run_ef(&red_path, &missing_srv);
@@ -504,7 +550,16 @@ async fn expect_fail_cli_distinguishes_assertion_failure_pass_and_harness_errors
         .arg(&p.migrations_dir)
         .output()
         .expect("spawn no match");
-    assert_eq!(no_match_out.status.code(), Some(2));
+    let no_match_stderr = String::from_utf8_lossy(&no_match_out.stderr);
+    assert_eq!(
+        no_match_out.status.code(),
+        Some(2),
+        "stderr={no_match_stderr}"
+    );
+    assert!(
+        no_match_stderr.contains("no matching journeys"),
+        "expected no matching journeys branch, got stderr={no_match_stderr}"
+    );
 
     let bad_db_path = dir.join("bad-db.journey.json");
     fs::write(
@@ -534,6 +589,95 @@ async fn expect_fail_cli_distinguishes_assertion_failure_pass_and_harness_errors
     assert_eq!(db_out.status.code(), Some(2));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn expect_fail_default_dir_uses_journeys_redlist_without_dir_flag() {
+    let p = ensure_paths();
+    let fake_repo =
+        std::env::temp_dir().join(format!("af-expect-fail-default-dir-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&fake_repo);
+    fs::create_dir_all(fake_repo.join("server-rs/crates/af-desk-db/migrations"))
+        .expect("mkdir migrations marker");
+    fs::create_dir_all(fake_repo.join("tests/journeys-redlist")).expect("mkdir redlist");
+    fs::create_dir_all(fake_repo.join("tests/journeys")).expect("mkdir journeys");
+
+    let red_path = fake_repo.join("tests/journeys-redlist/ef-default.journey.json");
+    fs::write(
+        &red_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "EF-default",
+            "title": "default redlist directory journey",
+            "category": "regression",
+            "ciBucket": "nightly",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [{
+                "id": "s1-default-red",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "health returns 200 instead of 403",
+                "api": { "method": "GET", "path": "/api/health", "expectStatus": 403 }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write default red");
+
+    let norm_path = fake_repo.join("tests/journeys/norm-pass.journey.json");
+    fs::write(
+        &norm_path,
+        json!({
+            "schemaVersion": 1,
+            "id": "NORM-pass",
+            "title": "normal directory journey must not be selected by expect-fail default dir",
+            "category": "smoke",
+            "ciBucket": "ci1",
+            "tiers": ["T0_fake"],
+            "maxLiveTurns": 0,
+            "fixtures": { "fakeProviders": { "claude": { "mode": "ok" } } },
+            "steps": [{
+                "id": "s1-norm-pass",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "health returns 200",
+                "api": { "method": "GET", "path": "/api/health", "expectStatus": 200 }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write norm pass");
+
+    let out = Command::new(&p.runner_bin)
+        .current_dir(&fake_repo)
+        .args(["run", "--tier", "fake", "--expect-fail"])
+        .arg("--server-bin")
+        .arg(&p.server_bin)
+        .arg("--migrations-dir")
+        .arg(&p.migrations_dir)
+        .output()
+        .expect("spawn expect-fail default dir");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("still red (expected): EF-default"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("tests/journeys-redlist/ef-default.journey.json"),
+        "stdout={stdout}"
+    );
+    assert!(!stdout.contains("NORM-pass"), "stdout={stdout}");
+    assert!(!stderr.contains("NORM-pass"), "stderr={stderr}");
+
+    let _ = fs::remove_dir_all(&fake_repo);
 }
 
 #[tokio::test]
@@ -623,7 +767,8 @@ async fn no_invocations_assert_checks_all_and_per_provider_end_to_end() {
             "fakeProviders": {
                 "claude": { "mode": "ok" },
                 "codex": { "mode": "ok" },
-                "agy": { "mode": "ok" }
+                "agy": { "mode": "ok" },
+                "cursor": { "mode": "ok" }
             }
         },
         "steps": [
@@ -711,6 +856,42 @@ async fn no_invocations_assert_checks_all_and_per_provider_end_to_end() {
             } if message.contains("expected 0 provider invocations")
         ),
         "{fa_err:?}"
+    );
+
+    let mut cursor_unused = doc.clone();
+    cursor_unused["steps"].as_array_mut().expect("steps").pop();
+    cursor_unused["steps"]
+        .as_array_mut()
+        .expect("steps")
+        .push(json!({
+            "id": "s3-assert-no-cursor",
+            "tier": "T0",
+            "actor": "clientA",
+            "intent": "cursor was stubbed and never invoked",
+            "fakeAssert": { "noInvocations": { "provider": "cursor" } }
+        }));
+    let cu_spec = parse_and_validate_journey(&cursor_unused.to_string()).expect("cursor spec");
+    let cu_rep = run_journey_t0_classified(&cu_spec, &paths)
+        .await
+        .expect("cursor unused passes");
+    assert_eq!(cu_rep.invocations, 1);
+
+    let mut racy_spec = ok_spec.clone();
+    racy_spec.steps[1].api.as_mut().expect("api").wait_terminal = None;
+    racy_spec.steps[1]
+        .fake_assert
+        .as_mut()
+        .expect("fa")
+        .recording = None;
+    let racy_err = run_journey_t0_classified(&racy_spec, &paths)
+        .await
+        .expect_err("runtime guard must reject unsettled noInvocations");
+    assert!(
+        matches!(
+            racy_err,
+            JourneyError::Harness(ref m) if m.contains("requires waitTerminal")
+        ),
+        "{racy_err:?}"
     );
 }
 

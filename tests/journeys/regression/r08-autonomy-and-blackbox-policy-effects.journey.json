@@ -27,6 +27,9 @@
       },
       "agy": {
         "mode": "ok"
+      },
+      "cursor": {
+        "mode": "ok"
       }
     }
   },

@@ -19,8 +19,9 @@ use crate::sandbox::{OutOfProcessSandbox, RunnerPaths, SANDBOX_TOKEN, SandboxLau
 use crate::schema::LocalSiteKind::{self, LocalFakeBlog, LocalFakeEditor, LocalResearchFixtures};
 use crate::schema::{
     AfRecordingAssert, FakeControl, FakeProviderSpec, FileAssert, GhRecordingAssert, JourneySpec,
-    JourneyTier, NoInvocationsAssert, RecordingAssert, SUPPORTED_PROVIDERS, SiteAssert, StepTier,
-    actor_mobile_scope,
+    JourneyTier, NoInvocationsAssert, RecordingAssert, SUPPORTED_PROVIDERS, SiteAssert, StepSpec,
+    StepTier, actor_mobile_scope, step_leaves_unsettled_async,
+    validate_no_invocations_step_pairing,
 };
 use crate::ws_db::{CheckError, WsClientPool, check_db_assert_classified};
 
@@ -33,13 +34,20 @@ pub enum JourneyError {
         is_last_step: bool,
         message: String,
     },
+    Precondition {
+        step_id: String,
+        is_last_step: bool,
+        message: String,
+    },
     Harness(String),
 }
 
 impl JourneyError {
     pub fn into_message(self) -> String {
         match self {
-            Self::Assertion { message, .. } | Self::Harness(message) => message,
+            Self::Assertion { message, .. }
+            | Self::Precondition { message, .. }
+            | Self::Harness(message) => message,
         }
     }
 }
@@ -47,7 +55,66 @@ impl JourneyError {
 impl fmt::Display for JourneyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Assertion { message, .. } | Self::Harness(message) => f.write_str(message),
+            Self::Assertion { message, .. }
+            | Self::Precondition { message, .. }
+            | Self::Harness(message) => f.write_str(message),
+        }
+    }
+}
+
+fn step_has_downstream_assertions(step: &StepSpec) -> bool {
+    let api_checks = step.api.as_ref().is_some_and(|a| {
+        a.wait_terminal.is_some()
+            || !a.expect_json.is_empty()
+            || !a.expect_json_contains.is_empty()
+            || !a.expect_json_not_contains.is_empty()
+            || !a.expect_json_absent.is_empty()
+            || !a.expect_response_not_contains.is_empty()
+            || !a.expect_array_any.is_empty()
+            || !a.expect_array_none.is_empty()
+    });
+    api_checks
+        || !step.ws_assert.is_empty()
+        || step.fake_assert.is_some()
+        || step.profile_assert.is_some()
+        || !step.db_assert.is_empty()
+        || step.site_assert.is_some()
+        || !step.file_assert.is_empty()
+}
+
+fn is_precondition_status_mismatch(
+    step: &StepSpec,
+    actual_status: u16,
+    expected_status: u16,
+) -> bool {
+    if matches!(actual_status, 401 | 404 | 405 | 500..=599) {
+        return true;
+    }
+    (200..300).contains(&expected_status) && step_has_downstream_assertions(step)
+}
+
+fn classify_api_status_mismatch(
+    step: &StepSpec,
+    is_last_step: bool,
+    actual_status: u16,
+    expected_status: u16,
+    resp: &Value,
+) -> JourneyError {
+    let message = format!(
+        "{}: status {actual_status} != {expected_status} ({resp})",
+        step.id
+    );
+    if is_precondition_status_mismatch(step, actual_status, expected_status) {
+        JourneyError::Precondition {
+            step_id: step.id.clone(),
+            is_last_step,
+            message,
+        }
+    } else {
+        JourneyError::Assertion {
+            step_id: step.id.clone(),
+            is_last_step,
+            message,
         }
     }
 }
@@ -149,6 +216,26 @@ pub fn evaluate_expect_fail(
             journey_id: journey_id.to_string(),
             path: path.to_path_buf(),
         },
+        Err(JourneyError::Precondition {
+            step_id,
+            is_last_step: false,
+            message,
+        }) => ExpectFailOutcome::HarnessError {
+            journey_id: journey_id.to_string(),
+            path: path.to_path_buf(),
+            error: format!(
+                "prerequisite step '{step_id}' failed before final assertion: {message}"
+            ),
+        },
+        Err(JourneyError::Precondition {
+            step_id,
+            is_last_step: true,
+            message,
+        }) => ExpectFailOutcome::HarnessError {
+            journey_id: journey_id.to_string(),
+            path: path.to_path_buf(),
+            error: format!("precondition failed in final step '{step_id}': {message}"),
+        },
         Err(JourneyError::Harness(error)) => ExpectFailOutcome::HarnessError {
             journey_id: journey_id.to_string(),
             path: path.to_path_buf(),
@@ -165,18 +252,37 @@ pub struct JourneyRunReport {
     pub invocations: usize,
 }
 
+const RUNNER_VAR_PREFIXES: [&str; 8] = [
+    "$VAR_",
+    "$REPO_",
+    "$SKILL_",
+    "$SITE_",
+    "$DATA_",
+    "$WS_",
+    "$SANDBOX_",
+    "$CANON_",
+];
+
 fn find_unresolved_var(text: &str) -> Option<String> {
-    let mut rest = text;
-    while let Some(pos) = rest.find("$VAR_") {
-        let after = &rest[pos + 5..];
-        let len = after
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-            .count();
-        if len > 0 {
-            return Some(rest[pos..pos + 5 + len].to_string());
+    let mut i = 0;
+    while let Some(rel) = text[i..].find('$') {
+        let pos = i + rel;
+        let rest = &text[pos..];
+        for prefix in RUNNER_VAR_PREFIXES {
+            if let Some(after) = rest.strip_prefix(prefix) {
+                let len = after
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count();
+                if len > 0 {
+                    return Some(rest[..prefix.len() + len].to_string());
+                }
+            }
         }
-        rest = &rest[pos + 5..];
+        i = pos + 1;
+        if i >= text.len() {
+            break;
+        }
     }
     None
 }
@@ -1101,12 +1207,14 @@ pub async fn run_journey_t0_classified(
         }
     }
     if !spec.fixtures.fake_script.is_empty() {
-        let val = subst_val(
+        let val = subst_val_checked(
+            "fixtures.fakeScript",
             &serde_json::to_value(&spec.fixtures.fake_script)
                 .map_err(|e| JourneyError::Harness(e.to_string()))?,
             &vars,
             &jvars,
-        );
+        )
+        .map_err(|e| JourneyError::Harness(e.into_message()))?;
         let bytes = serde_json::to_vec(&val).map_err(|e| JourneyError::Harness(e.to_string()))?;
         atomic_write_bytes(&sb.path("fake/fake-script.json"), &bytes)
             .map_err(JourneyError::Harness)?;
@@ -1119,9 +1227,15 @@ pub async fn run_journey_t0_classified(
     let mut executed = 0usize;
 
     let res = async {
+        let mut unsettled_async_step: Option<&str> = None;
         for (idx, step) in executable_steps.iter().enumerate() {
             let is_last_step = idx + 1 == executable_steps.len();
             let step_assert = |message: String| JourneyError::Assertion {
+                step_id: step.id.clone(),
+                is_last_step,
+                message,
+            };
+            let step_precondition = |message: String| JourneyError::Precondition {
                 step_id: step.id.clone(),
                 is_last_step,
                 message,
@@ -1167,7 +1281,7 @@ pub async fn run_journey_t0_classified(
                             Err(e) => return Err(JourneyError::Harness(e)),
                         }
                         if Instant::now() >= deadline {
-                            return Err(step_assert(format!(
+                            return Err(step_precondition(format!(
                                 "{}: timeout waiting for {target_n} invocations",
                                 step.id
                             )));
@@ -1231,14 +1345,20 @@ pub async fn run_journey_t0_classified(
                             .map_err(JourneyError::Harness)?
                     };
                     let code = st.as_u16();
-                    let err = if code != api.expect_status {
-                        Some(CheckError::Assertion(format!(
-                            "{}: status {code} != {} ({resp})",
-                            step.id, api.expect_status
-                        )))
-                    } else {
-                        check_api_assertions(&step.id, api, &resp, &vars, &jvars).err()
-                    };
+                    if code != api.expect_status {
+                        if poll_deadline.is_some_and(|dl| Instant::now() < dl) {
+                            sleep(Duration::from_millis(25)).await;
+                            continue;
+                        }
+                        return Err(classify_api_status_mismatch(
+                            step,
+                            is_last_step,
+                            code,
+                            api.expect_status,
+                            &resp,
+                        ));
+                    }
+                    let err = check_api_assertions(&step.id, api, &resp, &vars, &jvars).err();
                     match (err, poll_deadline) {
                         (None, _) => break resp,
                         (Some(CheckError::Harness(e)), _) => return Err(JourneyError::Harness(e)),
@@ -1252,7 +1372,7 @@ pub async fn run_journey_t0_classified(
                     Some("session") => {
                         let sid = resp["sessionId"]
                             .as_str()
-                            .ok_or_else(|| step_assert("missing sessionId".into()))?;
+                            .ok_or_else(|| step_precondition("missing sessionId".into()))?;
                         let snap = sb
                             .wait_for_session_terminal_classified(sid)
                             .await
@@ -1278,15 +1398,15 @@ pub async fn run_journey_t0_classified(
                     Some("bot") => {
                         let bid = resp["botId"]
                             .as_str()
-                            .ok_or_else(|| step_assert("missing botId".into()))?;
+                            .ok_or_else(|| step_precondition("missing botId".into()))?;
                         let cid = resp["conversationId"]
                             .as_str()
-                            .ok_or_else(|| step_assert("missing conversationId".into()))?;
+                            .ok_or_else(|| step_precondition("missing conversationId".into()))?;
                         let mid =
                             resp["assistantMessage"]["messageId"]
                                 .as_str()
                                 .ok_or_else(|| {
-                                    step_assert("missing assistantMessage.messageId".into())
+                                    step_precondition("missing assistantMessage.messageId".into())
                                 })?;
                         let payload = sb
                             .wait_for_bot_terminal_classified(bid, cid, mid)
@@ -1311,7 +1431,7 @@ pub async fn run_journey_t0_classified(
                     Some("room") => {
                         let rid = resp["roomId"]
                             .as_str()
-                            .ok_or_else(|| step_assert("missing roomId".into()))?;
+                            .ok_or_else(|| step_precondition("missing roomId".into()))?;
                         let room = sb
                             .wait_for_room_terminal_classified(rid)
                             .await
@@ -1331,7 +1451,7 @@ pub async fn run_journey_t0_classified(
                             .as_str()
                             .or_else(|| extract_project_id_from_path(&path))
                             .or_else(|| vars.get("VAR_PID").map(String::as_str))
-                            .ok_or_else(|| step_assert("missing projectId".into()))?;
+                            .ok_or_else(|| step_precondition("missing projectId".into()))?;
                         let min_at = resp["updatedAt"].as_str().unwrap_or("");
                         let synchronous_pass_done = resp["action"]
                             .as_str()
@@ -1351,10 +1471,10 @@ pub async fn run_journey_t0_classified(
                         let bid = resp["botId"]
                             .as_str()
                             .or_else(|| vars.get("VAR_BOT_ID").map(String::as_str))
-                            .ok_or_else(|| step_assert("missing botId".into()))?;
+                            .ok_or_else(|| step_precondition("missing botId".into()))?;
                         let rid = resp["runId"]
                             .as_str()
-                            .ok_or_else(|| step_assert("missing runId".into()))?;
+                            .ok_or_else(|| step_precondition("missing runId".into()))?;
                         let run = sb
                             .wait_for_bot_run_terminal_classified(bid, rid)
                             .await
@@ -1411,6 +1531,8 @@ pub async fn run_journey_t0_classified(
                         .map_err(|e| map_check(&step.id, is_last_step, e))?;
                 }
                 if let Some(no_inv) = &fa.no_invocations {
+                    validate_no_invocations_step_pairing(step, unsettled_async_step)
+                        .map_err(JourneyError::Harness)?;
                     let required: Vec<&str> = match no_inv.provider.as_deref() {
                         Some(p) => vec![p],
                         None => SUPPORTED_PROVIDERS.to_vec(),
@@ -1463,6 +1585,9 @@ pub async fn run_journey_t0_classified(
             for fa in &step.file_assert {
                 check_file_assert(&step.id, &sb, fa, &vars)
                     .map_err(|e| map_check(&step.id, is_last_step, e))?;
+            }
+            if unsettled_async_step.is_none() && step_leaves_unsettled_async(step) {
+                unsettled_async_step = Some(step.id.as_str());
             }
         }
         sb.read_invocations()
@@ -1893,5 +2018,165 @@ mod tests {
             )
             .is_err()
         );
+        let cursor_rec = InvocationRecord {
+            seq: 3,
+            provider: "cursor".into(),
+            ..InvocationRecord::default()
+        };
+        assert!(
+            check_no_invocations(
+                "n5",
+                std::slice::from_ref(&cursor_rec),
+                &NoInvocationsAssert { provider: None }
+            )
+            .is_err()
+        );
+        assert!(
+            check_no_invocations(
+                "n6",
+                std::slice::from_ref(&cursor_rec),
+                &NoInvocationsAssert {
+                    provider: Some("cursor".into())
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            check_no_invocations(
+                "n7",
+                &recs,
+                &NoInvocationsAssert {
+                    provider: Some("cursor".into())
+                }
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn expect_fail_classifies_last_step_precondition_failures_as_harness_not_still_red() {
+        let path = Path::new("tests/journeys-redlist/x99-last-step.journey.json");
+        let deny_step = StepSpec {
+            id: "s-deny".into(),
+            api: Some(ApiStep {
+                method: "POST".into(),
+                path: "/api/automations/a1/run".into(),
+                expect_status: 403,
+                ..ApiStep::default()
+            }),
+            ..StepSpec::default()
+        };
+        let err_404 = classify_api_status_mismatch(&deny_step, true, 404, 403, &json!({}));
+        assert!(matches!(err_404, JourneyError::Precondition { .. }));
+        let out_404 = evaluate_expect_fail("X99", path, Err(err_404));
+        assert_eq!(out_404.exit_code(), 2);
+        assert!(out_404.format_message().contains("precondition failed"));
+
+        let err_500 = classify_api_status_mismatch(&deny_step, true, 500, 403, &json!({}));
+        assert_eq!(
+            evaluate_expect_fail("X99", path, Err(err_500)).exit_code(),
+            2
+        );
+
+        let err_200_vs_403 = classify_api_status_mismatch(&deny_step, true, 200, 403, &json!({}));
+        assert!(matches!(
+            err_200_vs_403,
+            JourneyError::Assertion {
+                is_last_step: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            evaluate_expect_fail("X99", path, Err(err_200_vs_403)).exit_code(),
+            0
+        );
+
+        let mut downstream_step = StepSpec {
+            id: "s-bot".into(),
+            api: Some(ApiStep {
+                method: "POST".into(),
+                path: "/api/bots/b1/messages".into(),
+                expect_status: 201,
+                wait_terminal: Some("bot".into()),
+                expect_terminal_status: Some("failed".into()),
+                ..ApiStep::default()
+            }),
+            ..StepSpec::default()
+        };
+        let err_400_precond =
+            classify_api_status_mismatch(&downstream_step, true, 400, 201, &json!({}));
+        assert!(matches!(err_400_precond, JourneyError::Precondition { .. }));
+        assert_eq!(
+            evaluate_expect_fail("X99", path, Err(err_400_precond)).exit_code(),
+            2
+        );
+
+        downstream_step.api = Some(ApiStep {
+            method: "GET".into(),
+            path: "/api/bots/b1".into(),
+            expect_status: 200,
+            expect_json: BTreeMap::from([("/state".into(), json!("paused"))]),
+            ..ApiStep::default()
+        });
+        let err_json_precond =
+            classify_api_status_mismatch(&downstream_step, true, 409, 200, &json!({}));
+        assert!(matches!(
+            err_json_precond,
+            JourneyError::Precondition { .. }
+        ));
+        assert_eq!(
+            evaluate_expect_fail("X99", path, Err(err_json_precond)).exit_code(),
+            2
+        );
+
+        let promise_err = JourneyError::Assertion {
+            step_id: "s-bot".into(),
+            is_last_step: true,
+            message: "s-bot: bot terminal status 'done' != 'failed'".into(),
+        };
+        assert_eq!(
+            evaluate_expect_fail("X99", path, Err(promise_err)).exit_code(),
+            0
+        );
+    }
+
+    #[test]
+    fn unresolved_var_detection_covers_all_runner_prefixes_without_shell_false_positives() {
+        let vars = BTreeMap::new();
+        let jvars = BTreeMap::new();
+        for template in [
+            "/api/projects/$VAR_MISSING",
+            "$REPO_MISSING/README.md",
+            "$SKILL_DIR_MISSING/SKILL.md",
+            "$DATA_DIR/agentflow.db",
+            "$SITE_BLOG/posts",
+            "$WS_ROOT/bots/b1",
+            "$SANDBOX_HOME/.config",
+            "$CANON_REPO_MAIN/src",
+        ] {
+            let err = subst_str_checked("s-unres", template, &vars)
+                .expect_err("must reject unresolved template");
+            assert!(
+                matches!(err, CheckError::Harness(ref m) if m.contains("unresolved variable")),
+                "{template} -> {err:?}"
+            );
+            let val_err = subst_val_checked("s-unres", &json!({ "v": template }), &vars, &jvars)
+                .expect_err("must reject unresolved val template");
+            assert!(
+                matches!(val_err, CheckError::Harness(ref m) if m.contains("unresolved variable")),
+                "{template} -> {val_err:?}"
+            );
+        }
+        for allowed in [
+            "$HOME/.local/bin",
+            "$PATH",
+            "$USER",
+            "$FETCHED_CONTENT",
+            "cost $50 total",
+        ] {
+            let ok = subst_str_checked("s-ok", allowed, &vars)
+                .unwrap_or_else(|e| panic!("must allow {allowed}: {e:?}"));
+            assert_eq!(ok, allowed);
+        }
     }
 }

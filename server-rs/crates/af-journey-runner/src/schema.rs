@@ -390,6 +390,60 @@ fn is_empty_opt_str(v: &Option<String>) -> bool {
     v.as_deref().is_some_and(str::is_empty)
 }
 
+fn is_mutating_http_method(method: &str) -> bool {
+    matches!(
+        method.to_ascii_uppercase().as_str(),
+        "POST" | "PUT" | "PATCH" | "DELETE"
+    )
+}
+
+pub fn is_async_execution_path(path: &str) -> bool {
+    let base = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+    base == "/api/sessions"
+        || base == "/api/rooms"
+        || (base.starts_with("/api/sessions/") && base.ends_with("/messages"))
+        || (base.starts_with("/api/bots/")
+            && (base.ends_with("/messages")
+                || (base.contains("/routines/") && base.ends_with("/run"))))
+        || (base.starts_with("/api/automations/") && base.ends_with("/run"))
+        || (base.starts_with("/api/rooms/") && base.ends_with("/messages"))
+        || (base.starts_with("/api/projects/")
+            && (base.ends_with("/factory/tick") || base.ends_with("/factory/scout")))
+}
+
+pub fn step_leaves_unsettled_async(step: &StepSpec) -> bool {
+    step.api.as_ref().is_some_and(|api| {
+        api.method.eq_ignore_ascii_case("POST")
+            && (200..300).contains(&api.expect_status)
+            && api.wait_terminal.is_none()
+            && is_async_execution_path(&api.path)
+    })
+}
+
+pub fn validate_no_invocations_step_pairing(
+    step: &StepSpec,
+    unsettled_async_step: Option<&str>,
+) -> Result<(), String> {
+    if let Some(prev) = unsettled_async_step {
+        return Err(format!(
+            "step '{}' noInvocations cannot follow unsettled async step '{}' without waitTerminal",
+            step.id, prev
+        ));
+    }
+    if let Some(api) = &step.api
+        && is_mutating_http_method(&api.method)
+        && (200..300).contains(&api.expect_status)
+        && api.wait_terminal.is_none()
+    {
+        return Err(format!(
+            "step '{}' noInvocations on 2xx {} requires waitTerminal to settle before checking invocations",
+            step.id,
+            api.method.to_ascii_uppercase()
+        ));
+    }
+    Ok(())
+}
+
 pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
     let raw_val: Value = serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}"))?;
     if let Some((sid, field)) = has_empty_fake_assert_array(&raw_val) {
@@ -450,6 +504,7 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
     }
     let clients: BTreeSet<&str> = s.clients.iter().map(String::as_str).collect();
     let mut ids = BTreeSet::new();
+    let mut unsettled_async_step: Option<&str> = None;
     for st in &s.steps {
         if st.id.trim().is_empty()
             || st.actor.trim().is_empty()
@@ -528,6 +583,7 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
                 return Err(format!("step '{}' invalid fakeAssert.ghRecording", st.id));
             }
             if let Some(ni) = &fa.no_invocations {
+                validate_no_invocations_step_pairing(st, unsettled_async_step)?;
                 if let Some(prov) = &ni.provider {
                     if !SUPPORTED_PROVIDERS.contains(&prov.as_str()) {
                         return Err(format!(
@@ -609,6 +665,9 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
         };
         if st.db_assert.iter().any(bad_db) {
             return Err(format!("step '{}' invalid dbAssert", st.id));
+        }
+        if unsettled_async_step.is_none() && step_leaves_unsettled_async(st) {
+            unsettled_async_step = Some(st.id.as_str());
         }
     }
     Ok(s)
@@ -757,7 +816,8 @@ mod tests {
         no_inv_all_full["fixtures"]["fakeProviders"] = json!({
             "claude": {"mode": "ok"},
             "codex": {"mode": "ok"},
-            "agy": {"mode": "ok"}
+            "agy": {"mode": "ok"},
+            "cursor": {"mode": "ok"}
         });
         no_inv_all_full["steps"][0]["fakeAssert"] = json!({"noInvocations": {}});
         assert!(chk(no_inv_all_full).is_ok());
@@ -926,5 +986,93 @@ mod tests {
             doc.pointer("/$defs/recordingAssert/properties/bypassFlagsNotContains")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn validates_no_invocations_requires_settled_or_sync_pairing_and_cursor_support() {
+        let chk = |d: Value| parse_and_validate_journey(&d.to_string());
+
+        let mut cursor_prov = base_doc();
+        cursor_prov["fixtures"]["fakeProviders"] = json!({ "cursor": { "mode": "ok" } });
+        cursor_prov["steps"][0]["fakeAssert"] =
+            json!({ "noInvocations": { "provider": "cursor" } });
+        assert!(
+            chk(cursor_prov).is_ok(),
+            "cursor provider must be supported"
+        );
+
+        let mut missing_cursor = base_doc();
+        missing_cursor["fixtures"]["fakeProviders"] = json!({
+            "claude": { "mode": "ok" },
+            "codex": { "mode": "ok" },
+            "agy": { "mode": "ok" }
+        });
+        missing_cursor["steps"][0]["fakeAssert"] = json!({ "noInvocations": {} });
+        assert!(
+            chk(missing_cursor).is_err(),
+            "noInvocations without provider must require cursor stubbed too"
+        );
+
+        let mut racy_same_step = base_doc();
+        racy_same_step["steps"][0]["api"] = json!({
+            "method": "POST",
+            "path": "/api/sessions",
+            "expectStatus": 201
+        });
+        racy_same_step["steps"][0]["fakeAssert"] = json!({ "noInvocations": {} });
+        assert!(
+            chk(racy_same_step).is_err(),
+            "2xx POST without waitTerminal must reject noInvocations"
+        );
+
+        let mut racy_cross_step = base_doc();
+        racy_cross_step["steps"] = json!([
+            {
+                "id": "s1",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "launch session without waiting",
+                "api": { "method": "POST", "path": "/api/sessions", "expectStatus": 201 }
+            },
+            {
+                "id": "s2",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "check noInvocations without settling s1",
+                "fakeAssert": { "noInvocations": {} }
+            }
+        ]);
+        assert!(
+            chk(racy_cross_step).is_err(),
+            "noInvocations after unsettled async step must fail"
+        );
+
+        let mut settled_same_step = base_doc();
+        settled_same_step["steps"][0]["api"] = json!({
+            "method": "POST",
+            "path": "/api/sessions",
+            "expectStatus": 201,
+            "waitTerminal": "session"
+        });
+        settled_same_step["steps"][0]["fakeAssert"] = json!({ "noInvocations": {} });
+        assert!(chk(settled_same_step).is_ok());
+
+        let mut denied_same_step = base_doc();
+        denied_same_step["steps"][0]["api"] = json!({
+            "method": "POST",
+            "path": "/api/sessions",
+            "expectStatus": 403
+        });
+        denied_same_step["steps"][0]["fakeAssert"] = json!({ "noInvocations": {} });
+        assert!(chk(denied_same_step).is_ok());
+
+        let mut get_same_step = base_doc();
+        get_same_step["steps"][0]["api"] = json!({
+            "method": "GET",
+            "path": "/api/setup/status?refresh=1",
+            "expectStatus": 200
+        });
+        get_same_step["steps"][0]["fakeAssert"] = json!({ "noInvocations": {} });
+        assert!(chk(get_same_step).is_ok());
     }
 }

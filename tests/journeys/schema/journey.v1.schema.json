@@ -14,7 +14,7 @@
       "properties": {
         "gitRepos": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["name"], "properties": { "name": { "type": "string", "minLength": 1 }, "initGit": { "type": "boolean" }, "initialFiles": { "type": "object", "additionalProperties": { "type": "string" } } } } },
         "localSites": { "type": "array", "items": { "enum": ["local-fake-blog", "local-fake-editor", "local-research-fixtures"] } },
-        "fakeProviders": { "type": "object", "additionalProperties": false, "properties": { "claude": { "$ref": "#/$defs/fakeProvider" }, "codex": { "$ref": "#/$defs/fakeProvider" }, "agy": { "$ref": "#/$defs/fakeProvider" } } },
+        "fakeProviders": { "type": "object", "additionalProperties": false, "properties": { "claude": { "$ref": "#/$defs/fakeProvider" }, "codex": { "$ref": "#/$defs/fakeProvider" }, "agy": { "$ref": "#/$defs/fakeProvider" }, "cursor": { "$ref": "#/$defs/fakeProvider" } } },
         "fakeScript": { "type": "array", "items": { "type": "object" } },
         "fakeAf": { "type": "boolean" },
         "fakeGh": { "type": "boolean" },
@@ -70,7 +70,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "provider": { "enum": ["claude", "codex", "agy"] }
+        "provider": { "enum": ["claude", "codex", "agy", "cursor"] }
       }
     },
     "afRecordingAssert": {
