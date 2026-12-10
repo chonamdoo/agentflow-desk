@@ -18,10 +18,16 @@ fn effective_write_scope_for_bot(
     let provider_id =
         match crate::bot_chat_runner::resolve_bot_provider_with(db, preference, disabled) {
             Ok((id, _, _)) => Some(id),
-            Err(af_desk_db::DbError::Conflict {
-                code: "provider_disabled",
-                ..
-            }) => None,
+            Err(
+                af_desk_db::DbError::Conflict {
+                    code: "provider_disabled",
+                    ..
+                }
+                | af_desk_db::DbError::InvalidInput {
+                    code: "unknown_provider",
+                    ..
+                },
+            ) => None,
             Err(err) => return Err(err),
         };
     let bot_id = bot.get("botId").and_then(Value::as_str).unwrap_or_default();

@@ -1056,3 +1056,116 @@ async fn r2_unspecified_provider_and_default_model_match_main_and_refuse_disable
 
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn r3_unknown_provider_bot_keeps_listing_200_and_refuses_execution_with_zero_invocations() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+
+    let (st, good_bot) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "r3-good-bot",
+                "slug": "r3-good-bot",
+                "displayName": "R3 Good Bot",
+                "agentHarness": "codex",
+                "instructionsMd": "healthy bot"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{good_bot}");
+
+    let (st, bad_bot) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "r3-unknown-bot",
+                "slug": "r3-unknown-bot",
+                "displayName": "R3 Unknown Harness Bot",
+                "instructionsMd": "corrupted harness bot"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bad_bot}");
+
+    fx.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES ('bot_pref:r3-unknown-bot', ?1, 0)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [r#"{"harness":"legacy-unsupported-harness"}"#],
+            )?;
+            Ok(())
+        })
+        .expect("seed unsupported harness preference");
+
+    let (st, list_body) = fx.req(Method::GET, "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK, "{list_body}");
+    let bots = list_body["bots"].as_array().expect("bots array");
+    assert_eq!(bots.len(), 2, "{list_body}");
+    let bad_entry = bots
+        .iter()
+        .find(|b| b["botId"] == "r3-unknown-bot")
+        .expect("unknown harness bot in list");
+    assert_eq!(
+        bad_entry["providerPreference"]["harness"], "legacy-unsupported-harness",
+        "{bad_entry}"
+    );
+    assert!(
+        bad_entry["effectiveWriteScope"]["direct"]["mode"].is_string(),
+        "{bad_entry}"
+    );
+    let good_entry = bots
+        .iter()
+        .find(|b| b["botId"] == "r3-good-bot")
+        .expect("healthy bot in list");
+    assert!(
+        good_entry["effectiveWriteScope"]["direct"]["mode"].is_string(),
+        "{good_entry}"
+    );
+
+    let (st, detail_body) = fx.req(Method::GET, "/api/bots/r3-unknown-bot", None).await;
+    assert_eq!(st, StatusCode::OK, "{detail_body}");
+    assert!(
+        detail_body["effectiveWriteScope"]["direct"]["mode"].is_string(),
+        "{detail_body}"
+    );
+
+    let (st, board_body) = fx.req(Method::GET, "/api/bots/board", None).await;
+    assert_eq!(st, StatusCode::OK, "{board_body}");
+    assert_eq!(
+        board_body["bots"].as_array().map(Vec::len),
+        Some(2),
+        "{board_body}"
+    );
+
+    let (st, send_resp) = fx
+        .req(
+            Method::POST,
+            "/api/bots/r3-unknown-bot/messages",
+            Some(json!({ "content": "R3_UNKNOWN_HARNESS_EXEC" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{send_resp}");
+    assert_eq!(
+        send_resp["error"]["code"], "unknown_provider",
+        "{send_resp}"
+    );
+    assert_eq!(fx.invocation_lines().len(), 0);
+
+    let (st, good_send) = fx
+        .req(
+            Method::POST,
+            "/api/bots/r3-good-bot/messages",
+            Some(json!({ "content": "R3_GOOD_BOT_OK" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{good_send}");
+    let good_msg = fx.wait_bot_terminal("r3-good-bot").await;
+    assert_eq!(good_msg["phase"], "done", "{good_msg}");
+    assert_eq!(fx.invocation_lines().len(), 1);
+
+    fx.shutdown().await;
+}
