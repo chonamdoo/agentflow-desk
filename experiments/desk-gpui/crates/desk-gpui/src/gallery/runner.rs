@@ -307,7 +307,25 @@ fn render_group(
             ));
         }
         for wanted in entry.expect.map(|expect| expect()).unwrap_or_default() {
-            if !drawn.has_text(&wanted) {
+            if let Some(id) = wanted.strip_prefix("id:") {
+                if !drawn.has_id(id) {
+                    failures.push(format!(
+                        "FAIL fixture-expect-id {key} missing element id {id:?}"
+                    ));
+                }
+            } else if let Some(id) = wanted.strip_prefix("!id:") {
+                if drawn.has_id(id) {
+                    failures.push(format!(
+                        "FAIL fixture-forbid-id {key} forbidden element id {id:?} rendered"
+                    ));
+                }
+            } else if let Some(text) = wanted.strip_prefix("!text:") {
+                if drawn.has_text(text) {
+                    failures.push(format!(
+                        "FAIL fixture-forbid-text {key} forbidden text {text:?} rendered"
+                    ));
+                }
+            } else if !drawn.has_text(&wanted) {
                 failures.push(format!(
                     "FAIL fixture-expect {key} no text node reads {wanted:?}"
                 ));
@@ -366,6 +384,12 @@ impl Rendered {
         self.nodes
             .iter()
             .any(|node| node.text.as_ref().is_some_and(|text| text.text == wanted))
+    }
+
+    pub fn has_id(&self, wanted: &str) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| node.id.as_deref() == Some(wanted))
     }
 
     pub fn violations(&self) -> Vec<Violation> {

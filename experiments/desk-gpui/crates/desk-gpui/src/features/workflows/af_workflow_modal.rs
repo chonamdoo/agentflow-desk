@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use desk_protocol::{
     AfCheckCompositionResponse, AfCompositionFinding, AfCompositionItem, AfCompositionKitStatus,
-    AfCompositionListResponse, AfCompositionSource, AfSaveCompositionRequest, ProviderRegistry,
+    AfCompositionListResponse, AfCompositionSource, AfSaveCompositionRequest, Capabilities,
+    CapabilityId, ProviderRegistry, filter_af_efforts, is_capability_available,
     validate_composition_id,
 };
 use gpui::{
@@ -243,16 +244,19 @@ pub struct AfWorkflowModalState {
     pub raw_diagnostic_detail: Option<String>,
     pub diagnostics_open: bool,
     pub review: ReviewSlotsState,
+    pub capabilities: Option<Capabilities>,
 }
 
 impl AfWorkflowModalState {
     pub fn reset_for_project(&mut self, connection: u64, project_id: String, project_name: String) {
         let registry = self.registry.clone();
+        let capabilities = self.capabilities.clone();
         *self = Self {
             connection,
             project_id,
             project_name,
             registry,
+            capabilities,
             loading: true,
             save_sequence: self.save_sequence,
             ..Self::default()
@@ -261,6 +265,22 @@ impl AfWorkflowModalState {
 
     pub fn set_registry(&mut self, registry: ProviderRegistry) {
         self.registry = registry;
+    }
+
+    pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>) {
+        self.capabilities = capabilities;
+    }
+
+    pub fn stage_models_available(&self) -> bool {
+        is_capability_available(self.capabilities.as_ref(), CapabilityId::AfStageModels)
+    }
+
+    pub fn parallel_review_available(&self) -> bool {
+        is_capability_available(self.capabilities.as_ref(), CapabilityId::AfParallelReview)
+    }
+
+    pub fn effort_max_available(&self) -> bool {
+        is_capability_available(self.capabilities.as_ref(), CapabilityId::AfEffortMax)
     }
 
     fn leave_save_target(&mut self) {
@@ -394,11 +414,14 @@ impl AfWorkflowModalState {
 
     pub fn available_default_efforts(&self) -> Vec<String> {
         let eff = self.effective_default_provider_id();
-        available_af_efforts_for_model(
-            &self.registry,
-            &self.picker_providers,
-            &eff,
-            self.model_default_model.as_deref(),
+        filter_af_efforts(
+            available_af_efforts_for_model(
+                &self.registry,
+                &self.picker_providers,
+                &eff,
+                self.model_default_model.as_deref(),
+            ),
+            self.effort_max_available(),
         )
     }
 
@@ -451,11 +474,14 @@ impl AfWorkflowModalState {
         let prov = eff
             .provider
             .unwrap_or_else(|| self.effective_default_provider_id());
-        available_af_efforts_for_model(
-            &self.registry,
-            &self.picker_providers,
-            &prov,
-            eff.model.as_deref(),
+        filter_af_efforts(
+            available_af_efforts_for_model(
+                &self.registry,
+                &self.picker_providers,
+                &prov,
+                eff.model.as_deref(),
+            ),
+            self.effort_max_available(),
         )
     }
 
@@ -523,6 +549,9 @@ impl AfWorkflowModalState {
     }
 
     pub fn select_step_effort(&mut self, step_id: &str, effort: Option<String>) {
+        if !self.effort_max_available() && effort.as_deref().map(str::trim) == Some("max") {
+            return;
+        }
         let clean_step = step_id.trim().to_string();
         if clean_step.is_empty() {
             return;
@@ -655,6 +684,9 @@ impl AfWorkflowModalState {
     }
 
     pub fn select_default_effort(&mut self, effort: Option<String>) {
+        if !self.effort_max_available() && effort.as_deref().map(str::trim) == Some("max") {
+            return;
+        }
         if self.model_default_model.is_none() {
             self.model_default_effort = None;
         } else {
@@ -1406,7 +1438,8 @@ impl AfWorkflowModalState {
                 connection: self.connection,
                 sequence: self.save_sequence,
                 id: clean_id,
-                model_default: self.model_default_dirty.then(|| self.draft_model_default()),
+                model_default: (self.stage_models_available() && self.model_default_dirty)
+                    .then(|| self.draft_model_default()),
             },
             AfSaveCompositionRequest {
                 project: self.project_id.clone(),
@@ -1630,6 +1663,13 @@ impl AfWorkflowModal {
         self.review_callbacks = Some(callbacks);
     }
 
+    pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
+        if self.state.capabilities != capabilities {
+            self.state.set_capabilities(capabilities);
+            cx.notify();
+        }
+    }
+
     pub fn focus(&self, window: &mut Window) {
         self.focus_handle.focus(window);
     }
@@ -1732,6 +1772,9 @@ impl AfWorkflowModal {
     }
 
     fn trigger_save_model_default(&mut self, cx: &mut Context<Self>) {
+        if !self.state.stage_models_available() {
+            return;
+        }
         match self.state.build_model_default_save_payload() {
             Ok((key, value)) => {
                 self.state.model_default_in_flight =
@@ -1752,6 +1795,9 @@ impl AfWorkflowModal {
     }
 
     fn trigger_reset_model_default(&mut self, cx: &mut Context<Self>) {
+        if !self.state.stage_models_available() {
+            return;
+        }
         let Some(key) = self.state.selected_flow_default_key() else {
             return;
         };
@@ -1762,6 +1808,9 @@ impl AfWorkflowModal {
     }
 
     fn trigger_apply_all_model_defaults(&mut self, cx: &mut Context<Self>) {
+        if !self.state.stage_models_available() {
+            return;
+        }
         let (keys, value) = self.state.build_apply_all_model_defaults_payload();
         self.state.model_default_in_flight = self.state.model_default_in_flight.saturating_add(1);
         (self.callbacks.on_apply_all_model_defaults)(
@@ -2945,16 +2994,22 @@ impl Render for AfWorkflowModal {
                     .child("이 흐름 복제"),
             );
         }
+        let stage_models_available = self.state.stage_models_available();
         for (idx, item) in self.state.builtins.iter().cloned().enumerate() {
             let active = self.state.selected_is_builtin
                 && self.state.selected_id.as_deref() == Some(item.id.as_str());
-            let model_badge = lookup_workflow_default(
-                &self.state.workflow_defaults,
-                &item.selector,
-            )
-            .and_then(|d| {
-                d.badge_label_with_providers_ko(&self.state.registry, &self.state.picker_providers)
-            });
+            let model_badge = stage_models_available
+                .then(|| {
+                    lookup_workflow_default(&self.state.workflow_defaults, &item.selector).and_then(
+                        |d| {
+                            d.badge_label_with_providers_ko(
+                                &self.state.registry,
+                                &self.state.picker_providers,
+                            )
+                        },
+                    )
+                })
+                .flatten();
             let label = match model_badge {
                 Some(badge) => format!("{} · {badge}", item.label),
                 None => item.label.clone(),
@@ -3018,14 +3073,17 @@ impl Render for AfWorkflowModal {
                     && !self.state.selected_is_new_draft
                     && self.state.selected_id.as_deref() == Some(item.id.as_str());
                 let badge = if item.valid { "✓" } else { "!" };
-                let model_badge =
-                    lookup_workflow_default(&self.state.workflow_defaults, &item.selector)
-                        .and_then(|d| {
-                            d.badge_label_with_providers_ko(
-                                &self.state.registry,
-                                &self.state.picker_providers,
-                            )
-                        });
+                let model_badge = stage_models_available
+                    .then(|| {
+                        lookup_workflow_default(&self.state.workflow_defaults, &item.selector)
+                            .and_then(|d| {
+                                d.badge_label_with_providers_ko(
+                                    &self.state.registry,
+                                    &self.state.picker_providers,
+                                )
+                            })
+                    })
+                    .flatten();
                 let label = match model_badge {
                     Some(mb) => format!("{} {badge} · {mb}", item.id),
                     None => format!("{} {badge}", item.id),
@@ -3802,7 +3860,7 @@ impl AfWorkflowModal {
         sel_id: String,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> gpui::Stateful<gpui::Div> {
         let step_override = self.state.step_override(&sel_id).cloned();
         let has_override = step_override.as_ref().is_some_and(|ov| !ov.is_empty());
         let eff_step = self.state.effective_step_model(&sel_id);
@@ -3819,6 +3877,7 @@ impl AfWorkflowModal {
         let (step_save_bg, step_save_fg) = primary_action_style(palette, !self.state.busy);
 
         let mut section = div()
+            .id("af-step-model-section")
             .w_full()
             .pt(px(space::S1_5U))
             .border_t_1()
@@ -4086,6 +4145,7 @@ impl AfWorkflowModal {
         if !available_efforts.is_empty() {
             let active_effort = eff_step.effort.as_deref();
             let mut effort_row = div()
+                .id("af-step-effort-row")
                 .w_full()
                 .flex()
                 .flex_wrap()
@@ -4274,68 +4334,83 @@ impl AfWorkflowModal {
                                             StatusTone::Done,
                                         ))
                                     })
-                                    .when(node.kind == AfStageKind::Review, |d| {
-                                        if let Some(summary) = self.state.review.stage_summary_ko()
-                                        {
-                                            d.child(
-                                                div()
-                                                    .id("af-review-stage-summary")
-                                                    .flex_shrink_0()
-                                                    .child(status_pill(
-                                                        palette,
-                                                        "•",
-                                                        summary,
-                                                        StatusTone::Idle,
-                                                    )),
-                                            )
-                                        } else {
-                                            d
-                                        }
-                                    })
-                                    .child({
-                                        let eff = self.state.effective_step_model(&node.id);
-                                        let saved_eff =
-                                            self.state.saved_effective_step_model(&node.id);
-                                        let is_unsaved_change = eff != saved_eff;
-                                        let eff_badge = AfWorkflowModelDefault {
-                                            provider: eff.provider,
-                                            model: eff.model,
-                                            effort: eff.effort,
-                                            steps: HashMap::new(),
-                                        }
-                                        .summary_label_with_providers_ko(
-                                            &self.state.registry,
-                                            &self.state.picker_providers,
-                                        );
-                                        let (pill_label, pill_tone) = if is_unsaved_change {
-                                            let preview = match (eff.inherited, eff_badge) {
-                                                (false, Some(label)) => {
-                                                    format!("저장 전 · 개별 · {label}")
-                                                }
-                                                (false, None) => "저장 전 · 개별 모델".to_string(),
-                                                (true, Some(label)) => {
-                                                    format!("저장 전 · 기본값 · {label}")
-                                                }
-                                                (true, None) => "저장 전 · 기본값 따름".to_string(),
-                                            };
-                                            (preview, StatusTone::Needs)
-                                        } else {
-                                            match (eff.inherited, eff_badge) {
-                                                (false, Some(label)) => {
-                                                    (format!("개별 · {label}"), StatusTone::Running)
-                                                }
-                                                (false, None) => {
-                                                    ("개별 모델".to_string(), StatusTone::Running)
-                                                }
-                                                (true, Some(label)) => {
-                                                    (format!("기본값 · {label}"), StatusTone::Done)
-                                                }
-                                                (true, None) => {
-                                                    ("기본값 따름".to_string(), StatusTone::Idle)
-                                                }
+                                    .when(
+                                        node.kind == AfStageKind::Review
+                                            && self.state.parallel_review_available(),
+                                        |d| {
+                                            if let Some(summary) =
+                                                self.state.review.stage_summary_ko()
+                                            {
+                                                d.child(
+                                                    div()
+                                                        .id("af-review-stage-summary")
+                                                        .flex_shrink_0()
+                                                        .child(status_pill(
+                                                            palette,
+                                                            "•",
+                                                            summary,
+                                                            StatusTone::Idle,
+                                                        )),
+                                                )
+                                            } else {
+                                                d
                                             }
-                                        };
-                                        status_pill(palette, "•", pill_label, pill_tone)
+                                        },
+                                    )
+                                    .when(self.state.stage_models_available(), |d| {
+                                        d.child({
+                                            let eff = self.state.effective_step_model(&node.id);
+                                            let saved_eff =
+                                                self.state.saved_effective_step_model(&node.id);
+                                            let is_unsaved_change = eff != saved_eff;
+                                            let eff_badge = AfWorkflowModelDefault {
+                                                provider: eff.provider,
+                                                model: eff.model,
+                                                effort: eff.effort,
+                                                steps: HashMap::new(),
+                                            }
+                                            .summary_label_with_providers_ko(
+                                                &self.state.registry,
+                                                &self.state.picker_providers,
+                                            );
+                                            let (pill_label, pill_tone) = if is_unsaved_change {
+                                                let preview = match (eff.inherited, eff_badge) {
+                                                    (false, Some(label)) => {
+                                                        format!("저장 전 · 개별 · {label}")
+                                                    }
+                                                    (false, None) => {
+                                                        "저장 전 · 개별 모델".to_string()
+                                                    }
+                                                    (true, Some(label)) => {
+                                                        format!("저장 전 · 기본값 · {label}")
+                                                    }
+                                                    (true, None) => {
+                                                        "저장 전 · 기본값 따름".to_string()
+                                                    }
+                                                };
+                                                (preview, StatusTone::Needs)
+                                            } else {
+                                                match (eff.inherited, eff_badge) {
+                                                    (false, Some(label)) => (
+                                                        format!("개별 · {label}"),
+                                                        StatusTone::Running,
+                                                    ),
+                                                    (false, None) => (
+                                                        "개별 모델".to_string(),
+                                                        StatusTone::Running,
+                                                    ),
+                                                    (true, Some(label)) => (
+                                                        format!("기본값 · {label}"),
+                                                        StatusTone::Done,
+                                                    ),
+                                                    (true, None) => (
+                                                        "기본값 따름".to_string(),
+                                                        StatusTone::Idle,
+                                                    ),
+                                                }
+                                            };
+                                            status_pill(palette, "•", pill_label, pill_tone)
+                                        })
                                     }),
                             )
                             .when(!routes_summary.is_empty(), |d| {
@@ -4628,15 +4703,20 @@ impl AfWorkflowModal {
                                     palette,
                                     sel.min_approvals,
                                 ))
-                                .child(render_review_panel(
-                                    &self.state.review,
-                                    self.state.connection,
-                                    self.state.project_id.clone(),
-                                    self.review_callbacks.as_ref(),
-                                    palette,
-                                    cx,
-                                    |this| &mut this.state.review,
-                                ))
+                                .when(
+                                    self.state.parallel_review_available(),
+                                    |d| {
+                                        d.child(render_review_panel(
+                                            &self.state.review,
+                                            (self.state.connection, self.state.project_id.clone()),
+                                            self.review_callbacks.as_ref(),
+                                            palette,
+                                            cx,
+                                            |this| &mut this.state.review,
+                                            |this| this.state.effort_max_available(),
+                                        ))
+                                    },
+                                )
                             }),
                     );
 
@@ -4745,7 +4825,10 @@ impl AfWorkflowModal {
                     }
                 }
 
-                inspector = inspector.child(self.render_step_model_section(sel_id, palette, cx));
+                if self.state.stage_models_available() {
+                    inspector =
+                        inspector.child(self.render_step_model_section(sel_id, palette, cx));
+                }
 
                 container = container.child(inspector);
 
@@ -5258,6 +5341,7 @@ impl AfWorkflowModal {
 
         if !available_efforts.is_empty() {
             let mut effort_row = div()
+                .id("af-wf-default-effort-row")
                 .w_full()
                 .flex()
                 .flex_wrap()
@@ -5451,7 +5535,9 @@ impl AfWorkflowModal {
                     .child(BUILTIN_APPROVAL_LOCK_NOTICE_KO),
             );
 
-        container = container.child(model_card);
+        if self.state.stage_models_available() {
+            container = container.child(model_card);
+        }
 
         container
     }
@@ -6027,6 +6113,13 @@ mod tests {
             },
         ]);
         state.set_picker_providers(providers);
+        state.set_capabilities(Some(Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items: std::collections::BTreeMap::from([(
+                CapabilityId::AfStageModels.id().to_string(),
+                desk_protocol::CapabilityState::Available,
+            )]),
+        }));
 
         state.select_default_provider(Some("claude"));
         state.select_default_model(Some("opus-5-5".to_string()));
@@ -6604,5 +6697,369 @@ routes:
         assert_eq!(check_yaml, edited_yaml);
         assert_eq!(req.yaml, edited_yaml);
         assert_eq!(req.yaml, check_yaml);
+    }
+
+    #[test]
+    fn adr35_pr10_af_workflow_modal_gates_stage_models_parallel_review_and_effort_max() {
+        use desk_protocol::{CAPABILITIES_SCHEMA, CapabilityState, CapabilityUnavailableReason};
+        use std::collections::BTreeMap;
+
+        let mut state = AfWorkflowModalState::default();
+        state.set_registry(desk_protocol::ProviderRegistry::new(vec![
+            desk_protocol::ProviderDescriptorDto {
+                id: "claude".into(),
+                display_name: "Claude".into(),
+                aliases: vec![],
+                enabled: true,
+                setup_label: "Claude".into(),
+                setup_subtitle: String::new(),
+                login_command: None,
+                login_deferred_to_session: false,
+                manual_refresh_only: false,
+                model_refresh: desk_protocol::ModelRefreshDto::Background,
+                capabilities: desk_protocol::ProviderCapabilitiesDto {
+                    reasoning_effort: true,
+                    af_coding_delegation: true,
+                    ..Default::default()
+                },
+                cli_sync_supported: false,
+                cli_sync_path: None,
+                config_root: None,
+            },
+        ]));
+        state.reset_for_project(1, "proj-1".into(), "Desk".into());
+        state.set_picker_providers(crate::model_picker::parse_picker_providers(&[
+            desk_protocol::ProviderInfo {
+                id: "claude".into(),
+                display_name: "Claude".into(),
+                capabilities: serde_json::json!({ "reasoningEffort": true }),
+                models: vec![serde_json::json!({
+                    "id": "opus",
+                    "label": "Opus",
+                    "efforts": ["low", "medium", "high", "max"],
+                    "defaultEffort": "medium"
+                })],
+            },
+        ]));
+        state.clone_builtin_template("core-stage1");
+        state.select_default_provider(Some("claude"));
+        state.select_default_model(Some("opus".into()));
+
+        assert!(!state.stage_models_available());
+        assert!(!state.parallel_review_available());
+        assert!(!state.effort_max_available());
+        assert!(!state.available_default_efforts().iter().any(|e| e == "max"));
+        assert!(
+            !state
+                .available_step_efforts("work")
+                .iter()
+                .any(|e| e == "max")
+        );
+
+        let disabled_caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([
+                (
+                    CapabilityId::AfStageModels.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::Disabled,
+                    },
+                ),
+                (
+                    CapabilityId::AfParallelReview.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::Disabled,
+                    },
+                ),
+                (
+                    CapabilityId::AfEffortMax.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::Disabled,
+                    },
+                ),
+            ]),
+        };
+        state.set_capabilities(Some(disabled_caps));
+        state.select_default_effort(Some("max".into()));
+        assert_ne!(state.model_default_effort.as_deref(), Some("max"));
+        let (save_disabled, _) = state.begin_save().expect("save without stage models");
+        assert!(save_disabled.model_default.is_none());
+
+        let enabled_caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([
+                (
+                    CapabilityId::AfStageModels.id().to_string(),
+                    CapabilityState::Available,
+                ),
+                (
+                    CapabilityId::AfParallelReview.id().to_string(),
+                    CapabilityState::Available,
+                ),
+                (
+                    CapabilityId::AfEffortMax.id().to_string(),
+                    CapabilityState::Available,
+                ),
+            ]),
+        };
+        state.set_capabilities(Some(enabled_caps));
+        assert!(state.stage_models_available());
+        assert!(state.parallel_review_available());
+        assert!(state.effort_max_available());
+        assert!(state.available_default_efforts().iter().any(|e| e == "max"));
+        assert!(
+            state
+                .available_step_efforts("work")
+                .iter()
+                .any(|e| e == "max")
+        );
+        state.select_default_effort(Some("max".into()));
+        assert_eq!(state.model_default_effort.as_deref(), Some("max"));
+        let (save_enabled, _) = state.begin_save().expect("save with stage models");
+        assert!(save_enabled.model_default.is_some());
+    }
+
+    #[test]
+    fn adr35_pr10_r1_effort_max_hidden_cannot_be_newly_chosen_but_preserves_stored_max() {
+        use desk_protocol::{
+            CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
+            CapabilityUnavailableReason,
+        };
+        use std::collections::BTreeMap;
+
+        let mut state = AfWorkflowModalState::default();
+        state.set_registry(desk_protocol::ProviderRegistry::new(vec![
+            desk_protocol::ProviderDescriptorDto {
+                id: "claude".into(),
+                display_name: "Claude".into(),
+                aliases: vec![],
+                enabled: true,
+                setup_label: "Claude".into(),
+                setup_subtitle: String::new(),
+                login_command: None,
+                login_deferred_to_session: false,
+                manual_refresh_only: false,
+                model_refresh: desk_protocol::ModelRefreshDto::Background,
+                capabilities: desk_protocol::ProviderCapabilitiesDto {
+                    reasoning_effort: true,
+                    af_coding_delegation: true,
+                    ..Default::default()
+                },
+                cli_sync_supported: false,
+                cli_sync_path: None,
+                config_root: None,
+            },
+        ]));
+        state.reset_for_project(1, "p1".into(), "Demo".into());
+        state.set_picker_providers(crate::model_picker::parse_picker_providers(&[
+            desk_protocol::ProviderInfo {
+                id: "claude".into(),
+                display_name: "Claude".into(),
+                capabilities: serde_json::json!({ "reasoningEffort": true }),
+                models: vec![serde_json::json!({
+                    "id": "sonnet",
+                    "label": "Sonnet",
+                    "efforts": ["medium", "high", "max"],
+                    "defaultEffort": "medium"
+                })],
+            },
+        ]));
+        state.clone_builtin_template("core-stage1");
+        let selected_key = state.selected_flow_default_key().expect("selected key");
+
+        let mut steps = HashMap::new();
+        steps.insert(
+            "work".to_string(),
+            AfStepModelOverride {
+                provider: Some("claude".into()),
+                model: Some("sonnet".into()),
+                effort: Some("max".into()),
+            },
+        );
+        let mut defaults = HashMap::new();
+        defaults.insert(
+            selected_key,
+            AfWorkflowModelDefault {
+                provider: Some("claude".into()),
+                model: Some("sonnet".into()),
+                effort: Some("max".into()),
+                steps,
+            },
+        );
+        state.sync_workflow_defaults(defaults);
+
+        let stage_on_effort_off = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([
+                (
+                    CapabilityId::AfStageModels.id().to_string(),
+                    CapabilityState::Available,
+                ),
+                (
+                    CapabilityId::AfEffortMax.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::Disabled,
+                    },
+                ),
+            ]),
+        };
+        state.set_capabilities(Some(stage_on_effort_off));
+
+        assert!(!state.available_default_efforts().iter().any(|e| e == "max"));
+        assert!(
+            !state
+                .available_step_efforts("work")
+                .iter()
+                .any(|e| e == "max")
+        );
+        assert_eq!(state.model_default_effort.as_deref(), Some("max"));
+        assert_eq!(
+            state
+                .model_default_steps
+                .get("work")
+                .and_then(|s| s.effort.as_deref()),
+            Some("max")
+        );
+
+        let (_, saved_payload) = state
+            .build_model_default_save_payload()
+            .expect("save preserves untouched stored max");
+        let saved_default = saved_payload.expect("default preserved");
+        assert_eq!(saved_default.effort.as_deref(), Some("max"));
+        assert_eq!(
+            saved_default
+                .steps
+                .get("work")
+                .and_then(|s| s.effort.as_deref()),
+            Some("max")
+        );
+        let (_, apply_all) = state.build_apply_all_model_defaults_payload();
+        assert_eq!(apply_all.and_then(|d| d.effort).as_deref(), Some("max"));
+
+        state.select_default_effort(Some("high".into()));
+        assert_eq!(state.model_default_effort.as_deref(), Some("high"));
+        state.select_default_effort(Some("max".into()));
+        assert_eq!(state.model_default_effort.as_deref(), Some("high"));
+
+        state.select_step_effort("work", Some("high".into()));
+        assert_eq!(
+            state
+                .model_default_steps
+                .get("work")
+                .and_then(|s| s.effort.as_deref()),
+            Some("high")
+        );
+        state.select_step_effort("work", Some("max".into()));
+        assert_eq!(
+            state
+                .model_default_steps
+                .get("work")
+                .and_then(|s| s.effort.as_deref()),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn adr35_pr10_r2_set_capabilities_then_reset_for_project_preserves_review_slot_effort_max() {
+        use desk_protocol::{
+            AfReviewDeclaredConfig, AfReviewDeclaredSlot, AfReviewModelOption,
+            AfReviewStatusResponse, CAPABILITIES_SCHEMA, Capabilities, CapabilityId,
+            CapabilityState, CapabilityUnavailableReason,
+        };
+        use std::collections::BTreeMap;
+
+        let make_status = || {
+            let mut available_models = HashMap::new();
+            available_models.insert(
+                "claude".to_string(),
+                vec![AfReviewModelOption {
+                    id: "claude-opus-5-5".to_string(),
+                    label: Some("Opus".to_string()),
+                    efforts: vec!["medium".to_string(), "high".to_string(), "max".to_string()],
+                    default_effort: Some("high".to_string()),
+                }],
+            );
+            let mut supports_effort = HashMap::new();
+            supports_effort.insert("claude".to_string(), true);
+            AfReviewStatusResponse {
+                project_id: "p1".to_string(),
+                supports_review_config: true,
+                degraded_reason: None,
+                kit_capabilities: vec!["afdesk/6".to_string()],
+                profile: Some("2".to_string()),
+                backend: Some("local".to_string()),
+                floor: "single".to_string(),
+                required: 1,
+                usable_count: 1,
+                max_parallel_cap: 1,
+                recommended_max_parallel: 1,
+                drift: "none".to_string(),
+                declared: AfReviewDeclaredConfig {
+                    slots: vec![AfReviewDeclaredSlot {
+                        provider: "claude".to_string(),
+                        model: Some("claude-opus-5-5".to_string()),
+                        effort: Some("high".to_string()),
+                    }],
+                    max_parallel: 1,
+                },
+                units: Vec::new(),
+                available_models,
+                supports_effort,
+                checked_at: "2026-12-10T00:00:00Z".to_string(),
+            }
+        };
+
+        let mut state = AfWorkflowModalState::default();
+        let enabled_caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([(
+                CapabilityId::AfEffortMax.id().to_string(),
+                CapabilityState::Available,
+            )]),
+        };
+        state.set_capabilities(Some(enabled_caps));
+        state.reset_for_project(1, "p1".into(), "Demo".into());
+        state.review.apply_status_result(Ok(make_status()));
+
+        let mut seen_enabled = Vec::new();
+        for _ in 0..5 {
+            let allow_max = state.effort_max_available();
+            let req = state
+                .review
+                .cycle_slot_effort("claude", allow_max)
+                .expect("cycle review slot effort when enabled");
+            seen_enabled.push(req.slots[0].effort.clone());
+        }
+        assert!(
+            seen_enabled.iter().any(|e| e.as_deref() == Some("max")),
+            "set_capabilities(Available) -> reset_for_project must still allow cycling to max"
+        );
+
+        let disabled_caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([(
+                CapabilityId::AfEffortMax.id().to_string(),
+                CapabilityState::Unavailable {
+                    reason: CapabilityUnavailableReason::Disabled,
+                },
+            )]),
+        };
+        state.set_capabilities(Some(disabled_caps));
+        state.reset_for_project(2, "p1".into(), "Demo".into());
+        state.review.apply_status_result(Ok(make_status()));
+
+        let mut seen_disabled = Vec::new();
+        for _ in 0..5 {
+            let allow_max = state.effort_max_available();
+            let req = state
+                .review
+                .cycle_slot_effort("claude", allow_max)
+                .expect("cycle review slot effort when disabled");
+            seen_disabled.push(req.slots[0].effort.clone());
+        }
+        assert!(
+            !seen_disabled.iter().any(|e| e.as_deref() == Some("max")),
+            "Disabled af.effort_max must exclude max after reset_for_project"
+        );
     }
 }

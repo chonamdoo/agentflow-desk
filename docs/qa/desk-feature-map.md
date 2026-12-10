@@ -118,7 +118,7 @@
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
-| GPUI | `gpui-id:af-workflow-modal`, `gpui-id:af-review-panel`, `gpui-id:af-review-subscription-summary`, `gpui-id:af-review-refresh-status`, `gpui-id:af-review-parallel-1`, `gpui-id:af-review-parallel-2`, `gpui-id:af-review-degraded-notice`, `gpui-id:af-review-floor-toggle`, `gpui-id:af-review-stage-summary`, `gpui-id:af-review-preflight-banner`, `gpui-id:af-run-reviewers`, `gpui-id:af-run-review-independence` | 프로젝트 열림, `afdesk/6` 지원 | `gpui-id:af-workflow-modal` 리뷰 단계에서 `gpui-id:af-review-panel`·`gpui-id:af-review-subscription-summary`·`gpui-id:af-review-stage-summary` 확인, `usable_count < 2` 시 `gpui-id:af-review-parallel-2` 숨김 및 `gpui-id:af-review-degraded-notice` 표시, `gpui-id:af-review-floor-toggle` 확인 모달 거쳐 전환, 시작 모달 `gpui-id:af-review-preflight-banner`·작업 목록 `gpui-id:af-run-reviewers`/`gpui-id:af-run-review-independence` 표시 |
+| GPUI | `gpui-id:af-workflow-modal`; `gpui-id:af-review-panel`, `gpui-id:af-review-subscription-summary`, `gpui-id:af-review-refresh-status`, `gpui-id:af-review-parallel-1`, `gpui-id:af-review-parallel-2`, `gpui-id:af-review-degraded-notice`, `gpui-id:af-review-floor-toggle`, `gpui-id:af-review-stage-summary`, `gpui-id:af-review-preflight-banner`, `gpui-id:af-run-reviewers`, `gpui-id:af-run-review-independence` (hidden: `af.parallel_review`) | 프로젝트 열림, `afdesk/6` 지원 (`af.parallel_review` 능력 표지 활성 시) | `af.parallel_review` 기본 `unavailable(disabled)`에서는 11개 리뷰 선택자를 모두 숨기고 리뷰 상태 조회를 실행하지 않음. 표지 활성 시 `gpui-id:af-workflow-modal` 리뷰 단계에서 `gpui-id:af-review-panel`·`gpui-id:af-review-subscription-summary`·`gpui-id:af-review-stage-summary` 확인, `usable_count < 2` 시 `gpui-id:af-review-parallel-2` 숨김 및 `gpui-id:af-review-degraded-notice` 표시, `gpui-id:af-review-floor-toggle` 확인 모달 거쳐 전환, 시작 모달 `gpui-id:af-review-preflight-banner`·작업 목록 `gpui-id:af-run-reviewers`/`gpui-id:af-run-review-independence` 표시 |
 | Web | `testid:af-review-panel`, `testid:af-review-subscription-summary`, `testid:af-review-refresh-status`, `testid:af-review-parallel-1`, `testid:af-review-parallel-2`, `testid:af-review-degraded-notice`, `testid:af-review-floor-toggle`, `testid:af-review-stage-summary`, `testid:af-review-preflight-banner`, `testid:af-run-reviewers`, `testid:af-run-review-independence` (hidden: `af.parallel_review`) | `/af` 또는 작업 시작·흐름 편집 다이얼로그 열림 (`af.parallel_review` 능력 표지 활성 시) | `af.parallel_review` 기본 `unavailable(disabled)`에서는 11개 선택자를 모두 숨기고 조회를 실행하지 않음. 표지 활성 시 `testid:af-review-panel`에서 사용 가능 구독(`testid:af-review-subscription-summary`)과 새로고침(`testid:af-review-refresh-status`) 확인, `usableCount < 2`일 때 `testid:af-review-parallel-2` 숨김·`testid:af-review-degraded-notice` 노출, 실행 카드에서 원장 스냅샷(`testid:af-run-reviewers`, `testid:af-run-review-independence`)만 렌더링 |
 | iOS | 데스크톱(`GPUI`/`Web`) 전용 리뷰 슬롯 제어(모바일은 실행 목록 상태 배지만 조회) | 페어링된 iOS 세션 | 실행 요약 카드에서 원장 기반 실행 상태를 표시하고 데스크톱 전용 리뷰 구성 경계 유지 |
 | Android | 전용 `testTag` 없음 (Compose 의미 라벨·텍스트 계층으로 확인) | 페어링된 Android 세션 | 실행 상태 조회 화면과 데스크톱 전용 리뷰 구성 경계 일치 확인 |
@@ -172,6 +172,21 @@
 | `prFeedback` 설정 | `sessions.pr_feedback` | `testid:settings-pr-feedback-row` (hidden: `sessions.pr_feedback`) | ADR-0035 §5.1 (L201) | `hidden` |
 | 보조 모델 설정 (`utilityModel`) | `settings.utility_model` | `testid:settings-utility-model-section`, `testid:settings-rail`·`testid:settings-section-picker` 및 명령 팔레트 `utility` 항목 (hidden: `settings.utility_model`) | ADR-0035 §5.1 (L202) | `hidden` |
 | 웹훅으로 봇 깨우기 카드 | `channels.webhook_bot_wake` | `testid:catalog-webhook-ingress-card` (hidden: `channels.webhook_bot_wake`) | ADR-0035 §5.2 (L224) | `hidden` |
+
+### 10.2 미배선·보류 Mac 앱(GPUI) 표면 숨김 (ADR-0035 §5, PR10)
+
+소유자 결정 3과 ADR-0035 §5·`CONTRACTS.md` §28에 따라 Mac 앱(`experiments/desk-gpui/`)에서 화면이 존재하는 8개 미배선·보류 표면을 서버 정본 능력 표지(`unavailable(disabled)`)로 가립니다(`bots.routine_run_once_on_wake`·`automations.extended_guards`·`channels.webhook_bot_wake`는 Mac 앱에 해당 화면이 없어 해당 없음). 코드·DB 열·설정 키는 지우지 않으며, 효과 여정이 통과하는 후속 PR(PR17 이후)에서 표지를 켭니다.
+
+| 기능 | 능력 표지 ID | 숨긴 선택자 | ADR §5 근거 | 상태 |
+|---|---|---|---|---|
+| 워크플로의 AI·검토·위임 단계 | `bots.workflow_handoff_steps` | `gpui-id:wf-add-step-palette` 내 `ai`·`review`·`delegate_af` 추가 칩 (hidden: `bots.workflow_handoff_steps`) | ADR-0035 §5.1 (L186) | `hidden` |
+| 워크플로의 트리거·스킬 지정 | `bots.workflow_triggers_skills` | `gpui-id:wf-trigger-section`, `gpui-id:wf-cron-field`, `gpui-id:wf-skills-section` (hidden: `bots.workflow_triggers_skills`) | ADR-0035 §5.1 (L187) | `hidden` |
+| 단계별 모델 설정·배지 | `af.stage_models` | `gpui-id:af-wf-model-default-card`, `gpui-id:af-step-model-section`, `gpui-id:af-start-model-source-badge` 및 흐름·단계 모델 배지(자동 미리 채움 중단, 저장 값 보존; hidden: `af.stage_models`) | ADR-0035 §5.1 (L197) | `hidden` |
+| 리뷰 패널·구독 슬롯·실행 리뷰어 배지 | `af.parallel_review` | `gpui-id:af-review-panel`, `gpui-id:af-review-subscription-summary`, `gpui-id:af-review-refresh-status`, `gpui-id:af-review-parallel-1`, `gpui-id:af-review-parallel-2`, `gpui-id:af-review-degraded-notice`, `gpui-id:af-review-floor-toggle`, `gpui-id:af-review-stage-summary`, `gpui-id:af-review-preflight-banner`, `gpui-id:af-run-reviewers`, `gpui-id:af-run-review-independence` (hidden: `af.parallel_review`) | ADR-0035 §5.1 (L198) | `hidden` |
+| 노력 수준 `max` 선택지 | `af.effort_max` | `gpui-id:af-start-effort-row`, `gpui-id:af-wf-default-effort-row`, `gpui-id:af-step-effort-row` 내 `max` 선택지 (hidden: `af.effort_max`) | ADR-0035 §5.1 (L199) | `hidden` |
+| `af start` 거부·미검증 모델 선택지 | `af.unverified_start_models` | `gpui-id:af-start-model-row` 내 `pricing.json` 외 모델(`haiku`·`gpt-6.1-sol`·`gpt-6.1-sol-mini`·`gpt-6-astra` 등; hidden: `af.unverified_start_models`) | ADR-0035 §5.2 (L225) | `hidden` |
+| `prFeedback` 설정 | `sessions.pr_feedback` | `gpui-id:settings-pr-feedback-row` (hidden: `sessions.pr_feedback`) | ADR-0035 §5.1 (L201) | `hidden` |
+| 보조 모델 설정 (`utilityModel`) | `settings.utility_model` | `gpui-id:settings-utility-model-section` (hidden: `settings.utility_model`) | ADR-0035 §5.1 (L202) | `hidden` |
 
 ---
 

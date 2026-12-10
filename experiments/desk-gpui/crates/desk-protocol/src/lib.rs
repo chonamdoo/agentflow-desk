@@ -366,7 +366,8 @@ pub use types::{
     ProviderInfo, ProviderRegistry, RawEventEnvelope, ResyncReason, RunnerConnectionStatus,
     RunnerRecord, RunnerState, ServerErrorInfo, Session, SessionScope, SessionStatus, SlashCommand,
     SlashCommandKind, Snapshot, SnapshotFeatures, StartSideChatRequest, StartSideChatResponse,
-    WsClientMessage, WsServerMessage,
+    WsClientMessage, WsServerMessage, filter_af_efforts, is_af_start_accepted_model,
+    is_capability_available, resolve_capability_state,
 };
 pub use usage::{
     ServerTranscriptSearchHit, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,

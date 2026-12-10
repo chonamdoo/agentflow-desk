@@ -16,7 +16,8 @@ const SOURCES: &[&str] = &["features/workflows/workflow_modal.rs"];
 const LONG_ERROR_MSG: &str = "https://ci.internal.example.com/pipelines/nightly-audit/workflows/schema-validation.json 검증 단계에서 필수 필드가 누락되었습니다.";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(WorkflowModal, SOURCES;
-    "typical", Typical, typical, || sv(&["새 다단계 워크플로우 만들기", "수동 실행"]), None;
+    "typical", Typical, typical, || sv(&["새 다단계 워크플로우 만들기", "수동 실행", "id:wf-trigger-section", "id:wf-skills-section", "+ AI 단계 (ai)", "+ 검토 (review)", "+ 코딩 작업 맡기기 (delegate_af)"]), None;
+    "capability-hidden", Typical, capability_hidden, || sv(&["새 다단계 워크플로우 만들기", "워크플로우 저장", "!id:wf-trigger-section", "!id:wf-cron-field", "!id:wf-skills-section", "!text:+ AI 단계 (ai)", "!text:+ 검토 (review)", "!text:+ 코딩 작업 맡기기 (delegate_af)"]), None;
     "edit-dense", Dense, edit_dense, || sv(&["다단계 워크플로우 편집", "주기 스케줄", "자동 완료 검증"]), None;
     "blocked", Blocked, blocked, || sv(&["새 다단계 워크플로우 만들기", "E-Stop 상태에서는 저장할 수 없습니다."]), None;
     "long-text", LongText, long_text, || sv(&["새 다단계 워크플로우 만들기", LONG_ERROR_MSG]), None;
@@ -33,6 +34,18 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
             .desc_composer
             .replace_text_in_range(None, "PR과 테스트 상태를 정리합니다.");
         m.state.skill_ids = vec![WORKFLOW_SKILL_CANDIDATES[0].into()];
+    })
+}
+
+fn capability_hidden(fx: &mut FixtureCx) -> GalleryView {
+    modal_view(fx, |m| {
+        m.state
+            .set_capabilities(Some(super::adr35_section5_disabled_caps()));
+        m.state
+            .reset_for_bot("bot-pm".into(), None, HostMode::Normal, false);
+        m.state
+            .name_composer
+            .replace_text_in_range(None, "숨김 검증 흐름");
     })
 }
 
@@ -98,6 +111,9 @@ fn modal_view(
     let modal = fx.app.new(|cx| {
         let mut modal = WorkflowModal::new(cx, Arc::new(|_| {}), Arc::new(|| {}));
         modal.theme_mode = theme;
+        modal
+            .state
+            .set_capabilities(Some(super::all_available_caps()));
         configure(&mut modal);
         modal
     });

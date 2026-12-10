@@ -1448,7 +1448,7 @@ pub struct BackendController {
     pub ui_tx: async_channel::Sender<BackendMsg>,
     pub client_slot: Arc<Mutex<Option<DeskClient>>>,
     realtime_slot: Arc<Mutex<Option<RealtimeHandle>>>,
-    realtime_gen: Arc<AtomicU64>,
+    pub(crate) realtime_gen: Arc<AtomicU64>,
     tailscale_op_gen: Arc<AtomicU64>,
     network_status_gen: Arc<AtomicU64>,
     host_status_epoch: Arc<AtomicU64>,
@@ -11186,6 +11186,13 @@ mod tests {
                 }).to_string();
                 let submit = |connection, provider| {
                     let mut modal = AfWorkflowModalState::default();
+                    modal.set_capabilities(Some(desk_protocol::Capabilities {
+                        schema: desk_protocol::CAPABILITIES_SCHEMA,
+                        items: std::collections::BTreeMap::from([(
+                            desk_protocol::CapabilityId::AfStageModels.id().to_string(),
+                            desk_protocol::CapabilityState::Available,
+                        )]),
+                    }));
                     modal.reset_for_project(connection, project.into(), project.into());
                     modal.clone_builtin_template("core-stage1");
                     modal.select_default_provider(Some(provider));

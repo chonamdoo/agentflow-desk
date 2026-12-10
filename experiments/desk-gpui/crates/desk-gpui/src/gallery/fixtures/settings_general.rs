@@ -1,4 +1,4 @@
-use desk_protocol::{CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, Project};
+use desk_protocol::{Capabilities, Project};
 use gpui::{AppContext, IntoElement, ParentElement, ScrollHandle, Styled, div, px};
 use serde_json::json;
 
@@ -10,19 +10,93 @@ use crate::theme::space;
 use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::ui_components::render_block_scroll_viewport;
 
-pub const ENTRIES: &[GalleryEntry] = &[GalleryEntry {
-    screen: ScreenId::SettingsGeneral,
-    state: "typical",
-    class: StateClass::Typical,
-    build: typical,
-    viewports: ViewportSet::DEFAULT,
-    themes: ThemeSet::DEFAULT,
-    sources: &["settings_pane.rs"],
-    expect: None,
-    min_nodes: None,
-}];
+pub const ENTRIES: &[GalleryEntry] = &[
+    GalleryEntry {
+        screen: ScreenId::SettingsGeneral,
+        state: "typical",
+        class: StateClass::Typical,
+        build: typical,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["settings_pane.rs"],
+        expect: Some(|| {
+            super::sv(&[
+                "id:settings-pr-feedback-row",
+                "PR 검사 실패 · 리뷰 자동 전달",
+            ])
+        }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::SettingsGeneral,
+        state: "capability-hidden",
+        class: StateClass::Typical,
+        build: capability_hidden_general,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["settings_pane.rs"],
+        expect: Some(|| {
+            super::sv(&[
+                "!id:settings-pr-feedback-row",
+                "!text:PR 검사 실패 · 리뷰 자동 전달",
+            ])
+        }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::SettingsGeneral,
+        state: "models-capability-hidden",
+        class: StateClass::Typical,
+        build: capability_hidden_models,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["settings_pane.rs"],
+        expect: Some(|| {
+            super::sv(&[
+                "!id:settings-utility-model-section",
+                "!text:보조(Utility) 모델",
+            ])
+        }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::SettingsGeneral,
+        state: "models-enabled",
+        class: StateClass::Typical,
+        build: enabled_models,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["settings_pane.rs"],
+        expect: Some(|| super::sv(&["id:settings-utility-model-section", "보조(Utility) 모델"])),
+        min_nodes: None,
+    },
+];
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
+    build_settings_view(fx, SettingsTab::General, super::all_available_caps())
+}
+
+fn capability_hidden_general(fx: &mut FixtureCx) -> GalleryView {
+    build_settings_view(
+        fx,
+        SettingsTab::General,
+        super::adr35_section5_disabled_caps(),
+    )
+}
+
+fn capability_hidden_models(fx: &mut FixtureCx) -> GalleryView {
+    build_settings_view(
+        fx,
+        SettingsTab::Models,
+        super::adr35_section5_disabled_caps(),
+    )
+}
+
+fn enabled_models(fx: &mut FixtureCx) -> GalleryView {
+    build_settings_view(fx, SettingsTab::Models, super::all_available_caps())
+}
+
+fn build_settings_view(fx: &mut FixtureCx, tab: SettingsTab, caps: Capabilities) -> GalleryView {
     let theme = fx.theme;
     let factory_stop = fx.app.new(|_| FactoryStopControl::new(|_| false));
     let projects = vec![Project {
@@ -48,16 +122,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
     }];
     let pane = fx.app.new(|cx| {
         let mut pane = SettingsPane::new(cx, factory_stop, SettingsPaneCallbacks::default());
-        pane.set_capabilities(
-            Some(Capabilities {
-                schema: CAPABILITIES_SCHEMA,
-                items: CapabilityId::ALL
-                    .iter()
-                    .map(|id| (id.id().to_string(), CapabilityState::Available))
-                    .collect(),
-            }),
-            cx,
-        );
+        pane.set_capabilities(Some(caps), cx);
         pane.sync_from_snapshot(
             &json!({ "appearance": { "language": "ko" } }),
             &[],
@@ -67,7 +132,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
             cx,
         );
         pane.theme_mode = theme;
-        pane.active_tab = SettingsTab::General;
+        pane.active_tab = tab;
         pane
     });
     let scroll = ScrollHandle::new();

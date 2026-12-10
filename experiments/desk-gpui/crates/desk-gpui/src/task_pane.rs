@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use desk_protocol::{Capabilities, CapabilityId, is_capability_available};
 use gpui::{
     AnyElement, App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
@@ -628,6 +629,7 @@ pub struct TaskListPane {
     callbacks: SidebarCallbacks,
     on_select_health_studio: Option<NavClickHandler>,
     on_open_search: Option<NavClickHandler>,
+    pub capabilities: Option<Capabilities>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
@@ -672,7 +674,15 @@ impl TaskListPane {
             callbacks,
             on_select_health_studio: None,
             on_open_search: None,
+            capabilities: None,
             layout_probe: None,
+        }
+    }
+
+    pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
+        if self.capabilities != capabilities {
+            self.capabilities = capabilities;
+            cx.notify();
         }
     }
 
@@ -1708,7 +1718,6 @@ impl Render for TaskListPane {
                             count,
                             cx.processor(
                                 move |this: &mut Self, range: Range<usize>, _window, cx| {
-                                    let probe = this.layout_probe.clone();
                                     let mut out = Vec::with_capacity(range.len());
                                     for ix in range {
                                         let Some(entry) = entries.get(ix) else {
@@ -1716,12 +1725,12 @@ impl Render for TaskListPane {
                                         };
                                         let is_selected = ix == selected_ix;
                                         out.push(render_task_row(
+                                            this,
                                             ix,
                                             entry,
                                             is_selected,
                                             active_sid.as_deref(),
                                             palette,
-                                            if ix == 0 { probe.clone() } else { None },
                                             cx,
                                         ));
                                     }
@@ -3586,14 +3595,21 @@ fn render_empty_sidebar(
 }
 
 fn render_task_row(
+    this: &TaskListPane,
     ix: usize,
     entry: &TaskEntry,
     is_selected: bool,
     active_sid: Option<&str>,
     palette: &'static ThemePalette,
-    probe: Option<crate::bots_pane::LayoutProbe>,
     cx: &mut Context<TaskListPane>,
 ) -> gpui::Stateful<gpui::Div> {
+    let show_run_reviewers =
+        is_capability_available(this.capabilities.as_ref(), CapabilityId::AfParallelReview);
+    let probe = if ix == 0 {
+        this.layout_probe.clone()
+    } else {
+        None
+    };
     let (title, subtitle, spec, qa_verdict, review_info, is_active, is_run) = match entry {
         TaskEntry::Run(run) => (
             run.run_id.clone(),
@@ -3721,8 +3737,11 @@ fn render_task_row(
         );
     }
 
-    if let Some(rev_el) =
-        crate::features::workflows::review_slots_panel::render_run_reviewers(review_info, palette)
+    if show_run_reviewers
+        && let Some(rev_el) = crate::features::workflows::review_slots_panel::render_run_reviewers(
+            review_info,
+            palette,
+        )
     {
         content = content.child(rev_el);
     }

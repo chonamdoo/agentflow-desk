@@ -1834,13 +1834,13 @@ struct ProjectDefaultModel {
 
 pub struct DeskApp {
     args: Args,
-    task_pane: Entity<TaskListPane>,
+    pub(crate) task_pane: Entity<TaskListPane>,
     thread_pane: Entity<ThreadPane>,
     inbox_pane: Entity<InboxPane>,
     bots_pane: Entity<BotsPane>,
-    connections_pane: Entity<ConnectionsPane>,
+    pub(crate) connections_pane: Entity<ConnectionsPane>,
     agent_config_pane: Entity<AgentConfigPane>,
-    diff_pane: Entity<DiffPane>,
+    pub(crate) diff_pane: Entity<DiffPane>,
     qa_pane: Entity<QaPane>,
     new_session_modal: Entity<NewSessionModal>,
     connect_wizard_modal: Entity<ConnectWizardModal>,
@@ -1873,10 +1873,10 @@ pub struct DeskApp {
     routine_modal: Entity<RoutineModal>,
     show_routine_modal: bool,
     pending_routine_focus: bool,
-    workflow_modal: Entity<WorkflowModal>,
+    pub(crate) workflow_modal: Entity<WorkflowModal>,
     show_workflow_modal: bool,
     pending_workflow_focus: bool,
-    af_workflow_modal: Entity<AfWorkflowModal>,
+    pub(crate) af_workflow_modal: Entity<AfWorkflowModal>,
     show_af_workflow_modal: bool,
     pending_af_workflow_focus: bool,
     pub af_start_modal: Entity<AfStartTaskModal>,
@@ -1936,8 +1936,8 @@ pub struct DeskApp {
     workflow_target_project_slot: Arc<Mutex<Option<String>>>,
     schedule_default_bot_slot: Arc<Mutex<Option<String>>>,
     schedule_pane: Entity<SchedulePane>,
-    health_studio_pane: Entity<HealthStudioPane>,
-    settings_pane: Entity<SettingsPane>,
+    pub(crate) health_studio_pane: Entity<HealthStudioPane>,
+    pub(crate) settings_pane: Entity<SettingsPane>,
     reports_pane: Entity<ReportsPane>,
     global_search_modal: Entity<GlobalSearchModal>,
     show_global_search_modal: bool,
@@ -1963,7 +1963,7 @@ pub struct DeskApp {
     archived_project_ids: HashSet<String>,
     pub active_project_id: Option<String>,
     orchestrator_session_id: Option<String>,
-    capabilities: Option<desk_protocol::Capabilities>,
+    pub(crate) capabilities: Option<desk_protocol::Capabilities>,
     ensured_orchestrator: bool,
     project_target_epochs: HashMap<String, String>,
     home_mode_active_slot: Arc<AtomicBool>,
@@ -2218,6 +2218,13 @@ impl DeskApp {
         })
         .detach();
         cx.notify();
+    }
+
+    fn should_load_af_review_status(capabilities: Option<&desk_protocol::Capabilities>) -> bool {
+        desk_protocol::is_capability_available(
+            capabilities,
+            desk_protocol::CapabilityId::AfParallelReview,
+        )
     }
 
     #[cfg(test)]
@@ -5681,7 +5688,7 @@ impl DeskApp {
         })
     }
 
-    fn handle_backend_msg(
+    pub(crate) fn handle_backend_msg(
         &mut self,
         msg: BackendMsg,
         session_slot: &Arc<Mutex<Option<String>>>,
@@ -5699,6 +5706,17 @@ impl DeskApp {
             self.thread_gen.fetch_add(1, Ordering::Relaxed);
             self.settings_document_connection
                 .store(u64::MAX, Ordering::Release);
+            self.capabilities = None;
+            self.health_studio_pane
+                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
+            self.connections_pane
+                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
+            self.diff_pane
+                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
+            self.task_pane
+                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
+            self.workflow_modal
+                .update(cx, |m, _| m.state.set_capabilities(None));
             self.af_compositions_by_project.clear();
             self.af_workflow_defaults.clear();
             self.show_af_workflow_modal = false;
@@ -9048,9 +9066,11 @@ impl DeskApp {
             BackendMsg::OpenWorkflowModal { bot_id, workflow } => {
                 let host_mode = self.surface_state.host_mode.mode;
                 let estop_active = self.bots_pane.read(cx).estop_active();
+                let caps = self.capabilities.clone();
                 self.show_workflow_modal = true;
                 self.pending_workflow_focus = true;
                 self.workflow_modal.update(cx, |modal, cx| {
+                    modal.state.set_capabilities(caps);
                     modal
                         .state
                         .reset_for_bot(bot_id, workflow.as_ref(), host_mode, estop_active);
@@ -9082,9 +9102,12 @@ impl DeskApp {
                 let cached = self.af_compositions_by_project.get(&project_id).cloned();
                 let picker_providers = self.enabled_picker_providers();
                 let af_wf_defaults = self.af_workflow_defaults.clone();
+                let caps = self.capabilities.clone();
+                let parallel_review_available = Self::should_load_af_review_status(caps.as_ref());
                 self.show_af_workflow_modal = true;
                 self.pending_af_workflow_focus = true;
                 self.af_workflow_modal.update(cx, |modal, cx| {
+                    modal.state.set_capabilities(caps);
                     modal
                         .state
                         .reset_for_project(generation, project_id.clone(), project_name);
@@ -9106,11 +9129,13 @@ impl DeskApp {
                         modal.state.apply_list_response(list);
                         modal.state.loading = true;
                     }
-                    modal.state.review.loading = true;
+                    modal.state.review.loading = parallel_review_available;
                     cx.notify();
                 });
-                self.backend
-                    .load_af_review_status(generation, project_id.clone(), false);
+                if parallel_review_available {
+                    self.backend
+                        .load_af_review_status(generation, project_id.clone(), false);
+                }
                 self.backend.list_af_compositions(generation, project_id);
                 if self
                     .picker_providers
@@ -9388,11 +9413,14 @@ impl DeskApp {
                 let picker_providers = self.enabled_picker_providers();
                 let af_wf_defaults = self.af_workflow_defaults.clone();
                 let af_registry = self.provider_registry.clone();
+                let caps = self.capabilities.clone();
+                let parallel_review_available = Self::should_load_af_review_status(caps.as_ref());
                 self.show_af_start_modal = true;
                 self.pending_af_start_focus = true;
                 self.pending_af_start_open_tasks_pr
                     .store(false, Ordering::Release);
                 self.af_start_modal.update(cx, |modal, cx| {
+                    modal.state.set_capabilities(caps);
                     modal.state.set_registry(af_registry);
                     modal.state.reset_for_project(
                         project_id.clone(),
@@ -9406,8 +9434,10 @@ impl DeskApp {
                     }
                     cx.notify();
                 });
-                self.backend
-                    .load_af_review_status(generation, project_id.clone(), false);
+                if parallel_review_available {
+                    self.backend
+                        .load_af_review_status(generation, project_id.clone(), false);
+                }
                 self.backend.list_af_compositions(generation, project_id);
                 if self
                     .picker_providers
@@ -11128,7 +11158,19 @@ impl DeskApp {
                 p.set_capabilities(snap_caps.clone(), cx);
             });
             self.diff_pane.update(cx, |p, cx| {
-                p.set_capabilities(snap_caps, cx);
+                p.set_capabilities(snap_caps.clone(), cx);
+            });
+            self.task_pane.update(cx, |p, cx| {
+                p.set_capabilities(snap_caps.clone(), cx);
+            });
+            self.workflow_modal.update(cx, |m, cx| {
+                m.set_capabilities(snap_caps.clone(), cx);
+            });
+            self.af_workflow_modal.update(cx, |m, cx| {
+                m.set_capabilities(snap_caps.clone(), cx);
+            });
+            self.af_start_modal.update(cx, |m, cx| {
+                m.set_capabilities(snap_caps, cx);
             });
             self.agent_config_pane.update(cx, |p, cx| {
                 p.set_response_style(response_style, cx);
@@ -11685,7 +11727,19 @@ impl DeskApp {
             p.set_capabilities(caps_for_panes.clone(), cx);
         });
         self.diff_pane.update(cx, |p, cx| {
-            p.set_capabilities(caps_for_panes, cx);
+            p.set_capabilities(caps_for_panes.clone(), cx);
+        });
+        self.task_pane.update(cx, |p, cx| {
+            p.set_capabilities(caps_for_panes.clone(), cx);
+        });
+        self.workflow_modal.update(cx, |m, cx| {
+            m.set_capabilities(caps_for_panes.clone(), cx);
+        });
+        self.af_workflow_modal.update(cx, |m, cx| {
+            m.set_capabilities(caps_for_panes.clone(), cx);
+        });
+        self.af_start_modal.update(cx, |m, cx| {
+            m.set_capabilities(caps_for_panes, cx);
         });
 
         self.projects = project_overviews;
@@ -17715,6 +17769,35 @@ fn resolve_af_start_close_navigation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adr35_pr10_main_skips_af_review_status_load_when_capability_disabled() {
+        use desk_protocol::{
+            CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
+            CapabilityUnavailableReason,
+        };
+        use std::collections::BTreeMap;
+
+        assert!(!DeskApp::should_load_af_review_status(None));
+        let disabled = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([(
+                CapabilityId::AfParallelReview.id().to_string(),
+                CapabilityState::Unavailable {
+                    reason: CapabilityUnavailableReason::Disabled,
+                },
+            )]),
+        };
+        assert!(!DeskApp::should_load_af_review_status(Some(&disabled)));
+        let enabled = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([(
+                CapabilityId::AfParallelReview.id().to_string(),
+                CapabilityState::Available,
+            )]),
+        };
+        assert!(DeskApp::should_load_af_review_status(Some(&enabled)));
+    }
 
     #[test]
     fn filters_session_pending_approvals_to_active_session_only() {

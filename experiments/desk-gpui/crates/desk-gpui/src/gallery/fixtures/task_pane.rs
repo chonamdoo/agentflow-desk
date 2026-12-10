@@ -18,6 +18,8 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(SidebarTasks, SOURCES;
     "dense", Dense, dense, || sv(&["AgentFlow", "코어 저장소", "연구 보조", "배포 회의실"]), None;
     "blocked", Blocked, blocked, || sv(&["AgentFlow", "서버와 연결이 끊어졌습니다."]), None;
     "long-text", LongText, long_text, || sv(&["AgentFlow", LONG_SIDEBAR_ERROR]), None;
+    "capability-hidden", Typical, capability_hidden, || sv(&["run-rev-1", "!id:af-run-reviewers", "!id:af-run-review-independence"]), None;
+    "reviewers-enabled", Typical, reviewers_enabled, || sv(&["run-rev-1", "id:af-run-reviewers"]), None;
 );
 
 fn noop_callbacks() -> SidebarCallbacks {
@@ -149,5 +151,55 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
     build_pane(fx, |p| {
         p.projects = vec![sample_project("proj-1", "코어 저장소", 1, false)];
         p.error_message = Some(LONG_SIDEBAR_ERROR.into());
+    })
+}
+
+fn sample_run_with_reviewers() -> crate::task_pane::TaskRunItem {
+    crate::task_pane::TaskRunItem {
+        run_id: "run-rev-1".into(),
+        card_state: "reviewing".into(),
+        desired: "merge".into(),
+        worktree: "wt-rev-1".into(),
+        qa_verdict: None,
+        review: Some(desk_protocol::AfBoardRunReview {
+            floor: Some("2".into()),
+            required: Some(2),
+            max_parallel: Some(2),
+            independence: Some("degraded_single".into()),
+            slots: vec![
+                desk_protocol::AfBoardRunReviewSlot {
+                    reviewer: "claude".into(),
+                    model_requested: Some("opus".into()),
+                    model_observed: Some("claude-opus-5-5".into()),
+                    effort: Some("high".into()),
+                    verdict: Some("approve".into()),
+                    seq: Some(1),
+                },
+                desk_protocol::AfBoardRunReviewSlot {
+                    reviewer: "codex".into(),
+                    model_requested: Some("gpt-5.4".into()),
+                    model_observed: Some("gpt-5.4".into()),
+                    effort: Some("high".into()),
+                    verdict: None,
+                    seq: Some(2),
+                },
+            ],
+        }),
+    }
+}
+
+fn capability_hidden(fx: &mut FixtureCx) -> GalleryView {
+    build_pane(fx, |p| {
+        p.capabilities = Some(super::adr35_section5_disabled_caps());
+        p.runs = vec![sample_run_with_reviewers()];
+        p.filter_composer.replace_text_in_range(None, "run-rev");
+    })
+}
+
+fn reviewers_enabled(fx: &mut FixtureCx) -> GalleryView {
+    build_pane(fx, |p| {
+        p.capabilities = Some(super::all_available_caps());
+        p.runs = vec![sample_run_with_reviewers()];
+        p.filter_composer.replace_text_in_range(None, "run-rev");
     })
 }
